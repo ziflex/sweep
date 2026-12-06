@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "kind": "files",
+  "tool": {
+    "name": "sweep",
+    "version": "test"
+  },
+  "generated_at": "2026-12-06T10:00:00Z",
+  "scan": {
+    "started_at": "2026-12-06T10:00:00Z",
+    "duration_ms": 1500,
+    "complete": false,
+    "interrupted": false,
+    "entries": 13,
+    "cross_devices": false,
+    "follow_symlinks": false,
+    "workers": 4
+  },
+  "presentation": {
+    "depth": 0,
+    "top": 3,
+    "min_size_bytes": 5000,
+    "sort": "allocated"
+  },
+  "matched": {
+    "count": 4,
+    "allocated_bytes": 7018384
+  },
+  "files": [
+    {
+      "path": "/data/big.bin",
+      "logical_bytes": 5000000,
+      "allocated_bytes": 5001000,
+      "modified_at": "2024-01-02T03:04:05Z"
+    },
+    {
+      "path": "/data/a/mid.bin",
+      "logical_bytes": 2000000,
+      "allocated_bytes": 2001000,
+      "modified_at": "2024-01-02T03:04:05Z"
+    },
+    {
+      "path": "/data/a/h2",
+      "logical_bytes": 100,
+      "allocated_bytes": 8192,
+      "nlink": 2,
+      "modified_at": "2024-01-02T03:04:05Z"
+    }
+  ],
+  "issues": {
+    "total": 1,
+    "by_class": {
+      "operation_not_permitted": 1
+    },
+    "items": [
+      {
+        "path": "/data/secret",
+        "op": "readdir",
+        "class": "operation_not_permitted",
+        "message": "open: operation not permitted"
+      }
+    ]
+  }
+}
