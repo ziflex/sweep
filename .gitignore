@@ -1,0 +1,17 @@
+# Build output
+/sweep
+/bin/
+/dist/
+*.test
+*.out
+*.prof
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local scratch
+/tmp/
+.env
