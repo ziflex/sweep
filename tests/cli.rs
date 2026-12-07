@@ -171,6 +171,48 @@ fn scan_text_sizes_and_unicode() {
     }
 }
 
+/// `sweep explore` needs a terminal; without one it fails before scanning,
+/// explains what to use instead and writes nothing to stdout.
+#[test]
+fn explore_without_a_terminal_fails_cleanly() {
+    let mut e = Env::new();
+    for args in [
+        &["explore"][..],
+        &["explore", "~/proj"],
+        &["explore", "--workers", "2"],
+    ] {
+        assert_eq!(e.run(args), 1, "{args:?}");
+        assert!(e.out.is_empty(), "{args:?}: stdout {:?}", e.out);
+        assert!(e.err.contains(cli::EXPLORE_NEEDS_TERMINAL), "{}", e.err);
+        assert!(!e.err.contains('\x1b'));
+    }
+    assert!(e.fs.opened().is_empty(), "nothing was scanned");
+}
+
+#[test]
+fn explore_validates_options_first() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&["explore", "--follow-symlinks"]), 2);
+    assert!(e.err.contains("never followed"), "{}", e.err);
+    assert_eq!(e.run(&["explore", "--workers", "-1"]), 2);
+    assert_eq!(e.run(&["explore", "--sort", "bogus"]), 2);
+    assert_eq!(e.run(&["explore", "--min-size", "lots"]), 2);
+    assert_eq!(e.run(&["explore", "--exclude", "["]), 2);
+    assert!(e.out.is_empty());
+}
+
+/// Without a terminal, bare `sweep` prints the report (and any report
+/// option is honoured), never escape sequences.
+#[test]
+fn bare_sweep_without_a_terminal_prints_the_report() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&[]), 0, "{}", e.err);
+    assert!(e.out.contains("macOS caches"), "{}", e.out);
+    assert!(!e.out.contains('\x1b'));
+    assert_eq!(e.run(&["--json"]), 0);
+    let _ = e.json();
+}
+
 #[test]
 fn default_targets() {
     let mut e = Env::new();

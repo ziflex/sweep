@@ -1,0 +1,12 @@
+ sweep  1  2    allocated · sort path ↑
+┌ Help · Esc closes · ↑↓ scroll ───────┐
+│ ↑/k ↓/j            move              │
+│ PgUp PgDn ^U ^D    page              │
+│ Home/g End/G       first / last      │
+│ Enter → l          open directory ·  │
+│go to an entry's location · details of│
+│a file                                │
+│ ← h Backspace      parent directory  │
+│(from a top-level location: overview) │
+└──────────────────────────────────────┘
+ ↑↓ scroll · Esc close

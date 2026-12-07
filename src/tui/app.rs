@@ -1798,3 +1798,241 @@ pub fn sort_keys() -> [SortKey; 5] {
         SortKey::Kind,
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    //! Pure state-machine tests: results are fed as driver events, effects
+    //! are inspected instead of executed (no threads besides the scan that
+    //! builds the fixture).
+    use super::*;
+    use crate::scanner::{Engine, Exclude, ScanOptions};
+    use crate::testkit::MemFs;
+
+    fn result() -> Arc<ScanResult> {
+        let fs = MemFs::new();
+        fs.mkdir_all("/r/d")
+            .file("/r/d/big", 5_000_000, 5_001_216)
+            .file("/r/small", 10, 4096)
+            .file("/r/.dot", 10, 4096);
+        let e = Arc::new(Engine::new(fs, 1));
+        Arc::new(
+            e.spawn_scan(ScanOptions::new(vec!["/r".into()]))
+                .join()
+                .unwrap(),
+        )
+    }
+
+    fn app() -> App {
+        let cfg = Config {
+            request: ScanRequest {
+                scope: Scope::Paths(vec!["/r".into()]),
+                exclude: Exclude::default(),
+                exclude_raw: Vec::new(),
+                cross_devices: false,
+                probe: false,
+            },
+            measure: Measure::Allocated,
+            min_size: 0,
+            home: "/home/u".into(),
+            now: UNIX_EPOCH,
+            color: false,
+        };
+        let mut a = App::new(cfg, Instant::now());
+        a.update(Msg::Resize(100, 30), Instant::now());
+        a.start();
+        let effects = a.take_effects();
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Start { generation: 1, .. }]
+        ));
+        a.update(
+            Msg::Driver(DriverEvent::Finished {
+                generation: 1,
+                result: result(),
+                labels: Arc::new(Vec::new()),
+            }),
+            Instant::now(),
+        );
+        a.take_effects();
+        a
+    }
+
+    fn key(a: &mut App, c: KeyCode) {
+        a.update(
+            Msg::Key(KeyEvent::new(c, KeyModifiers::NONE)),
+            Instant::now(),
+        );
+    }
+
+    fn names(a: &App) -> Vec<String> {
+        let r = a.result().unwrap().clone();
+        a.explorer
+            .listing
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|id| r.node(*id).name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn first_result_opens_the_single_directory() {
+        let a = app();
+        assert_eq!(a.phase, Phase::Browsing);
+        assert_eq!(a.view, View::Explorer);
+        assert_eq!(names(&a), ["d", ".dot", "small"]);
+    }
+
+    #[test]
+    fn filter_form_captures_text_and_never_changes_totals() {
+        let mut a = app();
+        let total = *a.result().unwrap().totals();
+        key(&mut a, KeyCode::Char('f'));
+        for c in "1MBq".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        // "1MBq" does not parse: error shown, last valid value kept, no quit.
+        assert!(a.exit.is_none());
+        assert!(matches!(&a.mode, Mode::Filter { error: Some(_), .. }));
+        key(&mut a, KeyCode::Backspace);
+        assert!(matches!(&a.mode, Mode::Filter { error: None, .. }));
+        assert_eq!(a.filter.min_size, 1_000_000);
+        assert_eq!(names(&a), ["d"]);
+        // Type field: dirs → files.
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Char(' '));
+        key(&mut a, KeyCode::Char(' '));
+        assert_eq!(a.filter.kind, TypeFilter::Files);
+        assert!(names(&a).is_empty());
+        let hidden = a.explorer.listing.as_ref().unwrap().hidden;
+        assert_eq!(hidden, 3);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.mode, Mode::Normal);
+        key(&mut a, KeyCode::Char('c'));
+        assert_eq!(names(&a).len(), 3);
+        assert_eq!(*a.result().unwrap().totals(), total);
+    }
+
+    #[test]
+    fn hide_dotfiles_and_measure_cycle() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('f'));
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(names(&a), ["d", "small"]);
+        for want in [Measure::Logical, Measure::Unique, Measure::Allocated] {
+            key(&mut a, KeyCode::Char('m'));
+            assert_eq!(a.measure, want);
+        }
+    }
+
+    #[test]
+    fn details_are_a_modal_on_narrow_terminals_and_a_panel_on_wide_ones() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('i'));
+        assert_eq!(a.mode, Mode::Details);
+        key(&mut a, KeyCode::Char('j')); // does not move the list underneath
+        assert_eq!(a.mode, Mode::Details);
+        a.update(Msg::Resize(140, 40), Instant::now());
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.details, "widening turns the modal into the panel");
+        key(&mut a, KeyCode::Esc);
+        assert!(!a.details);
+    }
+
+    #[test]
+    fn help_and_confirm_modals_swallow_commands() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('?'));
+        key(&mut a, KeyCode::Char('r'));
+        key(&mut a, KeyCode::Char('m'));
+        assert!(a.take_effects().is_empty(), "no rescan from help");
+        assert_eq!(a.measure, Measure::Allocated);
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Char(' '));
+        key(&mut a, KeyCode::Char('r'));
+        assert!(matches!(a.mode, Mode::Confirm(Confirm::Rescan(_))));
+        key(&mut a, KeyCode::Char('q'));
+        assert!(a.exit.is_none(), "q answers the confirmation");
+        assert!(
+            a.take_effects()
+                .iter()
+                .all(|e| !matches!(e, Effect::Start { .. }))
+        );
+    }
+
+    #[test]
+    fn stale_answers_and_events_are_ignored() {
+        let mut a = app();
+        key(&mut a, KeyCode::Char('r'));
+        assert_eq!(a.generation, 2);
+        a.update(
+            Msg::Driver(DriverEvent::Failed {
+                generation: 1,
+                message: "old".into(),
+                interrupted: false,
+            }),
+            Instant::now(),
+        );
+        assert!(a.phase.scanning());
+        a.update(
+            Msg::Driver(DriverEvent::Failed {
+                generation: 2,
+                message: "boom".into(),
+                interrupted: false,
+            }),
+            Instant::now(),
+        );
+        assert_eq!(a.phase, Phase::Browsing, "the previous result stays");
+        assert!(a.message.as_deref().unwrap_or("").contains("boom"));
+    }
+
+    #[test]
+    fn failure_without_a_result_is_a_failed_phase() {
+        let mut a = App::new(app_config(), Instant::now());
+        a.start();
+        a.update(
+            Msg::Driver(DriverEvent::Failed {
+                generation: 1,
+                message: "discovery interrupted".into(),
+                interrupted: true,
+            }),
+            Instant::now(),
+        );
+        assert!(matches!(&a.phase, Phase::Failed(m) if m.contains("press r")));
+        key(&mut a, KeyCode::Char('r'));
+        assert_eq!(a.generation, 2);
+    }
+
+    fn app_config() -> Config {
+        Config {
+            request: ScanRequest {
+                scope: Scope::Defaults,
+                exclude: Exclude::default(),
+                exclude_raw: Vec::new(),
+                cross_devices: false,
+                probe: false,
+            },
+            measure: Measure::Logical,
+            min_size: 0,
+            home: "/home/u".into(),
+            now: UNIX_EPOCH,
+            color: true,
+        }
+    }
+
+    #[test]
+    fn size_tokens_in_search_input() {
+        assert_eq!(split_size_token("foo").unwrap(), ("foo".into(), 0));
+        assert_eq!(
+            split_size_token("node_modules >100MB").unwrap(),
+            ("node_modules".into(), 100_000_000)
+        );
+        assert_eq!(split_size_token(">1GiB").unwrap(), (String::new(), 1 << 30));
+        assert!(split_size_token("x >lots").is_err());
+        assert_eq!(split_size_token("a > b").unwrap().1, 0, "bare > is text");
+    }
+}

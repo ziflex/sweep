@@ -886,3 +886,41 @@ fn run_version<P: Provider>(d: &mut Deps<'_, P>) -> Res {
     ));
     writeln!(d.stdout, "{s}").map_err(|e| Fail::Exit(EXIT_ERROR, e.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requested(args: &[&str]) -> bool {
+        let argv = std::iter::once("sweep").chain(args.iter().copied());
+        let m = Cli::command()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        let cli = Cli::from_arg_matches(&m).unwrap();
+        assert!(cli.cmd.is_none());
+        report_requested(&cli.scan, &m)
+    }
+
+    /// Bare `sweep` on a terminal opens the explorer unless an option that
+    /// only makes sense for the printed report was given.
+    #[test]
+    fn report_only_options_select_the_report() {
+        for args in [
+            &[][..],
+            &["--exclude", "x"],
+            &["--workers", "2"],
+            &["--probe"],
+        ] {
+            assert!(!requested(args), "{args:?} keeps the explorer");
+        }
+        for args in [
+            &["--json"][..],
+            &["--depth", "2"],
+            &["--no-progress"],
+            &["--timings"],
+            &["--top", "10"],
+        ] {
+            assert!(requested(args), "{args:?} selects the report");
+        }
+    }
+}

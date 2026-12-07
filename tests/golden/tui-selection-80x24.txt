@@ -1,0 +1,24 @@
+ sweep  1  2  3  Selection  5                           allocated · sort path ↑
+ Selected entries: candidates only, nothing on disk is changed
+ 1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · …
+ Unique within the selection 420.0 MB · shared with paths outside it 300.0 MB (…
+         Size      % Type  Path
+*    420.0 MB  58.3% dir   /r/cache/
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ● 1 selected · 420.0 MB allocated
+ Enter go to · Space/- remove · U clear all · i details · ? help

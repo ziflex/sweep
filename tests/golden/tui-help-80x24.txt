@@ -1,0 +1,24 @@
+ sweep  1  2  3  Selection  5                           allocated · sort path ↑
+┌ Help · Esc closes · ↑↓ scroll ───────────────────────────────────────────────┐
+│ ↑/k ↓/j            move                                                      │
+│ PgUp PgDn ^U ^D    page                                                      │
+│ Home/g End/G       first / last                                              │
+│ Enter → l          open directory · go to an entry's location · details of a │
+│file                                                                          │
+│ ← h Backspace      parent directory (from a top-level location: overview)    │
+│ [ ]                previous / next requested location                        │
+│ Tab Shift+Tab 1-5  views: overview, explorer, largest files, selection,      │
+│search                                                                        │
+│ m                  measure: allocated → logical → unique                     │
+│ s / S              sort key (size, name, modified, entries, type) / reverse  │
+│ /                  filter the current list by name (live)                    │
+│ f / c              filter form (min size, type, dotfiles, incomplete) / clear│
+│filters                                                                       │
+│ F                  search the whole scan (^T type, ^N name/path, >100MB      │
+│minimum size)                                                                 │
+│ t                  largest files: size threshold                             │
+│ Space              select / unselect (any list); - removes in the selection  │
+│view                                                                          │
+│ U                  clear the selection (asks first)                          │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ scroll · Esc close

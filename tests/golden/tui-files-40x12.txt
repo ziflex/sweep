@@ -1,0 +1,12 @@
+ sweep  1  2    allocated · sort size ↓
+ Regular files ≥ 100.0 MB (allocated) ·…
+         Size Path
+     300.0 MB /r/apps/big.bin
++    300.0 MB /r/cache/hl (link)
++    120.0 MB /r/cache/data
+
+
+
+
+ ● 1 selected · 420.0 MB allocated
+ ↑↓ move · Enter go to · Space select ·…

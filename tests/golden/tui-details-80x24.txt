@@ -1,0 +1,24 @@
+ sweep  1  Explorer  3  4  5                            allocated · sort size ↓
+ /┌ Details · Esc closes ────────────────────────────────────────────────────┐
+  │Path           /r/apps                                                    │
+* │Type           dir                                                        │
+  │State          scanned                                                    │
+  │Allocated      300.0 MB                                                   │
+  │Logical        300.0 MB                                                   │
+  │Unique (scan)  300.0 MB                                                   │
+  │Contains       2 files                                                    │
+  │Complete       yes                                                        │
+  │Own allocation 0 B                                                        │
+  │Device         1                                                          │
+  │Inode          3                                                          │
+  │Mode           755                                                        │
+  │Modified       2024-01-02T03:04:05Z (3d ago)                              │
+  │Accessed       2024-01-02T03:04:05Z (3d ago)                              │
+  │Changed        2024-01-02T03:04:05Z (3d ago)                              │
+  │Created        2024-01-02T03:04:05Z (3d ago)                              │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+  │                                                                          │
+ ●└──────────────────────────────────────────────────────────────────────────┘
+ Esc close
