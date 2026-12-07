@@ -185,6 +185,16 @@ The in-memory engine processes 1–1.75M entries/s and finalization 34M
 entries/s, far above the 0.3–0.56M entries/s the kernel delivers: on a warm
 cache, syscalls remain the bottleneck.
 
+## Interactive explorer
+
+`benches/tui.rs` measures the explorer on synthetic results of 100k, 500k and
+1M entries and on a directory with 100,000 children. At 1M entries, moving
+the cursor and drawing a full 200×60 frame takes 0.56 ms, entering a
+directory 2.5 µs and opening the 100k-child directory 2.3 ms. Whole-scan
+queries run off the UI thread (global name search 7.9 ms, selection-local
+unique over everything 100 ms). Idle CPU in a pseudoterminal is 0.000 s over
+10 s. Full tables and method: [tui.md](tui.md#performance).
+
 ## Re-run after the correctness hardening (task 1R.a)
 
 Base `7c2e006` against the hardened head, same machine and session, warm

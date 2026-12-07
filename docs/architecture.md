@@ -1,7 +1,7 @@
 # Architecture
 
 `sweep` measures where storage goes. This release is **strictly read-only**: it
-scans, accounts and reports. Deciding what may be removed, and removing it, are
+scans, accounts, reports and lets the user explore the result interactively. Deciding what may be removed, and removing it, are
 separate future components that will consume the data described here.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
@@ -15,7 +15,8 @@ One Cargo package: a library with a thin binary.
 
 ```
 src/main.rs                 signals, real dependencies, exit status (no logic)
-src/cli/                    clap commands; scan -> build report -> render; progress line
+src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer
+src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
 src/storage/                arena builder, immutable ScanResult, aggregation  (no OS code)
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
@@ -27,9 +28,11 @@ src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
 ```
 
-Dependency direction: `cli → report → storage ← scanner → platform ← darwin`;
-`targets` stands alone. `storage`, `report`, `scanner` and `platform/mod.rs`
-contain no operating-system calls and are tested against `testkit::MemFs`.
+Dependency direction: `cli → report → storage ← scanner → platform ← darwin`,
+`cli → tui → report/storage/scanner/targets`; `targets` stands alone.
+`storage`, `report`, `scanner`, `tui` and `platform/mod.rs` contain no
+operating-system calls and are tested against `testkit::MemFs` (the explorer
+through `tui::Harness` on ratatui's `TestBackend`).
 
 | Component | Responsibility | Must not |
 |---|---|---|
@@ -39,6 +42,7 @@ contain no operating-system calls and are tested against `testkit::MemFs`.
 | `storage` | Hold the tree, aggregate it, answer queries | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
 | `report` | Turn a `ScanResult` into a view model and render it | scan, or truncate the scan |
+| `tui` | Explore one `ScanResult` at a time: navigation, sorting, filters, search, selection accounting, rescans by generation | compute sizes other than from `stats()`; do I/O while rendering; modify anything |
 | `cli` | Parse flags, run the pipeline, map outcomes to exit codes | contain accounting logic |
 
 ## Ownership and lifecycle
@@ -268,6 +272,24 @@ symlinks, FIFOs, NFD names, > one buffer of entries) and on `/usr`,
 safe, bounds-checked Rust in `platform::attrbuf`, tested on synthetic and
 truncated buffers on every platform (and under Miri in CI).
 
+### Explorer session (`tui`)
+
+```
+main thread: crossbeam select! over ──┬─ input thread (crossterm poll/read, bounded 64)
+  App::update → effects → draw        ├─ driver thread: owns Arc<Engine>; generations:
+  (blocks when idle; 250 ms tick      │    discovery (run_blocking) → spawn_scan → volumes
+   only while a scan runs)            │    events bounded 16, progress bounded 1 latest-wins
+                                      ├─ query thread: search / largest files /
+                                      │    selection-local unique (cancellable, latest-wins)
+                                      └─ process signal token (ctrlc handler)
+```
+
+`tui::app::App` is a pure state machine (messages in, effects out). Every
+driver event carries a generation; events of replaced generations are
+ignored. The engine and its pool live for the whole session, so rescans reuse
+the same bounded workers. Rendering reads precomputed rows only. Details:
+[tui.md](tui.md).
+
 ## Storage model
 
 An index-based arena (the Go prototype measured 340–410 B per entry with
@@ -357,18 +379,24 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
 | JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
-| Signals | `ctrlc` (SIGINT/SIGTERM) | first cancels, second exits 130 |
+| Signals | `ctrlc` (SIGINT/SIGTERM/SIGHUP) | first cancels, second exits 130 (restoring the terminal first when the explorer is active) |
+| Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). crossterm's `events` feature adds `mio` and `signal-hook` for SIGWINCH only, which does not conflict with `ctrlc` |
+| Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |
+| Licences | `deny.toml` additionally allows `Zlib` | required by `foldhash`, pulled in through `hashbrown` by ratatui's layout solver (`kasuari`) and cache (`lru`); permissive, OSI-approved |
+| Pseudoterminal tests | `rustix` dev-features `pty`, `termios` | safe API; no new crate |
 | Errors | `thiserror` | |
 | In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
-| Not adopted | `tracing` (no consumer before the TUI), `loom` (the shared protocol is channels plus one atomic flag; every state transition happens on the coordinator thread — nothing custom to model) | revisit with the TUI |
+| Not adopted | `tracing` (the explorer reports through its own state; no log consumer), `loom` (the shared protocols are channels plus atomic flags; scan state transitions happen on the coordinator thread and explorer state on the UI thread — nothing custom to model) | |
 | Read-only guard | clippy `disallowed-methods` (every mutating `std::fs`, `rustix::fs`, `libc` call) denied for all code; fixture-creating tests/examples opt out explicitly at file level | replaces Go's `internal/guard` |
 
 ## How future components consume the data
 
-* **TUI.** Keep an `Engine` and run `Engine::spawn_scan`, which returns a
-  `ScanHandle` (`cancel`, latest-wins `progress` channel, `join`). Navigate the
-  immutable `ScanResult` with `node`, `children`, `stats`, `path`; sorting and
-  filtering belong in the view, exactly as `report::build_scan` does it.
+* **Explorer (implemented, `tui`).** Keeps one `Engine` per session and runs
+  `Engine::spawn_scan` per generation; navigates the immutable `ScanResult`
+  with `node`, `children`, `child`, `stats`, `path_bytes`; sorting and
+  filtering live in `tui::listing`, exactly as `report::build_scan` keeps
+  them out of storage. Its selection is the input a future cleanup planner
+  would consume (after revalidating against the live filesystem).
 * **Classification** is a pure function over node metadata plus the `targets`
   registry; it produces labels and leaves storage unchanged.
 * **Cleanup planning** consumes `unique` vs `allocated` (deleting one hard link

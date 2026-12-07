@@ -15,9 +15,10 @@ merge or delete it from here.
 
 ## Architectural principles (do not violate)
 
-1. **Single source of truth.** CLI reports and any future TUI consume the same
-   immutable `storage::ScanResult`. Never compute sizes in the presentation
-   layer.
+1. **Single source of truth.** CLI reports and the explorer (`tui`) consume
+   the same immutable `storage::ScanResult`. Never compute sizes in the
+   presentation layer; the explorer's views only read precomputed rows and
+   never perform filesystem I/O, start threads or sort while rendering.
 2. **Scan once, explore many times.** Exploration works on the in-memory arena;
    depth/top/min-size are *presentation* options and must never truncate a scan.
 3. **Read-only.** Nothing in this repository may create, modify, move or delete
@@ -82,7 +83,9 @@ layers. New dependencies need a reason recorded in architecture.md and must pass
 ## Layout
 
 See the table in docs/architecture.md. Rule of thumb: logic goes in
-`scanner`/`storage`/`report`/`targets`; `cli` only wires; `main.rs` is thin.
+`scanner`/`storage`/`report`/`targets`; explorer state and interaction go in
+`tui` (`tui::app` is pure: messages in, effects out); `cli` only wires;
+`main.rs` is thin.
 
 ## Commands
 
@@ -99,7 +102,8 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
 | Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf` |
-| Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` (review the diff!) |
+| Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
+| Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
 
 ## Verification requirements before a change is done
 
@@ -109,6 +113,11 @@ The toolchain is pinned in `rust-toolchain.toml`.
   creates its own fixtures (the only exceptions are the `#[ignore]` qualification
   tests that read system directories).
 * Concurrency tests use gates/barriers in `MemFs`, not sleeps.
+* Explorer behaviour is tested without a terminal through `tui::Harness`
+  (real runtime, `Engine<MemFs>`, ratatui `TestBackend`); never set
+  `Deps::interactive` in in-process tests (it would put the developer's
+  terminal into raw mode). Terminal handling is tested on a pseudoterminal
+  in `tests/tui_pty.rs`.
 * Anything touching traversal, aggregation or cancellation adds a regression
   test in `tests/scanner.rs` and keeps the worker-count determinism test green.
 * Changes to the JSON output follow the versioning rules in

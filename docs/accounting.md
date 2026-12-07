@@ -71,6 +71,27 @@ to `unique_bytes` and show `duplicate_link` in `sweep files`.
   counts mean different things per filesystem and metadata backend (APFS
   `st_nlink` is 2 + entries; `ATTR_DIR_LINKCOUNT` is 1) and are not used.
 
+## Selection accounting (explorer)
+
+The explorer's selection ([tui.md](tui.md#selection-contract)) reports:
+
+* **logical / allocated** — sums over the *effective roots* (selected entries
+  with no selected ancestor), so nesting never counts anything twice.
+  Allocated counts each hard link per path, like `du`.
+* **unique within the selection** — the attribution rule above applied to the
+  selection alone: each allocation identity `(dev, ino, birth time)` inside
+  the selected subtrees is counted once; directories and entries without
+  metadata add their own allocation. It is computed by walking the selection,
+  never by summing scan-wide `unique_bytes` (which depend on where the
+  identity's first path lies in the whole scan).
+* **also linked from outside it** — identities that paths elsewhere in the
+  scan share with the selection, and **linked from outside the scan** —
+  identities whose observed `nlink` exceeds the paths the scan saw.
+
+None of these figures is "what removing the selection would free": the
+hard-link figures bound only what the scan could see, and APFS clones,
+snapshots and purgeable space (below) are invisible to a file walk.
+
 ## Concurrent change
 
 A scan is not a snapshot. **(Rust)** guarantees while the tree changes:
