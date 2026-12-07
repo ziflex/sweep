@@ -173,3 +173,28 @@ fn not_scanned_directories_are_incomplete() {
     assert_eq!(r.totals().not_scanned, 1);
     assert!(!r.totals().complete());
 }
+
+#[test]
+fn child_lookup_is_exact_bytewise() {
+    let mut b = ScanBuilder::new();
+    let root = b
+        .add_tree(b"/r", &meta(Kind::Dir, 1, 0), State::Scanned)
+        .unwrap();
+    let f = meta(Kind::File, 2, 0);
+    let names: Vec<Vec<u8>> = (0..37u8).map(|i| vec![b'a' + i % 26, b'0' + i / 26]).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    b.add_children(root, sorted.iter().map(|n| child(n, &f, State::Scanned)))
+        .unwrap();
+    let leaf = NodeId(1);
+    let r = b.finish(Vec::new(), ScanInfo::default());
+    let n = r.node(root);
+    for name in &names {
+        let id = n.child(name).expect("present");
+        assert_eq!(r.node(id).name_bytes(), &name[..]);
+    }
+    assert_eq!(n.child(b"zz"), None);
+    assert_eq!(n.child(b""), None);
+    assert_eq!(n.child(b"A0"), None, "no case folding");
+    assert_eq!(r.node(leaf).child(b"a0"), None, "no children");
+}

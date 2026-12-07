@@ -507,16 +507,23 @@ impl<'a> Node<'a> {
         self.rec().child_count as usize
     }
 
-    /// Child with exactly this name (binary search; bytewise).
+    /// Child with exactly this name (binary search over the contiguous,
+    /// name-sorted child range; bytewise; no allocation).
     pub fn child(&self, name: &[u8]) -> Option<NodeId> {
         let r = self.rec();
         if r.child_count == 0 {
             return None;
         }
-        let ids: Vec<NodeId> = self.children().collect();
-        ids.binary_search_by(|c| name_of(&self.r.nodes, &self.r.names, *c).cmp(name))
-            .ok()
-            .map(|i| ids[i])
+        let (mut lo, mut hi) = (r.first_child, r.first_child + r.child_count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match name_of(&self.r.nodes, &self.r.names, NodeId(mid)).cmp(name) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(NodeId(mid)),
+            }
+        }
+        None
     }
 
     /// Aggregated statistics of the subtree rooted here (including itself).
