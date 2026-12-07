@@ -44,15 +44,36 @@ merge or delete it from here.
    only there, one operation per block (`multiple_unsafe_ops_per_block`), each
    with a `// SAFETY:` comment (`undocumented_unsafe_blocks`), and listed in the
    unsafe inventory in architecture.md.
-8. **Identity over names.** File and directory identity is `(dev, ino)`, never
-   a path comparison: overlap, duplicates, hard links and "already visited" all
-   use it. Never follow symbolic links.
+8. **Identity over names — three identities, never conflated.** *Directory
+   traversal* identity is `(dev, ino)` (overlap, nested roots, "already
+   visited"). *Namespace-entry* identity is a directory's traversal identity or,
+   for a non-directory, `(parent directory (dev, ino), stored entry name)`
+   (root duplicates, binding of nested file roots: distinct hard links are
+   distinct entries). *Allocation* identity is `(dev, ino, birth time)` and is
+   the only key for `unique_bytes`. Never compare paths or fold names; never
+   follow symbolic links.
 9. **Measurement ≠ policy.** The scanner and the target registry say *what is
    there and how big it is*; they never say *what may be deleted*. No
    "disposable"/"safe" flags in the registry.
-10. **No process execution by default.** Tool probes run only with `--probe`.
+10. **No process execution by default.** Tool probes run only with `--probe`,
+    supervised without helper threads, in their own process group, killed and
+    reaped on exit, timeout, oversized output or cancellation.
 11. **Determinism.** Same filesystem → same output regardless of worker count or
     scheduling. Sort children by name bytes; break ties by path.
+12. **No invented metadata.** A provider never returns `Meta` built from
+    attributes the kernel did not report: missing required bulk attributes are
+    re-examined with `fstatat`, and an entry that cannot be examined is
+    `unreadable` without identity or size (architecture.md, *Bulk attribute
+    contract*).
+13. **Cancellable lifecycle.** Target discovery, existence checks and root
+    resolution run on the engine's pool (`Engine::run_blocking`,
+    `Engine::resolve`), never as synchronous filesystem calls on the CLI
+    thread. A `done`/`Complete` progress snapshot means the immutable result
+    already exists.
+14. **Safe configuration reads.** Configuration files go through
+    `targets::read_config`: regular files only (checked before opening and on
+    the descriptor), non-blocking open, size-limited with rejection rather than
+    truncation, valid UTF-8, never executed.
 
 No async runtime, plugin framework, daemon, database or speculative abstraction
 layers. New dependencies need a reason recorded in architecture.md and must pass

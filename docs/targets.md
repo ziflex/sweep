@@ -53,7 +53,27 @@ paths are cleaned like Go's `filepath.Clean`.
 
 ### Configuration files (read passively, never executed)
 
-Read with a 1 MiB cap; unreadable or malformed files are ignored.
+Each file is read by `targets::read_config`, which never blocks on special
+files and never accepts partial content:
+
+1. `stat` the path, **following symbolic links**: dotfile managers commonly
+   symlink `~/.npmrc` and friends, so a link to a regular file is supported.
+   The final target must be a regular file; FIFOs, sockets, devices and
+   directories are rejected *without being opened*.
+2. `open(O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC)`: even if the path is
+   swapped for a FIFO or a terminal between the two calls, the open returns
+   immediately and cannot acquire a controlling terminal.
+3. `fstat` the descriptor: it must still be a regular file with the
+   `(dev, ino)` seen in step 1 (descriptor-based check against concurrent
+   replacement).
+4. Files larger than **1 MiB** are rejected, not truncated; reading stops at
+   limit + 1 bytes, so a file that grows past the limit while being read is
+   rejected too.
+5. Invalid UTF-8 rejects the whole file.
+
+Any rejection, I/O error or malformed content falls back silently to the
+next source in the resolution order. Diagnostics never include file contents
+or values, and configuration is only parsed, never sourced or executed.
 
 * **Go env file**: `$GOENV` if set (`GOENV=off` disables it), otherwise
   `~/Library/Application Support/go/env` (`os.UserConfigDir()/go/env`, as
@@ -84,8 +104,9 @@ prototype.
 With `--probe`, a query runs only when environment and configuration do not
 already fix the answer, and:
 
-* runs in parallel with the other queries, each limited to **3 s** (killed on
-  timeout), with stdin and stderr closed and stdout capped at 64 KiB;
+* runs in parallel with the other queries, each limited to **3 s**, with stdin
+  and stderr closed; standard output over **64 KiB is rejected** (not
+  truncated) and must be valid UTF-8;
 * runs with working directory `/` (no project `go.mod`/`.npmrc` influence) and
   `GOTOOLCHAIN=local`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ANALYTICS=1`,
   `HOMEBREW_NO_ENV_HINTS=1`, `npm_config_update_notifier=false`,
@@ -93,15 +114,36 @@ already fix the answer, and:
 * must exit successfully and print absolute paths; anything else falls back to
   the default.
 
-These measures reduce but cannot eliminate side effects of third-party tools;
-this is why probing is opt-in. `binary_runs_no_tools_without_probe`
+**Lifecycle guarantees** (enforced and tested in `targets::probe`):
+
+* no helper thread: the calling thread multiplexes the non-blocking output
+  pipe, the deadline and the CLI's cancellation token with `poll(2)` in steps
+  of at most 10 ms, so Ctrl+C during discovery stops probes promptly;
+* each tool leads its own process group; on exit, timeout, oversized output or
+  cancellation the whole group is killed with `SIGKILL`, while the tool is
+  still unreaped so the group id cannot belong to an unrelated process;
+* the tool is always reaped before the call returns;
+* a background descendant that keeps standard output open cannot delay the
+  answer: the tool's exit is detected directly, the group is killed and the
+  pipe is closed.
+
+**Best effort only:** a descendant that leaves the process group (`setsid`,
+daemonising) survives and may keep running; it can no longer hold `sweep`,
+but `sweep` cannot stop it. Whatever a tool writes to disk while running is
+outside `sweep`'s control. The only enforceable guarantee is that **no tool
+runs without `--probe`**; the measures above reduce but cannot eliminate side
+effects of third-party tools, which is why probing is opt-in. `binary_runs_no_tools_without_probe`
 (`tests/cli.rs`) puts logging fake `go`/`npm`/`brew`/`pnpm`/`yarn` executables
 on `PATH` and asserts none runs without `--probe`.
 
 ## Presence
 
 Missing targets are not errors: `sweep targets` shows `missing`, `sweep scan`
-omits them and reports how many were skipped (`targets_not_present`). A target
+omits them and reports how many were skipped (`targets_not_present`).
+Presence is decided by root resolution on the scanner's pool (cancellable,
+never on the CLI thread): every default target is passed to the scanner, and
+the ones that resolve as missing are reported as not present rather than as
+incomplete. If none exists, `sweep scan` reports "nothing to scan". A target
 that exists but cannot be examined (privacy protection) is `inaccessible`,
 which is different from absent, and is still scanned so the report says why.
 

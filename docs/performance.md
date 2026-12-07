@@ -185,6 +185,43 @@ The in-memory engine processes 1–1.75M entries/s and finalization 34M
 entries/s, far above the 0.3–0.56M entries/s the kernel delivers: on a warm
 cache, syscalls remain the bottleneck.
 
+## Re-run after the correctness hardening (task 1R.a)
+
+Base `7c2e006` against the hardened head, same machine and session, warm
+cache, release builds, runs **interleaved** base/head (ABAB) to cancel drift;
+5 runs per case after one warm-up each (overlap and single tree: 15 runs,
+because both binaries show occasional ≈ 0.7 s outliers on this fixture).
+`--depth 0 --no-progress --json`, default workers (8).
+
+| Case | Base wall (s) | Head wall (s) | Base CPU (s) | Head CPU (s) | Base RSS (MB) | Head RSS (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| tree, bulk | 0.573 | 0.570 | 4.50 | 4.47 | 35.8 | 36.4 |
+| tree, fstatat | 0.603 | 0.588 | 4.76 | 4.64 | 36.2 | 36.0 |
+| wide (200k files), bulk | 0.634 | 0.639 | 0.63 | 0.64 | 56.2 | 56.3 |
+| hardlink (2000 × 4), bulk | 0.012 | 0.012 | 0.025 | 0.025 | 9.7 | 9.8 |
+| tree, single root (15 runs) | 0.522 | 0.519 | 4.10 | 4.10 | 36.2 | 36.1 |
+| tree as 4 overlapping roots (15 runs) | 0.520 | 0.526 | 4.11 | 4.15 | 36.5 | 36.1 |
+| `~/Library/Caches` (≈ 550k entries) | 3.700 | 3.639 | 7.97 | 8.01 | 129.1 | 132.7 |
+
+All differences are within the run-to-run spread (CV 1–9%); no regression
+above the 5% investigation threshold remains. (A first 5-run overlap sample
+showed head 0.676 s vs base 0.534 s; both binaries were bimodal with the same
+0.53/0.72 s modes, and 15 interleaved runs settled at +1%.) Expected cost of
+the changes: one bitmask check per bulk entry; nested-root lookups only for
+directories that have nested file roots; one extra progress snapshot per scan.
+
+* **Cancellation** (SIGINT 300 ms into `~/Library/Caches`, 2 workers, 8
+  interleaved pairs, ms): base 1.9, 1.9, 3.4, 12.4, 7.0, 7.1, 4.5, 6.4
+  (median 5.5); head 11.7, 12.3, 4.4, 5.5, 6.1, 2.8, 4.9, 7.1 (median 5.8).
+  Every run exited 130 with a valid partial report.
+* **Bulk vs fstatat** (head): identical entry counts and totals (logical,
+  allocated, unique, files, dirs, symlinks, others, unreadable) on tree,
+  wide, hardlink, `/usr` (165,326 entries), `/Library/Apple` and
+  `~/Library/Caches`.
+* **Finalization** (`cargo bench --bench finalize`, head): `finish` 1.52 ms
+  for 51k entries (34M entries/s, unchanged), so the non-interruptible
+  `Finalizing` phase costs ≈ 30 ms per million entries.
+
 ## Limitations and follow-ups
 
 1. Cold-cache behaviour is not measured (needs root to purge).

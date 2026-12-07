@@ -136,7 +136,7 @@ exclude, e.g. purgeable space).
 | 0 | success (including scans limited by permissions; see `scan.complete`) |
 | 1 | error: explicitly requested path missing, nothing to scan, internal error |
 | 2 | usage error (bad flag, unparsable size, `--follow-symlinks`, ...) |
-| 130 | interrupted; a partial report was still printed |
+| 130 | interrupted: during the scan, a partial report was still printed; during target discovery (before any scan), no document is written and stderr says "interrupted during target discovery" |
 
 ## Differences from the Go prototype
 
@@ -154,6 +154,8 @@ above.
 | `--follow-symlinks` | supported | usage error, exit 2 | Deferred (out of scope). |
 | Hard-link `unique_bytes` | dedupe only for `nlink > 1` at observation | identity-based for all non-directories | Links created during a scan were double counted. |
 | Nested-root matching | by name (exact, then case-folded) | by `(dev, ino)` identity | Name mismatch (NFC/NFD, case) caused double counting. |
+| Hard links requested as separate roots | — | each is a `scanned` root (not `duplicate`); `totals.logical_bytes`/`allocated_bytes` count both, `unique_bytes` once | Namespace-entry vs allocation identity (architecture.md). Changed in 1R.a; no schema change. |
+| Missing default targets | checked before the scan | decided by root resolution during the scan; still reported only as `targets_not_present`, never as incomplete | Existence checks are cancellable. Changed in 1R.a; output unchanged. |
 | `--metadata-backend`, `--timings` | — | hidden diagnostic flags | Benchmarking and qualification. |
 | Usage-error text | Cobra wording | clap wording for parse errors; sweep's own validation messages are kept | Exit code 2 is unchanged. |
 | `sweep version` (text) | `sweep V (commit C, D) go1.x os/arch` | `sweep V (commit C, D) rustc 1.x os/arch` | Toolchain differs. |

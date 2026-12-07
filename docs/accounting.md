@@ -49,6 +49,24 @@ to `unique_bytes` and show `duplicate_link` in `sweep files`.
   `(dev, ino)`. Birth time is part of the key, so they are merged only if the
   birth times are also equal (same nanosecond); the effect is limited to that
   scan and can only *under*-count.
+* **Hard links requested as roots (Rust, 1R.a).** Each requested path is a
+  namespace *entry*; two hard links `a.txt` and `b.txt` passed as roots are
+  two scanned roots, not a root and its `duplicate`. `logical_bytes` and
+  `allocated_bytes` count both entries (they describe what is listed);
+  `unique_bytes` counts the shared allocation once, owned by the first root
+  in path order. Before 1R.a the second link was a `duplicate`, so the totals
+  showed half the logical and allocated bytes the entries actually list.
+  Aliases of *the same* entry (`./a.txt`, a case variant, an NFD spelling)
+  remain `duplicate`. A file root nested in another root binds to its own
+  directory entry, never to a sibling hard link.
+* **Experiment: `realpath` and hard links (APFS, macOS 26).** The entry name
+  stored for a file root comes from `realpath`. With hard links `a.txt` and
+  `b.txt` in one directory, `realpath` of `a.txt`, `b.txt`, `B.TXT` and of
+  NFD spellings returned the directory entry's own stored name of the link
+  that was looked up (`B.TXT` → `b.txt`), never the sibling's. No link-count
+  guard is therefore needed; the result is still accepted only if it has the
+  same identity and the same parent as the requested path (otherwise the
+  requested name is used, a race guard).
 * `nlink` is reported for non-directories only **(Rust)**: directory link
   counts mean different things per filesystem and metadata backend (APFS
   `st_nlink` is 2 + entries; `ATTR_DIR_LINKCOUNT` is 1) and are not used.
@@ -65,6 +83,14 @@ A scan is not a snapshot. **(Rust)** guarantees while the tree changes:
 * A directory renamed to a place the scan reaches again is read once; the
   second sighting is `already_visited` with a `changed` warning.
 * Entries that vanish between listing and examination are warnings.
+* A file renamed while the scan runs may be listed under both its old and new
+  name (in different directories' listings). `logical_bytes` and
+  `allocated_bytes` then include it twice; `unique_bytes` does not (same
+  allocation identity).
+* Metadata is never invented: a bulk entry whose identity or sizes the kernel
+  did not return is re-examined with `fstatat`, and if that fails the entry
+  is `unreadable` with no size and no identity (architecture.md, *Bulk
+  attribute contract*).
 * Directories never reached because of cancellation are `not_scanned`, never
   "empty"; totals are then lower bounds.
 
