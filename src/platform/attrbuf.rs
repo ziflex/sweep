@@ -470,11 +470,17 @@ mod tests {
     use super::synth::{Spec, buffer, encode};
     use super::*;
 
-    fn one(s: &Spec) -> BulkEntry<'static> {
-        let buf: &'static [u8] = Box::leak(encode(s).into_boxed_slice());
+    /// Encodes `s` as a one-entry buffer and hands the parsed entry to `f`
+    /// (the entry borrows the buffer, which lives only for this call).
+    fn with_one<R>(s: &Spec, f: impl FnOnce(&BulkEntry<'_>) -> R) -> R {
+        let buf = encode(s);
         let mut out = Vec::new();
-        parse(buf, 1, &mut out).unwrap();
-        out.pop().unwrap()
+        parse(&buf, 1, &mut out).unwrap();
+        f(&out[0])
+    }
+
+    fn verdict(s: &Spec) -> Verdict {
+        with_one(s, check)
     }
 
     #[test]
@@ -502,10 +508,10 @@ mod tests {
     fn per_entry_error() {
         let mut s = Spec::file(b"x", 1, 1, 1);
         s.errno = 13;
-        let e = one(&s);
-        assert_eq!(e.errno, 13);
-        assert_eq!(e.name, b"x");
-        assert_eq!(check(&e), Verdict::NeedStat);
+        let (errno, name, v) = with_one(&s, |e| (e.errno, e.name.to_vec(), check(e)));
+        assert_eq!(errno, 13);
+        assert_eq!(name, b"x");
+        assert_eq!(v, Verdict::NeedStat);
     }
 
     #[test]
@@ -540,8 +546,7 @@ mod tests {
 
     #[test]
     fn complete_file_is_accepted() {
-        let e = one(&Spec::file(b"f", 99, 4000, 8192));
-        match check(&e) {
+        match verdict(&Spec::file(b"f", 99, 4000, 8192)) {
             Verdict::Complete(m) => assert_eq!((m.ino, m.size, m.allocated), (99, 4000, 8192)),
             v => panic!("{v:?}"),
         }
@@ -555,8 +560,7 @@ mod tests {
         s.total = 0;
         s.times = [(0, 0); 4];
         s.mode = 0;
-        let e = one(&s);
-        match check(&e) {
+        match verdict(&s) {
             Verdict::Complete(m) => {
                 assert_eq!(
                     (m.dev, m.ino, m.size, m.allocated, m.mtime),
@@ -584,12 +588,12 @@ mod tests {
         for (what, f) in cases {
             let mut s = base.clone();
             f(&mut s);
-            assert_eq!(check(&one(&s)), Verdict::NeedStat, "missing {what}");
+            assert_eq!(verdict(&s), Verdict::NeedStat, "missing {what}");
         }
         // Total size alone is an acceptable logical size.
         let mut s = base;
         s.file &= !ATTR_FILE_DATALENGTH;
-        assert!(matches!(check(&one(&s)), Verdict::Complete(m) if m.size == 5000));
+        assert!(matches!(verdict(&s), Verdict::Complete(m) if m.size == 5000));
     }
 
     #[test]
@@ -601,7 +605,7 @@ mod tests {
             | ATTR_CMN_ACCTIME
             | ATTR_CMN_ACCESSMASK);
         s.file &= !ATTR_FILE_LINKCOUNT;
-        match check(&one(&s)) {
+        match verdict(&s) {
             Verdict::Complete(m) => {
                 assert_eq!(
                     (m.btime, m.mtime, m.ctime, m.atime, m.nlink),
@@ -618,16 +622,16 @@ mod tests {
         let mut d = Spec::dir(b"d", 5);
         d.mount = DIR_MNTSTATUS_MNTPOINT;
         assert_eq!(
-            check(&one(&d)),
+            verdict(&d),
             Verdict::Dir {
                 mount_point: Some(true)
             }
         );
         d.dir &= !ATTR_DIR_MOUNTSTATUS;
-        assert_eq!(check(&one(&d)), Verdict::Dir { mount_point: None });
+        assert_eq!(verdict(&d), Verdict::Dir { mount_point: None });
         // Directories never need their identity from the buffer.
         d.cmn &= !(ATTR_CMN_FILEID | ATTR_CMN_DEVID);
-        assert_eq!(check(&one(&d)), Verdict::Dir { mount_point: None });
+        assert_eq!(verdict(&d), Verdict::Dir { mount_point: None });
     }
 
     /// Several entries without identity never share a default identity.
