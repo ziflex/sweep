@@ -364,6 +364,12 @@ impl Listing {
         self.entries.len()
     }
 
+    /// Removes every entry, keeping the allocations.
+    pub fn clear(&mut self) {
+        self.names.clear();
+        self.entries.clear();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

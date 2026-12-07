@@ -258,13 +258,13 @@ impl Provider for Darwin {
         if got != expect {
             return Err(FsError::identity_changed());
         }
+        let mounts = self.mounts.by_parent.get(path).cloned().unwrap_or_default();
         match self.backend {
             Backend::Fstatat => {
                 let dir = Dir::new(fd).map_err(|e| FsError::os(SysOp::Readdir, errno_of(e)))?;
-                let mounts = self.mounts.by_parent.get(path).cloned().unwrap_or_default();
                 Ok(DarwinDir::Fstatat(FstatatDir { dir, mounts }))
             }
-            Backend::Bulk => Ok(DarwinDir::Bulk(bulk::BulkDir::new(fd))),
+            Backend::Bulk => Ok(DarwinDir::Bulk(bulk::BulkDir::new(fd, mounts))),
         }
     }
 }
@@ -293,7 +293,11 @@ pub struct FstatatDir {
     mounts: Vec<OsString>,
 }
 
-fn read_fstatat(d: &mut FstatatDir, out: &mut Listing, max: usize) -> Result<bool, FsError> {
+pub(crate) fn read_fstatat(
+    d: &mut FstatatDir,
+    out: &mut Listing,
+    max: usize,
+) -> Result<bool, FsError> {
     let FstatatDir { dir, mounts } = d;
     let mut n = 0;
     while n < max {

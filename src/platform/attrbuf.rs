@@ -61,6 +61,52 @@ pub const REQ_DIR: u32 =
 pub const REQ_FILE: u32 =
     ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH;
 
+/// What the scanner may do with one parsed entry (the attribute contract,
+/// docs/architecture.md *Bulk attributes*).
+///
+/// | Group | Attributes | Required for |
+/// |---|---|---|
+/// | traversal | `NAME` (else the buffer is malformed), `OBJTYPE`; `DIR_MOUNTSTATUS` for directories (else the mount table decides) | all entries |
+/// | identity | `DEVID`, `FILEID` | non-directories |
+/// | accounting | `FILE_ALLOCSIZE` and `FILE_DATALENGTH` or `FILE_TOTALSIZE` | non-directories |
+/// | descriptive | times, `ACCESSMASK`, link count | optional (0 = not reported) |
+///
+/// Directories are always re-examined with `fstatat` (see `darwin::bulk`),
+/// so their identity and sizes are never taken from the bulk buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// A non-directory with every required attribute; zero values whose bit
+    /// was returned are genuine zeros.
+    Complete(Meta),
+    /// A directory. `mount_point` is `None` when the kernel did not report
+    /// the mount status.
+    Dir { mount_point: Option<bool> },
+    /// A per-entry error or a missing required attribute: the entry must be
+    /// re-examined (`fstatat`) and must not be used as it is.
+    NeedStat,
+}
+
+/// Applies the attribute contract to one parsed entry.
+pub fn check(e: &BulkEntry<'_>) -> Verdict {
+    let [cmn, _, dir, file, _] = e.returned;
+    if e.errno != 0 || cmn & ATTR_CMN_OBJTYPE == 0 {
+        return Verdict::NeedStat;
+    }
+    if e.meta.kind == Kind::Dir {
+        return Verdict::Dir {
+            mount_point: (dir & ATTR_DIR_MOUNTSTATUS != 0).then_some(e.meta.mount_point),
+        };
+    }
+    let identity = ATTR_CMN_DEVID | ATTR_CMN_FILEID;
+    if cmn & identity != identity
+        || file & ATTR_FILE_ALLOCSIZE == 0
+        || file & (ATTR_FILE_DATALENGTH | ATTR_FILE_TOTALSIZE) == 0
+    {
+        return Verdict::NeedStat;
+    }
+    Verdict::Complete(e.meta)
+}
+
 /// A malformed buffer (should never happen with a conforming kernel; the
 /// caller reports it as an I/O error instead of trusting the data).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,8 +206,11 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     if cmn & ATTR_CMN_ERROR != 0 {
         errno = c.u32()?;
     }
-    let mut name: &[u8] = &[];
-    if cmn & ATTR_CMN_NAME != 0 {
+    if cmn & ATTR_CMN_NAME == 0 {
+        // An entry that cannot be named cannot be represented or re-examined.
+        return Err(Malformed("entry without a name"));
+    }
+    let name = {
         let at = c.pos;
         let off = c.i32()?;
         let nlen = c.u32()? as usize;
@@ -171,11 +220,11 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
             .get(s..s.checked_add(nlen).ok_or(Malformed("name length"))?)
             .ok_or(Malformed("name past end"))?;
         // The length includes the terminating NUL.
-        name = match raw.iter().position(|&b| b == 0) {
+        match raw.iter().position(|&b| b == 0) {
             Some(i) => &raw[..i],
             None => raw,
-        };
-    }
+        }
+    };
     let mut m = Meta::default();
     let mut objtype = 0;
     if cmn & ATTR_CMN_DEVID != 0 {
@@ -247,82 +296,192 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     })
 }
 
+/// Synthetic `getattrlistbulk` buffers laid out the way the kernel does,
+/// with any subset of attributes (for parser, contract and backend tests).
 #[cfg(test)]
-mod tests {
+pub(crate) mod synth {
     use super::*;
 
-    /// Builds one entry the way the kernel lays it out.
-    fn entry(name: &[u8], objtype: u32, file: bool, errno: Option<u32>) -> Vec<u8> {
-        let mut fixed: Vec<u8> = Vec::new();
-        let mut cmn = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE;
-        cmn |= ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_ACCTIME;
-        cmn |= ATTR_CMN_ACCESSMASK | ATTR_CMN_FILEID;
-        if errno.is_some() {
-            cmn |= ATTR_CMN_ERROR;
-        }
-        let (dir, fil) = if file {
-            (
-                0,
-                ATTR_FILE_LINKCOUNT
+    #[derive(Debug, Clone)]
+    pub struct Spec {
+        pub name: Vec<u8>,
+        /// Returned common attributes (`RETURNED_ATTRS` and `ERROR` are
+        /// handled by the encoder).
+        pub cmn: u32,
+        pub dir: u32,
+        pub file: u32,
+        /// `ATTR_CMN_ERROR`; 0 = none.
+        pub errno: u32,
+        pub dev: i32,
+        pub objtype: u32,
+        pub times: [(i64, i64); 4],
+        pub mode: u32,
+        pub ino: u64,
+        pub nlink: u32,
+        pub mount: u32,
+        pub total: i64,
+        pub alloc: i64,
+        pub datalen: i64,
+    }
+
+    const ALL_CMN: u32 = ATTR_CMN_NAME
+        | ATTR_CMN_DEVID
+        | ATTR_CMN_OBJTYPE
+        | ATTR_CMN_CRTIME
+        | ATTR_CMN_MODTIME
+        | ATTR_CMN_CHGTIME
+        | ATTR_CMN_ACCTIME
+        | ATTR_CMN_ACCESSMASK
+        | ATTR_CMN_FILEID;
+
+    impl Spec {
+        /// A regular file with every attribute.
+        pub fn file(name: &[u8], ino: u64, datalen: i64, alloc: i64) -> Spec {
+            Spec {
+                name: name.to_vec(),
+                cmn: ALL_CMN,
+                dir: 0,
+                file: ATTR_FILE_LINKCOUNT
                     | ATTR_FILE_TOTALSIZE
                     | ATTR_FILE_ALLOCSIZE
                     | ATTR_FILE_DATALENGTH,
-            )
-        } else {
-            (
-                ATTR_DIR_LINKCOUNT
+                errno: 0,
+                dev: 7,
+                objtype: VREG,
+                times: [(10, 1), (20, 2), (30, 3), (40, 4)],
+                mode: 0o100644,
+                ino,
+                nlink: 3,
+                mount: 0,
+                total: datalen + 1000,
+                alloc,
+                datalen,
+            }
+        }
+
+        /// A directory with every attribute.
+        pub fn dir(name: &[u8], ino: u64) -> Spec {
+            Spec {
+                dir: ATTR_DIR_LINKCOUNT
                     | ATTR_DIR_MOUNTSTATUS
                     | ATTR_DIR_ALLOCSIZE
                     | ATTR_DIR_DATALENGTH,
-                0,
-            )
-        };
-        for g in [cmn, 0, dir, fil, 0] {
-            fixed.extend_from_slice(&g.to_ne_bytes());
+                file: 0,
+                objtype: VDIR,
+                nlink: 2,
+                total: 0,
+                alloc: 0,
+                datalen: 96,
+                ..Spec::file(name, ino, 0, 0)
+            }
         }
-        if let Some(e) = errno {
-            fixed.extend_from_slice(&e.to_ne_bytes());
+    }
+
+    /// Encodes one entry.
+    pub fn encode(s: &Spec) -> Vec<u8> {
+        let mut cmn = s.cmn | ATTR_CMN_RETURNED_ATTRS;
+        if s.errno != 0 {
+            cmn |= ATTR_CMN_ERROR;
         }
-        let name_ref_at = fixed.len() + 4; // +4 for the length prefix
-        fixed.extend_from_slice(&[0; 8]); // placeholder attrreference_t
-        fixed.extend_from_slice(&7i32.to_ne_bytes()); // dev
-        fixed.extend_from_slice(&objtype.to_ne_bytes());
-        for t in [(10i64, 1i64), (20, 2), (30, 3), (40, 4)] {
-            fixed.extend_from_slice(&t.0.to_ne_bytes());
-            fixed.extend_from_slice(&t.1.to_ne_bytes());
+        let mut f: Vec<u8> = Vec::new();
+        for g in [cmn, 0, s.dir, s.file, 0] {
+            f.extend_from_slice(&g.to_ne_bytes());
         }
-        fixed.extend_from_slice(&0o100644u32.to_ne_bytes());
-        fixed.extend_from_slice(&99u64.to_ne_bytes());
-        if file {
-            fixed.extend_from_slice(&3u32.to_ne_bytes());
-            fixed.extend_from_slice(&5000i64.to_ne_bytes()); // total
-            fixed.extend_from_slice(&8192i64.to_ne_bytes()); // alloc
-            fixed.extend_from_slice(&4000i64.to_ne_bytes()); // data length
-        } else {
-            fixed.extend_from_slice(&2u32.to_ne_bytes());
-            fixed.extend_from_slice(&DIR_MNTSTATUS_MNTPOINT.to_ne_bytes());
-            fixed.extend_from_slice(&0i64.to_ne_bytes());
-            fixed.extend_from_slice(&96i64.to_ne_bytes());
+        if s.errno != 0 {
+            f.extend_from_slice(&s.errno.to_ne_bytes());
         }
-        let name_data_at = fixed.len() + 4;
-        let off = (name_data_at - name_ref_at) as i32;
-        let r = name_ref_at - 4;
-        fixed[r..r + 4].copy_from_slice(&off.to_ne_bytes());
-        fixed[r + 4..r + 8].copy_from_slice(&((name.len() + 1) as u32).to_ne_bytes());
-        fixed.extend_from_slice(name);
-        fixed.push(0);
-        while !fixed.len().is_multiple_of(4) {
-            fixed.push(0);
+        let mut name_ref = None;
+        if cmn & ATTR_CMN_NAME != 0 {
+            name_ref = Some(f.len());
+            f.extend_from_slice(&[0; 8]);
         }
-        let mut out = ((fixed.len() + 4) as u32).to_ne_bytes().to_vec();
-        out.extend_from_slice(&fixed);
+        if cmn & ATTR_CMN_DEVID != 0 {
+            f.extend_from_slice(&s.dev.to_ne_bytes());
+        }
+        if cmn & ATTR_CMN_OBJTYPE != 0 {
+            f.extend_from_slice(&s.objtype.to_ne_bytes());
+        }
+        for (bit, t) in [
+            (ATTR_CMN_CRTIME, s.times[0]),
+            (ATTR_CMN_MODTIME, s.times[1]),
+            (ATTR_CMN_CHGTIME, s.times[2]),
+            (ATTR_CMN_ACCTIME, s.times[3]),
+        ] {
+            if cmn & bit != 0 {
+                f.extend_from_slice(&t.0.to_ne_bytes());
+                f.extend_from_slice(&t.1.to_ne_bytes());
+            }
+        }
+        if cmn & ATTR_CMN_ACCESSMASK != 0 {
+            f.extend_from_slice(&s.mode.to_ne_bytes());
+        }
+        if cmn & ATTR_CMN_FILEID != 0 {
+            f.extend_from_slice(&s.ino.to_ne_bytes());
+        }
+        if s.dir & ATTR_DIR_LINKCOUNT != 0 {
+            f.extend_from_slice(&s.nlink.to_ne_bytes());
+        }
+        if s.dir & ATTR_DIR_MOUNTSTATUS != 0 {
+            f.extend_from_slice(&s.mount.to_ne_bytes());
+        }
+        if s.dir & ATTR_DIR_ALLOCSIZE != 0 {
+            f.extend_from_slice(&s.alloc.to_ne_bytes());
+        }
+        if s.dir & ATTR_DIR_DATALENGTH != 0 {
+            f.extend_from_slice(&s.datalen.to_ne_bytes());
+        }
+        if s.file & ATTR_FILE_LINKCOUNT != 0 {
+            f.extend_from_slice(&s.nlink.to_ne_bytes());
+        }
+        if s.file & ATTR_FILE_TOTALSIZE != 0 {
+            f.extend_from_slice(&s.total.to_ne_bytes());
+        }
+        if s.file & ATTR_FILE_ALLOCSIZE != 0 {
+            f.extend_from_slice(&s.alloc.to_ne_bytes());
+        }
+        if s.file & ATTR_FILE_DATALENGTH != 0 {
+            f.extend_from_slice(&s.datalen.to_ne_bytes());
+        }
+        if let Some(r) = name_ref {
+            // Offsets are relative to the reference; +4 for the length
+            // prefix added below cancels out.
+            let off = (f.len() - r) as i32;
+            f[r..r + 4].copy_from_slice(&off.to_ne_bytes());
+            f[r + 4..r + 8].copy_from_slice(&((s.name.len() + 1) as u32).to_ne_bytes());
+            f.extend_from_slice(&s.name);
+            f.push(0);
+        }
+        while !(f.len() + 4).is_multiple_of(4) {
+            f.push(0);
+        }
+        let mut out = ((f.len() + 4) as u32).to_ne_bytes().to_vec();
+        out.extend_from_slice(&f);
         out
+    }
+
+    /// Encodes several entries into one buffer.
+    pub fn buffer(specs: &[Spec]) -> Vec<u8> {
+        specs.iter().flat_map(encode).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::synth::{Spec, buffer, encode};
+    use super::*;
+
+    fn one(s: &Spec) -> BulkEntry<'static> {
+        let buf: &'static [u8] = Box::leak(encode(s).into_boxed_slice());
+        let mut out = Vec::new();
+        parse(buf, 1, &mut out).unwrap();
+        out.pop().unwrap()
     }
 
     #[test]
     fn parses_file_and_directory_entries() {
-        let mut buf = entry(b"f\xffile", VREG, true, None);
-        buf.extend(entry(b"mnt", VDIR, false, None));
+        let mut d = Spec::dir(b"mnt", 5);
+        d.mount = DIR_MNTSTATUS_MNTPOINT;
+        let buf = buffer(&[Spec::file(b"f\xffile", 99, 4000, 8192), d]);
         let mut out = Vec::new();
         parse(&buf, 2, &mut out).unwrap();
         let f = &out[0];
@@ -341,16 +500,17 @@ mod tests {
 
     #[test]
     fn per_entry_error() {
-        let buf = entry(b"x", VREG, true, Some(13));
-        let mut out = Vec::new();
-        parse(&buf, 1, &mut out).unwrap();
-        assert_eq!(out[0].errno, 13);
-        assert_eq!(out[0].name, b"x");
+        let mut s = Spec::file(b"x", 1, 1, 1);
+        s.errno = 13;
+        let e = one(&s);
+        assert_eq!(e.errno, 13);
+        assert_eq!(e.name, b"x");
+        assert_eq!(check(&e), Verdict::NeedStat);
     }
 
     #[test]
     fn rejects_truncated_and_hostile_buffers() {
-        let buf = entry(b"name", VREG, true, None);
+        let buf = encode(&Spec::file(b"name", 99, 4000, 8192));
         let mut out = Vec::new();
         for cut in [0, 3, 10, 30, buf.len() - 1] {
             out.clear();
@@ -369,5 +529,117 @@ mod tests {
         let mut bad = buf;
         bad[24..28].copy_from_slice(&(-1000i32).to_ne_bytes());
         assert!(parse(&bad, 1, &mut Vec::new()).is_err());
+        // An entry without a name cannot be represented.
+        let mut s = Spec::file(b"x", 1, 1, 1);
+        s.cmn &= !ATTR_CMN_NAME;
+        assert_eq!(
+            parse(&encode(&s), 1, &mut Vec::new()),
+            Err(Malformed("entry without a name"))
+        );
+    }
+
+    #[test]
+    fn complete_file_is_accepted() {
+        let e = one(&Spec::file(b"f", 99, 4000, 8192));
+        match check(&e) {
+            Verdict::Complete(m) => assert_eq!((m.ino, m.size, m.allocated), (99, 4000, 8192)),
+            v => panic!("{v:?}"),
+        }
+    }
+
+    /// A legitimate zero is distinguishable from a missing attribute.
+    #[test]
+    fn genuine_zero_values_are_accepted() {
+        let mut s = Spec::file(b"empty", 0, 0, 0);
+        s.dev = 0;
+        s.total = 0;
+        s.times = [(0, 0); 4];
+        s.mode = 0;
+        let e = one(&s);
+        match check(&e) {
+            Verdict::Complete(m) => {
+                assert_eq!(
+                    (m.dev, m.ino, m.size, m.allocated, m.mtime),
+                    (0, 0, 0, 0, 0)
+                )
+            }
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_required_attributes_need_stat() {
+        let base = Spec::file(b"f", 99, 4000, 8192);
+        type Edit = fn(&mut Spec);
+        let cases: [(&str, Edit); 6] = [
+            ("inode", |s| s.cmn &= !ATTR_CMN_FILEID),
+            ("device", |s| s.cmn &= !ATTR_CMN_DEVID),
+            ("kind", |s| s.cmn &= !ATTR_CMN_OBJTYPE),
+            ("allocated", |s| s.file &= !ATTR_FILE_ALLOCSIZE),
+            ("logical", |s| {
+                s.file &= !(ATTR_FILE_DATALENGTH | ATTR_FILE_TOTALSIZE)
+            }),
+            ("all file attributes", |s| s.file = 0),
+        ];
+        for (what, f) in cases {
+            let mut s = base.clone();
+            f(&mut s);
+            assert_eq!(check(&one(&s)), Verdict::NeedStat, "missing {what}");
+        }
+        // Total size alone is an acceptable logical size.
+        let mut s = base;
+        s.file &= !ATTR_FILE_DATALENGTH;
+        assert!(matches!(check(&one(&s)), Verdict::Complete(m) if m.size == 5000));
+    }
+
+    #[test]
+    fn missing_optional_attributes_are_unknown_not_fatal() {
+        let mut s = Spec::file(b"f", 99, 4000, 8192);
+        s.cmn &= !(ATTR_CMN_CRTIME
+            | ATTR_CMN_MODTIME
+            | ATTR_CMN_CHGTIME
+            | ATTR_CMN_ACCTIME
+            | ATTR_CMN_ACCESSMASK);
+        s.file &= !ATTR_FILE_LINKCOUNT;
+        match check(&one(&s)) {
+            Verdict::Complete(m) => {
+                assert_eq!(
+                    (m.btime, m.mtime, m.ctime, m.atime, m.nlink),
+                    (0, 0, 0, 0, 0)
+                );
+                assert_eq!((m.ino, m.size, m.allocated), (99, 4000, 8192));
+            }
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn directory_mount_status_is_optional_but_explicit() {
+        let mut d = Spec::dir(b"d", 5);
+        d.mount = DIR_MNTSTATUS_MNTPOINT;
+        assert_eq!(
+            check(&one(&d)),
+            Verdict::Dir {
+                mount_point: Some(true)
+            }
+        );
+        d.dir &= !ATTR_DIR_MOUNTSTATUS;
+        assert_eq!(check(&one(&d)), Verdict::Dir { mount_point: None });
+        // Directories never need their identity from the buffer.
+        d.cmn &= !(ATTR_CMN_FILEID | ATTR_CMN_DEVID);
+        assert_eq!(check(&one(&d)), Verdict::Dir { mount_point: None });
+    }
+
+    /// Several entries without identity never share a default identity.
+    #[test]
+    fn missing_identities_are_never_defaulted() {
+        let mut a = Spec::file(b"a", 1, 10, 4096);
+        let mut b = Spec::file(b"b", 2, 10, 4096);
+        a.cmn &= !ATTR_CMN_FILEID;
+        b.cmn &= !ATTR_CMN_FILEID;
+        let buf = buffer(&[a, b]);
+        let mut out = Vec::new();
+        parse(&buf, 2, &mut out).unwrap();
+        assert!(out.iter().all(|e| check(e) == Verdict::NeedStat));
     }
 }
