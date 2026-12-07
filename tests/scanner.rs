@@ -863,3 +863,222 @@ fn deep_tree_does_not_overflow() {
     assert_eq!(r.totals().dirs, 3000);
     assert_eq!(r.totals().files, 1);
 }
+
+// ---------------------------------------------- namespace vs allocation identity
+
+/// Status and bound path of every requested root.
+fn root_view(r: &ScanResult) -> Vec<(RootStatus, Option<PathBuf>)> {
+    r.roots()
+        .iter()
+        .map(|x| (x.status, x.node.map(|n| r.node(n).path())))
+        .collect()
+}
+
+fn hard_link_pair() -> MemFs {
+    let fs = MemFs::new();
+    fs.file("/d/a.txt", 8, 4096);
+    fs.link("/d/a.txt", "/d/b.txt");
+    fs
+}
+
+/// Regression (review 1R.a): two hard links are two namespace entries. Both
+/// are represented; their shared allocation is unique once.
+#[test]
+fn requested_hard_links_are_distinct_entries() {
+    for order in [["/d/a.txt", "/d/b.txt"], ["/d/b.txt", "/d/a.txt"]] {
+        let r = run(hard_link_pair(), &order, 2);
+        assert_eq!(
+            root_view(&r),
+            vec![
+                (RootStatus::Scanned, Some(PathBuf::from(order[0]))),
+                (RootStatus::Scanned, Some(PathBuf::from(order[1]))),
+            ],
+            "{}",
+            dump(&r)
+        );
+        assert_eq!(r.trees().len(), 2);
+        let t = r.totals();
+        assert_eq!((t.logical, t.allocated, t.unique), (16, 8192, 4096));
+        // Deterministic owner, independent of request order: first in
+        // preorder over trees sorted by path.
+        assert!(r.node(find(&r, "/d/a.txt")).counted());
+        assert!(!r.node(find(&r, "/d/b.txt")).counted());
+    }
+}
+
+/// Alias spellings of one entry are one entry.
+#[test]
+fn repeated_aliases_of_one_file_are_duplicates() {
+    let fs = MemFs::new().case_insensitive().normalization_insensitive();
+    fs.file("/d/caf\u{e9}.txt", 8, 4096);
+    fs.link("/d/caf\u{e9}.txt", "/d/other.txt");
+    let r = run(
+        fs,
+        &[
+            "/d/caf\u{e9}.txt",
+            "/d/./caf\u{e9}.txt",
+            "/d/CAF\u{e9}.TXT",
+            "/d/cafe\u{301}.txt",
+            "/d/other.txt",
+        ],
+        2,
+    );
+    let st: Vec<_> = r.roots().iter().map(|x| x.status).collect();
+    assert_eq!(
+        st,
+        vec![
+            RootStatus::Scanned,
+            RootStatus::Duplicate,
+            RootStatus::Duplicate,
+            RootStatus::Duplicate,
+            RootStatus::Scanned,
+        ],
+        "{}",
+        dump(&r)
+    );
+    assert_eq!(r.roots()[3].node, r.roots()[0].node);
+    let t = r.totals();
+    assert_eq!((t.logical, t.allocated, t.unique), (16, 8192, 4096));
+}
+
+/// Regression (review 1R.a): a nested file root was bound to *any* listing
+/// entry with its inode — here the sibling hard link `/r/a`.
+#[test]
+fn nested_file_root_binds_to_its_own_entry_not_a_hard_link() {
+    let fs = MemFs::new();
+    fs.file("/r/a", 8, 4096);
+    fs.link("/r/a", "/r/sub/b");
+    let single = run(
+        {
+            let fs = MemFs::new();
+            fs.file("/r/a", 8, 4096);
+            fs.link("/r/a", "/r/sub/b");
+            fs
+        },
+        &["/r"],
+        2,
+    );
+    let r = run(fs, &["/r", "/r/sub/b"], 2);
+    assert_eq!(
+        root_view(&r),
+        vec![
+            (RootStatus::Scanned, Some(PathBuf::from("/r"))),
+            (RootStatus::Covered, Some(PathBuf::from("/r/sub/b"))),
+        ]
+    );
+    assert_eq!(r.totals(), single.totals());
+}
+
+#[test]
+fn several_hard_links_requested_inside_a_scanned_directory() {
+    let make = || {
+        let fs = MemFs::new();
+        fs.file("/r/a", 8, 4096);
+        fs.link("/r/a", "/r/b");
+        fs.link("/r/a", "/r/c");
+        fs
+    };
+    let r = run(make(), &["/r/c", "/r", "/r/a", "/r/b"], 3);
+    assert_eq!(
+        root_view(&r),
+        vec![
+            (RootStatus::Covered, Some(PathBuf::from("/r/c"))),
+            (RootStatus::Scanned, Some(PathBuf::from("/r"))),
+            (RootStatus::Covered, Some(PathBuf::from("/r/a"))),
+            (RootStatus::Covered, Some(PathBuf::from("/r/b"))),
+        ]
+    );
+    assert_eq!(r.trees().len(), 1);
+    assert_eq!(r.totals(), run(make(), &["/r"], 3).totals());
+    let t = r.totals();
+    assert_eq!((t.logical, t.allocated, t.unique), (24, 3 * 4096, 4096));
+}
+
+/// An explicit file root outside a scanned directory that holds another
+/// link to it: two entries, one allocation.
+#[test]
+fn explicit_file_root_and_hard_link_inside_scanned_directory() {
+    let fs = MemFs::new();
+    fs.file("/r/x", 8, 4096);
+    fs.file("/r/y", 1, 4096);
+    fs.link("/r/x", "/other/x2");
+    let r = run(fs, &["/other/x2", "/r"], 2);
+    assert_eq!(
+        root_view(&r),
+        vec![
+            (RootStatus::Scanned, Some(PathBuf::from("/other/x2"))),
+            (RootStatus::Scanned, Some(PathBuf::from("/r"))),
+        ]
+    );
+    let t = r.totals();
+    assert_eq!((t.allocated, t.unique), (3 * 4096, 2 * 4096));
+    assert!(
+        r.node(find(&r, "/other/x2")).counted(),
+        "first in path order"
+    );
+}
+
+/// Directory identity still decides directory roots and traversal: an
+/// explicit root inside an excluded directory gets its own tree, a nested
+/// file root inside it too, and nothing is counted twice.
+#[test]
+fn nested_file_root_inside_excluded_directory_gets_own_tree() {
+    let fs = MemFs::new();
+    fs.file("/r/a", 1, 4096);
+    fs.file("/r/skip/f", 1, 4096);
+    fs.link("/r/skip/f", "/r/skip/g");
+    let engine = Engine::new(fs, 2);
+    let mut o = opts(&["/r", "/r/skip/f", "/r/skip/g"]);
+    o.exclude = Exclude::new(&["/r/skip"]).unwrap();
+    let r = run_with(&engine, &o);
+    assert_eq!(
+        root_view(&r),
+        vec![
+            (RootStatus::Scanned, Some(PathBuf::from("/r"))),
+            (RootStatus::Scanned, Some(PathBuf::from("/r/skip/f"))),
+            (RootStatus::Scanned, Some(PathBuf::from("/r/skip/g"))),
+        ]
+    );
+    assert_eq!(
+        (r.totals().allocated, r.totals().unique),
+        (3 * 4096, 2 * 4096)
+    );
+}
+
+/// A nested file root renamed away before its directory is listed is seeded
+/// as its own tree; the allocation it shares with its new name is not
+/// counted twice in `unique`.
+#[test]
+fn nested_file_root_renamed_during_scan_not_double_counted() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/sub/f", 1, 100_000);
+    let mut gate = fs.gate("/r/sub");
+    let fs2 = fs.clone();
+    let t = std::thread::spawn(move || {
+        Engine::new(fs2, 2)
+            .scan(&opts(&["/r", "/r/sub/f"]), &CancelToken::new(), None)
+            .unwrap()
+    });
+    gate.entered.recv().unwrap();
+    fs.rename("/r/sub/f", "/r/sub/g");
+    gate.release();
+    let r = t.join().unwrap();
+    assert_eq!(r.roots()[1].status, RootStatus::Scanned, "{}", dump(&r));
+    assert_eq!(r.totals().unique, 100_000, "{}", dump(&r));
+}
+
+#[test]
+fn identity_semantics_are_worker_count_independent() {
+    let make = || {
+        let fs = rich_fs();
+        fs.file("/h/a", 8, 4096);
+        fs.link("/h/a", "/h/b");
+        fs.link("/h/a", "/h/sub/c");
+        fs
+    };
+    let roots = ["/h/sub/c", "/h/b", "/h", "/h/a", "/h/./a"];
+    let base = dump(&run(make(), &roots, 1));
+    for w in [2, 3, 8] {
+        assert_eq!(dump(&run(make(), &roots, w)), base, "workers={w}");
+    }
+}

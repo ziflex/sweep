@@ -161,6 +161,30 @@ fn kind_from_dtype(t: rustix::fs::FileType) -> Kind {
     }
 }
 
+/// The stored spelling of the final component of `path`, a non-directory
+/// that is not a symbolic link (case- and normalisation-insensitive APFS
+/// accepts other spellings).
+///
+/// `realpath(3)` returns the stored name of the link that was looked up,
+/// also for a file with several hard links in one directory (experiment in
+/// docs/accounting.md). It follows a final symbolic link, so the answer is
+/// accepted only if it names the same object in the same directory;
+/// otherwise (a concurrent replacement) the caller keeps the requested name.
+fn entry_name(path: &Path, meta: &Meta) -> Option<Vec<u8>> {
+    if matches!(meta.kind, Kind::Dir | Kind::Symlink) {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    if canon.parent() != path.parent() {
+        return None;
+    }
+    let again = lstat(&canon).ok()?;
+    if again.id() != meta.id() || again.kind != meta.kind {
+        return None;
+    }
+    canon.file_name().map(|n| n.as_bytes().to_vec())
+}
+
 /// `lstat(path)`.
 pub fn lstat(path: &Path) -> Result<Meta, FsError> {
     rustix::fs::lstat(path)
@@ -191,9 +215,18 @@ impl Provider for Darwin {
             _ => std::fs::canonicalize(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?,
         };
         let meta = lstat(&resolved)?;
+        let parent = resolved
+            .parent()
+            .and_then(|p| lstat(p).ok())
+            .map(|m| m.id());
+        let name = resolved
+            .file_name()
+            .map(|n| entry_name(&resolved, &meta).unwrap_or_else(|| n.as_bytes().to_vec()));
         Ok(Resolved {
             path: resolved,
             meta,
+            parent,
+            name,
         })
     }
 

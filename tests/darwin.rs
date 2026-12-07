@@ -435,8 +435,17 @@ fn meta_rows(r: &ScanResult) -> Vec<String> {
 }
 
 fn assert_backends_agree(roots: &[&Path]) {
-    let a = meta_rows(&scan_with(Darwin::new(Backend::Fstatat), roots, 4));
-    let b = meta_rows(&scan_with(Darwin::new(Backend::Bulk), roots, 4));
+    let ra = scan_with(Darwin::new(Backend::Fstatat), roots, 4);
+    let rb = scan_with(Darwin::new(Backend::Bulk), roots, 4);
+    // Accounting equivalence: logical, allocated and unique independently.
+    let (ta, tb) = (ra.totals(), rb.totals());
+    assert_eq!(
+        (ta.logical, ta.allocated, ta.unique, ta.files, ta.unreadable),
+        (tb.logical, tb.allocated, tb.unique, tb.files, tb.unreadable),
+        "fstatat vs bulk totals"
+    );
+    let a = meta_rows(&ra);
+    let b = meta_rows(&rb);
     assert_eq!(a.len(), b.len());
     let mut diffs = Vec::new();
     for (x, y) in a.iter().zip(&b) {
@@ -530,5 +539,55 @@ fn mount_points_are_boundaries() {
                 assert!(n.mount_point(), "{backend:?} {}", n.path().display());
             }
         }
+    }
+}
+
+/// Regression (review 1R.a): distinct hard links requested explicitly are
+/// distinct roots on real APFS, including case and normalisation aliases of
+/// one of them; their shared allocation is unique once.
+#[test]
+fn requested_hard_links_on_apfs() {
+    let (_d, root) = tmp();
+    fs::write(root.join("caf\u{e9}.txt"), vec![7u8; 5000]).unwrap();
+    fs::hard_link(root.join("caf\u{e9}.txt"), root.join("b.txt")).unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::hard_link(root.join("b.txt"), root.join("sub/c.txt")).unwrap();
+    let insensitive = root.join("B.TXT").exists();
+    let a = root.join("caf\u{e9}.txt");
+    let a_nfd = root.join("cafe\u{301}.txt");
+    let a_upper = root.join("CAF\u{c9}.TXT");
+    let b = root.join("b.txt");
+    let sub = root.join("sub");
+    let c = root.join("sub/c.txt");
+    for backend in [Backend::Bulk, Backend::Fstatat] {
+        let mut roots: Vec<&Path> = vec![&b, &a, &sub, &c];
+        if insensitive {
+            roots.extend([a_nfd.as_path(), a_upper.as_path()]);
+        }
+        let r = scan_with(Darwin::new(backend), &roots, 4);
+        let st: Vec<RootStatus> = r.roots().iter().map(|x| x.status).collect();
+        let mut want = vec![
+            RootStatus::Scanned,
+            RootStatus::Scanned,
+            RootStatus::Scanned,
+            RootStatus::Covered,
+        ];
+        if insensitive {
+            want.extend([RootStatus::Duplicate, RootStatus::Duplicate]);
+            assert_eq!(r.roots()[4].node, r.roots()[1].node);
+            assert_eq!(r.roots()[5].node, r.roots()[1].node);
+        }
+        assert_eq!(st, want, "{backend:?}");
+        assert_eq!(r.node(r.roots()[3].node.unwrap()).path(), c);
+        let t = r.totals();
+        let dir = r.node(find(&r, &sub));
+        assert_eq!(t.logical, 3 * 5000 + dir.logical());
+        assert_eq!(
+            t.allocated - dir.allocated(),
+            3 * (t.unique - dir.allocated())
+        );
+        // Top-level file roots are not children of any directory, so only
+        // `sub/c.txt` counts as a file (pre-existing totals semantics).
+        assert_eq!(t.files, 1);
     }
 }

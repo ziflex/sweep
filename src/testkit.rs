@@ -169,9 +169,14 @@ impl MemFs {
     }
 
     fn lookup(&self, nodes: &[MNode], dir: usize, name: &[u8]) -> Option<usize> {
+        self.lookup_entry(nodes, dir, name).map(|(i, _)| i)
+    }
+
+    /// Like [`MemFs::lookup`], also returning the stored (canonical) name.
+    fn lookup_entry(&self, nodes: &[MNode], dir: usize, name: &[u8]) -> Option<(usize, Vec<u8>)> {
         let d = &nodes[dir];
         if let Some(&i) = d.children.get(name) {
-            return Some(i);
+            return Some((i, name.to_vec()));
         }
         if self.case_insensitive || self.normalization_insensitive {
             let want = self.fold(name);
@@ -179,7 +184,7 @@ impl MemFs {
                 .children
                 .iter()
                 .find(|(k, _)| self.fold(k) == want)
-                .map(|(_, &v)| v);
+                .map(|(k, &v)| (v, k.clone()));
         }
         None
     }
@@ -612,21 +617,44 @@ impl Provider for MemFs {
             (comps.join(&b'/'), None)
         };
         let (pidx, mut canon) = self.walk_ex(&nodes, &parent_path, true, true, SysOp::Realpath)?;
-        let idx = match &name {
-            None => pidx,
+        let (idx, stored) = match &name {
+            None => (pidx, None),
             Some(n) => {
                 if nodes[pidx].meta.kind != Kind::Dir {
                     return Err(err(SysOp::Lstat, libc::ENOTDIR));
                 }
-                let i = self
-                    .lookup(&nodes, pidx, n)
+                let (i, stored) = self
+                    .lookup_entry(&nodes, pidx, n)
                     .ok_or_else(|| err(SysOp::Lstat, libc::ENOENT))?;
                 if canon.last() != Some(&b'/') {
                     canon.push(b'/');
                 }
                 canon.extend_from_slice(n);
-                i
+                (i, Some(stored))
             }
+        };
+        // Like the Darwin provider: the stored spelling for non-directories
+        // that are not symbolic links, the requested one otherwise.
+        let kind = nodes[idx].meta.kind;
+        let name = match (stored, kind) {
+            (Some(s), k) if k != Kind::Dir && k != Kind::Symlink => Some(s),
+            _ => canon
+                .rsplit(|&b| b == b'/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .map(<[u8]>::to_vec),
+        };
+        let parent_path: Vec<u8> = match canon.iter().rposition(|&b| b == b'/') {
+            Some(0) if canon.len() > 1 => b"/".to_vec(),
+            Some(i) if i > 0 => canon[..i].to_vec(),
+            _ => Vec::new(),
+        };
+        let parent = if parent_path.is_empty() {
+            None
+        } else {
+            self.walk(&nodes, &parent_path, false, SysOp::Lstat)
+                .ok()
+                .map(|(p, _)| nodes[p].meta.id())
         };
         drop(nodes);
         if let Some(e) = self.lstat_fault(&canon) {
@@ -636,6 +664,8 @@ impl Provider for MemFs {
         Ok(Resolved {
             path: PathBuf::from(OsString::from_vec(canon)),
             meta,
+            parent,
+            name,
         })
     }
 

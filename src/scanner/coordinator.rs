@@ -38,6 +38,42 @@ struct RootState {
     node: Option<NodeId>,
 }
 
+/// Namespace-entry identity of a requested root: what makes two requests
+/// "the same entry" (see docs/architecture.md, *Identities*).
+///
+/// * A directory is identified by `(dev, ino)`, which is also its traversal
+///   identity: case and normalisation aliases and firmlinks collapse.
+/// * A non-directory is identified by its parent directory's identity and
+///   its stored name. Distinct hard links (same inode) are distinct entries;
+///   their shared allocation is deduplicated separately, by allocation
+///   identity, in `ScanBuilder::finish`.
+/// * `Path` is the fallback when the parent could not be examined.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum EntryKey {
+    Dir(FileId),
+    Entry { parent: FileId, name: Box<[u8]> },
+    Path(Box<[u8]>),
+}
+
+impl EntryKey {
+    fn of(res: &Resolved) -> EntryKey {
+        if res.meta.kind == Kind::Dir {
+            return EntryKey::Dir(res.meta.id());
+        }
+        match (res.parent, &res.name) {
+            (Some(parent), Some(name)) => EntryKey::Entry {
+                parent,
+                name: name.clone().into_boxed_slice(),
+            },
+            _ => EntryKey::Path(res.path.as_os_str().as_encoded_bytes().into()),
+        }
+    }
+}
+
+/// Unbound nested non-directory roots of one directory: (stored name, root
+/// index).
+type NestedFiles = Vec<(Box<[u8]>, usize)>;
+
 /// What the coordinator decided for one listed entry.
 #[derive(Debug, Clone, Copy)]
 struct Decision {
@@ -56,8 +92,11 @@ pub(crate) struct Coordinator<'a> {
     b: ScanBuilder,
     roots: Vec<RootState>,
     roots_pending: usize,
-    /// Unbound nested roots by identity.
-    nested: HashMap<FileId, usize>,
+    /// Unbound nested directory roots, by directory identity.
+    nested_dirs: HashMap<FileId, usize>,
+    /// Unbound nested non-directory roots: parent directory identity →
+    /// (stored name, root index). Looked up once per committed directory.
+    nested_files: HashMap<FileId, NestedFiles>,
     /// Identities of every directory admitted for reading.
     visited: HashSet<FileId>,
     frontier: Vec<Pending>,
@@ -125,7 +164,8 @@ impl<'a> Coordinator<'a> {
             b: ScanBuilder::new(),
             roots_pending: roots.len(),
             roots,
-            nested: HashMap::new(),
+            nested_dirs: HashMap::new(),
+            nested_files: HashMap::new(),
             visited: HashSet::new(),
             frontier: Vec::new(),
             outbox,
@@ -175,7 +215,7 @@ impl<'a> Coordinator<'a> {
     ) -> Result<bool, ScanError> {
         loop {
             if self.cancel.is_cancelled() {
-                return Ok(!self.idle() || !self.nested.is_empty() || self.roots_pending > 0);
+                return Ok(!self.idle() || self.has_nested() || self.roots_pending > 0);
             }
             self.dispatch()?;
             if self.idle() && self.roots_pending == 0 {
@@ -206,6 +246,10 @@ impl<'a> Coordinator<'a> {
                 recv(retry) -> _ => {}
             }
         }
+    }
+
+    fn has_nested(&self) -> bool {
+        !self.nested_dirs.is_empty() || !self.nested_files.is_empty()
     }
 
     fn idle(&self) -> bool {
@@ -302,38 +346,61 @@ impl<'a> Coordinator<'a> {
         }
     }
 
-    /// Duplicate and nested roots are decided by file identity only, which
-    /// is correct for case-insensitive names, Unicode normalisation variants
-    /// and firmlink aliases alike.
+    /// Duplicate roots are decided by namespace-entry identity
+    /// ([`EntryKey`]), nesting by the directory identities of ancestors.
+    /// Neither depends on the spelling of a path, so case-insensitive names,
+    /// Unicode normalisation variants and firmlink aliases are recognised,
+    /// while distinct hard links stay distinct roots.
     fn classify_roots(&mut self) -> Result<(), ScanError> {
-        let mut primary: HashMap<FileId, usize> = HashMap::new();
+        let mut primary: HashMap<EntryKey, usize> = HashMap::new();
         for idx in 0..self.roots.len() {
             let Some(res) = &self.roots[idx].resolved else {
                 continue;
             };
-            let id = res.meta.id();
-            match primary.get(&id) {
+            let key = EntryKey::of(res);
+            match primary.get(&key) {
                 Some(&p) => self.roots[idx].dup_of = Some(p),
                 None => {
-                    primary.insert(id, idx);
+                    primary.insert(key, idx);
                 }
             }
         }
+        let primary_dirs: HashSet<FileId> = primary
+            .keys()
+            .filter_map(|k| match k {
+                EntryKey::Dir(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
         for idx in 0..self.roots.len() {
             let r = &self.roots[idx];
             let Some(res) = &r.resolved else { continue };
             if r.dup_of.is_some() {
                 continue;
             }
-            let id = res.meta.id();
+            let own = (res.meta.kind == Kind::Dir).then(|| res.meta.id());
             let inside_other = r
                 .ancestors
                 .iter()
-                .any(|a| *a != id && primary.contains_key(a));
-            if inside_other {
-                self.nested.insert(id, idx);
-            } else {
+                .any(|a| Some(*a) != own && primary_dirs.contains(a));
+            if !inside_other {
                 self.add_root_tree(idx)?;
+                continue;
+            }
+            match (res.meta.kind, res.parent, &res.name) {
+                (Kind::Dir, _, _) => {
+                    self.nested_dirs.insert(res.meta.id(), idx);
+                }
+                (_, Some(parent), Some(name)) => {
+                    let name = name.clone().into_boxed_slice();
+                    self.nested_files
+                        .entry(parent)
+                        .or_default()
+                        .push((name, idx));
+                }
+                // Cannot be matched to a listing entry: its own tree (its
+                // allocation is still deduplicated by allocation identity).
+                _ => self.add_root_tree(idx)?,
             }
         }
         Ok(())
@@ -376,39 +443,52 @@ impl<'a> Coordinator<'a> {
     }
 
     /// Nested roots the covering traversal did not reach (inside an excluded,
-    /// other-filesystem, unreadable or changed location) get trees of their
-    /// own. Only the outermost of them are seeded; inner ones are bound when
-    /// that traversal reaches them. Returns whether anything was seeded.
+    /// other-filesystem, unreadable or changed location, or renamed during
+    /// the scan) get trees of their own. Only the outermost of them are
+    /// seeded; inner ones are bound when that traversal reaches them.
+    /// Returns whether anything was seeded.
     fn seed_unbound_nested(&mut self) -> Result<bool, ScanError> {
-        if self.nested.is_empty() {
+        if !self.has_nested() {
             return Ok(false);
         }
-        let unbound: HashSet<FileId> = self.nested.keys().copied().collect();
+        let unbound: HashSet<FileId> = self.nested_dirs.keys().copied().collect();
+        let outermost = |idx: usize, own: Option<FileId>| {
+            !self.roots[idx]
+                .ancestors
+                .iter()
+                .any(|a| Some(*a) != own && unbound.contains(a))
+        };
         let mut seeds: Vec<usize> = self
-            .nested
+            .nested_dirs
             .iter()
-            .filter(|(id, idx)| {
-                !self.roots[**idx]
-                    .ancestors
-                    .iter()
-                    .any(|a| a != *id && unbound.contains(a))
-            })
+            .filter(|(id, idx)| outermost(**idx, Some(**id)))
             .map(|(_, idx)| *idx)
+            .chain(
+                self.nested_files
+                    .values()
+                    .flatten()
+                    .filter(|(_, idx)| outermost(*idx, None))
+                    .map(|(_, idx)| *idx),
+            )
             .collect();
-        seeds.sort_unstable();
         if seeds.is_empty() {
             // Cannot happen for a tree-shaped namespace; never loop forever.
-            seeds = self.nested.values().copied().collect();
-            seeds.sort_unstable();
+            seeds = self
+                .nested_dirs
+                .values()
+                .copied()
+                .chain(self.nested_files.values().flatten().map(|(_, i)| *i))
+                .collect();
         }
+        seeds.sort_unstable();
+        for &idx in &seeds {
+            self.nested_dirs.retain(|_, i| *i != idx);
+        }
+        for list in self.nested_files.values_mut() {
+            list.retain(|(_, i)| seeds.binary_search(i).is_err());
+        }
+        self.nested_files.retain(|_, list| !list.is_empty());
         for idx in seeds {
-            let id = self.roots[idx]
-                .resolved
-                .as_ref()
-                .expect("resolved")
-                .meta
-                .id();
-            self.nested.remove(&id);
             self.add_root_tree(idx)?;
         }
         Ok(true)
@@ -450,6 +530,13 @@ impl<'a> Coordinator<'a> {
             self.b.path_bytes(node, &mut self.path_buf);
         }
         self.decisions.clear();
+        // Nested non-directory roots inside this directory (one lookup per
+        // directory, none per entry).
+        let mut files_here = if self.nested_files.is_empty() {
+            None
+        } else {
+            self.nested_files.remove(&self.b.file_id(node))
+        };
         let cross = self.opts.cross_devices;
         for (i, e) in listing.entries().iter().enumerate() {
             let name = listing.name(e);
@@ -549,15 +636,32 @@ impl<'a> Coordinator<'a> {
                 if d.state == State::NotScanned {
                     self.frontier.push(Pending { node: id, root_dev });
                 }
-                if !d.state.skipped()
-                    && !self.nested.is_empty()
-                    && let Some(idx) = self.nested.remove(&e.meta.id())
-                {
-                    let r = &mut self.roots[idx];
-                    r.node = Some(id);
-                    r.status = Some(RootStatus::Covered);
+                if !d.state.skipped() {
+                    let bound = if e.meta.kind == Kind::Dir {
+                        if self.nested_dirs.is_empty() {
+                            None
+                        } else {
+                            self.nested_dirs.remove(&e.meta.id())
+                        }
+                    } else if let Some(list) = files_here.as_mut() {
+                        let name = listing.name(e);
+                        list.iter()
+                            .position(|(n, _)| &**n == name)
+                            .map(|p| list.swap_remove(p).1)
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = bound {
+                        let r = &mut self.roots[idx];
+                        r.node = Some(id);
+                        r.status = Some(RootStatus::Covered);
+                    }
                 }
             }
+        }
+        if let Some(rest) = files_here.filter(|l| !l.is_empty()) {
+            // Not found (excluded, unreadable, renamed): seeded later.
+            self.nested_files.insert(self.b.file_id(node), rest);
         }
         self.entries += self.decisions.len() as u64;
 

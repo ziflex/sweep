@@ -314,6 +314,16 @@ pub struct Resolved {
     pub path: PathBuf,
     /// `lstat` of `path`.
     pub meta: Meta,
+    /// Identity of the directory that contains the entry (`None` for `/`,
+    /// or when the parent could not be examined).
+    pub parent: Option<FileId>,
+    /// The final component as stored in the parent directory (canonical
+    /// case and Unicode normalisation) when the provider can establish it
+    /// for a non-directory; otherwise the final component as requested.
+    /// Together with [`Resolved::parent`] it identifies the namespace entry
+    /// of a non-directory: distinct hard links differ here, alias spellings
+    /// of one entry do not.
+    pub name: Option<Vec<u8>>,
 }
 
 /// One directory entry. `name` indexes [`Listing::names`].
