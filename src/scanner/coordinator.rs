@@ -14,6 +14,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
+/// Jobs of one scan that may be outstanding per pool thread: one running and
+/// one queued (see [`Coordinator::dispatch`]).
+const OUTSTANDING_PER_WORKER: usize = 2;
+
 /// A directory waiting to be read.
 #[derive(Debug, Clone, Copy)]
 struct Pending {
@@ -208,11 +212,19 @@ impl<'a> Coordinator<'a> {
         self.outstanding == 0 && self.frontier.is_empty() && self.outbox.is_empty()
     }
 
-    /// Hands work to the pool without ever blocking: at most `workers` jobs
-    /// of this scan are outstanding, and the pool queue is bounded.
+    /// Hands work to the pool without ever blocking: at most
+    /// `workers × OUTSTANDING_PER_WORKER` jobs of this scan are outstanding,
+    /// and the pool queue is bounded.
+    ///
+    /// Keeping one job queued per worker means a worker that finishes a
+    /// directory starts the next one immediately instead of waiting for the
+    /// coordinator to process its listing (with `outstanding ≤ workers`, a
+    /// single-worker scan of 224k entries was 25% slower than the Go
+    /// prototype). Queued jobs hold a path, not a descriptor: descriptors are
+    /// opened when a job runs, so they stay bounded by the number of threads.
     fn dispatch(&mut self) -> Result<(), ScanError> {
         self.starved = false;
-        while self.outstanding < self.workers {
+        while self.outstanding < self.workers * OUTSTANDING_PER_WORKER {
             let (job, root_dev) = if let Some(j) = self.outbox.pop_front() {
                 j
             } else if let Some(p) = self.frontier.pop() {

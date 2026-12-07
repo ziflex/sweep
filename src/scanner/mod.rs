@@ -31,13 +31,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Default concurrency: `clamp(2 × available CPUs, 1, 16)` (same as the Go
-/// reference; see docs/performance.md for the scaling measurements).
+/// Default concurrency: `clamp(available CPUs, 1, 8)`.
+///
+/// The Go prototype used `clamp(2 × CPUs, 1, 16)`. On APFS every
+/// implementation measured (Go, both Rust backends) is fastest at 8 workers
+/// on a 12-core M2 Max and slower beyond it (kernel contention); see the
+/// scaling table in docs/performance.md. `--workers` overrides it, which helps
+/// when many reads block on slow network or cloud mounts.
 pub fn default_workers() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    (2 * cpus).clamp(1, 16)
+    cpus.clamp(1, 8)
 }
 
 /// Entries read between cancellation checks inside one directory.
@@ -140,6 +145,9 @@ impl CancelToken {
 
 /// A directory read that has been pending for a long time. On macOS this
 /// typically means a privacy prompt or a slow network / cloud mount.
+///
+/// "Pending" counts from dispatch, so a job queued behind a blocked worker can
+/// also appear; the longest-waiting entry (listed first) is the blocked read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stall {
     pub path: PathBuf,

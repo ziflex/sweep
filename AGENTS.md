@@ -1,0 +1,104 @@
+# AGENTS.md
+
+Guidance for people and coding agents working on `sweep`.
+
+## What this project is
+
+A read-only storage analyzer for developer machines (macOS arm64 first),
+written in Rust. It **measures**; later components will classify and clean.
+Read [docs/architecture.md](docs/architecture.md) before changing the scanner,
+the storage model or the platform layer.
+
+A Go prototype exists in ziflex/sweep#1 (`feat/storage-analyzer-foundation`). It
+is the behavioural reference for CLI and JSON compatibility; do not modify,
+merge or delete it from here.
+
+## Architectural principles (do not violate)
+
+1. **Single source of truth.** CLI reports and any future TUI consume the same
+   immutable `storage::ScanResult`. Never compute sizes in the presentation
+   layer.
+2. **Scan once, explore many times.** Exploration works on the in-memory arena;
+   depth/top/min-size are *presentation* options and must never truncate a scan.
+3. **Read-only.** Nothing in this repository may create, modify, move or delete
+   files in the inspected filesystem. `platform::Provider` has no mutating
+   method; `clippy.toml` `disallowed-methods` (denied in `Cargo.toml`) rejects
+   every mutating `std::fs`/`rustix` call at compile time, and directories are
+   opened `O_RDONLY | O_DIRECTORY`. Tests and examples that build fixtures carry
+   a narrowly scoped `#[allow(clippy::disallowed_methods)]`. Adding any mutation
+   to the product is a separate, explicitly reviewed feature.
+4. **Explicit uncertainty.** Unreadable, cancelled or skipped data has a
+   `State` and counts in `Stats`; totals of incomplete subtrees are lower
+   bounds. Never turn "could not read" into zero or "empty".
+5. **Ownership, not locks.** The coordinator thread exclusively owns
+   `ScanBuilder`; workers send owned listings over a per-scan channel and never
+   touch scan state. `ScanBuilder::finish` consumes the builder; `ScanResult` has
+   only `&self` accessors. Do not add `Mutex`/`RwLock`/interior mutability to
+   scan state.
+6. **Bounded resources.** One fixed worker pool per `Engine`, no
+   thread-per-directory, directory descriptors ≤ workers, the frontier holds
+   paths only. New concurrency needs a test that bounds it.
+7. **Platform isolation and `unsafe`.** OS-specific code lives in
+   `src/platform/darwin` (plus `src/platform/localtime.rs`). Other modules stay
+   OS-agnostic and testable with `testkit::MemFs`. `unsafe` is allowed
+   only there, one operation per block (`multiple_unsafe_ops_per_block`), each
+   with a `// SAFETY:` comment (`undocumented_unsafe_blocks`), and listed in the
+   unsafe inventory in architecture.md.
+8. **Identity over names.** File and directory identity is `(dev, ino)`, never
+   a path comparison: overlap, duplicates, hard links and "already visited" all
+   use it. Never follow symbolic links.
+9. **Measurement ≠ policy.** The scanner and the target registry say *what is
+   there and how big it is*; they never say *what may be deleted*. No
+   "disposable"/"safe" flags in the registry.
+10. **No process execution by default.** Tool probes run only with `--probe`.
+11. **Determinism.** Same filesystem → same output regardless of worker count or
+    scheduling. Sort children by name bytes; break ties by path.
+
+No async runtime, plugin framework, daemon, database or speculative abstraction
+layers. New dependencies need a reason recorded in architecture.md and must pass
+`cargo deny check`.
+
+## Layout
+
+See the table in docs/architecture.md. Rule of thumb: logic goes in
+`scanner`/`storage`/`report`/`targets`; `cli` only wires; `main.rs` is thin.
+
+## Commands
+
+The toolchain is pinned in `rust-toolchain.toml`.
+
+| Task | Command |
+|---|---|
+| Build | `cargo build --release` |
+| Format | `cargo fmt` (verify: `cargo fmt --check`) |
+| Lint | `cargo clippy --all-targets --all-features -- -D warnings` |
+| Tests | `cargo test --all-targets` |
+| Darwin long tests | `cargo test --test darwin -- --ignored` (reads `/usr`, `/Library/Apple`; metadata only) |
+| Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
+| Bench smoke | `cargo test --benches` |
+| Dependency policy | `cargo deny check` |
+| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf` |
+| Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` (review the diff!) |
+
+## Verification requirements before a change is done
+
+* fmt, clippy `-D warnings`, all tests and the release build pass locally.
+* New behaviour has tests that use `tempfile` or `MemFs`. Tests must not read
+  the developer's real data or depend on installed tools; `tests/darwin.rs`
+  creates its own fixtures (the only exceptions are the `#[ignore]` qualification
+  tests that read system directories).
+* Concurrency tests use gates/barriers in `MemFs`, not sleeps.
+* Anything touching traversal, aggregation or cancellation adds a regression
+  test in `tests/scanner.rs` and keeps the worker-count determinism test green.
+* Changes to the JSON output follow the versioning rules in
+  [docs/json-output.md](docs/json-output.md); update goldens deliberately.
+* Accounting claims must be backed by an experiment or a documented limitation
+  in [docs/accounting.md](docs/accounting.md). Do not assert "reclaimable".
+* Never put private paths or file contents in docs, tests or commit messages.
+
+## Style
+
+Idiomatic Rust 2024, `rustfmt`, errors as typed enums (`thiserror`), no
+`unwrap`/`expect`/`panic!` on paths reachable from user input outside tests, no
+global mutable state, cancellation passed explicitly. Keep comments for the
+*why*.

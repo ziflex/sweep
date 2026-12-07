@@ -473,7 +473,7 @@ fn binary_sigint_returns_partial_report() {
 
 /// `sweep targets` and default scans never execute go/npm/brew unless
 /// `--probe` is given. Fake tools on PATH record every invocation.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[test]
 fn binary_runs_no_tools_without_probe() {
     use std::os::unix::fs::PermissionsExt;

@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  macos:
+    name: macOS arm64 (fmt, clippy, tests, release, smoke)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Apple silicon runner
+        run: |
+          uname -a
+          test "$(uname -m)" = arm64
+          sw_vers
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (read-only guard included)
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked --lib --bins --tests --examples
+      - name: Darwin qualification tests (metadata of /usr and /Library/Apple only)
+        run: cargo test --locked --test darwin -- --ignored
+      - name: Bench smoke (each benchmark once)
+        run: cargo test --locked --benches
+      - name: Release build
+        run: cargo build --locked --release
+      - name: CLI smoke
+        run: |
+          set -u
+          B=target/release/sweep
+          $B version
+          $B --help >/dev/null
+          $B targets
+          $B targets --json | jq -e '.schema_version == 1 and .kind == "targets" and (.targets | length) == 47'
+          $B scan . --depth 1 --no-progress
+          $B scan . --json --no-progress | jq -e '.schema_version == 1 and .kind == "scan" and .scan.follow_symlinks == false'
+          $B files . --min-size 0 --top 5 --json | jq -e '(.files | length) == 5'
+          $B disk --json | jq -e '(.volumes | length) > 0'
+          $B scan . --json --metadata-backend fstatat | jq -e '.totals.files > 0'
+          expect() { want=$1; shift; set +e; "$@" >/dev/null 2>&1; got=$?; set -e; echo "$* -> $got"; test "$got" -eq "$want"; }
+          expect 2 $B scan . --follow-symlinks
+          expect 2 $B scan . --min-size lots
+          expect 2 $B --no-such-flag
+          expect 1 $B scan /nonexistent/sweep-ci
+
+  linux:
+    name: Linux (portable modules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked --all-targets
+      - name: Build
+        run: cargo build --locked --release
+
+  deny:
+    name: cargo-deny (advisories, licenses, bans, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
+  miri:
+    name: Miri (pure modules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nightly with Miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          cargo +nightly miri setup
+      - name: Miri
+        # Pure code with the most index arithmetic and byte parsing: the
+        # storage arena, getattrlistbulk buffer parsing (on synthetic buffers),
+        # units/quoting, glob matching, error classification.
+        run: >
+          cargo +nightly miri test --lib --
+          storage:: platform::attrbuf:: report::units:: scanner::exclude:: platform::tests::
+
+  asan:
+    name: AddressSanitizer (macOS, platform + scanner)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nightly
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Tests under ASan
+        # Exercises the unsafe getattrlistbulk/getfsstat/localtime_r calls on
+        # real APFS fixtures and the threaded engine.
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          RUSTDOCFLAGS: -Zsanitizer=address
+        run: >
+          cargo +nightly test --target aarch64-apple-darwin
+          --lib --test darwin --test scanner --test cli

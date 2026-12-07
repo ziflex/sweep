@@ -532,18 +532,22 @@ fn directory_renamed_during_scan_not_double_counted() {
     fs.file("/r/b/sub/f1", 1, 100_000);
     fs.file("/r/b/sub/f2", 1, 100_000);
     fs.mkdir_all("/r/a");
-    // Workers=1, LIFO: /r, /r/b, then /r/b/sub (blocked here), then /r/a.
-    let mut gate = fs.gate("/r/b/sub");
+    // One worker holds /r/a before listing it; the other lists /r/b (sub is
+    // admitted) and holds /r/b/sub. Independent of dispatch order.
+    let mut gate_a = fs.gate("/r/a");
+    let mut gate_sub = fs.gate("/r/b/sub");
     let fs2 = fs.clone();
     let t = std::thread::spawn(move || {
-        Engine::new(fs2, 1)
+        Engine::new(fs2, 2)
             .scan(&opts(&["/r"]), &CancelToken::new(), None)
             .unwrap()
     });
-    // /r/b was listed (sub admitted, not yet read); move sub under /r/a.
-    gate.entered.recv().unwrap();
+    gate_a.entered.recv().unwrap();
+    gate_sub.entered.recv().unwrap();
+    // Move sub under /r/a before /r/a is listed.
     fs.rename("/r/b/sub", "/r/a/sub");
-    gate.release();
+    gate_a.release();
+    gate_sub.release();
     let r = t.join().unwrap();
     assert!(r.totals().allocated <= 200_000, "{}", dump(&r));
     let moved = r.node(find(&r, "/r/a/sub"));

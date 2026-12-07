@@ -1,0 +1,160 @@
+# JSON output
+
+Every command that takes `--json` writes exactly one JSON document to **stdout**.
+Progress, warnings and errors go to **stderr**, so `sweep ... --json | jq` is
+always safe. The document carries a `schema_version`.
+
+Provenance: the schema is the one defined by the Go prototype
+(`docs/json-output.md`, ziflex/sweep#1 at `2d31372`). The Rust implementation
+keeps **`schema_version: 1`**: field names, order, types and meaning are
+unchanged, and the prototype's two golden documents
+(`tests/golden/go-scan.golden.json`, `go-files.golden.json`) are reproduced
+byte for byte from the same in-memory fixture. Differences are listed at the
+end.
+
+## Versioning and compatibility rules
+
+* `schema_version` is `1`. Renaming, removing or changing the meaning of a field
+  increments the version.
+* Fields may be **added** without a version change; consumers must ignore
+  unknown fields.
+* Enumerations may gain **new values** without a version change; **consumers
+  must tolerate unknown enum values** (treat an unknown issue class as `error`,
+  an unknown source or state as opaque text). Values added by the Rust
+  implementation are marked *(added)* below.
+* The shape is pinned by golden tests (`tests/golden/*.golden.json`,
+  regenerated only with `UPDATE_GOLDEN=1`).
+
+Conventions: sizes are integer **bytes**; times are RFC 3339 UTC with
+nanoseconds (Go `time.RFC3339Nano`); `omitempty` fields are absent when
+zero/unknown; paths are strings, and when a path is not valid UTF-8 the lossy
+`path` (each invalid byte replaced by U+FFFD) is accompanied by `path_b64`
+(standard base64 of the raw bytes) — use `path_b64` when present. Output is
+pretty-printed with two-space indentation, HTML characters are not escaped,
+U+2028/U+2029 are escaped (as Go's encoder does), and the document ends with a
+newline.
+
+## Envelope (all documents)
+
+| Field | Type | |
+|---|---|---|
+| `schema_version` | int | `1` |
+| `kind` | string | `scan`, `files`, `targets` or `disk` |
+| `tool` | `{name, version}` | |
+| `generated_at` | time | |
+
+## `kind: "scan"` (`sweep`, `sweep scan`)
+
+```jsonc
+{
+  "schema_version": 1, "kind": "scan",
+  "tool": {"name": "sweep", "version": "0.1.0"}, "generated_at": "...",
+  "scan": {
+    "started_at": "...", "duration_ms": 1500,
+    "complete": false,        // false if anything was unreadable / not scanned / root missing
+    "interrupted": false,     // true if cancelled (results are partial)
+    "entries": 13,            // entries discovered below the roots
+    "cross_devices": false, "follow_symlinks": false, "exclude": ["node_modules"], "workers": 12
+  },
+  "presentation": {"depth": 2, "top": 20, "min_size_bytes": 0, "sort": "allocated"},
+  "totals": {                 // distinct trees only: overlapping roots are counted once
+    "logical_bytes": 0, "allocated_bytes": 0, "unique_bytes": 0,
+    "files": 0, "dirs": 0, "symlinks": 0, "others": 0,
+    "unreadable": 0, "not_scanned": 0, "skipped": 0, "warnings": 0, "errors": 0,
+    "lower_bound": true       // true when the scan is incomplete: byte counts are minimums
+  },
+  "roots": [ Root ],          // in request order
+  "issues": {"total": 1, "by_class": {"operation_not_permitted": 1}, "items": [Issue], "truncated": false},
+  "targets_not_present": ["jvm.maven"]   // default-target mode only
+}
+```
+
+`follow_symlinks` is always `false`: following symbolic links is deferred and
+`--follow-symlinks` is a usage error.
+
+**Root**: `id`, `name`, `category`, `notes` (registry roots only); `requested`;
+`path` (resolved); `status` ∈ `scanned` | `covered` (inside another requested
+root; same nodes, not re-read) | `duplicate` (same directory as an earlier root,
+by identity) | `missing` | `inaccessible` | `not_scanned` *(added: the scan was
+cancelled before the root was resolved)*; `error` (Issue, for
+missing/inaccessible); `entry` (Entry; absent when missing, inaccessible or not
+scanned).
+
+**Entry**: `name`, `path`, `kind` (`file|dir|symlink|other`, and `unknown`
+*(added)* when the type could not be determined),
+`state` (`scanned|unreadable|not_scanned|excluded|other_filesystem|already_visited`),
+`logical_bytes`, `allocated_bytes`, `unique_bytes` (subtree totals for
+directories), `files`, `dirs` (descendant counts), `complete` (false if anything
+below is unreadable or not scanned), `nlink` (non-directories only, if > 1),
+`modified_at`, `accessed_at`, `created_at`, `children` (sorted by the chosen
+key, depth/top/min-size applied), `children_omitted`, `omitted_allocated_bytes`
+(what the view hid). Hidden children never change totals: **depth, top and
+min-size are presentation only**; children that are incomplete are never hidden.
+
+**Issue**: `path`, `op` (`readdir`, `lstat`, `resolve`), `class`
+(`permission_denied` | `operation_not_permitted` | `vanished` | `error` |
+`changed` *(added)* | `symlink_not_followed` *(added)*), `message`, `warning`
+(true = does not affect completeness). `issues.items` is capped at 200, errors
+first, then by path; `total` and `by_class` are exact.
+
+* `changed`: the directory was replaced, gained a symbolic link in its path, or
+  was seen a second time (renamed during the scan) between discovery and
+  reading. It is not followed.
+* `symlink_not_followed`: a requested root is itself a symbolic link. The root
+  is reported as the link (status `scanned`, kind `symlink`) with this
+  warning; the target is not scanned. Scan the target path to measure it.
+
+Ordering is deterministic: primary size descending, secondary size descending,
+then name bytewise. The same input produces byte-identical JSON (apart from
+times) for any worker count.
+
+## `kind: "files"` (`sweep files`)
+
+`scan` (as above), `presentation`, `matched: {count, allocated_bytes}` (all
+matches before `--top`), `files: [{path, path_b64?, logical_bytes,
+allocated_bytes, nlink?, duplicate_link?, modified_at?}]` (never `null`), `issues`.
+`duplicate_link` marks the second and later paths of a file identity (hard
+links), in traversal order.
+
+## `kind: "targets"` (`sweep targets`)
+
+`targets: [{id, name, category, path, source, status, notes?}]` where `source` ∈
+`env|config|tool|default` (`config` *(added)*: read from a tool's configuration
+file, see targets.md) and `status` ∈ `present|missing|inaccessible`
+(inaccessible = the OS refused to answer; the location may exist).
+
+## `kind: "disk"` (`sweep disk`)
+
+`volumes: [{mount_point, device, fs_type, total_bytes, used_bytes,
+available_bytes, used_percent, read_only, local}]` and `notes` (what the figures
+exclude, e.g. purgeable space).
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success (including scans limited by permissions; see `scan.complete`) |
+| 1 | error: explicitly requested path missing, nothing to scan, internal error |
+| 2 | usage error (bad flag, unparsable size, `--follow-symlinks`, ...) |
+| 130 | interrupted; a partial report was still printed |
+
+## Differences from the Go prototype
+
+All differences keep schema version 1 valid for consumers following the rules
+above.
+
+| Area | Go prototype | Rust | Why |
+|---|---|---|---|
+| Directory `nlink` | emitted when > 1 | omitted for directories | Meaning differs by filesystem/backend (APFS `st_nlink` = 2 + entries; `ATTR_DIR_LINKCOUNT` = 1); not used by accounting. |
+| Root that is a symbolic link | silently replaced by its target (`EvalSymlinks`) | root reported as the link, issue `op: resolve`, class `symlink_not_followed` (warning) | The requested path must not silently change meaning. |
+| Issue class `changed` | — (replaced dirs were followed) | added | Directories are opened with identity verification. |
+| Root status `not_scanned` | — | added | Cancellation during root resolution. |
+| Target `source: "config"` | — | added | Passive configuration-file resolution. |
+| Tool probes | run by default, `--no-probe` to skip | run only with `--probe`; `--no-probe` hidden no-op | Probes may have side effects. |
+| `--follow-symlinks` | supported | usage error, exit 2 | Deferred (out of scope). |
+| Hard-link `unique_bytes` | dedupe only for `nlink > 1` at observation | identity-based for all non-directories | Links created during a scan were double counted. |
+| Nested-root matching | by name (exact, then case-folded) | by `(dev, ino)` identity | Name mismatch (NFC/NFD, case) caused double counting. |
+| `--metadata-backend`, `--timings` | — | hidden diagnostic flags | Benchmarking and qualification. |
+| Usage-error text | Cobra wording | clap wording for parse errors; sweep's own validation messages are kept | Exit code 2 is unchanged. |
+| `sweep version` (text) | `sweep V (commit C, D) go1.x os/arch` | `sweep V (commit C, D) rustc 1.x os/arch` | Toolchain differs. |
+| Issue `message` | Go `os` error text | `"<op>: <lowercase strerror>"` built from errno | Equivalent wording; not machine-readable in either. |

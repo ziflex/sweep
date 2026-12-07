@@ -35,9 +35,11 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
     /// `readdir` + `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` per entry.
-    #[default]
     Fstatat,
-    /// `getattrlistbulk(2)`: names and attributes of many entries per call.
+    /// `getattrlistbulk(2)`: names and attributes of many entries per call
+    /// (directories are re-examined with `fstatat`). The default: equivalent
+    /// results, 1.5–2× faster on real trees (docs/performance.md).
+    #[default]
     Bulk,
 }
 

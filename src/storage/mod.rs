@@ -35,6 +35,13 @@ impl NodeId {
     pub fn index(self) -> usize {
         self.0 as usize
     }
+
+    /// The id at arena position `i`. Ids are meaningful only within the
+    /// builder or result that produced them; children of one parent occupy
+    /// consecutive positions starting at the id `add_children` returned.
+    pub fn from_index(i: usize) -> NodeId {
+        NodeId(u32::try_from(i).expect("node index fits in u32"))
+    }
 }
 
 /// What the scanner did with an entry. Uncertainty is explicit: an
