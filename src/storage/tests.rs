@@ -181,7 +181,9 @@ fn child_lookup_is_exact_bytewise() {
         .add_tree(b"/r", &meta(Kind::Dir, 1, 0), State::Scanned)
         .unwrap();
     let f = meta(Kind::File, 2, 0);
-    let names: Vec<Vec<u8>> = (0..37u8).map(|i| vec![b'a' + i % 26, b'0' + i / 26]).collect();
+    let names: Vec<Vec<u8>> = (0..37u8)
+        .map(|i| vec![b'a' + i % 26, b'0' + i / 26])
+        .collect();
     let mut sorted = names.clone();
     sorted.sort();
     b.add_children(root, sorted.iter().map(|n| child(n, &f, State::Scanned)))

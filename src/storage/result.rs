@@ -497,7 +497,7 @@ impl<'a> Node<'a> {
     }
 
     /// Children, sorted by name bytewise.
-    pub fn children(&self) -> impl ExactSizeIterator<Item = NodeId> + 'a {
+    pub fn children(&self) -> impl ExactSizeIterator<Item = NodeId> + DoubleEndedIterator + 'a {
         let r = self.rec();
         let start = if r.child_count == 0 { 0 } else { r.first_child };
         (start..start + r.child_count).map(NodeId)
