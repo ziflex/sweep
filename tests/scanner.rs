@@ -1,0 +1,1272 @@
+//! Scanner behaviour against the in-memory provider: the Go prototype's
+//! scanner tests, ported, plus regression tests for every correctness
+//! finding of the Rust rewrite. Concurrency tests synchronise with gates
+//! (a reader blocks inside `open_dir` until released), not with sleeps.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use sweep::platform::{ErrClass, Kind};
+use sweep::scanner::{CancelToken, Engine, Exclude, Phase, Progress, ScanError, ScanOptions};
+use sweep::storage::{NodeId, RootStatus, ScanResult, State, Stats};
+use sweep::testkit::MemFs;
+
+fn opts(roots: &[&str]) -> ScanOptions {
+    ScanOptions::new(roots.iter().map(PathBuf::from).collect())
+}
+
+fn run(fs: MemFs, roots: &[&str], workers: usize) -> ScanResult {
+    Engine::new(fs, workers)
+        .scan(&opts(roots), &CancelToken::new(), None)
+        .unwrap()
+}
+
+fn run_with(engine: &Engine<MemFs>, o: &ScanOptions) -> ScanResult {
+    engine.scan(o, &CancelToken::new(), None).unwrap()
+}
+
+/// Node at `path` (exact, bytewise), searching every tree.
+fn find(r: &ScanResult, path: &str) -> NodeId {
+    let mut found = None;
+    for &t in r.trees() {
+        r.walk(t, |n| {
+            if n.path() == *path {
+                found = Some(n.id());
+            }
+            true
+        });
+    }
+    found.unwrap_or_else(|| panic!("{path} not in result"))
+}
+
+fn stats(r: &ScanResult, path: &str) -> Stats {
+    r.node(find(r, path)).stats()
+}
+
+/// Canonical text form of everything observable about a result.
+fn dump(r: &ScanResult) -> String {
+    let mut out = String::new();
+    for &t in r.trees() {
+        r.walk(t, |n| {
+            let s = n.stats();
+            out.push_str(&format!(
+                "{} {} {} {} {} {} {:?} {:?}\n",
+                n.path().display(),
+                n.kind().as_str(),
+                n.state().as_str(),
+                n.counted(),
+                n.logical(),
+                n.allocated(),
+                s,
+                n.issues()
+                    .iter()
+                    .map(|i| (i.op, i.err.class, i.warning))
+                    .collect::<Vec<_>>()
+            ));
+            true
+        });
+    }
+    out.push_str(&format!(
+        "{:?} interrupted={}\n",
+        r.totals(),
+        r.info().interrupted
+    ));
+    for root in r.roots() {
+        out.push_str(&format!(
+            "{:?} {:?} {:?}\n",
+            root.requested,
+            root.status,
+            root.node.map(|n| r.node(n).path())
+        ));
+    }
+    out
+}
+
+fn sample_fs() -> MemFs {
+    let fs = MemFs::new();
+    fs.mkdir_all("/data/empty");
+    fs.file("/data/a.txt", 100, 4096);
+    fs.file("/data/.hidden", 10, 4096);
+    fs.file("/data/sub/deep/b.bin", 5000, 8192);
+    fs.file("/data/sub/c.txt", 1, 4096);
+    fs.file("/data/ünï cödé/file with spaces.txt", 7, 4096);
+    fs.file("/data/日本語/ファイル", 3, 4096);
+    fs
+}
+
+#[test]
+fn nested_aggregation() {
+    let r = run(sample_fs(), &["/data"], 4);
+    let s = stats(&r, "/data");
+    assert_eq!((s.files, s.dirs), (6, 5));
+    assert_eq!(s.logical, 5121);
+    assert_eq!(s.allocated, 5 * 4096 + 8192);
+    assert_eq!(s.unique, s.allocated);
+    let sub = stats(&r, "/data/sub");
+    assert_eq!((sub.files, sub.dirs, sub.allocated), (2, 1, 12288));
+    let empty = stats(&r, "/data/empty");
+    assert_eq!(empty.entries(), 0);
+    assert!(empty.complete());
+    for p in [
+        "/data/.hidden",
+        "/data/ünï cödé/file with spaces.txt",
+        "/data/日本語/ファイル",
+    ] {
+        find(&r, p);
+    }
+    assert!(r.complete());
+    assert_eq!(*r.totals(), s);
+}
+
+#[test]
+fn children_are_sorted_bytewise() {
+    let r = run(sample_fs(), &["/data"], 3);
+    let root = r.node(find(&r, "/data"));
+    let names: Vec<Vec<u8>> = root
+        .children()
+        .map(|c| r.node(c).name_bytes().to_vec())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    assert_eq!(
+        root.child(b"sub").map(|c| r.node(c).path()),
+        Some(PathBuf::from("/data/sub"))
+    );
+    assert_eq!(root.child(b"SUB"), None);
+}
+
+fn rich_fs() -> MemFs {
+    let fs = sample_fs();
+    fs.file("/data/sub/h1", 50, 4096);
+    fs.link("/data/sub/h1", "/data/h2");
+    fs.link("/data/sub/h1", "/data/empty/h3");
+    fs.mkdir_all("/data/node_modules/x");
+    fs.file("/data/node_modules/x/f", 1, 4096);
+    fs.mkdir_all("/data/locked");
+    fs.fail_open("/data/locked", libc::EACCES);
+    fs.symlink("/data/link", "/data/sub");
+    for i in 0..40 {
+        fs.file(&format!("/data/wide/f{i:03}"), i, 4096);
+    }
+    fs
+}
+
+#[test]
+fn deterministic_across_worker_counts() {
+    let mut o = opts(&["/data"]);
+    o.exclude = Exclude::new(&["node_modules"]).unwrap();
+    let reference = dump(&run_with(&Engine::new(rich_fs(), 1), &o));
+    for workers in [1, 2, 3, 8, 32] {
+        let engine = Engine::new(rich_fs(), workers);
+        for _ in 0..3 {
+            let got = dump(&run_with(&engine, &o));
+            assert_eq!(got, reference, "workers={workers}");
+        }
+    }
+}
+
+#[test]
+fn hard_links_counted_once_first_path_owns() {
+    let fs = MemFs::new();
+    fs.file("/r/a", 1000, 4096);
+    fs.link("/r/a", "/r/b");
+    fs.link("/r/a", "/r/sub/c");
+    fs.file("/r/single", 10, 4096);
+    let r = run(fs, &["/r"], 4);
+    let s = stats(&r, "/r");
+    assert_eq!(s.allocated, 4 * 4096);
+    assert_eq!(s.unique, 2 * 4096);
+    assert_eq!(s.logical, 3010);
+    assert!(r.node(find(&r, "/r/a")).counted());
+    assert!(!r.node(find(&r, "/r/b")).counted());
+    assert_eq!(stats(&r, "/r/b").unique, 0);
+    assert_eq!(r.node(find(&r, "/r/a")).nlink(), 3);
+}
+
+#[test]
+fn sparse_file_sizes_as_reported() {
+    let fs = MemFs::new();
+    fs.file("/r/sparse", 1 << 30, 4096);
+    let r = run(fs, &["/r"], 2);
+    let n = r.node(find(&r, "/r/sparse"));
+    assert_eq!((n.logical(), n.allocated()), (1 << 30, 4096));
+}
+
+#[test]
+fn symlinks_are_never_followed() {
+    let fs = MemFs::new();
+    fs.file("/r/real/f", 1, 4096);
+    fs.symlink("/r/l1", "/r/real");
+    fs.symlink("/r/l2", "/outside");
+    fs.file("/outside/big", 1, 1 << 20);
+    let r = run(fs, &["/r"], 2);
+    let s = stats(&r, "/r");
+    assert_eq!((s.files, s.symlinks), (1, 2));
+    assert_eq!(r.node(find(&r, "/r/l1")).child_count(), 0);
+    assert!(s.allocated < 1 << 20);
+}
+
+#[test]
+fn missing_and_inaccessible_roots() {
+    let fs = sample_fs();
+    fs.mkdir_all("/private");
+    fs.fail_lstat("/private", libc::EPERM);
+    let r = run(fs, &["/nope", "/private", "/data"], 2);
+    let roots = r.roots();
+    assert_eq!(roots[0].status, RootStatus::Missing);
+    assert!(roots[0].node.is_none());
+    assert_eq!(roots[0].issue.unwrap().class(), ErrClass::Vanished);
+    assert_eq!(roots[1].status, RootStatus::Inaccessible);
+    assert_eq!(roots[1].issue.unwrap().class(), ErrClass::Privacy);
+    assert_eq!(roots[2].status, RootStatus::Scanned);
+    assert!(!r.complete());
+}
+
+#[test]
+fn unreadable_directories_are_not_empty() {
+    let fs = MemFs::new();
+    fs.file("/r/ok/f", 1, 4096);
+    fs.file("/r/denied/f", 1, 4096);
+    fs.file("/r/private/f", 1, 4096);
+    fs.fail_open("/r/denied", libc::EACCES);
+    fs.fail_open("/r/private", libc::EPERM);
+    let r = run(fs, &["/r"], 3);
+    let d = r.node(find(&r, "/r/denied"));
+    assert_eq!(d.state(), State::Unreadable);
+    assert_eq!(d.issues()[0].class(), ErrClass::Permission);
+    assert_eq!(
+        r.node(find(&r, "/r/private")).issues()[0].class(),
+        ErrClass::Privacy
+    );
+    let s = stats(&r, "/r");
+    assert_eq!(s.unreadable, 2);
+    assert!(!s.complete());
+    assert!(!r.complete());
+    assert!(stats(&r, "/r/ok").complete());
+    assert_eq!(r.issue_count(), 2);
+}
+
+#[test]
+fn vanished_entry_is_a_warning() {
+    let fs = MemFs::new();
+    fs.file("/r/keep", 1, 4096);
+    fs.file("/r/gone", 1, 4096);
+    fs.vanish_on_lstat("/r/gone");
+    let r = run(fs, &["/r"], 2);
+    let s = stats(&r, "/r");
+    assert_eq!((s.files, s.warnings, s.errors), (1, 1, 0));
+    assert!(r.complete());
+}
+
+#[test]
+fn lstat_failure_keeps_entry_as_unreadable() {
+    let fs = MemFs::new();
+    fs.file("/r/f", 1, 4096);
+    fs.fail_lstat("/r/f", libc::EACCES);
+    let r = run(fs, &["/r"], 2);
+    let n = r.node(find(&r, "/r/f"));
+    assert_eq!(n.state(), State::Unreadable);
+    assert_eq!(n.kind(), Kind::File); // from d_type
+    assert!(!r.complete());
+}
+
+#[test]
+fn partial_listing_keeps_entries_read_before_failure() {
+    let fs = MemFs::new();
+    for i in 0..5 {
+        fs.file(&format!("/r/d/f{i}"), 1, 4096);
+    }
+    fs.fail_listing_after("/r/d", 2, libc::EIO);
+    let r = run(fs, &["/r"], 2);
+    let d = r.node(find(&r, "/r/d"));
+    assert_eq!(d.state(), State::Unreadable);
+    assert_eq!(d.child_count(), 2);
+    assert_eq!(d.issues()[0].class(), ErrClass::Other);
+}
+
+#[test]
+fn filesystem_boundary() {
+    let make = || {
+        let fs = MemFs::new();
+        fs.file("/r/f", 1, 4096);
+        fs.mount("/r/mnt", 9);
+        fs.file("/r/mnt/g", 1, 4096);
+        fs
+    };
+    let r = run(make(), &["/r"], 2);
+    let m = r.node(find(&r, "/r/mnt"));
+    assert_eq!(m.state(), State::OtherFs);
+    assert_eq!(m.child_count(), 0);
+    let s = stats(&r, "/r");
+    assert_eq!((s.files, s.skipped), (1, 1));
+    assert!(r.complete());
+    let mut o = opts(&["/r"]);
+    o.cross_devices = true;
+    let r = run_with(&Engine::new(make(), 2), &o);
+    let s = stats(&r, "/r");
+    assert_eq!((s.files, s.skipped), (2, 0));
+}
+
+#[test]
+fn exclusions() {
+    let fs = MemFs::new();
+    fs.file("/r/main.go", 1, 4096);
+    fs.file("/r/node_modules/a/b", 1, 4096);
+    fs.file("/r/sub/node_modules/c", 1, 4096);
+    fs.file("/r/build/out", 1, 4096);
+    fs.file("/r/sub/build/keep", 1, 4096);
+    fs.file("/r/x.log", 1, 4096);
+    let engine = Engine::new(fs, 2);
+    let mut o = opts(&["/r"]);
+    o.exclude = Exclude::new(&["node_modules", "/r/build", "*.log"]).unwrap();
+    let r = run_with(&engine, &o);
+    for p in [
+        "/r/node_modules",
+        "/r/sub/node_modules",
+        "/r/build",
+        "/r/x.log",
+    ] {
+        let n = r.node(find(&r, p));
+        assert_eq!(n.state(), State::Excluded, "{p}");
+        assert_eq!(n.child_count(), 0);
+    }
+    let s = stats(&r, "/r");
+    assert_eq!(s.files, 2); // main.go, sub/build/keep
+    assert_eq!(s.skipped, 4);
+    assert!(r.complete());
+    // An explicitly requested root is never excluded.
+    let mut o2 = opts(&["/r/node_modules"]);
+    o2.exclude = o.exclude.clone();
+    let r = run_with(&engine, &o2);
+    assert_eq!(r.totals().files, 1);
+    assert!(Exclude::new(&["["]).is_err());
+}
+
+#[test]
+fn overlapping_roots_traversed_once() {
+    let single_fs = sample_fs();
+    let single_stats = single_fs.stats.clone();
+    let single = run(single_fs, &["/data"], 4);
+    let single_opens = single_stats.opens.load(std::sync::atomic::Ordering::SeqCst);
+
+    let fs = sample_fs();
+    let st = fs.stats.clone();
+    let r = run(
+        fs,
+        &[
+            "/data/sub",
+            "/data",
+            "/data/sub/deep",
+            "/data/",
+            "/data/./sub",
+        ],
+        4,
+    );
+    assert_eq!(
+        st.opens.load(std::sync::atomic::Ordering::SeqCst),
+        single_opens
+    );
+    assert_eq!(r.trees().len(), 1);
+    assert_eq!(r.totals(), single.totals());
+    let statuses: Vec<RootStatus> = r.roots().iter().map(|x| x.status).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            RootStatus::Covered,
+            RootStatus::Scanned,
+            RootStatus::Covered,
+            RootStatus::Duplicate,
+            RootStatus::Duplicate
+        ]
+    );
+    assert_eq!(
+        r.node(r.roots()[0].node.unwrap()).path(),
+        PathBuf::from("/data/sub")
+    );
+    assert_eq!(r.roots()[4].node, r.roots()[0].node);
+}
+
+#[test]
+fn overlapping_roots_case_insensitive() {
+    let fs = sample_fs().case_insensitive();
+    let r = run(fs, &["/data", "/DATA/SUB"], 2);
+    assert_eq!(r.trees().len(), 1);
+    assert_eq!(r.roots()[1].status, RootStatus::Covered);
+    assert_eq!(r.totals(), run(sample_fs(), &["/data"], 2).totals());
+}
+
+/// Regression (Go defect 5): the prototype found nested roots by name and
+/// fell back to a separate tree on a miss, counting the bytes twice when the
+/// requested spelling differed only by Unicode normalisation.
+#[test]
+fn overlapping_roots_unicode_normalisation_alias() {
+    let make = || {
+        let fs = MemFs::new().normalization_insensitive();
+        fs.file("/data/caf\u{e9}/big", 1, 1_000_000);
+        fs.file("/data/other", 1, 4096);
+        fs
+    };
+    let r = run(make(), &["/data", "/data/cafe\u{301}"], 2);
+    assert_eq!(r.trees().len(), 1, "{}", dump(&r));
+    assert_eq!(r.roots()[1].status, RootStatus::Covered);
+    assert_eq!(r.totals(), run(make(), &["/data"], 2).totals());
+}
+
+/// Firmlink-like alias: the same directory identity under two absolute
+/// paths. Requested twice, it is one root; nested under an alias, covered.
+#[test]
+fn overlapping_roots_firmlink_alias() {
+    let fs = MemFs::new();
+    fs.file("/System/Volumes/Data/Users/u/f", 1, 4096);
+    fs.mkdir_all("/Users");
+    fs.link("/System/Volumes/Data/Users/u", "/Users/u");
+    let r = run(
+        fs,
+        &["/Users/u", "/System/Volumes/Data/Users/u", "/Users/u/."],
+        2,
+    );
+    let st: Vec<_> = r.roots().iter().map(|x| x.status).collect();
+    assert_eq!(
+        st,
+        vec![
+            RootStatus::Scanned,
+            RootStatus::Duplicate,
+            RootStatus::Duplicate
+        ]
+    );
+    assert_eq!(r.totals().files, 1);
+}
+
+#[test]
+fn nested_root_not_reached_gets_own_tree() {
+    let fs = MemFs::new();
+    fs.file("/r/a", 1, 4096);
+    fs.file("/r/skip/b", 1, 4096);
+    fs.file("/r/skip/deeper/c", 1, 4096);
+    let engine = Engine::new(fs, 2);
+    let mut o = opts(&["/r", "/r/skip", "/r/skip/deeper"]);
+    o.exclude = Exclude::new(&["/r/skip"]).unwrap();
+    let r = run_with(&engine, &o);
+    let st: Vec<_> = r.roots().iter().map(|x| x.status).collect();
+    assert_eq!(
+        st,
+        vec![
+            RootStatus::Scanned,
+            RootStatus::Scanned,
+            RootStatus::Covered
+        ]
+    );
+    assert_eq!(r.trees().len(), 2);
+    assert_eq!(r.totals().files, 3);
+    assert_eq!(r.totals().allocated, 3 * 4096);
+}
+
+#[test]
+fn nested_root_across_filesystem_boundary() {
+    let fs = MemFs::new();
+    fs.file("/r/f", 1, 4096);
+    fs.mount("/r/mnt", 7);
+    fs.file("/r/mnt/g", 1, 4096);
+    let r = run(fs, &["/r", "/r/mnt"], 2);
+    assert_eq!(r.roots()[1].status, RootStatus::Scanned);
+    assert_eq!(r.totals().files, 2);
+    assert_eq!(r.trees().len(), 2);
+}
+
+#[test]
+fn nested_file_root_is_covered_not_double_counted() {
+    let fs = MemFs::new();
+    fs.file("/r/big", 1, 1_000_000);
+    let r = run(fs, &["/r", "/r/big"], 2);
+    assert_eq!(r.roots()[1].status, RootStatus::Covered);
+    assert_eq!(r.totals().allocated, 1_000_000);
+}
+
+#[test]
+fn hard_links_across_roots() {
+    let fs = MemFs::new();
+    fs.file("/a/f", 1, 4096);
+    fs.mkdir_all("/b");
+    fs.link("/a/f", "/b/g");
+    let r = run(fs, &["/a", "/b"], 2);
+    assert_eq!(r.totals().allocated, 8192);
+    assert_eq!(r.totals().unique, 4096);
+}
+
+/// Regression (Go defect 6): identity, not the observed link count, decides
+/// unique attribution. The first sighting reports nlink=1, the link is
+/// created before the second sighting.
+#[test]
+fn hard_link_created_during_scan_counted_once() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/z/f", 1, 4096);
+    fs.mkdir_all("/r/a");
+    // Workers=1 and LIFO admission: /r/z is read before /r/a.
+    let mut gate = fs.gate("/r/a");
+    let fs2 = fs.clone();
+    let t = std::thread::spawn(move || {
+        let engine = Engine::new(fs2, 1);
+        engine
+            .scan(&opts(&["/r"]), &CancelToken::new(), None)
+            .unwrap()
+    });
+    gate.entered.recv().unwrap();
+    fs.link("/r/z/f", "/r/a/g");
+    gate.release();
+    let r = t.join().unwrap();
+    assert_eq!(
+        r.node(find(&r, "/r/z/f")).nlink(),
+        1,
+        "first sighting saw one link"
+    );
+    assert_eq!(r.totals().allocated, 8192);
+    assert_eq!(r.totals().unique, 4096);
+}
+
+/// Regression (Go defect 7): a directory renamed during the scan from a
+/// not-yet-read location into a read one is not counted twice.
+#[test]
+fn directory_renamed_during_scan_not_double_counted() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/b/sub/f1", 1, 100_000);
+    fs.file("/r/b/sub/f2", 1, 100_000);
+    fs.mkdir_all("/r/a");
+    // One worker holds /r/a before listing it; the other lists /r/b (sub is
+    // admitted) and holds /r/b/sub. Independent of dispatch order.
+    let mut gate_a = fs.gate("/r/a");
+    let mut gate_sub = fs.gate("/r/b/sub");
+    let fs2 = fs.clone();
+    let t = std::thread::spawn(move || {
+        Engine::new(fs2, 2)
+            .scan(&opts(&["/r"]), &CancelToken::new(), None)
+            .unwrap()
+    });
+    gate_a.entered.recv().unwrap();
+    gate_sub.entered.recv().unwrap();
+    // Move sub under /r/a before /r/a is listed.
+    fs.rename("/r/b/sub", "/r/a/sub");
+    gate_a.release();
+    gate_sub.release();
+    let r = t.join().unwrap();
+    assert!(r.totals().allocated <= 200_000, "{}", dump(&r));
+    let moved = r.node(find(&r, "/r/a/sub"));
+    assert_eq!(moved.state(), State::AlreadyVisited);
+    assert!(moved.issues()[0].warning);
+    // The old location vanished before it was read: explicit, not silent.
+    assert_eq!(r.node(find(&r, "/r/b/sub")).state(), State::Unreadable);
+    assert!(!r.complete());
+}
+
+/// Regression (Go defect 3): a directory replaced by a symbolic link between
+/// discovery and reading is not traversed at the link's destination.
+#[test]
+fn directory_replaced_by_symlink_is_not_followed() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a/f", 1, 4096);
+    fs.file("/outside/huge", 1, 1 << 30);
+    let mut gate = fs.gate("/r/a");
+    let fs2 = fs.clone();
+    let t = std::thread::spawn(move || {
+        Engine::new(fs2, 2)
+            .scan(&opts(&["/r"]), &CancelToken::new(), None)
+            .unwrap()
+    });
+    gate.entered.recv().unwrap();
+    fs.replace_with_symlink("/r/a", "/outside");
+    gate.release();
+    let r = t.join().unwrap();
+    let a = r.node(find(&r, "/r/a"));
+    assert_eq!(a.state(), State::Unreadable);
+    assert_eq!(a.issues()[0].class(), ErrClass::Changed);
+    assert!(r.totals().allocated < 1 << 30);
+    assert!(!fs.opened().iter().any(|p| p.starts_with(b"/outside")));
+}
+
+/// An intermediate component replaced by a symlink is rejected too.
+#[test]
+fn intermediate_component_replaced_by_symlink() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a/b/f", 1, 4096);
+    fs.file("/elsewhere/b/huge", 1, 1 << 30);
+    let mut gate = fs.gate("/r/a/b");
+    let fs2 = fs.clone();
+    let t = std::thread::spawn(move || {
+        Engine::new(fs2, 2)
+            .scan(&opts(&["/r"]), &CancelToken::new(), None)
+            .unwrap()
+    });
+    gate.entered.recv().unwrap();
+    fs.replace_with_symlink("/r/a", "/elsewhere");
+    gate.release();
+    let r = t.join().unwrap();
+    assert_eq!(
+        r.node(find(&r, "/r/a/b")).issues()[0].class(),
+        ErrClass::Changed
+    );
+    assert!(r.totals().allocated < 1 << 30);
+}
+
+#[test]
+fn directory_identity_change_is_detected() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a/f", 1, 4096);
+    let mut gate = fs.gate("/r/a");
+    let fs2 = fs.clone();
+    let t = std::thread::spawn(move || {
+        Engine::new(fs2, 2)
+            .scan(&opts(&["/r"]), &CancelToken::new(), None)
+            .unwrap()
+    });
+    gate.entered.recv().unwrap();
+    fs.replace_dir("/r/a");
+    gate.release();
+    let r = t.join().unwrap();
+    let a = r.node(find(&r, "/r/a"));
+    assert_eq!(a.state(), State::Unreadable);
+    assert_eq!(a.issues()[0].class(), ErrClass::Changed);
+}
+
+/// Regression (Go defect 4): a requested final symlink is recorded as a
+/// symlink, not silently replaced by a scan of its destination.
+#[test]
+fn root_symlink_is_not_followed() {
+    let fs = MemFs::new();
+    fs.file("/target/big", 1, 1 << 20);
+    fs.symlink("/r/link", "/target");
+    let r = run(fs, &["/r/link"], 2);
+    let root = &r.roots()[0];
+    assert_eq!(root.status, RootStatus::Scanned);
+    let n = r.node(root.node.unwrap());
+    assert_eq!(n.kind(), Kind::Symlink);
+    assert_eq!(n.issues()[0].class(), ErrClass::SymlinkNotFollowed);
+    assert!(n.issues()[0].warning);
+    assert_eq!(r.totals().allocated, 0);
+    assert!(r.complete());
+}
+
+#[test]
+fn root_with_symlinked_parent_is_resolved() {
+    let fs = MemFs::new();
+    fs.file("/data/sub/f", 1, 4096);
+    fs.symlink("/alias", "/data");
+    let r = run(fs, &["/alias/sub"], 2);
+    assert_eq!(r.roots()[0].path, Some(PathBuf::from("/data/sub")));
+    assert_eq!(r.totals().files, 1);
+}
+
+#[test]
+fn root_is_a_file() {
+    let fs = MemFs::new();
+    fs.file("/r/f", 3, 4096);
+    let r = run(fs, &["/r/f"], 2);
+    let n = r.node(r.trees()[0]);
+    assert_eq!((n.kind(), n.allocated()), (Kind::File, 4096));
+    assert!(r.complete());
+}
+
+#[test]
+fn non_utf8_names_round_trip() {
+    let fs = MemFs::new();
+    fs.mkdir_all("/r");
+    fs.file_raw(b"/r/bad\xff\xfename", 1, 4096);
+    let r = run(fs, &["/r"], 2);
+    let root = r.node(r.trees()[0]);
+    let c = r.node(root.children().next().unwrap());
+    assert_eq!(c.name_bytes(), b"bad\xff\xfename");
+    let mut p = Vec::new();
+    c.path_bytes(&mut p);
+    assert_eq!(p, b"/r/bad\xff\xfename");
+}
+
+#[test]
+fn bounded_concurrency() {
+    for workers in [1, 3, 8] {
+        let fs = MemFs::new();
+        for d in 0..20 {
+            for f in 0..25 {
+                fs.file(&format!("/r/d{d}/f{f}"), 1, 4096);
+            }
+        }
+        let st = fs.stats.clone();
+        let r = run(fs, &["/r"], workers);
+        assert!(st.open_max.load(std::sync::atomic::Ordering::SeqCst) <= workers);
+        assert_eq!(r.totals().files, 500);
+    }
+}
+
+#[test]
+fn progress_reports_final_snapshot() {
+    let engine = Engine::new(sample_fs(), 2);
+    let mut last = Progress::default();
+    let mut cb = |p: &Progress| last = p.clone();
+    engine
+        .scan(&opts(&["/data"]), &CancelToken::new(), Some(&mut cb))
+        .unwrap();
+    assert!(last.done);
+    assert_eq!(last.entries, 11);
+    assert_eq!(last.dirs_read, 6);
+}
+
+#[test]
+fn cancelled_before_start() {
+    let engine = Engine::new(sample_fs(), 2);
+    let token = CancelToken::new();
+    token.cancel();
+    let r = engine.scan(&opts(&["/data"]), &token, None).unwrap();
+    assert!(r.info().interrupted);
+    assert!(!r.complete());
+    assert_eq!(r.roots()[0].status, RootStatus::NotScanned);
+}
+
+fn wide_tree(fs: &MemFs) {
+    for d in 0..30 {
+        for f in 0..5 {
+            fs.file(&format!("/r/d{d:02}/f{f}"), 1, 4096);
+        }
+    }
+}
+
+/// Regression (Go defects 1 and 2): cancellation at the moment a given
+/// directory is being read. Whatever the moment, every directory reported
+/// `scanned` was really listed, every other one is `not_scanned`
+/// (never silently complete), and nothing changes after the scan returned.
+#[test]
+fn cancellation_at_every_directory_is_coherent() {
+    for d in [0, 7, 15, 29] {
+        let fs = Arc::new(MemFs::new());
+        wide_tree(&fs);
+        let gated = format!("/r/d{d:02}");
+        let mut gate = fs.gate(&gated);
+        let engine = Arc::new(Engine::new(fs.clone(), 3));
+        let handle = engine.spawn_scan(opts(&["/r"]));
+        gate.entered.recv().unwrap();
+        handle.cancel();
+        let t0 = Instant::now();
+        let r = handle.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "cancellation must not wait for blocked reads"
+        );
+        assert!(r.info().interrupted);
+        assert!(!r.complete());
+        let before = dump(&r);
+
+        let opened: Vec<PathBuf> = fs
+            .opened()
+            .into_iter()
+            .map(|p| PathBuf::from(std::ffi::OsString::from(String::from_utf8(p).unwrap())))
+            .collect();
+        let mut scanned = 0;
+        r.walk(r.trees()[0], |n| {
+            if n.is_dir() {
+                match n.state() {
+                    State::Scanned => {
+                        assert!(
+                            opened.contains(&n.path()),
+                            "{} scanned but never read",
+                            n.path().display()
+                        );
+                        scanned += 1;
+                    }
+                    State::NotScanned => {}
+                    s => panic!("unexpected state {s:?}"),
+                }
+            }
+            true
+        });
+        let gated_node = r.node(find(&r, &gated));
+        assert_eq!(gated_node.state(), State::NotScanned);
+        assert_eq!(r.totals().not_scanned as usize + scanned, 31);
+
+        // Let the blocked read finish: its late result must be discarded.
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.busy_threads() > 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(dump(&r), before);
+        // The engine is still healthy.
+        let again = engine
+            .scan(&opts(&["/r"]), &CancelToken::new(), None)
+            .unwrap();
+        assert!(again.complete());
+        assert_eq!(again.totals().files, 150);
+    }
+}
+
+/// Repeated cancelled scans while a read is permanently blocked: threads,
+/// descriptors and queued work stay bounded by the pool size.
+#[test]
+fn repeated_cancelled_scans_stay_bounded() {
+    let fs = Arc::new(MemFs::new());
+    wide_tree(&fs);
+    fs.file("/r/stuck/f", 1, 4096);
+    let mut gate = fs.gate("/r/stuck");
+    let workers = 2;
+    let engine = Arc::new(Engine::new(fs.clone(), workers));
+    for i in 0..40 {
+        let handle = engine.spawn_scan(opts(&["/r"]));
+        // Cancel once the stuck read is reached, or right away when every
+        // thread is already blocked by earlier scans.
+        let _ = gate
+            .entered
+            .recv_timeout(Duration::from_millis(if i < workers { 2000 } else { 5 }));
+        handle.cancel();
+        let r = handle.join().unwrap();
+        assert!(r.info().interrupted || r.complete());
+        assert_eq!(engine.live_threads(), workers);
+        assert!(engine.busy_threads() <= workers);
+        assert!(fs.stats.open_now.load(std::sync::atomic::Ordering::SeqCst) <= workers);
+    }
+    gate.release();
+    let r = engine
+        .scan(&opts(&["/r"]), &CancelToken::new(), None)
+        .unwrap();
+    assert!(r.complete(), "{}", dump(&r));
+    assert_eq!(r.totals().files, 151);
+    assert_eq!(engine.live_threads(), workers);
+}
+
+#[test]
+fn stalled_reads_are_reported() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/slow/f", 1, 4096);
+    let mut gate = fs.gate("/r/slow");
+    let engine = Engine::new(fs.clone(), 2);
+    let mut o = opts(&["/r"]);
+    o.progress_interval = Duration::from_millis(5);
+    o.stall_threshold = Duration::from_millis(20);
+    let mut seen = None;
+    let mut cb = |p: &Progress| {
+        if seen.is_none()
+            && let Some(s) = p.stalled.first()
+        {
+            seen = Some(s.path.clone());
+            gate.release();
+        }
+    };
+    let r = engine.scan(&o, &CancelToken::new(), Some(&mut cb)).unwrap();
+    assert_eq!(seen, Some(PathBuf::from("/r/slow")));
+    assert!(r.complete());
+}
+
+#[test]
+fn deep_tree_does_not_overflow() {
+    let fs = MemFs::new();
+    let mut p = String::from("/r");
+    for _ in 0..3000 {
+        p.push_str("/d");
+    }
+    fs.file(&format!("{p}/f"), 1, 4096);
+    let r = run(fs, &["/r"], 4);
+    assert_eq!(r.totals().dirs, 3000);
+    assert_eq!(r.totals().files, 1);
+}
+
+// ---------------------------------------------- namespace vs allocation identity
+
+/// Status and bound path of every requested root.
+fn root_view(r: &ScanResult) -> Vec<(RootStatus, Option<PathBuf>)> {
+    r.roots()
+        .iter()
+        .map(|x| (x.status, x.node.map(|n| r.node(n).path())))
+        .collect()
+}
+
+fn hard_link_pair() -> MemFs {
+    let fs = MemFs::new();
+    fs.file("/d/a.txt", 8, 4096);
+    fs.link("/d/a.txt", "/d/b.txt");
+    fs
+}
+
+/// Regression (review 1R.a): two hard links are two namespace entries. Both
+/// are represented; their shared allocation is unique once.
+#[test]
+fn requested_hard_links_are_distinct_entries() {
+    for order in [["/d/a.txt", "/d/b.txt"], ["/d/b.txt", "/d/a.txt"]] {
+        let r = run(hard_link_pair(), &order, 2);
+        assert_eq!(
+            root_view(&r),
+            vec![
+                (RootStatus::Scanned, Some(PathBuf::from(order[0]))),
+                (RootStatus::Scanned, Some(PathBuf::from(order[1]))),
+            ],
+            "{}",
+            dump(&r)
+        );
+        assert_eq!(r.trees().len(), 2);
+        let t = r.totals();
+        assert_eq!((t.logical, t.allocated, t.unique), (16, 8192, 4096));
+        // Deterministic owner, independent of request order: first in
+        // preorder over trees sorted by path.
+        assert!(r.node(find(&r, "/d/a.txt")).counted());
+        assert!(!r.node(find(&r, "/d/b.txt")).counted());
+    }
+}
+
+/// Alias spellings of one entry are one entry.
+#[test]
+fn repeated_aliases_of_one_file_are_duplicates() {
+    let fs = MemFs::new().case_insensitive().normalization_insensitive();
+    fs.file("/d/caf\u{e9}.txt", 8, 4096);
+    fs.link("/d/caf\u{e9}.txt", "/d/other.txt");
+    let r = run(
+        fs,
+        &[
+            "/d/caf\u{e9}.txt",
+            "/d/./caf\u{e9}.txt",
+            "/d/CAF\u{e9}.TXT",
+            "/d/cafe\u{301}.txt",
+            "/d/other.txt",
+        ],
+        2,
+    );
+    let st: Vec<_> = r.roots().iter().map(|x| x.status).collect();
+    assert_eq!(
+        st,
+        vec![
+            RootStatus::Scanned,
+            RootStatus::Duplicate,
+            RootStatus::Duplicate,
+            RootStatus::Duplicate,
+            RootStatus::Scanned,
+        ],
+        "{}",
+        dump(&r)
+    );
+    assert_eq!(r.roots()[3].node, r.roots()[0].node);
+    let t = r.totals();
+    assert_eq!((t.logical, t.allocated, t.unique), (16, 8192, 4096));
+}
+
+/// Regression (review 1R.a): a nested file root was bound to *any* listing
+/// entry with its inode — here the sibling hard link `/r/a`.
+#[test]
+fn nested_file_root_binds_to_its_own_entry_not_a_hard_link() {
+    let fs = MemFs::new();
+    fs.file("/r/a", 8, 4096);
+    fs.link("/r/a", "/r/sub/b");
+    let single = run(
+        {
+            let fs = MemFs::new();
+            fs.file("/r/a", 8, 4096);
+            fs.link("/r/a", "/r/sub/b");
+            fs
+        },
+        &["/r"],
+        2,
+    );
+    let r = run(fs, &["/r", "/r/sub/b"], 2);
+    assert_eq!(
+        root_view(&r),
+        vec![
+            (RootStatus::Scanned, Some(PathBuf::from("/r"))),
+            (RootStatus::Covered, Some(PathBuf::from("/r/sub/b"))),
+        ]
+    );
+    assert_eq!(r.totals(), single.totals());
+}
+
+#[test]
+fn several_hard_links_requested_inside_a_scanned_directory() {
+    let make = || {
+        let fs = MemFs::new();
+        fs.file("/r/a", 8, 4096);
+        fs.link("/r/a", "/r/b");
+        fs.link("/r/a", "/r/c");
+        fs
+    };
+    let r = run(make(), &["/r/c", "/r", "/r/a", "/r/b"], 3);
+    assert_eq!(
+        root_view(&r),
+        vec![
+            (RootStatus::Covered, Some(PathBuf::from("/r/c"))),
+            (RootStatus::Scanned, Some(PathBuf::from("/r"))),
+            (RootStatus::Covered, Some(PathBuf::from("/r/a"))),
+            (RootStatus::Covered, Some(PathBuf::from("/r/b"))),
+        ]
+    );
+    assert_eq!(r.trees().len(), 1);
+    assert_eq!(r.totals(), run(make(), &["/r"], 3).totals());
+    let t = r.totals();
+    assert_eq!((t.logical, t.allocated, t.unique), (24, 3 * 4096, 4096));
+}
+
+/// An explicit file root outside a scanned directory that holds another
+/// link to it: two entries, one allocation.
+#[test]
+fn explicit_file_root_and_hard_link_inside_scanned_directory() {
+    let fs = MemFs::new();
+    fs.file("/r/x", 8, 4096);
+    fs.file("/r/y", 1, 4096);
+    fs.link("/r/x", "/other/x2");
+    let r = run(fs, &["/other/x2", "/r"], 2);
+    assert_eq!(
+        root_view(&r),
+        vec![
+            (RootStatus::Scanned, Some(PathBuf::from("/other/x2"))),
+            (RootStatus::Scanned, Some(PathBuf::from("/r"))),
+        ]
+    );
+    let t = r.totals();
+    assert_eq!((t.allocated, t.unique), (3 * 4096, 2 * 4096));
+    assert!(
+        r.node(find(&r, "/other/x2")).counted(),
+        "first in path order"
+    );
+}
+
+/// Directory identity still decides directory roots and traversal: an
+/// explicit root inside an excluded directory gets its own tree, a nested
+/// file root inside it too, and nothing is counted twice.
+#[test]
+fn nested_file_root_inside_excluded_directory_gets_own_tree() {
+    let fs = MemFs::new();
+    fs.file("/r/a", 1, 4096);
+    fs.file("/r/skip/f", 1, 4096);
+    fs.link("/r/skip/f", "/r/skip/g");
+    let engine = Engine::new(fs, 2);
+    let mut o = opts(&["/r", "/r/skip/f", "/r/skip/g"]);
+    o.exclude = Exclude::new(&["/r/skip"]).unwrap();
+    let r = run_with(&engine, &o);
+    assert_eq!(
+        root_view(&r),
+        vec![
+            (RootStatus::Scanned, Some(PathBuf::from("/r"))),
+            (RootStatus::Scanned, Some(PathBuf::from("/r/skip/f"))),
+            (RootStatus::Scanned, Some(PathBuf::from("/r/skip/g"))),
+        ]
+    );
+    assert_eq!(
+        (r.totals().allocated, r.totals().unique),
+        (3 * 4096, 2 * 4096)
+    );
+}
+
+/// A nested file root renamed away before its directory is listed is seeded
+/// as its own tree; the allocation it shares with its new name is not
+/// counted twice in `unique`.
+#[test]
+fn nested_file_root_renamed_during_scan_not_double_counted() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/sub/f", 1, 100_000);
+    let mut gate = fs.gate("/r/sub");
+    let fs2 = fs.clone();
+    let t = std::thread::spawn(move || {
+        Engine::new(fs2, 2)
+            .scan(&opts(&["/r", "/r/sub/f"]), &CancelToken::new(), None)
+            .unwrap()
+    });
+    gate.entered.recv().unwrap();
+    fs.rename("/r/sub/f", "/r/sub/g");
+    gate.release();
+    let r = t.join().unwrap();
+    assert_eq!(r.roots()[1].status, RootStatus::Scanned, "{}", dump(&r));
+    assert_eq!(r.totals().unique, 100_000, "{}", dump(&r));
+}
+
+#[test]
+fn identity_semantics_are_worker_count_independent() {
+    let make = || {
+        let fs = rich_fs();
+        fs.file("/h/a", 8, 4096);
+        fs.link("/h/a", "/h/b");
+        fs.link("/h/a", "/h/sub/c");
+        fs
+    };
+    let roots = ["/h/sub/c", "/h/b", "/h", "/h/a", "/h/./a"];
+    let base = dump(&run(make(), &roots, 1));
+    for w in [2, 3, 8] {
+        assert_eq!(dump(&run(make(), &roots, w)), base, "workers={w}");
+    }
+}
+
+// ------------------------------------------------- lifecycle and progress
+
+/// Completion is reported after finalization, in phase order, exactly once.
+#[test]
+fn progress_phases_are_ordered_and_done_is_last() {
+    let engine = Engine::new(sample_fs(), 2);
+    let mut o = opts(&["/data"]);
+    o.progress_interval = Duration::from_millis(1);
+    let mut seen: Vec<Progress> = Vec::new();
+    let mut cb = |p: &Progress| seen.push(p.clone());
+    let r = engine.scan(&o, &CancelToken::new(), Some(&mut cb)).unwrap();
+    let phases: Vec<Phase> = seen.iter().map(|p| p.phase).collect();
+    assert!(phases.windows(2).all(|w| w[0] <= w[1]), "{phases:?}");
+    assert_eq!(
+        &phases[phases.len() - 2..],
+        &[Phase::Finalizing, Phase::Complete]
+    );
+    assert_eq!(seen.iter().filter(|p| p.done).count(), 1);
+    let last = seen.last().unwrap();
+    assert!(last.done && last.phase == Phase::Complete);
+    assert_eq!(last.entries, r.totals().entries());
+}
+
+/// Cancellation that arrives while the result is being finalized does not
+/// change it: the traversal was complete, so is the result.
+#[test]
+fn cancellation_during_finalization_keeps_a_complete_result() {
+    let engine = Engine::new(sample_fs(), 2);
+    let token = CancelToken::new();
+    let t2 = token.clone();
+    let mut cb = |p: &Progress| {
+        if p.phase == Phase::Finalizing {
+            t2.cancel();
+        }
+    };
+    let r = engine
+        .scan(&opts(&["/data"]), &token, Some(&mut cb))
+        .unwrap();
+    assert!(token.is_cancelled());
+    assert!(!r.info().interrupted);
+    assert!(r.complete());
+    assert_eq!(dump(&r), dump(&run(sample_fs(), &["/data"], 2)));
+}
+
+/// A root whose resolution blocks (hung mount) does not delay cancellation.
+#[test]
+fn cancellation_during_root_resolution_is_prompt() {
+    let fs = Arc::new(sample_fs());
+    let mut gate = fs.gate_resolve("/data");
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let handle = engine.spawn_scan(opts(&["/data"]));
+    gate.entered.recv().unwrap();
+    let t = Instant::now();
+    handle.cancel();
+    let r = handle.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(r.info().interrupted);
+    assert_eq!(r.roots()[0].status, RootStatus::NotScanned);
+    assert!(r.trees().is_empty());
+    gate.release();
+    // The engine is still usable once the blocked call returns.
+    let r = engine
+        .scan(&opts(&["/data"]), &CancelToken::new(), None)
+        .unwrap();
+    assert!(r.complete());
+}
+
+/// `ScanHandle` progress is latest-wins: a consumer that reads nothing until
+/// the scan is over still finds the final `done` snapshot, then the end.
+#[test]
+fn slow_progress_consumer_sees_completion() {
+    let engine = Arc::new(Engine::new(rich_fs(), 2));
+    let mut o = opts(&["/"]);
+    o.progress_interval = Duration::from_millis(1);
+    let handle = engine.spawn_scan(o);
+    let rx = handle.progress().clone();
+    let r = handle.join().unwrap();
+    let p = rx.recv().expect("final snapshot");
+    assert!(p.done, "{p:?}");
+    assert_eq!(p.phase, Phase::Complete);
+    assert_eq!(p.entries, r.totals().entries());
+    assert!(rx.recv().is_err(), "disconnected after the final snapshot");
+}
+
+/// A pool task (target discovery) blocked in the kernel does not delay
+/// cancellation, and repeated interrupted tasks keep the pool bounded.
+#[test]
+fn blocked_pool_task_is_cancellable_and_bounded() {
+    let workers = 2;
+    let engine = Engine::new(sample_fs(), workers);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+    for _ in 0..10 {
+        let token = CancelToken::new();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let rel = release_rx.clone();
+        let t2 = token.clone();
+        let waiter = std::thread::spawn(move || {
+            // Cancel once the task is running, or after a moment when every
+            // pool thread is already blocked and the task cannot start.
+            let _ = entered_rx.recv_timeout(Duration::from_millis(50));
+            t2.cancel();
+        });
+        let t = Instant::now();
+        let r = engine.run_blocking(&token, move || {
+            let _ = entered_tx.send(());
+            let _ = rel.recv(); // blocks until released
+            42
+        });
+        assert!(matches!(r, Err(ScanError::Interrupted)), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(2));
+        waiter.join().unwrap();
+        assert_eq!(engine.live_threads(), workers);
+        assert!(engine.busy_threads() <= workers);
+    }
+    drop(release_tx);
+    let token = CancelToken::new();
+    assert_eq!(engine.run_blocking(&token, || 7).unwrap(), 7);
+    assert!(run_with(&engine, &opts(&["/data"])).complete());
+}
+
+#[test]
+fn resolve_without_traversal_and_cancellation() {
+    let fs = Arc::new(sample_fs());
+    let engine = Engine::new(fs.clone(), 2);
+    let paths: Vec<PathBuf> = ["/data", "/missing", "/data/a.txt"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let r = engine.resolve(&paths, &CancelToken::new()).unwrap();
+    assert!(r[0].is_ok() && r[2].is_ok());
+    assert_eq!(r[1].as_ref().unwrap_err().class, ErrClass::Vanished);
+    assert!(fs.opened().is_empty(), "no directory is read");
+
+    let mut gate = fs.gate_resolve("/missing");
+    let token = CancelToken::new();
+    let t2 = token.clone();
+    let entered = gate.entered.clone();
+    let c = std::thread::spawn(move || {
+        entered.recv().unwrap();
+        t2.cancel();
+    });
+    assert!(matches!(
+        engine.resolve(&paths, &token),
+        Err(ScanError::Interrupted)
+    ));
+    c.join().unwrap();
+    gate.release();
+}
+
+/// A partial result is finalized and internally consistent: every
+/// directory's statistics are the sum of its children's.
+#[test]
+fn interrupted_result_is_finalized_and_consistent() {
+    let fs = Arc::new(MemFs::new());
+    wide_tree(&fs);
+    fs.file("/r/stuck/f", 1, 4096);
+    let mut gate = fs.gate("/r/stuck");
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let handle = engine.spawn_scan(opts(&["/r"]));
+    gate.entered.recv().unwrap();
+    handle.cancel();
+    let r = handle.join().unwrap();
+    gate.release();
+    assert!(r.info().interrupted);
+    let mut checked = 0;
+    for &t in r.trees() {
+        r.walk(t, |n| {
+            if n.is_dir() {
+                let mut sum = 0;
+                for c in n.children() {
+                    sum += r.node(c).stats().allocated;
+                }
+                assert_eq!(
+                    n.stats().allocated,
+                    sum + n.allocated(),
+                    "{}",
+                    n.path().display()
+                );
+                checked += 1;
+            }
+            true
+        });
+    }
+    assert!(checked > 0);
+    let st = r.node(find(&r, "/r/stuck")).state();
+    assert_ne!(st, State::Scanned, "unfinished work is never complete");
+}

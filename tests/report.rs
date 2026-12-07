@@ -1,0 +1,524 @@
+//! Report tests ported from the Go prototype (`internal/report/report_test.go`),
+//! including its two golden JSON documents, which must match byte for byte.
+#![allow(clippy::disallowed_methods)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use sweep::platform::Kind;
+use sweep::report::{self, Meta, Options, SortKey, TextOptions};
+use sweep::scanner::{CancelToken, Engine, ScanOptions};
+use sweep::storage::ScanResult;
+use sweep::testkit::MemFs;
+
+const FIXED_NOW: u64 = 1_796_551_200; // 2026-12-06T10:00:00Z
+
+fn now() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(FIXED_NOW)
+}
+
+fn meta() -> Meta {
+    let mut m = Meta::new("test", now());
+    m.params.workers = 4;
+    m
+}
+
+fn scan_fs(fs: MemFs, roots: &[&str]) -> ScanResult {
+    let o = ScanOptions::new(roots.iter().map(PathBuf::from).collect());
+    Engine::new(Arc::new(fs), 4)
+        .scan(&o, &CancelToken::new(), None)
+        .unwrap()
+        .with_timing(now(), Duration::from_millis(1500))
+}
+
+fn fixture() -> MemFs {
+    let m = MemFs::new();
+    m.file("/data/big.bin", 5_000_000, 5_001_000)
+        .file("/data/a/mid.bin", 2_000_000, 2_001_000)
+        .file("/data/a/deep/small.txt", 10, 4096)
+        .file("/data/b/tie1", 1000, 4096)
+        .file("/data/b/tie2", 1000, 4096)
+        .file("/data/ünï cödé/日本語 file.txt", 7, 4096)
+        .file("/data/secret/f", 1, 4096)
+        .fail_open("/data/secret", libc::EPERM)
+        .file("/data/h1", 100, 8192)
+        .link("/data/h1", "/data/a/h2");
+    m
+}
+
+fn json<T: serde::Serialize>(v: &T) -> String {
+    let mut out = Vec::new();
+    report::write_json(&mut out, v).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn text_scan(r: &report::ScanReport, home: Option<&str>) -> String {
+    let mut out = Vec::new();
+    report::write_scan_text(
+        r,
+        &mut out,
+        &TextOptions {
+            home: home.map(PathBuf::from),
+        },
+    )
+    .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn names(r: &report::ScanReport) -> String {
+    r.roots[0]
+        .entry
+        .as_ref()
+        .unwrap()
+        .children
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn depth_top_min_size_are_view_only() {
+    let res = scan_fs(fixture(), &["/data"]);
+    let full = *res.totals();
+    let r0 = report::build_scan(
+        &res,
+        Options {
+            depth: 0,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    assert!(
+        r0.roots[0].entry.as_ref().unwrap().children.is_empty(),
+        "depth 0 must list no children"
+    );
+    let r1 = report::build_scan(
+        &res,
+        Options {
+            depth: 1,
+            top: 2,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    let e = r1.roots[0].entry.as_ref().unwrap();
+    assert_eq!((e.children.len(), e.children_omitted), (2, 4));
+    assert_eq!(names(&r1), "big.bin,a");
+    let r3 = report::build_scan(
+        &res,
+        Options {
+            depth: 3,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    assert!(
+        !r3.roots[0].entry.as_ref().unwrap().children[1]
+            .children
+            .is_empty()
+    );
+    for r in [&r0, &r1, &r3] {
+        assert_eq!(
+            (r.totals.allocated_bytes, r.totals.files),
+            (full.allocated, full.files),
+            "presentation changed totals"
+        );
+    }
+    let rm = report::build_scan(
+        &res,
+        Options {
+            depth: 1,
+            min_size: 1_000_000,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    assert_eq!(
+        names(&rm),
+        "big.bin,a,secret",
+        "unreadable dir must stay visible"
+    );
+}
+
+#[test]
+fn sorting_deterministic() {
+    let res = scan_fs(fixture(), &["/data"]);
+    for _ in 0..5 {
+        let r = report::build_scan(
+            &res,
+            Options {
+                depth: 1,
+                ..Options::default()
+            },
+            &meta(),
+        );
+        assert_eq!(names(&r), "big.bin,a,b,h1,ünï cödé,secret");
+    }
+    let r = report::build_scan(
+        &res,
+        Options {
+            depth: 1,
+            sort: SortKey::Logical,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    assert_eq!(names(&r), "big.bin,a,b,h1,ünï cödé,secret");
+}
+
+#[test]
+fn incomplete_is_explicit() {
+    let res = scan_fs(fixture(), &["/data"]);
+    let r = report::build_scan(
+        &res,
+        Options {
+            depth: 1,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    assert!(!r.scan.complete && r.totals.lower_bound && r.totals.unreadable == 1);
+    let e = r.roots[0].entry.as_ref().unwrap();
+    let secret = e.children.iter().find(|c| c.name == "secret").unwrap();
+    assert_eq!(secret.state, "unreadable");
+    assert!(!secret.complete);
+    assert_eq!(r.issues.total, 1);
+    assert_eq!(r.issues.by_class.get("operation_not_permitted"), Some(&1));
+    let out = text_scan(&r, None);
+    for want in [
+        "INCOMPLETE",
+        "[unreadable]",
+        "≥",
+        "Full Disk Access",
+        "TOTAL",
+    ] {
+        assert!(out.contains(want), "text output lacks {want:?}:\n{out}");
+    }
+}
+
+#[test]
+fn missing_root_rendering() {
+    let res = scan_fs(fixture(), &["/nope", "/data"]);
+    let r = report::build_scan(&res, Options::default(), &meta());
+    assert_eq!(r.roots[0].status, "missing");
+    assert!(r.roots[0].entry.is_none() && r.roots[0].error.is_some());
+    assert!(text_scan(&r, None).contains("[missing]"));
+}
+
+#[test]
+fn overlap_and_hard_link_totals() {
+    let res = scan_fs(fixture(), &["/data", "/data/a"]);
+    let r = report::build_scan(&res, Options::default(), &meta());
+    assert_eq!(r.roots[1].status, "covered");
+    let single = report::build_scan(&scan_fs(fixture(), &["/data"]), Options::default(), &meta());
+    assert_eq!(r.totals, single.totals, "overlap inflated totals");
+    assert!(
+        r.totals.unique_bytes < r.totals.allocated_bytes,
+        "hard link not deduplicated in unique bytes"
+    );
+    let out = text_scan(&r, None);
+    assert!(
+        out.contains("inside another requested location") && out.contains("unique"),
+        "{out}"
+    );
+}
+
+#[test]
+fn files_report() {
+    let res = scan_fs(fixture(), &["/data"]);
+    let r = report::build_files(
+        &res,
+        Options {
+            min_size: 5000,
+            top: 2,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    assert_eq!(r.matched.count, 4);
+    let paths: Vec<_> = r.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["/data/big.bin", "/data/a/mid.bin"]);
+    let all = report::build_files(
+        &res,
+        Options {
+            min_size: 5000,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    // a/h2 comes first in sorted traversal order and owns the bytes.
+    assert_eq!(all.files[3].path, "/data/h1");
+    assert!(all.files[3].duplicate_link && all.files[3].nlink == 2 && !all.files[2].duplicate_link);
+    let mut out = Vec::new();
+    report::write_files_text(&all, &mut out, &TextOptions::default()).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("hard link"), "{out}");
+    assert!(out.contains("2024-01-0"), "local date column: {out}");
+    // `files` is never null.
+    let none = report::build_files(
+        &res,
+        Options {
+            min_size: u64::MAX / 2,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    assert!(json(&none).contains("\"files\": []"));
+}
+
+#[test]
+fn invalid_utf8_paths_and_escaped_names() {
+    let m = MemFs::new();
+    m.mkdir_all("/r")
+        .file_raw(b"/r/bad\xff\xfename", 1, 4096)
+        .file("/r/line\nbreak\x1b[31m", 1, 4096);
+    let res = scan_fs(m, &["/r"]);
+    let r = report::build_scan(
+        &res,
+        Options {
+            depth: 1,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    let e = r.roots[0].entry.as_ref().unwrap();
+    let bad = e
+        .children
+        .iter()
+        .find(|c| !c.path_b64.is_empty())
+        .expect("invalid UTF-8 path carried as path_b64");
+    assert_eq!(bad.path_b64, "L3IvYmFk//5uYW1l");
+    assert_eq!(bad.path, "/r/bad\u{FFFD}\u{FFFD}name");
+    let j = json(&r);
+    serde_json::from_str::<serde_json::Value>(&j).unwrap();
+    let out = text_scan(&r, None);
+    assert!(
+        !out.contains("\x1b[31m") && !out.contains("line\nbreak"),
+        "control characters leaked: {out:?}"
+    );
+    assert!(out.contains(r#""bad\xff\xfename""#), "{out}");
+}
+
+#[test]
+fn unicode_and_whitespace_text() {
+    let r = report::build_scan(
+        &scan_fs(fixture(), &["/data"]),
+        Options {
+            depth: 2,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    let out = text_scan(&r, None);
+    assert!(
+        out.contains("日本語 file.txt") && out.contains("ünï cödé"),
+        "{out}"
+    );
+}
+
+#[test]
+fn home_abbreviation_respects_path_boundaries() {
+    let m = MemFs::new();
+    m.file("/home/u/.cache/x", 1, 4096)
+        .file("/home/user2/x", 1, 4096);
+    let res = scan_fs(m, &["/home/u/.cache", "/home/user2"]);
+    let out = text_scan(
+        &report::build_scan(&res, Options::default(), &meta()),
+        Some("/home/u"),
+    );
+    assert!(out.contains("~/.cache"), "{out}");
+    assert!(
+        out.contains("/home/user2") && !out.contains("~ser2"),
+        "{out}"
+    );
+}
+
+#[test]
+fn issues_are_capped_and_ordered() {
+    let m = MemFs::new();
+    for i in 0..250 {
+        m.file(&format!("/x/d{i:03}/f"), 1, 1)
+            .fail_open(&format!("/x/d{i:03}"), libc::EACCES);
+    }
+    let r = report::build_scan(&scan_fs(m, &["/x"]), Options::default(), &meta());
+    assert_eq!(
+        (r.issues.total, r.issues.items.len(), r.issues.truncated),
+        (250, 200, true)
+    );
+    assert_eq!(r.issues.items[0].path, "/x/d000");
+    assert_eq!(r.issues.items[0].message, "open: permission denied");
+}
+
+#[test]
+fn root_symlink_is_reported_not_followed() {
+    let m = MemFs::new();
+    m.file("/real/f", 1, 4096).symlink("/link", "/real");
+    let r = report::build_scan(
+        &scan_fs(m, &["/link"]),
+        Options {
+            depth: 1,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    let e = r.roots[0].entry.as_ref().unwrap();
+    assert_eq!(
+        (e.kind, r.roots[0].status),
+        (Kind::Symlink.as_str(), "scanned")
+    );
+    assert!(r.roots[0].error.is_none(), "the root itself was scanned");
+    let it = &r.issues.items[0];
+    assert_eq!(
+        (it.path.as_str(), it.op, it.class, it.warning),
+        ("/link", "resolve", "symlink_not_followed", true)
+    );
+    assert_eq!(r.issues.by_class.get("warning"), Some(&1));
+    assert!(
+        r.scan.complete,
+        "a warning does not make the scan incomplete"
+    );
+}
+
+fn golden(name: &str, got: &str) {
+    let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, got).unwrap();
+    }
+    let want = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        got == want,
+        "{name} differs from golden (UPDATE_GOLDEN=1 to rewrite)\n--- got ---\n{got}"
+    );
+}
+
+/// The Go prototype's golden documents, unchanged: same fixture, same bytes.
+#[test]
+fn scan_json_matches_go_golden() {
+    let res = scan_fs(fixture(), &["/data", "/missing"]);
+    let r = report::build_scan(
+        &res,
+        Options {
+            depth: 2,
+            top: 4,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    golden("go-scan.golden.json", &json(&r));
+}
+
+#[test]
+fn files_json_matches_go_golden() {
+    let res = scan_fs(fixture(), &["/data"]);
+    let r = report::build_files(
+        &res,
+        Options {
+            min_size: 5000,
+            top: 3,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    golden("go-files.golden.json", &json(&r));
+}
+
+#[test]
+fn json_schema_shape() {
+    let res = scan_fs(fixture(), &["/data"]);
+    let v: serde_json::Value = serde_json::from_str(&json(&report::build_scan(
+        &res,
+        Options {
+            depth: 1,
+            ..Options::default()
+        },
+        &meta(),
+    )))
+    .unwrap();
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["kind"], "scan");
+    assert_eq!(v["scan"]["follow_symlinks"], false);
+    for k in [
+        "tool",
+        "generated_at",
+        "scan",
+        "presentation",
+        "totals",
+        "roots",
+        "issues",
+    ] {
+        assert!(v.get(k).is_some(), "missing top-level key {k}");
+    }
+}
+
+#[test]
+fn targets_and_disk_goldens() {
+    use sweep::platform::Volume;
+    use sweep::targets::{self, Env, Presence};
+    let ts = targets::resolve(&Env {
+        home: PathBuf::from("/home/u"),
+        getenv: &|_| None,
+        read_file: &|_| None,
+        probe: None,
+    });
+    let st: Vec<Presence> = ts
+        .iter()
+        .enumerate()
+        .map(|(i, _)| [Presence::Present, Presence::Missing, Presence::Inaccessible][i % 3])
+        .collect();
+    let tr = report::build_targets(&ts, &st, &meta());
+    golden("targets.golden.json", &json(&tr));
+    let mut out = Vec::new();
+    report::write_targets_text(
+        &tr,
+        &mut out,
+        &TextOptions {
+            home: Some("/home/u".into()),
+        },
+    )
+    .unwrap();
+    golden("targets.golden.txt", &String::from_utf8(out).unwrap());
+
+    let vols = [
+        Volume {
+            mount_point: "/System/Volumes/Data".into(),
+            device: "/dev/disk3s5".into(),
+            fs_type: "apfs".into(),
+            total: 994_662_584_320,
+            used: 743_000_000_000,
+            available: 229_000_000_000,
+            read_only: false,
+            local: true,
+        },
+        Volume {
+            mount_point: "/Volumes/Empty".into(),
+            device: "/dev/disk9s1".into(),
+            fs_type: "exfat".into(),
+            total: 1_000_000,
+            used: 1_000_000,
+            available: 0,
+            read_only: true,
+            local: true,
+        },
+    ];
+    let dr = report::build_disk(&vols, &meta());
+    golden("disk.golden.json", &json(&dr));
+    let mut out = Vec::new();
+    report::write_disk_text(&dr, &mut out, &TextOptions::default()).unwrap();
+    golden("disk.golden.txt", &String::from_utf8(out).unwrap());
+}
+
+#[test]
+fn scan_text_golden() {
+    let res = scan_fs(fixture(), &["/data", "/missing", "/data/a"]);
+    let r = report::build_scan(
+        &res,
+        Options {
+            depth: 2,
+            top: 4,
+            ..Options::default()
+        },
+        &meta(),
+    );
+    golden("scan.golden.txt", &text_scan(&r, None));
+}

@@ -1,0 +1,427 @@
+# Architecture
+
+`sweep` measures where storage goes. This release is **strictly read-only**: it
+scans, accounts and reports. Deciding what may be removed, and removing it, are
+separate future components that will consume the data described here.
+
+This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
+the Go prototype (ziflex/sweep#1, commit `2d31372`), whose design this document
+was ported from, and fixes the prototype's concurrency and race defects
+(table at the end).
+
+## Components
+
+One Cargo package: a library with a thin binary.
+
+```
+src/main.rs                 signals, real dependencies, exit status (no logic)
+src/cli/                    clap commands; scan -> build report -> render; progress line
+src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
+src/storage/                arena builder, immutable ScanResult, aggregation  (no OS code)
+src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
+src/targets/                registry of well-known locations, passive resolution, opt-in probes
+src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
+src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
+src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader
+src/platform/localtime.rs   localtime_r for the `files` date column
+src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
+```
+
+Dependency direction: `cli → report → storage ← scanner → platform ← darwin`;
+`targets` stands alone. `storage`, `report`, `scanner` and `platform/mod.rs`
+contain no operating-system calls and are tested against `testkit::MemFs`.
+
+| Component | Responsibility | Must not |
+|---|---|---|
+| `platform` | Define how the scanner reads a filesystem: `resolve_root`, `lstat`, `open_dir(path, expected identity)` → `DirReader::read_batch` | contain OS code; expose any mutating operation |
+| `platform::darwin` | Implement it with read-only system calls | do anything but read |
+| `scanner` | Build the tree concurrently under fixed bounds; honour cancellation | decide what is "junk"; print anything |
+| `storage` | Hold the tree, aggregate it, answer queries | touch the filesystem |
+| `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
+| `report` | Turn a `ScanResult` into a view model and render it | scan, or truncate the scan |
+| `cli` | Parse flags, run the pipeline, map outcomes to exit codes | contain accounting logic |
+
+## Ownership and lifecycle
+
+```
+        ┌──────────── Engine (long-lived) ────────────┐
+        │ fixed pool: `workers` OS threads            │
+        │ bounded job channel (capacity = workers)    │
+        └───────▲──────────────────────────┬──────────┘
+          Job   │ (owned: path, expected   │ Msg::Dir (owned listing)
+                │  identity, scan handle)  ▼  per-scan unbounded channel
+   ┌────────────┴─────────────────────────────────────────┐
+   │ Coordinator = the thread that calls Engine::scan     │
+   │ owns ScanBuilder, task table, frontier, visited set  │
+   │ commit listing + admit children in ONE step          │
+   └──────────────────────────┬───────────────────────────┘
+                              │ ScanBuilder::finish(self)
+                              ▼
+                 ScanResult (immutable, Send + Sync)
+```
+
+* **Engine.** Owns a fixed pool of worker threads fed by a bounded channel.
+  Created once per process (a TUI keeps one across scans). Threads blocked in
+  the kernel on behalf of a cancelled scan stay in the pool, so threads and
+  descriptors are bounded by `workers` no matter how many scans are cancelled
+  (`repeated_cancelled_scans_stay_bounded`).
+* **Workers** own only the job they execute: one open directory (an
+  `OwnedFd`, closed on drop) and the `Listing` they build. They never see the
+  tree. Before each job and between batches of 256 entries they check whether
+  their scan is still live; a job from a finished scan is skipped.
+* **Coordinator.** The calling thread alone owns `ScanBuilder`. For each
+  listing it receives it, in one single-threaded step: sorts entries
+  bytewise, applies exclusions, the filesystem boundary and directory-identity
+  dedupe, appends the children contiguously, marks the directory `scanned`,
+  and admits the child directories. It keeps at most two jobs per worker
+  outstanding (one running, one queued, so a worker never idles while the
+  coordinator processes its previous listing); the rest wait in a LIFO
+  frontier of paths — never descriptors, which a job opens only when it runs.
+  Default `workers` is `min(CPUs, 8)` (measured; see performance.md).
+  **Publication and admission are one step**, so the Go prototype's
+  publish-before-admit race cannot occur.
+* **Pessimistic default.** Every directory is inserted as `not_scanned` and
+  becomes `scanned` only when its listing is committed. Whatever the moment of
+  cancellation, unfinished work can never be reported as complete
+  (`cancellation_at_every_directory_is_coherent` cancels at every directory of
+  a tree in turn).
+* **Typestate.** `ScanBuilder::finish(self)` consumes the builder, runs the
+  aggregation and returns `ScanResult`, which has only `&self` accessors and
+  is `Send + Sync` (compile-time assertion). Workers never hold either type.
+* **Late results.** Results travel over a channel that belongs to one scan.
+  When `scan` returns, the receiver is dropped; a worker finishing later
+  fails to send and its listing is dropped. Late results cannot reach any
+  result by construction — there is no shared mutable tree to corrupt.
+
+### Scan lifecycle and progress
+
+The CLI runs five phases; only the middle three belong to the scanner and
+appear in `Progress::phase`:
+
+| Phase | Where it runs | Work | Cancellation |
+|---|---|---|---|
+| discovery | `Engine::run_blocking` (one pool task) | target registry: environment, configuration files, `--probe` queries | returns `Interrupted` at once; the CLI exits 130 with "interrupted during target discovery" and prints no report; probes see the token and kill their process group |
+| `Resolving` | pool `Root` jobs | `realpath` of the parent, `lstat` of the final component, ancestor identities; for default targets this *is* the existence check | the scan finishes with every unresolved root `not_scanned` |
+| `Traversing` | pool `Dir` jobs + coordinator | reading directories | see the cancellation contract below |
+| `Finalizing` | coordinator thread | `ScanBuilder::finish` (one CPU pass, no I/O; ≈ 34M entries/s, i.e. ≈ 30 ms per million, performance.md) | **not interrupted**: a cancel arriving now changes nothing; `interrupted` reflects traversal only |
+| `Complete` | — | the immutable `ScanResult` exists | the CLI still prints the report and exits with the code `interrupted` implies |
+
+* `Engine::run_blocking(cancel, f)` runs `f` on the existing fixed pool and
+  waits in `select!` on its result and the cancel token. A task blocked in the
+  kernel keeps its slot until the kernel returns, exactly like an abandoned
+  directory read, so repeated interrupted calls cannot accumulate threads
+  (`blocked_pool_task_is_cancellable_and_bounded`). Queueing itself never
+  blocks past cancellation (the bounded queue may be full of blocked reads).
+  The discovery task may run up to four probes in scoped threads, each bounded
+  by its timeout and the token, all joined before the task ends.
+* `Engine::resolve(paths, cancel)` resolves paths like scan roots without
+  reading any directory (`sweep targets`).
+* There is **no synchronous filesystem call on the CLI thread** before the
+  scan: the former per-target `lstat` pre-check is gone. Every default target
+  becomes a root; `Missing` roots of a default-target run are reported as
+  `targets_not_present`, and "nothing to scan" is decided after resolution.
+* **Progress contract.** Snapshots are ordered by phase. The last snapshot has
+  `phase == Complete` and `done == true` and is sent *after* `finish`, so a
+  completion notification always means the result exists.
+  `ScanHandle::progress` is latest-wins: a capacity-1 channel whose sender
+  replaces an unconsumed snapshot, and which is closed after the final one —
+  a consumer that reads nothing until the end still receives the completion
+  snapshot, then disconnection (`slow_progress_consumer_sees_completion`).
+
+### Cancellation contract
+
+`CancelToken::cancel` sets a flag and disconnects a wake-up channel, so the
+coordinator's `select!` returns immediately. The coordinator then stops
+dispatching, leaves every unfinished directory `not_scanned`, drops the
+receiver and finishes. No grace period exists (the Go prototype needed 2 s
+because workers mutated nodes). Guarantees, precisely:
+
+* `scan` returns a final, immutable `ScanResult` without waiting for any
+  worker; measured latency is in [performance.md](performance.md).
+* System calls already in progress (`open`, `getdirentries`,
+  `getattrlistbulk`, `fstatat`, `realpath`) are **not interruptible**. Their
+  thread keeps running until the kernel returns, holding at most one directory
+  descriptor and one listing; the output is discarded.
+* While such calls are pending, a subsequent scan on the same engine has
+  `workers − blocked` threads available; stalls are reported through
+  `Progress::stalled` (reads pending ≥ 3 s).
+* The CLI exits after the report is printed; a second Ctrl+C exits at once.
+
+### Three identities
+
+A path names an *entry*; an entry refers to an *object*; an object owns an
+*allocation*. Hard links make the three differ, so they are kept apart:
+
+| Identity | Key | Used for |
+|---|---|---|
+| directory traversal | `(dev, ino)` of a directory | read each directory once: root dedupe, nested-root detection, `already_visited` |
+| namespace entry | a directory: its traversal identity; a non-directory: `(parent directory (dev, ino), stored entry name)`; fallback when the parent cannot be identified: the resolved path | root dedupe and binding of nested file roots |
+| allocation | `(dev, ino, birth time)` of a non-directory | `unique_bytes` (accounting.md) |
+
+Consequences: two hard links `a.txt` and `b.txt` requested as roots are two
+entries (both `scanned`, two trees, logical and allocated bytes counted for
+each) sharing one allocation (`unique_bytes` once). `f`, `./f`, a case variant
+or an NFD spelling of `f` name the same entry (`duplicate`). The *stored* name
+comes from `realpath`, which on APFS returns the directory entry's own name
+for the link that was looked up — including case and normalisation aliases of
+a multiply-linked file (experiment in accounting.md); it is accepted only if
+it resolves to the same identity under the same parent, otherwise the
+requested name is used.
+
+### Roots and overlap (identity is authoritative)
+
+1. Each requested root is resolved as a pool job (it can block on network or
+   privacy checks): the parent is `realpath`ed and `lstat`ed (the entry's
+   parent identity), and the final component `lstat`ed — **never followed**.
+   A final symbolic link is reported as a symlink entry with a
+   `symlink_not_followed` warning (the Go prototype silently scanned the
+   target).
+2. A root with the same namespace-entry identity as an earlier one is a
+   `duplicate` (case variants, NFC/NFD spellings, firmlinks of directories;
+   aliases of the same file entry). Distinct hard links are not duplicates.
+3. A root whose ancestor (found by `lstat`ing the resolved path's ancestors)
+   has the traversal identity of another root is **nested**: it is not
+   traversed again. A nested directory root is bound (`covered`) to the
+   directory the covering traversal admits with its identity; a nested file
+   root is bound to the entry with its stored name in the listing of its
+   parent directory — never to another hard link of the same file. There is
+   **no fuzzy name matching**: the stored name is exact bytes, and the
+   lookup is one hash probe per directory that has nested file roots.
+4. Nested roots the covering scan never entered (inside an excluded, other-
+   filesystem, unreadable or changed location, or a file renamed away during
+   the scan) are scanned as their own tree once the covering traversal is
+   done; the covering node contributes no bytes in those cases, and
+   allocation identity keeps `unique_bytes` from counting a renamed file
+   twice.
+5. A directory seen twice during traversal (concurrent rename, HFS+ directory
+   hard links) becomes `already_visited` with a `changed` warning.
+
+### Identity-verified reads (`platform::darwin`)
+
+* `open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)`. Root
+  paths are resolved beforehand, so legitimate paths contain no symbolic
+  links; `O_NOFOLLOW_ANY` rejects a link inserted into *any* component
+  concurrently (`ELOOP` → class `changed`). `O_DIRECTORY` makes reading file
+  contents structurally impossible.
+* `fstat` on the opened descriptor must return the `(dev, ino)` recorded when
+  the directory was discovered; otherwise the directory was replaced and the
+  read is refused (`changed`).
+* Entries are examined relative to that descriptor (`fstatat` or
+  `getattrlistbulk`), so a concurrent rename of an ancestor cannot redirect
+  metadata reads.
+* **Mount boundaries.** A child is a boundary if its `st_dev` differs from the
+  root's **or** it is a mount point. The second test matters on APFS volume
+  groups: `/System/Volumes/Data` reports the same `st_dev` as the sealed system
+  volume. The `fstatat` backend consults a mount table captured with
+  `getfsstat` when the provider is created; the bulk backend uses the kernel's
+  `DIR_MNTSTATUS_MNTPOINT`. (Without this, scanning `/System/Volumes` walks
+  the entire data volume and reaches the `auto_home` automount — found during
+  qualification.)
+
+### Metadata backends
+
+| Backend | Calls per directory | Notes |
+|---|---|---|
+| `fstatat` | `getdirentries` + one `fstatat(AT_SYMLINK_NOFOLLOW)` per entry | what `fts`/`du` do |
+| `bulk` | `getattrlistbulk` (≈ 64 KiB of entries per call) + one `fstatat` per *directory* entry | directories are re-examined because the kernel reports the covered directory for mount points and the firmlink object (not its target) for firmlinks such as `/usr/local` |
+
+`bulk` is the default (`--metadata-backend fstatat` selects the other, a
+hidden diagnostic flag).
+
+**Bulk attribute contract.** The kernel reports, per entry, which requested
+attributes it actually returned. `platform::attrbuf::check` enforces:
+
+| Group | Attributes | Required for | If missing |
+|---|---|---|---|
+| traversal | `NAME` | all | the buffer is malformed (backend fallback) |
+| traversal | `OBJTYPE` | all | re-examine with `fstatat` |
+| traversal | `DIR_MOUNTSTATUS` | directories | mount table decides |
+| identity | `DEVID`, `FILEID` | non-directories | re-examine with `fstatat` |
+| accounting | `FILE_ALLOCSIZE`, and `FILE_DATALENGTH` or `FILE_TOTALSIZE` | non-directories | re-examine with `fstatat` |
+| descriptive | times, `ACCESSMASK`, link count | — | 0 = not reported |
+
+A per-entry error also means re-examination. A value whose bit *was* returned
+is trusted even when it is 0 (an empty file), so "missing" and "zero" are
+never confused. Re-examination is one descriptor-relative
+`fstatat(AT_SYMLINK_NOFOLLOW)`; if it fails the entry gets that error
+(`unreadable`) and carries **no identity** — it never enters allocation
+accounting with a defaulted `(0, 0)`. Directories are always re-examined
+(table above), so the contract applies to their bulk metadata only for
+traversal.
+
+**Backend fallback.** If `getattrlistbulk` reports that the filesystem cannot
+serve it (`ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, `ENOSYS`) or returns a malformed
+buffer, the same identity-verified descriptor is rewound and read with
+`getdirentries` + `fstatat` for the rest of that directory, skipping names
+already emitted, so no entry is duplicated or lost and no second `open` (with
+its own race window) is needed. Other errors (`EACCES`, `EIO`, …) are real
+read errors: entries listed so far are kept and the directory is
+`unreadable`. The state machine is tested against a fake source that injects
+missing attributes, errors after N entries and failing fallbacks; on real
+systems (`/usr`, `/System/Library/Frameworks`, `/Library`, `/Applications`,
+`/dev`, and a fixture of symlinks, FIFOs, sockets and compressed files) no
+entry needed re-examination. Both produce identical metadata (except directory link counts, which no
+accounting uses) on synthetic fixtures (sparse, compressed, hard links,
+symlinks, FIFOs, NFD names, > one buffer of entries) and on `/usr`,
+`/Library/Apple` and `/System/Volumes`; see
+[performance.md](performance.md#native-api-qualification). Buffer parsing is
+safe, bounds-checked Rust in `platform::attrbuf`, tested on synthetic and
+truncated buffers on every platform (and under Miri in CI).
+
+## Storage model
+
+An index-based arena (the Go prototype measured 340–410 B per entry with
+pointer nodes):
+
+* `Vec<NodeRecord>`: one 88-byte `#[repr(C)]` record per entry — `ino`,
+  `logical`, `allocated`, four timestamps (ns), `parent`, `first_child`,
+  `child_count` (children are **contiguous** and name-sorted), `name_off`,
+  `nlink`, `stats` slot, `name_len`, interned device index, `mode`, packed
+  kind/state, flags. A `const` assertion pins the size.
+* Names: one byte arena of raw bytes (never assumed UTF-8). A tree root's
+  name is its absolute path; paths are rebuilt by walking parents.
+* `Stats` only for directories (and nodes with children); issues in parallel
+  arrays sorted by node; messages rendered from `errno` at report time.
+* `NodeId` is a `u32`: more than 4 Gi entries is an explicit `CapacityError`.
+* Ids are stable within one result. All observable output is ordered by name,
+  so results are deterministic regardless of arrival order or worker count
+  (`deterministic_across_worker_counts`, `deterministic_across_workers`).
+
+### States
+
+| State | Meaning | Incomplete? |
+|---|---|---|
+| `scanned` | examined normally | no |
+| `unreadable` | open/list/stat failed — size **unknown, not zero** | **yes** |
+| `not_scanned` | not reached before cancellation | **yes** |
+| `excluded` | matched `--exclude` | no (policy) |
+| `other_filesystem` | boundary not entered | no (policy) |
+| `already_visited` | a directory identity seen before (rename, alias) | no (policy) |
+
+Policy-skipped nodes keep their metadata for display but contribute **no
+size**; they count only in `skipped`. A subtree is complete iff it contains no
+`unreadable` and no `not_scanned` node; reports print incomplete totals as
+lower bounds (`≥`, `lower_bound: true`).
+
+### Aggregation
+
+`finish` runs one single-threaded pass: a preorder over trees sorted by path,
+then an identity sort of all non-directory entries by `(dev, ino, birthtime,
+preorder position)` — the first sighting in preorder owns the bytes
+(`unique_bytes`), independent of the `nlink` observed at scan time — then a
+reverse-preorder accumulation of `Stats`. Details and limitations:
+[accounting.md](accounting.md).
+
+## Partial scans and errors
+
+Failures never abort a scan. Each is an `Issue` on the node (`op`, class,
+`errno`, `warning`). Classes: `permission_denied` (EACCES),
+`operation_not_permitted` (EPERM; on macOS usually privacy protection),
+`vanished` (ENOENT/ENOTDIR at `lstat`), `changed` (identity mismatch or a
+symbolic link appeared: the entry changed while being scanned and was not
+followed), `symlink_not_followed` (a requested root is a symbolic link) and
+`error`. A file vanishing between listing and `lstat` is a warning. The CLI
+exits 0 for permission-limited scans and states the incompleteness in the
+report (and on stderr for JSON); 130 for interruption.
+
+## Platform boundaries
+
+macOS code is confined to `platform::darwin` and `platform::localtime`.
+Everything else is portable and tested on Linux in CI against `MemFs`, which
+injects permission errors, vanishing entries, partial listings, extra
+devices, directory aliases, case-insensitive and normalisation-insensitive
+lookup, runtime renames and symlink swaps, and **gates** that block a reader
+inside `open_dir` until the test releases it (deterministic race tests
+without sleeps). On other operating systems the binary prints that only macOS
+is supported.
+
+### `unsafe` inventory
+
+All in platform integration; each block has a `SAFETY:` comment; clippy
+denies undocumented unsafe blocks and multiple unsafe operations per block.
+
+| Location | Call | Invariant |
+|---|---|---|
+| `platform/darwin/bulk.rs` | `getattrlistbulk` | valid owned fd; live `attrlist`; buffer pointer/length describe an initialised exclusive allocation; nothing retained |
+| `platform/darwin/volumes.rs` (3) | `getfsstat` count; `getfsstat` fill; `Vec::set_len` | buffer capacity ≥ byte size passed; length set to the count the kernel filled (≤ capacity); `statfs` is plain data |
+| `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
+
+The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
+
+## Technology decisions
+
+| Need | Choice | Why / alternatives |
+|---|---|---|
+| Concurrency | std threads + `crossbeam-channel` (`select!` over results, cancel, ticker) | Blocking syscalls are the workload; an async runtime (Tokio) adds nothing and cannot interrupt them either. `rayon` cannot abandon blocked tasks; `walkdir`/`jwalk` offer neither identity verification nor abandonment. |
+| File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers); `libc` only for `getattrlistbulk`, `getfsstat`, `localtime_r` | minimal `unsafe` |
+| Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
+| CLI | `clap` (derive) | usage errors exit 2 |
+| JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
+| Signals | `ctrlc` (SIGINT/SIGTERM) | first cancels, second exits 130 |
+| Errors | `thiserror` | |
+| In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
+| Not adopted | `tracing` (no consumer before the TUI), `loom` (the shared protocol is channels plus one atomic flag; every state transition happens on the coordinator thread — nothing custom to model) | revisit with the TUI |
+| Read-only guard | clippy `disallowed-methods` (every mutating `std::fs`, `rustix::fs`, `libc` call) denied for all code; fixture-creating tests/examples opt out explicitly at file level | replaces Go's `internal/guard` |
+
+## How future components consume the data
+
+* **TUI.** Keep an `Engine` and run `Engine::spawn_scan`, which returns a
+  `ScanHandle` (`cancel`, latest-wins `progress` channel, `join`). Navigate the
+  immutable `ScanResult` with `node`, `children`, `stats`, `path`; sorting and
+  filtering belong in the view, exactly as `report::build_scan` does it.
+* **Classification** is a pure function over node metadata plus the `targets`
+  registry; it produces labels and leaves storage unchanged.
+* **Cleanup planning** consumes `unique` vs `allocated` (deleting one hard link
+  frees nothing) and must revalidate against the live filesystem before acting
+  — a `ScanResult` is a snapshot. The clippy read-only guard needs an explicit,
+  reviewed exception for the first module that mutates anything.
+* **History.** `ScanResult` and the JSON report are plain data.
+
+## Go prototype defects and their resolution
+
+| # | Defect (Go `2d31372`) | Resolution | Regression test(s) |
+|---|---|---|---|
+| 1 | Publish-before-admit race: children published as `scanned` could be orphaned by `abandon` and never read — silent undercount reported as complete | publication and admission are one coordinator step; directories start `not_scanned` | `cancellation_at_every_directory_is_coherent`, `cancelled_before_start` |
+| 2 | Abandoned workers mutated nodes after `Scan` returned (data race on a "final" tree) | workers never touch the tree; per-scan channel dropped on return; `ScanResult` immutable | `repeated_cancelled_scans_stay_bounded`, `stalled_reads_are_reported` |
+| 3 | Symlink TOCTOU: `os.Open` followed a directory replaced by a symlink after `lstat` | `O_NOFOLLOW_ANY` + `O_DIRECTORY` + `fstat` identity check | `directory_replaced_by_symlink_is_not_followed`, `intermediate_component_replaced_by_symlink`, `directory_identity_change_is_detected` (MemFs), `directory_swapped_for_symlink_is_not_followed`, `directory_replaced_is_detected_by_identity` (real APFS) |
+| 4 | Final-symlink roots silently scanned their target | final component never followed; `symlink_not_followed` warning | `root_symlink_is_not_followed`, `symlinks_are_never_followed`, `symlinks_never_followed_and_root_symlink_recorded` |
+| 5 | Nested-root fallback matched names (exact, then `EqualFold`) — NFC/NFD or firmlink spellings scanned twice | identity-only binding during traversal | `overlapping_roots_unicode_normalisation_alias`, `overlapping_roots_firmlink_alias`, `nested_file_root_is_covered_not_double_counted`, `case_insensitive_overlap` |
+| 6 | Hard-link dedupe keyed on `nlink > 1` at observation: a link created mid-scan double counted | identity-based attribution for every non-directory | `hard_link_created_during_scan_counted_once`, storage `inode_reuse…` |
+| 7 | Concurrent rename could visit a directory twice | directory identity dedupe (`already_visited` + `changed` warning) | `directory_renamed_during_scan_not_double_counted` |
+| 8 | Tool probes ran by default (`go env` may download a toolchain; npm/brew write state) | passive by default; `--probe` opt-in, hardened | `binary_runs_no_tools_without_probe`, `exec_probe_hardening` |
+| 9 | Registry lacked `~/.pnpm-store`, `~/.yarn`, `~/Library/Developer` | added (`pkg.pnpm.legacy`, `pkg.yarn.legacy`, `apple.developer`) | `registry_invariants`, `defaults` |
+| 10 | Progress line abbreviated `$HOME` without a `/` boundary | boundary-aware abbreviation (also in reports) | `line_is_sanitized_truncated_and_abbreviated`, `home_abbreviation_respects_path_boundaries` |
+| 11 | `st_dev`-only boundary: `/System/Volumes/Data` (APFS volume group) shares the system volume's device id, so it was entered | mount table / mount status | `mount_points_are_boundaries` |
+
+## Review findings on the first Rust revision (task 1R.a)
+
+| Finding | Resolution | Regression test(s) |
+|---|---|---|
+| Hard-link roots deduplicated as one entry; a nested file root bound to any hard link of it | three identities (above) | `requested_hard_links_are_distinct_entries`, `nested_file_root_binds_to_its_own_entry_not_a_hard_link`, `several_hard_links_requested_inside_a_scanned_directory`, `requested_hard_links_on_apfs` |
+| Bulk attributes defaulted to 0 when not returned; no fallback for unsupported/malformed bulk enumeration | attribute contract, `fstatat` recovery, in-place backend fallback | `missing_required_attributes_need_stat`, `missing_identities_are_never_defaulted`, `genuine_zero_values_are_accepted`, `unsupported_bulk_falls_back_to_readdir`, `failure_after_partial_enumeration_does_not_duplicate`, `failed_recovery_reports_the_entry_as_unreadable`, `assert_backends_agree` |
+| Target discovery and existence checks on the CLI thread (first Ctrl+C ignored on a hung mount); `done` sent before `finish`; first-wins progress | pool tasks for discovery and resolution, phased progress, latest-wins handle | `cancellation_during_target_discovery_is_prompt`, `cancellation_during_root_resolution_is_prompt`, `progress_phases_are_ordered_and_done_is_last`, `slow_progress_consumer_sees_completion` |
+| Configuration reads opened FIFOs (blocking) and silently truncated at 1 MiB | descriptor-checked bounded reads (targets.md) | `targets::file::tests::*` |
+| Probe reader thread could block forever; output truncated | thread-free supervision, process groups, rejection (targets.md) | `targets::probe::tests::*` |
+
+## Known limitations
+
+* Directories are opened by absolute path: paths longer than `PATH_MAX`
+  (1024 bytes) fail with `ENAMETOOLONG` and are reported `unreadable`
+  (never silently skipped). `openat` relative to a parent descriptor would lift
+  this but requires holding parent descriptors (bounded-fd design); follow-up.
+* The `fstatat` backend's mount table is captured when the provider is
+  created; volumes mounted later are still detected by `st_dev`, except
+  volume-group members that share it (the bulk backend is unaffected).
+* Under concurrent renames or directory aliases, *which* path of a directory
+  wins is scheduling-dependent (the bytes are counted once either way).
+* A file renamed during a scan can appear under both names (old name in one
+  listing, new name in another); `logical`/`allocated` then count it twice,
+  `unique_bytes` once (allocation identity).
+* `sweep disk` (`statfs` of volumes) still runs on the CLI thread; it reads no
+  directory and is not part of the scan lifecycle.
+* `ScanResult::finish` is not interruptible (bounded CPU; see the lifecycle
+  table).
+* Inode reuse during a scan (delete + create) can merge two files' identities
+  if the birth times also match; documented in accounting.md.
+* In-memory tree: see the bytes-per-entry figures in performance.md.
+* `--follow-symlinks` is deferred (usage error).

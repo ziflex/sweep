@@ -1,0 +1,32 @@
+# cargo-deny policy (https://embarkstudios.github.io/cargo-deny/).
+# Run: cargo deny check
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory (vulnerability, unmaintained, unsound, notice) fails
+# the check unless it is listed here with a reason.
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licenses only. Multi-licensed crates pass if one option is allowed.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# No async runtime (docs/architecture.md, technology decisions).
+deny = [
+  { crate = "tokio", reason = "no async runtime without a demonstrated need" },
+  { crate = "async-std", reason = "no async runtime without a demonstrated need" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,868 @@
+//! Turns a [`ScanResult`] into presentable reports: a view model plus text
+//! and JSON renderers. Performs no I/O of its own beyond writing to the
+//! given writer.
+//!
+//! The JSON documents keep the Go prototype's schema version 1, field names
+//! and field order (docs/json-output.md); additions are new enum values only.
+
+mod text;
+pub mod units;
+
+pub use units::{format_bytes, format_count, format_size, format_ucount, parse_size, safe};
+
+use crate::platform::Volume;
+use crate::storage::{Issue, NodeId, ScanResult};
+use crate::targets::{Presence, Target};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Version of the JSON output schema. Changes only on incompatible changes;
+/// additive fields and enum values keep the version.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// The issue list embedded in reports is capped; totals stay exact.
+pub const MAX_ISSUES: usize = 200;
+
+/// Primary ordering of entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortKey {
+    #[default]
+    Allocated,
+    Logical,
+}
+
+impl std::str::FromStr for SortKey {
+    type Err = String;
+    fn from_str(s: &str) -> Result<SortKey, String> {
+        match s {
+            "allocated" | "" => Ok(SortKey::Allocated),
+            "logical" => Ok(SortKey::Logical),
+            _ => Err(format!(
+                "invalid --sort {} (use allocated or logical)",
+                units::quote(s.as_bytes())
+            )),
+        }
+    }
+}
+
+/// Presentation options. They never influence what is scanned.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Directory levels shown beneath each root.
+    pub depth: usize,
+    /// Entries listed per directory (0 = unlimited).
+    pub top: usize,
+    /// Hides entries whose allocated size is smaller, except entries whose
+    /// size is uncertain (unreadable or incomplete), which stay visible.
+    pub min_size: u64,
+    pub sort: SortKey,
+}
+
+/// How the scan was configured (echoed in JSON).
+#[derive(Debug, Clone, Default)]
+pub struct ScanParams {
+    pub cross_devices: bool,
+    pub exclude: Vec<String>,
+    pub workers: usize,
+}
+
+/// Registry data attached to a requested root.
+#[derive(Debug, Clone, Default)]
+pub struct RootLabel {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub notes: String,
+}
+
+/// Everything a builder needs besides the scan result.
+#[derive(Debug, Clone)]
+pub struct Meta {
+    pub version: String,
+    pub now: SystemTime,
+    pub params: ScanParams,
+    /// Parallel to `ScanResult::roots`; may be empty.
+    pub labels: Vec<RootLabel>,
+    pub not_present: Vec<String>,
+    /// The roots are the default targets: a `missing` root is reported in
+    /// `targets_not_present` (by label id) instead of as a root or issue,
+    /// and does not make the scan incomplete.
+    pub default_targets: bool,
+}
+
+impl Meta {
+    /// Whether root `r` is reported as a root (see [`Meta::default_targets`]).
+    fn shows(&self, r: &crate::storage::RootRecord) -> bool {
+        !(self.default_targets && r.status == crate::storage::RootStatus::Missing)
+    }
+
+    fn complete(&self, res: &ScanResult) -> bool {
+        res.complete_with(self.default_targets)
+    }
+}
+
+impl Meta {
+    pub fn new(version: impl Into<String>, now: SystemTime) -> Meta {
+        Meta {
+            version: version.into(),
+            now,
+            params: ScanParams::default(),
+            labels: Vec::new(),
+            not_present: Vec::new(),
+            default_targets: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- JSON model
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, Serialize)]
+pub struct ToolInfo {
+    pub name: &'static str,
+    pub version: String,
+}
+
+/// Echo of the scan run (`scan` object).
+#[derive(Debug, Serialize)]
+pub struct ScanSection {
+    pub started_at: String,
+    pub duration_ms: u64,
+    pub complete: bool,
+    pub interrupted: bool,
+    pub entries: u64,
+    pub cross_devices: bool,
+    /// Always `false`: symbolic links are never followed (kept for schema
+    /// compatibility with the Go prototype).
+    pub follow_symlinks: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    pub workers: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Presentation {
+    pub depth: usize,
+    pub top: usize,
+    pub min_size_bytes: u64,
+    pub sort: SortKey,
+}
+
+/// Aggregates of distinct roots; overlapping roots are counted once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Totals {
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub unique_bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    pub others: u64,
+    pub unreadable: u64,
+    pub not_scanned: u64,
+    pub skipped: u64,
+    pub warnings: u64,
+    pub errors: u64,
+    /// True when the scan was incomplete: byte counts are then minimums.
+    pub lower_bound: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IssueItem {
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path_b64: String,
+    pub op: &'static str,
+    pub class: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub warning: bool,
+    /// Raw path bytes for text rendering.
+    #[serde(skip)]
+    pub raw_path: Vec<u8>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Issues {
+    pub total: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_class: BTreeMap<&'static str, usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<IssueItem>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+/// One filesystem entry in the reported tree.
+#[derive(Debug, Serialize)]
+pub struct Entry {
+    pub name: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path_b64: String,
+    pub kind: &'static str,
+    pub state: &'static str,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub unique_bytes: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dirs: u64,
+    pub complete: bool,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub nlink: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accessed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<Entry>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub children_omitted: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub omitted_allocated_bytes: u64,
+    /// Raw name bytes for text rendering.
+    #[serde(skip)]
+    pub raw_name: Vec<u8>,
+}
+
+/// One requested scan root, optionally labelled with registry data.
+#[derive(Debug, Serialize)]
+pub struct Root {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    pub requested: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path_b64: String,
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<IssueItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<Entry>,
+    /// Raw bytes of the resolved path, or of the request if unresolved.
+    #[serde(skip)]
+    pub raw_label: Vec<u8>,
+}
+
+/// The document produced by `sweep scan`.
+#[derive(Debug, Serialize)]
+pub struct ScanReport {
+    pub schema_version: u32,
+    pub kind: &'static str,
+    pub tool: ToolInfo,
+    pub generated_at: String,
+    pub scan: ScanSection,
+    pub presentation: Presentation,
+    pub totals: Totals,
+    pub roots: Vec<Root>,
+    pub issues: Issues,
+    /// Default targets that do not exist on this machine.
+    #[serde(rename = "targets_not_present", skip_serializing_if = "Vec::is_empty")]
+    pub not_present: Vec<String>,
+}
+
+/// One row of `sweep files`.
+#[derive(Debug, Serialize)]
+pub struct File {
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path_b64: String,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub nlink: u32,
+    /// Second and later paths of a hard-linked file: their bytes are
+    /// attributed to another path.
+    #[serde(skip_serializing_if = "is_false")]
+    pub duplicate_link: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+    /// Not serialized: modification time for the local-date text column.
+    #[serde(skip)]
+    pub mtime_ns: i64,
+    #[serde(skip)]
+    pub raw_path: Vec<u8>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FilesMatched {
+    pub count: usize,
+    pub allocated_bytes: u64,
+}
+
+/// The document produced by `sweep files`.
+#[derive(Debug, Serialize)]
+pub struct FilesReport {
+    pub schema_version: u32,
+    pub kind: &'static str,
+    pub tool: ToolInfo,
+    pub generated_at: String,
+    pub scan: ScanSection,
+    pub presentation: Presentation,
+    pub matched: FilesMatched,
+    pub files: Vec<File>,
+    pub issues: Issues,
+}
+
+/// One row of `sweep targets`.
+#[derive(Debug, Serialize)]
+pub struct TargetInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub path: String,
+    /// `env`, `config`, `tool` or `default`.
+    pub source: &'static str,
+    /// `present`, `missing` or `inaccessible` (macOS refused to answer: the
+    /// location may exist).
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub notes: &'static str,
+}
+
+/// The document produced by `sweep targets`.
+#[derive(Debug, Serialize)]
+pub struct TargetsReport {
+    pub schema_version: u32,
+    pub kind: &'static str,
+    pub tool: ToolInfo,
+    pub generated_at: String,
+    pub targets: Vec<TargetInfo>,
+}
+
+/// A float encoded like Go's `encoding/json` (integers without `.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GoFloat(pub f64);
+
+impl Serialize for GoFloat {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let v = self.0;
+        if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
+            s.serialize_i64(v as i64)
+        } else {
+            s.serialize_f64(v)
+        }
+    }
+}
+
+/// One filesystem in `sweep disk`.
+#[derive(Debug, Serialize)]
+pub struct VolumeInfo {
+    pub mount_point: String,
+    pub device: String,
+    pub fs_type: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub used_percent: GoFloat,
+    pub read_only: bool,
+    pub local: bool,
+}
+
+/// The document produced by `sweep disk`.
+#[derive(Debug, Serialize)]
+pub struct DiskReport {
+    pub schema_version: u32,
+    pub kind: &'static str,
+    pub tool: ToolInfo,
+    pub generated_at: String,
+    pub volumes: Vec<VolumeInfo>,
+    /// What the figures do not include.
+    pub notes: Vec<&'static str>,
+}
+
+/// Attached to every disk report.
+pub const DISK_NOTES: [&str; 2] = [
+    "Figures come from statfs(2) and describe the whole APFS container's free space as seen by an unprivileged user.",
+    "Purgeable space (local snapshots, evictable caches) is not included; macOS Finder may report more available space.",
+];
+
+// ---------------------------------------------------------------- helpers
+
+/// JSON strings cannot carry arbitrary bytes. Like Go's `encoding/json`,
+/// every byte of an invalid UTF-8 sequence becomes U+FFFD; the exact bytes
+/// are carried separately in `path_b64`.
+pub fn json_string(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    for chunk in b.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for _ in chunk.invalid() {
+            out.push('\u{FFFD}');
+        }
+    }
+    out
+}
+
+/// Standard base64 of `b` when it is not valid UTF-8, otherwise empty.
+pub fn b64(b: &[u8]) -> String {
+    if std::str::from_utf8(b).is_ok() {
+        String::new()
+    } else {
+        base64(b)
+    }
+}
+
+fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn ts(ns: i64) -> Option<String> {
+    (ns != 0).then(|| units::rfc3339_utc(ns))
+}
+
+fn system_ns(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX),
+    }
+}
+
+fn tool(m: &Meta) -> ToolInfo {
+    ToolInfo {
+        name: "sweep",
+        version: m.version.clone(),
+    }
+}
+
+fn totals_of(s: &crate::storage::Stats, complete: bool) -> Totals {
+    Totals {
+        logical_bytes: s.logical,
+        allocated_bytes: s.allocated,
+        unique_bytes: s.unique,
+        files: s.files,
+        dirs: s.dirs,
+        symlinks: s.symlinks,
+        others: s.others,
+        unreadable: s.unreadable,
+        not_scanned: s.not_scanned,
+        skipped: s.skipped,
+        warnings: s.warnings,
+        errors: s.errors,
+        lower_bound: !complete,
+    }
+}
+
+fn scan_section(res: &ScanResult, m: &Meta) -> ScanSection {
+    let info = res.info();
+    ScanSection {
+        started_at: units::rfc3339_utc(system_ns(info.started)),
+        duration_ms: u64::try_from(info.duration.as_millis()).unwrap_or(u64::MAX),
+        complete: m.complete(res),
+        interrupted: info.interrupted,
+        entries: res.totals().entries(),
+        cross_devices: m.params.cross_devices,
+        follow_symlinks: false,
+        exclude: m.params.exclude.clone(),
+        workers: m.params.workers,
+    }
+}
+
+fn presentation(o: &Options) -> Presentation {
+    Presentation {
+        depth: o.depth,
+        top: o.top,
+        min_size_bytes: o.min_size,
+        sort: o.sort,
+    }
+}
+
+fn issue_item(path: &[u8], is: &Issue) -> IssueItem {
+    IssueItem {
+        path: json_string(path),
+        path_b64: b64(path),
+        op: is.op.as_str(),
+        class: is.class().as_str(),
+        message: is.message(),
+        warning: is.warning,
+        raw_path: path.to_vec(),
+    }
+}
+
+fn class_label(is: &Issue) -> &'static str {
+    if is.warning {
+        "warning"
+    } else {
+        is.class().as_str()
+    }
+}
+
+fn issues_of(res: &ScanResult, m: &Meta) -> Issues {
+    let mut all: Vec<(Vec<u8>, Issue)> = Vec::new();
+    let mut buf = Vec::new();
+    for (id, is) in res.issues_in_order() {
+        buf.clear();
+        res.node(id).path_bytes(&mut buf);
+        all.push((buf.clone(), is));
+    }
+    for r in res.roots().iter().filter(|r| m.shows(r)) {
+        if let Some(is) = r.issue {
+            let p = r
+                .path
+                .as_deref()
+                .unwrap_or(Path::new(""))
+                .as_os_str()
+                .as_bytes()
+                .to_vec();
+            all.push((p, is));
+        }
+    }
+    let mut out = Issues {
+        total: all.len(),
+        ..Issues::default()
+    };
+    if all.is_empty() {
+        return out;
+    }
+    for (_, is) in &all {
+        *out.by_class.entry(class_label(is)).or_default() += 1;
+    }
+    // Errors before warnings, then path order: deterministic and useful.
+    all.sort_by(|a, b| a.1.warning.cmp(&b.1.warning).then_with(|| a.0.cmp(&b.0)));
+    if all.len() > MAX_ISSUES {
+        all.truncate(MAX_ISSUES);
+        out.truncated = true;
+    }
+    out.items = all.iter().map(|(p, is)| issue_item(p, is)).collect();
+    out
+}
+
+// ---------------------------------------------------------------- builders
+
+struct Ctx<'a> {
+    res: &'a ScanResult,
+    o: Options,
+}
+
+impl Ctx<'_> {
+    /// (primary, secondary) sort keys of a node's subtree.
+    fn key(&self, id: NodeId) -> (u64, u64) {
+        let st = self.res.node(id).stats();
+        match self.o.sort {
+            SortKey::Logical => (st.logical, st.allocated),
+            SortKey::Allocated => (st.allocated, st.logical),
+        }
+    }
+
+    fn entry(&self, id: NodeId, depth: usize, root: bool) -> Entry {
+        let n = self.res.node(id);
+        let st = n.stats();
+        let mut path = Vec::new();
+        n.path_bytes(&mut path);
+        let name = if root {
+            json_string(&path)
+        } else {
+            json_string(n.name_bytes())
+        };
+        let mut e = Entry {
+            name,
+            path: json_string(&path),
+            path_b64: b64(&path),
+            kind: n.kind().as_str(),
+            state: n.state().as_str(),
+            logical_bytes: st.logical,
+            allocated_bytes: st.allocated,
+            unique_bytes: st.unique,
+            files: st.files,
+            dirs: st.dirs,
+            complete: st.complete(),
+            // Directory link counts are omitted (deviation from Go): their
+            // meaning differs by filesystem and metadata backend.
+            nlink: if n.nlink() > 1 && !n.is_dir() {
+                n.nlink()
+            } else {
+                0
+            },
+            modified_at: ts(n.mtime_ns()),
+            accessed_at: ts(n.atime_ns()),
+            created_at: ts(n.btime_ns()),
+            children: Vec::new(),
+            children_omitted: 0,
+            omitted_allocated_bytes: 0,
+            raw_name: if root {
+                path.clone()
+            } else {
+                n.name_bytes().to_vec()
+            },
+        };
+        if depth == 0 || n.child_count() == 0 {
+            return e;
+        }
+        let mut shown: Vec<(NodeId, (u64, u64))> = Vec::new();
+        for c in n.children() {
+            let cs = self.res.node(c).stats();
+            if self.o.min_size > 0 && cs.allocated < self.o.min_size && cs.complete() {
+                e.children_omitted += 1;
+                e.omitted_allocated_bytes += cs.allocated;
+                continue;
+            }
+            shown.push((c, self.key(c)));
+        }
+        // Primary size desc, secondary size desc, then name bytewise
+        // (children are stored in name order and the sort is stable).
+        shown.sort_by_key(|a| std::cmp::Reverse(a.1));
+        if self.o.top > 0 && shown.len() > self.o.top {
+            for (c, _) in &shown[self.o.top..] {
+                e.children_omitted += 1;
+                e.omitted_allocated_bytes += self.res.node(*c).stats().allocated;
+            }
+            shown.truncate(self.o.top);
+        }
+        e.children = shown
+            .iter()
+            .map(|(c, _)| self.entry(*c, depth - 1, false))
+            .collect();
+        e
+    }
+}
+
+/// Builds the scan report view model.
+pub fn build_scan(res: &ScanResult, o: Options, m: &Meta) -> ScanReport {
+    let ctx = Ctx { res, o };
+    let mut not_present = m.not_present.clone();
+    let roots = res
+        .roots()
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| {
+            let shown = m.shows(r);
+            if !shown && let Some(l) = m.labels.get(*i) {
+                not_present.push(l.id.clone());
+            }
+            shown
+        })
+        .map(|(i, r)| {
+            let path = r
+                .path
+                .as_deref()
+                .map(|p| p.as_os_str().as_bytes())
+                .unwrap_or_default();
+            let label = m.labels.get(i).cloned().unwrap_or_default();
+            Root {
+                id: label.id,
+                name: label.name,
+                category: label.category,
+                notes: label.notes,
+                requested: json_string(r.requested.as_os_str().as_bytes()),
+                path: json_string(path),
+                path_b64: b64(path),
+                status: r.status.as_str(),
+                error: r.issue.as_ref().map(|is| issue_item(path, is)),
+                entry: r.node.map(|n| ctx.entry(n, o.depth, true)),
+                raw_label: if path.is_empty() {
+                    r.requested.as_os_str().as_bytes().to_vec()
+                } else {
+                    path.to_vec()
+                },
+            }
+        })
+        .collect();
+    ScanReport {
+        schema_version: SCHEMA_VERSION,
+        kind: "scan",
+        tool: tool(m),
+        generated_at: units::rfc3339_utc(system_ns(m.now)),
+        scan: scan_section(res, m),
+        presentation: presentation(&o),
+        totals: totals_of(res.totals(), m.complete(res)),
+        roots,
+        issues: issues_of(res, m),
+        not_present,
+    }
+}
+
+/// Lists the largest regular files. Skipped entries are not entered.
+pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
+    struct Row {
+        path: Vec<u8>,
+        logical: u64,
+        allocated: u64,
+        nlink: u32,
+        counted: bool,
+        mtime: i64,
+    }
+    let mut rows = Vec::new();
+    let mut buf = Vec::new();
+    for &t in res.trees() {
+        res.walk(t, |n| {
+            if n.state().skipped() {
+                return false;
+            }
+            if n.kind() == crate::platform::Kind::File && n.allocated() >= o.min_size {
+                buf.clear();
+                n.path_bytes(&mut buf);
+                rows.push(Row {
+                    path: buf.clone(),
+                    logical: n.logical(),
+                    allocated: n.allocated(),
+                    nlink: n.nlink(),
+                    counted: n.counted(),
+                    mtime: n.mtime_ns(),
+                });
+            }
+            true
+        });
+    }
+    rows.sort_by(|a, b| {
+        let (ka, kb) = match o.sort {
+            SortKey::Allocated => ((a.allocated, a.logical), (b.allocated, b.logical)),
+            SortKey::Logical => ((a.logical, a.allocated), (b.logical, b.allocated)),
+        };
+        kb.cmp(&ka).then_with(|| a.path.cmp(&b.path))
+    });
+    let matched = FilesMatched {
+        count: rows.len(),
+        allocated_bytes: rows.iter().map(|r| r.allocated).sum(),
+    };
+    if o.top > 0 && rows.len() > o.top {
+        rows.truncate(o.top);
+    }
+    let files = rows
+        .into_iter()
+        .map(|r| File {
+            path: json_string(&r.path),
+            path_b64: b64(&r.path),
+            logical_bytes: r.logical,
+            allocated_bytes: r.allocated,
+            nlink: if r.nlink > 1 { r.nlink } else { 0 },
+            duplicate_link: !r.counted,
+            modified_at: ts(r.mtime),
+            mtime_ns: r.mtime,
+            raw_path: r.path,
+        })
+        .collect();
+    FilesReport {
+        schema_version: SCHEMA_VERSION,
+        kind: "files",
+        tool: tool(m),
+        generated_at: units::rfc3339_utc(system_ns(m.now)),
+        scan: scan_section(res, m),
+        presentation: presentation(&o),
+        matched,
+        files,
+        issues: issues_of(res, m),
+    }
+}
+
+/// Builds the targets report; `status` is parallel to `targets`.
+pub fn build_targets(targets: &[Target], status: &[Presence], m: &Meta) -> TargetsReport {
+    TargetsReport {
+        schema_version: SCHEMA_VERSION,
+        kind: "targets",
+        tool: tool(m),
+        generated_at: units::rfc3339_utc(system_ns(m.now)),
+        targets: targets
+            .iter()
+            .zip(status)
+            .map(|(t, s)| TargetInfo {
+                id: t.id,
+                name: t.name,
+                category: t.category.as_str(),
+                path: json_string(t.path.as_os_str().as_bytes()),
+                source: t.source.as_str(),
+                status: s.as_str(),
+                notes: t.notes,
+            })
+            .collect(),
+    }
+}
+
+/// Builds the disk report.
+pub fn build_disk(vols: &[Volume], m: &Meta) -> DiskReport {
+    DiskReport {
+        schema_version: SCHEMA_VERSION,
+        kind: "disk",
+        tool: tool(m),
+        generated_at: units::rfc3339_utc(system_ns(m.now)),
+        volumes: vols
+            .iter()
+            .map(|v| {
+                let pct = if v.total > 0 {
+                    v.used as f64 / v.total as f64 * 100.0
+                } else {
+                    0.0
+                };
+                VolumeInfo {
+                    mount_point: json_string(v.mount_point.as_os_str().as_bytes()),
+                    device: v.device.clone(),
+                    fs_type: v.fs_type.clone(),
+                    total_bytes: v.total,
+                    used_bytes: v.used,
+                    available_bytes: v.available,
+                    used_percent: GoFloat(((pct * 10.0 + 0.5) as i64) as f64 / 10.0),
+                    read_only: v.read_only,
+                    local: v.local,
+                }
+            })
+            .collect(),
+        notes: DISK_NOTES.to_vec(),
+    }
+}
+
+/// Writes `v` as indented JSON followed by a newline, byte-compatible with
+/// Go's `json.Encoder` with `SetIndent("", "  ")` and `SetEscapeHTML(false)`.
+pub fn write_json<W: Write, T: Serialize>(mut w: W, v: &T) -> io::Result<()> {
+    let s = serde_json::to_string_pretty(v).map_err(io::Error::other)?;
+    // Go escapes U+2028/U+2029 even with HTML escaping off; they can only
+    // occur inside strings.
+    let s = s
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    w.write_all(s.as_bytes())?;
+    w.write_all(b"\n")
+}
+
+/// Plain-text rendering options.
+#[derive(Debug, Clone, Default)]
+pub struct TextOptions {
+    /// Abbreviated to `~` in displayed paths (at a `/` boundary).
+    pub home: Option<std::path::PathBuf>,
+}
+
+pub use text::{write_disk_text, write_files_text, write_scan_text, write_targets_text};

@@ -1,0 +1,631 @@
+//! CLI tests. The first part runs the whole CLI in-process against the
+//! in-memory filesystem (ported from the Go prototype's `cli_test.go`); the
+//! second part runs the real binary on temporary fixtures for exit codes,
+//! signals and the "no tool is executed without --probe" guarantee.
+#![allow(clippy::disallowed_methods)]
+
+use serde_json::Value;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use sweep::cli::{self, Deps, Version};
+use sweep::platform::{FsError, SysOp, Volume};
+use sweep::scanner::CancelToken;
+use sweep::testkit::MemFs;
+
+struct Env {
+    fs: Arc<MemFs>,
+    vars: HashMap<String, String>,
+    /// Configuration reader for target discovery (default: no files).
+    read_file: Option<cli::ReadFile>,
+    out: String,
+    err: String,
+}
+
+fn fixture() -> MemFs {
+    let fs = MemFs::new();
+    fs.file("/home/u/proj/big.bin", 3_000_000, 3_001_000)
+        .file("/home/u/proj/src/a.go", 100, 4096)
+        .file("/home/u/proj/ünï cödé/space name.txt", 7, 4096)
+        .file("/home/u/.cache/x", 10, 4096)
+        .file("/home/u/Library/Caches/c", 10, 4096)
+        .file("/home/u/Library/Caches/Homebrew/h", 10, 4096)
+        .file("/home/u/Library/Messages/m", 10, 4096)
+        .fail_open("/home/u/Library/Messages", libc::EPERM);
+    fs
+}
+
+impl Env {
+    fn new() -> Env {
+        Env::with(fixture())
+    }
+
+    fn with(fs: MemFs) -> Env {
+        Env {
+            fs: Arc::new(fs),
+            vars: HashMap::new(),
+            read_file: None,
+            out: String::new(),
+            err: String::new(),
+        }
+    }
+
+    fn run_with(&mut self, cancel: CancelToken, args: &[&str]) -> i32 {
+        let fs = self.fs.clone();
+        let factory = move |b: Option<&str>| match b {
+            None => Ok(fs.clone()),
+            Some(x) => Err(format!("unknown metadata backend {x:?}")),
+        };
+        let vars = self.vars.clone();
+        let getenv: cli::GetEnv = Arc::new(move |k: &str| vars.get(k).cloned());
+        let read_file: cli::ReadFile = self
+            .read_file
+            .clone()
+            .unwrap_or_else(|| Arc::new(|_: &Path| None));
+        let probe: cli::Probe = Arc::new(|_: &str, _: &[&str]| -> Option<String> {
+            panic!("probe must not run in these tests")
+        });
+        let volume_of = |p: &Path| -> Result<Volume, FsError> {
+            if p.starts_with("/home/u") {
+                Ok(Volume {
+                    mount_point: "/".into(),
+                    device: "/dev/disk1".into(),
+                    fs_type: "apfs".into(),
+                    total: 1000,
+                    used: 400,
+                    available: 600,
+                    read_only: false,
+                    local: true,
+                })
+            } else {
+                Err(FsError::os(SysOp::Lstat, libc::ENOENT))
+            }
+        };
+        let volumes = || Ok(Vec::new());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = {
+            let mut d = Deps {
+                provider: &factory,
+                stdout: &mut out,
+                stderr: &mut err,
+                getenv,
+                read_file,
+                home: PathBuf::from("/home/u"),
+                version: Version {
+                    version: "1.2.3".into(),
+                    commit: "abcdef1234567890".into(),
+                    ..Version::default()
+                },
+                now: UNIX_EPOCH + Duration::from_secs(1_767_323_045),
+                probe,
+                progress: false,
+                cancel,
+                volume_of: &volume_of,
+                volumes: &volumes,
+            };
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            cli::run(&mut d, &args)
+        };
+        self.out = String::from_utf8(out).unwrap();
+        self.err = String::from_utf8(err).unwrap();
+        code
+    }
+
+    fn run(&mut self, args: &[&str]) -> i32 {
+        self.run_with(CancelToken::new(), args)
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.out)
+            .unwrap_or_else(|e| panic!("stdout is not clean JSON: {e}\n{}", self.out))
+    }
+}
+
+#[test]
+fn scan_paths_json_is_pure() {
+    let mut e = Env::new();
+    let code = e.run(&[
+        "scan",
+        "/home/u/proj",
+        "/home/u/Library/Messages",
+        "--json",
+        "--depth",
+        "2",
+    ]);
+    assert_eq!(code, 0, "{}", e.err);
+    let doc = e.json();
+    assert_eq!(
+        (doc["schema_version"].as_u64(), doc["kind"].as_str()),
+        (Some(1), Some("scan"))
+    );
+    assert_eq!(doc["scan"]["complete"], false);
+    assert!(
+        e.err.contains("scan incomplete"),
+        "incomplete scans must be announced on stderr: {:?}",
+        e.err
+    );
+    assert!(
+        !e.out.contains("scan incomplete"),
+        "diagnostics leaked into stdout"
+    );
+}
+
+#[test]
+fn scan_text_sizes_and_unicode() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&["scan", "~/proj", "--depth", "2"]), 0, "{}", e.err);
+    for want in [
+        "~/proj",
+        "big.bin",
+        "3.0 MB",
+        "ünï cödé",
+        "space name.txt",
+        "ALLOCATED",
+        "complete",
+    ] {
+        assert!(e.out.contains(want), "output lacks {want:?}:\n{}", e.out);
+    }
+}
+
+#[test]
+fn default_targets() {
+    let mut e = Env::new();
+    for args in [&[][..], &["scan"][..]] {
+        assert_eq!(e.run(args), 0, "{}", e.err);
+        for want in [
+            "macOS caches",
+            "User caches",
+            "XDG/Unix cache",
+            "Messages",
+            "[unreadable]",
+            "not present",
+            "overlapping locations counted once",
+            "inside another requested location",
+        ] {
+            assert!(
+                e.out.contains(want),
+                "args {args:?}: output lacks {want:?}:\n{}",
+                e.out
+            );
+        }
+    }
+    // Homebrew cache lives inside the user cache: not double counted.
+    assert_eq!(e.run(&["--json"]), 0);
+    let doc = e.json();
+    assert_eq!(
+        doc["totals"]["allocated_bytes"],
+        4096 * 3,
+        "Caches/c, Homebrew/h, .cache/x (Messages unreadable)"
+    );
+    assert!(doc["targets_not_present"].as_array().unwrap().len() >= 20);
+    assert_eq!(doc["presentation"]["depth"], 0);
+}
+
+/// Missing default targets are reported as not present, never as roots,
+/// issues or incompleteness (existence is decided by root resolution).
+#[test]
+fn missing_default_targets_are_not_present_not_incomplete() {
+    let fs = MemFs::new();
+    fs.file("/home/u/.cache/x", 10, 4096);
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["--json"]), 0, "{}", e.err);
+    let doc = e.json();
+    let roots = doc["roots"].as_array().unwrap();
+    assert!(roots.iter().all(|r| r["status"] != "missing"), "{roots:?}");
+    assert_eq!(doc["scan"]["complete"], true);
+    assert_eq!(doc["issues"]["total"], 0);
+    let np = doc["targets_not_present"].as_array().unwrap();
+    assert!(!np.is_empty());
+    assert!(!e.err.contains("incomplete"), "{}", e.err);
+}
+
+/// Regression (review 1R.a): target discovery ran on the main thread, so a
+/// configuration read that blocks (a FIFO, a hung network home) ignored the
+/// first Ctrl+C. Discovery is now a cancellable pool task.
+#[test]
+fn cancellation_during_target_discovery_is_prompt() {
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(16);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+    let mut e = Env::new();
+    e.read_file = Some(Arc::new(move |_: &Path| {
+        let _ = entered_tx.try_send(());
+        let _ = release_rx.recv(); // a read that never completes
+        None
+    }));
+    let cancel = CancelToken::new();
+    let c2 = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        entered_rx.recv().unwrap();
+        c2.cancel();
+    });
+    let t = std::time::Instant::now();
+    assert_eq!(e.run_with(cancel, &["--json"]), 130);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(e.out.is_empty(), "no report without a scan: {}", e.out);
+    assert!(
+        e.err.contains("interrupted during target discovery"),
+        "{}",
+        e.err
+    );
+    canceller.join().unwrap();
+    drop(release_tx);
+}
+
+/// `sweep targets` checks presence by root resolution on the pool: a
+/// blocked check does not prevent cancellation.
+#[test]
+fn cancellation_during_target_presence_checks() {
+    let fs = fixture();
+    let mut gate = fs.gate_resolve("/home/u/.cache");
+    let mut e = Env::with(fs);
+    let cancel = CancelToken::new();
+    let c2 = cancel.clone();
+    let entered = gate.entered.clone();
+    let canceller = std::thread::spawn(move || {
+        entered.recv().unwrap();
+        c2.cancel();
+    });
+    assert_eq!(e.run_with(cancel, &["targets", "--json"]), 130);
+    assert!(e.out.is_empty());
+    canceller.join().unwrap();
+    gate.release();
+}
+
+#[test]
+fn no_default_targets_exist() {
+    let mut e = Env::with(MemFs::new());
+    assert_eq!(e.run(&[]), 1);
+    assert!(e.err.contains("nothing to scan"), "{}", e.err);
+}
+
+#[test]
+fn usage_errors() {
+    let mut e = Env::new();
+    for args in [
+        &["scan", "--sort", "weird"][..],
+        &["scan", "--min-size", "lots"],
+        &["scan", "--nope"],
+        &["files", "--min-size", "x"],
+        &["bogus"],
+        &["scan", "--top", "-1"],
+        &["scan", "--workers", "-1"],
+        &["scan", "--exclude", "["],
+        &["version", "extra"],
+        &["targets", "--bogus"],
+        &["scan", "--follow-symlinks", "/home/u/proj"],
+        &["scan", "--metadata-backend", "x", "/home/u/proj"],
+        &["/home/u/proj"],
+    ] {
+        assert_eq!(e.run(args), 2, "{args:?}: stderr {:?}", e.err);
+        assert!(e.out.is_empty(), "{args:?} wrote to stdout: {:?}", e.out);
+    }
+    // Help goes to stdout with status 0.
+    assert_eq!(e.run(&["--help"]), 0);
+    assert!(e.out.contains("never modifies or deletes anything"));
+}
+
+#[test]
+fn missing_explicit_path() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&["scan", "/home/u/proj", "/nope"]), 1);
+    assert!(e.err.contains("/nope"), "{}", e.err);
+    assert!(
+        e.out.contains("[missing]"),
+        "report should still be printed"
+    );
+}
+
+#[test]
+fn interrupted_scan_prints_partial_report() {
+    let mut e = Env::new();
+    let c = CancelToken::new();
+    c.cancel();
+    assert_eq!(
+        e.run_with(c, &["scan", "/home/u/proj"]),
+        cli::EXIT_INTERRUPTED
+    );
+    assert!(
+        e.out.contains("INTERRUPTED") && e.out.contains("[not scanned]"),
+        "partial report missing:\n{}",
+        e.out
+    );
+    assert!(e.err.contains("interrupted"), "{}", e.err);
+}
+
+#[test]
+fn files_command() {
+    let mut e = Env::new();
+    assert_eq!(
+        e.run(&["files", "/home/u", "--min-size", "1MB"]),
+        0,
+        "{}",
+        e.err
+    );
+    assert!(
+        e.out.contains("~/proj/big.bin") && !e.out.contains("a.go"),
+        "{}",
+        e.out
+    );
+    assert_eq!(e.run(&["files", "--json"]), 0); // defaults to $HOME, 100MB
+    let doc = e.json();
+    assert_eq!(doc["kind"], "files");
+    assert_eq!(doc["matched"]["count"], 0);
+    assert!(doc["files"].is_array(), "files must be [] not null");
+}
+
+#[test]
+fn targets_command() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&["targets"]), 0);
+    for want in [
+        "macos.caches.user",
+        "present",
+        "missing",
+        "Application data",
+        "~/Library/Caches",
+    ] {
+        assert!(e.out.contains(want), "lacks {want:?}");
+    }
+    assert_eq!(e.run(&["targets", "--json"]), 0);
+    let doc = e.json();
+    assert_eq!(doc["kind"], "targets");
+    let ts = doc["targets"].as_array().unwrap();
+    assert!(ts.len() >= 30);
+    let status: HashMap<&str, &str> = ts
+        .iter()
+        .map(|t| (t["id"].as_str().unwrap(), t["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(status["macos.caches.user"], "present");
+    assert_eq!(status["jvm.maven"], "missing");
+    assert_eq!(status["personal.messages"], "present");
+    assert!(
+        ts.iter().all(|t| t["source"] != "tool"),
+        "no probing without --probe"
+    );
+}
+
+#[test]
+fn disk_command() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&["disk"]), 0);
+    assert!(
+        e.out.contains("MOUNTED ON") && e.out.contains("Purgeable"),
+        "{}",
+        e.out
+    );
+    assert_eq!(e.run(&["disk", "--json"]), 0);
+    let doc = e.json();
+    assert_eq!(doc["kind"], "disk");
+    assert_eq!(doc["volumes"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["volumes"][0]["used_percent"], 40);
+    assert_eq!(e.run(&["disk", "/elsewhere"]), 1);
+}
+
+#[test]
+fn version() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&["version"]), 0);
+    assert!(
+        e.out.starts_with("sweep 1.2.3 (commit abcdef123456)"),
+        "{}",
+        e.out
+    );
+}
+
+#[test]
+fn exclude_and_cross_flags() {
+    let fs = fixture();
+    fs.mkdir_all("/home/u/proj/mnt")
+        .mount("/home/u/proj/mnt", 9)
+        .file("/home/u/proj/mnt/x", 1, 4096);
+    let mut e = Env::with(fs);
+    assert_eq!(
+        e.run(&[
+            "scan",
+            "/home/u/proj",
+            "--json",
+            "--exclude",
+            "src",
+            "--depth",
+            "3"
+        ]),
+        0,
+        "{}",
+        e.err
+    );
+    let doc = e.json();
+    assert_eq!(doc["totals"]["files"], 2, "big.bin + space name.txt");
+    assert_eq!(doc["scan"]["exclude"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        e.run(&[
+            "scan",
+            "/home/u/proj",
+            "--json",
+            "--cross-devices",
+            "--exclude",
+            "src"
+        ]),
+        0
+    );
+    assert_eq!(e.json()["totals"]["files"], 3);
+}
+
+#[test]
+fn json_never_follows_symlinks() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&["scan", "/home/u/proj", "--json"]), 0);
+    assert_eq!(e.json()["scan"]["follow_symlinks"], false);
+}
+
+// ------------------------------------------------------------ real binary
+
+#[cfg(target_os = "macos")]
+fn bin() -> std::process::Command {
+    std::process::Command::new(env!("CARGO_BIN_EXE_sweep"))
+}
+
+#[cfg(target_os = "macos")]
+fn tmp() -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let p = std::fs::canonicalize(d.path()).unwrap();
+    (d, p)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn binary_exit_codes_and_clean_json() {
+    let (_d, root) = tmp();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(root.join("a/f"), b"x").unwrap();
+    let out = bin()
+        .args(["scan", "--json", "--no-progress"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["totals"]["files"], 1);
+    let out = bin()
+        .args(["scan", "--min-size", "x"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let out = bin()
+        .arg("scan")
+        .arg(root.join("missing"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let out = bin().arg("version").output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("sweep 0.1.0"));
+}
+
+/// SIGINT during a scan: partial report on stdout, exit status 130. Scans
+/// `/usr` (read-only) with one worker so the scan is still running when the
+/// signal arrives.
+#[cfg(target_os = "macos")]
+#[test]
+fn binary_sigint_returns_partial_report() {
+    let child = bin()
+        .args(["scan", "--json", "--no-progress", "--workers", "1", "/usr"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let _ = std::process::Command::new("kill")
+        .arg("-INT")
+        .arg(child.id().to_string())
+        .status();
+    let t = std::time::Instant::now();
+    let out = child.wait_with_output().unwrap();
+    match out.status.code() {
+        Some(130) => {
+            let v: Value =
+                serde_json::from_slice(&out.stdout).expect("partial JSON report on stdout");
+            assert_eq!(v["scan"]["interrupted"], true);
+            assert_eq!(v["scan"]["complete"], false);
+            assert!(
+                t.elapsed() < Duration::from_secs(2),
+                "cancellation took {:?}",
+                t.elapsed()
+            );
+        }
+        Some(0) => eprintln!("scan finished before the signal arrived; nothing to check"),
+        other => panic!(
+            "unexpected exit {other:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
+/// `sweep targets` and default scans never execute go/npm/brew unless
+/// `--probe` is given. Fake tools on PATH record every invocation.
+#[cfg(target_os = "macos")]
+#[test]
+fn binary_runs_no_tools_without_probe() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let bin_dir = d.path().join("bin");
+    let log = d.path().join("calls.log");
+    std::fs::create_dir(&bin_dir).unwrap();
+    for tool in ["go", "npm", "brew", "pnpm", "yarn"] {
+        let p = bin_dir.join(tool);
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho {tool} \"$@\" >> '{}'\necho /probed/{tool}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let home = d.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let run = |args: &[&str]| {
+        bin()
+            .args(args)
+            .env("PATH", &path)
+            .env("HOME", &home)
+            .env_remove("GOPATH")
+            .env_remove("HOMEBREW_CACHE")
+            .output()
+            .unwrap()
+    };
+    let out = run(&["targets", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        !log.exists(),
+        "a tool was executed without --probe: {:?}",
+        std::fs::read_to_string(&log)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["source"] != "tool")
+    );
+
+    let out = run(&["targets", "--json", "--probe"]);
+    assert_eq!(out.status.code(), Some(0));
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            calls.contains("go env GOPATH GOMODCACHE GOCACHE"),
+            "{calls}"
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let src: HashMap<&str, &str> = v["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["id"].as_str().unwrap(), t["source"].as_str().unwrap()))
+            .collect();
+        assert_eq!(src["pkg.npm"], "tool");
+    }
+    let _ = calls;
+}
+
+#[test]
+fn time_is_injectable() {
+    // The in-process harness pins `now`; generated_at reflects it exactly.
+    let mut e = Env::new();
+    assert_eq!(e.run(&["targets", "--json"]), 0);
+    assert_eq!(e.json()["generated_at"], "2026-01-02T03:04:05Z");
+    let _ = SystemTime::now();
+}

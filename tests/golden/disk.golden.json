@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "kind": "disk",
+  "tool": {
+    "name": "sweep",
+    "version": "test"
+  },
+  "generated_at": "2026-12-06T10:00:00Z",
+  "volumes": [
+    {
+      "mount_point": "/System/Volumes/Data",
+      "device": "/dev/disk3s5",
+      "fs_type": "apfs",
+      "total_bytes": 994662584320,
+      "used_bytes": 743000000000,
+      "available_bytes": 229000000000,
+      "used_percent": 74.7,
+      "read_only": false,
+      "local": true
+    },
+    {
+      "mount_point": "/Volumes/Empty",
+      "device": "/dev/disk9s1",
+      "fs_type": "exfat",
+      "total_bytes": 1000000,
+      "used_bytes": 1000000,
+      "available_bytes": 0,
+      "used_percent": 100,
+      "read_only": true,
+      "local": true
+    }
+  ],
+  "notes": [
+    "Figures come from statfs(2) and describe the whole APFS container's free space as seen by an unprivileged user.",
+    "Purgeable space (local snapshots, evictable caches) is not included; macOS Finder may report more available space."
+  ]
+}

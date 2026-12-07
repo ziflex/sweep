@@ -1,0 +1,410 @@
+{
+  "schema_version": 1,
+  "kind": "targets",
+  "tool": {
+    "name": "sweep",
+    "version": "test"
+  },
+  "generated_at": "2026-12-06T10:00:00Z",
+  "targets": [
+    {
+      "id": "macos.caches.user",
+      "name": "User caches",
+      "category": "macOS caches",
+      "path": "/home/u/Library/Caches",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "macos.caches.system",
+      "name": "System caches",
+      "category": "macOS caches",
+      "path": "/Library/Caches",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "macos.logs.user",
+      "name": "User logs",
+      "category": "Logs",
+      "path": "/home/u/Library/Logs",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "macos.logs.system",
+      "name": "System logs",
+      "category": "Logs",
+      "path": "/Library/Logs",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "macos.appsupport",
+      "name": "Application Support",
+      "category": "Application data",
+      "path": "/home/u/Library/Application Support",
+      "source": "default",
+      "status": "missing",
+      "notes": "Application databases and settings; deleting entries can lose app data."
+    },
+    {
+      "id": "macos.containers",
+      "name": "App Containers",
+      "category": "Application data",
+      "path": "/home/u/Library/Containers",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "Application databases and settings; deleting entries can lose app data."
+    },
+    {
+      "id": "macos.group-containers",
+      "name": "Group Containers",
+      "category": "Application data",
+      "path": "/home/u/Library/Group Containers",
+      "source": "default",
+      "status": "present",
+      "notes": "Application databases and settings; deleting entries can lose app data."
+    },
+    {
+      "id": "macos.saved-state",
+      "name": "Saved Application State",
+      "category": "Application state",
+      "path": "/home/u/Library/Saved Application State",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "macos.webkit",
+      "name": "WebKit data",
+      "category": "Application state",
+      "path": "/home/u/Library/WebKit",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "macos.http-storages",
+      "name": "HTTP storages",
+      "category": "Application state",
+      "path": "/home/u/Library/HTTPStorages",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "unix.cache",
+      "name": "XDG/Unix cache",
+      "category": "Unix caches",
+      "path": "/home/u/.cache",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "pkg.npm",
+      "name": "npm cache",
+      "category": "Package managers",
+      "path": "/home/u/.npm",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "pkg.pnpm",
+      "name": "pnpm store",
+      "category": "Package managers",
+      "path": "/home/u/Library/pnpm/store",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "pkg.pnpm.legacy",
+      "name": "pnpm store (legacy ~/.pnpm-store)",
+      "category": "Package managers",
+      "path": "/home/u/.pnpm-store",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "pkg.yarn",
+      "name": "Yarn cache",
+      "category": "Package managers",
+      "path": "/home/u/Library/Caches/Yarn",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "pkg.yarn.berry",
+      "name": "Yarn Berry global folder",
+      "category": "Package managers",
+      "path": "/home/u/.yarn/berry",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "pkg.yarn.legacy",
+      "name": "Yarn home (~/.yarn)",
+      "category": "Package managers",
+      "path": "/home/u/.yarn",
+      "source": "default",
+      "status": "missing",
+      "notes": "May contain globally installed packages and binaries in addition to caches."
+    },
+    {
+      "id": "pkg.pip",
+      "name": "pip cache",
+      "category": "Package managers",
+      "path": "/home/u/Library/Caches/pip",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "pkg.bun",
+      "name": "Bun install cache",
+      "category": "Package managers",
+      "path": "/home/u/.bun/install/cache",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "pkg.homebrew.cache",
+      "name": "Homebrew cache",
+      "category": "Package managers",
+      "path": "/home/u/Library/Caches/Homebrew",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "pkg.homebrew.prefix",
+      "name": "Homebrew installation",
+      "category": "Package managers",
+      "path": "/opt/homebrew",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "Installed packages (Cellar, Caskroom), not a cache."
+    },
+    {
+      "id": "jvm.gradle",
+      "name": "Gradle user home",
+      "category": "JVM development",
+      "path": "/home/u/.gradle",
+      "source": "default",
+      "status": "present",
+      "notes": "Contains caches and may contain gradle.properties and credentials."
+    },
+    {
+      "id": "jvm.maven",
+      "name": "Maven user home",
+      "category": "JVM development",
+      "path": "/home/u/.m2",
+      "source": "default",
+      "status": "missing",
+      "notes": "Contains the local repository and may contain settings.xml with credentials; a custom localRepository in settings.xml is not detected."
+    },
+    {
+      "id": "rust.cargo",
+      "name": "Cargo home",
+      "category": "Rust development",
+      "path": "/home/u/.cargo",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "Contains the registry cache and installed binaries (bin/)."
+    },
+    {
+      "id": "rust.rustup",
+      "name": "rustup toolchains",
+      "category": "Rust development",
+      "path": "/home/u/.rustup",
+      "source": "default",
+      "status": "present",
+      "notes": "Installed toolchains."
+    },
+    {
+      "id": "go.gopath",
+      "name": "GOPATH",
+      "category": "Go development",
+      "path": "/home/u/go",
+      "source": "default",
+      "status": "missing",
+      "notes": "Contains the module cache, installed binaries (bin/) and possibly source checkouts."
+    },
+    {
+      "id": "go.modcache",
+      "name": "Go module cache",
+      "category": "Go development",
+      "path": "/home/u/go/pkg/mod",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "go.buildcache",
+      "name": "Go build cache",
+      "category": "Go development",
+      "path": "/home/u/Library/Caches/go-build",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "apple.developer",
+      "name": "Developer data (~/Library/Developer)",
+      "category": "Apple development",
+      "path": "/home/u/Library/Developer",
+      "source": "default",
+      "status": "missing",
+      "notes": "Xcode, simulators, toolchains and per-tool data; includes user settings and device data."
+    },
+    {
+      "id": "apple.xcode",
+      "name": "Xcode user data",
+      "category": "Apple development",
+      "path": "/home/u/Library/Developer/Xcode",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "Includes DerivedData, Archives, device support and user settings."
+    },
+    {
+      "id": "apple.xcode.derived-data",
+      "name": "Xcode DerivedData",
+      "category": "Apple development",
+      "path": "/home/u/Library/Developer/Xcode/DerivedData",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "apple.xcode.archives",
+      "name": "Xcode Archives",
+      "category": "Apple development",
+      "path": "/home/u/Library/Developer/Xcode/Archives",
+      "source": "default",
+      "status": "missing",
+      "notes": "Archives are release builds, often with their dSYMs."
+    },
+    {
+      "id": "apple.xcode.ios-device-support",
+      "name": "iOS DeviceSupport",
+      "category": "Apple development",
+      "path": "/home/u/Library/Developer/Xcode/iOS DeviceSupport",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "apple.xcode.watchos-device-support",
+      "name": "watchOS DeviceSupport",
+      "category": "Apple development",
+      "path": "/home/u/Library/Developer/Xcode/watchOS DeviceSupport",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "apple.xcode.tvos-device-support",
+      "name": "tvOS DeviceSupport",
+      "category": "Apple development",
+      "path": "/home/u/Library/Developer/Xcode/tvOS DeviceSupport",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "apple.coresimulator",
+      "name": "CoreSimulator",
+      "category": "Apple development",
+      "path": "/home/u/Library/Developer/CoreSimulator",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "Simulator devices contain app data and runtimes."
+    },
+    {
+      "id": "ai.codex.home",
+      "name": "Codex home",
+      "category": "AI development tools",
+      "path": "/home/u/.codex",
+      "source": "default",
+      "status": "present",
+      "notes": "May contain credentials, configuration, memories and conversation history in addition to caches. Not disposable as a whole. Holds auth.json, config.toml, sessions, history and local databases."
+    },
+    {
+      "id": "ai.codex.app-support",
+      "name": "Codex app data",
+      "category": "AI development tools",
+      "path": "/home/u/Library/Application Support/Codex",
+      "source": "default",
+      "status": "missing",
+      "notes": "May contain credentials, configuration, memories and conversation history in addition to caches. Not disposable as a whole."
+    },
+    {
+      "id": "ai.claude.home",
+      "name": "Claude Code home",
+      "category": "AI development tools",
+      "path": "/home/u/.claude",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "May contain credentials, configuration, memories and conversation history in addition to caches. Not disposable as a whole. Holds settings, session transcripts (projects/), plugins and file history."
+    },
+    {
+      "id": "ai.claude.app-support",
+      "name": "Claude desktop data",
+      "category": "AI development tools",
+      "path": "/home/u/Library/Application Support/Claude",
+      "source": "default",
+      "status": "present",
+      "notes": "May contain credentials, configuration, memories and conversation history in addition to caches. Not disposable as a whole."
+    },
+    {
+      "id": "ai.claude.cli-cache",
+      "name": "Claude CLI cache",
+      "category": "AI development tools",
+      "path": "/home/u/Library/Caches/claude-cli-nodejs",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "personal.mobilesync",
+      "name": "iOS device backups",
+      "category": "Personal data",
+      "path": "/home/u/Library/Application Support/MobileSync",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "Device backups (MobileSync). Size only; contents are never read. Protected by macOS privacy controls (Full Disk Access)."
+    },
+    {
+      "id": "personal.messages",
+      "name": "Messages",
+      "category": "Personal data",
+      "path": "/home/u/Library/Messages",
+      "source": "default",
+      "status": "present",
+      "notes": "Message history and attachments. Size only; contents are never read. Protected by macOS privacy controls (Full Disk Access)."
+    },
+    {
+      "id": "personal.mail",
+      "name": "Mail",
+      "category": "Personal data",
+      "path": "/home/u/Library/Mail",
+      "source": "default",
+      "status": "missing",
+      "notes": "Mailboxes and attachments. Size only; contents are never read. Protected by macOS privacy controls (Full Disk Access)."
+    },
+    {
+      "id": "cloud.storage",
+      "name": "Cloud storage",
+      "category": "Cloud storage",
+      "path": "/home/u/Library/CloudStorage",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "File Provider mounts. Listing may trigger network enumeration; cloud-only placeholder files report a logical size but little or no local allocation."
+    },
+    {
+      "id": "tmp.var-folders",
+      "name": "Per-user temp and cache (/private/var/folders)",
+      "category": "Temporary storage",
+      "path": "/private/var/folders",
+      "source": "default",
+      "status": "present",
+      "notes": "Other users' directories are not readable without elevated privileges and will be reported as inaccessible."
+    },
+    {
+      "id": "tmp.var-tmp",
+      "name": "System temp (/private/var/tmp)",
+      "category": "Temporary storage",
+      "path": "/private/var/tmp",
+      "source": "default",
+      "status": "missing"
+    }
+  ]
+}

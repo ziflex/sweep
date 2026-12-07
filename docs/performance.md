@@ -1,0 +1,238 @@
+# Performance
+
+## Setup
+
+| | |
+|---|---|
+| Hardware | Apple M2 Max (8 performance + 4 efficiency cores), 96 GB, internal SSD |
+| OS / filesystem | macOS 26.7.3 (25G342), APFS |
+| Rust | rustc 1.100.1, release profile (`lto = "thin"`, `codegen-units = 1`) |
+| Go reference | ziflex/sweep#1 at `2d31372`, built with Go 1.27.4 (`go build -trimpath`) |
+| Baseline | `scripts/baseline.sh`: serial `du -sk` per location (the prototype's reconstruction of the original Bash approach) |
+
+Method (`scripts/bench.sh -n 5`): one warm-up run, then **5 runs** of each
+case. `scripts/runone.py` measures wall time (monotonic clock), user+system CPU
+and peak RSS of the child with `wait4(2)`, and aborts the benchmark if a command
+fails. `scripts/stats.py` reports the median, min–max and coefficient of
+variation (CV). All runs use a **warm filesystem cache**: purging it needs root,
+which was not used, so cold-cache numbers are not measured. Every scan uses
+`--depth 0 --no-progress --json`, so output cost is included but small.
+
+Fixtures come from `examples/mkfixture.rs` (deterministic; created in a scratch
+directory): **tree** — 8⁵ directories × 5 files, 224,694 entries, the shape of
+the prototype's fixture; **deep** — a 400-level chain; **wide** — 200,000 files
+in one directory; **hardlink** — 2,000 files × 4 links; **sparse** — 200 × 64 MiB
+sparse files. "Real" cases are read-only scans of the developer's
+`~/Library/Caches` (495,072 entries, ≈ 101 GB, 14 privacy-protected
+directories) and of `~/.claude` + `~/.codex` (76,187 entries). Only aggregate
+numbers are recorded.
+
+Unless stated otherwise Rust runs with its defaults (bulk backend, `min(CPUs,
+8)` = 8 workers) and Go with its defaults (`min(2×CPUs, 16)` = 16 workers).
+
+## Scan time, CPU and memory (median of 5)
+
+| Case | Implementation | Wall (s) | min–max | CV | CPU (s) | Peak RSS (MB) |
+|---|---|---:|---:|---:|---:|---:|
+| tree (224,694) | du baseline | 1.221 | 1.214–1.234 | 1% | 1.22 | 1.9 |
+| | Go | 0.890 | 0.874–0.905 | 1% | 9.69 | 81.5 |
+| | Rust fstatat | 0.591 | 0.585–0.603 | 1% | 4.68 | 36.6 |
+| | **Rust bulk (default)** | **0.514** | 0.509–0.518 | 1% | 4.07 | 37.4 |
+| wide (200,001) | du baseline | 0.518 | 0.516–0.530 | 1% | 0.52 | 62.9 |
+| | Go | 0.542 | 0.541–0.544 | 0% | 0.59 | 101.1 |
+| | Rust fstatat | 0.448 | 0.447–0.450 | 0% | 0.45 | 55.1 |
+| | **Rust bulk** | **0.285** | 0.284–0.286 | 0% | 0.28 | 55.1 |
+| deep (801) | du / Go / Rust fstatat / Rust bulk | 0.033 / 0.037 / 0.035 / 0.034 | | ≤ 3% | | 1.9 / 10.9 / 7.4 / 7.5 |
+| hardlink (8,004) | du / Go / Rust fstatat / Rust bulk | 0.020 / 0.019 / 0.014 / **0.008** | | ≤ 9% | | 2.1 / 12.7 / 9.1 / 9.5 |
+| sparse (201) | du / Go / Rust fstatat / Rust bulk | 0.006 / 0.005 / 0.005 / 0.005 | | ≤ 6% | | 1.9 / 7.0 / 7.1 / 7.1 |
+| `~/Library/Caches` (495,072) | du baseline | 11.827 | 11.19–12.75 | 5% | 3.04 | 20.3 |
+| | Go | 3.797 | 2.84–4.49 | 16% | 23.10 | 211.9 |
+| | Rust fstatat | 3.438 | 2.66–3.70 | 11% | 11.46 | 116.6 |
+| | **Rust bulk (default)** | **1.677** | 1.60–1.95 | 7% | 6.83 | 118.6 |
+| AI-tool dirs (76,187) | du baseline | 0.527 | 0.47–0.62 | 12% | 0.53 | 1.9 |
+| | Go | 0.279 | 0.275–0.281 | 1% | 2.81 | 41.1 |
+| | Rust fstatat | 0.216 | 0.215–0.219 | 1% | 1.70 | 19.4 |
+| | **Rust bulk** | **0.189** | 0.188–0.255 | 13% | 1.48 | 21.3 |
+
+Findings:
+
+* On the real cache tree the default Rust build is **2.3× faster than the Go
+  prototype** (1.68 s vs 3.80 s; ≈ 295k vs 130k entries/s), **7× faster than
+  du**, uses **3.4× less CPU** and **44% less memory**. On the synthetic tree:
+  1.7× faster than Go, 2.4× faster than du, 54% less memory.
+* `getattrlistbulk` is the main gain on real trees (2.0× over the `fstatat`
+  backend on the caches, 1.6× on the 200k-file directory). The rest comes from
+  descriptor-relative metadata reads and the better default worker count.
+* Small trees are dominated by process start-up (≈ 5 ms); all implementations
+  are equal there.
+* Variability is highest on the real caches (CV 7–16%) because of other
+  activity on the machine; the ranking is the same in every run (Rust bulk's
+  slowest run, 1.95 s, beats Go's fastest, 2.84 s).
+
+## Memory per entry
+
+`--timings` (hidden flag) reports the result's heap use. Tree fixture: **106
+B/entry** in total — node records 88 B (19.8 MB), names 2 B (0.45 MB,
+names are short here), directory statistics 16 B averaged over all entries
+(3.6 MB), issues 0. `finalize` takes 9 ms for 224,694 entries.
+
+Peak RSS minus the ≈ 7 MB process baseline (which also includes transient
+listing buffers and allocator slack): Rust ≈ 140 B/entry (tree) and ≈ 235
+B/entry (caches, longer names); Go ≈ 350 B/entry (tree) and ≈ 435 B/entry
+(caches), consistent with the 340–410 B the prototype reported. Ten million
+entries would need ≈ 1.4–2.4 GB with Rust.
+
+## Worker scaling (tree fixture, wall s, median of 5)
+
+| Workers | Rust bulk | Rust fstatat | Go |
+|---:|---:|---:|---:|
+| 1 | 1.360 | 1.412 | 1.331 |
+| 2 | 0.703 | 0.765 | 0.752 |
+| 4 | 0.663 | 0.653 | **0.537** |
+| 8 | **0.516** | 0.592 | 0.590 |
+| 12 | 0.869 | 0.882 | 0.806 |
+| 16 | 0.796 | 0.892 | 0.993 |
+| 32 | 0.950 | 1.320 | 1.134 |
+
+On `~/Library/Caches` (Rust, median of 5; one outlier series discarded and
+repeated): bulk 2.12 s (4 workers), 1.72 s (6), **1.60–1.69 s (8)**, 1.77 s (12),
+2.43 s (16); fstatat 3.41 s (8) to 3.82 s (16). Go: 4.05 s (4), 3.47 s (8).
+
+All three implementations are fastest at about 8 workers on this 8-performance-core
+machine and slower beyond it (CPU time doubles for the same work, mostly in
+the kernel). The
+Go prototype's default of 16 is past the optimum; the Rust default is
+`min(CPUs, 8)`. With one worker Rust is on par with Go; at 4 workers Go is
+faster on this fixture (0.537 vs 0.663 s: its workers push children directly
+to a shared queue, while Rust routes every listing through the coordinator);
+the 8-worker default does not hit this. Trees with high per-directory latency
+(network or cloud mounts, privacy prompts) may benefit from `--workers 16+`.
+
+Before the measurement-driven change to the coordinator (one queued job per
+worker in addition to the running one), a single worker waited for the
+coordinator after every directory: 1.76 s at 1 worker (25% slower than Go) and
+0.93 s at the old default of 16.
+
+## Overlapping roots
+
+Tree fixture as four roots (the root, two nested directories, and a duplicate):
+Rust **0.648 s** vs 0.514 s for the single root, with identical totals; Go
+1.036 s. Nested roots add no traversal: they are bound to the covering tree by
+identity (`overlapping_roots_traversed_once` asserts the number of directory
+reads equals the single-root scan). The ≈ 0.13 s difference (within the run
+spread of 0.56–0.70 s) was not investigated further.
+
+## Open file descriptors
+
+Peak `DIR` descriptors (`lsof` every 10 ms, tree fixture): Rust **2 / 4 / 5**
+with 1 / 8 / 16 workers; Go 3 / 6 / 15. A directory descriptor is opened and
+closed inside one job, so they are bounded by `workers`; queued jobs hold
+paths only. `descriptors_bounded_by_workers` (tests/darwin.rs) asserts the bound
+on a real scan.
+
+## Cancellation
+
+SIGINT 300 ms into a scan of `~/Library/Caches` (2 workers) until process exit,
+5 runs: Rust **1.6, 2.6, 2.2, 4.2, 3.7 ms**; Go 15.0, 15.2, 17.0, 12.8, 7.8 ms.
+Every run exited 130 with a valid partial JSON report.
+
+When a read is blocked inside the kernel (privacy prompt, hung mount), Rust
+still returns at once: the coordinator stops, marks outstanding directories
+`not_scanned` and finishes; the blocked thread finishes later and its result is
+dropped. The prototype waited a fixed 2 s grace period in that case.
+`cancellation_is_prompt` (tests/darwin.rs), `stalled_reads_are_reported`,
+`repeated_cancelled_scans_stay_bounded` and
+`cancellation_at_every_directory_is_coherent` (gated MemFs reads in
+tests/scanner.rs) cover this deterministically; `binary_sigint_returns_partial_report`
+covers the real binary. The second Ctrl+C exits immediately.
+
+## Accounting agreement
+
+`unique_bytes` equals `du -sk` exactly on every fixture (KiB): tree 748,980;
+deep 1,600; wide 800,000; hardlink 24,000; sparse 800 — and Go agrees on all of
+them. On `~/Library/Caches`, Rust and Go report the same entry count (495,072)
+and the same `unique_bytes` (100,951,764,992).
+
+## Native API qualification
+
+| API | Use | Result |
+|---|---|---|
+| `open(O_DIRECTORY \| O_NOFOLLOW_ANY)` + `fstat` | open a directory and verify its identity | rejects a symbolic link in *any* path component (`ELOOP`), and a replaced directory by `(dev, ino)`; regression tests swap real directories on APFS |
+| `fstatat(AT_SYMLINK_NOFOLLOW)` | per-entry metadata (fstatat backend) and directory entries (bulk backend) | identical to `lstat`; descriptor-relative, no path re-resolution |
+| `getattrlistbulk(2)` | names + attributes of many entries per call (default backend) | identical metadata to `fstatat` on fixtures (sparse, `ditto --hfsCompression`, hard links, symlinks, FIFO, NFD names, more entries than one buffer) and on `/usr` (165k entries) and `/Library/Apple`, except two documented cases handled by re-stat of directory entries: mount points (the kernel reports the covered directory) and firmlinks such as `/usr/local` (the firmlink object, not its target). Directory link counts differ by definition and are not used. `/usr`: 0.18 s wall / 0.57 s system vs 0.26 s / 0.85 s with fstatat |
+| `getfsstat(2)` | mount table (boundaries; `sweep disk`) | needed because `/System/Volumes/Data` has the same `st_dev` as `/` (APFS volume group) |
+| `statfs` | `sweep disk`, volume of a path | |
+| `localtime_r` | local dates in `sweep files` text | |
+| `ATTR_CMNEXT_CLONEID` / `PRIVATESIZE` / `EXT_FLAGS` | clone awareness | declared in the SDK; **not evaluated** (follow-up) |
+
+The buffer parser (`platform::attrbuf`) is safe Rust over a byte slice with
+bounds checks on every field and `attrreference_t`; it is unit-tested with
+synthetic and truncated buffers on every platform and runs under Miri in CI.
+
+## In-process benchmarks (criterion, `cargo bench`)
+
+| Benchmark | Time | Throughput |
+|---|---:|---:|
+| `darwin_scan` fstatat, 1 / 8 workers (3.5k-entry APFS fixture) | 17.8 / 6.93 ms | 197k / 507k entries/s |
+| `darwin_scan` bulk, 1 / 8 workers | 15.3 / 6.23 ms | 230k / 563k entries/s |
+| `engine` (MemFs, no syscalls), 1 / 4 / 16 workers | 13.6 / 7.97 / 8.05 ms | 1.03M / 1.75M / 1.74M entries/s |
+| `overlapping_roots` single / nested | 3.76 / 3.76 ms | |
+| `finalize/finish` (51k entries) | 1.51 ms | 34M entries/s |
+| `finalize/report_depth2_json` | 93 µs | |
+| `finalize/files_top50` | 4.13 ms | 12.5M entries/s |
+
+The in-memory engine processes 1–1.75M entries/s and finalization 34M
+entries/s, far above the 0.3–0.56M entries/s the kernel delivers: on a warm
+cache, syscalls remain the bottleneck.
+
+## Re-run after the correctness hardening (task 1R.a)
+
+Base `7c2e006` against the hardened head, same machine and session, warm
+cache, release builds, runs **interleaved** base/head (ABAB) to cancel drift;
+5 runs per case after one warm-up each (overlap and single tree: 15 runs,
+because both binaries show occasional ≈ 0.7 s outliers on this fixture).
+`--depth 0 --no-progress --json`, default workers (8).
+
+| Case | Base wall (s) | Head wall (s) | Base CPU (s) | Head CPU (s) | Base RSS (MB) | Head RSS (MB) |
+|---|---:|---:|---:|---:|---:|---:|
+| tree, bulk | 0.573 | 0.570 | 4.50 | 4.47 | 35.8 | 36.4 |
+| tree, fstatat | 0.603 | 0.588 | 4.76 | 4.64 | 36.2 | 36.0 |
+| wide (200k files), bulk | 0.634 | 0.639 | 0.63 | 0.64 | 56.2 | 56.3 |
+| hardlink (2000 × 4), bulk | 0.012 | 0.012 | 0.025 | 0.025 | 9.7 | 9.8 |
+| tree, single root (15 runs) | 0.522 | 0.519 | 4.10 | 4.10 | 36.2 | 36.1 |
+| tree as 4 overlapping roots (15 runs) | 0.520 | 0.526 | 4.11 | 4.15 | 36.5 | 36.1 |
+| `~/Library/Caches` (≈ 550k entries) | 3.700 | 3.639 | 7.97 | 8.01 | 129.1 | 132.7 |
+
+All differences are within the run-to-run spread (CV 1–9%); no regression
+above the 5% investigation threshold remains. (A first 5-run overlap sample
+showed head 0.676 s vs base 0.534 s; both binaries were bimodal with the same
+0.53/0.72 s modes, and 15 interleaved runs settled at +1%.) Expected cost of
+the changes: one bitmask check per bulk entry; nested-root lookups only for
+directories that have nested file roots; one extra progress snapshot per scan.
+
+* **Cancellation** (SIGINT 300 ms into `~/Library/Caches`, 2 workers, 8
+  interleaved pairs, ms): base 1.9, 1.9, 3.4, 12.4, 7.0, 7.1, 4.5, 6.4
+  (median 5.5); head 11.7, 12.3, 4.4, 5.5, 6.1, 2.8, 4.9, 7.1 (median 5.8).
+  Every run exited 130 with a valid partial report.
+* **Bulk vs fstatat** (head): identical entry counts and totals (logical,
+  allocated, unique, files, dirs, symlinks, others, unreadable) on tree,
+  wide, hardlink, `/usr` (165,326 entries), `/Library/Apple` and
+  `~/Library/Caches`.
+* **Finalization** (`cargo bench --bench finalize`, head): `finish` 1.52 ms
+  for 51k entries (34M entries/s, unchanged), so the non-interruptible
+  `Finalizing` phase costs ≈ 30 ms per million entries.
+
+## Limitations and follow-ups
+
+1. Cold-cache behaviour is not measured (needs root to purge).
+2. The default worker count was chosen on one machine; revisit on other Apple
+   silicon configurations and on network volumes.
+3. At 4 workers the coordinator hop costs ≈ 20% against Go on the synthetic
+   tree; batching small directories into one job would likely remove it.
+4. Memory: names are stored once per entry but timestamps take 32 B per
+   record; interning or dropping unused timestamps would bring records below
+   64 B.
+5. Clone-aware accounting via `getattrlistbulk` extended attributes.
+
+Reproduce: `scripts/bench.sh [-n RUNS] [-g GO_BINARY] [extra-dir ...]` and
+`cargo bench`.

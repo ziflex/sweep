@@ -1,0 +1,705 @@
+//! Command-line interface: wires clap commands to the scanner, the target
+//! registry and the report layer. It contains no business logic of its own:
+//! commands scan, build a report view model and render it, so a future TUI
+//! can reuse the same pieces.
+//!
+//! Everything the commands need from the outside world is injected through
+//! [`Deps`], so the whole CLI runs in-process against the in-memory
+//! filesystem in tests.
+
+mod progress;
+
+use crate::platform::{ErrClass, FsError, Provider, Volume};
+use crate::report::{self, Meta, Options, RootLabel, SortKey, TextOptions};
+use crate::scanner::{self, CancelToken, Engine, Exclude, ScanError, ScanOptions};
+use crate::storage::{RootStatus, ScanResult};
+use crate::targets::{self, Presence, ProbeFn};
+use clap::{Args, Parser, Subcommand};
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+/// Exit codes.
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_ERROR: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+pub const EXIT_INTERRUPTED: i32 = 130;
+
+/// Build description.
+#[derive(Debug, Clone, Default)]
+pub struct Version {
+    pub version: String,
+    pub commit: String,
+    pub date: String,
+    pub rustc: String,
+}
+
+/// Creates the filesystem provider; receives the hidden
+/// `--metadata-backend` value, if given.
+pub type ProviderFactory<'a, P> = dyn Fn(Option<&str>) -> Result<P, String> + 'a;
+
+/// Environment lookup (shared with target discovery on the worker pool).
+pub type GetEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Configuration file reader (see [`targets::system_read_file`]).
+pub type ReadFile = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+/// Tool query runner, used only with `--probe`.
+pub type Probe = Arc<ProbeFn<'static>>;
+
+/// The injectable environment of the CLI.
+///
+/// The functions used by target discovery are shared (`Arc`) because
+/// discovery runs as a cancellable task on the engine's worker pool.
+pub struct Deps<'a, P: Provider> {
+    pub provider: &'a ProviderFactory<'a, P>,
+    pub stdout: &'a mut dyn Write,
+    pub stderr: &'a mut dyn Write,
+    pub getenv: GetEnv,
+    pub read_file: ReadFile,
+    pub home: PathBuf,
+    pub version: Version,
+    pub now: SystemTime,
+    /// Tool queries, used only with `--probe`.
+    pub probe: Probe,
+    /// Draw the progress line (stderr is an interactive terminal).
+    pub progress: bool,
+    pub cancel: CancelToken,
+    pub volume_of: &'a dyn Fn(&Path) -> Result<Volume, FsError>,
+    pub volumes: &'a dyn Fn() -> Result<Vec<Volume>, FsError>,
+}
+
+impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Deps")
+            .field("home", &self.home)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+const LONG_ABOUT: &str =
+    "sweep measures where storage goes on macOS. It never modifies or deletes anything.
+
+Without arguments it scans the well-known default targets (caches, logs,
+package managers, Xcode, AI tool data, ...). 'sweep scan PATH...' scans
+directories you name.";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sweep",
+    about = "Read-only storage analysis for developer machines",
+    long_about = LONG_ABOUT,
+    disable_version_flag = true,
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+    #[command(flatten)]
+    scan: ScanArgs,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Scan default targets or the given directories
+    #[command(after_help = "Examples:
+  sweep scan
+  sweep scan ~/Developer ~/.cache
+  sweep scan ~/Library/Caches --depth 3 --top 30
+  sweep scan --min-size 100MB --json")]
+    Scan {
+        #[command(flatten)]
+        args: ScanArgs,
+        paths: Vec<PathBuf>,
+    },
+    /// Find the largest files (default: your home directory)
+    #[command(after_help = "Examples:
+  sweep files ~ --min-size 500MB
+  sweep files ~/Developer --top 20 --sort logical")]
+    Files {
+        /// Only files with at least this allocated size
+        #[arg(long, default_value = "100MB")]
+        min_size: String,
+        /// Maximum files listed (0 = unlimited)
+        #[arg(long, default_value_t = 50, allow_negative_numbers = true)]
+        top: i64,
+        #[command(flatten)]
+        common: Traversal,
+        paths: Vec<PathBuf>,
+    },
+    /// List the recognized scan targets and whether they exist
+    Targets {
+        /// Machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        probe: ProbeArgs,
+    },
+    /// Report volume capacity and free space
+    #[command(
+        long_about = "Report capacity, usage and free space for the volume containing each path.
+Without arguments: the volume holding your home directory plus external local volumes."
+    )]
+    Disk {
+        /// Machine-readable JSON on stdout
+        #[arg(long)]
+        json: bool,
+        paths: Vec<PathBuf>,
+    },
+    /// Print version information
+    Version,
+}
+
+#[derive(Debug, Args)]
+struct ScanArgs {
+    /// Levels of subdirectories to show under each location (default 1 for paths, 0 for default targets)
+    #[arg(long, allow_negative_numbers = true)]
+    depth: Option<i64>,
+    /// Hide entries with allocated size below this (e.g. 100MB, 1.5GiB)
+    #[arg(long)]
+    min_size: Option<String>,
+    /// Maximum entries shown per directory (0 = unlimited)
+    #[arg(long, default_value_t = 20, allow_negative_numbers = true)]
+    top: i64,
+    #[command(flatten)]
+    common: Traversal,
+}
+
+#[derive(Debug, Args)]
+struct Traversal {
+    /// Sort by allocated or logical size
+    #[arg(long, default_value = "allocated")]
+    sort: String,
+    /// Machine-readable JSON on stdout (schema: docs/json-output.md)
+    #[arg(long)]
+    json: bool,
+    /// Exclude entries matching a glob (repeatable); patterns containing '/' match the full path
+    #[arg(long)]
+    exclude: Vec<String>,
+    /// Descend into other filesystems
+    #[arg(long)]
+    cross_devices: bool,
+    /// Not available: symbolic links are never followed (deferred)
+    #[arg(long, hide = true)]
+    follow_symlinks: bool,
+    /// Maximum concurrent directory reads (default min(2*CPUs, 16))
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    workers: i64,
+    /// Disable the progress line on stderr
+    #[arg(long)]
+    no_progress: bool,
+    #[command(flatten)]
+    probe: ProbeArgs,
+    /// Metadata backend: fstatat or bulk (getattrlistbulk)
+    #[arg(long, hide = true)]
+    metadata_backend: Option<String>,
+    /// Print timing and memory figures to stderr
+    #[arg(long, hide = true)]
+    timings: bool,
+}
+
+#[derive(Debug, Args)]
+struct ProbeArgs {
+    /// Ask go/npm/brew for their locations (runs those tools; off by default)
+    #[arg(long)]
+    probe: bool,
+    /// Accepted for compatibility; probing is off by default
+    #[arg(long, hide = true)]
+    no_probe: bool,
+}
+
+impl ProbeArgs {
+    fn enabled(&self) -> bool {
+        self.probe && !self.no_probe
+    }
+}
+
+/// Outcome of a command that is not plain success.
+enum Fail {
+    /// Usage error: message, exit 2.
+    Usage(String),
+    /// Error with a message (possibly empty) and an exit code.
+    Exit(i32, String),
+}
+
+type Res = Result<(), Fail>;
+
+fn usage(msg: impl Into<String>) -> Fail {
+    Fail::Usage(msg.into())
+}
+
+/// Runs the CLI with `args` (without the program name) and returns the exit
+/// status.
+pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
+    let argv = std::iter::once(OsString::from("sweep")).chain(args.iter().cloned());
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = e.exit_code();
+            let text = e.render().to_string();
+            if code == 0 {
+                let _ = write!(d.stdout, "{text}");
+            } else {
+                let _ = write!(d.stderr, "{text}");
+            }
+            return if code == 0 { EXIT_OK } else { EXIT_USAGE };
+        }
+    };
+    let res = match cli.cmd {
+        None => run_scan(d, &cli.scan, &[]),
+        Some(Cmd::Scan { args, paths }) => run_scan(d, &args, &paths),
+        Some(Cmd::Files {
+            min_size,
+            top,
+            common,
+            paths,
+        }) => run_files(d, &min_size, top, &common, &paths),
+        Some(Cmd::Targets { json, probe }) => run_targets(d, json, &probe),
+        Some(Cmd::Disk { json, paths }) => run_disk(d, json, &paths),
+        Some(Cmd::Version) => run_version(d),
+    };
+    match res {
+        Ok(()) => EXIT_OK,
+        Err(Fail::Usage(m)) => {
+            let _ = writeln!(d.stderr, "sweep: {m}\nRun 'sweep --help' for usage.");
+            EXIT_USAGE
+        }
+        Err(Fail::Exit(code, m)) => {
+            if !m.is_empty() {
+                let _ = writeln!(d.stderr, "sweep: {m}");
+            }
+            code
+        }
+    }
+}
+
+impl<P: Provider> Deps<'_, P> {
+    fn expand(&self, p: &Path) -> PathBuf {
+        let b = p.as_os_str().as_bytes();
+        if b == b"~" {
+            return self.home.clone();
+        }
+        if let Some(rest) = b.strip_prefix(b"~/") {
+            return self.home.join(OsString::from_vec(rest.to_vec()));
+        }
+        p.to_path_buf()
+    }
+
+    fn expand_str(&self, p: &str) -> String {
+        self.expand(Path::new(p)).to_string_lossy().into_owned()
+    }
+
+    fn version_string(&self) -> String {
+        if self.version.version.is_empty() {
+            "dev".into()
+        } else {
+            self.version.version.clone()
+        }
+    }
+
+    fn meta(&self) -> Meta {
+        Meta::new(self.version_string(), self.now)
+    }
+
+    fn text_options(&self) -> TextOptions {
+        TextOptions {
+            home: Some(self.home.clone()),
+        }
+    }
+
+    /// Target discovery (environment, configuration files and, with
+    /// `--probe`, tool queries) as a task on the engine's pool, so that a
+    /// configuration read or probe that blocks cannot prevent cancellation.
+    fn resolve_targets(
+        &self,
+        engine: &Engine<P>,
+        probe: bool,
+    ) -> Result<Vec<targets::Target>, Fail> {
+        let home = self.home.clone();
+        let getenv = self.getenv.clone();
+        let read_file = self.read_file.clone();
+        let probe_fn = probe.then(|| self.probe.clone());
+        engine
+            .run_blocking(&self.cancel, move || {
+                let env = targets::Env {
+                    home,
+                    getenv: &*getenv,
+                    read_file: &*read_file,
+                    probe: probe_fn.as_deref(),
+                };
+                targets::resolve(&env)
+            })
+            .map_err(|e| match e {
+                ScanError::Interrupted => Fail::Exit(
+                    EXIT_INTERRUPTED,
+                    "interrupted during target discovery".into(),
+                ),
+                e => Fail::Exit(EXIT_ERROR, e.to_string()),
+            })
+    }
+
+    fn emit<T: serde::Serialize>(
+        &mut self,
+        v: &T,
+        json: bool,
+        text: impl FnOnce(&T, &mut dyn Write, &TextOptions) -> std::io::Result<()>,
+    ) -> Res {
+        let opts = self.text_options();
+        let r = if json {
+            report::write_json(&mut *self.stdout, v)
+        } else {
+            text(v, &mut *self.stdout, &opts)
+        };
+        // A closed stdout (for example `sweep | head`) is not an error worth
+        // reporting.
+        match r {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                Err(Fail::Exit(EXIT_ERROR, e.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Validated traversal flags.
+struct Plan {
+    sort: SortKey,
+    workers: usize,
+    exclude_raw: Vec<String>,
+    exclude: Exclude,
+}
+
+fn validate(t: &Traversal, top: i64) -> Result<Plan, Fail> {
+    if t.follow_symlinks {
+        return Err(usage(
+            "--follow-symlinks is not available in this release: symbolic links are never followed",
+        ));
+    }
+    if t.workers < 0 {
+        return Err(usage("--workers must not be negative"));
+    }
+    if top < 0 {
+        return Err(usage("--top must not be negative"));
+    }
+    let sort: SortKey = t.sort.parse().map_err(Fail::Usage)?;
+    Ok(Plan {
+        sort,
+        workers: if t.workers == 0 {
+            scanner::default_workers()
+        } else {
+            t.workers as usize
+        },
+        exclude_raw: t.exclude.clone(),
+        exclude: Exclude::default(),
+    })
+}
+
+fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -> Res {
+    let mut plan = validate(&a.common, a.top)?;
+    let min_size = match &a.min_size {
+        Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
+        None => 0,
+    };
+    let explicit = !paths.is_empty();
+    let depth = match a.depth {
+        Some(n) if n >= 0 => n as usize,
+        _ if explicit => 1,
+        _ => 0,
+    };
+    plan.exclude = compile_exclude(d, &a.common.exclude)?;
+    let provider = (d.provider)(a.common.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let engine = Engine::new(provider, plan.workers);
+
+    let mut roots = Vec::new();
+    let mut labels = Vec::new();
+    if explicit {
+        roots = paths.iter().map(|p| d.expand(p)).collect();
+    } else {
+        // Every default target is a root: whether it exists is decided by
+        // root resolution inside the (cancellable) scan, not by a separate
+        // synchronous check. Missing ones are reported as not present.
+        for t in d.resolve_targets(&engine, a.common.probe.enabled())? {
+            roots.push(t.path.clone());
+            labels.push(RootLabel {
+                id: t.id.into(),
+                name: t.name.into(),
+                category: t.category.as_str().into(),
+                notes: t.notes.into(),
+            });
+        }
+    }
+    let res = scan(d, &engine, roots, &plan, &a.common)?;
+    if !explicit
+        && !res.info().interrupted
+        && res.roots().iter().all(|r| r.status == RootStatus::Missing)
+    {
+        return Err(Fail::Exit(
+            EXIT_ERROR,
+            "nothing to scan: none of the default targets exist".into(),
+        ));
+    }
+    let mut meta = d.meta();
+    meta.params = report::ScanParams {
+        cross_devices: a.common.cross_devices,
+        exclude: plan.exclude_raw.clone(),
+        workers: plan.workers,
+    };
+    meta.labels = labels;
+    meta.default_targets = !explicit;
+    let opts = Options {
+        depth,
+        top: a.top as usize,
+        min_size,
+        sort: plan.sort,
+    };
+    let t0 = Instant::now();
+    let rep = report::build_scan(&res, opts, &meta);
+    d.emit(&rep, a.common.json, |r, w, o| {
+        report::write_scan_text(r, w, o)
+    })?;
+    if a.common.timings {
+        print_timings(d, &res, t0.elapsed());
+    }
+    finish(d, &res, a.common.json, explicit, meta.default_targets)
+}
+
+fn compile_exclude<P: Provider>(d: &Deps<'_, P>, raw: &[String]) -> Result<Exclude, Fail> {
+    let expanded: Vec<String> = raw.iter().map(|e| d.expand_str(e)).collect();
+    Exclude::new(&expanded).map_err(|e| {
+        usage(format!(
+            "invalid --exclude pattern {:?}: {}",
+            e.pattern, e.reason
+        ))
+    })
+}
+
+/// Runs the scan. Cancellation (first Ctrl+C) returns a finalized partial
+/// result; a cancellation that arrives once traversal is over does not
+/// change the result (see docs/architecture.md, *Scan lifecycle*).
+fn scan<P: Provider>(
+    d: &mut Deps<'_, P>,
+    engine: &Engine<P>,
+    roots: Vec<PathBuf>,
+    plan: &Plan,
+    t: &Traversal,
+) -> Result<ScanResult, Fail> {
+    let mut opts = ScanOptions::new(roots);
+    opts.exclude = plan.exclude.clone();
+    opts.cross_devices = t.cross_devices;
+    let cancel = d.cancel.clone();
+    let res = if d.progress && !t.no_progress {
+        let width = progress::terminal_width(&*d.getenv);
+        let mut p = progress::Printer::new(&mut *d.stderr, d.home.clone(), width);
+        let mut cb = |s: &scanner::Progress| p.update(s);
+        let r = engine.scan(&opts, &cancel, Some(&mut cb));
+        p.clear();
+        r
+    } else {
+        engine.scan(&opts, &cancel, None)
+    };
+    res.map_err(|e| Fail::Exit(EXIT_ERROR, e.to_string()))
+}
+
+/// Prints stderr diagnostics (never on stdout, so JSON stays clean) and maps
+/// the outcome to an exit status.
+fn finish<P: Provider>(
+    d: &mut Deps<'_, P>,
+    res: &ScanResult,
+    json: bool,
+    explicit: bool,
+    default_targets: bool,
+) -> Res {
+    let interrupted = res.info().interrupted;
+    if json && !res.complete_with(default_targets) && !interrupted {
+        let _ = writeln!(
+            d.stderr,
+            "sweep: scan incomplete: {} locations could not be read (see issues in the JSON output)",
+            res.totals().unreadable
+        );
+    }
+    if interrupted {
+        return Err(Fail::Exit(
+            EXIT_INTERRUPTED,
+            "interrupted: results are partial".into(),
+        ));
+    }
+    if explicit {
+        let missing: Vec<String> = res
+            .roots()
+            .iter()
+            .filter(|r| r.status == RootStatus::Missing)
+            .map(|r| report::safe(r.requested.as_os_str().as_bytes()))
+            .collect();
+        if !missing.is_empty() {
+            return Err(Fail::Exit(
+                EXIT_ERROR,
+                format!("no such file or directory: {}", missing.join(", ")),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn print_timings<P: Provider>(
+    d: &mut Deps<'_, P>,
+    res: &ScanResult,
+    report_time: std::time::Duration,
+) {
+    let info = res.info();
+    let mem = res.memory_usage();
+    let n = res.len().max(1);
+    let _ = writeln!(
+        d.stderr,
+        "timings: scan {:?} (finalize {:?}), report {:?}; {} entries; result heap {} B ({:.1} B/entry: nodes {}, names {}, dir stats {}, issues {}, other {}); workers {}",
+        info.duration,
+        info.finalize,
+        report_time,
+        res.len(),
+        mem.total(),
+        mem.total() as f64 / n as f64,
+        mem.nodes,
+        mem.names,
+        mem.dir_stats,
+        mem.issues,
+        mem.other,
+        info.workers
+    );
+}
+
+fn run_files<P: Provider>(
+    d: &mut Deps<'_, P>,
+    min_size: &str,
+    top: i64,
+    t: &Traversal,
+    paths: &[PathBuf],
+) -> Res {
+    let mut plan = validate(t, top)?;
+    let min = report::parse_size(min_size).map_err(Fail::Usage)?;
+    plan.exclude = compile_exclude(d, &t.exclude)?;
+    let provider = (d.provider)(t.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let roots = if paths.is_empty() {
+        vec![d.home.clone()]
+    } else {
+        paths.iter().map(|p| d.expand(p)).collect()
+    };
+    let engine = Engine::new(provider, plan.workers);
+    let res = scan(d, &engine, roots, &plan, t)?;
+    let mut meta = d.meta();
+    meta.params = report::ScanParams {
+        cross_devices: t.cross_devices,
+        exclude: plan.exclude_raw.clone(),
+        workers: plan.workers,
+    };
+    let t0 = Instant::now();
+    let rep = report::build_files(
+        &res,
+        Options {
+            depth: 0,
+            top: top as usize,
+            min_size: min,
+            sort: plan.sort,
+        },
+        &meta,
+    );
+    d.emit(&rep, t.json, |r, w, o| report::write_files_text(r, w, o))?;
+    if t.timings {
+        print_timings(d, &res, t0.elapsed());
+    }
+    finish(d, &res, t.json, true, false)
+}
+
+fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) -> Res {
+    let provider = (d.provider)(None).map_err(Fail::Usage)?;
+    let engine = Engine::new(provider, scanner::default_workers());
+    let ts = d.resolve_targets(&engine, probe.enabled())?;
+    // Presence is root resolution without traversal, on the pool, so a
+    // hung mount cannot block cancellation.
+    let paths: Vec<PathBuf> = ts.iter().map(|t| t.path.clone()).collect();
+    let resolved = engine.resolve(&paths, &d.cancel).map_err(|e| match e {
+        ScanError::Interrupted => Fail::Exit(EXIT_INTERRUPTED, "interrupted".into()),
+        e => Fail::Exit(EXIT_ERROR, e.to_string()),
+    })?;
+    let status: Vec<Presence> = resolved
+        .iter()
+        .map(|r| match r {
+            Ok(_) => Presence::Present,
+            Err(e) if e.class == ErrClass::Vanished => Presence::Missing,
+            Err(_) => Presence::Inaccessible,
+        })
+        .collect();
+    let rep = report::build_targets(&ts, &status, &d.meta());
+    d.emit(&rep, json, |r, w, o| report::write_targets_text(r, w, o))
+}
+
+fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> Res {
+    let mut vols: Vec<Volume> = Vec::new();
+    let mut add = |v: Volume| {
+        if !vols.iter().any(|x| x.mount_point == v.mount_point) {
+            vols.push(v);
+        }
+    };
+    let (paths, external) = if paths.is_empty() {
+        let mut ext: Vec<Volume> = (d.volumes)()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| {
+                v.local
+                    && v.mount_point
+                        .as_os_str()
+                        .as_bytes()
+                        .starts_with(b"/Volumes/")
+            })
+            .collect();
+        ext.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+        (vec![d.home.clone()], ext)
+    } else {
+        (paths.iter().map(|p| d.expand(p)).collect(), Vec::new())
+    };
+    for p in &paths {
+        match (d.volume_of)(p) {
+            Ok(v) => add(v),
+            Err(e) => {
+                return Err(Fail::Exit(
+                    EXIT_ERROR,
+                    format!("{}: {}", report::safe(p.as_os_str().as_bytes()), e.reason()),
+                ));
+            }
+        }
+    }
+    for v in external {
+        add(v);
+    }
+    let rep = report::build_disk(&vols, &d.meta());
+    d.emit(&rep, json, |r, w, o| report::write_disk_text(r, w, o))
+}
+
+fn run_version<P: Provider>(d: &mut Deps<'_, P>) -> Res {
+    let v = &d.version;
+    let mut s = format!(
+        "sweep {}",
+        if v.version.is_empty() {
+            "dev"
+        } else {
+            &v.version
+        }
+    );
+    if !v.commit.is_empty() {
+        let c: String = v.commit.chars().take(12).collect();
+        s.push_str(&format!(" (commit {c}"));
+        if !v.date.is_empty() {
+            s.push_str(&format!(", {}", v.date));
+        }
+        s.push(')');
+    }
+    if !v.rustc.is_empty() {
+        s.push_str(&format!(" {}", v.rustc));
+    }
+    s.push_str(&format!(
+        " {}/{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    writeln!(d.stdout, "{s}").map_err(|e| Fail::Exit(EXIT_ERROR, e.to_string()))
+}

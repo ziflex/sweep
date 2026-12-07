@@ -1,0 +1,693 @@
+//! `getattrlistbulk(2)` backend: one system call returns names and
+//! attributes of many entries, instead of one `fstatat` per entry.
+//!
+//! The only `unsafe` here is the FFI call itself; parsing the returned buffer
+//! and applying the attribute contract ([`attrbuf::check`]) is safe,
+//! bounds-checked code in [`crate::platform::attrbuf`].
+//!
+//! # Recovery and fallback
+//!
+//! * An entry that misses a required attribute, or carries a per-entry
+//!   error, is re-examined with `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`.
+//!   If that fails too, the entry is reported with that error: it is never
+//!   accepted with defaulted values.
+//! * If the filesystem cannot serve `getattrlistbulk` at all ([`falls_back`])
+//!   or returns a buffer that does not parse, the reader switches to
+//!   `readdir` + `fstatat` **on the same descriptor**, rewound to the start
+//!   (same verified directory, no path lookup, one descriptor). Names this
+//!   reader already returned are skipped, so a failure after a partial bulk
+//!   enumeration does not duplicate entries.
+//! * Any other error (permission, I/O, ...) is a real failure: it is
+//!   returned as such, with the entries read so far.
+
+use super::{FstatatDir, fstatat_name, read_fstatat};
+use crate::platform::attrbuf::{self, BulkEntry, REQ_COMMON, REQ_DIR, REQ_FILE, Verdict};
+use crate::platform::{FsError, Kind, Listing, Meta, SysOp};
+use rustix::fd::{AsRawFd, OwnedFd};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
+
+/// Kernel fills at most this many bytes per call. 64 KiB holds a few hundred
+/// entries; larger buffers did not reduce syscall time measurably.
+const BUF_SIZE: usize = 64 * 1024;
+
+/// `getattrlistbulk` errors that mean "this filesystem cannot serve the
+/// request" rather than "this directory could not be read".
+pub(crate) fn falls_back(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS
+    )
+}
+
+/// The system calls the bulk reader needs, separated so that the recovery
+/// and fallback logic can be tested with synthetic buffers and injected
+/// failures.
+pub trait Source: Send + std::fmt::Debug {
+    /// The reader used after a fallback.
+    type Fallback: Fallback;
+    /// One `getattrlistbulk` call; returns the number of entries (0 = end)
+    /// or the errno.
+    fn fill(&mut self, buf: &mut [u8]) -> Result<usize, i32>;
+    /// `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)`.
+    fn stat(&self, name: &[u8]) -> Result<Meta, FsError>;
+    /// Switches to `readdir` + `fstatat` from the first entry.
+    fn into_fallback(self, mounts: Vec<OsString>) -> Result<Self::Fallback, FsError>;
+}
+
+/// A reader that continues after a fallback (see [`DirReader`]).
+///
+/// [`DirReader`]: crate::platform::DirReader
+pub trait Fallback: Send + std::fmt::Debug {
+    fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError>;
+}
+
+/// The real source: an open, identity-verified directory descriptor.
+#[derive(Debug)]
+pub struct FdSource {
+    fd: OwnedFd,
+}
+
+impl Source for FdSource {
+    type Fallback = FstatatDir;
+
+    fn fill(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+        let mut al = libc::attrlist {
+            bitmapcount: attrbuf::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: REQ_COMMON,
+            volattr: 0,
+            dirattr: REQ_DIR,
+            fileattr: REQ_FILE,
+            forkattr: 0,
+        };
+        let fd = self.fd.as_raw_fd();
+        let buf_ptr = buf.as_mut_ptr().cast::<libc::c_void>();
+        let buf_len = buf.len();
+        let al_ptr = (&raw mut al).cast::<libc::c_void>();
+        // SAFETY: `fd` is a valid open directory descriptor owned by `self`
+        // for the duration of the call; `al_ptr` points to a live, initialised
+        // `attrlist` on our stack; `buf_ptr`/`buf_len` describe an initialised,
+        // exclusively borrowed allocation of exactly `buf_len` bytes, which is
+        // the most the kernel writes. No pointer is retained after the call.
+        let n = unsafe { libc::getattrlistbulk(fd, al_ptr, buf_ptr, buf_len, 0) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO));
+        }
+        Ok(n as usize)
+    }
+
+    fn stat(&self, name: &[u8]) -> Result<Meta, FsError> {
+        fstatat_name(&self.fd, name)
+    }
+
+    fn into_fallback(self, mounts: Vec<OsString>) -> Result<FstatatDir, FsError> {
+        let mut dir = rustix::fs::Dir::new(self.fd)
+            .map_err(|e| FsError::os(SysOp::Readdir, e.raw_os_error()))?;
+        // getattrlistbulk advanced the descriptor's offset; start over.
+        dir.rewind();
+        Ok(FstatatDir { dir, mounts })
+    }
+}
+
+impl Fallback for FstatatDir {
+    fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError> {
+        read_fstatat(self, out, max)
+    }
+}
+
+#[derive(Debug)]
+enum Mode<S: Source> {
+    Bulk(S),
+    Fallback {
+        reader: S::Fallback,
+        /// Names already returned by the bulk phase.
+        seen: HashSet<Vec<u8>>,
+        scratch: Listing,
+    },
+    /// A fallback could not be set up; the error has been returned.
+    Failed,
+}
+
+/// An open directory read with `getattrlistbulk`.
+#[derive(Debug)]
+pub struct BulkDir<S: Source = FdSource> {
+    mode: Mode<S>,
+    buf: Vec<u8>,
+    /// Entries parsed from the last call but not yet handed out.
+    pending: Vec<(Vec<u8>, Meta, Option<FsError>)>,
+    done: bool,
+    /// Names of entries that are mount points (used when the kernel does not
+    /// report the mount status, and by the fallback).
+    mounts: Vec<OsString>,
+    /// `out.len()` before this reader's first entry.
+    base: Option<usize>,
+}
+
+impl BulkDir<FdSource> {
+    pub fn new(fd: OwnedFd, mounts: Vec<OsString>) -> BulkDir<FdSource> {
+        BulkDir::with_source(FdSource { fd }, mounts)
+    }
+}
+
+impl<S: Source> BulkDir<S> {
+    pub(crate) fn with_source(src: S, mounts: Vec<OsString>) -> BulkDir<S> {
+        BulkDir {
+            mode: Mode::Bulk(src),
+            buf: vec![0u8; BUF_SIZE],
+            pending: Vec::new(),
+            done: false,
+            mounts,
+            base: None,
+        }
+    }
+
+    fn is_mount(&self, name: &[u8]) -> bool {
+        self.mounts.iter().any(|m| m.as_bytes() == name)
+    }
+
+    /// Applies the attribute contract to one entry, re-examining it with
+    /// `fstatat` when the buffer cannot be trusted for it.
+    fn accept(&self, src: &S, e: &BulkEntry<'_>) -> (Meta, Option<FsError>) {
+        let stat = |mount: Option<bool>| match src.stat(e.name) {
+            Ok(mut m) => {
+                if m.kind == Kind::Dir {
+                    m.mount_point = mount.unwrap_or_else(|| self.is_mount(e.name));
+                }
+                (m, None)
+            }
+            Err(err) => {
+                let kind = if e.returned[0] & attrbuf::ATTR_CMN_OBJTYPE != 0 {
+                    e.meta.kind
+                } else {
+                    Kind::Unknown
+                };
+                (
+                    Meta {
+                        kind,
+                        ..Meta::default()
+                    },
+                    Some(err),
+                )
+            }
+        };
+        match attrbuf::check(e) {
+            Verdict::Complete(m) => (m, None),
+            // Directories are re-examined with `fstatat`, because
+            // getattrlistbulk describes the directory *entry*, which differs
+            // from what opening it yields in two cases:
+            // - mount points: the kernel reports the covered directory, not
+            //   the root of the mounted filesystem;
+            // - firmlinks (`/usr/local`, `/Users`, … on the sealed system
+            //   volume): the kernel reports the firmlink object, `fstatat`
+            //   its target on the data volume.
+            // Identity verification on open compares against this metadata,
+            // so it must be the `fstatat` view. Costs one call per
+            // directory, not per file.
+            Verdict::Dir { mount_point } => stat(mount_point),
+            Verdict::NeedStat => stat(None),
+        }
+    }
+
+    /// Switches to the fallback reader; the names already returned are taken
+    /// from `out`.
+    fn fall_back(&mut self, out: &Listing) -> Result<(), FsError> {
+        let Mode::Bulk(src) = std::mem::replace(&mut self.mode, Mode::Failed) else {
+            return Ok(());
+        };
+        let base = self.base.unwrap_or(out.len());
+        let seen = out.entries()[base..]
+            .iter()
+            .map(|e| out.name(e).to_vec())
+            .collect();
+        let reader = src.into_fallback(std::mem::take(&mut self.mounts))?;
+        self.pending.clear();
+        self.mode = Mode::Fallback {
+            reader,
+            seen,
+            scratch: Listing::default(),
+        };
+        Ok(())
+    }
+
+    pub fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError> {
+        self.base.get_or_insert(out.len());
+        let mut n = 0;
+        while n < max {
+            if let Some((name, meta, err)) = self.pending.pop() {
+                out.push(&name, meta, err);
+                n += 1;
+                continue;
+            }
+            if self.done {
+                return Ok(false);
+            }
+            let src = match &mut self.mode {
+                Mode::Bulk(src) => src,
+                Mode::Fallback {
+                    reader,
+                    seen,
+                    scratch,
+                } => {
+                    scratch.clear();
+                    let more = reader.read_batch(scratch, max - n);
+                    for e in scratch.entries() {
+                        let name = scratch.name(e);
+                        if !seen.contains(name) {
+                            out.push(name, e.meta, e.error);
+                            n += 1;
+                        }
+                    }
+                    match more {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            self.done = true;
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Mode::Failed => return Ok(false),
+            };
+            let count = match src.fill(&mut self.buf) {
+                Ok(0) => {
+                    self.done = true;
+                    return Ok(false);
+                }
+                Ok(c) => c,
+                Err(errno) if falls_back(errno) => {
+                    self.fall_back(out)?;
+                    continue;
+                }
+                Err(errno) => return Err(FsError::os(SysOp::Getattrlistbulk, errno)),
+            };
+            let mut parsed: Vec<BulkEntry<'_>> = Vec::with_capacity(count);
+            if attrbuf::parse(&self.buf, count, &mut parsed).is_err() {
+                drop(parsed);
+                self.fall_back(out)?;
+                continue;
+            }
+            // Still in bulk mode: nothing between `fill` and here changes it.
+            let Mode::Bulk(src) = &self.mode else {
+                return Ok(false);
+            };
+            let mut batch = Vec::with_capacity(count);
+            for e in &parsed {
+                if e.name == b"." || e.name == b".." {
+                    continue;
+                }
+                let (meta, err) = self.accept(src, e);
+                batch.push((e.name.to_vec(), meta, err));
+            }
+            batch.reverse(); // `pending` is popped from the back
+            self.pending = batch;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::ErrClass;
+    use crate::platform::attrbuf as a;
+    use crate::platform::attrbuf::synth::{Spec, buffer};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn constants_match_the_sdk() {
+        assert_eq!(a::ATTR_BIT_MAP_COUNT, libc::ATTR_BIT_MAP_COUNT);
+        assert_eq!(a::ATTR_CMN_NAME, libc::ATTR_CMN_NAME);
+        assert_eq!(a::ATTR_CMN_DEVID, libc::ATTR_CMN_DEVID);
+        assert_eq!(a::ATTR_CMN_OBJTYPE, libc::ATTR_CMN_OBJTYPE);
+        assert_eq!(a::ATTR_CMN_CRTIME, libc::ATTR_CMN_CRTIME);
+        assert_eq!(a::ATTR_CMN_MODTIME, libc::ATTR_CMN_MODTIME);
+        assert_eq!(a::ATTR_CMN_CHGTIME, libc::ATTR_CMN_CHGTIME);
+        assert_eq!(a::ATTR_CMN_ACCTIME, libc::ATTR_CMN_ACCTIME);
+        assert_eq!(a::ATTR_CMN_ACCESSMASK, libc::ATTR_CMN_ACCESSMASK);
+        assert_eq!(a::ATTR_CMN_FILEID, libc::ATTR_CMN_FILEID);
+        assert_eq!(a::ATTR_CMN_RETURNED_ATTRS, libc::ATTR_CMN_RETURNED_ATTRS);
+        assert_eq!(a::ATTR_DIR_LINKCOUNT, libc::ATTR_DIR_LINKCOUNT);
+        assert_eq!(a::ATTR_DIR_MOUNTSTATUS, libc::ATTR_DIR_MOUNTSTATUS);
+        assert_eq!(a::ATTR_DIR_ALLOCSIZE, libc::ATTR_DIR_ALLOCSIZE);
+        assert_eq!(a::ATTR_DIR_DATALENGTH, libc::ATTR_DIR_DATALENGTH);
+        assert_eq!(a::ATTR_FILE_LINKCOUNT, libc::ATTR_FILE_LINKCOUNT);
+        assert_eq!(a::ATTR_FILE_TOTALSIZE, libc::ATTR_FILE_TOTALSIZE);
+        assert_eq!(a::ATTR_FILE_ALLOCSIZE, libc::ATTR_FILE_ALLOCSIZE);
+        assert_eq!(a::ATTR_FILE_DATALENGTH, libc::ATTR_FILE_DATALENGTH);
+        assert_eq!(a::DIR_MNTSTATUS_MNTPOINT, libc::DIR_MNTSTATUS_MNTPOINT);
+    }
+
+    /// A directory as `fstatat` sees it: name → metadata.
+    fn stat_meta(ino: u64, size: u64, alloc: u64, kind: Kind) -> Meta {
+        Meta {
+            kind,
+            dev: 7,
+            ino,
+            size,
+            allocated: alloc,
+            nlink: 1,
+            ..Meta::default()
+        }
+    }
+
+    type Entries = Vec<(Vec<u8>, Result<Meta, FsError>)>;
+
+    #[derive(Debug, Default)]
+    struct Fake {
+        /// Results of successive `fill` calls.
+        fills: VecDeque<Result<Vec<Spec>, i32>>,
+        /// Raw buffer to return instead (malformed input).
+        raw: VecDeque<Vec<u8>>,
+        stats: Entries,
+        /// Entries the fallback lists; `None` = setting it up fails.
+        fallback: Option<Entries>,
+        fallback_fails_after: Option<usize>,
+    }
+
+    impl Source for Fake {
+        type Fallback = FakeFallback;
+
+        fn fill(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+            if let Some(raw) = self.raw.pop_front() {
+                buf[..raw.len()].copy_from_slice(&raw);
+                return Ok(1);
+            }
+            match self.fills.pop_front() {
+                None => Ok(0),
+                Some(Err(e)) => Err(e),
+                Some(Ok(specs)) => {
+                    let b = buffer(&specs);
+                    buf[..b.len()].copy_from_slice(&b);
+                    Ok(specs.len())
+                }
+            }
+        }
+
+        fn stat(&self, name: &[u8]) -> Result<Meta, FsError> {
+            self.stats
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, r)| *r)
+                .unwrap_or(Err(FsError::os(SysOp::Lstat, libc::ENOENT)))
+        }
+
+        fn into_fallback(self, _: Vec<OsString>) -> Result<FakeFallback, FsError> {
+            match self.fallback {
+                None => Err(FsError::os(SysOp::Readdir, libc::EIO)),
+                Some(entries) => Ok(FakeFallback {
+                    entries: entries.into(),
+                    fails_after: self.fallback_fails_after,
+                    read: 0,
+                }),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeFallback {
+        entries: VecDeque<(Vec<u8>, Result<Meta, FsError>)>,
+        fails_after: Option<usize>,
+        read: usize,
+    }
+
+    impl Fallback for FakeFallback {
+        fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError> {
+            for _ in 0..max {
+                if self.fails_after == Some(self.read) {
+                    return Err(FsError::os(SysOp::Readdir, libc::EIO));
+                }
+                let Some((name, m)) = self.entries.pop_front() else {
+                    return Ok(false);
+                };
+                self.read += 1;
+                match m {
+                    Ok(m) => out.push(&name, m, None),
+                    Err(e) => out.push(&name, Meta::default(), Some(e)),
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    /// Reads everything the way the scanner's worker does.
+    fn drain(src: Fake, max: usize) -> (Listing, Option<FsError>) {
+        let mut d = BulkDir::with_source(src, Vec::new());
+        let mut out = Listing::default();
+        loop {
+            match d.read_batch(&mut out, max) {
+                Ok(true) => continue,
+                Ok(false) => return (out, None),
+                Err(e) => return (out, Some(e)),
+            }
+        }
+    }
+
+    fn rows(l: &Listing) -> Vec<(String, u64, u64, u64, Option<ErrClass>)> {
+        let mut v: Vec<_> = l
+            .entries()
+            .iter()
+            .map(|e| {
+                (
+                    String::from_utf8_lossy(l.name(e)).into_owned(),
+                    e.meta.ino,
+                    e.meta.size,
+                    e.meta.allocated,
+                    e.error.map(|x| x.class),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn files(names: &[&str]) -> Vec<Spec> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Spec::file(n.as_bytes(), 100 + i as u64, 10, 4096))
+            .collect()
+    }
+
+    fn listed(names: &[&str]) -> Entries {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                (
+                    n.as_bytes().to_vec(),
+                    Ok(stat_meta(100 + i as u64, 10, 4096, Kind::File)),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn complete_entries_need_no_stat() {
+        let src = Fake {
+            fills: [Ok(files(&["a", "b"])), Ok(files(&["c"]))].into(),
+            ..Fake::default()
+        };
+        let (l, err) = drain(src, 1);
+        assert!(err.is_none());
+        assert_eq!(l.len(), 3);
+        assert!(l.entries().iter().all(|e| e.error.is_none()));
+    }
+
+    #[test]
+    fn missing_required_attributes_are_recovered_with_fstatat() {
+        let mut specs = files(&["no-ino", "no-alloc", "no-size", "zero", "dir"]);
+        specs[0].cmn &= !a::ATTR_CMN_FILEID;
+        specs[1].file &= !a::ATTR_FILE_ALLOCSIZE;
+        specs[2].file &= !(a::ATTR_FILE_DATALENGTH | a::ATTR_FILE_TOTALSIZE);
+        specs[3] = Spec::file(b"zero", 103, 0, 0); // legitimate zeros
+        specs[4] = Spec::dir(b"dir", 104);
+        let src = Fake {
+            fills: [Ok(specs)].into(),
+            stats: vec![
+                (b"no-ino".to_vec(), Ok(stat_meta(500, 1, 4096, Kind::File))),
+                (
+                    b"no-alloc".to_vec(),
+                    Ok(stat_meta(501, 2, 8192, Kind::File)),
+                ),
+                (b"no-size".to_vec(), Ok(stat_meta(502, 3, 4096, Kind::File))),
+                (b"dir".to_vec(), Ok(stat_meta(504, 64, 0, Kind::Dir))),
+            ],
+            ..Fake::default()
+        };
+        let (l, err) = drain(src, 256);
+        assert!(err.is_none());
+        assert_eq!(
+            rows(&l),
+            vec![
+                ("dir".into(), 504, 64, 0, None),
+                ("no-alloc".into(), 501, 2, 8192, None),
+                ("no-ino".into(), 500, 1, 4096, None),
+                ("no-size".into(), 502, 3, 4096, None),
+                ("zero".into(), 103, 0, 0, None),
+            ]
+        );
+        // The directory's mount status came from the buffer (not a mount).
+        let d = l.entries().iter().find(|e| l.name(e) == b"dir").unwrap();
+        assert!(!d.meta.mount_point);
+    }
+
+    /// Unrecoverable entries are unreadable, never defaulted identities.
+    #[test]
+    fn failed_recovery_reports_the_entry_as_unreadable() {
+        let mut specs = files(&["x", "y", "err"]);
+        specs[0].cmn &= !a::ATTR_CMN_FILEID;
+        specs[1].cmn &= !(a::ATTR_CMN_FILEID | a::ATTR_CMN_DEVID | a::ATTR_CMN_OBJTYPE);
+        specs[2].errno = libc::EACCES as u32;
+        let src = Fake {
+            fills: [Ok(specs)].into(),
+            stats: vec![
+                (b"x".to_vec(), Err(FsError::os(SysOp::Lstat, libc::EIO))),
+                (b"y".to_vec(), Err(FsError::os(SysOp::Lstat, libc::EIO))),
+                (
+                    b"err".to_vec(),
+                    Err(FsError::os(SysOp::Lstat, libc::EACCES)),
+                ),
+            ],
+            ..Fake::default()
+        };
+        let (l, err) = drain(src, 256);
+        assert!(err.is_none());
+        for e in l.entries() {
+            assert!(e.error.is_some(), "{:?}", l.name(e));
+            assert_eq!((e.meta.ino, e.meta.dev, e.meta.size), (0, 0, 0));
+        }
+        let y = l.entries().iter().find(|e| l.name(e) == b"y").unwrap();
+        assert_eq!(y.meta.kind, Kind::Unknown, "kind was not reported");
+        let x = l.entries().iter().find(|e| l.name(e) == b"x").unwrap();
+        assert_eq!(x.meta.kind, Kind::File);
+    }
+
+    #[test]
+    fn per_entry_error_recovered_when_fstatat_succeeds() {
+        let mut specs = files(&["e"]);
+        specs[0].errno = libc::EAGAIN as u32;
+        let src = Fake {
+            fills: [Ok(specs)].into(),
+            stats: vec![(b"e".to_vec(), Ok(stat_meta(9, 5, 4096, Kind::File)))],
+            ..Fake::default()
+        };
+        let (l, err) = drain(src, 256);
+        assert!(err.is_none());
+        assert_eq!(rows(&l), vec![("e".into(), 9, 5, 4096, None)]);
+    }
+
+    #[test]
+    fn unsupported_bulk_falls_back_to_readdir() {
+        for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL, libc::ENOSYS] {
+            let src = Fake {
+                fills: [Err(errno)].into(),
+                fallback: Some(listed(&["a", "b", "c"])),
+                ..Fake::default()
+            };
+            let (l, err) = drain(src, 2);
+            assert!(err.is_none(), "errno {errno}");
+            assert_eq!(rows(&l).len(), 3, "errno {errno}");
+        }
+    }
+
+    /// Bulk returned some entries, then failed: the fallback lists from the
+    /// start and the entries already returned are not duplicated.
+    #[test]
+    fn failure_after_partial_enumeration_does_not_duplicate() {
+        let src = Fake {
+            fills: [Ok(files(&["a", "b"])), Err(libc::ENOTSUP)].into(),
+            fallback: Some(listed(&["a", "b", "c", "d"])),
+            ..Fake::default()
+        };
+        let (l, err) = drain(src, 1);
+        assert!(err.is_none());
+        let names: Vec<_> = rows(&l).into_iter().map(|r| r.0).collect();
+        assert_eq!(names, vec!["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn malformed_buffer_falls_back() {
+        let mut bad = buffer(&files(&["a"]));
+        bad[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        let src = Fake {
+            fills: [Ok(files(&["first"]))].into(),
+            raw: VecDeque::new(),
+            fallback: Some(listed(&["first", "second"])),
+            ..Fake::default()
+        };
+        let mut d = BulkDir::with_source(src, Vec::new());
+        let mut out = Listing::default();
+        assert!(d.read_batch(&mut out, 1).unwrap());
+        if let Mode::Bulk(s) = &mut d.mode {
+            s.raw.push_back(bad);
+        }
+        while d.read_batch(&mut out, 1).unwrap() {}
+        let names: Vec<_> = rows(&out).into_iter().map(|r| r.0).collect();
+        assert_eq!(names, vec!["first", "second"]);
+    }
+
+    /// Permission and I/O failures are real errors, not fallbacks.
+    #[test]
+    fn real_errors_are_reported_with_partial_entries() {
+        for errno in [libc::EACCES, libc::EPERM, libc::EIO, libc::ENOENT] {
+            let src = Fake {
+                fills: [Ok(files(&["a"])), Err(errno)].into(),
+                fallback: Some(listed(&["a", "b"])),
+                ..Fake::default()
+            };
+            let (l, err) = drain(src, 1);
+            let err = err.expect("error");
+            assert_eq!((err.sys, err.errno), (SysOp::Getattrlistbulk, errno));
+            assert_eq!(l.len(), 1);
+        }
+    }
+
+    #[test]
+    fn failed_fallback_is_an_error_with_partial_entries() {
+        // Setting up the fallback fails.
+        let src = Fake {
+            fills: [Ok(files(&["a"])), Err(libc::ENOTSUP)].into(),
+            fallback: None,
+            ..Fake::default()
+        };
+        let (l, err) = drain(src, 1);
+        assert_eq!(err.map(|e| e.sys), Some(SysOp::Readdir));
+        assert_eq!(l.len(), 1);
+        // The fallback fails mid-listing.
+        let src = Fake {
+            fills: [Ok(files(&["a"])), Err(libc::ENOTSUP)].into(),
+            fallback: Some(listed(&["a", "b", "c"])),
+            fallback_fails_after: Some(2),
+            ..Fake::default()
+        };
+        let (l, err) = drain(src, 8);
+        assert_eq!(err.map(|e| e.sys), Some(SysOp::Readdir));
+        let names: Vec<_> = rows(&l).into_iter().map(|r| r.0).collect();
+        assert_eq!(names, vec!["a", "b"]);
+    }
+
+    /// Without a reported mount status, the mount table decides.
+    #[test]
+    fn mount_status_falls_back_to_the_mount_table() {
+        let mut d = Spec::dir(b"vol", 3);
+        d.dir &= !a::ATTR_DIR_MOUNTSTATUS;
+        let src = Fake {
+            fills: [Ok(vec![d, Spec::dir(b"plain", 4)])].into(),
+            stats: vec![
+                (b"vol".to_vec(), Ok(stat_meta(3, 0, 0, Kind::Dir))),
+                (b"plain".to_vec(), Ok(stat_meta(4, 0, 0, Kind::Dir))),
+            ],
+            ..Fake::default()
+        };
+        let mut r = BulkDir::with_source(src, vec![OsString::from("vol")]);
+        let mut out = Listing::default();
+        while r.read_batch(&mut out, 8).unwrap() {}
+        for e in out.entries() {
+            assert_eq!(e.meta.mount_point, out.name(e) == b"vol");
+        }
+    }
+}
