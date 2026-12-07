@@ -1,7 +1,7 @@
 //! The scan coordinator: the only owner of a scan's construction state.
 
 use super::pool::{Job, JobKind, Msg, ScanShared};
-use super::{CancelToken, Progress, ScanError, ScanOptions, Stall};
+use super::{CancelToken, Phase, Progress, ScanError, ScanOptions, Stall};
 use crate::platform::{ErrClass, FileId, FsError, Kind, Meta, Resolved, SysOp};
 use crate::storage::{
     ChildSpec, Issue, IssueOp, NodeId, RootRecord, RootStatus, ScanBuilder, ScanInfo, ScanResult,
@@ -199,12 +199,26 @@ impl<'a> Coordinator<'a> {
         // still in flight is discarded when `self.rx` is dropped.
         self.shared.closed.store(true, Ordering::SeqCst);
         let interrupted = result?;
+        // Finalization is bounded CPU work over the arena and always runs to
+        // completion, also when cancellation arrives meanwhile: the only
+        // coherent partial result is a finalized one. `done` is reported
+        // only once the result exists.
+        let mut last = None;
         if let Some(cb) = progress.as_mut() {
             let mut p = self.snapshot();
+            p.phase = Phase::Finalizing;
+            cb(&p);
+            last = Some(p);
+        }
+        let start = self.start;
+        let res = self.finish(interrupted);
+        if let (Some(cb), Some(mut p)) = (progress.as_mut(), last) {
+            p.phase = Phase::Complete;
             p.done = true;
+            p.elapsed = start.elapsed();
             cb(&p);
         }
-        Ok(self.finish(interrupted))
+        Ok(res)
     }
 
     /// Returns whether the scan was interrupted with work outstanding.
@@ -290,7 +304,7 @@ impl<'a> Coordinator<'a> {
             };
             let dir_node = match &job.kind {
                 JobKind::Dir { node, .. } => Some(*node),
-                JobKind::Root { .. } => None,
+                JobKind::Root { .. } | JobKind::Task(_) => None,
             };
             match self.jobs.try_send(job) {
                 Ok(()) => {
@@ -698,6 +712,11 @@ impl<'a> Coordinator<'a> {
             .collect();
         stalled.sort_by(|a, b| b.waiting.cmp(&a.waiting).then_with(|| a.path.cmp(&b.path)));
         Progress {
+            phase: if self.roots_pending > 0 {
+                Phase::Resolving
+            } else {
+                Phase::Traversing
+            },
             entries: self.entries,
             dirs_read: self.dirs_read,
             errors: self.errors,

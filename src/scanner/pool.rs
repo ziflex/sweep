@@ -11,11 +11,12 @@ use super::coordinator::Coordinator;
 use super::{CancelToken, Progress, ScanError, ScanHandle, ScanOptions};
 use crate::platform::{DirReader, FileId, FsError, Listing, Provider, Resolved, SysOp};
 use crate::storage::{NodeId, ScanResult};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, after, bounded, select, unbounded};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// State shared between one scan's coordinator and the jobs it dispatched.
 #[derive(Debug)]
@@ -32,7 +33,10 @@ impl ScanShared {
     }
 }
 
-#[derive(Debug)]
+/// A unit of potentially blocking work run on the pool (target discovery,
+/// root resolution without traversal). It reports its own result.
+pub(crate) type Task = Box<dyn FnOnce() + Send + 'static>;
+
 pub(crate) enum JobKind {
     /// Resolve a requested root and the identities of its ancestors.
     Root { idx: usize, path: PathBuf },
@@ -42,6 +46,27 @@ pub(crate) enum JobKind {
         path: PathBuf,
         expect: FileId,
     },
+    /// Run a task (see [`Engine::run_blocking`]).
+    Task(Task),
+}
+
+impl std::fmt::Debug for JobKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JobKind::Root { idx, path } => f
+                .debug_struct("Root")
+                .field("idx", idx)
+                .field("path", path)
+                .finish(),
+            JobKind::Dir { node, path, expect } => f
+                .debug_struct("Dir")
+                .field("node", node)
+                .field("path", path)
+                .field("expect", expect)
+                .finish(),
+            JobKind::Task(_) => f.write_str("Task"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -144,17 +169,136 @@ impl<P: Provider> Engine<P> {
         Coordinator::new(opts, cancel.clone(), self.workers, &self.jobs).run(progress)
     }
 
+    /// Runs `f` on the engine's fixed pool and waits for its result, or
+    /// returns [`ScanError::Interrupted`] as soon as `cancel` fires.
+    ///
+    /// This is how potentially blocking work outside a scan (target
+    /// discovery reads configuration files and may run probes) stays
+    /// cancellable without a thread of its own: a task blocked in the kernel
+    /// keeps its pool slot until the kernel returns, exactly like an
+    /// abandoned directory read, so repeated interrupted calls cannot
+    /// accumulate threads. A task still queued when `cancel` fires never
+    /// runs.
+    pub fn run_blocking<T: Send + 'static>(
+        &self,
+        cancel: &CancelToken,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ScanError> {
+        let (tx, rx) = bounded::<T>(1);
+        let shared = task_shared(cancel);
+        self.submit(
+            &shared,
+            Box::new(move || {
+                let _ = tx.send(f());
+            }),
+            cancel,
+        )?;
+        select! {
+            recv(rx) -> r => r.map_err(|_| ScanError::TaskFailed),
+            recv(cancel.waiter()) -> _ => Err(ScanError::Interrupted),
+        }
+    }
+
+    /// Resolves `paths` like the roots of a scan ([`Provider::resolve_root`],
+    /// concurrently on the pool) without reading any directory. Results are
+    /// in request order. Cancellable like [`Engine::run_blocking`].
+    pub fn resolve(
+        &self,
+        paths: &[PathBuf],
+        cancel: &CancelToken,
+    ) -> Result<Vec<Result<Resolved, FsError>>, ScanError> {
+        let (tx, rx) = unbounded::<(usize, Result<Resolved, FsError>)>();
+        let shared = task_shared(cancel);
+        let mut out: Vec<Option<Result<Resolved, FsError>>> = vec![None; paths.len()];
+        let mut got = 0;
+        for (i, p) in paths.iter().enumerate() {
+            let provider = self.provider.clone();
+            let tx = tx.clone();
+            let p = p.clone();
+            self.submit(
+                &shared,
+                Box::new(move || {
+                    let _ = tx.send((i, provider.resolve_root(&p)));
+                }),
+                cancel,
+            )?;
+        }
+        drop(tx);
+        while got < paths.len() {
+            select! {
+                recv(rx) -> m => match m {
+                    Ok((i, r)) => {
+                        out[i] = Some(r);
+                        got += 1;
+                    }
+                    Err(_) => return Err(ScanError::TaskFailed),
+                },
+                recv(cancel.waiter()) -> _ => return Err(ScanError::Interrupted),
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|r| r.unwrap_or(Err(internal_error())))
+            .collect())
+    }
+
+    /// Queues a task without ever blocking past cancellation (the pool
+    /// queue is bounded; it may be full of reads blocked in the kernel).
+    fn submit(
+        &self,
+        shared: &Arc<ScanShared>,
+        task: Task,
+        cancel: &CancelToken,
+    ) -> Result<(), ScanError> {
+        let mut job = Job {
+            scan: shared.clone(),
+            kind: JobKind::Task(task),
+        };
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ScanError::Interrupted);
+            }
+            match self.jobs.try_send(job) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => return Err(ScanError::PoolClosed),
+                Err(TrySendError::Full(j)) => {
+                    job = j;
+                    select! {
+                        recv(cancel.waiter()) -> _ => {}
+                        recv(after(Duration::from_millis(2))) -> _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs a scan on a new thread (for interactive front ends).
     pub fn spawn_scan(self: &Arc<Self>, opts: ScanOptions) -> ScanHandle {
         let cancel = CancelToken::new();
         let (ptx, prx) = bounded::<Progress>(1);
+        // The scan thread keeps a receiver too, so that a snapshot the front
+        // end has not read yet is replaced instead of the new one dropped.
+        let stale = prx.clone();
         let engine = self.clone();
         let token = cancel.clone();
         let join = std::thread::spawn(move || {
             let mut cb = |p: &Progress| {
-                let _ = ptx.try_send(p.clone());
+                let mut p = p.clone();
+                loop {
+                    match ptx.try_send(p) {
+                        Ok(()) | Err(TrySendError::Disconnected(_)) => break,
+                        Err(TrySendError::Full(back)) => {
+                            let _ = stale.try_recv();
+                            p = back;
+                        }
+                    }
+                }
             };
-            engine.scan(&opts, &token, Some(&mut cb))
+            let r = engine.scan(&opts, &token, Some(&mut cb));
+            // Disconnect only after the result exists (the `done` snapshot
+            // was the last one sent).
+            drop(ptx);
+            r
         });
         ScanHandle {
             cancel,
@@ -174,19 +318,22 @@ fn worker<P: Provider>(p: &P, rx: &Receiver<Job>, live: &AtomicUsize, busy: &Ato
         // A panicking provider must not leave the coordinator waiting for a
         // result that never comes: report it as an error on that entry.
         let fallback = match &job.kind {
-            JobKind::Root { idx, .. } => Msg::Root {
+            JobKind::Root { idx, .. } => Some(Msg::Root {
                 idx: *idx,
                 result: Err(internal_error()),
                 ancestors: Vec::new(),
-            },
-            JobKind::Dir { node, .. } => Msg::Dir {
+            }),
+            JobKind::Dir { node, .. } => Some(Msg::Dir {
                 node: *node,
                 listing: Listing::default(),
                 error: Some(internal_error()),
                 opened: false,
-            },
+            }),
+            JobKind::Task(_) => None,
         };
-        let msg = catch_unwind(AssertUnwindSafe(|| run_job(p, job))).unwrap_or(Some(fallback));
+        // A panicking task drops its result sender: its caller sees a
+        // disconnected channel.
+        let msg = catch_unwind(AssertUnwindSafe(|| run_job(p, job))).unwrap_or(fallback);
         busy.fetch_sub(1, Ordering::SeqCst);
         if let Some(msg) = msg {
             // Fails if the scan already returned: the late result is dropped.
@@ -198,6 +345,10 @@ fn worker<P: Provider>(p: &P, rx: &Receiver<Job>, live: &AtomicUsize, busy: &Ato
 
 fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
     match job.kind {
+        JobKind::Task(task) => {
+            task();
+            None
+        }
         JobKind::Root { idx, path } => {
             let result = p.resolve_root(&path);
             let mut ancestors = Vec::new();
@@ -258,6 +409,17 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
             }
         }
     }
+}
+
+/// Per-call state for tasks: only the cancellation token matters (a queued
+/// task of a cancelled call is skipped); tasks report through their own
+/// channel.
+fn task_shared(cancel: &CancelToken) -> Arc<ScanShared> {
+    Arc::new(ScanShared {
+        cancel: cancel.clone(),
+        closed: AtomicBool::new(false),
+        tx: unbounded().0,
+    })
 }
 
 /// Error sent for a job whose provider call panicked.

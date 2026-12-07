@@ -89,6 +89,21 @@ pub struct Meta {
     /// Parallel to `ScanResult::roots`; may be empty.
     pub labels: Vec<RootLabel>,
     pub not_present: Vec<String>,
+    /// The roots are the default targets: a `missing` root is reported in
+    /// `targets_not_present` (by label id) instead of as a root or issue,
+    /// and does not make the scan incomplete.
+    pub default_targets: bool,
+}
+
+impl Meta {
+    /// Whether root `r` is reported as a root (see [`Meta::default_targets`]).
+    fn shows(&self, r: &crate::storage::RootRecord) -> bool {
+        !(self.default_targets && r.status == crate::storage::RootStatus::Missing)
+    }
+
+    fn complete(&self, res: &ScanResult) -> bool {
+        res.complete_with(self.default_targets)
+    }
 }
 
 impl Meta {
@@ -99,6 +114,7 @@ impl Meta {
             params: ScanParams::default(),
             labels: Vec::new(),
             not_present: Vec::new(),
+            default_targets: false,
         }
     }
 }
@@ -478,7 +494,7 @@ fn scan_section(res: &ScanResult, m: &Meta) -> ScanSection {
     ScanSection {
         started_at: units::rfc3339_utc(system_ns(info.started)),
         duration_ms: u64::try_from(info.duration.as_millis()).unwrap_or(u64::MAX),
-        complete: res.complete(),
+        complete: m.complete(res),
         interrupted: info.interrupted,
         entries: res.totals().entries(),
         cross_devices: m.params.cross_devices,
@@ -517,7 +533,7 @@ fn class_label(is: &Issue) -> &'static str {
     }
 }
 
-fn issues_of(res: &ScanResult) -> Issues {
+fn issues_of(res: &ScanResult, m: &Meta) -> Issues {
     let mut all: Vec<(Vec<u8>, Issue)> = Vec::new();
     let mut buf = Vec::new();
     for (id, is) in res.issues_in_order() {
@@ -525,7 +541,7 @@ fn issues_of(res: &ScanResult) -> Issues {
         res.node(id).path_bytes(&mut buf);
         all.push((buf.clone(), is));
     }
-    for r in res.roots() {
+    for r in res.roots().iter().filter(|r| m.shows(r)) {
         if let Some(is) = r.issue {
             let p = r
                 .path
@@ -649,10 +665,18 @@ impl Ctx<'_> {
 /// Builds the scan report view model.
 pub fn build_scan(res: &ScanResult, o: Options, m: &Meta) -> ScanReport {
     let ctx = Ctx { res, o };
+    let mut not_present = m.not_present.clone();
     let roots = res
         .roots()
         .iter()
         .enumerate()
+        .filter(|(i, r)| {
+            let shown = m.shows(r);
+            if !shown && let Some(l) = m.labels.get(*i) {
+                not_present.push(l.id.clone());
+            }
+            shown
+        })
         .map(|(i, r)| {
             let path = r
                 .path
@@ -686,10 +710,10 @@ pub fn build_scan(res: &ScanResult, o: Options, m: &Meta) -> ScanReport {
         generated_at: units::rfc3339_utc(system_ns(m.now)),
         scan: scan_section(res, m),
         presentation: presentation(&o),
-        totals: totals_of(res.totals(), res.complete()),
+        totals: totals_of(res.totals(), m.complete(res)),
         roots,
-        issues: issues_of(res),
-        not_present: m.not_present.clone(),
+        issues: issues_of(res, m),
+        not_present,
     }
 }
 
@@ -762,7 +786,7 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
         presentation: presentation(&o),
         matched,
         files,
-        issues: issues_of(res),
+        issues: issues_of(res, m),
     }
 }
 

@@ -88,6 +88,13 @@ pub enum ScanError {
     Capacity(#[from] crate::storage::CapacityError),
     #[error("worker pool is shut down")]
     PoolClosed,
+    /// A cancellable operation other than a scan ([`Engine::run_blocking`],
+    /// [`Engine::resolve`]) was cancelled before it produced a result.
+    #[error("interrupted")]
+    Interrupted,
+    /// A background task panicked.
+    #[error("internal error in a background task")]
+    TaskFailed,
 }
 
 /// Cooperative cancellation for one scan. Cheap to clone; `cancel` is
@@ -154,9 +161,29 @@ pub struct Stall {
     pub waiting: Duration,
 }
 
+/// Lifecycle phase of one scan, in order. Target discovery (CLI) precedes
+/// [`Phase::Resolving`] and report generation follows [`Phase::Complete`];
+/// see docs/architecture.md, *Scan lifecycle*.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Phase {
+    /// Requested roots are being resolved.
+    #[default]
+    Resolving,
+    /// Directories are being read.
+    Traversing,
+    /// Traversal ended (completed or cancelled); the immutable result is
+    /// being built. Bounded CPU work that is not interrupted: cancellation
+    /// arriving now does not change the result.
+    Finalizing,
+    /// The result exists. Always the last snapshot of a scan.
+    Complete,
+}
+
 /// A snapshot of scan activity, independent of any UI.
 #[derive(Debug, Clone, Default)]
 pub struct Progress {
+    /// Where the scan is in its lifecycle.
+    pub phase: Phase,
     /// Entries discovered.
     pub entries: u64,
     /// Directories whose listing was committed.
@@ -174,7 +201,8 @@ pub struct Progress {
     /// Long-pending reads, longest first.
     pub stalled: Vec<Stall>,
     pub elapsed: Duration,
-    /// Last snapshot of the scan.
+    /// Last snapshot of the scan: set only together with
+    /// [`Phase::Complete`], after the result has been finalized.
     pub done: bool,
 }
 
@@ -193,7 +221,11 @@ impl ScanHandle {
         self.cancel.cancel();
     }
 
-    /// Progress snapshots (latest-wins; slow readers miss intermediate ones).
+    /// Progress snapshots, latest-wins: the channel holds at most one
+    /// snapshot, and a newer one replaces an unread older one, so a slow
+    /// reader misses intermediate snapshots but always sees the current
+    /// state. The last snapshot is the `done` one ([`Phase::Complete`],
+    /// sent after finalization); after it the channel is disconnected.
     pub fn progress(&self) -> &Receiver<Progress> {
         &self.progress
     }

@@ -5,7 +5,9 @@
 //! extra devices (mount points), case-insensitive lookup, per-path errors,
 //! entries that vanish between listing and `lstat`, mid-listing failures,
 //! runtime mutation (rename, replace with symlink) and **gates**: a gated
-//! directory blocks inside `open_dir` until the test releases it, which lets
+//! directory blocks inside `open_dir` (a gated root, with
+//! [`MemFs::gate_resolve`], inside `resolve_root`) until the test releases
+//! it, which lets
 //! tests reproduce races deterministically, without sleeps.
 //!
 //! Listing order is deliberately not sorted, so the scanner's own ordering is
@@ -77,6 +79,8 @@ pub struct MemFs {
     nodes: Mutex<Vec<MNode>>,
     faults: Mutex<Faults>,
     gates: Mutex<HashMap<Vec<u8>, Gate>>,
+    /// Gates in `resolve_root`, keyed by the path as requested.
+    resolve_gates: Mutex<HashMap<Vec<u8>, Gate>>,
     case_insensitive: bool,
     normalization_insensitive: bool,
     next_ino: AtomicUsize,
@@ -116,6 +120,7 @@ impl MemFs {
             nodes: Mutex::new(vec![root]),
             faults: Mutex::default(),
             gates: Mutex::default(),
+            resolve_gates: Mutex::default(),
             case_insensitive: false,
             normalization_insensitive: false,
             next_ino: AtomicUsize::new(2),
@@ -135,6 +140,19 @@ impl MemFs {
     pub fn normalization_insensitive(mut self) -> MemFs {
         self.normalization_insensitive = true;
         self
+    }
+
+    /// Blocks while `path` (exactly as given) is gated in `gates`.
+    fn pass_gate(&self, gates: &Mutex<HashMap<Vec<u8>, Gate>>, path: &[u8]) {
+        let gate = {
+            let g = gates.lock().unwrap();
+            g.get(path).map(|g| (g.entered.clone(), g.release.clone()))
+        };
+        if let Some((entered, release)) = gate {
+            let _ = entered.try_send(());
+            // Blocks until the handle is released (sender dropped).
+            let _ = release.recv();
+        }
     }
 
     /// Paths opened by `open_dir`, in order.
@@ -462,9 +480,19 @@ impl MemFs {
     /// Blocks `open_dir(path)` until the returned handle is released or
     /// dropped. `entered` fires each time a reader arrives.
     pub fn gate(&self, path: &str) -> GateHandle {
+        Self::add_gate(&self.gates, path)
+    }
+
+    /// Like [`MemFs::gate`], for `resolve_root` of a root requested exactly
+    /// as `path` (root resolution, also by [`crate::scanner::Engine::resolve`]).
+    pub fn gate_resolve(&self, path: &str) -> GateHandle {
+        Self::add_gate(&self.resolve_gates, path)
+    }
+
+    fn add_gate(gates: &Mutex<HashMap<Vec<u8>, Gate>>, path: &str) -> GateHandle {
         let (etx, erx) = bounded(1024);
         let (rtx, rrx) = bounded::<()>(0);
-        self.gates.lock().unwrap().insert(
+        gates.lock().unwrap().insert(
             path.as_bytes().to_vec(),
             Gate {
                 entered: etx,
@@ -606,6 +634,7 @@ impl Provider for MemFs {
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
         let raw = bytes(path);
+        self.pass_gate(&self.resolve_gates, raw);
         let mut comps = split(raw);
         // Trailing "." / ".." are resolved as part of the parent.
         let last_is_name = comps.last().is_some_and(|c| *c != b"..");
@@ -680,15 +709,7 @@ impl Provider for MemFs {
 
     fn open_dir(&self, path: &Path, expect: FileId) -> Result<MemDir, FsError> {
         let raw = bytes(path).to_vec();
-        let gate = {
-            let g = self.gates.lock().unwrap();
-            g.get(&raw).map(|g| (g.entered.clone(), g.release.clone()))
-        };
-        if let Some((entered, release)) = gate {
-            let _ = entered.try_send(());
-            // Blocks until the handle is released (sender dropped).
-            let _ = release.recv();
-        }
+        self.pass_gate(&self.gates, &raw);
         if let Some(&e) = self.faults.lock().unwrap().open.get(&raw) {
             return Err(err(SysOp::Open, e));
         }

@@ -274,13 +274,19 @@ impl ScanResult {
 
     /// Whether the whole requested scope was examined.
     pub fn complete(&self) -> bool {
+        self.complete_with(false)
+    }
+
+    /// [`ScanResult::complete`], optionally treating `missing` roots as
+    /// out of scope: a default target that does not exist on this machine
+    /// is "not present", not "could not be read".
+    pub fn complete_with(&self, missing_is_absent: bool) -> bool {
         !self.info.interrupted
             && self.totals.complete()
-            && self.roots.iter().all(|r| {
-                !matches!(
-                    r.status,
-                    RootStatus::Missing | RootStatus::Inaccessible | RootStatus::NotScanned
-                )
+            && self.roots.iter().all(|r| match r.status {
+                RootStatus::Missing => missing_is_absent,
+                RootStatus::Inaccessible | RootStatus::NotScanned => false,
+                _ => true,
             })
     }
 

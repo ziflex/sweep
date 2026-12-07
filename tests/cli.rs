@@ -18,6 +18,8 @@ use sweep::testkit::MemFs;
 struct Env {
     fs: Arc<MemFs>,
     vars: HashMap<String, String>,
+    /// Configuration reader for target discovery (default: no files).
+    read_file: Option<cli::ReadFile>,
     out: String,
     err: String,
 }
@@ -44,6 +46,7 @@ impl Env {
         Env {
             fs: Arc::new(fs),
             vars: HashMap::new(),
+            read_file: None,
             out: String::new(),
             err: String::new(),
         }
@@ -56,10 +59,14 @@ impl Env {
             Some(x) => Err(format!("unknown metadata backend {x:?}")),
         };
         let vars = self.vars.clone();
-        let getenv = move |k: &str| vars.get(k).cloned();
-        let read_file = |_: &Path| None;
-        let probe =
-            |_: &str, _: &[&str]| -> Option<String> { panic!("probe must not run in these tests") };
+        let getenv: cli::GetEnv = Arc::new(move |k: &str| vars.get(k).cloned());
+        let read_file: cli::ReadFile = self
+            .read_file
+            .clone()
+            .unwrap_or_else(|| Arc::new(|_: &Path| None));
+        let probe: cli::Probe = Arc::new(|_: &str, _: &[&str]| -> Option<String> {
+            panic!("probe must not run in these tests")
+        });
         let volume_of = |p: &Path| -> Result<Volume, FsError> {
             if p.starts_with("/home/u") {
                 Ok(Volume {
@@ -83,8 +90,8 @@ impl Env {
                 provider: &factory,
                 stdout: &mut out,
                 stderr: &mut err,
-                getenv: &getenv,
-                read_file: &read_file,
+                getenv,
+                read_file,
                 home: PathBuf::from("/home/u"),
                 version: Version {
                     version: "1.2.3".into(),
@@ -92,7 +99,7 @@ impl Env {
                     ..Version::default()
                 },
                 now: UNIX_EPOCH + Duration::from_secs(1_767_323_045),
-                probe: &probe,
+                probe,
                 progress: false,
                 cancel,
                 volume_of: &volume_of,
@@ -194,6 +201,76 @@ fn default_targets() {
     );
     assert!(doc["targets_not_present"].as_array().unwrap().len() >= 20);
     assert_eq!(doc["presentation"]["depth"], 0);
+}
+
+/// Missing default targets are reported as not present, never as roots,
+/// issues or incompleteness (existence is decided by root resolution).
+#[test]
+fn missing_default_targets_are_not_present_not_incomplete() {
+    let fs = MemFs::new();
+    fs.file("/home/u/.cache/x", 10, 4096);
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["--json"]), 0, "{}", e.err);
+    let doc = e.json();
+    let roots = doc["roots"].as_array().unwrap();
+    assert!(roots.iter().all(|r| r["status"] != "missing"), "{roots:?}");
+    assert_eq!(doc["scan"]["complete"], true);
+    assert_eq!(doc["issues"]["total"], 0);
+    let np = doc["targets_not_present"].as_array().unwrap();
+    assert!(!np.is_empty());
+    assert!(!e.err.contains("incomplete"), "{}", e.err);
+}
+
+/// Regression (review 1R.a): target discovery ran on the main thread, so a
+/// configuration read that blocks (a FIFO, a hung network home) ignored the
+/// first Ctrl+C. Discovery is now a cancellable pool task.
+#[test]
+fn cancellation_during_target_discovery_is_prompt() {
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(16);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+    let mut e = Env::new();
+    e.read_file = Some(Arc::new(move |_: &Path| {
+        let _ = entered_tx.try_send(());
+        let _ = release_rx.recv(); // a read that never completes
+        None
+    }));
+    let cancel = CancelToken::new();
+    let c2 = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        entered_rx.recv().unwrap();
+        c2.cancel();
+    });
+    let t = std::time::Instant::now();
+    assert_eq!(e.run_with(cancel, &["--json"]), 130);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(e.out.is_empty(), "no report without a scan: {}", e.out);
+    assert!(
+        e.err.contains("interrupted during target discovery"),
+        "{}",
+        e.err
+    );
+    canceller.join().unwrap();
+    drop(release_tx);
+}
+
+/// `sweep targets` checks presence by root resolution on the pool: a
+/// blocked check does not prevent cancellation.
+#[test]
+fn cancellation_during_target_presence_checks() {
+    let fs = fixture();
+    let mut gate = fs.gate_resolve("/home/u/.cache");
+    let mut e = Env::with(fs);
+    let cancel = CancelToken::new();
+    let c2 = cancel.clone();
+    let entered = gate.entered.clone();
+    let canceller = std::thread::spawn(move || {
+        entered.recv().unwrap();
+        c2.cancel();
+    });
+    assert_eq!(e.run_with(cancel, &["targets", "--json"]), 130);
+    assert!(e.out.is_empty());
+    canceller.join().unwrap();
+    gate.release();
 }
 
 #[test]

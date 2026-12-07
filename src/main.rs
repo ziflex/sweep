@@ -31,6 +31,7 @@ fn run() -> i32 {
     // is stuck in the kernel (for example on a hung network mount).
     let cancel = CancelToken::new();
     let token = cancel.clone();
+    let probe_cancel = cancel.clone();
     let hits = AtomicUsize::new(0);
     let _ = ctrlc::set_handler(move || {
         if hits.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -57,12 +58,15 @@ fn run() -> i32 {
         provider: &factory,
         stdout: &mut out,
         stderr: &mut err,
-        getenv: &targets::system_getenv,
-        read_file: &targets::system_read_file,
+        getenv: std::sync::Arc::new(targets::system_getenv),
+        read_file: std::sync::Arc::new(targets::system_read_file),
         home,
         version: version(),
         now: std::time::SystemTime::now(),
-        probe: &targets::default_probe,
+        probe: std::sync::Arc::new(move |name: &str, args: &[&str]| {
+            targets::exec_probe(name, args, targets::PROBE_TIMEOUT)
+                .filter(|_| !probe_cancel.is_cancelled())
+        }),
         progress,
         cancel,
         volume_of: &darwin::volume_of,

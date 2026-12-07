@@ -11,7 +11,7 @@ mod progress;
 
 use crate::platform::{ErrClass, FsError, Provider, Volume};
 use crate::report::{self, Meta, Options, RootLabel, SortKey, TextOptions};
-use crate::scanner::{self, CancelToken, Engine, Exclude, ScanOptions};
+use crate::scanner::{self, CancelToken, Engine, Exclude, ScanError, ScanOptions};
 use crate::storage::{RootStatus, ScanResult};
 use crate::targets::{self, Presence, ProbeFn};
 use clap::{Args, Parser, Subcommand};
@@ -19,6 +19,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 /// Exit codes.
@@ -40,18 +41,28 @@ pub struct Version {
 /// `--metadata-backend` value, if given.
 pub type ProviderFactory<'a, P> = dyn Fn(Option<&str>) -> Result<P, String> + 'a;
 
+/// Environment lookup (shared with target discovery on the worker pool).
+pub type GetEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Configuration file reader (see [`targets::system_read_file`]).
+pub type ReadFile = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+/// Tool query runner, used only with `--probe`.
+pub type Probe = Arc<ProbeFn<'static>>;
+
 /// The injectable environment of the CLI.
+///
+/// The functions used by target discovery are shared (`Arc`) because
+/// discovery runs as a cancellable task on the engine's worker pool.
 pub struct Deps<'a, P: Provider> {
     pub provider: &'a ProviderFactory<'a, P>,
     pub stdout: &'a mut dyn Write,
     pub stderr: &'a mut dyn Write,
-    pub getenv: &'a (dyn Fn(&str) -> Option<String> + Sync),
-    pub read_file: &'a (dyn Fn(&Path) -> Option<String> + Sync),
+    pub getenv: GetEnv,
+    pub read_file: ReadFile,
     pub home: PathBuf,
     pub version: Version,
     pub now: SystemTime,
     /// Tool queries, used only with `--probe`.
-    pub probe: &'a ProbeFn<'a>,
+    pub probe: Probe,
     /// Draw the progress line (stderr is an interactive terminal).
     pub progress: bool,
     pub cancel: CancelToken,
@@ -298,14 +309,35 @@ impl<P: Provider> Deps<'_, P> {
         }
     }
 
-    fn resolve_targets(&self, probe: bool) -> Vec<targets::Target> {
-        let env = targets::Env {
-            home: self.home.clone(),
-            getenv: self.getenv,
-            read_file: self.read_file,
-            probe: probe.then_some(self.probe),
-        };
-        targets::resolve(&env)
+    /// Target discovery (environment, configuration files and, with
+    /// `--probe`, tool queries) as a task on the engine's pool, so that a
+    /// configuration read or probe that blocks cannot prevent cancellation.
+    fn resolve_targets(
+        &self,
+        engine: &Engine<P>,
+        probe: bool,
+    ) -> Result<Vec<targets::Target>, Fail> {
+        let home = self.home.clone();
+        let getenv = self.getenv.clone();
+        let read_file = self.read_file.clone();
+        let probe_fn = probe.then(|| self.probe.clone());
+        engine
+            .run_blocking(&self.cancel, move || {
+                let env = targets::Env {
+                    home,
+                    getenv: &*getenv,
+                    read_file: &*read_file,
+                    probe: probe_fn.as_deref(),
+                };
+                targets::resolve(&env)
+            })
+            .map_err(|e| match e {
+                ScanError::Interrupted => Fail::Exit(
+                    EXIT_INTERRUPTED,
+                    "interrupted during target discovery".into(),
+                ),
+                e => Fail::Exit(EXIT_ERROR, e.to_string()),
+            })
     }
 
     fn emit<T: serde::Serialize>(
@@ -378,20 +410,17 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
     };
     plan.exclude = compile_exclude(d, &a.common.exclude)?;
     let provider = (d.provider)(a.common.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let engine = Engine::new(provider, plan.workers);
 
     let mut roots = Vec::new();
     let mut labels = Vec::new();
-    let mut not_present = Vec::new();
     if explicit {
         roots = paths.iter().map(|p| d.expand(p)).collect();
     } else {
-        for t in d.resolve_targets(a.common.probe.enabled()) {
-            if let Err(e) = provider.lstat(&t.path)
-                && e.class == ErrClass::Vanished
-            {
-                not_present.push(t.id.to_owned());
-                continue;
-            }
+        // Every default target is a root: whether it exists is decided by
+        // root resolution inside the (cancellable) scan, not by a separate
+        // synchronous check. Missing ones are reported as not present.
+        for t in d.resolve_targets(&engine, a.common.probe.enabled())? {
             roots.push(t.path.clone());
             labels.push(RootLabel {
                 id: t.id.into(),
@@ -401,13 +430,16 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
             });
         }
     }
-    if roots.is_empty() {
+    let res = scan(d, &engine, roots, &plan, &a.common)?;
+    if !explicit
+        && !res.info().interrupted
+        && res.roots().iter().all(|r| r.status == RootStatus::Missing)
+    {
         return Err(Fail::Exit(
             EXIT_ERROR,
             "nothing to scan: none of the default targets exist".into(),
         ));
     }
-    let res = scan(d, provider, roots, &plan, &a.common)?;
     let mut meta = d.meta();
     meta.params = report::ScanParams {
         cross_devices: a.common.cross_devices,
@@ -415,7 +447,7 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
         workers: plan.workers,
     };
     meta.labels = labels;
-    meta.not_present = not_present;
+    meta.default_targets = !explicit;
     let opts = Options {
         depth,
         top: a.top as usize,
@@ -430,7 +462,7 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
     if a.common.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, a.common.json, explicit)
+    finish(d, &res, a.common.json, explicit, meta.default_targets)
 }
 
 fn compile_exclude<P: Provider>(d: &Deps<'_, P>, raw: &[String]) -> Result<Exclude, Fail> {
@@ -443,9 +475,12 @@ fn compile_exclude<P: Provider>(d: &Deps<'_, P>, raw: &[String]) -> Result<Exclu
     })
 }
 
+/// Runs the scan. Cancellation (first Ctrl+C) returns a finalized partial
+/// result; a cancellation that arrives once traversal is over does not
+/// change the result (see docs/architecture.md, *Scan lifecycle*).
 fn scan<P: Provider>(
     d: &mut Deps<'_, P>,
-    provider: P,
+    engine: &Engine<P>,
     roots: Vec<PathBuf>,
     plan: &Plan,
     t: &Traversal,
@@ -453,10 +488,9 @@ fn scan<P: Provider>(
     let mut opts = ScanOptions::new(roots);
     opts.exclude = plan.exclude.clone();
     opts.cross_devices = t.cross_devices;
-    let engine = Engine::new(provider, plan.workers);
     let cancel = d.cancel.clone();
     let res = if d.progress && !t.no_progress {
-        let width = progress::terminal_width(d.getenv);
+        let width = progress::terminal_width(&*d.getenv);
         let mut p = progress::Printer::new(&mut *d.stderr, d.home.clone(), width);
         let mut cb = |s: &scanner::Progress| p.update(s);
         let r = engine.scan(&opts, &cancel, Some(&mut cb));
@@ -470,9 +504,15 @@ fn scan<P: Provider>(
 
 /// Prints stderr diagnostics (never on stdout, so JSON stays clean) and maps
 /// the outcome to an exit status.
-fn finish<P: Provider>(d: &mut Deps<'_, P>, res: &ScanResult, json: bool, explicit: bool) -> Res {
+fn finish<P: Provider>(
+    d: &mut Deps<'_, P>,
+    res: &ScanResult,
+    json: bool,
+    explicit: bool,
+    default_targets: bool,
+) -> Res {
     let interrupted = res.info().interrupted;
-    if json && !res.complete() && !interrupted {
+    if json && !res.complete_with(default_targets) && !interrupted {
         let _ = writeln!(
             d.stderr,
             "sweep: scan incomplete: {} locations could not be read (see issues in the JSON output)",
@@ -544,7 +584,8 @@ fn run_files<P: Provider>(
     } else {
         paths.iter().map(|p| d.expand(p)).collect()
     };
-    let res = scan(d, provider, roots, &plan, t)?;
+    let engine = Engine::new(provider, plan.workers);
+    let res = scan(d, &engine, roots, &plan, t)?;
     let mut meta = d.meta();
     meta.params = report::ScanParams {
         cross_devices: t.cross_devices,
@@ -566,15 +607,23 @@ fn run_files<P: Provider>(
     if t.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, t.json, true)
+    finish(d, &res, t.json, true, false)
 }
 
 fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) -> Res {
     let provider = (d.provider)(None).map_err(Fail::Usage)?;
-    let ts = d.resolve_targets(probe.enabled());
-    let status: Vec<Presence> = ts
+    let engine = Engine::new(provider, scanner::default_workers());
+    let ts = d.resolve_targets(&engine, probe.enabled())?;
+    // Presence is root resolution without traversal, on the pool, so a
+    // hung mount cannot block cancellation.
+    let paths: Vec<PathBuf> = ts.iter().map(|t| t.path.clone()).collect();
+    let resolved = engine.resolve(&paths, &d.cancel).map_err(|e| match e {
+        ScanError::Interrupted => Fail::Exit(EXIT_INTERRUPTED, "interrupted".into()),
+        e => Fail::Exit(EXIT_ERROR, e.to_string()),
+    })?;
+    let status: Vec<Presence> = resolved
         .iter()
-        .map(|t| match provider.lstat(&t.path) {
+        .map(|r| match r {
             Ok(_) => Presence::Present,
             Err(e) if e.class == ErrClass::Vanished => Presence::Missing,
             Err(_) => Presence::Inaccessible,

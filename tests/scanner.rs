@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sweep::platform::{ErrClass, Kind};
-use sweep::scanner::{CancelToken, Engine, Exclude, Progress, ScanOptions};
+use sweep::scanner::{CancelToken, Engine, Exclude, Phase, Progress, ScanError, ScanOptions};
 use sweep::storage::{NodeId, RootStatus, ScanResult, State, Stats};
 use sweep::testkit::MemFs;
 
@@ -1081,4 +1081,192 @@ fn identity_semantics_are_worker_count_independent() {
     for w in [2, 3, 8] {
         assert_eq!(dump(&run(make(), &roots, w)), base, "workers={w}");
     }
+}
+
+// ------------------------------------------------- lifecycle and progress
+
+/// Completion is reported after finalization, in phase order, exactly once.
+#[test]
+fn progress_phases_are_ordered_and_done_is_last() {
+    let engine = Engine::new(sample_fs(), 2);
+    let mut o = opts(&["/data"]);
+    o.progress_interval = Duration::from_millis(1);
+    let mut seen: Vec<Progress> = Vec::new();
+    let mut cb = |p: &Progress| seen.push(p.clone());
+    let r = engine.scan(&o, &CancelToken::new(), Some(&mut cb)).unwrap();
+    let phases: Vec<Phase> = seen.iter().map(|p| p.phase).collect();
+    assert!(phases.windows(2).all(|w| w[0] <= w[1]), "{phases:?}");
+    assert_eq!(
+        &phases[phases.len() - 2..],
+        &[Phase::Finalizing, Phase::Complete]
+    );
+    assert_eq!(seen.iter().filter(|p| p.done).count(), 1);
+    let last = seen.last().unwrap();
+    assert!(last.done && last.phase == Phase::Complete);
+    assert_eq!(last.entries, r.totals().entries());
+}
+
+/// Cancellation that arrives while the result is being finalized does not
+/// change it: the traversal was complete, so is the result.
+#[test]
+fn cancellation_during_finalization_keeps_a_complete_result() {
+    let engine = Engine::new(sample_fs(), 2);
+    let token = CancelToken::new();
+    let t2 = token.clone();
+    let mut cb = |p: &Progress| {
+        if p.phase == Phase::Finalizing {
+            t2.cancel();
+        }
+    };
+    let r = engine
+        .scan(&opts(&["/data"]), &token, Some(&mut cb))
+        .unwrap();
+    assert!(token.is_cancelled());
+    assert!(!r.info().interrupted);
+    assert!(r.complete());
+    assert_eq!(dump(&r), dump(&run(sample_fs(), &["/data"], 2)));
+}
+
+/// A root whose resolution blocks (hung mount) does not delay cancellation.
+#[test]
+fn cancellation_during_root_resolution_is_prompt() {
+    let fs = Arc::new(sample_fs());
+    let mut gate = fs.gate_resolve("/data");
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let handle = engine.spawn_scan(opts(&["/data"]));
+    gate.entered.recv().unwrap();
+    let t = Instant::now();
+    handle.cancel();
+    let r = handle.join().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(r.info().interrupted);
+    assert_eq!(r.roots()[0].status, RootStatus::NotScanned);
+    assert!(r.trees().is_empty());
+    gate.release();
+    // The engine is still usable once the blocked call returns.
+    let r = engine
+        .scan(&opts(&["/data"]), &CancelToken::new(), None)
+        .unwrap();
+    assert!(r.complete());
+}
+
+/// `ScanHandle` progress is latest-wins: a consumer that reads nothing until
+/// the scan is over still finds the final `done` snapshot, then the end.
+#[test]
+fn slow_progress_consumer_sees_completion() {
+    let engine = Arc::new(Engine::new(rich_fs(), 2));
+    let mut o = opts(&["/"]);
+    o.progress_interval = Duration::from_millis(1);
+    let handle = engine.spawn_scan(o);
+    let rx = handle.progress().clone();
+    let r = handle.join().unwrap();
+    let p = rx.recv().expect("final snapshot");
+    assert!(p.done, "{p:?}");
+    assert_eq!(p.phase, Phase::Complete);
+    assert_eq!(p.entries, r.totals().entries());
+    assert!(rx.recv().is_err(), "disconnected after the final snapshot");
+}
+
+/// A pool task (target discovery) blocked in the kernel does not delay
+/// cancellation, and repeated interrupted tasks keep the pool bounded.
+#[test]
+fn blocked_pool_task_is_cancellable_and_bounded() {
+    let workers = 2;
+    let engine = Engine::new(sample_fs(), workers);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+    for _ in 0..10 {
+        let token = CancelToken::new();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+        let rel = release_rx.clone();
+        let t2 = token.clone();
+        let waiter = std::thread::spawn(move || {
+            // Cancel once the task is running, or after a moment when every
+            // pool thread is already blocked and the task cannot start.
+            let _ = entered_rx.recv_timeout(Duration::from_millis(50));
+            t2.cancel();
+        });
+        let t = Instant::now();
+        let r = engine.run_blocking(&token, move || {
+            let _ = entered_tx.send(());
+            let _ = rel.recv(); // blocks until released
+            42
+        });
+        assert!(matches!(r, Err(ScanError::Interrupted)), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(2));
+        waiter.join().unwrap();
+        assert_eq!(engine.live_threads(), workers);
+        assert!(engine.busy_threads() <= workers);
+    }
+    drop(release_tx);
+    let token = CancelToken::new();
+    assert_eq!(engine.run_blocking(&token, || 7).unwrap(), 7);
+    assert!(run_with(&engine, &opts(&["/data"])).complete());
+}
+
+#[test]
+fn resolve_without_traversal_and_cancellation() {
+    let fs = Arc::new(sample_fs());
+    let engine = Engine::new(fs.clone(), 2);
+    let paths: Vec<PathBuf> = ["/data", "/missing", "/data/a.txt"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let r = engine.resolve(&paths, &CancelToken::new()).unwrap();
+    assert!(r[0].is_ok() && r[2].is_ok());
+    assert_eq!(r[1].as_ref().unwrap_err().class, ErrClass::Vanished);
+    assert!(fs.opened().is_empty(), "no directory is read");
+
+    let mut gate = fs.gate_resolve("/missing");
+    let token = CancelToken::new();
+    let t2 = token.clone();
+    let entered = gate.entered.clone();
+    let c = std::thread::spawn(move || {
+        entered.recv().unwrap();
+        t2.cancel();
+    });
+    assert!(matches!(
+        engine.resolve(&paths, &token),
+        Err(ScanError::Interrupted)
+    ));
+    c.join().unwrap();
+    gate.release();
+}
+
+/// A partial result is finalized and internally consistent: every
+/// directory's statistics are the sum of its children's.
+#[test]
+fn interrupted_result_is_finalized_and_consistent() {
+    let fs = Arc::new(MemFs::new());
+    wide_tree(&fs);
+    fs.file("/r/stuck/f", 1, 4096);
+    let mut gate = fs.gate("/r/stuck");
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let handle = engine.spawn_scan(opts(&["/r"]));
+    gate.entered.recv().unwrap();
+    handle.cancel();
+    let r = handle.join().unwrap();
+    gate.release();
+    assert!(r.info().interrupted);
+    let mut checked = 0;
+    for &t in r.trees() {
+        r.walk(t, |n| {
+            if n.is_dir() {
+                let mut sum = 0;
+                for c in n.children() {
+                    sum += r.node(c).stats().allocated;
+                }
+                assert_eq!(
+                    n.stats().allocated,
+                    sum + n.allocated(),
+                    "{}",
+                    n.path().display()
+                );
+                checked += 1;
+            }
+            true
+        });
+    }
+    assert!(checked > 0);
+    let st = r.node(find(&r, "/r/stuck")).state();
+    assert_ne!(st, State::Scanned, "unfinished work is never complete");
 }
