@@ -53,6 +53,10 @@ harness = false
 name = "darwin_scan"
 harness = false
 
+[[bench]]
+name = "tui"
+harness = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
