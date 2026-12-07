@@ -243,14 +243,24 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
             " Space selects entries in any list; - removes; U clears.".to_string()
         }
         (_, Some(_)) => " Unique within the selection: computing…".to_string(),
-        (Some(a), None) => format!(
-            " Unique within the selection {} · shared with paths outside it {} ({} ids) · links outside the scan {} ({} ids)",
-            text::size(a.unique, lb),
-            format_bytes(a.shared_in_scan_bytes),
-            format_ucount(a.shared_in_scan),
-            format_bytes(a.outside_scan_bytes),
-            format_ucount(a.outside_scan),
-        ),
+        (Some(a), None) => {
+            let mut s = format!(" Unique within the selection {}", text::size(a.unique, lb));
+            if a.shared_in_scan > 0 {
+                s.push_str(&format!(
+                    " · {} also linked from outside it ({})",
+                    format_bytes(a.shared_in_scan_bytes),
+                    files(a.shared_in_scan)
+                ));
+            }
+            if a.outside_scan > 0 {
+                s.push_str(&format!(
+                    " · {} linked from outside the scan ({})",
+                    format_bytes(a.outside_scan_bytes),
+                    files(a.outside_scan)
+                ));
+            }
+            s
+        }
         (None, None) => String::new(),
     };
     f.render_widget(
@@ -275,4 +285,8 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
         return;
     }
     draw_rows(f, app, t, area, &sel.rows, sel.cursor, cols);
+}
+
+fn files(n: u64) -> String {
+    format!("{} file{}", format_ucount(n), if n == 1 { "" } else { "s" })
 }

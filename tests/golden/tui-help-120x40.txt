@@ -1,7 +1,7 @@
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort path ↑
  Selected ┌ Help · Esc closes · ↑↓ scroll ───────────────────────────────────────────────────────────────────┐
  1 selecte│ ↑/k ↓/j            move                                                                          │
- Unique wi│ PgUp PgDn ^U ^D    page                                                                          │ 0 B (0 i…
+ Unique wi│ PgUp PgDn ^U ^D    page                                                                          │
          S│ Home/g End/G       first / last                                                                  │Modified
 *    420.0│ Enter → l          open directory · go to an entry's location · details of a file                │2024-01-02
           │ ← h Backspace      parent directory (from a top-level location: overview)                        │
