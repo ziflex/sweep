@@ -13,3 +13,4 @@ pub mod scanner;
 pub mod storage;
 pub mod targets;
 pub mod testkit;
+pub mod tui;

@@ -1,0 +1,1800 @@
+//! Application state and transitions. `App::update` is the only place state
+//! changes: it takes one message (a key, a scanner event, a query answer, a
+//! tick) and records the side effects it wants (start or cancel a scan, run
+//! a query, quit) for the runtime to carry out. It performs no I/O, so the
+//! whole interaction model is testable without a terminal.
+
+use super::driver::{DriverEvent, ProgressEvent, ScanRequest, Scope};
+use super::listing::{Listing, ListingKey};
+use super::locate;
+use super::query::{
+    Answer, FilesSpec, Output, Query, QueryKind, Rows, SearchSpec, SelectionAccounting,
+    SelectionSpec, Spec,
+};
+use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
+use super::text;
+use crate::platform::Volume;
+use crate::report::{RootLabel, parse_size};
+use crate::scanner::{self, Progress};
+use crate::storage::{NodeId, RootStatus, ScanResult, Stats};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Default threshold of the largest-files view (as `sweep files`).
+pub const DEFAULT_FILES_MIN: u64 = 100_000_000;
+
+/// Exit status when the session ends because of a signal or a forced quit
+/// during a scan.
+pub const EXIT_INTERRUPTED: i32 = 130;
+
+/// Session settings.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub request: ScanRequest,
+    pub measure: Measure,
+    /// Initial explorer filter threshold.
+    pub min_size: u64,
+    pub home: PathBuf,
+    pub now: SystemTime,
+    /// Use colours (off with `NO_COLOR`).
+    pub color: bool,
+}
+
+/// Inputs to [`App::update`].
+#[derive(Debug, Clone)]
+pub enum Msg {
+    Key(KeyEvent),
+    Paste(String),
+    Resize(u16, u16),
+    Tick,
+    Driver(DriverEvent),
+    Progress(ProgressEvent),
+    Answer(Answer),
+    /// SIGINT/SIGTERM/SIGHUP delivered to the process.
+    Signal,
+}
+
+/// Side effects requested by [`App::update`].
+#[derive(Debug, Clone)]
+pub enum Effect {
+    /// Start generation `generation` (cancelling and aborting the previous).
+    Start {
+        generation: u64,
+        request: Arc<ScanRequest>,
+    },
+    /// Cancel the running generation (its partial result still arrives).
+    Cancel,
+    Query(Query),
+    CancelQuery(QueryKind),
+    Quit(i32),
+}
+
+/// Where the session is in its lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    /// Before the first scan was requested.
+    Initializing,
+    /// Resolving the default targets (environment, configuration files,
+    /// optional probes).
+    Discovering,
+    /// A scanner phase (resolving roots, traversing, finalizing).
+    Scanning(scanner::Phase),
+    /// Cancellation requested; waiting for the (prompt) partial result.
+    Cancelling,
+    /// A result is being explored and no scan is running.
+    Browsing,
+    /// No result could be produced.
+    Failed(String),
+}
+
+impl Phase {
+    pub fn scanning(&self) -> bool {
+        matches!(
+            self,
+            Phase::Discovering | Phase::Scanning(_) | Phase::Cancelling
+        )
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Phase::Initializing => "starting",
+            Phase::Discovering => "discovering targets",
+            Phase::Scanning(scanner::Phase::Resolving) => "resolving roots",
+            Phase::Scanning(scanner::Phase::Traversing) => "scanning",
+            Phase::Scanning(scanner::Phase::Finalizing) => "finalizing",
+            Phase::Scanning(scanner::Phase::Complete) => "complete",
+            Phase::Cancelling => "cancelling",
+            Phase::Browsing => "browsing",
+            Phase::Failed(_) => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum View {
+    Overview,
+    Explorer,
+    Files,
+    Selection,
+    Search,
+}
+
+impl View {
+    pub const ALL: [View; 5] = [
+        View::Overview,
+        View::Explorer,
+        View::Files,
+        View::Selection,
+        View::Search,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            View::Overview => "Overview",
+            View::Explorer => "Explorer",
+            View::Files => "Largest files",
+            View::Selection => "Selection",
+            View::Search => "Search",
+        }
+    }
+}
+
+/// Single-line text inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKind {
+    /// Name filter of the current list (explorer, largest files).
+    Local,
+    /// Global search query.
+    Search,
+    /// Largest-files threshold.
+    Threshold,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirm {
+    ClearSelection,
+    Rescan(Arc<ScanRequestEq>),
+}
+
+/// A scan request compared by scope only (for confirmations).
+#[derive(Debug, Clone)]
+pub struct ScanRequestEq(pub ScanRequest);
+
+impl PartialEq for ScanRequestEq {
+    fn eq(&self, o: &Self) -> bool {
+        self.0.scope == o.0.scope
+    }
+}
+impl Eq for ScanRequestEq {}
+
+/// Interaction modes. Text-input modes capture every printable key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Input {
+        kind: InputKind,
+        error: Option<String>,
+    },
+    /// The filter form; `min_text` is the minimum-size field being edited.
+    Filter {
+        field: usize,
+        min_text: String,
+        error: Option<String>,
+    },
+    Confirm(Confirm),
+    Help {
+        scroll: usize,
+    },
+    /// Details as a modal (narrow terminals).
+    Details,
+}
+
+/// Cursor and scroll offset of a list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cursor {
+    pub index: usize,
+    pub offset: usize,
+}
+
+impl Cursor {
+    pub fn clamp(&mut self, len: usize, height: usize) {
+        if len == 0 {
+            *self = Cursor::default();
+            return;
+        }
+        self.index = self.index.min(len - 1);
+        let h = height.max(1);
+        if self.index < self.offset {
+            self.offset = self.index;
+        } else if self.index >= self.offset + h {
+            self.offset = self.index + 1 - h;
+        }
+        self.offset = self.offset.min(len.saturating_sub(h));
+    }
+
+    fn apply(&mut self, mv: Move, len: usize, height: usize) {
+        if len == 0 {
+            return;
+        }
+        let page = height.max(1);
+        self.index = match mv {
+            Move::Up => self.index.saturating_sub(1),
+            Move::Down => (self.index + 1).min(len - 1),
+            Move::PageUp => self.index.saturating_sub(page),
+            Move::PageDown => (self.index + page).min(len - 1),
+            Move::First => 0,
+            Move::Last => len - 1,
+        };
+        self.clamp(len, height);
+    }
+
+    /// Places the cursor on `index`, keeping it visible.
+    pub fn set(&mut self, index: usize, len: usize, height: usize) {
+        self.index = index;
+        self.clamp(len, height);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Move {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    First,
+    Last,
+}
+
+/// A requested root as presented by the overview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewRow {
+    /// Index into `ScanResult::roots` (and the labels).
+    pub root: usize,
+    pub node: Option<NodeId>,
+    pub status: RootStatus,
+    /// For covered and duplicate roots: the root whose tree holds the entry.
+    pub via: Option<usize>,
+}
+
+/// The current scan result and everything derived from it once.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub generation: u64,
+    pub result: Arc<ScanResult>,
+    pub labels: Arc<Vec<RootLabel>>,
+    pub request: Arc<ScanRequest>,
+    pub volumes: Option<Vec<Volume>>,
+    pub rows: Vec<OverviewRow>,
+    /// Default targets that do not exist on this machine (label ids).
+    pub not_present: Vec<String>,
+}
+
+impl Loaded {
+    pub fn default_targets(&self) -> bool {
+        self.request.scope == Scope::Defaults
+    }
+
+    pub fn complete(&self) -> bool {
+        self.result.complete_with(self.default_targets())
+    }
+
+    /// Display name of root `i`: its label, else its path.
+    pub fn root_name(&self, i: usize, home: &[u8]) -> String {
+        if let Some(l) = self.labels.get(i)
+            && !l.name.is_empty()
+        {
+            return l.name.clone();
+        }
+        let r = &self.result.roots()[i];
+        let p = r.path.as_deref().unwrap_or(&r.requested);
+        text::display_path(p.as_os_str().as_bytes(), home)
+    }
+}
+
+/// Explorer state: the directory shown and per-directory cursor memory.
+#[derive(Debug, Clone, Default)]
+pub struct Explorer {
+    pub dir: Option<NodeId>,
+    pub cursor: Cursor,
+    pub listing: Option<Listing>,
+    /// Last highlighted child per directory (ordinary navigation keeps it).
+    memory: HashMap<NodeId, NodeId>,
+    /// Overview row the explorer was entered from (for `[` / `]`).
+    pub root_row: Option<usize>,
+}
+
+/// A list computed by the query worker.
+#[derive(Debug, Clone, Default)]
+pub struct QueryList {
+    pub rows: Option<Rows>,
+    /// Id of the query whose answer is awaited.
+    pub pending: Option<u64>,
+    pub cursor: Cursor,
+}
+
+#[derive(Debug, Clone)]
+pub struct FilesState {
+    pub min_size: u64,
+    /// Threshold being edited (`t`), if any.
+    pub text_input: Option<String>,
+    pub sort: Sort,
+    pub text: String,
+    pub list: QueryList,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchState {
+    /// The raw input (may contain a `>SIZE` token).
+    pub input: String,
+    pub by_path: bool,
+    pub kind: TypeFilter,
+    pub sort: Sort,
+    pub list: QueryList,
+    /// Parsed size token, or the parse error.
+    pub min_size: u64,
+    pub error: Option<String>,
+}
+
+/// Synchronous selection totals (effective roots only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelectionTotals {
+    pub selected: usize,
+    /// Selected entries that lie inside another selected directory.
+    pub nested: usize,
+    pub logical: u64,
+    pub allocated: u64,
+    pub lower_bound: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SelectionState {
+    pub set: BTreeSet<NodeId>,
+    /// Selected entries in path order (rebuilt on change).
+    pub rows: Vec<NodeId>,
+    pub cursor: Cursor,
+    pub totals: SelectionTotals,
+    pub local: Option<SelectionAccounting>,
+    pub pending: Option<u64>,
+}
+
+/// The whole application state.
+#[derive(Debug)]
+pub struct App {
+    pub home: Vec<u8>,
+    pub now_ns: i64,
+    pub color: bool,
+    pub phase: Phase,
+    /// Generation of the most recently started scan.
+    pub generation: u64,
+    pub request: Arc<ScanRequest>,
+    pub progress: Option<Progress>,
+    pub discovered: Option<usize>,
+    pub scan_started: Instant,
+    pub clock: Instant,
+    last_cancel: Option<Instant>,
+    pub data: Option<Loaded>,
+    pub view: View,
+    pub mode: Mode,
+    pub measure: Measure,
+    pub sort: Sort,
+    pub filter: Filter,
+    /// Local name filter of the explorer.
+    pub query: String,
+    pub overview: Cursor,
+    pub explorer: Explorer,
+    pub files: FilesState,
+    pub search: SearchState,
+    pub selection: SelectionState,
+    /// Details side panel (wide terminals).
+    pub details: bool,
+    pub message: Option<String>,
+    pub size: (u16, u16),
+    next_query: u64,
+    effects: Vec<Effect>,
+    pub exit: Option<i32>,
+}
+
+impl App {
+    pub fn new(cfg: Config, now: Instant) -> App {
+        let now_ns = cfg
+            .now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        App {
+            home: cfg.home.as_os_str().as_bytes().to_vec(),
+            now_ns,
+            color: cfg.color,
+            phase: Phase::Initializing,
+            generation: 0,
+            request: Arc::new(cfg.request),
+            progress: None,
+            discovered: None,
+            scan_started: now,
+            clock: now,
+            last_cancel: None,
+            data: None,
+            view: View::Overview,
+            mode: Mode::Normal,
+            measure: cfg.measure,
+            sort: Sort::default(),
+            filter: Filter {
+                min_size: cfg.min_size,
+                ..Filter::default()
+            },
+            query: String::new(),
+            overview: Cursor::default(),
+            explorer: Explorer::default(),
+            files: FilesState {
+                min_size: DEFAULT_FILES_MIN,
+                text_input: None,
+                sort: Sort::default(),
+                text: String::new(),
+                list: QueryList::default(),
+            },
+            search: SearchState::default(),
+            selection: SelectionState::default(),
+            details: false,
+            message: None,
+            size: (80, 24),
+            next_query: 0,
+            effects: Vec::new(),
+            exit: None,
+        }
+    }
+
+    /// Requests the first scan.
+    pub fn start(&mut self) {
+        let r = self.request.clone();
+        self.start_scan(r);
+    }
+
+    /// Takes the effects recorded since the last call.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    /// Whether the runtime should send periodic ticks (elapsed time).
+    pub fn needs_tick(&self) -> bool {
+        self.phase.scanning()
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.clock.saturating_duration_since(self.scan_started)
+    }
+
+    pub fn result(&self) -> Option<&Arc<ScanResult>> {
+        self.data.as_ref().map(|d| &d.result)
+    }
+
+    /// Number of list rows the current view shows (page size).
+    pub fn list_height(&self) -> usize {
+        super::views::list_rows(self)
+    }
+
+    /// Whether details are a side panel (wide) rather than a modal.
+    pub fn details_as_panel(&self) -> bool {
+        self.size.0 >= 120
+    }
+
+    // ------------------------------------------------------------ update
+
+    pub fn update(&mut self, msg: Msg, now: Instant) {
+        self.clock = now;
+        match msg {
+            Msg::Key(k) => {
+                if k.kind != KeyEventKind::Release {
+                    self.key(k);
+                }
+            }
+            Msg::Paste(s) => self.paste(&s),
+            Msg::Resize(w, h) => {
+                self.size = (w, h);
+                if matches!(self.mode, Mode::Details) && self.details_as_panel() {
+                    self.mode = Mode::Normal;
+                    self.details = true;
+                }
+                self.clamp_all();
+            }
+            Msg::Tick => {}
+            Msg::Driver(e) => self.driver(e),
+            Msg::Progress(p) => {
+                if p.generation == self.generation && self.phase.scanning() {
+                    if self.phase != Phase::Cancelling {
+                        self.phase = Phase::Scanning(p.progress.phase);
+                    }
+                    self.progress = Some(p.progress);
+                }
+            }
+            Msg::Answer(a) => self.answer(a),
+            Msg::Signal => {
+                self.effects.push(Effect::Cancel);
+                self.quit(EXIT_INTERRUPTED);
+            }
+        }
+    }
+
+    fn quit(&mut self, code: i32) {
+        self.exit = Some(code);
+        self.effects.push(Effect::Quit(code));
+    }
+
+    fn start_scan(&mut self, request: Arc<ScanRequest>) {
+        self.generation += 1;
+        self.request = request.clone();
+        self.phase = if request.scope == Scope::Defaults {
+            Phase::Discovering
+        } else {
+            Phase::Scanning(scanner::Phase::Resolving)
+        };
+        self.progress = None;
+        self.discovered = None;
+        self.scan_started = self.clock;
+        self.last_cancel = None;
+        self.effects.push(Effect::Start {
+            generation: self.generation,
+            request,
+        });
+    }
+
+    fn driver(&mut self, e: DriverEvent) {
+        if e.generation() != self.generation {
+            return; // a replaced generation: never overwrites newer state
+        }
+        match e {
+            DriverEvent::Discovered { roots, .. } => {
+                self.discovered = Some(roots);
+                if self.phase == Phase::Discovering {
+                    self.phase = Phase::Scanning(scanner::Phase::Resolving);
+                }
+            }
+            DriverEvent::Finished { result, labels, .. } => self.load(result, labels),
+            DriverEvent::Failed {
+                message,
+                interrupted,
+                ..
+            } => {
+                let msg = if interrupted {
+                    format!("{message}; press r to scan again")
+                } else {
+                    message
+                };
+                if self.data.is_some() {
+                    self.phase = Phase::Browsing;
+                    self.message = Some(format!("Rescan failed: {msg}"));
+                } else {
+                    self.phase = Phase::Failed(msg);
+                }
+            }
+            DriverEvent::Volumes { volumes, .. } => {
+                if let Some(d) = self.data.as_mut()
+                    && d.generation == self.generation
+                {
+                    d.volumes = Some(volumes);
+                }
+            }
+        }
+    }
+
+    /// Installs a new result, carrying the selection and position across by
+    /// path (node ids are only valid within one result).
+    fn load(&mut self, result: Arc<ScanResult>, labels: Arc<Vec<RootLabel>>) {
+        let carried = self.data.as_ref().map(|old| {
+            let r = &old.result;
+            let sel: Vec<Vec<u8>> = self
+                .selection
+                .set
+                .iter()
+                .map(|id| locate::path_of(r, *id))
+                .collect();
+            let dir = self.explorer.dir.map(|d| locate::path_of(r, d));
+            let row = self.explorer_row().map(|d| locate::path_of(r, d));
+            (sel, dir, row)
+        });
+        let request = self.request.clone();
+        let loaded = build_loaded(self.generation, result, labels, request);
+        let first = self.data.is_none();
+        self.data = Some(loaded);
+        self.phase = Phase::Browsing;
+        self.explorer = Explorer::default();
+        self.selection = SelectionState::default();
+        self.files.list = QueryList::default();
+        self.search.list = QueryList::default();
+        self.overview = Cursor::default();
+        let interrupted = self.result().is_some_and(|r| r.info().interrupted);
+
+        let mut notes = Vec::new();
+        if let Some((sel, dir, row)) = carried {
+            let mut lost = 0;
+            if let Some(res) = self.result().cloned() {
+                for p in &sel {
+                    match locate::find(&res, p) {
+                        Some(id) => {
+                            self.selection.set.insert(id);
+                        }
+                        None => lost += 1,
+                    }
+                }
+                if let Some(d) = dir.and_then(|p| locate::find(&res, &p)) {
+                    self.explorer.dir = Some(d);
+                    self.refresh_listing();
+                    if let Some(rid) = row.and_then(|p| locate::find(&res, &p)) {
+                        self.highlight(rid);
+                    }
+                } else if self.view == View::Explorer {
+                    self.view = View::Overview;
+                }
+            }
+            if lost > 0 {
+                notes.push(format!(
+                    "{lost} selected entr{} not in the new result",
+                    if lost == 1 { "y is" } else { "ies are" }
+                ));
+            }
+            self.selection_changed();
+            if self.view == View::Files {
+                self.run_files();
+            }
+            if self.view == View::Search {
+                self.run_search();
+            }
+        } else if first {
+            // One explicit directory: straight into it.
+            let single = self.data.as_ref().and_then(|d| {
+                (d.rows.len() == 1 && !d.default_targets())
+                    .then(|| d.rows[0].node)
+                    .flatten()
+                    .filter(|n| d.result.node(*n).is_dir())
+            });
+            if let Some(n) = single {
+                self.explorer.root_row = Some(0);
+                self.open_dir(n);
+                self.view = View::Explorer;
+            }
+        }
+        if interrupted {
+            notes.insert(
+                0,
+                "Scan interrupted: figures are partial (lower bounds)".into(),
+            );
+        }
+        self.message = (!notes.is_empty()).then(|| notes.join("; "));
+        self.clamp_all();
+    }
+
+    fn answer(&mut self, a: Answer) {
+        let Some(gen_now) = self.data.as_ref().map(|d| d.generation) else {
+            return;
+        };
+        if a.generation != gen_now {
+            return;
+        }
+        let h = self.list_height();
+        match a.output {
+            Output::Search(rows) if self.search.list.pending == Some(a.id) => {
+                self.search.list.pending = None;
+                let len = rows.rows.len();
+                self.search.list.rows = Some(rows);
+                self.search.list.cursor.clamp(len, h);
+            }
+            Output::Files(rows) if self.files.list.pending == Some(a.id) => {
+                self.files.list.pending = None;
+                let len = rows.rows.len();
+                self.files.list.rows = Some(rows);
+                self.files.list.cursor.clamp(len, h);
+            }
+            Output::Selection(acc) if self.selection.pending == Some(a.id) => {
+                self.selection.pending = None;
+                self.selection.local = Some(acc);
+            }
+            _ => {}
+        }
+    }
+
+    // -------------------------------------------------------------- keys
+
+    fn key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            self.interrupt();
+            return;
+        }
+        if !matches!(self.mode, Mode::Input { .. } | Mode::Filter { .. }) {
+            self.message = None;
+        }
+        match self.mode.clone() {
+            Mode::Normal => self.key_normal(k),
+            Mode::Input { kind, .. } => self.key_input(kind, k),
+            Mode::Filter {
+                field,
+                min_text,
+                error,
+            } => self.key_filter(field, min_text, error, k),
+            Mode::Confirm(c) => self.key_confirm(c, k),
+            Mode::Help { scroll } => match k.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
+                    self.mode = Mode::Normal
+                }
+                KeyCode::Down | KeyCode::Char('j') => self.mode = Mode::Help { scroll: scroll + 1 },
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.mode = Mode::Help {
+                        scroll: scroll.saturating_sub(1),
+                    }
+                }
+                _ => {}
+            },
+            Mode::Details => {
+                if matches!(
+                    k.code,
+                    KeyCode::Esc | KeyCode::Char('i') | KeyCode::Char('q') | KeyCode::Enter
+                ) {
+                    self.mode = Mode::Normal;
+                }
+            }
+        }
+    }
+
+    /// Ctrl+C: cancel a running scan; quit otherwise (or when pressed again
+    /// while a cancellation is pending).
+    fn interrupt(&mut self) {
+        match self.phase {
+            Phase::Discovering
+            | Phase::Scanning(scanner::Phase::Resolving)
+            | Phase::Scanning(scanner::Phase::Traversing) => {
+                self.effects.push(Effect::Cancel);
+                self.phase = Phase::Cancelling;
+                self.last_cancel = Some(self.clock);
+                self.message =
+                    Some("Cancelling: the partial result follows (Ctrl+C again to quit)".into());
+            }
+            Phase::Scanning(scanner::Phase::Finalizing)
+            | Phase::Scanning(scanner::Phase::Complete) => {
+                self.message = Some(
+                    "Finalizing the result (not interruptible, bounded): it follows shortly".into(),
+                );
+            }
+            Phase::Cancelling => {
+                self.effects.push(Effect::Cancel);
+                self.quit(EXIT_INTERRUPTED);
+            }
+            Phase::Initializing | Phase::Browsing | Phase::Failed(_) => self.quit(0),
+        }
+    }
+
+    fn key_normal(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl {
+            match k.code {
+                KeyCode::Char('d') => self.move_cursor(Move::PageDown),
+                KeyCode::Char('u') => self.move_cursor(Move::PageUp),
+                _ => {}
+            }
+            return;
+        }
+        match k.code {
+            KeyCode::Char('q') => self.quit(0),
+            KeyCode::Char('?') => self.mode = Mode::Help { scroll: 0 },
+            KeyCode::Tab => self.cycle_view(true),
+            KeyCode::BackTab => self.cycle_view(false),
+            KeyCode::Char(c @ '1'..='5') => {
+                let i = (c as usize) - ('1' as usize);
+                self.switch_view(View::ALL[i]);
+            }
+            KeyCode::Char('m') => {
+                self.measure = self.measure.next();
+                self.measure_changed();
+            }
+            KeyCode::Char('r') => {
+                let r = self.request.clone();
+                self.request_rescan(r);
+            }
+            KeyCode::Char('R') => self.rescan_highlighted(),
+            KeyCode::Char('F') => {
+                self.switch_view(View::Search);
+                self.mode = Mode::Input {
+                    kind: InputKind::Search,
+                    error: None,
+                };
+            }
+            KeyCode::Char('i') => self.toggle_details(),
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(Move::Up),
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(Move::Down),
+            KeyCode::PageUp => self.move_cursor(Move::PageUp),
+            KeyCode::PageDown => self.move_cursor(Move::PageDown),
+            KeyCode::Home | KeyCode::Char('g') => self.move_cursor(Move::First),
+            KeyCode::End | KeyCode::Char('G') => self.move_cursor(Move::Last),
+            KeyCode::Char(' ') => self.toggle_selected(),
+            KeyCode::Esc => {
+                if self.details {
+                    self.details = false;
+                } else if self.view == View::Explorer && !self.query.is_empty() {
+                    self.query.clear();
+                    self.refresh_listing();
+                } else if self.view == View::Files && !self.files.text.is_empty() {
+                    self.files.text.clear();
+                    self.run_files();
+                }
+            }
+            _ => self.key_view(k),
+        }
+    }
+
+    fn key_view(&mut self, k: KeyEvent) {
+        let enter = matches!(k.code, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l'));
+        match self.view {
+            View::Overview => match k.code {
+                _ if enter => self.open_overview_row(),
+                KeyCode::Char('[') => self.move_cursor(Move::Up),
+                KeyCode::Char(']') => self.move_cursor(Move::Down),
+                _ => {}
+            },
+            View::Explorer => match k.code {
+                _ if enter => self.open_highlighted(),
+                KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => self.parent(),
+                KeyCode::Char('[') => self.next_root(false),
+                KeyCode::Char(']') => self.next_root(true),
+                KeyCode::Char('/') => {
+                    self.mode = Mode::Input {
+                        kind: InputKind::Local,
+                        error: None,
+                    }
+                }
+                KeyCode::Char('f') => {
+                    self.mode = Mode::Filter {
+                        field: 0,
+                        min_text: if self.filter.min_size > 0 {
+                            crate::report::format_bytes(self.filter.min_size).replace(' ', "")
+                        } else {
+                            String::new()
+                        },
+                        error: None,
+                    }
+                }
+                KeyCode::Char('c') => {
+                    self.filter = Filter::default();
+                    self.query.clear();
+                    self.refresh_listing();
+                }
+                KeyCode::Char('s') => {
+                    self.sort = self.sort.cycled();
+                    self.refresh_listing();
+                }
+                KeyCode::Char('S') => {
+                    self.sort = self.sort.reversed();
+                    self.refresh_listing();
+                }
+                _ => {}
+            },
+            View::Files => match k.code {
+                _ if enter => self.goto_highlighted(),
+                KeyCode::Char('t') => {
+                    self.files.text_input = Some(String::new());
+                    self.mode = Mode::Input {
+                        kind: InputKind::Threshold,
+                        error: None,
+                    }
+                }
+                KeyCode::Char('/') => {
+                    self.mode = Mode::Input {
+                        kind: InputKind::Local,
+                        error: None,
+                    }
+                }
+                KeyCode::Char('c') => {
+                    self.files.text.clear();
+                    self.run_files();
+                }
+                KeyCode::Char('s') => {
+                    self.files.sort = self.files.sort.cycled();
+                    self.run_files();
+                }
+                KeyCode::Char('S') => {
+                    self.files.sort = self.files.sort.reversed();
+                    self.run_files();
+                }
+                _ => {}
+            },
+            View::Search => match k.code {
+                _ if enter => self.goto_highlighted(),
+                KeyCode::Char('/') => {
+                    self.mode = Mode::Input {
+                        kind: InputKind::Search,
+                        error: None,
+                    }
+                }
+                KeyCode::Char('s') => {
+                    self.search.sort = self.search.sort.cycled();
+                    self.run_search();
+                }
+                KeyCode::Char('S') => {
+                    self.search.sort = self.search.sort.reversed();
+                    self.run_search();
+                }
+                _ => {}
+            },
+            View::Selection => match k.code {
+                _ if enter => self.goto_highlighted(),
+                KeyCode::Char('-') => self.toggle_selected(),
+                KeyCode::Char('U') if !self.selection.set.is_empty() => {
+                    self.mode = Mode::Confirm(Confirm::ClearSelection);
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn key_input(&mut self, kind: InputKind, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let mut changed = false;
+        match k.code {
+            KeyCode::Esc => {
+                // Leave the input; a local filter is cleared, the search
+                // query and threshold keep their applied value.
+                match kind {
+                    InputKind::Local => self.set_local_text(String::new()),
+                    InputKind::Threshold => self.files.text_input = None,
+                    InputKind::Search => {}
+                }
+                self.mode = Mode::Normal;
+                return;
+            }
+            KeyCode::Enter => {
+                if kind == InputKind::Threshold {
+                    let t = self.files.text_threshold_input();
+                    match parse_threshold(&t) {
+                        Ok(v) => {
+                            self.files.min_size = v;
+                            self.files.text_input = None;
+                            self.mode = Mode::Normal;
+                            self.run_files();
+                        }
+                        Err(e) => {
+                            self.mode = Mode::Input {
+                                kind,
+                                error: Some(e),
+                            }
+                        }
+                    }
+                    return;
+                }
+                self.mode = Mode::Normal;
+                return;
+            }
+            KeyCode::Up => return self.move_cursor(Move::Up),
+            KeyCode::Down => return self.move_cursor(Move::Down),
+            KeyCode::PageUp => return self.move_cursor(Move::PageUp),
+            KeyCode::PageDown => return self.move_cursor(Move::PageDown),
+            KeyCode::Backspace => {
+                let mut t = self.input_text(kind);
+                t.pop();
+                self.set_input_text(kind, t);
+                changed = true;
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.set_input_text(kind, String::new());
+                changed = true;
+            }
+            KeyCode::Char('w') if ctrl => {
+                let t = self.input_text(kind);
+                let trimmed = t.trim_end();
+                let cut = trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0);
+                self.set_input_text(kind, trimmed[..cut].to_string());
+                changed = true;
+            }
+            KeyCode::Char('t') if ctrl && kind == InputKind::Search => {
+                self.search.kind = self.search.kind.next();
+                changed = true;
+            }
+            KeyCode::Char('n') if ctrl && kind == InputKind::Search => {
+                self.search.by_path = !self.search.by_path;
+                changed = true;
+            }
+            KeyCode::Char(c) if !ctrl && !c.is_control() => {
+                let mut t = self.input_text(kind);
+                if t.chars().count() < 256 {
+                    t.push(c);
+                }
+                self.set_input_text(kind, t);
+                changed = true;
+            }
+            _ => {}
+        }
+        if changed && kind == InputKind::Search {
+            self.run_search();
+        }
+    }
+
+    fn paste(&mut self, s: &str) {
+        let s = text::clean_input(s);
+        match self.mode.clone() {
+            Mode::Input { kind, .. } => {
+                let mut t = self.input_text(kind);
+                t.extend(s.chars().take(256usize.saturating_sub(t.chars().count())));
+                self.set_input_text(kind, t);
+                if kind == InputKind::Search {
+                    self.run_search();
+                }
+            }
+            Mode::Filter {
+                field: 0,
+                mut min_text,
+                ..
+            } => {
+                min_text.push_str(&s);
+                self.apply_min_text(min_text);
+            }
+            // Pasted text never triggers commands.
+            _ => {}
+        }
+    }
+
+    /// Current text of an input.
+    pub fn input_text(&self, kind: InputKind) -> String {
+        match kind {
+            InputKind::Local => {
+                if self.view == View::Files {
+                    self.files.text.clone()
+                } else {
+                    self.query.clone()
+                }
+            }
+            InputKind::Search => self.search.input.clone(),
+            InputKind::Threshold => self.files.text_threshold_input(),
+        }
+    }
+
+    fn set_input_text(&mut self, kind: InputKind, t: String) {
+        match kind {
+            InputKind::Local => self.set_local_text(t),
+            InputKind::Search => {
+                self.search.input = t;
+            }
+            InputKind::Threshold => self.files.text_input = Some(t),
+        }
+    }
+
+    fn set_local_text(&mut self, t: String) {
+        if self.view == View::Files {
+            if self.files.text != t {
+                self.files.text = t;
+                self.run_files();
+            }
+        } else if self.query != t {
+            self.query = t;
+            self.refresh_listing();
+        }
+    }
+
+    fn key_filter(&mut self, field: usize, min_text: String, _err: Option<String>, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        const FIELDS: usize = 4;
+        let set_field = |app: &mut App, f: usize| {
+            if let Mode::Filter { field, .. } = &mut app.mode {
+                *field = f;
+            }
+        };
+        match k.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Enter if field == 0 => self.mode = Mode::Normal,
+            KeyCode::Up => set_field(self, (field + FIELDS - 1) % FIELDS),
+            KeyCode::Down | KeyCode::Tab => set_field(self, (field + 1) % FIELDS),
+            KeyCode::BackTab => set_field(self, (field + FIELDS - 1) % FIELDS),
+            KeyCode::Char('r') if ctrl => {
+                self.filter = Filter::default();
+                self.mode = Mode::Filter {
+                    field,
+                    min_text: String::new(),
+                    error: None,
+                };
+                self.refresh_listing();
+            }
+            KeyCode::Backspace if field == 0 => {
+                let mut t = min_text;
+                t.pop();
+                self.apply_min_text(t);
+            }
+            KeyCode::Char(c) if field == 0 && !ctrl && !c.is_control() => {
+                let mut t = min_text;
+                if t.len() < 32 {
+                    t.push(c);
+                }
+                self.apply_min_text(t);
+            }
+            KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Left | KeyCode::Right if field > 0 => {
+                match field {
+                    1 => self.filter.kind = self.filter.kind.next(),
+                    2 => self.filter.hide_hidden = !self.filter.hide_hidden,
+                    _ => self.filter.incomplete_only = !self.filter.incomplete_only,
+                }
+                self.refresh_listing();
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_min_text(&mut self, t: String) {
+        let field = match &self.mode {
+            Mode::Filter { field, .. } => *field,
+            _ => 0,
+        };
+        let error = match parse_threshold(&t) {
+            Ok(v) => {
+                self.filter.min_size = v;
+                self.refresh_listing();
+                None
+            }
+            Err(e) => Some(e),
+        };
+        self.mode = Mode::Filter {
+            field,
+            min_text: t,
+            error,
+        };
+    }
+
+    fn key_confirm(&mut self, c: Confirm, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                self.mode = Mode::Normal;
+                match c {
+                    Confirm::ClearSelection => {
+                        self.selection = SelectionState::default();
+                        self.selection_changed();
+                    }
+                    Confirm::Rescan(r) => self.rescan(Arc::new(r.0.clone())),
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.mode = Mode::Normal
+            }
+            _ => {}
+        }
+    }
+
+    // -------------------------------------------------------- navigation
+
+    fn cycle_view(&mut self, forward: bool) {
+        let i = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
+        let n = View::ALL.len();
+        let next = if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        };
+        self.switch_view(View::ALL[next]);
+    }
+
+    pub fn switch_view(&mut self, v: View) {
+        if self.data.is_none() {
+            return;
+        }
+        self.view = v;
+        match v {
+            View::Explorer if self.explorer.dir.is_none() => {
+                let first = self.data.as_ref().and_then(|d| {
+                    d.rows
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, r)| r.node.map(|n| (i, n)))
+                });
+                if let Some((i, n)) = first {
+                    self.explorer.root_row = Some(i);
+                    self.open_dir(n);
+                }
+            }
+            View::Files if self.files.list.rows.is_none() && self.files.list.pending.is_none() => {
+                self.run_files()
+            }
+            _ => {}
+        }
+        self.clamp_all();
+    }
+
+    fn move_cursor(&mut self, mv: Move) {
+        let h = self.list_height();
+        let len = self.list_len();
+        let c = match self.view {
+            View::Overview => &mut self.overview,
+            View::Explorer => &mut self.explorer.cursor,
+            View::Files => &mut self.files.list.cursor,
+            View::Search => &mut self.search.list.cursor,
+            View::Selection => &mut self.selection.cursor,
+        };
+        c.apply(mv, len, h);
+    }
+
+    /// Rows in the current view's list.
+    pub fn list_len(&self) -> usize {
+        match self.view {
+            View::Overview => self.data.as_ref().map_or(0, |d| d.rows.len()),
+            View::Explorer => self.explorer.listing.as_ref().map_or(0, |l| l.rows.len()),
+            View::Files => self.files.list.rows.as_ref().map_or(0, |r| r.rows.len()),
+            View::Search => self.search.list.rows.as_ref().map_or(0, |r| r.rows.len()),
+            View::Selection => self.selection.rows.len(),
+        }
+    }
+
+    fn clamp_all(&mut self) {
+        let h = self.list_height();
+        let n = self.data.as_ref().map_or(0, |d| d.rows.len());
+        self.overview.clamp(n, h);
+        let n = self.explorer.listing.as_ref().map_or(0, |l| l.rows.len());
+        self.explorer.cursor.clamp(n, h);
+        let n = self.files.list.rows.as_ref().map_or(0, |r| r.rows.len());
+        self.files.list.cursor.clamp(n, h);
+        let n = self.search.list.rows.as_ref().map_or(0, |r| r.rows.len());
+        self.search.list.cursor.clamp(n, h);
+        let n = self.selection.rows.len();
+        self.selection.cursor.clamp(n, h);
+    }
+
+    /// The entry under the cursor in the current view.
+    pub fn highlighted(&self) -> Option<NodeId> {
+        match self.view {
+            View::Overview => self
+                .data
+                .as_ref()
+                .and_then(|d| d.rows.get(self.overview.index))
+                .and_then(|r| r.node),
+            View::Explorer => self.explorer_row(),
+            View::Files => self
+                .files
+                .list
+                .rows
+                .as_ref()
+                .and_then(|r| r.rows.get(self.files.list.cursor.index).copied()),
+            View::Search => self
+                .search
+                .list
+                .rows
+                .as_ref()
+                .and_then(|r| r.rows.get(self.search.list.cursor.index).copied()),
+            View::Selection => self
+                .selection
+                .rows
+                .get(self.selection.cursor.index)
+                .copied(),
+        }
+    }
+
+    fn explorer_row(&self) -> Option<NodeId> {
+        self.explorer
+            .listing
+            .as_ref()
+            .and_then(|l| l.rows.get(self.explorer.cursor.index).copied())
+    }
+
+    fn open_overview_row(&mut self) {
+        let Some(d) = self.data.as_ref() else { return };
+        let Some(row) = d.rows.get(self.overview.index) else {
+            return;
+        };
+        let Some(n) = row.node else {
+            self.message = Some("This location has no scanned entry".into());
+            return;
+        };
+        let idx = self.overview.index;
+        if d.result.node(n).is_dir() || d.result.node(n).child_count() > 0 {
+            self.explorer.root_row = Some(idx);
+            self.open_dir(n);
+            self.view = View::Explorer;
+        } else {
+            self.toggle_details();
+        }
+    }
+
+    fn open_highlighted(&mut self) {
+        let Some(id) = self.explorer_row() else {
+            return;
+        };
+        let Some(res) = self.result().cloned() else {
+            return;
+        };
+        let n = res.node(id);
+        if n.is_dir() && n.child_count() > 0 {
+            self.open_dir(id);
+        } else if n.is_dir() {
+            self.message = Some(match n.state() {
+                crate::storage::State::Scanned => "Empty directory".into(),
+                s => format!("Directory not read ({})", state_label(s)),
+            });
+        } else {
+            self.toggle_details();
+        }
+    }
+
+    /// Shows directory `dir`, remembering where the cursor was.
+    pub fn open_dir(&mut self, dir: NodeId) {
+        if let (Some(cur), Some(row)) = (self.explorer.dir, self.explorer_row()) {
+            self.explorer.memory.insert(cur, row);
+        }
+        self.explorer.dir = Some(dir);
+        self.explorer.cursor = Cursor::default();
+        if !self.query.is_empty() {
+            self.query.clear();
+        }
+        self.refresh_listing();
+        if let Some(m) = self.explorer.memory.get(&dir).copied() {
+            self.highlight(m);
+        }
+    }
+
+    fn parent(&mut self) {
+        let Some(dir) = self.explorer.dir else { return };
+        let Some(res) = self.result().cloned() else {
+            return;
+        };
+        match res.node(dir).parent() {
+            Some(p) => {
+                self.open_dir(p);
+                self.highlight(dir);
+            }
+            None => {
+                // A tree root: back to the overview, on this root's row.
+                if let Some(row) = self.explorer_row() {
+                    self.explorer.memory.insert(dir, row);
+                }
+                self.view = View::Overview;
+                if let Some(i) = self
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.rows.iter().position(|r| r.node == Some(dir)))
+                {
+                    let (len, h) = (self.list_len(), self.list_height());
+                    self.overview.set(i, len, h);
+                }
+            }
+        }
+    }
+
+    fn next_root(&mut self, forward: bool) {
+        let Some(d) = self.data.as_ref() else { return };
+        let candidates: Vec<(usize, NodeId)> = d
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                r.node
+                    .filter(|n| d.result.node(*n).is_dir())
+                    .map(|n| (i, n))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let cur = self.explorer.root_row.unwrap_or(0);
+        let pos = candidates.iter().position(|(i, _)| *i == cur);
+        let next = match (pos, forward) {
+            (Some(p), true) => (p + 1) % candidates.len(),
+            (Some(p), false) => (p + candidates.len() - 1) % candidates.len(),
+            (None, _) => 0,
+        };
+        let (i, n) = candidates[next];
+        self.explorer.root_row = Some(i);
+        self.open_dir(n);
+        let (len, h) = (
+            self.data.as_ref().map_or(0, |d| d.rows.len()),
+            self.list_height(),
+        );
+        self.overview.set(i, len, h);
+    }
+
+    /// Puts the explorer cursor on `id` if it is listed.
+    fn highlight(&mut self, id: NodeId) {
+        let h = self.list_height();
+        if let Some(l) = self.explorer.listing.as_ref()
+            && let Some(i) = l.position(id)
+        {
+            let len = l.rows.len();
+            self.explorer.cursor.set(i, len, h);
+        }
+    }
+
+    /// Rebuilds the explorer listing if anything it depends on changed,
+    /// keeping the cursor on the same entry.
+    pub fn refresh_listing(&mut self) {
+        let (Some(d), Some(dir)) = (self.data.as_ref(), self.explorer.dir) else {
+            return;
+        };
+        let key = ListingKey {
+            generation: d.generation,
+            dir,
+            measure: self.measure,
+            sort: self.sort,
+            filter: self.filter.clone(),
+            query: self.query.clone(),
+        };
+        if self.explorer.listing.as_ref().is_some_and(|l| l.key == key) {
+            return;
+        }
+        let keep = self.explorer_row().filter(|_| {
+            self.explorer
+                .listing
+                .as_ref()
+                .is_some_and(|l| l.key.dir == dir)
+        });
+        let listing = Listing::build(&d.result, key);
+        self.explorer.listing = Some(listing);
+        let h = self.list_height();
+        let len = self.list_len_explorer();
+        match keep.and_then(|id| self.explorer.listing.as_ref().and_then(|l| l.position(id))) {
+            Some(i) => self.explorer.cursor.set(i, len, h),
+            None => self.explorer.cursor.clamp(len, h),
+        }
+    }
+
+    fn list_len_explorer(&self) -> usize {
+        self.explorer.listing.as_ref().map_or(0, |l| l.rows.len())
+    }
+
+    /// Opens the explorer at the directory containing `id`, highlighting it
+    /// (clearing filters that would hide it).
+    pub fn goto(&mut self, id: NodeId) {
+        let Some(res) = self.result().cloned() else {
+            return;
+        };
+        let (dir, target) = match res.node(id).parent() {
+            Some(p) => (p, Some(id)),
+            None => (id, None),
+        };
+        self.view = View::Explorer;
+        self.root_row_for(dir);
+        self.open_dir(dir);
+        if let Some(t) = target {
+            if self
+                .explorer
+                .listing
+                .as_ref()
+                .and_then(|l| l.position(t))
+                .is_none()
+            {
+                self.filter = Filter::default();
+                self.query.clear();
+                self.refresh_listing();
+                self.message = Some("Filters cleared to show the entry".into());
+            }
+            self.highlight(t);
+        }
+    }
+
+    fn root_row_for(&mut self, dir: NodeId) {
+        let Some(d) = self.data.as_ref() else { return };
+        let res = &d.result;
+        let mut cur = Some(dir);
+        while let Some(n) = cur {
+            if let Some(i) = d.rows.iter().position(|r| r.node == Some(n)) {
+                self.explorer.root_row = Some(i);
+                return;
+            }
+            cur = res.node(n).parent();
+        }
+    }
+
+    fn goto_highlighted(&mut self) {
+        if let Some(id) = self.highlighted() {
+            self.goto(id);
+        }
+    }
+
+    fn toggle_details(&mut self) {
+        if self.highlighted().is_none() {
+            return;
+        }
+        if self.details_as_panel() {
+            self.details = !self.details;
+        } else {
+            self.mode = Mode::Details;
+        }
+    }
+
+    fn measure_changed(&mut self) {
+        self.refresh_listing();
+        if let Some(d) = self.data.as_ref() {
+            let rows = sort_rows(&d.result, d.rows.clone(), self.measure);
+            if let Some(d) = self.data.as_mut() {
+                d.rows = rows;
+            }
+        }
+        if self.files.list.rows.is_some() || self.files.list.pending.is_some() {
+            self.run_files();
+        }
+        if self.search.list.rows.is_some() || self.search.list.pending.is_some() {
+            self.run_search();
+        }
+    }
+
+    // ------------------------------------------------------------ queries
+
+    fn query(&mut self, spec: Spec) -> Option<u64> {
+        let d = self.data.as_ref()?;
+        self.next_query += 1;
+        let id = self.next_query;
+        self.effects.push(Effect::Query(Query {
+            id,
+            generation: d.generation,
+            result: d.result.clone(),
+            spec,
+        }));
+        Some(id)
+    }
+
+    pub fn run_files(&mut self) {
+        let spec = FilesSpec {
+            min_size: self.files.min_size,
+            measure: self.measure,
+            sort: self.files.sort,
+            text: self.files.text.clone(),
+        };
+        self.files.list.pending = self.query(Spec::Files(spec));
+    }
+
+    pub fn run_search(&mut self) {
+        let (text, min) = match split_size_token(&self.search.input) {
+            Ok(v) => v,
+            Err(e) => {
+                self.search.error = Some(e);
+                return;
+            }
+        };
+        self.search.error = None;
+        self.search.min_size = min;
+        if text.is_empty() && min == 0 && self.search.kind == TypeFilter::All {
+            self.effects.push(Effect::CancelQuery(QueryKind::Search));
+            self.search.list = QueryList::default();
+            return;
+        }
+        let spec = SearchSpec {
+            text,
+            by_path: self.search.by_path,
+            kind: self.search.kind,
+            min_size: min,
+            measure: self.measure,
+            sort: self.search.sort,
+        };
+        self.search.list.pending = self.query(Spec::Search(spec));
+    }
+
+    // ---------------------------------------------------------- selection
+
+    fn toggle_selected(&mut self) {
+        let Some(id) = self.highlighted() else { return };
+        if !self.selection.set.remove(&id) {
+            self.selection.set.insert(id);
+        }
+        self.selection_changed();
+        if self.view == View::Explorer {
+            self.move_cursor(Move::Down);
+        }
+    }
+
+    /// Whether `id` is explicitly selected.
+    pub fn is_selected(&self, id: NodeId) -> bool {
+        self.selection.set.contains(&id)
+    }
+
+    /// The selected ancestor that includes `id`, if any.
+    pub fn selected_ancestor(&self, id: NodeId) -> Option<NodeId> {
+        if self.selection.set.is_empty() {
+            return None;
+        }
+        let res = self.result()?;
+        let mut cur = res.node(id).parent();
+        while let Some(p) = cur {
+            if self.selection.set.contains(&p) {
+                return Some(p);
+            }
+            cur = res.node(p).parent();
+        }
+        None
+    }
+
+    /// Recomputes the selection list, synchronous totals and requests the
+    /// selection-local accounting.
+    fn selection_changed(&mut self) {
+        let Some(res) = self.result().cloned() else {
+            return;
+        };
+        let mut rows: Vec<(Vec<u8>, NodeId)> = self
+            .selection
+            .set
+            .iter()
+            .map(|id| (locate::path_of(&res, *id), *id))
+            .collect();
+        rows.sort();
+        self.selection.rows = rows.into_iter().map(|(_, id)| id).collect();
+        let effective: Vec<NodeId> = self
+            .selection
+            .rows
+            .iter()
+            .copied()
+            .filter(|id| self.selected_ancestor(*id).is_none())
+            .collect();
+        let mut t = SelectionTotals {
+            selected: self.selection.set.len(),
+            nested: self.selection.set.len() - effective.len(),
+            ..SelectionTotals::default()
+        };
+        for id in &effective {
+            let st: Stats = res.node(*id).stats();
+            t.logical += st.logical;
+            t.allocated += st.allocated;
+            t.lower_bound |= !st.complete();
+        }
+        self.selection.totals = t;
+        self.selection.local = None;
+        if effective.is_empty() {
+            self.selection.pending = None;
+            self.effects.push(Effect::CancelQuery(QueryKind::Selection));
+        } else {
+            self.selection.pending =
+                self.query(Spec::Selection(SelectionSpec { roots: effective }));
+        }
+        let (len, h) = (self.selection.rows.len(), self.list_height());
+        self.selection.cursor.clamp(len, h);
+    }
+
+    // ------------------------------------------------------------- rescan
+
+    fn request_rescan(&mut self, r: Arc<ScanRequest>) {
+        if self.selection.set.is_empty() {
+            self.rescan(r);
+        } else {
+            self.mode = Mode::Confirm(Confirm::Rescan(Arc::new(ScanRequestEq((*r).clone()))));
+        }
+    }
+
+    fn rescan(&mut self, r: Arc<ScanRequest>) {
+        self.start_scan(r);
+    }
+
+    fn rescan_highlighted(&mut self) {
+        let Some(res) = self.result().cloned() else {
+            return;
+        };
+        let target = match self.highlighted() {
+            Some(id) if res.node(id).is_dir() => Some(id),
+            _ => self.explorer.dir.filter(|_| self.view == View::Explorer),
+        };
+        let Some(id) = target else {
+            self.message = Some("Highlight a directory to rescan it".into());
+            return;
+        };
+        let p = PathBuf::from(OsString::from_vec(locate::path_of(&res, id)));
+        let mut req = (*self.request).clone();
+        req.scope = Scope::Paths(vec![p]);
+        self.request_rescan(Arc::new(req));
+    }
+}
+
+impl FilesState {
+    fn text_threshold_input(&self) -> String {
+        match &self.text_input {
+            Some(t) => t.clone(),
+            None => String::new(),
+        }
+    }
+}
+
+/// `>SIZE` tokens set a minimum size; the rest is the query text.
+pub fn split_size_token(input: &str) -> Result<(String, u64), String> {
+    let mut min = 0;
+    let mut words = Vec::new();
+    for w in input.split(' ') {
+        if let Some(s) = w.strip_prefix('>')
+            && !s.is_empty()
+        {
+            min = parse_size(s)?;
+        } else {
+            words.push(w);
+        }
+    }
+    Ok((words.join(" ").trim().to_string(), min))
+}
+
+fn parse_threshold(t: &str) -> Result<u64, String> {
+    if t.trim().is_empty() {
+        Ok(0)
+    } else {
+        parse_size(t)
+    }
+}
+
+pub fn state_label(s: crate::storage::State) -> &'static str {
+    use crate::storage::State;
+    match s {
+        State::Scanned => "scanned",
+        State::Unreadable => "unreadable",
+        State::NotScanned => "not scanned",
+        State::Excluded => "excluded",
+        State::OtherFs => "other filesystem",
+        State::AlreadyVisited => "already visited",
+    }
+}
+
+fn build_loaded(
+    generation: u64,
+    result: Arc<ScanResult>,
+    labels: Arc<Vec<RootLabel>>,
+    request: Arc<ScanRequest>,
+) -> Loaded {
+    let defaults = request.scope == Scope::Defaults;
+    let roots = result.roots();
+    let mut rows = Vec::new();
+    let mut not_present = Vec::new();
+    for (i, r) in roots.iter().enumerate() {
+        if defaults && r.status == RootStatus::Missing {
+            not_present.push(
+                labels
+                    .get(i)
+                    .map(|l| l.id.clone())
+                    .unwrap_or_else(|| text::display(r.requested.as_os_str().as_bytes())),
+            );
+            continue;
+        }
+        let via = match r.status {
+            RootStatus::Covered | RootStatus::Duplicate => r.node.and_then(|n| {
+                // The root that owns the tree holding the entry.
+                let mut top = n;
+                while let Some(p) = result.node(top).parent() {
+                    top = p;
+                }
+                roots.iter().enumerate().find_map(|(j, o)| {
+                    (j != i && o.status == RootStatus::Scanned && o.node == Some(top)).then_some(j)
+                })
+            }),
+            _ => None,
+        };
+        rows.push(OverviewRow {
+            root: i,
+            node: r.node,
+            status: r.status,
+            via,
+        });
+    }
+    let rows = sort_rows(&result, rows, Measure::Allocated);
+    Loaded {
+        generation,
+        result,
+        labels,
+        request,
+        volumes: None,
+        rows,
+        not_present,
+    }
+}
+
+/// Overview order: independent roots by size, then covered and duplicate
+/// roots (whose bytes are already inside another root), then the rest;
+/// request order breaks ties.
+fn sort_rows(res: &ScanResult, mut rows: Vec<OverviewRow>, m: Measure) -> Vec<OverviewRow> {
+    let group = |r: &OverviewRow| match r.status {
+        RootStatus::Scanned | RootStatus::Inaccessible | RootStatus::NotScanned => 0,
+        RootStatus::Covered | RootStatus::Duplicate => 1,
+        RootStatus::Missing => 2,
+    };
+    rows.sort_by(|a, b| {
+        let va = a.node.map_or(0, |n| m.of(&res.node(n).stats()));
+        let vb = b.node.map_or(0, |n| m.of(&res.node(n).stats()));
+        group(a)
+            .cmp(&group(b))
+            .then(vb.cmp(&va))
+            .then(a.root.cmp(&b.root))
+    });
+    rows
+}
+
+/// The sort key names shown in help.
+pub fn sort_keys() -> [SortKey; 5] {
+    [
+        SortKey::Size,
+        SortKey::Name,
+        SortKey::Modified,
+        SortKey::Entries,
+        SortKey::Kind,
+    ]
+}

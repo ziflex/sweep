@@ -1,0 +1,336 @@
+//! Scanner integration for the explorer: one driver thread per session runs
+//! scan *generations* on the session's long-lived [`Engine`].
+//!
+//! A generation is: target discovery (default targets only, on the engine's
+//! pool via [`Engine::run_blocking`]) → [`Engine::spawn_scan`] (the scanner's
+//! own [`crate::scanner::ScanHandle`]) → volume lookups (pool again). Every
+//! event carries its generation number; the application ignores events of a
+//! generation it has replaced, so a late result can never overwrite a newer
+//! one. Generations run one after another (no overlapping scans): starting a
+//! new one cancels the previous one, whose traversal stops promptly and whose
+//! finalization (bounded CPU, not interruptible by contract) completes on
+//! the scanner's thread, never on the UI thread.
+//!
+//! Channels: commands bounded(8); lifecycle events bounded(16); progress
+//! bounded(1) latest-wins (a slow UI sees the newest snapshot, never a
+//! backlog).
+
+use crate::platform::{FsError, Provider, Volume};
+use crate::report::RootLabel;
+use crate::scanner::{CancelToken, Engine, Exclude, Progress, ScanError, ScanOptions};
+use crate::storage::ScanResult;
+use crate::targets;
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Environment lookup, configuration reader and probe for target discovery.
+pub type GetEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type ReadFile = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+pub type Probe = Arc<targets::ProbeFn<'static>>;
+/// `statfs` of the volume holding a path.
+pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
+
+/// What to scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// The target registry's default locations.
+    Defaults,
+    /// Explicit paths (already `~`-expanded).
+    Paths(Vec<PathBuf>),
+}
+
+/// Scan parameters of one generation.
+#[derive(Debug, Clone)]
+pub struct ScanRequest {
+    pub scope: Scope,
+    pub exclude: Exclude,
+    /// Exclusion patterns as given (for display).
+    pub exclude_raw: Vec<String>,
+    pub cross_devices: bool,
+    /// Run tool probes during discovery (`--probe`).
+    pub probe: bool,
+}
+
+/// Outside-world functions the driver needs (shared with pool tasks).
+#[derive(Clone)]
+pub struct DriverEnv {
+    pub home: PathBuf,
+    pub getenv: GetEnv,
+    pub read_file: ReadFile,
+    pub probe: Probe,
+    pub volume_of: VolumeOf,
+}
+
+impl std::fmt::Debug for DriverEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriverEnv")
+            .field("home", &self.home)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Starts generation `generation`. `cancel` stops discovery and traversal
+/// (Ctrl+C: the partial result is still delivered); `abort` additionally
+/// stops follow-up work (volume lookups) because the generation is
+/// superseded or the session is ending.
+#[derive(Debug, Clone)]
+pub struct Start {
+    pub generation: u64,
+    pub request: Arc<ScanRequest>,
+    pub cancel: CancelToken,
+    pub abort: CancelToken,
+}
+
+/// Lifecycle events, tagged with their generation.
+#[derive(Debug, Clone)]
+pub enum DriverEvent {
+    /// Discovery finished; `roots` locations will be scanned.
+    Discovered { generation: u64, roots: usize },
+    /// The immutable result exists (complete or partial).
+    Finished {
+        generation: u64,
+        result: Arc<ScanResult>,
+        /// Parallel to `result.roots()` for default targets; empty otherwise.
+        labels: Arc<Vec<RootLabel>>,
+    },
+    /// No result: discovery was interrupted or the scan could not run.
+    Failed {
+        generation: u64,
+        message: String,
+        interrupted: bool,
+    },
+    /// Volumes holding the scanned trees (distinct mount points).
+    Volumes {
+        generation: u64,
+        volumes: Vec<Volume>,
+    },
+}
+
+impl DriverEvent {
+    pub fn generation(&self) -> u64 {
+        match self {
+            DriverEvent::Discovered { generation, .. }
+            | DriverEvent::Finished { generation, .. }
+            | DriverEvent::Failed { generation, .. }
+            | DriverEvent::Volumes { generation, .. } => *generation,
+        }
+    }
+}
+
+/// A progress snapshot of one generation.
+#[derive(Debug, Clone)]
+pub struct ProgressEvent {
+    pub generation: u64,
+    pub progress: Progress,
+}
+
+/// Handle to the driver thread. Dropping it ends the thread after the
+/// current generation (which the owner should have aborted).
+#[derive(Debug)]
+pub struct Driver {
+    cmds: Sender<Start>,
+    events: Receiver<DriverEvent>,
+    progress: Receiver<ProgressEvent>,
+}
+
+impl Driver {
+    pub fn spawn<P: Provider>(engine: Arc<Engine<P>>, env: DriverEnv) -> std::io::Result<Driver> {
+        let (cmds, cmd_rx) = bounded::<Start>(8);
+        let (etx, events) = bounded::<DriverEvent>(16);
+        let (ptx, progress) = bounded::<ProgressEvent>(1);
+        let stale = progress.clone();
+        std::thread::Builder::new()
+            .name("sweep-driver".into())
+            .spawn(move || {
+                let out = Out {
+                    events: etx,
+                    progress: ptx,
+                    stale,
+                };
+                while let Ok(s) = cmd_rx.recv() {
+                    if s.abort.is_cancelled() {
+                        continue; // superseded before it began
+                    }
+                    if !generation(&engine, &env, &s, &out) {
+                        return; // the UI is gone
+                    }
+                }
+            })?;
+        Ok(Driver {
+            cmds,
+            events,
+            progress,
+        })
+    }
+
+    /// Queues a generation. Never blocks; `false` if the queue is full or
+    /// the driver has stopped.
+    pub fn start(&self, s: Start) -> bool {
+        self.cmds.try_send(s).is_ok()
+    }
+
+    pub fn events(&self) -> &Receiver<DriverEvent> {
+        &self.events
+    }
+
+    pub fn progress(&self) -> &Receiver<ProgressEvent> {
+        &self.progress
+    }
+}
+
+struct Out {
+    events: Sender<DriverEvent>,
+    progress: Sender<ProgressEvent>,
+    /// A receiver of `progress`, used to drop an unread snapshot so the
+    /// newest one replaces it.
+    stale: Receiver<ProgressEvent>,
+}
+
+impl Out {
+    fn send(&self, e: DriverEvent) -> bool {
+        self.events.send(e).is_ok()
+    }
+
+    fn progress(&self, mut e: ProgressEvent) {
+        loop {
+            match self.progress.try_send(e) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(back)) => {
+                    let _ = self.stale.try_recv();
+                    e = back;
+                }
+            }
+        }
+    }
+}
+
+/// Runs one generation; `false` if the UI went away.
+fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start, out: &Out) -> bool {
+    let g = s.generation;
+    let failed = |message: String, interrupted: bool| DriverEvent::Failed {
+        generation: g,
+        message,
+        interrupted,
+    };
+    let (roots, labels) = match &s.request.scope {
+        Scope::Paths(p) => (p.clone(), Vec::new()),
+        Scope::Defaults => match discover(engine, env, s) {
+            Ok(ts) => ts,
+            Err(ScanError::Interrupted) => {
+                return out.send(failed("interrupted during target discovery".into(), true));
+            }
+            Err(e) => return out.send(failed(e.to_string(), false)),
+        },
+    };
+    if s.cancel.is_cancelled() {
+        return out.send(failed("cancelled before the scan started".into(), true));
+    }
+    if !out.send(DriverEvent::Discovered {
+        generation: g,
+        roots: roots.len(),
+    }) {
+        return false;
+    }
+    if roots.is_empty() {
+        return out.send(failed(ScanError::NoRoots.to_string(), false));
+    }
+    let mut opts = ScanOptions::new(roots);
+    opts.exclude = s.request.exclude.clone();
+    opts.cross_devices = s.request.cross_devices;
+    let handle = engine.spawn_scan(opts);
+    let waiter = s.cancel.waiter().clone();
+    let idle = never::<()>();
+    let mut cancelled = false;
+    loop {
+        let w = if cancelled { &idle } else { &waiter };
+        select! {
+            recv(handle.progress()) -> p => match p {
+                Ok(progress) => out.progress(ProgressEvent { generation: g, progress }),
+                // Disconnected right after the `done` snapshot: the result exists.
+                Err(_) => break,
+            },
+            recv(w) -> _ => {
+                handle.cancel();
+                cancelled = true;
+            }
+        }
+    }
+    let result = match handle.join() {
+        Ok(r) => Arc::new(r),
+        Err(e) => return out.send(failed(e.to_string(), false)),
+    };
+    let paths: Vec<PathBuf> = result
+        .trees()
+        .iter()
+        .map(|t| result.node(*t).path())
+        .collect();
+    if !out.send(DriverEvent::Finished {
+        generation: g,
+        result,
+        labels: Arc::new(labels),
+    }) {
+        return false;
+    }
+    let volume_of = env.volume_of.clone();
+    let looked_up = engine.run_blocking(&s.abort, move || {
+        let mut vols: Vec<Volume> = Vec::new();
+        for p in &paths {
+            if let Ok(v) = volume_of(p)
+                && !vols.iter().any(|x| x.mount_point == v.mount_point)
+            {
+                vols.push(v);
+            }
+        }
+        vols.sort_by(|a, b| {
+            a.mount_point
+                .as_os_str()
+                .as_bytes()
+                .cmp(b.mount_point.as_os_str().as_bytes())
+        });
+        vols
+    });
+    match looked_up {
+        Ok(volumes) => out.send(DriverEvent::Volumes {
+            generation: g,
+            volumes,
+        }),
+        Err(_) => true,
+    }
+}
+
+type Discovered = (Vec<PathBuf>, Vec<RootLabel>);
+
+fn discover<P: Provider>(
+    engine: &Engine<P>,
+    env: &DriverEnv,
+    s: &Start,
+) -> Result<Discovered, ScanError> {
+    let home = env.home.clone();
+    let getenv = env.getenv.clone();
+    let read_file = env.read_file.clone();
+    let probe = s.request.probe.then(|| env.probe.clone());
+    let ts = engine.run_blocking(&s.cancel, move || {
+        targets::resolve(&targets::Env {
+            home,
+            getenv: &*getenv,
+            read_file: &*read_file,
+            probe: probe.as_deref(),
+        })
+    })?;
+    Ok(ts
+        .into_iter()
+        .map(|t| {
+            (
+                t.path,
+                RootLabel {
+                    id: t.id.into(),
+                    name: t.name.into(),
+                    category: t.category.as_str().into(),
+                    notes: t.notes.into(),
+                },
+            )
+        })
+        .unzip())
+}

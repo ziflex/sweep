@@ -1,0 +1,143 @@
+//! The scan screen (before a first result exists) and the one-line rescan
+//! summary. Shows only what the scanner reports: no percentage, because the
+//! total amount of work is unknown until the scan ends.
+
+use super::Theme;
+use crate::report::{format_bytes, format_ucount};
+use crate::tui::app::{App, Phase};
+use crate::tui::text;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use std::os::unix::ffi::OsStrExt;
+
+fn secs(d: std::time::Duration) -> String {
+    format!("{:.0}s", d.as_secs_f64())
+}
+
+/// One-line summary of the running scan.
+pub(super) fn summary(app: &App) -> String {
+    let base = format!("{} · {}", app.phase.label(), secs(app.elapsed()));
+    match &app.progress {
+        None => base,
+        Some(p) => {
+            if let Some(s) = p.stalled.first() {
+                return format!(
+                    "{base} · waiting {:.0}s on {}",
+                    s.waiting.as_secs_f64(),
+                    text::display_path(s.path.as_os_str().as_bytes(), &app.home)
+                );
+            }
+            format!(
+                "{base} · {} entries · {} · {}",
+                format_ucount(p.entries),
+                format_bytes(p.allocated),
+                p.current
+                    .as_deref()
+                    .map(|c| text::display_path(c.as_os_str().as_bytes(), &app.home))
+                    .unwrap_or_default()
+            )
+        }
+    }
+}
+
+pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
+    let w = body.width as usize;
+    let title = match &app.phase {
+        Phase::Failed(_) => " Scan failed".to_string(),
+        _ => match &app.request.scope {
+            crate::tui::driver::Scope::Defaults => match app.discovered {
+                Some(n) => format!(" Scanning the default targets ({n} locations)"),
+                None => " Discovering the default targets".to_string(),
+            },
+            crate::tui::driver::Scope::Paths(p) => format!(
+                " Scanning {}",
+                p.iter()
+                    .map(|p| text::display_path(p.as_os_str().as_bytes(), &app.home))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
+    };
+    f.render_widget(
+        Paragraph::new(Span::styled(text::fit(&title, w).into_owned(), t.bold())),
+        context,
+    );
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let kv = |k: &str, v: String| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(format!("   {k:<12}"), t.dim()),
+            Span::raw(text::fit(&v, w.saturating_sub(16)).into_owned()),
+        ])
+    };
+    lines.push(Line::default());
+    if let Phase::Failed(m) = &app.phase {
+        lines.push(Line::from(Span::styled(
+            text::fit(&format!("   {m}"), w).into_owned(),
+            t.error(),
+        )));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "   r scans again · q quits",
+            t.dim(),
+        )));
+        f.render_widget(Paragraph::new(lines), body);
+        return;
+    }
+    lines.push(kv("Phase", app.phase.label().to_string()));
+    lines.push(kv("Elapsed", secs(app.elapsed())));
+    if let Some(p) = &app.progress {
+        lines.push(kv("Entries", format_ucount(p.entries)));
+        lines.push(kv(
+            "Directories",
+            format!("{} read", format_ucount(p.dirs_read)),
+        ));
+        lines.push(kv(
+            "Allocated",
+            format!(
+                "{} seen so far (hard links counted per path)",
+                format_bytes(p.allocated)
+            ),
+        ));
+        lines.push(kv(
+            "Reads",
+            format!(
+                "{} in flight · {} queued",
+                format_ucount(p.in_flight as u64),
+                format_ucount(p.queued as u64)
+            ),
+        ));
+        lines.push(kv("Errors", format_ucount(p.errors)));
+        if let Some(c) = &p.current {
+            lines.push(kv(
+                "Current",
+                text::fit_left(
+                    &text::display_path(c.as_os_str().as_bytes(), &app.home),
+                    w.saturating_sub(16),
+                )
+                .into_owned(),
+            ));
+        }
+        for s in p.stalled.iter().take(3) {
+            lines.push(Line::from(Span::styled(
+                text::fit(
+                    &format!(
+                        "   Waiting {:.0}s on {} (a macOS privacy prompt, or a slow network/cloud volume?)",
+                        s.waiting.as_secs_f64(),
+                        text::display_path(s.path.as_os_str().as_bytes(), &app.home)
+                    ),
+                    w,
+                )
+                .into_owned(),
+                t.warn(),
+            )));
+        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "   Nothing is modified. Ctrl+C stops the scan and opens what was found.",
+        t.dim(),
+    )));
+    f.render_widget(Paragraph::new(lines), body);
+}
