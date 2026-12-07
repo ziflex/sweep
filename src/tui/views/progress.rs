@@ -77,11 +77,6 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             text::fit(&format!("   {m}"), w).into_owned(),
             t.error(),
         )));
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "   r scans again · q quits",
-            t.dim(),
-        )));
         f.render_widget(Paragraph::new(lines), body);
         return;
     }

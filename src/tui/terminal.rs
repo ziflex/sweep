@@ -10,11 +10,11 @@
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::cursor::{Hide, Show};
+use ratatui::crossterm::cursor::{Hide, MoveTo, Show};
 use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use std::io::{self, IsTerminal, Write};
 use std::panic::PanicHookInfo;
@@ -68,7 +68,13 @@ impl<'a> TerminalGuard<'a> {
         g.hidden = true;
         execute!(g.terminal.backend_mut(), EnableBracketedPaste)?;
         g.paste = true;
-        g.terminal.clear()?;
+        // Not `Terminal::clear`: it asks the terminal for the cursor
+        // position (DSR) and fails after a timeout where nobody answers.
+        execute!(
+            g.terminal.backend_mut(),
+            Clear(ClearType::All),
+            MoveTo(0, 0)
+        )?;
         Ok(g)
     }
 

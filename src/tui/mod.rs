@@ -354,24 +354,31 @@ impl Harness {
         true
     }
 
-    /// Waits until the current generation's result is browsable (and its
-    /// queries answered).
+    /// Waits until the current generation's result is browsable, its
+    /// volumes are looked up and its queries answered.
     pub fn settle(&mut self) -> bool {
         self.pump_until(Duration::from_secs(20), |a| {
             a.phase == app::Phase::Browsing
+                && a.data
+                    .as_ref()
+                    .is_some_and(|d| d.generation == a.generation && d.volumes.is_some())
                 && a.files.list.pending.is_none()
                 && a.search.list.pending.is_none()
                 && a.selection.pending.is_none()
         })
     }
 
-    /// Draws a frame and returns the screen as text (one line per row).
+    /// Draws a frame and returns it as text (one line per row). This is
+    /// the frame ratatui composed, not `TestBackend`'s accumulated cells:
+    /// the incremental diff skips the cell after a wide character (a real
+    /// terminal clears both columns when it writes one), so the backend
+    /// can keep a stale cell there that no terminal would show.
     pub fn render(&mut self) -> String {
         let app = &self.rt.app;
-        if let Err(e) = self.terminal.draw(|f| views::render(f, app)) {
-            panic!("draw: {e}");
+        match self.terminal.draw(|f| views::render(f, app)) {
+            Ok(frame) => screen_text(frame.buffer),
+            Err(e) => panic!("draw: {e}"),
         }
-        screen_text(self.terminal.backend().buffer())
     }
 }
 

@@ -30,25 +30,38 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
     let lb = !st.complete();
     let mut path = Vec::new();
     n.path_bytes(&mut path);
-    let mut v: Vec<(&'static str, String)> = vec![
-        ("Path", text::display(&path)),
-        ("Type", kind_label(n.kind()).to_string()),
-        ("State", state_label(n.state()).to_string()),
-    ];
+    let mut v: Vec<(&'static str, String)> = vec![("Path", text::display(&path))];
+    // Names that render alike can differ in bytes (NFC "é" vs NFD "e"+U+0301
+    // are distinct entries on APFS); the raw bytes tell them apart.
+    let name = n.name().as_encoded_bytes();
+    if !name.is_ascii() {
+        v.push(("Name bytes", name.escape_ascii().to_string()));
+    }
+    v.push(("Type", kind_label(n.kind()).to_string()));
+    v.push(("State", state_label(n.state()).to_string()));
     if n.is_dir() || n.child_count() > 0 {
         v.push(("Allocated", text::size(st.allocated, lb)));
         v.push(("Logical", text::size(st.logical, lb)));
         v.push(("Unique (scan)", text::size(st.unique, lb)));
-        v.push((
-            "Contains",
-            format!(
-                "{} files · {} dirs · {} links · {} other",
-                format_ucount(st.files),
-                format_ucount(st.dirs),
-                format_ucount(st.symlinks),
-                format_ucount(st.others)
-            ),
-        ));
+        v.push(("Contains", {
+            let parts: Vec<String> = [
+                (st.files, "file", "files"),
+                (st.dirs, "dir", "dirs"),
+                (st.symlinks, "symlink", "symlinks"),
+                (st.others, "other", "other"),
+            ]
+            .iter()
+            .filter(|(n, _, _)| *n > 0)
+            .map(|(n, one, many)| {
+                format!("{} {}", format_ucount(*n), if *n == 1 { one } else { many })
+            })
+            .collect();
+            if parts.is_empty() {
+                "nothing".to_string()
+            } else {
+                parts.join(" · ")
+            }
+        }));
         if st.unreadable + st.not_scanned + st.skipped > 0 {
             v.push((
                 "Not counted",

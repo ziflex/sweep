@@ -46,8 +46,8 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
     } else if !d.complete() {
         (
             format!(
-                "INCOMPLETE: {} locations could not be read; ≥ marks lower bounds",
-                format_ucount(tot.unreadable + tot.not_scanned)
+                "INCOMPLETE: {}; ≥ marks lower bounds",
+                incomplete_reasons(d)
             ),
             true,
         )
@@ -258,4 +258,43 @@ fn not_present_line(d: &Loaded) -> String {
     } else {
         format!(" {}", parts.join(" · "))
     }
+}
+
+/// Why a (non-interrupted) result is incomplete, counted per cause.
+fn incomplete_reasons(d: &Loaded) -> String {
+    let tot = d.result.totals();
+    let count = |st: RootStatus| d.result.roots().iter().filter(|r| r.status == st).count();
+    let mut parts = Vec::new();
+    let unread = tot.unreadable + tot.not_scanned;
+    if unread > 0 {
+        parts.push(format!(
+            "{} location{} could not be read",
+            format_ucount(unread),
+            if unread == 1 { "" } else { "s" }
+        ));
+    }
+    let inaccessible = count(RootStatus::Inaccessible);
+    if inaccessible > 0 {
+        parts.push(format!(
+            "{inaccessible} requested location{} inaccessible",
+            plural_verb(inaccessible)
+        ));
+    }
+    if !d.default_targets() {
+        let missing = count(RootStatus::Missing);
+        if missing > 0 {
+            parts.push(format!(
+                "{missing} requested location{} missing",
+                plural_verb(missing)
+            ));
+        }
+    }
+    if parts.is_empty() {
+        parts.push("some data could not be read".into());
+    }
+    parts.join(", ")
+}
+
+fn plural_verb(n: usize) -> &'static str {
+    if n == 1 { " is" } else { "s are" }
 }

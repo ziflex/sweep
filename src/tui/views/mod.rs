@@ -4,7 +4,7 @@
 //!
 //! Screen layout (rows): header · context line · body · status · key hints.
 
-mod details;
+pub mod details;
 mod explorer;
 mod help;
 mod lists;
