@@ -67,7 +67,7 @@ impl Env {
         let probe: cli::Probe = Arc::new(|_: &str, _: &[&str]| -> Option<String> {
             panic!("probe must not run in these tests")
         });
-        let volume_of = |p: &Path| -> Result<Volume, FsError> {
+        let volume_of: cli::VolumeOf = Arc::new(|p: &Path| -> Result<Volume, FsError> {
             if p.starts_with("/home/u") {
                 Ok(Volume {
                     mount_point: "/".into(),
@@ -82,7 +82,7 @@ impl Env {
             } else {
                 Err(FsError::os(SysOp::Lstat, libc::ENOENT))
             }
-        };
+        });
         let volumes = || Ok(Vec::new());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = {
@@ -102,8 +102,10 @@ impl Env {
                 probe,
                 progress: false,
                 cancel,
-                volume_of: &volume_of,
+                volume_of,
                 volumes: &volumes,
+                interactive: false,
+                tui_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             cli::run(&mut d, &args)
@@ -516,6 +518,12 @@ fn binary_exit_codes_and_clean_json() {
 #[cfg(target_os = "macos")]
 #[test]
 fn binary_sigint_returns_partial_report() {
+    // The first exec of a freshly built binary can take hundreds of
+    // milliseconds on macOS (signature assessment); a signal arriving before
+    // `main` installed its handler would kill the process instead of testing
+    // cancellation. Warm the binary up first.
+    let warm = bin().arg("version").output().unwrap();
+    assert!(warm.status.success());
     let child = bin()
         .args(["scan", "--json", "--no-progress", "--workers", "1", "/usr"])
         .stdout(std::process::Stdio::piped())

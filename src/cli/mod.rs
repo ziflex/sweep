@@ -14,12 +14,14 @@ use crate::report::{self, Meta, Options, RootLabel, SortKey, TextOptions};
 use crate::scanner::{self, CancelToken, Engine, Exclude, ScanError, ScanOptions};
 use crate::storage::{RootStatus, ScanResult};
 use crate::targets::{self, Presence, ProbeFn};
-use clap::{Args, Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Instant, SystemTime};
 
 /// Exit codes.
@@ -47,6 +49,9 @@ pub type GetEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub type ReadFile = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 /// Tool query runner, used only with `--probe`.
 pub type Probe = Arc<ProbeFn<'static>>;
+/// Volume of a path (`statfs`); shared because the explorer looks volumes
+/// up on the worker pool.
+pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
 
 /// The injectable environment of the CLI.
 ///
@@ -66,8 +71,14 @@ pub struct Deps<'a, P: Provider> {
     /// Draw the progress line (stderr is an interactive terminal).
     pub progress: bool,
     pub cancel: CancelToken,
-    pub volume_of: &'a dyn Fn(&Path) -> Result<Volume, FsError>,
+    pub volume_of: VolumeOf,
     pub volumes: &'a dyn Fn() -> Result<Vec<Volume>, FsError>,
+    /// stdin and stdout are an interactive terminal (`TERM` is not `dumb`):
+    /// bare `sweep` opens the explorer, and `sweep explore` can run.
+    pub interactive: bool,
+    /// Set while the explorer owns the terminal, so that a forced exit on a
+    /// second signal can restore it first.
+    pub tui_active: Arc<AtomicBool>,
 }
 
 impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
@@ -82,9 +93,12 @@ impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
 const LONG_ABOUT: &str =
     "sweep measures where storage goes on macOS. It never modifies or deletes anything.
 
-Without arguments it scans the well-known default targets (caches, logs,
-package managers, Xcode, AI tool data, ...). 'sweep scan PATH...' scans
-directories you name.";
+Without arguments, on an interactive terminal, it opens the explorer on the
+well-known default targets (caches, logs, package managers, Xcode, AI tool
+data, ...); when output is redirected, or with report options such as --json
+or --depth, it prints the report instead (same as 'sweep scan').
+'sweep explore PATH...' explores directories you name; 'sweep scan PATH...'
+reports on them.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -103,6 +117,21 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Explore default targets or the given directories interactively
+    #[command(after_help = "Examples:
+  sweep explore
+  sweep explore ~/Developer
+  sweep explore ~/Developer ~/.codex ~/.claude
+  sweep explore ~ --workers 8 --exclude node_modules
+
+Keys: arrows/hjkl navigate, Enter opens, Space selects, m switches the measure,
+s sorts, / filters, F searches, ? shows all keys, q quits. Nothing is ever
+modified; selecting only marks entries. Requires an interactive terminal.")]
+    Explore {
+        #[command(flatten)]
+        args: ExploreArgs,
+        paths: Vec<PathBuf>,
+    },
     /// Scan default targets or the given directories
     #[command(after_help = "Examples:
   sweep scan
@@ -201,6 +230,45 @@ struct Traversal {
 }
 
 #[derive(Debug, Args)]
+struct ExploreArgs {
+    /// Initial measure: allocated or logical (m switches, including unique)
+    #[arg(long, default_value = "allocated")]
+    sort: String,
+    /// Initially hide entries smaller than this (e.g. 100MB); f changes it
+    #[arg(long)]
+    min_size: Option<String>,
+    /// Exclude entries matching a glob (repeatable); patterns containing '/' match the full path
+    #[arg(long)]
+    exclude: Vec<String>,
+    /// Descend into other filesystems
+    #[arg(long)]
+    cross_devices: bool,
+    /// Not available: symbolic links are never followed (deferred)
+    #[arg(long, hide = true)]
+    follow_symlinks: bool,
+    /// Maximum concurrent directory reads (default min(CPUs, 8))
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    workers: i64,
+    #[command(flatten)]
+    probe: ProbeArgs,
+    /// Metadata backend: fstatat or bulk (getattrlistbulk)
+    #[arg(long, hide = true)]
+    metadata_backend: Option<String>,
+}
+
+/// Explorer settings shared by `sweep explore` and bare `sweep`.
+struct Launch<'x> {
+    sort: &'x str,
+    min_size: Option<&'x str>,
+    exclude: &'x [String],
+    cross_devices: bool,
+    follow_symlinks: bool,
+    workers: i64,
+    probe: bool,
+    metadata_backend: Option<&'x str>,
+}
+
+#[derive(Debug, Args)]
 struct ProbeArgs {
     /// Ask go/npm/brew for their locations (runs those tools; off by default)
     #[arg(long)]
@@ -234,7 +302,10 @@ fn usage(msg: impl Into<String>) -> Fail {
 /// status.
 pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
     let argv = std::iter::once(OsString::from("sweep")).chain(args.iter().cloned());
-    let cli = match Cli::try_parse_from(argv) {
+    let parsed = Cli::command()
+        .try_get_matches_from(argv)
+        .and_then(|m| Cli::from_arg_matches(&m).map(|c| (c, m)));
+    let (cli, matches) = match parsed {
         Ok(c) => c,
         Err(e) => {
             let code = e.exit_code();
@@ -248,7 +319,38 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
         }
     };
     let res = match cli.cmd {
+        None if d.interactive && !report_requested(&cli.scan, &matches) => {
+            let a = &cli.scan;
+            run_explore(
+                d,
+                &Launch {
+                    sort: &a.common.sort,
+                    min_size: a.min_size.as_deref(),
+                    exclude: &a.common.exclude,
+                    cross_devices: a.common.cross_devices,
+                    follow_symlinks: a.common.follow_symlinks,
+                    workers: a.common.workers,
+                    probe: a.common.probe.enabled(),
+                    metadata_backend: a.common.metadata_backend.as_deref(),
+                },
+                &[],
+            )
+        }
         None => run_scan(d, &cli.scan, &[]),
+        Some(Cmd::Explore { args, paths }) => run_explore(
+            d,
+            &Launch {
+                sort: &args.sort,
+                min_size: args.min_size.as_deref(),
+                exclude: &args.exclude,
+                cross_devices: args.cross_devices,
+                follow_symlinks: args.follow_symlinks,
+                workers: args.workers,
+                probe: args.probe.enabled(),
+                metadata_backend: args.metadata_backend.as_deref(),
+            },
+            &paths,
+        ),
         Some(Cmd::Scan { args, paths }) => run_scan(d, &args, &paths),
         Some(Cmd::Files {
             min_size,
@@ -360,6 +462,87 @@ impl<P: Provider> Deps<'_, P> {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// Bare `sweep` prints the report instead of opening the explorer when an
+/// option that only makes sense for the report was given.
+fn report_requested(a: &ScanArgs, m: &clap::ArgMatches) -> bool {
+    a.common.json
+        || a.depth.is_some()
+        || a.common.no_progress
+        || a.common.timings
+        || m.value_source("top") == Some(ValueSource::CommandLine)
+}
+
+/// Message for `sweep explore` without a terminal.
+pub const EXPLORE_NEEDS_TERMINAL: &str = "'explore' needs an interactive terminal (stdin and stdout must be a TTY); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output";
+
+fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBuf]) -> Res {
+    if l.follow_symlinks {
+        return Err(usage(
+            "--follow-symlinks is not available in this release: symbolic links are never followed",
+        ));
+    }
+    if l.workers < 0 {
+        return Err(usage("--workers must not be negative"));
+    }
+    let measure = match l.sort.parse::<SortKey>().map_err(Fail::Usage)? {
+        SortKey::Allocated => crate::tui::state::Measure::Allocated,
+        SortKey::Logical => crate::tui::state::Measure::Logical,
+    };
+    let min_size = match l.min_size {
+        Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
+        None => 0,
+    };
+    let exclude = compile_exclude(d, l.exclude)?;
+    if !d.interactive {
+        return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
+    }
+    let provider = (d.provider)(l.metadata_backend).map_err(Fail::Usage)?;
+    let workers = if l.workers == 0 {
+        scanner::default_workers()
+    } else {
+        l.workers as usize
+    };
+    let engine = Engine::new(provider, workers);
+    let scope = if paths.is_empty() {
+        crate::tui::Scope::Defaults
+    } else {
+        crate::tui::Scope::Paths(paths.iter().map(|p| d.expand(p)).collect())
+    };
+    let cfg = crate::tui::Config {
+        request: crate::tui::ScanRequest {
+            scope,
+            exclude,
+            exclude_raw: l.exclude.to_vec(),
+            cross_devices: l.cross_devices,
+            probe: l.probe,
+        },
+        measure,
+        min_size,
+        home: d.home.clone(),
+        now: d.now,
+        color: (d.getenv)("NO_COLOR").is_none_or(|v| v.is_empty()),
+    };
+    let env = crate::tui::DriverEnv {
+        home: d.home.clone(),
+        getenv: d.getenv.clone(),
+        read_file: d.read_file.clone(),
+        probe: d.probe.clone(),
+        volume_of: d.volume_of.clone(),
+    };
+    match crate::tui::run(
+        engine,
+        cfg,
+        env,
+        &mut *d.stdout,
+        &d.cancel,
+        d.tui_active.clone(),
+    ) {
+        Ok(0) => Ok(()),
+        Ok(code) => Err(Fail::Exit(code, String::new())),
+        Err(e) => Err(Fail::Exit(EXIT_ERROR, e.to_string())),
     }
 }
 
