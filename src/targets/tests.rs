@@ -425,3 +425,31 @@ fn exec_probe_hardening() {
     );
     assert!(t.elapsed() < std::time::Duration::from_secs(2));
 }
+
+/// Malformed configuration never fails resolution: unparsable lines are
+/// ignored and relative or templated values fall back to the next source.
+#[test]
+fn malformed_configuration_falls_back() {
+    let m = run(
+        &[],
+        &[
+            (
+                "/home/u/Library/Application Support/go/env",
+                "garbage\n=\nGOPATH\ngopath=/lower\nGOMODCACHE=relative/dir\n\u{0}\u{1}",
+            ),
+            (
+                "/home/u/.npmrc",
+                "[section\ncache\n = /x\ncache=${HOME}/c\n",
+            ),
+            (
+                "/home/u/.homebrew/brew.env",
+                "HOMEBREW_CACHE\n#HOMEBREW_CACHE=/c\n",
+            ),
+        ],
+        None,
+    );
+    for id in ["go.gopath", "go.modcache", "pkg.npm", "pkg.homebrew.cache"] {
+        let t = &m[id];
+        assert_eq!(t.source, Source::Default, "{id}: {:?}", t.path);
+    }
+}

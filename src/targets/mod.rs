@@ -18,9 +18,11 @@
 //! missing directories; existence is determined by the caller.
 
 mod config;
+mod file;
 mod probe;
 mod registry;
 
+pub use file::{CONFIG_LIMIT, ConfigError, read_config};
 pub use probe::{PROBE_TIMEOUT, exec_probe};
 
 use std::collections::HashMap;
@@ -131,16 +133,12 @@ pub fn system_getenv(key: &str) -> Option<String> {
     std::env::var_os(key).and_then(|v| v.into_string().ok())
 }
 
-/// Reads a small configuration file; files above 1 MiB are ignored.
+/// Reads a configuration file safely (see [`read_config`]): only regular
+/// files (symbolic links to them included) up to [`CONFIG_LIMIT`], verified
+/// on the descriptor, never blocking on FIFOs or devices. Anything else is
+/// `None`, a silent fallback to the next source.
 pub fn system_read_file(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let f = std::fs::File::open(path).ok()?;
-    if !f.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut s = String::new();
-    f.take(1 << 20).read_to_string(&mut s).ok()?;
-    Some(s)
+    read_config(path, CONFIG_LIMIT).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
