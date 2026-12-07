@@ -40,6 +40,12 @@ jobs:
         run: cargo test --locked --lib --bins --tests --examples
       - name: Darwin qualification tests (metadata of /usr and /Library/Apple only)
         run: cargo test --locked --test darwin -- --ignored
+      - name: Explorer (TestBackend goldens, runtime, pseudoterminal incl. bare sweep)
+        # The ignored pty test starts bare `sweep`, which reads the runner's
+        # default targets (metadata only) before quitting.
+        run: |
+          cargo test --locked --test tui
+          cargo test --locked --test tui_pty -- --include-ignored
       - name: Bench smoke (each benchmark once)
         run: cargo test --locked --benches
       - name: Release build
@@ -62,6 +68,15 @@ jobs:
           expect 2 $B scan . --min-size lots
           expect 2 $B --no-such-flag
           expect 1 $B scan /nonexistent/sweep-ci
+          # Explorer: needs a terminal; never writes escape sequences to
+          # redirected output.
+          expect 1 $B explore . </dev/null
+          test -z "$($B explore . </dev/null 2>/dev/null)"
+          $B explore . </dev/null 2>&1 | grep -q 'needs an interactive terminal'
+          for args in "scan . --no-progress" "scan . --json --no-progress" "files . --min-size 0"; do
+            n=$($B $args </dev/null 2>/dev/null | LC_ALL=C grep -c $'\x1b' || true)
+            echo "$args -> $n escape bytes"; test "$n" -eq 0
+          done
 
   linux:
     name: Linux (portable modules)
@@ -99,10 +114,12 @@ jobs:
       - name: Miri
         # Pure code with the most index arithmetic and byte parsing: the
         # storage arena, getattrlistbulk buffer parsing (on synthetic buffers),
-        # units/quoting, glob matching, error classification.
+        # units/quoting, glob matching, error classification, and the
+        # explorer's listing, path resolution and width-aware text fitting.
         run: >
           cargo +nightly miri test --lib --
           storage:: platform::attrbuf:: report::units:: scanner::exclude:: platform::tests::
+          tui::listing:: tui::locate:: tui::text:: tui::state::
 
   asan:
     name: AddressSanitizer (macOS, platform + scanner)
