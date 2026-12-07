@@ -20,12 +20,16 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 crossbeam-channel = "0.5"
-ctrlc = { version = "3", features = ["termination"] }
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+
+# Signal handling is wired only by the macOS binary (`main.rs`); other
+# platforms print an "unsupported" message and never install a handler.
+[target.'cfg(target_os = "macos")'.dependencies]
+ctrlc = { version = "3", features = ["termination"] }
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }

@@ -256,11 +256,44 @@ impl fmt::Display for FsError {
 
 impl std::error::Error for FsError {}
 
-/// Lower-case `strerror` text without Rust's `" (os error N)"` suffix, the
-/// same wording Go uses (`"no such file or directory"`).
+/// Wording of the errors sweep reports, fixed by sweep rather than taken from
+/// the host's `strerror`: the Go prototype's darwin texts, which are part of
+/// the documented output (`issues[].message`). Keyed by the `libc` constant,
+/// so each platform maps its own numbers to the same words.
+const ERRNO_TEXT: &[(i32, &str)] = &[
+    (libc::EPERM, "operation not permitted"),
+    (libc::ENOENT, "no such file or directory"),
+    (libc::EINTR, "interrupted system call"),
+    (libc::EIO, "input/output error"),
+    (libc::ENXIO, "device not configured"),
+    (libc::EBADF, "bad file descriptor"),
+    (libc::EDEADLK, "resource deadlock avoided"),
+    (libc::ENOMEM, "cannot allocate memory"),
+    (libc::EACCES, "permission denied"),
+    (libc::EBUSY, "resource busy"),
+    (libc::ENOTDIR, "not a directory"),
+    (libc::EISDIR, "is a directory"),
+    (libc::EINVAL, "invalid argument"),
+    (libc::EAGAIN, "resource temporarily unavailable"),
+    (libc::ENOTSUP, "operation not supported"),
+    (libc::ETIMEDOUT, "operation timed out"),
+    (libc::ELOOP, "too many levels of symbolic links"),
+    (libc::ENAMETOOLONG, "file name too long"),
+    (libc::ESTALE, "stale NFS file handle"),
+    (libc::EOVERFLOW, "value too large to be stored in data type"),
+];
+
+/// Lower-case error text without Rust's `" (os error N)"` suffix, the same
+/// wording Go uses (`"no such file or directory"`). Errors sweep reports
+/// come from a fixed table; anything else falls back to the host's text.
 pub fn strerror(errno: i32) -> String {
+    if let Some((_, t)) = ERRNO_TEXT.iter().find(|(n, _)| *n == errno) {
+        return (*t).to_owned();
+    }
     let s = std::io::Error::from_raw_os_error(errno).to_string();
-    let s = match s.rfind(" (os error ") {
+    // Cut at the *first* marker: some environments (Miri) already include it
+    // in the base message.
+    let s = match s.find(" (os error ") {
         Some(i) => &s[..i],
         None => &s[..],
     };
@@ -444,6 +477,23 @@ mod tests {
                 .message()
                 .starts_with("verify: directory changed")
         );
+        assert_eq!(
+            FsError::os(SysOp::Getattrlistbulk, libc::ENOTSUP).message(),
+            "getattrlistbulk: operation not supported"
+        );
+    }
+
+    /// The table, not the host, defines the wording of reported errors, and
+    /// the fallback for other errnos never leaks Rust's `(os error N)`.
+    #[test]
+    fn errno_text_is_stable_and_clean() {
+        for (n, t) in ERRNO_TEXT {
+            assert_eq!(strerror(*n), *t);
+        }
+        let other = strerror(libc::E2BIG);
+        assert!(!other.is_empty());
+        assert!(!other.contains("(os error"), "{other}");
+        assert!(other.starts_with(|c: char| !c.is_uppercase()), "{other}");
     }
 
     #[test]

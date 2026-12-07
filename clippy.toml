@@ -51,7 +51,8 @@ disallowed-methods = [
   { path = "libc::mkdir", reason = "sweep is read-only" },
   { path = "libc::write", reason = "sweep is read-only" },
   { path = "libc::truncate", reason = "sweep is read-only" },
-  { path = "libc::setattrlist", reason = "sweep is read-only" },
+  # macOS-only symbol: unresolvable (and irrelevant) when linting on Linux.
+  { path = "libc::setattrlist", reason = "sweep is read-only", allow-invalid = true },
   { path = "libc::setxattr", reason = "sweep is read-only" },
 ]
 # Tests build fixtures with these calls; the guard applies to library and binary code.
