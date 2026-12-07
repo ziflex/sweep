@@ -47,7 +47,11 @@ impl Lcg {
 fn file_meta(rng: &mut Lcg, ino: &mut u64) -> Meta {
     *ino += 1;
     // Every 50th file is a second link to the previous allocation.
-    let id = if ino.is_multiple_of(50) { *ino - 1 } else { *ino };
+    let id = if ino.is_multiple_of(50) {
+        *ino - 1
+    } else {
+        *ino
+    };
     let size = rng.next() % 50_000_000;
     Meta {
         kind: Kind::File,
@@ -95,7 +99,9 @@ fn tree(files: usize) -> Arc<ScanResult> {
     let mut rng = Lcg(7);
     let mut ino = 1;
     let mut b = ScanBuilder::new();
-    let root = b.add_tree(b"/r", &dir_meta(&mut ino), State::Scanned).unwrap();
+    let root = b
+        .add_tree(b"/r", &dir_meta(&mut ino), State::Scanned)
+        .unwrap();
     let mut level = vec![root];
     for d in 0..=DEPTH {
         let mut next = Vec::new();
@@ -136,7 +142,9 @@ fn wide(n: usize) -> Arc<ScanResult> {
     let mut rng = Lcg(11);
     let mut ino = 1;
     let mut b = ScanBuilder::new();
-    let root = b.add_tree(b"/r", &dir_meta(&mut ino), State::Scanned).unwrap();
+    let root = b
+        .add_tree(b"/r", &dir_meta(&mut ino), State::Scanned)
+        .unwrap();
     let wide_meta = dir_meta(&mut ino);
     let first = b
         .add_children(
@@ -324,7 +332,11 @@ fn wide_dir(c: &mut Criterion) {
                 query: String::new(),
             };
             g.bench_function(format!("listing_{key_:?}_{m:?}").to_lowercase(), |bch| {
-                bch.iter_batched(|| k.clone(), |k| Listing::build(&res, k), BatchSize::SmallInput)
+                bch.iter_batched(
+                    || k.clone(),
+                    |k| Listing::build(&res, k),
+                    BatchSize::SmallInput,
+                )
             });
         }
     }
