@@ -1,0 +1,6 @@
+# Pinned stable toolchain. CI and local builds use exactly this version; bump it
+# deliberately (and fix new lints) in a dedicated change.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

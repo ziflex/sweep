@@ -1,0 +1,64 @@
+[package]
+name = "sweep"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Read-only storage analysis for developer machines (macOS first)"
+license = "MIT"
+repository = "https://github.com/ziflex/sweep"
+readme = "README.md"
+publish = false
+default-run = "sweep"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sweep"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+crossbeam-channel = "0.5"
+ctrlc = { version = "3", features = ["termination"] }
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+tempfile = "3"
+
+[[bench]]
+name = "engine"
+harness = false
+
+[[bench]]
+name = "finalize"
+harness = false
+
+[[bench]]
+name = "darwin_scan"
+harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.bench]
+debug = "line-tables-only"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "allow"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+disallowed_methods = "deny"
+dbg_macro = "deny"
+todo = "deny"

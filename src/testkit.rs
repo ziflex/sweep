@@ -1,0 +1,721 @@
+//! In-memory [`Provider`] with fault injection, used by tests and benchmarks.
+//!
+//! Supports hard links, symbolic links, directory aliases (two names for one
+//! directory identity, like APFS firmlinks or HFS+ directory hard links),
+//! extra devices (mount points), case-insensitive lookup, per-path errors,
+//! entries that vanish between listing and `lstat`, mid-listing failures,
+//! runtime mutation (rename, replace with symlink) and **gates**: a gated
+//! directory blocks inside `open_dir` until the test releases it, which lets
+//! tests reproduce races deterministically, without sleeps.
+//!
+//! Listing order is deliberately not sorted, so the scanner's own ordering is
+//! what tests observe.
+
+use crate::platform::{
+    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, SysOp,
+};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Timestamp given to every MemFs entry: 2024-01-02T03:04:05Z.
+pub const MEMFS_TIME_NS: i64 = 1_704_164_645 * 1_000_000_000;
+
+#[derive(Debug, Clone)]
+struct MNode {
+    meta: Meta,
+    children: BTreeMap<Vec<u8>, usize>,
+    target: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct Faults {
+    open: HashMap<Vec<u8>, i32>,
+    lstat: HashMap<Vec<u8>, i32>,
+    /// Entry is listed but `lstat` reports ENOENT (vanished in between).
+    vanish: HashMap<Vec<u8>, ()>,
+    /// Listing fails with errno after this many entries.
+    fail_after: HashMap<Vec<u8>, (usize, i32)>,
+}
+
+#[derive(Debug)]
+struct Gate {
+    entered: Sender<()>,
+    release: Receiver<()>,
+}
+
+/// Handle returned by [`MemFs::gate`].
+#[derive(Debug)]
+pub struct GateHandle {
+    /// Receives one message each time a reader reaches the gate.
+    pub entered: Receiver<()>,
+    release: Option<Sender<()>>,
+}
+
+impl GateHandle {
+    /// Lets every current and future reader through.
+    pub fn release(&mut self) {
+        self.release.take();
+    }
+}
+
+/// Counters observed by tests.
+#[derive(Debug, Default)]
+pub struct MemStats {
+    pub opens: AtomicUsize,
+    pub open_now: AtomicUsize,
+    pub open_max: AtomicUsize,
+}
+
+/// The in-memory filesystem.
+#[derive(Debug)]
+pub struct MemFs {
+    nodes: Mutex<Vec<MNode>>,
+    faults: Mutex<Faults>,
+    gates: Mutex<HashMap<Vec<u8>, Gate>>,
+    case_insensitive: bool,
+    normalization_insensitive: bool,
+    next_ino: AtomicUsize,
+    opened: Mutex<Vec<Vec<u8>>>,
+    pub stats: Arc<MemStats>,
+}
+
+impl Default for MemFs {
+    fn default() -> Self {
+        MemFs::new()
+    }
+}
+
+fn split(path: &[u8]) -> Vec<&[u8]> {
+    path.split(|&b| b == b'/')
+        .filter(|c| !c.is_empty() && *c != b".")
+        .collect()
+}
+
+fn bytes(p: &Path) -> &[u8] {
+    p.as_os_str().as_bytes()
+}
+
+fn err(sys: SysOp, errno: i32) -> FsError {
+    FsError::os(sys, errno)
+}
+
+impl MemFs {
+    /// An empty filesystem: `/` on device 1.
+    pub fn new() -> MemFs {
+        let root = MNode {
+            meta: dir_meta(1, 1),
+            children: BTreeMap::new(),
+            target: Vec::new(),
+        };
+        MemFs {
+            nodes: Mutex::new(vec![root]),
+            faults: Mutex::default(),
+            gates: Mutex::default(),
+            case_insensitive: false,
+            normalization_insensitive: false,
+            next_ino: AtomicUsize::new(2),
+            opened: Mutex::default(),
+            stats: Arc::default(),
+        }
+    }
+
+    /// Name lookup ignores ASCII case (like default APFS).
+    pub fn case_insensitive(mut self) -> MemFs {
+        self.case_insensitive = true;
+        self
+    }
+
+    /// Name lookup treats the decomposed `e` + U+0301 and the precomposed
+    /// `é` as equal: a minimal stand-in for APFS normalisation-insensitivity.
+    pub fn normalization_insensitive(mut self) -> MemFs {
+        self.normalization_insensitive = true;
+        self
+    }
+
+    /// Paths opened by `open_dir`, in order.
+    pub fn opened(&self) -> Vec<Vec<u8>> {
+        self.opened.lock().unwrap().clone()
+    }
+
+    fn fold(&self, name: &[u8]) -> Vec<u8> {
+        let mut v = name.to_vec();
+        if self.normalization_insensitive {
+            let mut out = Vec::with_capacity(v.len());
+            let mut i = 0;
+            while i < v.len() {
+                if v[i..].starts_with(b"e\xcc\x81") {
+                    out.extend_from_slice("\u{e9}".as_bytes());
+                    i += 3;
+                } else {
+                    out.push(v[i]);
+                    i += 1;
+                }
+            }
+            v = out;
+        }
+        if self.case_insensitive {
+            v.make_ascii_lowercase();
+        }
+        v
+    }
+
+    fn nodes(&self) -> MutexGuard<'_, Vec<MNode>> {
+        self.nodes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lookup(&self, nodes: &[MNode], dir: usize, name: &[u8]) -> Option<usize> {
+        let d = &nodes[dir];
+        if let Some(&i) = d.children.get(name) {
+            return Some(i);
+        }
+        if self.case_insensitive || self.normalization_insensitive {
+            let want = self.fold(name);
+            return d
+                .children
+                .iter()
+                .find(|(k, _)| self.fold(k) == want)
+                .map(|(_, &v)| v);
+        }
+        None
+    }
+
+    /// Walks `path`. `follow_intermediate`: follow symlinks in non-final
+    /// components (realpath-like); otherwise any symlink fails with ELOOP.
+    /// Returns (node, parent node, canonical path bytes).
+    fn walk(
+        &self,
+        nodes: &[MNode],
+        path: &[u8],
+        follow_intermediate: bool,
+        sys: SysOp,
+    ) -> Result<(usize, Vec<u8>), FsError> {
+        self.walk_ex(nodes, path, follow_intermediate, false, sys)
+    }
+
+    fn walk_ex(
+        &self,
+        nodes: &[MNode],
+        path: &[u8],
+        follow_intermediate: bool,
+        follow_last: bool,
+        sys: SysOp,
+    ) -> Result<(usize, Vec<u8>), FsError> {
+        let mut stack: Vec<(usize, Vec<u8>)> = vec![(0, b"/".to_vec())];
+        let mut comps: Vec<Vec<u8>> = split(path).into_iter().map(|c| c.to_vec()).collect();
+        comps.reverse();
+        let mut hops = 0;
+        while let Some(c) = comps.pop() {
+            let (cur, cur_path) = stack.last().cloned().unwrap_or((0, b"/".to_vec()));
+            if c == b".." {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                continue;
+            }
+            if nodes[cur].meta.kind != Kind::Dir {
+                return Err(err(sys, libc::ENOTDIR));
+            }
+            let Some(next) = self.lookup(nodes, cur, &c) else {
+                return Err(err(sys, libc::ENOENT));
+            };
+            let is_last = comps.is_empty();
+            if nodes[next].meta.kind == Kind::Symlink && (!is_last || follow_last) {
+                if !follow_intermediate {
+                    return Err(err(sys, libc::ELOOP));
+                }
+                hops += 1;
+                if hops > 32 {
+                    return Err(err(sys, libc::ELOOP));
+                }
+                let target = nodes[next].target.clone();
+                if target.starts_with(b"/") {
+                    stack.truncate(1);
+                }
+                let mut tc: Vec<Vec<u8>> = split(&target).into_iter().map(|c| c.to_vec()).collect();
+                tc.reverse();
+                comps.extend(tc);
+                continue;
+            }
+            let mut p = cur_path.clone();
+            if p.last() != Some(&b'/') {
+                p.push(b'/');
+            }
+            p.extend_from_slice(&c);
+            stack.push((next, p));
+        }
+        let (n, p) = stack.pop().unwrap_or((0, b"/".to_vec()));
+        Ok((n, p))
+    }
+
+    fn parent_and_name<'p>(&self, nodes: &[MNode], path: &'p [u8]) -> (usize, &'p [u8]) {
+        let comps = split(path);
+        let (name, parents) = comps.split_last().expect("path must not be /");
+        let mut cur = 0;
+        for c in parents {
+            cur = self
+                .lookup(nodes, cur, c)
+                .unwrap_or_else(|| panic!("missing parent {}", String::from_utf8_lossy(c)));
+        }
+        (cur, name)
+    }
+
+    fn insert(&self, path: &str, meta: Meta, target: &[u8]) -> u64 {
+        self.insert_raw(path.as_bytes(), meta, target)
+    }
+
+    fn insert_raw(&self, path: &[u8], mut meta: Meta, target: &[u8]) -> u64 {
+        let mut nodes = self.nodes();
+        let (parent, name) = self.parent_and_name(&nodes, path);
+        meta.dev = if meta.dev == 0 {
+            nodes[parent].meta.dev
+        } else {
+            meta.dev
+        };
+        meta.ino = self.next_ino.fetch_add(1, Ordering::Relaxed) as u64;
+        let ino = meta.ino;
+        let idx = nodes.len();
+        nodes.push(MNode {
+            meta,
+            children: BTreeMap::new(),
+            target: target.to_vec(),
+        });
+        nodes[parent].children.insert(name.to_vec(), idx);
+        ino
+    }
+
+    /// Creates every missing directory of `path`.
+    pub fn mkdir_all(&self, path: &str) -> &MemFs {
+        let mut built = String::new();
+        for c in path.split('/').filter(|c| !c.is_empty()) {
+            built.push('/');
+            built.push_str(c);
+            let exists = {
+                let nodes = self.nodes();
+                self.walk(&nodes, built.as_bytes(), false, SysOp::Lstat)
+                    .is_ok()
+            };
+            if !exists {
+                self.insert(&built, dir_meta(0, 0), b"");
+            }
+        }
+        self
+    }
+
+    /// Creates a regular file (and its parent directories).
+    pub fn file(&self, path: &str, logical: u64, allocated: u64) -> &MemFs {
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.mkdir_all(parent);
+        }
+        let m = Meta {
+            kind: Kind::File,
+            mode: 0o644,
+            nlink: 1,
+            size: logical,
+            allocated,
+            ..times()
+        };
+        self.insert(path, m, b"");
+        self
+    }
+
+    /// Creates a regular file whose name may be any bytes (parent must exist).
+    pub fn file_raw(&self, path: &[u8], logical: u64, allocated: u64) -> &MemFs {
+        let m = Meta {
+            kind: Kind::File,
+            mode: 0o644,
+            nlink: 1,
+            size: logical,
+            allocated,
+            ..times()
+        };
+        self.insert_raw(path, m, b"");
+        self
+    }
+
+    /// Creates a FIFO-like "other" entry.
+    pub fn other(&self, path: &str) -> &MemFs {
+        let m = Meta {
+            kind: Kind::Other,
+            mode: 0o644,
+            nlink: 1,
+            ..times()
+        };
+        self.insert(path, m, b"");
+        self
+    }
+
+    /// Creates a symbolic link (size = target length, 0 allocated).
+    pub fn symlink(&self, path: &str, target: &str) -> &MemFs {
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.mkdir_all(parent);
+        }
+        let m = Meta {
+            kind: Kind::Symlink,
+            mode: 0o755,
+            nlink: 1,
+            size: target.len() as u64,
+            ..times()
+        };
+        self.insert(path, m, target.as_bytes());
+        self
+    }
+
+    /// Adds another name for an existing entry. For files this is a hard
+    /// link (link counts updated); for directories an alias of the same
+    /// identity (firmlink-like).
+    pub fn link(&self, existing: &str, new: &str) -> &MemFs {
+        if let Some((parent, _)) = new.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.mkdir_all(parent);
+        }
+        let mut nodes = self.nodes();
+        let (idx, _) = self
+            .walk(&nodes, existing.as_bytes(), false, SysOp::Lstat)
+            .expect("link source");
+        let (parent, name) = self.parent_and_name(&nodes, new.as_bytes());
+        nodes[parent].children.insert(name.to_vec(), idx);
+        if nodes[idx].meta.kind != Kind::Dir {
+            nodes[idx].meta.nlink += 1;
+        }
+        drop(nodes);
+        self
+    }
+
+    /// Sets the link count of an entry as reported (without adding names).
+    pub fn set_nlink(&self, path: &str, nlink: u32) -> &MemFs {
+        let mut nodes = self.nodes();
+        let (idx, _) = self
+            .walk(&nodes, path.as_bytes(), false, SysOp::Lstat)
+            .expect("path");
+        nodes[idx].meta.nlink = nlink;
+        drop(nodes);
+        self
+    }
+
+    /// Creates a directory on another device (a mount point).
+    pub fn mount(&self, path: &str, dev: u64) -> &MemFs {
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.mkdir_all(parent);
+        }
+        self.insert(path, dir_meta(dev, 0), b"");
+        self
+    }
+
+    /// Opening the directory fails with `errno`.
+    pub fn fail_open(&self, path: &str, errno: i32) -> &MemFs {
+        self.faults
+            .lock()
+            .unwrap()
+            .open
+            .insert(path.as_bytes().to_vec(), errno);
+        self
+    }
+
+    /// `lstat` of the entry fails with `errno` (both as a listing entry and
+    /// through [`Provider::lstat`] / root resolution).
+    pub fn fail_lstat(&self, path: &str, errno: i32) -> &MemFs {
+        self.faults
+            .lock()
+            .unwrap()
+            .lstat
+            .insert(path.as_bytes().to_vec(), errno);
+        self
+    }
+
+    /// The entry is listed by its directory but has vanished by `lstat` time.
+    pub fn vanish_on_lstat(&self, path: &str) -> &MemFs {
+        self.faults
+            .lock()
+            .unwrap()
+            .vanish
+            .insert(path.as_bytes().to_vec(), ());
+        self
+    }
+
+    /// Listing the directory fails with `errno` after `n` entries.
+    pub fn fail_listing_after(&self, path: &str, n: usize, errno: i32) -> &MemFs {
+        self.faults
+            .lock()
+            .unwrap()
+            .fail_after
+            .insert(path.as_bytes().to_vec(), (n, errno));
+        self
+    }
+
+    /// Blocks `open_dir(path)` until the returned handle is released or
+    /// dropped. `entered` fires each time a reader arrives.
+    pub fn gate(&self, path: &str) -> GateHandle {
+        let (etx, erx) = bounded(1024);
+        let (rtx, rrx) = bounded::<()>(0);
+        self.gates.lock().unwrap().insert(
+            path.as_bytes().to_vec(),
+            Gate {
+                entered: etx,
+                release: rrx,
+            },
+        );
+        GateHandle {
+            entered: erx,
+            release: Some(rtx),
+        }
+    }
+
+    /// Moves an entry (runtime mutation).
+    pub fn rename(&self, from: &str, to: &str) {
+        let mut nodes = self.nodes();
+        let (fp, fname) = self.parent_and_name(&nodes, from.as_bytes());
+        let idx = nodes[fp].children.remove(fname).expect("rename source");
+        let (tp, tname) = self.parent_and_name(&nodes, to.as_bytes());
+        nodes[tp].children.insert(tname.to_vec(), idx);
+    }
+
+    /// Replaces an entry with a symbolic link (runtime mutation).
+    pub fn replace_with_symlink(&self, path: &str, target: &str) {
+        {
+            let mut nodes = self.nodes();
+            let (p, name) = self.parent_and_name(&nodes, path.as_bytes());
+            nodes[p].children.remove(name);
+        }
+        self.symlink(path, target);
+    }
+
+    /// Replaces a directory with a new, empty directory (new identity).
+    pub fn replace_dir(&self, path: &str) {
+        {
+            let mut nodes = self.nodes();
+            let (p, name) = self.parent_and_name(&nodes, path.as_bytes());
+            nodes[p].children.remove(name);
+        }
+        self.insert(path, dir_meta(0, 0), b"");
+    }
+
+    /// Removes an entry (runtime mutation).
+    pub fn remove(&self, path: &str) {
+        let mut nodes = self.nodes();
+        let (p, name) = self.parent_and_name(&nodes, path.as_bytes());
+        nodes[p].children.remove(name);
+    }
+
+    /// Identity of `path` (panics if missing).
+    pub fn id(&self, path: &str) -> FileId {
+        self.lstat(Path::new(path)).expect("id").id()
+    }
+
+    fn lstat_fault(&self, path: &[u8]) -> Option<FsError> {
+        let f = self.faults.lock().unwrap();
+        if f.vanish.contains_key(path) {
+            return Some(err(SysOp::Lstat, libc::ENOENT));
+        }
+        f.lstat.get(path).map(|&e| err(SysOp::Lstat, e))
+    }
+}
+
+fn times() -> Meta {
+    Meta {
+        mtime: MEMFS_TIME_NS,
+        atime: MEMFS_TIME_NS,
+        ctime: MEMFS_TIME_NS,
+        btime: MEMFS_TIME_NS,
+        ..Meta::default()
+    }
+}
+
+fn dir_meta(dev: u64, ino: u64) -> Meta {
+    Meta {
+        kind: Kind::Dir,
+        mode: 0o755,
+        dev,
+        ino,
+        nlink: 2,
+        ..times()
+    }
+}
+
+/// Deterministic, unsorted order: by a hash of the name.
+fn scramble(name: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+/// An open MemFs directory: a snapshot taken at open time.
+#[derive(Debug)]
+pub struct MemDir {
+    entries: Vec<(Vec<u8>, Result<Meta, FsError>, Kind)>,
+    pos: usize,
+    fail_after: Option<(usize, i32)>,
+    stats: Arc<MemStats>,
+}
+
+impl Drop for MemDir {
+    fn drop(&mut self) {
+        self.stats.open_now.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl DirReader for MemDir {
+    fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError> {
+        let mut n = 0;
+        while self.pos < self.entries.len() && n < max {
+            if let Some((after, errno)) = self.fail_after
+                && self.pos >= after
+            {
+                return Err(err(SysOp::Readdir, errno));
+            }
+            let (name, meta, kind) = &self.entries[self.pos];
+            match meta {
+                Ok(m) => out.push(name, *m, None),
+                Err(e) => out.push(
+                    name,
+                    Meta {
+                        kind: *kind,
+                        ..Meta::default()
+                    },
+                    Some(*e),
+                ),
+            }
+            self.pos += 1;
+            n += 1;
+        }
+        Ok(self.pos < self.entries.len())
+    }
+}
+
+impl Provider for MemFs {
+    type Dir = MemDir;
+
+    fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
+        let raw = bytes(path);
+        let mut comps = split(raw);
+        // Trailing "." / ".." are resolved as part of the parent.
+        let last_is_name = comps.last().is_some_and(|c| *c != b"..");
+        let nodes = self.nodes();
+        let (parent_path, name) = if last_is_name {
+            let name = comps.pop().map(|c| c.to_vec());
+            (comps.join(&b'/'), name)
+        } else {
+            (comps.join(&b'/'), None)
+        };
+        let (pidx, mut canon) = self.walk_ex(&nodes, &parent_path, true, true, SysOp::Realpath)?;
+        let idx = match &name {
+            None => pidx,
+            Some(n) => {
+                if nodes[pidx].meta.kind != Kind::Dir {
+                    return Err(err(SysOp::Lstat, libc::ENOTDIR));
+                }
+                let i = self
+                    .lookup(&nodes, pidx, n)
+                    .ok_or_else(|| err(SysOp::Lstat, libc::ENOENT))?;
+                if canon.last() != Some(&b'/') {
+                    canon.push(b'/');
+                }
+                canon.extend_from_slice(n);
+                i
+            }
+        };
+        drop(nodes);
+        if let Some(e) = self.lstat_fault(&canon) {
+            return Err(e);
+        }
+        let meta = self.nodes()[idx].meta;
+        Ok(Resolved {
+            path: PathBuf::from(OsString::from_vec(canon)),
+            meta,
+        })
+    }
+
+    fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
+        if let Some(e) = self.lstat_fault(bytes(path)) {
+            return Err(e);
+        }
+        let nodes = self.nodes();
+        let (idx, _) = self.walk(&nodes, bytes(path), true, SysOp::Lstat)?;
+        Ok(nodes[idx].meta)
+    }
+
+    fn open_dir(&self, path: &Path, expect: FileId) -> Result<MemDir, FsError> {
+        let raw = bytes(path).to_vec();
+        let gate = {
+            let g = self.gates.lock().unwrap();
+            g.get(&raw).map(|g| (g.entered.clone(), g.release.clone()))
+        };
+        if let Some((entered, release)) = gate {
+            let _ = entered.try_send(());
+            // Blocks until the handle is released (sender dropped).
+            let _ = release.recv();
+        }
+        if let Some(&e) = self.faults.lock().unwrap().open.get(&raw) {
+            return Err(err(SysOp::Open, e));
+        }
+        let nodes = self.nodes();
+        let (idx, _) = self.walk(&nodes, &raw, false, SysOp::Open).map_err(|e| {
+            if e.errno == libc::ELOOP || e.errno == libc::ENOTDIR {
+                FsError {
+                    class: ErrClass::Changed,
+                    ..e
+                }
+            } else {
+                e
+            }
+        })?;
+        let node = &nodes[idx];
+        if node.meta.kind == Kind::Symlink {
+            return Err(FsError {
+                sys: SysOp::Open,
+                class: ErrClass::Changed,
+                errno: libc::ELOOP,
+            });
+        }
+        if node.meta.kind != Kind::Dir {
+            return Err(FsError {
+                sys: SysOp::Open,
+                class: ErrClass::Changed,
+                errno: libc::ENOTDIR,
+            });
+        }
+        if node.meta.id() != expect {
+            return Err(FsError::identity_changed());
+        }
+        let mut entries = Vec::with_capacity(node.children.len());
+        for (name, &ci) in &node.children {
+            let mut full = raw.clone();
+            if full.last() != Some(&b'/') {
+                full.push(b'/');
+            }
+            full.extend_from_slice(name);
+            let kind = nodes[ci].meta.kind;
+            let meta = match self.lstat_fault(&full) {
+                Some(e) => Err(e),
+                None => Ok(nodes[ci].meta),
+            };
+            entries.push((name.clone(), meta, kind));
+        }
+        entries.sort_by_key(|(n, _, _)| scramble(n));
+        let fail_after = self.faults.lock().unwrap().fail_after.get(&raw).copied();
+        self.stats.opens.fetch_add(1, Ordering::SeqCst);
+        self.opened.lock().unwrap().push(raw.clone());
+        let now = self.stats.open_now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.stats.open_max.fetch_max(now, Ordering::SeqCst);
+        Ok(MemDir {
+            entries,
+            pos: 0,
+            fail_after,
+            stats: self.stats.clone(),
+        })
+    }
+}

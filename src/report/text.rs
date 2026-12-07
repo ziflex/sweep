@@ -1,0 +1,380 @@
+//! Plain-text renderers (layout identical to the Go prototype).
+
+use super::units::{format_bytes, format_ucount, go_duration, round_ns, safe};
+use super::{
+    DiskReport, Entry, FilesReport, Issues, Root, ScanReport, TargetsReport, TextOptions, Totals,
+};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+
+struct T<'a, W: Write> {
+    w: W,
+    home: Option<&'a [u8]>,
+}
+
+impl<W: Write> T<'_, W> {
+    /// Safe and compact for a terminal: control characters escaped, home
+    /// directory abbreviated to `~` at a `/` boundary.
+    fn display(&self, s: &[u8]) -> String {
+        if let Some(h) = self.home.filter(|h| !h.is_empty())
+            && (s == h || (s.starts_with(h) && s.get(h.len()) == Some(&b'/')))
+        {
+            let mut v = b"~".to_vec();
+            v.extend_from_slice(&s[h.len()..]);
+            return safe(&v);
+        }
+        safe(s)
+    }
+}
+
+fn size_cell(n: u64, lower_bound: bool) -> String {
+    let s = format_bytes(n);
+    if lower_bound { format!("≥ {s}") } else { s }
+}
+
+fn state_tag(state: &str) -> String {
+    match state {
+        "scanned" | "" => String::new(),
+        "unreadable" => "  [unreadable]".into(),
+        "not_scanned" => "  [not scanned]".into(),
+        "excluded" => "  [excluded]".into(),
+        "other_filesystem" => "  [other filesystem]".into(),
+        "already_visited" => "  [already visited]".into(),
+        s => format!("  [{s}]"),
+    }
+}
+
+fn status_line(interrupted: bool, complete: bool) -> &'static str {
+    if interrupted {
+        "INTERRUPTED - partial results"
+    } else if !complete {
+        "INCOMPLETE - some locations could not be read"
+    } else {
+        "complete"
+    }
+}
+
+fn home_bytes(o: &TextOptions) -> Option<&[u8]> {
+    o.home.as_deref().map(|h| h.as_os_str().as_bytes())
+}
+
+/// Renders a scan report for people.
+pub fn write_scan_text<W: Write>(r: &ScanReport, w: W, o: &TextOptions) -> io::Result<()> {
+    let mut t = T {
+        w,
+        home: home_bytes(o),
+    };
+    let tot = &r.totals;
+    let dur = round_ns(r.scan.duration_ms.saturating_mul(1_000_000), 10_000_000);
+    writeln!(
+        t.w,
+        "Scanned {} entries in {} ({})\n",
+        format_ucount(tot.files + tot.dirs + tot.symlinks + tot.others),
+        go_duration(dur),
+        status_line(r.scan.interrupted, r.scan.complete)
+    )?;
+    writeln!(
+        t.w,
+        "{:>11} {:>11} {:>10}  LOCATION",
+        "ALLOCATED", "LOGICAL", "FILES"
+    )?;
+    let mut last_cat = "";
+    for root in &r.roots {
+        if !root.category.is_empty() && root.category != last_cat {
+            writeln!(t.w, "{}", root.category)?;
+            last_cat = &root.category;
+        }
+        write_root(&mut t, root)?;
+    }
+    if !r.not_present.is_empty() {
+        writeln!(
+            t.w,
+            "\n{} default targets not present on this machine (see `sweep targets`).",
+            r.not_present.len()
+        )?;
+    }
+    let lb = tot.lower_bound;
+    writeln!(
+        t.w,
+        "\n{:>11} {:>11} {:>10}  TOTAL (overlapping locations counted once)",
+        size_cell(tot.allocated_bytes, lb),
+        size_cell(tot.logical_bytes, lb),
+        format_ucount(tot.files)
+    )?;
+    if tot.unique_bytes != tot.allocated_bytes {
+        writeln!(
+            t.w,
+            "{:>11} {:>11} {:>10}  of which unique (hard links counted once)",
+            size_cell(tot.unique_bytes, lb),
+            "",
+            ""
+        )?;
+    }
+    write_issues(&mut t, &r.issues, tot)
+}
+
+fn write_root<W: Write>(t: &mut T<'_, W>, root: &Root) -> io::Result<()> {
+    let mut label = t.display(&root.raw_label);
+    if !root.name.is_empty() {
+        label = format!("{}  {label}", root.name);
+    }
+    match root.status {
+        "missing" => {
+            return writeln!(
+                t.w,
+                "{:>11} {:>11} {:>10}  {label}  [missing]",
+                "-", "-", "-"
+            );
+        }
+        "inaccessible" => {
+            return writeln!(
+                t.w,
+                "{:>11} {:>11} {:>10}  {label}  [inaccessible: size unknown]",
+                "?", "?", "?"
+            );
+        }
+        _ => {}
+    }
+    let suffix = match root.status {
+        "covered" => "  [inside another requested location]",
+        "duplicate" => "  [same as an earlier location]",
+        _ => "",
+    };
+    let Some(e) = &root.entry else {
+        // Not resolved before cancellation: size unknown.
+        return writeln!(
+            t.w,
+            "{:>11} {:>11} {:>10}  {label}{}",
+            "?",
+            "?",
+            "?",
+            state_tag(root.status)
+        );
+    };
+    writeln!(
+        t.w,
+        "{:>11} {:>11} {:>10}  {label}{}{suffix}",
+        size_cell(e.allocated_bytes, !e.complete),
+        size_cell(e.logical_bytes, !e.complete),
+        format_ucount(e.files),
+        state_tag(e.state)
+    )?;
+    write_children(t, e, 1)
+}
+
+fn write_children<W: Write>(t: &mut T<'_, W>, e: &Entry, level: usize) -> io::Result<()> {
+    let indent = "  ".repeat(level);
+    for c in &e.children {
+        let files = if c.kind == "dir" {
+            format_ucount(c.files)
+        } else {
+            String::new()
+        };
+        writeln!(
+            t.w,
+            "{:>11} {:>11} {:>10}  {indent}{}{}",
+            size_cell(c.allocated_bytes, !c.complete),
+            size_cell(c.logical_bytes, !c.complete),
+            files,
+            safe(&c.raw_name),
+            state_tag(c.state)
+        )?;
+        write_children(t, c, level + 1)?;
+    }
+    if e.children_omitted > 0 {
+        writeln!(
+            t.w,
+            "{:>11} {:>11} {:>10}  {indent}... {} more (hidden by --top / --min-size)",
+            format_bytes(e.omitted_allocated_bytes),
+            "",
+            "",
+            e.children_omitted
+        )?;
+    }
+    Ok(())
+}
+
+fn class_hint(class: &str) -> &str {
+    match class {
+        "operation_not_permitted" => {
+            "operation not permitted - usually macOS privacy protection; grant Full Disk Access to your terminal to include these"
+        }
+        "permission_denied" => {
+            "permission denied - owned by another user or restricted; sweep never requests elevated privileges"
+        }
+        "vanished" => "path does not exist (or disappeared during the scan)",
+        "changed" => {
+            "changed during the scan (replaced, renamed or turned into a symbolic link); not followed"
+        }
+        "warning" => {
+            "warnings (for example files that disappeared during the scan); these do not affect completeness"
+        }
+        c => c,
+    }
+}
+
+fn write_issues<W: Write>(t: &mut T<'_, W>, is: &Issues, tot: &Totals) -> io::Result<()> {
+    if is.total == 0 {
+        return Ok(());
+    }
+    if tot.not_scanned > 0 {
+        writeln!(
+            t.w,
+            "\nPartial scan: {} directories were not reached. Figures marked ≥ are lower bounds.",
+            format_ucount(tot.not_scanned)
+        )?;
+    } else if tot.unreadable > 0 {
+        writeln!(
+            t.w,
+            "\nIncomplete scan: {} locations could not be read. Figures marked ≥ are lower bounds, not zero.",
+            format_ucount(tot.unreadable)
+        )?;
+    }
+    for (c, n) in &is.by_class {
+        writeln!(t.w, "  {n:>5}  {}", class_hint(c))?;
+    }
+    let mut shown = 0;
+    for it in &is.items {
+        if it.warning || shown >= 5 {
+            continue;
+        }
+        writeln!(t.w, "  e.g. {}: {}", t.display(&it.raw_path), it.message)?;
+        shown += 1;
+    }
+    if is.truncated || is.total > shown {
+        writeln!(t.w, "  (use --json for the full list)")?;
+    }
+    Ok(())
+}
+
+/// Local calendar date of a timestamp (UTC where local time is unavailable).
+fn local_date(ns: i64) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    #[cfg(unix)]
+    if let Some(d) = crate::platform::localtime::local_date(secs) {
+        return d;
+    }
+    super::units::utc_date(secs)
+}
+
+/// Renders a files report.
+pub fn write_files_text<W: Write>(r: &FilesReport, w: W, o: &TextOptions) -> io::Result<()> {
+    let mut t = T {
+        w,
+        home: home_bytes(o),
+    };
+    writeln!(
+        t.w,
+        "{} files of at least {} allocated ({} total), scan {}\n",
+        format_ucount(r.matched.count as u64),
+        format_bytes(r.presentation.min_size_bytes),
+        format_bytes(r.matched.allocated_bytes),
+        status_line(r.scan.interrupted, r.scan.complete)
+    )?;
+    if !r.files.is_empty() {
+        writeln!(
+            t.w,
+            "{:>11} {:>11}  {:<10}  PATH",
+            "ALLOCATED", "LOGICAL", "MODIFIED"
+        )?;
+    }
+    for f in &r.files {
+        let modified = if f.modified_at.is_some() {
+            local_date(f.mtime_ns)
+        } else {
+            "-".into()
+        };
+        let extra = if f.duplicate_link {
+            "  [hard link, bytes counted at another path]"
+        } else {
+            ""
+        };
+        writeln!(
+            t.w,
+            "{:>11} {:>11}  {:<10}  {}{extra}",
+            format_bytes(f.allocated_bytes),
+            format_bytes(f.logical_bytes),
+            modified,
+            t.display(&f.raw_path)
+        )?;
+    }
+    if r.matched.count > r.files.len() {
+        writeln!(
+            t.w,
+            "... {} more (raise --top to see them)",
+            r.matched.count - r.files.len()
+        )?;
+    }
+    let c = |k: &str| r.issues.by_class.get(k).copied().unwrap_or(0) as u64;
+    let unreadable = c("operation_not_permitted") + c("permission_denied") + c("error");
+    let tot = Totals {
+        logical_bytes: 0,
+        allocated_bytes: 0,
+        unique_bytes: 0,
+        files: 0,
+        dirs: 0,
+        symlinks: 0,
+        others: 0,
+        unreadable,
+        not_scanned: 0,
+        skipped: 0,
+        warnings: 0,
+        errors: 0,
+        lower_bound: false,
+    };
+    write_issues(&mut t, &r.issues, &tot)
+}
+
+/// Renders a targets report.
+pub fn write_targets_text<W: Write>(r: &TargetsReport, w: W, o: &TextOptions) -> io::Result<()> {
+    let mut t = T {
+        w,
+        home: home_bytes(o),
+    };
+    let mut last = "";
+    for x in &r.targets {
+        if x.category != last {
+            writeln!(t.w, "{}", x.category)?;
+            last = x.category;
+        }
+        let path = t.display(x.path.as_bytes());
+        writeln!(
+            t.w,
+            "  {:<36} {:<12} {:<8} {path}",
+            x.id, x.status, x.source
+        )?;
+    }
+    writeln!(
+        t.w,
+        "\n'inaccessible' means macOS refused to answer (for example privacy protection): the location may exist."
+    )
+}
+
+/// Renders a disk report.
+pub fn write_disk_text<W: Write>(r: &DiskReport, w: W, o: &TextOptions) -> io::Result<()> {
+    let mut t = T {
+        w,
+        home: home_bytes(o),
+    };
+    writeln!(
+        t.w,
+        "{:>11} {:>11} {:>11} {:>5}  {:<8} MOUNTED ON",
+        "SIZE", "USED", "AVAILABLE", "USE%", "TYPE"
+    )?;
+    for v in &r.volumes {
+        let mp = t.display(v.mount_point.as_bytes());
+        writeln!(
+            t.w,
+            "{:>11} {:>11} {:>11} {:>4.0}%  {:<8} {mp}",
+            format_bytes(v.total_bytes),
+            format_bytes(v.used_bytes),
+            format_bytes(v.available_bytes),
+            v.used_percent.0,
+            v.fs_type
+        )?;
+    }
+    for n in &r.notes {
+        write!(t.w, "\n{n}")?;
+    }
+    writeln!(t.w)
+}

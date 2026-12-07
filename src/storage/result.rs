@@ -1,0 +1,540 @@
+//! The finalized, immutable scan result and the aggregation pass.
+
+use super::builder::{
+    F_COUNTED, F_HAS_META, F_MOUNT_POINT, NONE, NodeRecord, ScanBuilder, name_of, path_bytes_of,
+    path_of,
+};
+use super::{Issue, NodeId, RootRecord, RootStatus, State, Stats};
+use crate::platform::{FileId, Kind};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+/// Scan-level facts recorded alongside the tree.
+#[derive(Debug, Clone)]
+pub struct ScanInfo {
+    pub started: SystemTime,
+    pub duration: Duration,
+    /// The scan was cancelled while work was outstanding; data is partial.
+    pub interrupted: bool,
+    pub workers: usize,
+    pub cross_devices: bool,
+    /// Exclusion patterns as given.
+    pub exclude: Vec<String>,
+    /// Time spent in [`ScanBuilder::finish`] (aggregation), filled by finish.
+    pub finalize: Duration,
+}
+
+impl Default for ScanInfo {
+    fn default() -> Self {
+        ScanInfo {
+            started: SystemTime::UNIX_EPOCH,
+            duration: Duration::ZERO,
+            interrupted: false,
+            workers: 0,
+            cross_devices: false,
+            exclude: Vec::new(),
+            finalize: Duration::ZERO,
+        }
+    }
+}
+
+/// Heap bytes held by a result, by component (capacity, not length).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    pub nodes: usize,
+    pub names: usize,
+    pub dir_stats: usize,
+    pub issues: usize,
+    pub other: usize,
+}
+
+impl MemoryUsage {
+    pub fn total(&self) -> usize {
+        self.nodes + self.names + self.dir_stats + self.issues + self.other
+    }
+}
+
+/// The outcome of one scan. Immutable: every method takes `&self`, so a
+/// result can be shared between threads (`Send + Sync`) and explored any
+/// number of times without touching the filesystem.
+#[derive(Debug)]
+pub struct ScanResult {
+    nodes: Vec<NodeRecord>,
+    names: Vec<u8>,
+    devs: Vec<u64>,
+    stats: Vec<Stats>,
+    /// Issue owners, sorted; `issues[i]` belongs to `issue_nodes[i]`.
+    issue_nodes: Vec<NodeId>,
+    issues: Vec<Issue>,
+    /// Distinct top-level trees, sorted by path bytewise.
+    trees: Vec<NodeId>,
+    roots: Vec<RootRecord>,
+    totals: Stats,
+    info: ScanInfo,
+}
+
+// Compile-time proof that results can be handed to other threads.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ScanResult>();
+};
+
+impl ScanResult {
+    pub(crate) fn from_builder(
+        b: ScanBuilder,
+        roots: Vec<RootRecord>,
+        mut info: ScanInfo,
+    ) -> ScanResult {
+        let t0 = std::time::Instant::now();
+        let ScanBuilder {
+            mut nodes,
+            mut names,
+            mut devs,
+            mut issues,
+            mut trees,
+            ..
+        } = b;
+        trees.sort_by(|a, b| name_of(&nodes, &names, *a).cmp(name_of(&nodes, &names, *b)));
+        issues.sort_by_key(|(id, _)| *id);
+
+        // 1. Preorder over trees sorted by path and children sorted by name:
+        //    the order every observable result is defined in.
+        let mut order: Vec<u32> = Vec::with_capacity(nodes.len());
+        let mut stack: Vec<u32> = Vec::new();
+        for t in trees.iter().rev() {
+            stack.push(t.0);
+        }
+        while let Some(n) = stack.pop() {
+            order.push(n);
+            let r = &nodes[n as usize];
+            if r.child_count > 0 {
+                for c in (r.first_child..r.first_child + r.child_count).rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        drop(stack);
+
+        // 2. Unique attribution by identity, independent of the observed link
+        //    count (which can change during the walk). The first sighting in
+        //    preorder owns the bytes. Birth time is part of the key so that an
+        //    inode number reused during the scan is not merged with a different
+        //    file (hard links share their birth time).
+        let mut ids: Vec<(u16, u64, i64, u32)> = Vec::new();
+        for (pos, &n) in order.iter().enumerate() {
+            let r = &mut nodes[n as usize];
+            r.flags &= !F_COUNTED;
+            let st = r.state();
+            if st.skipped() {
+                continue;
+            }
+            if r.kind() == Kind::Dir || r.flags & F_HAS_META == 0 {
+                r.flags |= F_COUNTED;
+                continue;
+            }
+            ids.push((r.dev, r.ino, r.btime, pos as u32));
+        }
+        ids.sort_unstable();
+        let mut prev: Option<(u16, u64, i64)> = None;
+        for &(dev, ino, bt, pos) in &ids {
+            let key = (dev, ino, bt);
+            if prev != Some(key) {
+                nodes[order[pos as usize] as usize].flags |= F_COUNTED;
+                prev = Some(key);
+            }
+        }
+        drop(ids);
+
+        // 3. Issue counters per node.
+        let mut issue_counts: HashMap<u32, (u64, u64)> = HashMap::new();
+        for (id, is) in &issues {
+            let e = issue_counts.entry(id.0).or_default();
+            if is.warning {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+
+        // 4. Statistics slots for directories (and anything with children).
+        let mut stats: Vec<Stats> = Vec::new();
+        let ndirs = nodes
+            .iter()
+            .filter(|r| r.kind() == Kind::Dir || r.child_count > 0)
+            .count();
+        stats.resize(ndirs, Stats::default());
+        let mut slot = 0u32;
+        for r in nodes.iter_mut() {
+            if r.kind() == Kind::Dir || r.child_count > 0 {
+                r.stats = slot;
+                slot += 1;
+            } else {
+                r.stats = NONE;
+            }
+        }
+
+        // 5. Post-order aggregation: reverse preorder visits children first.
+        for &n in order.iter().rev() {
+            let r = nodes[n as usize];
+            let mut s = self_stats(&r, issue_counts.get(&n).copied().unwrap_or_default());
+            for c in r.first_child..r.first_child.saturating_add(r.child_count) {
+                if r.child_count == 0 {
+                    break;
+                }
+                let cr = &nodes[c as usize];
+                let cs = if cr.stats != NONE {
+                    stats[cr.stats as usize]
+                } else {
+                    self_stats(cr, issue_counts.get(&c).copied().unwrap_or_default())
+                };
+                s.add(&cs);
+                if !cr.state().skipped() {
+                    match cr.kind() {
+                        Kind::File => s.files += 1,
+                        Kind::Dir => s.dirs += 1,
+                        Kind::Symlink => s.symlinks += 1,
+                        _ => s.others += 1,
+                    }
+                }
+            }
+            if r.stats != NONE {
+                stats[r.stats as usize] = s;
+            }
+        }
+        drop(order);
+
+        let mut totals = Stats::default();
+        for t in &trees {
+            let r = &nodes[t.index()];
+            let s = if r.stats != NONE {
+                stats[r.stats as usize]
+            } else {
+                self_stats(r, issue_counts.get(&t.0).copied().unwrap_or_default())
+            };
+            totals.add(&s);
+        }
+
+        nodes.shrink_to_fit();
+        names.shrink_to_fit();
+        devs.shrink_to_fit();
+        let (issue_nodes, issues): (Vec<NodeId>, Vec<Issue>) = issues.into_iter().unzip();
+        info.finalize = t0.elapsed();
+        ScanResult {
+            nodes,
+            names,
+            devs,
+            stats,
+            issue_nodes,
+            issues,
+            trees,
+            roots,
+            totals,
+            info,
+        }
+    }
+
+    /// Number of entries (all trees).
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Requested roots, in request order.
+    pub fn roots(&self) -> &[RootRecord] {
+        &self.roots
+    }
+
+    /// Distinct top-level trees, sorted by path.
+    pub fn trees(&self) -> &[NodeId] {
+        &self.trees
+    }
+
+    /// Sum over [`ScanResult::trees`]; overlapping roots are counted once.
+    pub fn totals(&self) -> &Stats {
+        &self.totals
+    }
+
+    pub fn info(&self) -> &ScanInfo {
+        &self.info
+    }
+
+    /// Replaces the recorded start time and duration (consumes the result;
+    /// used for reproducible golden output).
+    pub fn with_timing(mut self, started: SystemTime, duration: Duration) -> ScanResult {
+        self.info.started = started;
+        self.info.duration = duration;
+        self
+    }
+
+    /// Whether the whole requested scope was examined.
+    pub fn complete(&self) -> bool {
+        !self.info.interrupted
+            && self.totals.complete()
+            && self.roots.iter().all(|r| {
+                !matches!(
+                    r.status,
+                    RootStatus::Missing | RootStatus::Inaccessible | RootStatus::NotScanned
+                )
+            })
+    }
+
+    /// A view of one entry.
+    pub fn node(&self, id: NodeId) -> Node<'_> {
+        Node { r: self, id }
+    }
+
+    /// Depth-first preorder walk from `id`, children in name order. Return
+    /// `false` from `f` to skip a node's children.
+    pub fn walk(&self, id: NodeId, mut f: impl FnMut(Node<'_>) -> bool) {
+        let mut stack = vec![id.0];
+        while let Some(n) = stack.pop() {
+            let node = self.node(NodeId(n));
+            if !f(node) {
+                continue;
+            }
+            let r = &self.nodes[n as usize];
+            if r.child_count > 0 {
+                for c in (r.first_child..r.first_child + r.child_count).rev() {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+
+    /// All issues in deterministic path order (trees, then preorder).
+    pub fn issues_in_order(&self) -> Vec<(NodeId, Issue)> {
+        let mut out = Vec::with_capacity(self.issues.len());
+        if self.issues.is_empty() {
+            return out;
+        }
+        for &t in &self.trees {
+            self.walk(t, |n| {
+                out.extend(n.issues().iter().map(|i| (n.id(), *i)));
+                true
+            });
+        }
+        out
+    }
+
+    /// Number of issues attached to entries.
+    pub fn issue_count(&self) -> usize {
+        self.issues.len()
+    }
+
+    /// Heap bytes held, by component.
+    pub fn memory_usage(&self) -> MemoryUsage {
+        use std::mem::size_of;
+        MemoryUsage {
+            nodes: self.nodes.capacity() * size_of::<NodeRecord>(),
+            names: self.names.capacity(),
+            dir_stats: self.stats.capacity() * size_of::<Stats>(),
+            issues: self.issues.capacity() * size_of::<Issue>() + self.issue_nodes.capacity() * 4,
+            other: self.devs.capacity() * 8
+                + self.trees.capacity() * 4
+                + self.roots.capacity() * size_of::<RootRecord>(),
+        }
+    }
+
+    /// Index from file identity to every entry (path) with that identity, in
+    /// preorder. Built on demand and owned by the caller, so the result itself
+    /// stays immutable and needs no interior mutability.
+    pub fn identity_index(&self) -> HashMap<FileId, Vec<NodeId>> {
+        let mut m: HashMap<FileId, Vec<NodeId>> = HashMap::new();
+        for &t in &self.trees {
+            self.walk(t, |n| {
+                if n.has_meta() {
+                    m.entry(n.file_id()).or_default().push(n.id());
+                }
+                true
+            });
+        }
+        m
+    }
+}
+
+fn self_stats(r: &NodeRecord, (warnings, errors): (u64, u64)) -> Stats {
+    let st = r.state();
+    let mut s = Stats {
+        warnings,
+        errors,
+        ..Stats::default()
+    };
+    if st.skipped() {
+        s.skipped = 1;
+    } else {
+        s.logical = r.logical;
+        s.allocated = r.allocated;
+        if r.flags & F_COUNTED != 0 {
+            s.unique = r.allocated;
+        }
+    }
+    match st {
+        State::Unreadable => s.unreadable = 1,
+        State::NotScanned => s.not_scanned = 1,
+        _ => {}
+    }
+    s
+}
+
+/// Read-only view of one entry.
+#[derive(Debug, Clone, Copy)]
+pub struct Node<'a> {
+    r: &'a ScanResult,
+    id: NodeId,
+}
+
+impl<'a> Node<'a> {
+    fn rec(&self) -> &'a NodeRecord {
+        &self.r.nodes[self.id.index()]
+    }
+
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// Base name (raw bytes); for a tree root, the absolute path.
+    pub fn name(&self) -> &'a OsStr {
+        OsStr::from_bytes(self.name_bytes())
+    }
+
+    pub fn name_bytes(&self) -> &'a [u8] {
+        name_of(&self.r.nodes, &self.r.names, self.id)
+    }
+
+    /// Absolute path.
+    pub fn path(&self) -> PathBuf {
+        path_of(&self.r.nodes, &self.r.names, self.id)
+    }
+
+    /// Absolute path as raw bytes, appended to `out`.
+    pub fn path_bytes(&self, out: &mut Vec<u8>) {
+        path_bytes_of(&self.r.nodes, &self.r.names, self.id, out);
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.rec().kind()
+    }
+
+    pub fn state(&self) -> State {
+        self.rec().state()
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.kind() == Kind::Dir
+    }
+
+    pub fn logical(&self) -> u64 {
+        self.rec().logical
+    }
+
+    pub fn allocated(&self) -> u64 {
+        self.rec().allocated
+    }
+
+    pub fn nlink(&self) -> u32 {
+        self.rec().nlink
+    }
+
+    pub fn mode(&self) -> u16 {
+        self.rec().mode
+    }
+
+    pub fn file_id(&self) -> FileId {
+        let r = self.rec();
+        FileId {
+            dev: self.r.devs[r.dev as usize],
+            ino: r.ino,
+        }
+    }
+
+    /// Metadata was read (false for entries whose `lstat` failed).
+    pub fn has_meta(&self) -> bool {
+        self.rec().flags & F_HAS_META != 0
+    }
+
+    pub fn mount_point(&self) -> bool {
+        self.rec().flags & F_MOUNT_POINT != 0
+    }
+
+    /// The entry's allocated bytes count towards `unique` (false for the
+    /// second and later paths of the same file identity).
+    pub fn counted(&self) -> bool {
+        self.rec().flags & F_COUNTED != 0
+    }
+
+    pub fn mtime_ns(&self) -> i64 {
+        self.rec().mtime
+    }
+
+    pub fn atime_ns(&self) -> i64 {
+        self.rec().atime
+    }
+
+    pub fn ctime_ns(&self) -> i64 {
+        self.rec().ctime
+    }
+
+    /// Creation time, 0 when unavailable.
+    pub fn btime_ns(&self) -> i64 {
+        self.rec().btime
+    }
+
+    pub fn parent(&self) -> Option<NodeId> {
+        let p = self.rec().parent;
+        (p != NONE).then_some(NodeId(p))
+    }
+
+    /// Children, sorted by name bytewise.
+    pub fn children(&self) -> impl ExactSizeIterator<Item = NodeId> + 'a {
+        let r = self.rec();
+        let start = if r.child_count == 0 { 0 } else { r.first_child };
+        (start..start + r.child_count).map(NodeId)
+    }
+
+    pub fn child_count(&self) -> usize {
+        self.rec().child_count as usize
+    }
+
+    /// Child with exactly this name (binary search; bytewise).
+    pub fn child(&self, name: &[u8]) -> Option<NodeId> {
+        let r = self.rec();
+        if r.child_count == 0 {
+            return None;
+        }
+        let ids: Vec<NodeId> = self.children().collect();
+        ids.binary_search_by(|c| name_of(&self.r.nodes, &self.r.names, *c).cmp(name))
+            .ok()
+            .map(|i| ids[i])
+    }
+
+    /// Aggregated statistics of the subtree rooted here (including itself).
+    pub fn stats(&self) -> Stats {
+        let r = self.rec();
+        if r.stats != NONE {
+            return self.r.stats[r.stats as usize];
+        }
+        let (mut w, mut e) = (0, 0);
+        for i in self.issues() {
+            if i.warning {
+                w += 1;
+            } else {
+                e += 1;
+            }
+        }
+        self_stats(r, (w, e))
+    }
+
+    /// Issues attached to this entry.
+    pub fn issues(&self) -> &'a [Issue] {
+        let ids = &self.r.issue_nodes;
+        let start = ids.partition_point(|id| *id < self.id);
+        let end = ids[start..].partition_point(|id| *id == self.id) + start;
+        &self.r.issues[start..end]
+    }
+}

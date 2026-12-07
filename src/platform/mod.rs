@@ -1,0 +1,459 @@
+//! The boundary between sweep's portable code and the operating system.
+//!
+//! This module holds only types, traits and a portable error classifier. The
+//! macOS implementation lives in [`darwin`]; an in-memory implementation with
+//! fault injection lives in [`crate::testkit`]. The [`Provider`] trait is
+//! deliberately read-only: it has no method that can create, modify or delete
+//! anything, and [`Provider::open_dir`] can only open directories, so reading
+//! the contents of a regular file is impossible through it.
+
+pub mod attrbuf;
+#[cfg(target_os = "macos")]
+pub mod darwin;
+#[cfg(unix)]
+pub mod localtime;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// The type of a filesystem entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum Kind {
+    /// Type could not be determined (metadata unreadable and no `d_type`).
+    #[default]
+    Unknown = 0,
+    /// Regular file.
+    File = 1,
+    /// Directory.
+    Dir = 2,
+    /// Symbolic link (never followed).
+    Symlink = 3,
+    /// Socket, FIFO, device, whiteout, ...
+    Other = 4,
+}
+
+impl Kind {
+    /// JSON / text name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::File => "file",
+            Kind::Dir => "dir",
+            Kind::Symlink => "symlink",
+            Kind::Other => "other",
+            Kind::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn from_u8(v: u8) -> Kind {
+        match v {
+            1 => Kind::File,
+            2 => Kind::Dir,
+            3 => Kind::Symlink,
+            4 => Kind::Other,
+            _ => Kind::Unknown,
+        }
+    }
+}
+
+/// Identity of a file independent of its path: `(st_dev, st_ino)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct FileId {
+    /// Filesystem (device) identity.
+    pub dev: u64,
+    /// File identity within `dev`.
+    pub ino: u64,
+}
+
+/// Metadata of one entry, as reported by the filesystem without following a
+/// final symbolic link. Timestamps are Unix nanoseconds; `btime == 0` means the
+/// platform did not report a creation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Meta {
+    pub kind: Kind,
+    /// Permission bits (`st_mode & 0o7777`).
+    pub mode: u16,
+    pub dev: u64,
+    pub ino: u64,
+    /// Link count. Meaningful for non-directories only: for directories the
+    /// `fstatat` backend reports `st_nlink` (on APFS, 2 + number of entries)
+    /// and the bulk backend `ATTR_DIR_LINKCOUNT` (true hard links, 1). No
+    /// accounting decision uses it; unique attribution is identity-based.
+    pub nlink: u32,
+    /// Apparent size (`st_size`).
+    pub size: u64,
+    /// Filesystem-reported allocation (`st_blocks * 512`).
+    pub allocated: u64,
+    pub mtime: i64,
+    pub atime: i64,
+    pub ctime: i64,
+    pub btime: i64,
+    /// The entry is a mount point of another filesystem. Set by providers
+    /// that can tell (the bulk backend); otherwise derived from `dev`.
+    pub mount_point: bool,
+}
+
+impl Meta {
+    /// `(dev, ino)` of the entry.
+    pub fn id(&self) -> FileId {
+        FileId {
+            dev: self.dev,
+            ino: self.ino,
+        }
+    }
+}
+
+/// Coarse classification of filesystem errors. The string forms are part of
+/// the JSON contract (`issues[].class`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ErrClass {
+    /// Anything else (EIO, ENAMETOOLONG, ...).
+    Other = 0,
+    /// EACCES: classic permission denied.
+    Permission = 1,
+    /// EPERM. On macOS this is how privacy protection (TCC / Full Disk
+    /// Access) manifests for an unprivileged process.
+    Privacy = 2,
+    /// ENOENT / ENOTDIR on a path that existed when discovered.
+    Vanished = 3,
+    /// The entry changed between discovery and use: a directory was replaced
+    /// (different identity), or a symbolic link appeared in its path.
+    Changed = 4,
+    /// A requested root is a symbolic link; it was recorded, not followed.
+    SymlinkNotFollowed = 5,
+}
+
+impl ErrClass {
+    /// JSON name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrClass::Other => "error",
+            ErrClass::Permission => "permission_denied",
+            ErrClass::Privacy => "operation_not_permitted",
+            ErrClass::Vanished => "vanished",
+            ErrClass::Changed => "changed",
+            ErrClass::SymlinkNotFollowed => "symlink_not_followed",
+        }
+    }
+
+    /// Classifies an `errno` value.
+    pub fn from_errno(errno: i32) -> ErrClass {
+        match errno {
+            libc::EACCES => ErrClass::Permission,
+            libc::EPERM => ErrClass::Privacy,
+            libc::ENOENT | libc::ENOTDIR => ErrClass::Vanished,
+            _ => ErrClass::Other,
+        }
+    }
+}
+
+/// The system operation that failed. Rendered as the prefix of issue messages
+/// (`"open: operation not permitted"`), matching the Go prototype's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SysOp {
+    Lstat = 0,
+    Open = 1,
+    Readdir = 2,
+    Fstat = 3,
+    Realpath = 4,
+    Getattrlistbulk = 5,
+    /// Not a system call: identity verification after `open`.
+    Verify = 6,
+    Internal = 7,
+    /// Not a system call: directory identity deduplication by the scanner.
+    Identity = 8,
+}
+
+impl SysOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SysOp::Lstat => "lstat",
+            SysOp::Open => "open",
+            SysOp::Readdir => "readdir",
+            SysOp::Fstat => "fstat",
+            SysOp::Realpath => "realpath",
+            SysOp::Getattrlistbulk => "getattrlistbulk",
+            SysOp::Verify => "verify",
+            SysOp::Internal => "internal",
+            SysOp::Identity => "identity",
+        }
+    }
+}
+
+/// A failed filesystem operation. Compact (8 bytes) so that it can be stored
+/// per entry without allocation; the human-readable text is derived on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsError {
+    pub sys: SysOp,
+    pub class: ErrClass,
+    /// OS error number, or 0 when the failure is not an OS error (identity
+    /// mismatch, internal error).
+    pub errno: i32,
+}
+
+impl FsError {
+    /// An OS error from `sys`, classified by errno.
+    pub fn os(sys: SysOp, errno: i32) -> FsError {
+        FsError {
+            sys,
+            class: ErrClass::from_errno(errno),
+            errno,
+        }
+    }
+
+    /// The directory opened is not the one discovered.
+    pub fn identity_changed() -> FsError {
+        FsError {
+            sys: SysOp::Verify,
+            class: ErrClass::Changed,
+            errno: 0,
+        }
+    }
+
+    /// From a `std::io::Error` (falls back to class `error`).
+    pub fn from_io(sys: SysOp, e: &std::io::Error) -> FsError {
+        match e.raw_os_error() {
+            Some(n) => FsError::os(sys, n),
+            None => FsError {
+                sys,
+                class: ErrClass::Other,
+                errno: 0,
+            },
+        }
+    }
+
+    /// `"<op>: <reason>"`, e.g. `"open: operation not permitted"`.
+    pub fn message(&self) -> String {
+        format!("{}: {}", self.sys.as_str(), self.reason())
+    }
+
+    /// The reason without the operation prefix.
+    pub fn reason(&self) -> String {
+        if self.errno != 0 {
+            return strerror(self.errno);
+        }
+        match (self.sys, self.class) {
+            (SysOp::Identity, _) => {
+                "directory already scanned at another path (renamed or aliased during the scan)"
+                    .to_string()
+            }
+            (_, ErrClass::Changed) => "directory changed between discovery and reading".to_string(),
+            (_, ErrClass::SymlinkNotFollowed) => {
+                "symbolic link not followed (scan its target explicitly)".to_string()
+            }
+            _ => "internal error".to_string(),
+        }
+    }
+}
+
+impl fmt::Display for FsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for FsError {}
+
+/// Lower-case `strerror` text without Rust's `" (os error N)"` suffix, the
+/// same wording Go uses (`"no such file or directory"`).
+pub fn strerror(errno: i32) -> String {
+    let s = std::io::Error::from_raw_os_error(errno).to_string();
+    let s = match s.rfind(" (os error ") {
+        Some(i) => &s[..i],
+        None => &s[..],
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    if let Some(c) = chars.next() {
+        out.extend(c.to_lowercase());
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+/// A requested root after resolution.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    /// Absolute path whose *parent* has symbolic links resolved. The final
+    /// component is kept as named and never followed.
+    pub path: PathBuf,
+    /// `lstat` of `path`.
+    pub meta: Meta,
+}
+
+/// One directory entry. `name` indexes [`Listing::names`].
+#[derive(Debug, Clone, Copy)]
+pub struct RawEntry {
+    name_off: u32,
+    name_len: u32,
+    /// Metadata; when `error` is set only `meta.kind` (from `d_type`) is valid.
+    pub meta: Meta,
+    pub error: Option<FsError>,
+}
+
+/// Entries of one directory with all names in a single buffer (one allocation
+/// per directory instead of one per entry).
+#[derive(Debug, Default, Clone)]
+pub struct Listing {
+    names: Vec<u8>,
+    entries: Vec<RawEntry>,
+}
+
+impl Listing {
+    /// Appends an entry.
+    pub fn push(&mut self, name: &[u8], meta: Meta, error: Option<FsError>) {
+        // Names are bounded by NAME_MAX (255 bytes on APFS, 1023 UTF-8 bytes
+        // at most anywhere); a listing would need 4 GiB of names to overflow.
+        let name_off = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
+        let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+        self.names.extend_from_slice(name);
+        self.entries.push(RawEntry {
+            name_off,
+            name_len,
+            meta,
+            error,
+        });
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[RawEntry] {
+        &self.entries
+    }
+
+    /// Name bytes of `e` (which must come from this listing).
+    pub fn name(&self, e: &RawEntry) -> &[u8] {
+        let start = e.name_off as usize;
+        &self.names[start..start + e.name_len as usize]
+    }
+
+    /// Sorts entries by name, bytewise.
+    pub fn sort_by_name(&mut self) {
+        let names = &self.names;
+        self.entries.sort_unstable_by(|a, b| {
+            let an = &names[a.name_off as usize..(a.name_off + a.name_len) as usize];
+            let bn = &names[b.name_off as usize..(b.name_off + b.name_len) as usize];
+            an.cmp(bn)
+        });
+    }
+
+    /// Bytes held (for memory accounting).
+    pub fn heap_bytes(&self) -> usize {
+        self.names.capacity() + self.entries.capacity() * std::mem::size_of::<RawEntry>()
+    }
+}
+
+/// Read-only access to a filesystem for the scanner.
+///
+/// Implementations must be usable from many threads at once, must not keep
+/// any descriptor open beyond the lifetime of a [`Provider::Dir`] value, and
+/// must never modify the filesystem.
+pub trait Provider: Send + Sync + 'static {
+    /// An open directory. Dropping it releases the underlying descriptor.
+    type Dir: DirReader;
+
+    /// Resolves a requested root: makes it absolute, resolves symbolic links
+    /// in every component **except the last**, and `lstat`s the result.
+    fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError>;
+
+    /// `lstat` without following a final symbolic link.
+    fn lstat(&self, path: &Path) -> Result<Meta, FsError>;
+
+    /// Opens the directory at `path` (which must contain no symbolic link in
+    /// any component) and verifies that it is the directory identified by
+    /// `expect`. Returns [`ErrClass::Changed`] when it is not.
+    fn open_dir(&self, path: &Path, expect: FileId) -> Result<Self::Dir, FsError>;
+}
+
+/// A shared provider is a provider (lets callers keep a handle, e.g. tests
+/// that mutate an in-memory filesystem while an engine scans it).
+impl<P: Provider> Provider for std::sync::Arc<P> {
+    type Dir = P::Dir;
+
+    fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
+        (**self).resolve_root(path)
+    }
+
+    fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
+        (**self).lstat(path)
+    }
+
+    fn open_dir(&self, path: &Path, expect: FileId) -> Result<Self::Dir, FsError> {
+        (**self).open_dir(path, expect)
+    }
+}
+
+/// Reads entries of an open directory.
+pub trait DirReader: Send {
+    /// Appends up to `max` entries (excluding `.` and `..`) to `out`, with
+    /// their metadata. Returns `Ok(true)` if more entries may follow. On a
+    /// mid-listing failure the entries read so far stay in `out`.
+    fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError>;
+}
+
+/// Mounted filesystem, for `sweep disk`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Volume {
+    pub mount_point: PathBuf,
+    pub device: String,
+    pub fs_type: String,
+    pub total: u64,
+    pub used: u64,
+    pub available: u64,
+    pub read_only: bool,
+    pub local: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify() {
+        assert_eq!(ErrClass::from_errno(libc::EACCES), ErrClass::Permission);
+        assert_eq!(ErrClass::from_errno(libc::EPERM), ErrClass::Privacy);
+        assert_eq!(ErrClass::from_errno(libc::ENOENT), ErrClass::Vanished);
+        assert_eq!(ErrClass::from_errno(libc::ENOTDIR), ErrClass::Vanished);
+        assert_eq!(ErrClass::from_errno(libc::EIO), ErrClass::Other);
+    }
+
+    #[test]
+    fn messages_match_go_wording() {
+        assert_eq!(
+            FsError::os(SysOp::Open, libc::EPERM).message(),
+            "open: operation not permitted"
+        );
+        assert_eq!(
+            FsError::os(SysOp::Lstat, libc::ENOENT).message(),
+            "lstat: no such file or directory"
+        );
+        assert_eq!(
+            FsError::os(SysOp::Open, libc::EACCES).message(),
+            "open: permission denied"
+        );
+        assert!(
+            FsError::identity_changed()
+                .message()
+                .starts_with("verify: directory changed")
+        );
+    }
+
+    #[test]
+    fn listing_sorts_bytewise() {
+        let mut l = Listing::default();
+        for n in [&b"b"[..], b"a", b"\xff", b"B", b".h"] {
+            l.push(n, Meta::default(), None);
+        }
+        l.sort_by_name();
+        let names: Vec<&[u8]> = l.entries().iter().map(|e| l.name(e)).collect();
+        assert_eq!(names, vec![&b".h"[..], b"B", b"a", b"b", b"\xff"]);
+    }
+}

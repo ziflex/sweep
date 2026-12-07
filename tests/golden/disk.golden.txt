@@ -1,0 +1,6 @@
+       SIZE        USED   AVAILABLE  USE%  TYPE     MOUNTED ON
+   994.7 GB    743.0 GB    229.0 GB   75%  apfs     /System/Volumes/Data
+     1.0 MB      1.0 MB         0 B  100%  exfat    /Volumes/Empty
+
+Figures come from statfs(2) and describe the whole APFS container's free space as seen by an unprivileged user.
+Purgeable space (local snapshots, evictable caches) is not included; macOS Finder may report more available space.

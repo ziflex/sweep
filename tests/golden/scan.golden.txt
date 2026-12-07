@@ -1,0 +1,29 @@
+Scanned 13 entries in 1.5s (INCOMPLETE - some locations could not be read)
+
+  ALLOCATED     LOGICAL      FILES  LOCATION
+   ≥ 7.0 MB    ≥ 7.0 MB          8  /data
+     5.0 MB      5.0 MB               big.bin
+     2.0 MB      2.0 MB          3    a
+     2.0 MB      2.0 MB                 mid.bin
+     8.2 KB       100 B                 h2
+     4.1 KB        10 B          1      deep
+     8.2 KB      2.0 KB          2    b
+     4.1 KB      1.0 KB                 tie1
+     4.1 KB      1.0 KB                 tie2
+     8.2 KB       100 B               h1
+     4.1 KB                           ... 2 more (hidden by --top / --min-size)
+          -           -          -  /missing  [missing]
+     2.0 MB      2.0 MB          3  /data/a  [inside another requested location]
+     2.0 MB      2.0 MB               mid.bin
+     8.2 KB       100 B               h2
+     4.1 KB        10 B          1    deep
+     4.1 KB        10 B                 small.txt
+
+   ≥ 7.0 MB    ≥ 7.0 MB          8  TOTAL (overlapping locations counted once)
+   ≥ 7.0 MB                         of which unique (hard links counted once)
+
+Incomplete scan: 1 locations could not be read. Figures marked ≥ are lower bounds, not zero.
+      1  operation not permitted - usually macOS privacy protection; grant Full Disk Access to your terminal to include these
+      1  path does not exist (or disappeared during the scan)
+  e.g. /data/secret: open: operation not permitted
+  e.g. /missing: lstat: no such file or directory

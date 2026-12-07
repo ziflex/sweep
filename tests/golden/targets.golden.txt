@@ -1,0 +1,63 @@
+macOS caches
+  macos.caches.user                    present      default  ~/Library/Caches
+  macos.caches.system                  missing      default  /Library/Caches
+Logs
+  macos.logs.user                      inaccessible default  ~/Library/Logs
+  macos.logs.system                    present      default  /Library/Logs
+Application data
+  macos.appsupport                     missing      default  ~/Library/Application Support
+  macos.containers                     inaccessible default  ~/Library/Containers
+  macos.group-containers               present      default  ~/Library/Group Containers
+Application state
+  macos.saved-state                    missing      default  ~/Library/Saved Application State
+  macos.webkit                         inaccessible default  ~/Library/WebKit
+  macos.http-storages                  present      default  ~/Library/HTTPStorages
+Unix caches
+  unix.cache                           missing      default  ~/.cache
+Package managers
+  pkg.npm                              inaccessible default  ~/.npm
+  pkg.pnpm                             present      default  ~/Library/pnpm/store
+  pkg.pnpm.legacy                      missing      default  ~/.pnpm-store
+  pkg.yarn                             inaccessible default  ~/Library/Caches/Yarn
+  pkg.yarn.berry                       present      default  ~/.yarn/berry
+  pkg.yarn.legacy                      missing      default  ~/.yarn
+  pkg.pip                              inaccessible default  ~/Library/Caches/pip
+  pkg.bun                              present      default  ~/.bun/install/cache
+  pkg.homebrew.cache                   missing      default  ~/Library/Caches/Homebrew
+  pkg.homebrew.prefix                  inaccessible default  /opt/homebrew
+JVM development
+  jvm.gradle                           present      default  ~/.gradle
+  jvm.maven                            missing      default  ~/.m2
+Rust development
+  rust.cargo                           inaccessible default  ~/.cargo
+  rust.rustup                          present      default  ~/.rustup
+Go development
+  go.gopath                            missing      default  ~/go
+  go.modcache                          inaccessible default  ~/go/pkg/mod
+  go.buildcache                        present      default  ~/Library/Caches/go-build
+Apple development
+  apple.developer                      missing      default  ~/Library/Developer
+  apple.xcode                          inaccessible default  ~/Library/Developer/Xcode
+  apple.xcode.derived-data             present      default  ~/Library/Developer/Xcode/DerivedData
+  apple.xcode.archives                 missing      default  ~/Library/Developer/Xcode/Archives
+  apple.xcode.ios-device-support       inaccessible default  ~/Library/Developer/Xcode/iOS DeviceSupport
+  apple.xcode.watchos-device-support   present      default  ~/Library/Developer/Xcode/watchOS DeviceSupport
+  apple.xcode.tvos-device-support      missing      default  ~/Library/Developer/Xcode/tvOS DeviceSupport
+  apple.coresimulator                  inaccessible default  ~/Library/Developer/CoreSimulator
+AI development tools
+  ai.codex.home                        present      default  ~/.codex
+  ai.codex.app-support                 missing      default  ~/Library/Application Support/Codex
+  ai.claude.home                       inaccessible default  ~/.claude
+  ai.claude.app-support                present      default  ~/Library/Application Support/Claude
+  ai.claude.cli-cache                  missing      default  ~/Library/Caches/claude-cli-nodejs
+Personal data
+  personal.mobilesync                  inaccessible default  ~/Library/Application Support/MobileSync
+  personal.messages                    present      default  ~/Library/Messages
+  personal.mail                        missing      default  ~/Library/Mail
+Cloud storage
+  cloud.storage                        inaccessible default  ~/Library/CloudStorage
+Temporary storage
+  tmp.var-folders                      present      default  /private/var/folders
+  tmp.var-tmp                          missing      default  /private/var/tmp
+
+'inaccessible' means macOS refused to answer (for example privacy protection): the location may exist.

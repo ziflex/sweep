@@ -1,0 +1,225 @@
+{
+  "schema_version": 1,
+  "kind": "scan",
+  "tool": {
+    "name": "sweep",
+    "version": "test"
+  },
+  "generated_at": "2026-12-06T10:00:00Z",
+  "scan": {
+    "started_at": "2026-12-06T10:00:00Z",
+    "duration_ms": 1500,
+    "complete": false,
+    "interrupted": false,
+    "entries": 13,
+    "cross_devices": false,
+    "follow_symlinks": false,
+    "workers": 4
+  },
+  "presentation": {
+    "depth": 2,
+    "top": 4,
+    "min_size_bytes": 0,
+    "sort": "allocated"
+  },
+  "totals": {
+    "logical_bytes": 7002217,
+    "allocated_bytes": 7034768,
+    "unique_bytes": 7026576,
+    "files": 8,
+    "dirs": 5,
+    "symlinks": 0,
+    "others": 0,
+    "unreadable": 1,
+    "not_scanned": 0,
+    "skipped": 0,
+    "warnings": 0,
+    "errors": 1,
+    "lower_bound": true
+  },
+  "roots": [
+    {
+      "requested": "/data",
+      "path": "/data",
+      "status": "scanned",
+      "entry": {
+        "name": "/data",
+        "path": "/data",
+        "kind": "dir",
+        "state": "scanned",
+        "logical_bytes": 7002217,
+        "allocated_bytes": 7034768,
+        "unique_bytes": 7026576,
+        "files": 8,
+        "dirs": 5,
+        "complete": false,
+        "modified_at": "2024-01-02T03:04:05Z",
+        "accessed_at": "2024-01-02T03:04:05Z",
+        "created_at": "2024-01-02T03:04:05Z",
+        "children": [
+          {
+            "name": "big.bin",
+            "path": "/data/big.bin",
+            "kind": "file",
+            "state": "scanned",
+            "logical_bytes": 5000000,
+            "allocated_bytes": 5001000,
+            "unique_bytes": 5001000,
+            "complete": true,
+            "modified_at": "2024-01-02T03:04:05Z",
+            "accessed_at": "2024-01-02T03:04:05Z",
+            "created_at": "2024-01-02T03:04:05Z"
+          },
+          {
+            "name": "a",
+            "path": "/data/a",
+            "kind": "dir",
+            "state": "scanned",
+            "logical_bytes": 2000110,
+            "allocated_bytes": 2013288,
+            "unique_bytes": 2013288,
+            "files": 3,
+            "dirs": 1,
+            "complete": true,
+            "modified_at": "2024-01-02T03:04:05Z",
+            "accessed_at": "2024-01-02T03:04:05Z",
+            "created_at": "2024-01-02T03:04:05Z",
+            "children": [
+              {
+                "name": "mid.bin",
+                "path": "/data/a/mid.bin",
+                "kind": "file",
+                "state": "scanned",
+                "logical_bytes": 2000000,
+                "allocated_bytes": 2001000,
+                "unique_bytes": 2001000,
+                "complete": true,
+                "modified_at": "2024-01-02T03:04:05Z",
+                "accessed_at": "2024-01-02T03:04:05Z",
+                "created_at": "2024-01-02T03:04:05Z"
+              },
+              {
+                "name": "h2",
+                "path": "/data/a/h2",
+                "kind": "file",
+                "state": "scanned",
+                "logical_bytes": 100,
+                "allocated_bytes": 8192,
+                "unique_bytes": 8192,
+                "complete": true,
+                "nlink": 2,
+                "modified_at": "2024-01-02T03:04:05Z",
+                "accessed_at": "2024-01-02T03:04:05Z",
+                "created_at": "2024-01-02T03:04:05Z"
+              },
+              {
+                "name": "deep",
+                "path": "/data/a/deep",
+                "kind": "dir",
+                "state": "scanned",
+                "logical_bytes": 10,
+                "allocated_bytes": 4096,
+                "unique_bytes": 4096,
+                "files": 1,
+                "complete": true,
+                "modified_at": "2024-01-02T03:04:05Z",
+                "accessed_at": "2024-01-02T03:04:05Z",
+                "created_at": "2024-01-02T03:04:05Z"
+              }
+            ]
+          },
+          {
+            "name": "b",
+            "path": "/data/b",
+            "kind": "dir",
+            "state": "scanned",
+            "logical_bytes": 2000,
+            "allocated_bytes": 8192,
+            "unique_bytes": 8192,
+            "files": 2,
+            "complete": true,
+            "modified_at": "2024-01-02T03:04:05Z",
+            "accessed_at": "2024-01-02T03:04:05Z",
+            "created_at": "2024-01-02T03:04:05Z",
+            "children": [
+              {
+                "name": "tie1",
+                "path": "/data/b/tie1",
+                "kind": "file",
+                "state": "scanned",
+                "logical_bytes": 1000,
+                "allocated_bytes": 4096,
+                "unique_bytes": 4096,
+                "complete": true,
+                "modified_at": "2024-01-02T03:04:05Z",
+                "accessed_at": "2024-01-02T03:04:05Z",
+                "created_at": "2024-01-02T03:04:05Z"
+              },
+              {
+                "name": "tie2",
+                "path": "/data/b/tie2",
+                "kind": "file",
+                "state": "scanned",
+                "logical_bytes": 1000,
+                "allocated_bytes": 4096,
+                "unique_bytes": 4096,
+                "complete": true,
+                "modified_at": "2024-01-02T03:04:05Z",
+                "accessed_at": "2024-01-02T03:04:05Z",
+                "created_at": "2024-01-02T03:04:05Z"
+              }
+            ]
+          },
+          {
+            "name": "h1",
+            "path": "/data/h1",
+            "kind": "file",
+            "state": "scanned",
+            "logical_bytes": 100,
+            "allocated_bytes": 8192,
+            "unique_bytes": 0,
+            "complete": true,
+            "nlink": 2,
+            "modified_at": "2024-01-02T03:04:05Z",
+            "accessed_at": "2024-01-02T03:04:05Z",
+            "created_at": "2024-01-02T03:04:05Z"
+          }
+        ],
+        "children_omitted": 2,
+        "omitted_allocated_bytes": 4096
+      }
+    },
+    {
+      "requested": "/missing",
+      "path": "/missing",
+      "status": "missing",
+      "error": {
+        "path": "/missing",
+        "op": "resolve",
+        "class": "vanished",
+        "message": "lstat: no such file or directory"
+      }
+    }
+  ],
+  "issues": {
+    "total": 2,
+    "by_class": {
+      "operation_not_permitted": 1,
+      "vanished": 1
+    },
+    "items": [
+      {
+        "path": "/data/secret",
+        "op": "readdir",
+        "class": "operation_not_permitted",
+        "message": "open: operation not permitted"
+      },
+      {
+        "path": "/missing",
+        "op": "resolve",
+        "class": "vanished",
+        "message": "lstat: no such file or directory"
+      }
+    ]
+  }
+}
