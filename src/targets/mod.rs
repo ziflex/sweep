@@ -23,7 +23,9 @@ mod probe;
 mod registry;
 
 pub use file::{CONFIG_LIMIT, ConfigError, read_config};
-pub use probe::{PROBE_TIMEOUT, exec_probe};
+pub use probe::{
+    MAX_OUTPUT as PROBE_MAX_OUTPUT, PROBE_TIMEOUT, exec_probe, exec_probe_cancellable,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

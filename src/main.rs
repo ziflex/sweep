@@ -64,8 +64,9 @@ fn run() -> i32 {
         version: version(),
         now: std::time::SystemTime::now(),
         probe: std::sync::Arc::new(move |name: &str, args: &[&str]| {
-            targets::exec_probe(name, args, targets::PROBE_TIMEOUT)
-                .filter(|_| !probe_cancel.is_cancelled())
+            targets::exec_probe_cancellable(name, args, targets::PROBE_TIMEOUT, &|| {
+                probe_cancel.is_cancelled()
+            })
         }),
         progress,
         cancel,
