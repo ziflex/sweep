@@ -680,3 +680,309 @@ fn time_is_injectable() {
     assert_eq!(e.json()["generated_at"], "2026-01-02T03:04:05Z");
     let _ = SystemTime::now();
 }
+
+// ---------------------------------------------------------------- artifacts
+
+fn dev_fixture() -> MemFs {
+    let fs = MemFs::new();
+    fs.file("/home/u/work/app/Cargo.toml", 100, 4096)
+        .file("/home/u/work/app/src/main.rs", 100, 4096)
+        .file("/home/u/work/app/target/CACHEDIR.TAG", 10, 4096)
+        .file("/home/u/work/app/target/debug/app", 2_000_000, 2_000_000)
+        .file("/home/u/work/web/package.json", 100, 4096)
+        .file(
+            "/home/u/work/web/node_modules/dep/index.js",
+            500_000,
+            500_000,
+        )
+        .file("/home/u/work/lone/target/x", 300_000, 300_000)
+        .file("/home/u/work/notes/readme.txt", 700_000, 700_000)
+        .file("/home/u/.claude/projects/a/s.jsonl", 50_000, 50_000)
+        .file("/home/u/.claude/settings.json", 100, 4096)
+        .file("/home/u/.claude/odd/blob", 9_000, 9_000)
+        .file("/home/u/.cargo/registry/cache/c.crate", 400_000, 400_000);
+    fs
+}
+
+#[test]
+fn artifacts_json_reports_evidence_and_reconciles() {
+    let mut e = Env::with(dev_fixture());
+    let code = e.run(&["artifacts", "/home/u", "--json", "--top", "0"]);
+    assert_eq!(code, 0, "{}", e.err);
+    let j = e.json();
+    assert_eq!(j["schema_version"], 1);
+    assert_eq!(j["kind"], "artifacts");
+    assert_eq!(j["accounting"]["attribution"], "exclusive");
+    assert_eq!(j["accounting"]["reconciles"], true);
+    let groups = j["accounting"]["groups"].as_array().unwrap();
+    let mut sum = j["accounting"]["unclassified"]["allocated_bytes"]
+        .as_u64()
+        .unwrap();
+    for g in groups {
+        sum += g["allocated_bytes"].as_u64().unwrap();
+    }
+    assert_eq!(sum, j["totals"]["allocated_bytes"].as_u64().unwrap());
+    let rows = j["artifacts"].as_array().unwrap();
+    let find = |p: &str| {
+        rows.iter()
+            .find(|r| r["path"] == p)
+            .unwrap_or_else(|| panic!("{p}"))
+    };
+    let t = find("/home/u/work/app/target");
+    assert_eq!(t["rule"], "rust.target");
+    assert_eq!(t["confidence"], "recognized");
+    assert_eq!(t["basis"], "project-marker");
+    assert_eq!(t["ecosystem"], "rust");
+    assert_eq!(t["kind"], "build");
+    assert_eq!(t["source"], "cargo-book");
+    assert_eq!(
+        find("/home/u/work/web/node_modules")["rule"],
+        "node.node-modules"
+    );
+    assert_eq!(find("/home/u/.claude/projects")["rule"], "claude.sessions");
+    assert_eq!(find("/home/u/.cargo/registry")["rule"], "rust.registry");
+    // A `target` directory without a project marker is not an artifact.
+    assert!(rows.iter().all(|r| r["path"] != "/home/u/work/lone/target"));
+    // Unknown layout under a recognized home stays generic, not guessed.
+    assert!(rows.iter().all(|r| r["path"] != "/home/u/.claude/odd"));
+}
+
+#[test]
+fn artifacts_json_has_no_policy_vocabulary() {
+    let mut e = Env::with(dev_fixture());
+    assert_eq!(e.run(&["artifacts", "/home/u", "--json", "--top", "0"]), 0);
+    let text = e.out.to_ascii_lowercase();
+    for w in [
+        "safe",
+        "disposable",
+        "delete",
+        "remov",
+        "reclaim",
+        "stale",
+        "junk",
+        "unused",
+    ] {
+        // "Labels describe..." sentences only exist in text output.
+        assert!(!text.contains(w), "{w} in JSON output");
+    }
+}
+
+#[test]
+fn artifacts_filters_and_groupings() {
+    let mut e = Env::with(dev_fixture());
+    assert_eq!(
+        e.run(&[
+            "artifacts",
+            "/home/u",
+            "--json",
+            "--ecosystem",
+            "rust",
+            "--top",
+            "0"
+        ]),
+        0,
+        "{}",
+        e.err
+    );
+    let j = e.json();
+    for r in j["artifacts"].as_array().unwrap() {
+        assert_eq!(r["ecosystem"], "rust");
+    }
+    assert_eq!(j["accounting"]["reconciles"], false);
+    assert_eq!(j["accounting"]["partition_complete"], false);
+    assert!(j["accounting"].get("unclassified").is_none());
+
+    assert_eq!(
+        e.run(&[
+            "artifacts",
+            "/home/u",
+            "--json",
+            "--kind",
+            "build,dependency",
+            "--group-by",
+            "kind"
+        ]),
+        0
+    );
+    let j = e.json();
+    let keys: Vec<_> = j["accounting"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        keys.iter().all(|k| k == "build" || k == "dependency"),
+        "{keys:?}"
+    );
+
+    for by in ["location", "confidence"] {
+        assert_eq!(
+            e.run(&["artifacts", "/home/u", "--json", "--group-by", by]),
+            0
+        );
+        assert_eq!(e.json()["classification"]["group_by"], by);
+    }
+}
+
+#[test]
+fn artifacts_min_size_and_top() {
+    let mut e = Env::with(dev_fixture());
+    assert_eq!(
+        e.run(&[
+            "artifacts",
+            "/home/u",
+            "--json",
+            "--min-size",
+            "1MB",
+            "--top",
+            "0"
+        ]),
+        0
+    );
+    let j = e.json();
+    let rows = j["artifacts"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(
+        rows.iter()
+            .all(|r| r["allocated_bytes"].as_u64().unwrap() >= 1_000_000)
+    );
+    assert_eq!(e.run(&["artifacts", "/home/u", "--json", "--top", "1"]), 0);
+    let j = e.json();
+    assert_eq!(j["artifacts"].as_array().unwrap().len(), 1);
+    assert!(j["matched"]["omitted"].as_u64().unwrap() > 0);
+    // Presentation options never change the scan or the groups.
+    let full = {
+        assert_eq!(e.run(&["artifacts", "/home/u", "--json", "--top", "0"]), 0);
+        e.json()
+    };
+    assert_eq!(j["accounting"], full["accounting"]);
+    assert_eq!(j["totals"], full["totals"]);
+}
+
+#[test]
+fn artifacts_unclassified_discovery() {
+    let mut e = Env::with(dev_fixture());
+    assert_eq!(
+        e.run(&[
+            "artifacts",
+            "/home/u",
+            "--json",
+            "--unclassified",
+            "--min-size",
+            "100KB"
+        ]),
+        0
+    );
+    let j = e.json();
+    assert!(j["artifacts"].as_array().unwrap().is_empty());
+    let rows = j["unclassified_locations"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["path"] == "/home/u/work/notes/readme.txt"
+                || r["path"] == "/home/u/work/notes")
+    );
+}
+
+#[test]
+fn artifacts_text_output() {
+    let mut e = Env::with(dev_fixture());
+    assert_eq!(
+        e.run(&["artifacts", "/home/u", "--top", "0"]),
+        0,
+        "{}",
+        e.err
+    );
+    let out = &e.out;
+    assert!(out.contains("Storage by ecosystem"), "{out}");
+    assert!(out.contains("(equals the scan total)"), "{out}");
+    assert!(out.contains("rust/build"), "{out}");
+    assert!(out.contains("~/work/app/target"), "{out}");
+    assert!(
+        out.contains("project-marker evidence, rule rust.target, source cargo-book"),
+        "{out}"
+    );
+    assert!(
+        out.contains("they say nothing about whether it may be deleted")
+            || out.contains("nothing about whether it may be deleted")
+    );
+}
+
+#[test]
+fn artifacts_usage_errors() {
+    let mut e = Env::with(dev_fixture());
+    assert_eq!(e.run(&["artifacts", "/home/u", "--ecosystem", "ruts"]), 2);
+    assert!(
+        e.err.contains("unknown ecosystem") && e.err.contains("rust"),
+        "{}",
+        e.err
+    );
+    assert_eq!(
+        e.run(&["artifacts", "/home/u", "--kind", "safe-to-delete"]),
+        2
+    );
+    assert!(e.err.contains("unknown kind"), "{}", e.err);
+    assert_eq!(e.run(&["artifacts", "/home/u", "--group-by", "size"]), 2);
+    assert_eq!(e.run(&["artifacts", "/home/u", "--top", "-1"]), 2);
+    assert_eq!(e.run(&["artifacts", "/home/u", "--min-size", "lots"]), 2);
+    assert_eq!(e.run(&["artifacts", "/nonexistent"]), 1);
+}
+
+#[test]
+fn artifacts_keep_uncertainty_for_unreadable_directories() {
+    let fs = dev_fixture();
+    fs.fail_open("/home/u/work/app/target", libc::EPERM);
+    let mut e = Env::with(fs);
+    assert_eq!(
+        e.run(&["artifacts", "/home/u", "--json", "--top", "0"]),
+        0,
+        "{}",
+        e.err
+    );
+    let j = e.json();
+    assert_eq!(j["scan"]["complete"], false);
+    assert_eq!(j["totals"]["lower_bound"], true);
+    let rows = j["artifacts"].as_array().unwrap();
+    let t = rows
+        .iter()
+        .find(|r| r["path"] == "/home/u/work/app/target")
+        .unwrap();
+    assert_eq!(t["complete"], false);
+    assert_eq!(j["accounting"]["reconciles"], true);
+    let rust = j["accounting"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "rust")
+        .unwrap();
+    assert_eq!(rust["lower_bound"], true);
+}
+
+#[test]
+fn artifacts_cancellation_during_target_discovery_exits_130() {
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let mut e = Env::with(dev_fixture());
+    let code = e.run_with(cancel, &["artifacts", "/home/u"]);
+    assert_eq!(code, 130, "{}", e.err);
+}
+
+#[test]
+fn artifacts_hostile_names_are_escaped_in_text() {
+    let fs = MemFs::new();
+    fs.file("/home/u/w/Cargo.toml", 1, 4096).file(
+        "/home/u/w/target/\u{1b}[31mred\nline/x",
+        600_000,
+        600_000,
+    );
+    let mut e = Env::with(fs);
+    assert_eq!(
+        e.run(&["artifacts", "/home/u", "--top", "0"]),
+        0,
+        "{}",
+        e.err
+    );
+    assert!(!e.out.contains('\u{1b}'), "{:?}", e.out);
+    assert_eq!(e.run(&["artifacts", "/home/u", "--json", "--top", "0"]), 0);
+    let _ = e.json();
+}

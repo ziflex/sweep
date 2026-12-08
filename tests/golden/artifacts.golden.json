@@ -1,0 +1,256 @@
+{
+  "schema_version": 1,
+  "kind": "artifacts",
+  "tool": {
+    "name": "sweep",
+    "version": "test"
+  },
+  "generated_at": "2026-12-06T10:00:00Z",
+  "scan": {
+    "started_at": "2026-12-06T10:00:00Z",
+    "duration_ms": 1500,
+    "complete": false,
+    "interrupted": false,
+    "entries": 40,
+    "cross_devices": false,
+    "follow_symlinks": false,
+    "workers": 4
+  },
+  "presentation": {
+    "depth": 0,
+    "top": 0,
+    "min_size_bytes": 0,
+    "sort": "allocated"
+  },
+  "classification": {
+    "ruleset_version": 1,
+    "rules": 169,
+    "group_by": "ecosystem",
+    "classify_ms": 0
+  },
+  "totals": {
+    "logical_bytes": 3509612,
+    "allocated_bytes": 3545864,
+    "unique_bytes": 3545864,
+    "files": 16,
+    "dirs": 24,
+    "symlinks": 0,
+    "others": 0,
+    "unreadable": 1,
+    "not_scanned": 0,
+    "skipped": 0,
+    "warnings": 0,
+    "errors": 1,
+    "lower_bound": true
+  },
+  "accounting": {
+    "attribution": "exclusive",
+    "reconciles": true,
+    "partition_complete": true,
+    "scan_allocated_bytes": 3545864,
+    "attributed_allocated_bytes": 3545864,
+    "unclassified": {
+      "allocated_bytes": 266384,
+      "logical_bytes": 250202,
+      "unique_bytes": 266384,
+      "entries": 10,
+      "incomplete": 1,
+      "lower_bound": true
+    },
+    "groups": [
+      {
+        "key": "rust",
+        "label": "Rust",
+        "ecosystem": "rust",
+        "allocated_bytes": 2716384,
+        "logical_bytes": 2700310,
+        "unique_bytes": 2716384,
+        "entries": 20,
+        "lower_bound": false,
+        "inclusive_allocated_bytes": 0,
+        "artifacts": 3
+      },
+      {
+        "key": "node",
+        "label": "Node.js",
+        "ecosystem": "node",
+        "allocated_bytes": 500000,
+        "logical_bytes": 500000,
+        "unique_bytes": 500000,
+        "entries": 4,
+        "lower_bound": false,
+        "inclusive_allocated_bytes": 0,
+        "artifacts": 1
+      },
+      {
+        "key": "claude",
+        "label": "Claude",
+        "ecosystem": "claude",
+        "allocated_bytes": 63096,
+        "logical_bytes": 59100,
+        "unique_bytes": 63096,
+        "entries": 7,
+        "lower_bound": false,
+        "inclusive_allocated_bytes": 63096,
+        "artifacts": 3
+      }
+    ]
+  },
+  "matched": {
+    "count": 7,
+    "omitted": 0
+  },
+  "artifacts": [
+    {
+      "path": "/h/work/app/target",
+      "rule": "rust.target",
+      "label": "Rust build output",
+      "ecosystem": "rust",
+      "kind": "build",
+      "confidence": "recognized",
+      "basis": "project-marker",
+      "source": "cargo-book",
+      "scope": "subtree",
+      "layer": "project",
+      "allocated_bytes": 2004096,
+      "logical_bytes": 2000010,
+      "unique_bytes": 2004096,
+      "exclusive_allocated_bytes": 2004096,
+      "entries": 4,
+      "complete": true
+    },
+    {
+      "path": "/h/work/web/node_modules",
+      "rule": "node.node-modules",
+      "label": "Installed Node.js dependencies",
+      "ecosystem": "node",
+      "kind": "dependency",
+      "confidence": "inferred",
+      "basis": "project-marker",
+      "source": "npm-docs",
+      "scope": "subtree",
+      "layer": "project",
+      "allocated_bytes": 500000,
+      "logical_bytes": 500000,
+      "unique_bytes": 500000,
+      "exclusive_allocated_bytes": 500000,
+      "entries": 3,
+      "complete": true
+    },
+    {
+      "path": "/h/.cargo/registry",
+      "rule": "rust.registry",
+      "label": "Cargo registry cache and sources",
+      "ecosystem": "rust",
+      "kind": "cache",
+      "confidence": "recognized",
+      "basis": "layout",
+      "source": "cargo-book",
+      "scope": "subtree",
+      "layer": "location",
+      "allocated_bytes": 408192,
+      "logical_bytes": 400200,
+      "unique_bytes": 408192,
+      "exclusive_allocated_bytes": 408192,
+      "entries": 9,
+      "complete": true
+    },
+    {
+      "path": "/h/work/mix/target",
+      "rule": "rust.target",
+      "label": "Rust build output",
+      "ecosystem": "rust",
+      "kind": "build",
+      "confidence": "ambiguous",
+      "basis": "project-marker",
+      "source": "cargo-book",
+      "scope": "subtree",
+      "layer": "project",
+      "allocated_bytes": 300000,
+      "logical_bytes": 300000,
+      "unique_bytes": 300000,
+      "exclusive_allocated_bytes": 300000,
+      "entries": 2,
+      "complete": true,
+      "also": [
+        {
+          "rule": "jvm.maven-target",
+          "label": "Maven build output",
+          "ecosystem": "jvm",
+          "kind": "build",
+          "confidence": "ambiguous",
+          "layer": "project",
+          "via": "direct"
+        }
+      ]
+    },
+    {
+      "path": "/h/.claude",
+      "rule": "claude.home",
+      "label": "Claude Code home directory (other contents)",
+      "ecosystem": "claude",
+      "kind": "state",
+      "confidence": "recognized",
+      "basis": "registered-location",
+      "source": "claude-code-docs",
+      "scope": "subtree",
+      "layer": "location",
+      "allocated_bytes": 63096,
+      "logical_bytes": 59100,
+      "unique_bytes": 63096,
+      "exclusive_allocated_bytes": 9000,
+      "entries": 3,
+      "complete": true
+    },
+    {
+      "path": "/h/.claude/projects",
+      "rule": "claude.sessions",
+      "label": "Claude Code session transcripts",
+      "ecosystem": "claude",
+      "kind": "session",
+      "confidence": "recognized",
+      "basis": "layout",
+      "source": "claude-code-docs",
+      "scope": "subtree",
+      "layer": "location",
+      "allocated_bytes": 50000,
+      "logical_bytes": 50000,
+      "unique_bytes": 50000,
+      "exclusive_allocated_bytes": 50000,
+      "entries": 3,
+      "complete": true
+    },
+    {
+      "path": "/h/.claude/settings.json",
+      "rule": "claude.settings",
+      "label": "Claude Code settings",
+      "ecosystem": "claude",
+      "kind": "config",
+      "confidence": "recognized",
+      "basis": "layout",
+      "source": "claude-code-docs",
+      "scope": "entry",
+      "layer": "location",
+      "allocated_bytes": 4096,
+      "logical_bytes": 100,
+      "unique_bytes": 4096,
+      "exclusive_allocated_bytes": 4096,
+      "entries": 1,
+      "complete": true
+    }
+  ],
+  "issues": {
+    "total": 1,
+    "by_class": {
+      "operation_not_permitted": 1
+    },
+    "items": [
+      {
+        "path": "/h/locked",
+        "op": "readdir",
+        "class": "operation_not_permitted",
+        "message": "open: operation not permitted"
+      }
+    ]
+  }
+}

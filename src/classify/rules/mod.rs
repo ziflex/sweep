@@ -133,6 +133,10 @@ pub fn by_id(id: &str) -> Option<crate::classify::model::RuleId> {
         .map(crate::classify::model::RuleId)
 }
 
+/// Version of the rule set's *semantics* (reported in JSON). Incremented
+/// when an existing rule changes meaning, not when rules are added.
+pub const RULESET_VERSION: u32 = 1;
+
 /// Pseudo-location: the user's home directory.
 pub const HOME: &str = "home";
 

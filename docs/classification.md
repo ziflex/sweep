@@ -246,7 +246,7 @@ deeper). Rows nest, so they are a discovery aid and not a partition.
   *is* known (its name beside a marker), but its contents are unknown: the
   label stays and the figures are lower bounds.
 * Unknown layouts below a recognized home stay with the home's generic label
-  (`claude.home`, `codex.home`: "layout not recognized"); they are never given
+  (`claude.home`, `codex.home`: "other contents"); they are never given
   a specific name by guessing.
 * Context that the scan does not include (a project marker outside the scanned
   roots) cannot be seen: a `target` directory whose `Cargo.toml` is outside
@@ -289,7 +289,7 @@ Every rule appears here (the unit test `rules_are_documented` fails when one is 
 
 | Rule | Label | Where | Ecosystem / kind | Confidence | Scope | Source |
 |---|---|---|---|---|---|---|
-| `claude.home` | Claude Code state (layout not recognized) | registered `ai.claude.home` | claude/state | recognized | subtree | `claude-code-docs` |
+| `claude.home` | Claude Code home directory (other contents) | registered `ai.claude.home` | claude/state | recognized | subtree | `claude-code-docs` |
 | `claude.sessions` | Claude Code session transcripts | `projects` below `ai.claude.home` | claude/session | recognized | subtree | `claude-code-docs` |
 | `claude.history` | Claude Code prompt history | `history.jsonl` below `ai.claude.home` | claude/history | recognized | entry | `claude-code-docs` |
 | `claude.file-history` | Claude Code file checkpoints | `file-history` below `ai.claude.home` | claude/history | recognized | subtree | `claude-code-docs` |
@@ -319,7 +319,7 @@ Every rule appears here (the unit test `rules_are_documented` fails when one is 
 
 | Rule | Label | Where | Ecosystem / kind | Confidence | Scope | Source |
 |---|---|---|---|---|---|---|
-| `claude-desktop.home` | Claude Desktop data (layout not recognized) | registered `ai.claude.app-support` | claude/state | recognized | subtree | `targets.md` |
+| `claude-desktop.home` | Claude Desktop data directory (other contents) | registered `ai.claude.app-support` | claude/state | recognized | subtree | `targets.md` |
 | `claude-desktop.config` | Claude Desktop configuration | `claude_desktop_config.json` below `ai.claude.app-support` | claude/config | inferred | entry | `electron-convention` |
 | `claude-desktop.cache` | Claude Desktop browser-engine cache | `Cache` below `ai.claude.app-support` | claude/cache | inferred | subtree | `electron-convention` |
 | `claude-desktop.code-cache` | Claude Desktop compiled-code cache | `Code Cache` below `ai.claude.app-support` | claude/cache | inferred | subtree | `electron-convention` |
@@ -333,7 +333,7 @@ Every rule appears here (the unit test `rules_are_documented` fails when one is 
 
 | Rule | Label | Where | Ecosystem / kind | Confidence | Scope | Source |
 |---|---|---|---|---|---|---|
-| `codex.home` | Codex state (layout not recognized) | registered `ai.codex.home` | codex/state | recognized | subtree | `codex-source` |
+| `codex.home` | Codex home directory (other contents) | registered `ai.codex.home` | codex/state | recognized | subtree | `codex-source` |
 | `codex.history` | Codex prompt history | `history.jsonl` below `ai.codex.home` | codex/history | recognized | entry | `codex-source` |
 | `codex.config` | Codex configuration | `config.toml` below `ai.codex.home` | codex/config | inferred | entry | `codex-unverified` |
 | `codex.auth` | Codex login credentials | `auth.json` below `ai.codex.home` | codex/credentials | inferred | entry | `codex-unverified` |
@@ -344,7 +344,7 @@ Every rule appears here (the unit test `rules_are_documented` fails when one is 
 | `codex.skills` | Codex skills | `skills` below `ai.codex.home` | codex/plugin | inferred | subtree | `codex-unverified` |
 | `codex.prompts` | Codex custom prompts | `prompts` below `ai.codex.home` | codex/config | inferred | subtree | `codex-unverified` |
 | `codex.worktrees` | Codex agent worktrees | `worktrees` below `ai.codex.home` | codex/workspace | inferred | subtree | `codex-unverified` |
-| `codex.app-support` | Codex application data (layout not recognized) | registered `ai.codex.app-support` | codex/state | recognized | subtree | `targets.md` |
+| `codex.app-support` | Codex data directory (other contents) | registered `ai.codex.app-support` | codex/state | recognized | subtree | `targets.md` |
 
 #### Rust
 

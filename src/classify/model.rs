@@ -115,6 +115,13 @@ name_enum! {
 }
 
 impl Kind {
+    /// Kinds that describe project structure or a tool's home rather than a
+    /// storage artifact: counted and listed as artifacts only when asked for
+    /// by kind.
+    pub fn is_structural(self) -> bool {
+        matches!(self, Kind::Project | Kind::Home | Kind::Source)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Kind::Build => "Build output",

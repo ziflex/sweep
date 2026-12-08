@@ -17,7 +17,7 @@ pub(super) static RULES: &[Rule] = &[
     // ---- Claude Code: ~/.claude (or CLAUDE_CONFIG_DIR)
     target!(
         "claude.home",
-        "Claude Code state (layout not recognized)",
+        "Claude Code home directory (other contents)",
         Claude,
         State,
         Subtree,
@@ -260,7 +260,7 @@ pub(super) static RULES: &[Rule] = &[
     // ---- Claude Desktop: ~/Library/Application Support/Claude
     target!(
         "claude-desktop.home",
-        "Claude Desktop data (layout not recognized)",
+        "Claude Desktop data directory (other contents)",
         Claude,
         State,
         Subtree,
@@ -369,7 +369,7 @@ pub(super) static RULES: &[Rule] = &[
     // ---- Codex: ~/.codex (or CODEX_HOME)
     target!(
         "codex.home",
-        "Codex state (layout not recognized)",
+        "Codex home directory (other contents)",
         Codex,
         State,
         Subtree,
@@ -489,7 +489,7 @@ pub(super) static RULES: &[Rule] = &[
     ),
     target!(
         "codex.app-support",
-        "Codex application data (layout not recognized)",
+        "Codex data directory (other contents)",
         Codex,
         State,
         Subtree,

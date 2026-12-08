@@ -59,6 +59,25 @@ impl Acc {
     }
 }
 
+/// Restricts reports to some ecosystems and kinds (both empty = everything).
+/// A rule is accepted when it matches every non-empty list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Selector {
+    pub ecosystems: Vec<Ecosystem>,
+    pub kinds: Vec<Kind>,
+}
+
+impl Selector {
+    pub fn is_empty(&self) -> bool {
+        self.ecosystems.is_empty() && self.kinds.is_empty()
+    }
+
+    pub fn accepts(&self, r: &super::model::Rule) -> bool {
+        (self.ecosystems.is_empty() || self.ecosystems.contains(&r.ecosystem))
+            && (self.kinds.is_empty() || self.kinds.contains(&r.kind))
+    }
+}
+
 /// Partitions a summary can be folded into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GroupBy {
@@ -456,6 +475,13 @@ impl Summary {
 
     /// Folds the exclusive attribution into a partition, largest first.
     pub fn groups(&self, by: GroupBy) -> Vec<Group> {
+        self.groups_where(by, &Selector::default())
+    }
+
+    /// [`Summary::groups`] restricted to the labels `sel` accepts. The
+    /// result is a part of the partition, not a partition: it does not add
+    /// up to the scan totals unless the selector is empty.
+    pub fn groups_where(&self, by: GroupBy, sel: &Selector) -> Vec<Group> {
         let mut m: HashMap<String, Group> = HashMap::new();
         let describe = |rule: RuleId, conf: Confidence| -> (String, String, Group) {
             let r = rule.rule();
@@ -482,10 +508,17 @@ impl Summary {
             (key, label, g)
         };
         for (&(rule, conf), a) in &self.excl {
+            if !sel.accepts(RuleId(rule).rule()) {
+                continue;
+            }
             let (key, _, g) = describe(RuleId(rule), conf);
             m.entry(key).or_insert(g).exclusive.add(a);
         }
         for r in self.artifacts.iter().filter(|r| r.primary) {
+            let kind = r.rule.rule().kind;
+            if !sel.accepts(r.rule.rule()) || (kind.is_structural() && !sel.kinds.contains(&kind)) {
+                continue;
+            }
             let (key, _, g) = describe(r.rule, r.confidence);
             let e = m.entry(key).or_insert(g);
             e.artifacts += 1;

@@ -25,7 +25,7 @@ pub use engine::{Locations, classify, find_node};
 pub use index::{BuildStats, Classification, Effective, Evidence, IndexMemory, Label, Via};
 pub use model::{Basis, Confidence, Ecosystem, Kind, Layer, Marker, Place, Rule, RuleId, Scope};
 pub use summary::{
-    Acc, ArtifactRoot, Group, GroupBy, Summary, UnclassifiedDir, unclassified_locations,
+    Acc, ArtifactRoot, Group, GroupBy, Selector, Summary, UnclassifiedDir, unclassified_locations,
 };
 
 #[cfg(test)]

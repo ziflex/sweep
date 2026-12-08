@@ -522,3 +522,130 @@ fn scan_text_golden() {
     );
     golden("scan.golden.txt", &text_scan(&r, None));
 }
+
+// ------------------------------------------------------------- artifacts
+
+fn artifacts_fixture() -> MemFs {
+    let m = MemFs::new();
+    m.file("/h/work/app/Cargo.toml", 100, 4096)
+        .file("/h/work/app/src/main.rs", 100, 4096)
+        .file("/h/work/app/target/CACHEDIR.TAG", 10, 4096)
+        .file("/h/work/app/target/debug/app", 2_000_000, 2_000_000)
+        .file("/h/work/mix/Cargo.toml", 1, 4096)
+        .file("/h/work/mix/pom.xml", 1, 4096)
+        .file("/h/work/mix/target/z", 300_000, 300_000)
+        .file("/h/work/web/package.json", 100, 4096)
+        .file("/h/work/web/node_modules/dep/index.js", 500_000, 500_000)
+        .file("/h/work/lone/target/x", 250_000, 250_000)
+        .file("/h/.claude/projects/a/s.jsonl", 50_000, 50_000)
+        .file("/h/.claude/settings.json", 100, 4096)
+        .file("/h/.claude/odd/blob", 9_000, 9_000)
+        .file("/h/.cargo/registry/cache/c.crate", 400_000, 400_000)
+        .file("/h/.cargo/registry/src/i/dep-1/Cargo.toml", 100, 4096)
+        .file("/h/.cargo/registry/src/i/dep-1/target/x", 100, 4096)
+        .file("/h/locked/f", 1, 4096)
+        .fail_open("/h/locked", libc::EPERM);
+    m
+}
+
+fn artifacts_report(
+    sel: sweep::classify::Selector,
+    by: sweep::classify::GroupBy,
+    unclassified: bool,
+) -> report::ArtifactsReport {
+    use sweep::classify::{Locations, Summary, classify};
+    let res = scan_fs(artifacts_fixture(), &["/h"]);
+    let targets = sweep::targets::resolve(&sweep::targets::Env {
+        home: PathBuf::from("/h"),
+        getenv: &|_| None,
+        read_file: &|_| None,
+        probe: None,
+    });
+    let locs = Locations::from_targets(std::path::Path::new("/h"), &targets);
+    let cls = classify(&res, &locs, 1, &|| false).unwrap();
+    let sum = Summary::compute(&res, &cls, &|| false).unwrap();
+    report::build_artifacts(
+        &res,
+        &cls,
+        &sum,
+        &report::ArtifactOptions {
+            top: 0,
+            min_size: 0,
+            sort: SortKey::Allocated,
+            group_by: by,
+            selector: sel,
+            unclassified,
+        },
+        &meta(),
+        0,
+    )
+}
+
+#[test]
+fn artifacts_goldens() {
+    use sweep::classify::{GroupBy, Selector};
+    let r = artifacts_report(Selector::default(), GroupBy::Ecosystem, false);
+    golden("artifacts.golden.json", &json(&r));
+    let mut out = Vec::new();
+    report::write_artifacts_text(
+        &r,
+        &mut out,
+        &TextOptions {
+            home: Some(PathBuf::from("/h")),
+        },
+    )
+    .unwrap();
+    golden("artifacts.golden.txt", &String::from_utf8(out).unwrap());
+}
+
+#[test]
+fn artifacts_groups_reconcile_for_every_partition() {
+    use sweep::classify::{GroupBy, Selector};
+    for by in GroupBy::ALL {
+        let r = artifacts_report(Selector::default(), by, false);
+        let u = r.accounting.unclassified.unwrap();
+        let sum: u64 = r
+            .accounting
+            .groups
+            .iter()
+            .map(|g| g.exclusive.allocated_bytes)
+            .sum::<u64>()
+            + u.allocated_bytes;
+        assert_eq!(sum, r.totals.allocated_bytes, "{by:?}");
+        let logical: u64 = r
+            .accounting
+            .groups
+            .iter()
+            .map(|g| g.exclusive.logical_bytes)
+            .sum::<u64>()
+            + u.logical_bytes;
+        assert_eq!(logical, r.totals.logical_bytes, "{by:?}");
+        assert!(r.accounting.reconciles);
+        // Incomplete storage stays a lower bound, never zero.
+        assert!(r.totals.lower_bound);
+        assert!(
+            r.accounting
+                .groups
+                .iter()
+                .any(|g| g.exclusive.incomplete > 0)
+                || u.incomplete > 0
+        );
+    }
+}
+
+#[test]
+fn artifacts_conflict_is_reported_as_ambiguous_with_alternatives() {
+    use sweep::classify::{GroupBy, Selector};
+    let r = artifacts_report(Selector::default(), GroupBy::Confidence, false);
+    let row = r
+        .artifacts
+        .iter()
+        .find(|a| a.path == "/h/work/mix/target")
+        .unwrap();
+    assert_eq!(row.confidence, "ambiguous");
+    assert!(row.also.iter().any(|a| a.confidence == "ambiguous"));
+    // Opaque stores do not make projects: nothing is found inside the registry.
+    assert!(r.artifacts.iter().all(|a| !a.path.contains("dep-1")));
+    // A lone `target` is not an artifact.
+    assert!(r.artifacts.iter().all(|a| a.path != "/h/work/lone/target"));
+}
