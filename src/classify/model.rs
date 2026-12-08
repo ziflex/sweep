@@ -204,6 +204,21 @@ name_enum! {
     }
 }
 
+impl Provenance {
+    /// How much observation backs a label; a larger value is stronger
+    /// evidence. When several entry points of a scan reach the same entry
+    /// for the same rule, the strongest provenance describes it
+    /// (docs/classification.md, *Registered locations and narrow scans*).
+    /// Independent of declaration order, which is not a contract.
+    pub const fn strength(self) -> u8 {
+        match self {
+            Provenance::Observed => 2,
+            Provenance::AnchorOutside => 1,
+            Provenance::Outside => 0,
+        }
+    }
+}
+
 name_enum! {
     /// Whether a label describes the entry alone or its whole subtree.
     Scope {
@@ -255,6 +270,14 @@ impl Expect {
     /// A regular file or a directory (`.git` is a directory in a clone and
     /// a file in a linked worktree).
     pub const FILE_OR_DIR: Expect = Expect(Self::FILE.0 | Self::DIR.0);
+    /// The roots that can receive *context* from an enclosing registered
+    /// location or opaque name when a scan starts inside it. Context is
+    /// attribution of a descendant to a subtree rule, not recognition of
+    /// the location, so the root need not be of the location's own kind: a
+    /// regular file below a directory location qualifies. Symbolic links
+    /// (never followed), entries of unknown or other kinds and entries
+    /// without scanned metadata never do, like for every other predicate.
+    pub const CONTEXT_ROOT: Expect = Self::FILE_OR_DIR;
 
     fn kind_ok(self, k: FsKind) -> bool {
         // Symlink, Unknown and Other are never in a set.

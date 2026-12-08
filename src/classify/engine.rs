@@ -287,19 +287,31 @@ fn descend_pattern(
 ///
 /// A rule's location is the pattern `anchor ++ path`. Every entry point of
 /// the result (trees and matched requested roots, most specific first) is
-/// compared with it component by component:
+/// compared with it component by component. Two responsibilities are kept
+/// apart:
 ///
-/// * an entry point at or above the location: the rest of the pattern is
-///   descended from it. Provenance is `Observed` when the entry point is at
-///   or above the anchor (the anchor and the layout below it were
-///   observed), `AnchorOutside` otherwise. A location spelled the same way
-///   from several entry points is taken from the most specific one: an
-///   independently scanned nested tree, not the covering tree's excluded
-///   placeholder for it;
-/// * a tree root strictly below the location: the location is unobserved
-///   context. Only subtree rules apply, only the deepest such location per
-///   tree root (as inheritance would choose), and only if no location label
-///   lands on the root itself; provenance `Outside`.
+/// * **Identity: which entry is the location?** An entry point at or above
+///   the location descends the rest of the pattern. A location spelled the
+///   same way from several entry points is the entry reached by the most
+///   specific one: an independently scanned nested tree, not the covering
+///   tree's excluded placeholder for it. Later entry points that reach
+///   another entry for that spelling are discarded; those that reach the
+///   same entry (a covered root, a scanner-recorded alias) are not.
+/// * **Evidence: how well was it observed?** For each authoritative entry
+///   the strongest provenance among the entry points that reached it
+///   applies ([`Provenance::strength`]): `Observed` when some entry point is
+///   at or above the anchor (the anchor and the layout below it were
+///   observed), `AnchorOutside` otherwise. A redundant requested root
+///   therefore never weakens what another entry point observed. Nothing is
+///   combined across rules or across entries.
+///
+/// A tree root strictly below the location gets the location as *context*
+/// (`Outside`): only subtree rules, only the deepest such location per
+/// root (as inheritance would choose), only if no location label lands on
+/// the root itself, and for any root whose metadata establishes a regular
+/// file or a directory ([`Expect::CONTEXT_ROOT`]): context is attribution
+/// to a descendant, not recognition of the location, so the root need not
+/// have the location's own kind.
 ///
 /// Labels that were not fully observed are capped at `Inferred`.
 fn locations(
@@ -315,11 +327,15 @@ fn locations(
         .iter()
         .map(|e| (components(e.path).collect(), e))
         .collect();
-    let mut claimed: HashSet<(u16, Vec<u8>)> = HashSet::new();
-    let mut labelled: HashSet<(u16, u32)> = HashSet::new();
     let mut on_node: HashSet<u32> = HashSet::new();
     // (tree root, location depth, rule)
     let mut outside: Vec<(u32, usize, u16)> = Vec::new();
+    // Per rule, reused: the entry each spelling of the location resolved to
+    // (identity) and the strongest provenance per entry (evidence).
+    let mut claimed: HashMap<Vec<u8>, u32> = HashMap::new();
+    let mut best: HashMap<u32, Provenance> = HashMap::new();
+    let mut found: Vec<(NodeId, Vec<u8>)> = Vec::new();
+    let mut resolved: Vec<(u32, Provenance)> = Vec::new();
     let mut anchors: Vec<&'static str> = c.loc.keys().copied().collect();
     anchors.sort_unstable();
     for a in anchors {
@@ -331,6 +347,8 @@ fn locations(
         for lr in &c.loc[a] {
             let rule = c.rule(lr.rule);
             let pat: Vec<&[u8]> = acomps.iter().chain(lr.path.iter()).copied().collect();
+            claimed.clear();
+            best.clear();
             for (ec, e) in &points {
                 let (en, top, epath) = (&e.node, &e.tree_root, e.path);
                 let k = ec.len();
@@ -343,34 +361,48 @@ fn locations(
                     } else {
                         Provenance::AnchorOutside
                     };
-                    let mut found = Vec::new();
+                    found.clear();
                     descend_pattern(res, *en, epath, &pat[k..], &mut found);
-                    for (n, spelled) in found {
-                        // Claimed even when rejected below: a less specific
-                        // entry point's view of the same path must not
-                        // stand in for it.
-                        if !claimed.insert((lr.rule, spelled)) || !labelled.insert((lr.rule, n.0)) {
+                    for (n, spelled) in found.drain(..) {
+                        // Identity: the first (most specific) entry point
+                        // to resolve a spelling decides its entry, even when
+                        // the entry is rejected below: a less specific entry
+                        // point's view of the same spelling (a placeholder)
+                        // must not stand in for it.
+                        if *claimed.entry(spelled).or_insert(n.0) != n.0 {
                             continue;
                         }
-                        if !rule.entry.describes(res.node(n)) {
-                            stats.rejected += 1;
-                            continue;
+                        // Evidence: the strongest provenance for the entry.
+                        let slot = best.entry(n.0).or_insert(prov);
+                        if prov.strength() > slot.strength() {
+                            *slot = prov;
                         }
-                        let confidence = match prov {
-                            Provenance::Observed => rule.confidence,
-                            _ => rule.confidence.max(Confidence::Inferred),
-                        };
-                        on_node.insert(n.0);
-                        raw.push(Raw {
-                            node: n.0,
-                            rule: lr.rule,
-                            confidence,
-                            prov,
-                        });
                     }
                 } else if *top && rule.scope == Scope::Subtree && matches(&pat, &ec[..pat.len()]) {
                     outside.push((en.0, pat.len(), lr.rule));
                 }
+            }
+            resolved.clear();
+            resolved.extend(best.drain());
+            resolved.sort_unstable_by_key(|r| r.0);
+            for &(n, prov) in &resolved {
+                // Direct recognition: the entry at the location is of the
+                // kind the rule describes.
+                if !rule.entry.describes(res.node(NodeId(n))) {
+                    stats.rejected += 1;
+                    continue;
+                }
+                let confidence = match prov {
+                    Provenance::Observed => rule.confidence,
+                    _ => rule.confidence.max(Confidence::Inferred),
+                };
+                on_node.insert(n);
+                raw.push(Raw {
+                    node: n,
+                    rule: lr.rule,
+                    confidence,
+                    prov,
+                });
             }
         }
         if cancelled() {
@@ -387,16 +419,17 @@ fn locations(
             j += 1;
         }
         let deepest = outside[i..j].iter().map(|o| o.1).max().unwrap_or(0);
-        if !on_node.contains(&root) {
+        // Contextual attribution: the root only has to be an established
+        // file or directory, not the kind the location itself is.
+        if !on_node.contains(&root) && Expect::CONTEXT_ROOT.describes(res.node(NodeId(root))) {
             for &(_, d, r) in &outside[i..j] {
-                let rule = c.rule(r);
-                if d != deepest || !rule.entry.describes(res.node(NodeId(root))) {
+                if d != deepest {
                     continue;
                 }
                 raw.push(Raw {
                     node: root,
                     rule: r,
-                    confidence: rule.confidence.max(Confidence::Inferred),
+                    confidence: c.rule(r).confidence.max(Confidence::Inferred),
                     prov: Provenance::Outside,
                 });
             }
@@ -407,19 +440,19 @@ fn locations(
     // `…/node_modules/…` or `…/__pycache__/…` is inside an opaque store.
     // The name of every ancestor of a resolved root path is known (the
     // scanner resolved it), so the deepest such name gives context; the
-    // root's own name is examined by the project walk.
+    // root's own name is examined by the project walk. Like registered
+    // locations, only subtree rules give context, to any established file
+    // or directory root.
     for (ec, e) in &points {
         let (en, top) = (&e.node, e.tree_root);
-        if !top || ec.len() < 2 {
+        if !top || ec.len() < 2 || !Expect::CONTEXT_ROOT.describes(res.node(*en)) {
             continue;
         }
-        let found = ec[..ec.len() - 1]
-            .iter()
-            .rev()
-            .find_map(|name| c.named_rule(name).filter(|r| c.rule(*r).opaque));
-        if let Some(r) = found
-            && c.rule(r).entry.describes(res.node(*en))
-        {
+        let found = ec[..ec.len() - 1].iter().rev().find_map(|name| {
+            c.named_rule(name)
+                .filter(|r| c.rule(*r).opaque && c.rule(*r).scope == Scope::Subtree)
+        });
+        if let Some(r) = found {
             raw.push(Raw {
                 node: en.0,
                 rule: r,
@@ -595,6 +628,9 @@ fn resolve(mut raw: Vec<Raw>) -> (Vec<Direct>, Vec<Label>) {
             rule.basis() as u8,
             r.rule,
             r.confidence,
+            // Several raws of one rule on one entry (it was reached from
+            // several entry points): the best-observed one is first.
+            u8::MAX - r.prov.strength(),
         )
     });
     let mut direct: Vec<Direct> = Vec::new();

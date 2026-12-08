@@ -553,8 +553,18 @@ fn artifacts_report(
     by: sweep::classify::GroupBy,
     unclassified: bool,
 ) -> report::ArtifactsReport {
+    artifacts_report_of(artifacts_fixture(), &["/h"], sel, by, unclassified)
+}
+
+fn artifacts_report_of(
+    fs: MemFs,
+    roots: &[&str],
+    sel: sweep::classify::Selector,
+    by: sweep::classify::GroupBy,
+    unclassified: bool,
+) -> report::ArtifactsReport {
     use sweep::classify::{Locations, Summary, classify};
-    let res = scan_fs(artifacts_fixture(), &["/h"]);
+    let res = scan_fs(fs, roots);
     let targets = sweep::targets::resolve(&sweep::targets::Env {
         home: PathBuf::from("/h"),
         getenv: &|_| None,
@@ -648,4 +658,117 @@ fn artifacts_conflict_is_reported_as_ambiguous_with_alternatives() {
     assert!(r.artifacts.iter().all(|a| !a.path.contains("dep-1")));
     // A lone `target` is not an artifact.
     assert!(r.artifacts.iter().all(|a| a.path != "/h/work/lone/target"));
+}
+
+// ----------------------------------------- narrow scans and requested roots
+// (docs/classification.md, *Registered locations and narrow scans*)
+
+fn claude_fs() -> MemFs {
+    let m = MemFs::new();
+    m.file("/h/.claude/projects/p1/session.jsonl", 40_000, 40_960)
+        .file("/h/.claude/projects/p1/other.jsonl", 9_000, 12_288)
+        .file("/h/.claude/history.jsonl", 100, 4096)
+        .file("/h/.claude/settings.json", 100, 4096);
+    m
+}
+
+fn artifacts_of(roots: &[&str]) -> report::ArtifactsReport {
+    use sweep::classify::{GroupBy, Selector};
+    artifacts_report_of(
+        claude_fs(),
+        roots,
+        Selector::default(),
+        GroupBy::Kind,
+        false,
+    )
+}
+
+fn text_of(r: &report::ArtifactsReport) -> String {
+    let mut out = Vec::new();
+    report::write_artifacts_text(
+        r,
+        &mut out,
+        &TextOptions {
+            home: Some(PathBuf::from("/h")),
+        },
+    )
+    .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn row<'a>(r: &'a report::ArtifactsReport, path: &str) -> &'a report::ArtifactRow {
+    r.artifacts
+        .iter()
+        .find(|a| a.path == path)
+        .unwrap_or_else(|| panic!("no artifact at {path}"))
+}
+
+/// `sweep artifacts ~/.claude` and `sweep artifacts ~/.claude ~/.claude/projects`
+/// observe the same entries and must say the same.
+#[test]
+fn a_redundant_covered_root_does_not_change_the_artifacts_report() {
+    let a = artifacts_of(&["/h/.claude"]);
+    let b = artifacts_of(&["/h/.claude", "/h/.claude/projects"]);
+    let c = artifacts_of(&["/h/.claude/projects", "/h/.claude"]);
+    for r in [&a, &b, &c] {
+        let s = row(r, "/h/.claude/projects");
+        assert_eq!(
+            (s.rule, s.confidence, s.provenance),
+            ("claude.sessions", "recognized", "observed")
+        );
+    }
+    let rows = |r: &report::ArtifactsReport| {
+        r.artifacts
+            .iter()
+            .map(|a| {
+                (
+                    a.path.clone(),
+                    a.rule,
+                    a.confidence,
+                    a.provenance,
+                    a.allocated_bytes,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&a), rows(&b));
+    assert_eq!(rows(&a), rows(&c));
+    assert!(!text_of(&b).contains("outside the scan"));
+}
+
+/// `sweep artifacts ~/.claude/projects/p1/session.jsonl` keeps the context
+/// of the enclosing location, labelled as context, with only its own bytes.
+#[test]
+fn a_file_scan_inside_a_location_is_context_with_its_own_bytes() {
+    let r = artifacts_of(&["/h/.claude/projects/p1/session.jsonl"]);
+    assert_eq!(r.artifacts.len(), 1);
+    let a = &r.artifacts[0];
+    assert_eq!(
+        (a.rule, a.confidence, a.provenance),
+        ("claude.sessions", "inferred", "location-outside-scan")
+    );
+    assert_eq!(
+        a.allocated_bytes, 40_960,
+        "the file, not the enclosing artifact"
+    );
+    assert_eq!(a.entries, 1);
+    assert_eq!(r.totals.allocated_bytes, 40_960);
+    let u = r.accounting.unclassified.as_ref();
+    assert!(u.is_none_or(|u| u.allocated_bytes == 0));
+    assert!(r.accounting.reconciles);
+    assert!(text_of(&r).contains("context only: location outside the scan"));
+    // A scan of the directory around it says the same about the directory.
+    let d = artifacts_of(&["/h/.claude/projects/p1"]);
+    let da = row(&d, "/h/.claude/projects/p1");
+    assert_eq!(
+        (da.rule, da.confidence, da.provenance),
+        (a.rule, a.confidence, a.provenance)
+    );
+    // Direct recognition of the location from its parent is not context.
+    let p = artifacts_of(&["/h/.claude/projects"]);
+    assert_eq!(
+        row(&p, "/h/.claude/projects").provenance,
+        "anchor-outside-scan"
+    );
+    assert!(text_of(&p).contains("anchor outside the scan"));
 }

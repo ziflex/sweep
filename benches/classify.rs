@@ -674,5 +674,226 @@ fn nested_roots(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, trees, wide_dir, explorer_paths, nested_roots);
+/// A tree described by file paths below `root`, for the location
+/// benchmarks (the shape benchmarks above use no registered locations).
+#[derive(Default)]
+struct PathTree {
+    kids: std::collections::BTreeMap<Vec<u8>, PathTree>,
+    file: bool,
+}
+
+impl PathTree {
+    fn add(&mut self, rel: &str) {
+        let mut cur = self;
+        let parts: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+        for (i, c) in parts.iter().enumerate() {
+            cur = cur.kids.entry(c.as_bytes().to_vec()).or_default();
+            cur.file = i + 1 == parts.len();
+        }
+    }
+}
+
+/// Builds `tree` as a tree rooted at `root` (a directory unless
+/// `root_is_file`), with requested roots `(resolved path, status)` bound to
+/// the entries at those paths.
+fn path_result(
+    root: &[u8],
+    root_is_file: bool,
+    tree: &PathTree,
+    roots: &[(String, RootStatus)],
+) -> ScanResult {
+    let build = |recs: Vec<RootRecord>| {
+        let mut ino = 1;
+        let mut b = ScanBuilder::new();
+        let m = if root_is_file {
+            file_meta(&mut ino, 4096)
+        } else {
+            dir_meta(&mut ino)
+        };
+        let r = b.add_tree(root, &m, State::Scanned).unwrap();
+        let mut queue = std::collections::VecDeque::from([(r, tree)]);
+        while let Some((parent, t)) = queue.pop_front() {
+            if t.kids.is_empty() {
+                continue;
+            }
+            let metas: Vec<Meta> = t
+                .kids
+                .values()
+                .map(|k| {
+                    if k.file {
+                        file_meta(&mut ino, 4096)
+                    } else {
+                        dir_meta(&mut ino)
+                    }
+                })
+                .collect();
+            let first = b
+                .add_children(
+                    parent,
+                    t.kids.iter().zip(&metas).map(|((name, k), m)| ChildSpec {
+                        name,
+                        meta: Some(m),
+                        kind: if k.file { Kind::File } else { Kind::Dir },
+                        state: State::Scanned,
+                    }),
+                )
+                .unwrap();
+            for (i, k) in t.kids.values().enumerate() {
+                queue.push_back((NodeId::from_index(first.index() + i), k));
+            }
+        }
+        b.finish(recs, ScanInfo::default())
+    };
+    let probe = build(Vec::new());
+    let recs = roots
+        .iter()
+        .map(|(p, st)| RootRecord {
+            requested: PathBuf::from(p),
+            path: Some(PathBuf::from(p)),
+            status: *st,
+            node: sweep::classify::find_node(&probe, p.as_bytes()),
+            issue: None,
+        })
+        .collect();
+    build(recs)
+}
+
+/// Registered locations as target discovery resolves them for `/r/home`.
+fn registered_locations() -> Locations {
+    let targets = sweep::targets::resolve(&sweep::targets::Env {
+        home: PathBuf::from("/r/home"),
+        getenv: &|_| None,
+        read_file: &|_| None,
+        probe: None,
+    });
+    Locations::from_targets(std::path::Path::new("/r/home"), &targets)
+}
+
+/// Resolution of registered locations: a large home with several tool
+/// locations, the same scan with many redundant covered requested roots, a
+/// wildcard location (`/private/var/folders/*/*/C`), and narrow file and
+/// directory roots.
+fn locations_paths(c: &mut Criterion) {
+    let (projects, files, crates, apps, shards) = if full_run() {
+        (400, 40, 3_000, 800, 40)
+    } else {
+        (20, 5, 50, 20, 4)
+    };
+    let mut home = PathTree::default();
+    for p in 0..projects {
+        for f in 0..files {
+            home.add(&format!(".claude/projects/p{p:04}/s{f}.jsonl"));
+        }
+    }
+    for k in 0..crates {
+        home.add(&format!(".cargo/registry/src/idx/c{k:05}-1.0.0/src/lib.rs"));
+        home.add(&format!(".cargo/registry/src/idx/c{k:05}-1.0.0/Cargo.toml"));
+    }
+    for a in 0..apps {
+        home.add(&format!("Library/Caches/app{a:04}/blob"));
+    }
+    for d in 0..365 {
+        home.add(&format!(
+            ".codex/sessions/2026/{:02}/{:02}/r{d}.jsonl",
+            d / 31 + 1,
+            d % 31 + 1
+        ));
+    }
+    let broad = path_result(
+        b"/r/home",
+        false,
+        &home,
+        &[("/r/home".into(), RootStatus::Scanned)],
+    );
+    // Covered requested roots: every project directory (the shape of
+    // `sweep artifacts ~ ~/.claude/projects/p0000 ...`).
+    let mut overlapping: Vec<(String, RootStatus)> = vec![("/r/home".into(), RootStatus::Scanned)];
+    overlapping.push(("/r/home/.claude/projects".into(), RootStatus::Covered));
+    for p in 0..projects {
+        overlapping.push((
+            format!("/r/home/.claude/projects/p{p:04}"),
+            RootStatus::Covered,
+        ));
+    }
+    for k in 0..crates.min(2_000) {
+        overlapping.push((
+            format!("/r/home/.cargo/registry/src/idx/c{k:05}-1.0.0"),
+            RootStatus::Covered,
+        ));
+    }
+    let many = path_result(b"/r/home", false, &home, &overlapping);
+    // Wildcard location: shards × users with a `C` and a `T` each.
+    let mut vf = PathTree::default();
+    for a in 0..shards {
+        for b in 0..shards {
+            vf.add(&format!("{a:02}/u{b:03}/C/com.app/cache.db"));
+            vf.add(&format!("{a:02}/u{b:03}/T/tmp.bin"));
+            vf.add(&format!("{a:02}/u{b:03}/0/x"));
+        }
+    }
+    let wild = path_result(
+        b"/private/var/folders",
+        false,
+        &vf,
+        &[("/private/var/folders".into(), RootStatus::Scanned)],
+    );
+    // Narrow roots.
+    let mut sess = PathTree::default();
+    for f in 0..files {
+        sess.add(&format!("s{f}.jsonl"));
+    }
+    let dir_root = path_result(
+        b"/r/home/.claude/projects/p0000",
+        false,
+        &sess,
+        &[("/r/home/.claude/projects/p0000".into(), RootStatus::Scanned)],
+    );
+    let file_root = path_result(
+        b"/r/home/.claude/projects/p0000/s0.jsonl",
+        true,
+        &PathTree::default(),
+        &[(
+            "/r/home/.claude/projects/p0000/s0.jsonl".into(),
+            RootStatus::Scanned,
+        )],
+    );
+    let locs = registered_locations();
+    let mut g = c.benchmark_group("classify/locations");
+    g.sample_size(10);
+    for (name, res) in [
+        ("broad_home", &broad),
+        ("overlapping_roots", &many),
+        ("wildcard_var_folders", &wild),
+        ("narrow_dir_root", &dir_root),
+        ("narrow_file_root", &file_root),
+    ] {
+        let cls = classify(res, &locs, 1, &|| false).unwrap();
+        // A benchmark of a classifier that labels nothing measures nothing.
+        if name != "narrow_file_root" {
+            assert!(cls.build_stats().matches > 0, "{name} is labelled");
+        }
+        if full_run() {
+            println!(
+                "classify/locations/{name}: {} entries, {} requested roots, {} labelled, {:?}",
+                res.len(),
+                res.roots().len(),
+                cls.direct_len(),
+                cls.build_stats().elapsed
+            );
+        }
+        g.bench_function(name, |b| {
+            b.iter(|| classify(res, &locs, 1, &|| false).unwrap())
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    trees,
+    wide_dir,
+    explorer_paths,
+    nested_roots,
+    locations_paths
+);
 criterion_main!(benches);

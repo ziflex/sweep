@@ -601,6 +601,14 @@ pub fn write_artifacts_text<W: Write>(
                 "{:>11}  {} - {} evidence, rule {}, source {}",
                 "", a.label, a.basis, a.rule, a.source
             );
+            // A label that rests on a location outside the scan says so:
+            // the figure above is what this scan observed, not the whole
+            // enclosing artifact.
+            match a.provenance {
+                "anchor-outside-scan" => ev.push_str("; anchor outside the scan"),
+                "location-outside-scan" => ev.push_str("; context only: location outside the scan"),
+                _ => {}
+            }
             for x in &a.also {
                 let rel = if x.via == "direct" {
                     if x.confidence == "ambiguous" {

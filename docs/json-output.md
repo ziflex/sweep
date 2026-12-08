@@ -126,7 +126,11 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
 * `classification`: `{ruleset_version, rules, group_by, classify_ms}`.
   `ruleset_version` changes when a rule's meaning changes; new rules do not
   change it. It is **2** since typed evidence (classification.md, *Typed
-  evidence*): existing rules no longer match entries of the wrong kind.
+  evidence*): existing rules no longer match entries of the wrong kind. The
+  evidence-aggregation and contextual-attribution corrections that followed
+  (redundant requested roots, narrow regular-file roots) change no rule's
+  meaning and ship in the same, not yet released, `artifacts` document kind,
+  so the version stays 2.
 * `accounting`: `{attribution: "exclusive", reconciles, partition_complete,
   scan_allocated_bytes, attributed_allocated_bytes, unclassified?, groups}`.
   Each entry's own bytes are in exactly one group, so `groups` plus
@@ -155,7 +159,12 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
   confidence, layer, via: direct|inherited, provenance, from?, from_b64?}`.
   `provenance` *(added)* ∈ `observed|anchor-outside-scan|location-outside-scan`:
   whether the registered location behind the label was itself in the scan
-  (classification.md, *Registered locations and narrow scans*).
+  (classification.md, *Registered locations and narrow scans*). It is the
+  strongest provenance among the scan's entry points that reached the entry,
+  so a redundant requested root never weakens it. `location-outside-scan` is
+  context: the scan was rooted inside the location (a directory or a regular
+  file), and the row's figures are that root's own storage, not the enclosing
+  artifact's. No field was added or changed for this.
   `attributed_by_confidence` *(added)*: `{recognized?, inferred?,
   ambiguous?}`, the root's `exclusive_allocated_bytes` split by the
   confidence each entry is attributed at (the root's own entry at the root's

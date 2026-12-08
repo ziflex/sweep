@@ -2064,3 +2064,52 @@ fn confidence_groups_drill_down_to_their_providers() {
     }
     assert!(a.attributed.iter().all(|x| x.allocated < 2_000_000));
 }
+
+// ------------------------------------------- narrow scans and requested roots
+
+fn claude_home_fs() -> Arc<MemFs> {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/home/u/.claude/projects/p1/session.jsonl", 40_000, 40_960)
+        .file("/home/u/.claude/history.jsonl", 100, 4096);
+    fs
+}
+
+fn detail(t: &Harness, path: &str, key: &str) -> String {
+    sweep::tui::views::details::fields(t.app(), node(t, path))
+        .into_iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+        .unwrap_or_default()
+}
+
+/// The explorer reads the same evidence as the report: a redundant covered
+/// root does not weaken it, and a label that is only context says so.
+#[test]
+fn explorer_labels_follow_evidence_not_requested_roots() {
+    let fs = claude_home_fs();
+    for roots in [
+        vec!["/home/u/.claude"],
+        vec!["/home/u/.claude", "/home/u/.claude/projects"],
+        vec!["/home/u/.claude/projects", "/home/u/.claude"],
+    ] {
+        let t = ready(&fs, &roots, 120, 30);
+        assert!(t.app().analysis().is_some());
+        let p = "/home/u/.claude/projects";
+        assert_eq!(detail(&t, p, "Confidence"), "recognized", "{roots:?}");
+        let prov = detail(&t, p, "Provenance");
+        assert!(!prov.contains("outside the scan"), "{roots:?}: {prov}");
+    }
+    // A scan rooted at the file itself: context, only the file's bytes.
+    let f = "/home/u/.claude/projects/p1/session.jsonl";
+    let t = ready(&fs, &[f], 120, 30);
+    assert!(t.app().analysis().is_some());
+    assert_eq!(detail(&t, f, "Label"), "Claude Code session transcripts");
+    assert_eq!(detail(&t, f, "Confidence"), "inferred");
+    assert!(
+        detail(&t, f, "Provenance")
+            .contains("inside a registered location that lies outside the scan"),
+        "{}",
+        detail(&t, f, "Provenance")
+    );
+    assert_eq!(res(&t).totals().allocated, 40_960);
+}

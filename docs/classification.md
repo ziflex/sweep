@@ -201,35 +201,117 @@ files, defaults) followed by the documented layout (`projects`,
 for byte, with every **entry point** of the scan result
 (`storage::locate::EntryPoints`: every tree at its root path, and every
 requested root the scanner matched to an entry, at its resolved path),
-most specific first:
+most specific first. The central invariant is that **classification reflects
+the evidence in the whole scan result, not incidental traversal boundaries or
+the requested-root configuration**: the same observations give the same
+labels whichever roots were requested, in whatever order.
+
+Two questions are answered separately.
+
+### Which entry is the location? (authoritative identity)
 
 * **An entry point at or above the location** descends the rest of the
   pattern (`*` fans out over the children). A failed descent does not stop
   the search: the next entry point is tried, so
   `sweep artifacts ~ ~/Library --exclude Library` resolves
   `~/Library/Caches` through the independently scanned `~/Library` tree, not
-  through the excluded placeholder in the `~` tree. When the same location
-  is reached from several entry points, the most specific one is used.
-* **A tree root strictly inside the location** (`sweep artifacts
-  ~/.claude/projects/p1`): the location is not in the scan, but the scan is
-  rooted inside it. The tree root gets the deepest such location's label as
-  context (subtree rules only), and its contents inherit it. No entry is
-  invented for the unobserved location.
+  through the excluded placeholder in the `~` tree.
+* The first, most specific entry point to resolve a spelling of the location
+  decides its entry. An entry point that reaches a *different* entry for the
+  same spelling (the covering tree's excluded or other-filesystem
+  placeholder) is discarded: it never supersedes an independently scanned
+  entry. An entry point that reaches the *same* entry (a covered requested
+  root, or an alias the scanner recorded by identity) is not discarded: it is
+  further observation of that entry.
+* Different spellings are the same location only through the scanner's
+  recorded identity match (a duplicate or covered requested root); never
+  through text.
 
-Provenance of the result:
+### How well was it observed? (evidence aggregation)
 
-| Provenance | Meaning | Confidence |
-|---|---|---|
-| `observed` | The anchor was reached in the scan and the layout below it observed. | the rule's |
-| `anchor-outside-scan` | The labelled entry is in the scan, but its anchor is not (`sweep artifacts ~/.claude/projects`). | at most `inferred` |
-| `location-outside-scan` | The scan is rooted inside the location; the label is context for the tree root. | at most `inferred` |
+For each rule and each authoritative entry, the **strongest provenance among
+the entry points that reached it** applies. Provenance precedence
+(`Provenance::strength`):
 
-What this never does: expand the scan, look at the filesystem, read a
+| Provenance | Strength | Meaning | Confidence |
+|---|---|---|---|
+| `observed` | strongest | Some entry point at or above the anchor reached the entry: the anchor and the layout below it were observed. | the rule's |
+| `anchor-outside-scan` | reduced | The labelled entry is in the scan, but every entry point that reached it lies below its anchor (`sweep artifacts ~/.claude/projects`). | at most `inferred` |
+| `location-outside-scan` | contextual | The scan is rooted inside the location; the label is context for the tree root, not an observed entry. | at most `inferred` |
+
+So `sweep artifacts ~/.claude ~/.claude/projects` (a covered, redundant
+second root) classifies `~/.claude/projects` exactly like
+`sweep artifacts ~/.claude`: `recognized`, `observed`. Adding or removing
+redundant roots, or reordering roots, never changes a label while the
+observations are equivalent.
+
+Precedence applies **within one rule and one authoritative entry**. It does
+not combine observations of different entries, does not decide between
+different rules (rule precedence and conflicts are
+[unchanged](#precedence-layers-and-inheritance)), never raises a rule's own
+confidence (a rule that is itself unverified stays `inferred`) and never
+turns inferred or ambiguous evidence into `recognized`.
+
+### Direct recognition and contextual attribution
+
+* **Direct recognition** asks whether an observed entry *is* the registered
+  location: it must have scanned metadata of the kind the rule describes (a
+  directory for `projects`, a regular file for `history.jsonl`). These typed
+  predicates are unchanged: a regular file where a directory location is
+  documented is not that location, and neither is a symbolic link.
+* **Contextual attribution** asks whether a materialized scan root *lies
+  inside* a subtree location that is not in the scan (`sweep artifacts
+  ~/.claude/projects/p1`, or `.../p1/session.jsonl`). The root receives the
+  deepest enclosing subtree location's label as context
+  (`location-outside-scan`, at most `inferred`), and its contents inherit it.
+  Attribution is to a descendant, so the root does not need the location's own
+  kind: any scanned **regular file or directory** qualifies
+  (`Expect::CONTEXT_ROOT`).
+
+| Scan root | Label |
+|---|---|
+| `~/.claude` | Claude home, `recognized`, `observed` |
+| `~/.claude/projects` | Claude sessions, `inferred`, `anchor-outside-scan` |
+| `~/.claude/projects/p1` | Claude sessions, `inferred`, `location-outside-scan` |
+| `~/.claude/projects/p1/session.jsonl` | Claude sessions, `inferred`, `location-outside-scan` |
+| `~/.codex/sessions/2026/session.jsonl` | Codex sessions, `inferred`, `location-outside-scan` |
+| `~/.cargo/registry/src/pkg/src/lib.rs` | Cargo registry, `inferred`, `location-outside-scan` |
+| `~/misc/notes.txt` | unclassified |
+
+Boundaries of contextual attribution:
+
+* **Only subtree rules** give context. An entry-scoped rule describes its own
+  entry alone: a root below `~/.claude/history.jsonl` gets the enclosing
+  Claude home's context, never `claude.history`.
+* **The deepest location** wins, as inheritance would choose in a broad scan;
+  a label that lands on the root directly (direct recognition) suppresses
+  context. A registered location occupied by an entry of the wrong kind is
+  rejected as that location (`rejected` in the build statistics) and is only
+  a child of the enclosing location, like in a broad scan.
+* **Symbolic links** are never followed and never receive context; **entries
+  of unknown or other kind** and **entries without scanned metadata** prove
+  nothing and receive none. The scan state does not matter: an unreadable
+  file or directory root is still an established file or directory
+  (its figures are a lower bound). Roots are never policy-skipped: exclusion
+  applies to listed children, and an excluded entry is a placeholder that is
+  not evidence.
+* **No fabricated entries.** The unobserved ancestors are not invented, no
+  metadata is assumed for them, and nothing is traversed or read again.
+* **Project rules are unchanged.** Project structure needs its marker in the
+  scan; a file root has no siblings, and a directory root is walked as before.
+
+**Accounting boundary.** A contextual label attaches to the materialized root
+and the figures are that root's own observed storage: the file's bytes, or
+the scanned subtree. They are not a measurement of the enclosing artifact
+(`sessions` holds more than one transcript), and the root is not proof that
+the enclosing location was observed. Reports say so: `provenance` in JSON,
+`context only: location outside the scan` or `anchor outside the scan` in
+the text report, and the explorer's *Provenance* detail. Groups still
+reconcile with the scan totals.
+
+What none of this does: expand the scan, look at the filesystem, read a
 configuration file, follow a symbolic link, invent a project marker, or treat
-two spellings as the same location. A different spelling (case, Unicode
-normalization) is the same location only when the scanner recorded it as an
-alias of a scanned entry (a duplicate or covered requested root, matched by
-identity); then it resolves through that record.
+two spellings as the same location.
 
 **Opaque context.** A narrow scan inside an opaque location (a Cargo
 registry, a Go module cache, DerivedData) carries that location's opaque
@@ -238,7 +320,10 @@ not the user's projects. The same holds for an opaque tool-defined *name* in
 the scan root's resolved path (`.../node_modules/dep`, `.../__pycache__/x`):
 the ancestors of a resolved root path are directories whose names the
 scanner resolved, so the name is observed context (the label keeps the
-naming rule's confidence, at most `inferred`).
+naming rule's confidence, at most `inferred`). Like registered locations,
+the context applies to a root that is an established regular file or
+directory (`.../node_modules/dep/index.js` scanned alone), and only subtree
+rules give it.
 
 **Project structure is not inferred from outside.** Project rules need their
 marker in the scan. A scan of `proj/target` whose `Cargo.toml` lies outside
@@ -870,6 +955,10 @@ unclassified or fall back to the generic state label of the tool's home.
   path. A narrow scan inside a project-relative build directory (`target`
   beside a `Cargo.toml` outside the scan) is not recognized as build output,
   so project discovery can run inside it (packaged manifests there are rare).
+* **Context is not the enclosing artifact.** A narrow scan of one session
+  transcript is labelled as a session (context, `inferred`), and its figures
+  are that file's bytes. Nothing says how large the whole location is or what
+  else it holds; scan the location to measure it.
 * **No signature contents.** Typed evidence checks kinds, never contents: a
   regular file named `CACHEDIR.TAG` with arbitrary contents corroborates.
 * **Moved locations.** A tool configured to keep data elsewhere is recognized

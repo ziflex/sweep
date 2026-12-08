@@ -97,7 +97,21 @@ Two kinds of figure, never mixed:
   never added; they keep hard links per path (like `du`) and are lower
   bounds when the subtree is incomplete.
 
-Tests: `src/classify/tests.rs` (`an_unselected_ancestor_does_not_hide_a_selected_descendant`,
+**Contextual providers (narrow scans).** When a scan is rooted inside a
+registered location (`~/.claude/projects/p1/session.jsonl`), the root carries
+the location's label as *context* (`provenance: location-outside-scan`,
+[classification.md](classification.md#registered-locations-and-narrow-scans)).
+Its figures are the observed storage of the materialized root only: the file's
+own bytes, or the scanned subtree. They do not claim the enclosing artifact
+was measured, so nothing here is "the size of the sessions". The entries are
+still in exactly one group (`inferred` at most), groups plus unclassified
+storage still equal the scan totals, hard links keep the scan's first-path
+attribution, and an unreadable or cancelled root stays a lower bound.
+Redundant requested roots (covered by another root) add no entries and no
+bytes and do not change any figure.
+
+Tests: `src/classify/tests.rs` (`file_only_scans_account_only_for_observed_storage`,
+`mixed_narrow_and_broad_trees_reconcile_and_agree`, `an_unselected_ancestor_does_not_hide_a_selected_descendant`,
 `filtered_inclusive_figures_keep_hard_links_and_uncertainty`,
 `every_consumer_agrees_with_effective_on_every_entry`,
 `confidence_contributions_of_inferred_ambiguous_and_nested_roots`).

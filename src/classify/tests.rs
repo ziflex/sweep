@@ -1816,6 +1816,555 @@ fn a_build_directory_whose_manifest_is_outside_the_scan_is_not_a_project_artifac
 }
 
 // ---------------------------------------------------------------------
+// Evidence across entry points and contextual attribution to narrow roots
+// (docs/classification.md, *Registered locations and narrow scans*)
+
+use crate::storage::RootStatus::{Covered, Duplicate, Scanned};
+
+/// A fixture whose single tree root is not a directory.
+fn root_of(kind: FsKind, path: &[u8], alloc: u64) -> Fx {
+    let mut fx = Fx::new(path);
+    fx.top.kind = Some(kind);
+    fx.top.alloc = alloc;
+    fx.top.ino = Some(7);
+    fx
+}
+
+fn file_root(path: &[u8], alloc: u64) -> Fx {
+    root_of(FsKind::File, path, alloc)
+}
+
+fn root_label(
+    res: &ScanResult,
+    c: &Classification,
+) -> Option<(&'static str, Confidence, bool, Provenance)> {
+    let t = *res.trees().first().unwrap();
+    c.primary(res, t)
+        .map(|e| (e.rule().id, e.confidence, e.is_direct(), e.provenance))
+}
+
+/// `~/.claude` with a session below `projects`, scanned with the given
+/// requested roots (resolved path, status), in the given order.
+fn claude_with_roots(roots: &[(&str, crate::storage::RootStatus)]) -> ScanResult {
+    let mut fx = Fx::new(b"/Users/u/.claude");
+    fx.file(b"projects/p1/s.jsonl", 100)
+        .file(b"projects/p1/sub/t.jsonl", 10)
+        .file(b"history.jsonl", 3)
+        .file(b"settings.json", 2);
+    let recs: Vec<(&str, crate::storage::RootStatus, &str)> =
+        roots.iter().map(|(p, st)| (*p, *st, *p)).collect();
+    build_with_roots(&mut [&mut fx], &recs)
+}
+
+const BROAD: (&str, crate::storage::RootStatus) = ("/Users/u/.claude", Scanned);
+const R_PROJECTS: (&str, crate::storage::RootStatus) = ("/Users/u/.claude/projects", Covered);
+const R_P1: (&str, crate::storage::RootStatus) = ("/Users/u/.claude/projects/p1", Covered);
+const R_SUB: (&str, crate::storage::RootStatus) = ("/Users/u/.claude/projects/p1/sub", Covered);
+
+/// R1, R2: a requested root covered by the broad scan adds no observation
+/// and must not weaken what the broad scan observed.
+#[test]
+fn a_covered_requested_root_does_not_weaken_observed_evidence() {
+    let want = Some(("claude.sessions", Recognized, true, Observed));
+    let a = claude_with_roots(&[BROAD]);
+    let b = claude_with_roots(&[BROAD, R_PROJECTS]);
+    for res in [&a, &b] {
+        let c = run(res);
+        assert_eq!(evidence(res, &c, "/Users/u/.claude/projects"), want);
+        assert_eq!(
+            evidence(res, &c, "/Users/u/.claude/projects/p1/s.jsonl"),
+            Some(("claude.sessions", Inferred, false, Observed)),
+            "inheritors are at most inferred, from observed evidence"
+        );
+    }
+    let (ca, cb) = (run(&a), run(&b));
+    assert_eq!(label_set(&a, &ca), label_set(&b, &cb));
+    assert_eq!(ca.direct_len(), cb.direct_len());
+}
+
+/// R3, R4: several redundant nested roots, in every order.
+#[test]
+fn redundant_nested_roots_and_their_order_do_not_change_classification() {
+    let base = claude_with_roots(&[BROAD]);
+    let cb = run(&base);
+    let want = label_set(&base, &cb);
+    let all = [BROAD, R_PROJECTS, R_P1, R_SUB];
+    // Every permutation of four roots.
+    fn permutations(n: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return vec![vec![]];
+        }
+        let mut out = Vec::new();
+        for p in permutations(n - 1) {
+            for at in 0..=p.len() {
+                let mut q = p.clone();
+                q.insert(at, n - 1);
+                out.push(q);
+            }
+        }
+        out
+    }
+    let perms = permutations(all.len());
+    assert_eq!(perms.len(), 24);
+    for perm in perms {
+        let roots: Vec<_> = perm.iter().map(|i| all[*i]).collect();
+        let res = claude_with_roots(&roots);
+        let c = run(&res);
+        assert_eq!(label_set(&res, &c), want, "{perm:?}");
+        assert_eq!(c.direct_len(), cb.direct_len(), "{perm:?}");
+        assert_eq!(c.build_stats().rejected, 0);
+    }
+    // Without the broad root the covered ones are not enough: the anchor was
+    // not requested, but it is still in the tree that covers them.
+    let res = claude_with_roots(&[R_PROJECTS, R_P1]);
+    let c = run(&res);
+    assert_eq!(label_set(&res, &c), want);
+}
+
+/// R5: an alias the scanner recorded (another spelling of the same entry)
+/// reaches the same authoritative node; the more specific alias must not
+/// hide the observation made through the anchor.
+#[test]
+fn aliases_with_different_specificity_resolve_to_one_node_and_best_evidence() {
+    let build = |order: [usize; 3]| {
+        let mut fx = Fx::new(b"/Users/u/.Claude");
+        fx.file(b"projects/p/s.jsonl", 1);
+        let recs = [
+            ("/Users/u/.Claude", Scanned, "/Users/u/.Claude"),
+            // The anchor's spelling, matched by identity.
+            ("/Users/u/.claude", Duplicate, "/Users/u/.Claude"),
+            // A covered root, also under the anchor's spelling.
+            (
+                "/Users/u/.claude/projects",
+                Covered,
+                "/Users/u/.Claude/projects",
+            ),
+        ];
+        let recs: Vec<_> = order.iter().map(|i| recs[*i]).collect();
+        build_with_roots(&mut [&mut fx], &recs)
+    };
+    let mut sets = Vec::new();
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]] {
+        let res = build(order);
+        let c = run(&res);
+        assert_eq!(
+            evidence(&res, &c, "/Users/u/.Claude/projects"),
+            Some(("claude.sessions", Recognized, true, Observed)),
+            "{order:?}"
+        );
+        sets.push(label_set(&res, &c));
+    }
+    assert!(sets.windows(2).all(|w| w[0] == w[1]));
+    // An alias that is only a spelling (no record) is not an observation.
+    let mut fx = Fx::new(b"/Users/u/.Claude");
+    fx.file(b"projects/p/s.jsonl", 1);
+    let res = fx.build();
+    assert_eq!(run(&res).direct_len(), 0);
+}
+
+/// R6: an independently scanned nested tree is the authoritative node of a
+/// location; the covering tree's excluded placeholder never supersedes it,
+/// whatever other (redundant) roots are requested.
+#[test]
+fn placeholders_never_supersede_independent_trees_whatever_the_roots() {
+    let want = {
+        let res = home_and_library([0, 1]);
+        let c = run(&res);
+        label_set(&res, &c)
+    };
+    for order in [[0, 1], [1, 0]] {
+        let mut h = Fx::new(HOME);
+        h.dir(b"Library")
+            .state(b"Library", State::Excluded)
+            .file(b".claude/projects/p/s.jsonl", 5)
+            .file(b"Documents/a.txt", 2);
+        let mut l = Fx::new(b"/Users/u/Library");
+        l.file(b"Caches/app/blob", 200)
+            .file(b"Developer/Xcode/DerivedData/App-x/Build/a.o", 50);
+        let mut fxs = [&mut h, &mut l];
+        if order == [1, 0] {
+            fxs.reverse();
+        }
+        let res = build_with_roots(
+            &mut fxs,
+            &[
+                (
+                    "/Users/u/Library/Caches/app",
+                    Covered,
+                    "/Users/u/Library/Caches/app",
+                ),
+                ("/Users/u/Library", Scanned, "/Users/u/Library"),
+                (
+                    "/Users/u/.claude/projects",
+                    Covered,
+                    "/Users/u/.claude/projects",
+                ),
+                ("/Users/u", Scanned, "/Users/u"),
+            ],
+        );
+        let c = run(&res);
+        assert_eq!(label_set(&res, &c), want, "{order:?}");
+        let n = node(&res, "/Users/u/Library/Caches");
+        assert!(res.trees().iter().any(|t| {
+            res.node(*t).name_bytes() == b"/Users/u/Library"
+                && crate::storage::locate::is_below(&res, n, *t)
+        }));
+    }
+}
+
+/// R7 (and the §4.3 expectations): what each narrow root is classified as.
+#[test]
+fn narrow_roots_keep_the_context_of_enclosing_registered_locations() {
+    type Want = Option<(&'static str, Confidence, bool, Provenance)>;
+    let dir = |p: &[u8]| {
+        let mut f = Fx::new(p);
+        f.file(b"x/y.jsonl", 4);
+        f
+    };
+    let cases: Vec<(Fx, Want)> = vec![
+        (
+            dir(b"/Users/u/.claude"),
+            Some(("claude.home", Recognized, true, Observed)),
+        ),
+        (
+            dir(b"/Users/u/.claude/projects"),
+            Some(("claude.sessions", Inferred, true, AnchorOutside)),
+        ),
+        (
+            dir(b"/Users/u/.claude/projects/p1"),
+            Some(("claude.sessions", Inferred, true, Outside)),
+        ),
+        (
+            file_root(b"/Users/u/.claude/projects/p1/session.jsonl", 9),
+            Some(("claude.sessions", Inferred, true, Outside)),
+        ),
+        (
+            file_root(b"/Users/u/.codex/sessions/2026/session.jsonl", 9),
+            Some(("codex.sessions", Inferred, true, Outside)),
+        ),
+        (
+            file_root(b"/Users/u/.cargo/registry/src/pkg/src/lib.rs", 9),
+            Some(("rust.registry", Inferred, true, Outside)),
+        ),
+        (file_root(b"/Users/u/misc/notes.txt", 9), None),
+        (file_root(b"/Users/u/.claudex/projects/p1/s.jsonl", 9), None),
+    ];
+    for (mut fx, want) in cases {
+        let path = String::from_utf8_lossy(&fx.root).into_owned();
+        let res = fx.build();
+        let c = run(&res);
+        assert_eq!(root_label(&res, &c), want, "{path}");
+        // Context is never stronger than inferred; a non-observed label is
+        // never recognized.
+        if let Some((_, conf, _, prov)) = want {
+            assert!(prov == Observed || conf != Recognized, "{path}");
+        }
+    }
+}
+
+/// R7 negative control for the file-only scan: a scan of a directory
+/// below the same location gives the same label to the directory as the
+/// file root gets, so the traversal boundary does not change the evidence.
+#[test]
+fn a_file_root_is_labelled_like_the_directory_around_it() {
+    let mut d = Fx::new(b"/Users/u/.claude/projects/p1");
+    d.file(b"session.jsonl", 9);
+    let dres = d.build();
+    let dc = run(&dres);
+    let f = file_root(b"/Users/u/.claude/projects/p1/session.jsonl", 9).build();
+    let fc = run(&f);
+    let dl = evidence(&dres, &dc, "/Users/u/.claude/projects/p1/session.jsonl");
+    let fl = root_label(&f, &fc);
+    // Same rule, confidence and provenance; the file is a root there (direct)
+    // and an inheritor here.
+    assert_eq!(dl.map(|e| (e.0, e.1, e.3)), fl.map(|e| (e.0, e.1, e.3)));
+}
+
+/// R8: a rule that is itself unverified keeps its own confidence.
+#[test]
+fn contextual_attribution_never_exceeds_the_rules_own_confidence() {
+    for p in [
+        &b"/Users/u/.codex/sessions/2026/s.jsonl"[..],
+        b"/Users/u/.codex/sessions/s.jsonl",
+        b"/Users/u/.cargo/registry/cache/idx/serde.crate",
+    ] {
+        let res = file_root(p, 1).build();
+        let c = run(&res);
+        let e = c.primary(&res, res.trees()[0]).unwrap();
+        assert_eq!(e.provenance, Outside, "{}", String::from_utf8_lossy(p));
+        assert!(e.confidence >= Inferred, "{}", String::from_utf8_lossy(p));
+        assert!(e.confidence >= e.rule().confidence);
+    }
+}
+
+/// R9: a regular file inside an opaque dependency store, known only from
+/// its resolved path, carries the store's context and nothing else.
+#[test]
+fn a_file_root_inside_an_opaque_name_gets_the_naming_context() {
+    let res = file_root(b"/Users/u/p/node_modules/dep/index.js", 5).build();
+    let c = run(&res);
+    assert_eq!(
+        root_label(&res, &c),
+        Some(("node.node-modules-unanchored", Ambiguous, true, Outside)),
+        "the name is context; the manifest beside it was not observed"
+    );
+    let res = file_root(b"/Users/u/p/src/__pycache__/m.pyc", 5).build();
+    let c = run(&res);
+    let l = root_label(&res, &c).unwrap();
+    assert_eq!((l.2, l.3), (true, Outside));
+    assert!(l.0.starts_with("python."), "{l:?}");
+    // The file's own name is not a directory name.
+    let res = file_root(b"/Users/u/p/node_modules", 5).build();
+    assert_eq!(run(&res).direct_len(), 0);
+    // A file with no opaque ancestor name: nothing.
+    let res = file_root(b"/Users/u/p/src/main.rs", 5).build();
+    assert_eq!(run(&res).direct_len(), 0);
+}
+
+/// R10: a root that is not an established file or directory gives no
+/// context: links are not followed, unknown kinds prove nothing.
+#[test]
+fn roots_that_are_not_established_files_or_directories_get_no_context() {
+    for kind in [FsKind::Symlink, FsKind::Unknown, FsKind::Other] {
+        for p in [
+            &b"/Users/u/.claude/projects/p1/link"[..],
+            b"/Users/u/.codex/sessions/x",
+            b"/Users/u/p/node_modules/dep",
+        ] {
+            let res = root_of(kind, p, 0).build();
+            let c = run(&res);
+            assert_eq!(c.direct_len(), 0, "{kind:?} {}", String::from_utf8_lossy(p));
+        }
+    }
+    // The same entries as regular files do get it.
+    let res = root_of(FsKind::File, b"/Users/u/.claude/projects/p1/link", 0).build();
+    assert_eq!(run(&res).direct_len(), 1);
+    // An unreadable or partial root is still a file or directory.
+    let mut fx = file_root(b"/Users/u/.claude/projects/p1/f", 0);
+    fx.top.state = Some(State::Unreadable);
+    let res = fx.build();
+    assert_eq!(run(&res).direct_len(), 1);
+}
+
+/// R11: a registered location occupied by an entry of the wrong kind is not
+/// recognized as that location, narrow or broad; it is only a child of the
+/// enclosing home, exactly what a broad scan says.
+#[test]
+fn the_wrong_kind_at_a_registered_location_is_not_that_location() {
+    // Broad: `projects` is a regular file.
+    let mut fx = Fx::new(b"/Users/u/.claude");
+    fx.file(b"projects", 3).file(b"history.jsonl/inner", 1);
+    let broad = fx.build();
+    let bc = run(&broad);
+    assert!(bc.build_stats().rejected >= 2);
+    let b_projects = evidence(&broad, &bc, "/Users/u/.claude/projects").unwrap();
+    assert_eq!(b_projects.0, "claude.home");
+    // Narrow: the same entries as roots.
+    let narrow = file_root(b"/Users/u/.claude/projects", 3).build();
+    let nc = run(&narrow);
+    assert_eq!(nc.build_stats().rejected, 1);
+    let n = root_label(&narrow, &nc).unwrap();
+    assert_eq!((n.0, n.1, n.3), ("claude.home", Inferred, Outside));
+    assert_eq!(b_projects.0, n.0);
+    // An entry-scope location (a file) occupied by a directory root.
+    let mut d = Fx::new(b"/Users/u/.claude/history.jsonl");
+    d.file(b"x", 1);
+    let res = d.build();
+    let c = run(&res);
+    assert_eq!(
+        root_label(&res, &c).map(|l| l.0),
+        Some("claude.home"),
+        "never claude.history"
+    );
+}
+
+/// R12: an entry-scoped rule describes only its own entry: it gives no
+/// context to anything below it.
+#[test]
+fn entry_scoped_rules_give_no_context_to_descendants() {
+    let res = file_root(b"/Users/u/.claude/history.jsonl/child.txt", 1).build();
+    let c = run(&res);
+    let l = root_label(&res, &c).unwrap();
+    assert_eq!(l.0, "claude.home");
+    assert_ne!(l.0, "claude.history");
+    // And a directly scanned entry-scoped location is recognized as itself.
+    let res = file_root(b"/Users/u/.claude/history.jsonl", 1).build();
+    let c = run(&res);
+    let l = root_label(&res, &c).unwrap();
+    assert_eq!(l.0, "claude.history");
+    assert_eq!(l.3, AnchorOutside, "its anchor is outside the scan");
+    assert_eq!(l.1, Inferred);
+}
+
+/// R13: provenance precedence works inside one rule and one node only; a
+/// conflict between different rules is a conflict whatever roots were
+/// requested.
+#[test]
+fn provenance_precedence_does_not_change_conflicts() {
+    // Two registered locations at one path: equal basis, different
+    // ecosystems.
+    let mut locs = locations();
+    locs.targets.retain(|t| t.0 != "ai.codex.home");
+    locs.targets
+        .push(("ai.codex.home", b"/Users/u/.claude".to_vec()));
+    let mut sets = Vec::new();
+    for roots in [
+        vec![BROAD],
+        vec![BROAD, R_PROJECTS],
+        vec![R_PROJECTS, BROAD],
+    ] {
+        let res = claude_with_roots(&roots);
+        let c = classify(&res, &locs, 1, &cancel_never).unwrap();
+        let e = c.effective(&res, node(&res, "/Users/u/.claude"));
+        let p = e.primary.unwrap();
+        assert_eq!(p.confidence, Ambiguous, "{roots:?}");
+        assert_eq!(p.provenance, Observed);
+        assert!(
+            e.also
+                .iter()
+                .any(|a| a.confidence == Ambiguous && a.rule().ecosystem != p.rule().ecosystem),
+            "the conflicting rule stays an alternative"
+        );
+        sets.push(label_set(&res, &c));
+    }
+    assert!(sets.windows(2).all(|w| w[0] == w[1]));
+    // The precedence itself.
+    assert!(Provenance::Observed.strength() > Provenance::AnchorOutside.strength());
+    assert!(Provenance::AnchorOutside.strength() > Provenance::Outside.strength());
+}
+
+/// Checks that every consumer reads the same label as `effective`, and
+/// that grouped figures reconcile with the scan totals.
+fn assert_consumers_agree(res: &ScanResult, c: &Classification) {
+    summary::walk(res, c, &cancel_never, |v, _| {
+        assert_eq!(c.effective(res, v.node).primary, v.primary);
+        true
+    })
+    .unwrap();
+    for i in 0..res.len() {
+        c.child_tags(res, NodeId::from_index(i), |child, tag| {
+            assert_eq!(tag, c.tag(res, child));
+            assert_eq!(
+                tag.map(|t| (t.rule, t.confidence)),
+                c.primary(res, child).map(|e| (e.rule, e.confidence))
+            );
+        });
+    }
+    let s = Summary::compute(res, c, &cancel_never).unwrap();
+    for r in s.artifacts().iter().filter(|r| r.primary) {
+        let p = c.primary(res, r.node).unwrap();
+        assert!(p.is_direct());
+        assert_eq!(
+            (p.rule, p.confidence, p.provenance),
+            (r.rule, r.confidence, r.provenance)
+        );
+    }
+    let t = res.totals();
+    let a = s.attributed();
+    assert_eq!(
+        (a.allocated, a.logical, a.unique),
+        (t.allocated, t.logical, t.unique)
+    );
+    for by in GroupBy::ALL {
+        let mut alloc = s.unclassified().allocated;
+        let mut entries = s.unclassified().entries;
+        for g in s.groups(by) {
+            alloc += g.exclusive.allocated;
+            entries += g.exclusive.entries;
+        }
+        assert_eq!(alloc, t.allocated, "{by:?}");
+        assert_eq!(entries, a.entries, "{by:?}");
+    }
+    assert_contributions_reconcile(&s);
+}
+
+/// R14: accounting of file-only scans covers the observed bytes only and
+/// reconciles with the scan, hard links and incomplete scans included.
+#[test]
+fn file_only_scans_account_only_for_observed_storage() {
+    let res = file_root(b"/Users/u/.claude/projects/p1/s.jsonl", 4096).build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    assert_eq!(s.totals().allocated, 4096);
+    assert_eq!(s.unclassified().entries, 0);
+    let roots: Vec<_> = s.artifacts().iter().filter(|r| r.primary).collect();
+    assert_eq!(roots.len(), 1);
+    let r = roots[0];
+    assert_eq!(
+        (r.rule.rule().id, r.confidence, r.provenance),
+        ("claude.sessions", Inferred, Outside)
+    );
+    // The figures are the file's own, not those of the enclosing artifact.
+    assert_eq!(r.inclusive.allocated, 4096);
+    assert_eq!(r.exclusive.allocated, 4096);
+    assert_eq!(r.exclusive.entries, 1);
+    assert_eq!(r.by_confidence[Inferred as usize].allocated, 4096);
+    assert_eq!(r.by_confidence[Recognized as usize].allocated, 0);
+    assert_consumers_agree(&res, &c);
+
+    // An unrelated file is unclassified storage, never forced into a group.
+    let res = file_root(b"/Users/u/misc/n.txt", 512).build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    assert_eq!(s.unclassified().allocated, 512);
+    assert!(s.groups(GroupBy::Ecosystem).is_empty());
+
+    // An unreadable file root: classified by context, a lower bound.
+    let mut fx = file_root(b"/Users/u/.claude/projects/p1/u.jsonl", 0);
+    fx.top.state = Some(State::Unreadable);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    assert!(s.incomplete());
+    assert_consumers_agree(&res, &c);
+}
+
+/// R14/R15: several trees at once (a file root, a directory root and a
+/// scan of the anchor) in every order; hard-linked bytes follow the scan.
+#[test]
+fn mixed_narrow_and_broad_trees_reconcile_and_agree() {
+    let build = |order: &[usize]| {
+        let mut all = [
+            Some({
+                let mut f = Fx::new(b"/Users/u/.claude");
+                f.file(b"projects/a/s.jsonl", 10)
+                    .link(b"projects/a/l1", 99, 40)
+                    .file(b"history.jsonl", 2);
+                f
+            }),
+            Some(file_root(b"/Users/u/.codex/sessions/2026/s.jsonl", 20)),
+            Some({
+                let mut f = Fx::new(b"/Users/u/.cargo/registry/src/i");
+                f.file(b"d/Cargo.toml", 1).file(b"d/src/lib.rs", 8);
+                f
+            }),
+            Some(file_root(b"/Users/u/p/node_modules/z/i.js", 3)),
+            Some({
+                let mut f = file_root(b"/Users/u/.claude/projects/b/l2", 40);
+                f.top.ino = Some(99);
+                f
+            }),
+        ];
+        let mut fxs: Vec<Fx> = order.iter().map(|i| all[*i].take().unwrap()).collect();
+        let mut refs: Vec<&mut Fx> = fxs.iter_mut().collect();
+        build_trees(&mut refs, Vec::new())
+    };
+    let base = {
+        let res = build(&[0, 1, 2, 3, 4]);
+        let c = run(&res);
+        assert_consumers_agree(&res, &c);
+        label_set(&res, &c)
+    };
+    assert!(base.iter().any(|l| l.3 == Outside));
+    for order in [[4, 3, 2, 1, 0], [2, 4, 0, 3, 1], [1, 0, 4, 2, 3]] {
+        let res = build(&order);
+        let c = run(&res);
+        assert_consumers_agree(&res, &c);
+        assert_eq!(label_set(&res, &c), base, "{order:?}");
+    }
+}
+
+// ---------------------------------------------------------------------
 // Selector-aware inclusive accounting and confidence contributions
 // (docs/accounting.md, *Classification accounting*)
 

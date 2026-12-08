@@ -294,9 +294,15 @@ documented kind; symbolic links never qualify). Registered locations resolve
 through `storage::locate::EntryPoints`, the same contract the explorer's
 navigation and rescan reconciliation use (`tui::locate` re-exports it): every
 tree and every matched requested root, most specific first, continuing after
-a failed descent. A location outside the scan that contains a tree root gives
-that root context with an explicit provenance and at most `inferred`; no
-entry is invented for it. Grouped accounting keeps entry-oriented figures
+a failed descent. Identity and evidence are separate steps: the most specific
+entry point to resolve a spelling decides which entry is the location (a
+placeholder never supersedes an independently scanned entry), and the
+strongest provenance among the entry points that reached that entry decides
+how well it was observed, so redundant requested roots never weaken a label.
+A location outside the scan that contains a tree root (a regular file or a
+directory, never a link or an entry without metadata) gives that root context
+with an explicit provenance and at most `inferred`; no entry is invented for
+it. Grouped accounting keeps entry-oriented figures
 (exclusive, by effective confidence, with their contributors) apart from
 root-oriented ones (inclusive, computed per selector).
 Behaviour, evidence and the rule inventory: [classification.md](classification.md).

@@ -381,3 +381,42 @@ directories that have nested file roots; one extra progress snapshot per scan.
 
 Reproduce: `scripts/bench.sh [-n RUNS] [-g GO_BINARY] [extra-dir ...]` and
 `cargo bench`.
+
+## Registered-location evidence and narrow scans (task 3b)
+
+New bench group `classify/locations` (`benches/classify.rs`, anchors from the
+real target registry for `/r/home`): a 30.7k-entry home with Claude, Cargo,
+Codex and `Library/Caches` locations; the same scan with 2 402 redundant
+covered requested roots; the `/private/var/folders/*/*/C` wildcard location
+(12.8k entries); and a narrow directory root and a narrow regular-file root.
+Measured on **Linux x86-64, Xeon 2.30 GHz, 4 vCPU (shared VM, so noisy)**,
+release build, criterion medians, 10 samples. Before = the reviewed head
+`26835ef`'s engine, after = this change, same session, same benches.
+
+| Case | Before | After | Change |
+|---|---:|---:|---:|
+| broad home, 30.7k entries | 339.8 µs | 360.2 µs | +6.0% (not significant, p = 0.25) |
+| 2 402 overlapping requested roots | 1 073 µs | 1 078 µs | +0.4% |
+| wildcard `*/*/C` location, 12.8k entries | 1 740 µs | 1 708 µs | −1.8% |
+| narrow directory root, 41 entries | 21.8 µs | 23.2 µs | +6.2% (+1.4 µs; p < 0.05 in one of two runs) |
+| narrow file root, 1 entry | 22.4 µs | 22.0 µs | −1.8% |
+
+What changed in cost: the per-rule bookkeeping (a spelling → entry map and an
+entry → provenance map, both reused and cleared per rule) replaces global
+sets keyed by `(rule, path)` and `(rule, node)`, so nothing is retained across
+rules. Entry points are still compared once per rule, the same work as before;
+there is no extra traversal and no extra path allocation (the spelled paths
+`descend_pattern` already produced are moved into the map). The overlapping
+case, which is where the old engine did redundant work for every covered root,
+is unchanged.
+
+The narrow cases are dominated by the fixed cost of compiling the rule table
+(`Compiled::new`, about 20 µs) that every classification pays; the +1.4 µs on
+the directory root is the only difference that reproduced in a second run and
+is below anything a user can observe. It was investigated rather than
+optimized away: an allocation per rule was found and removed; the remainder is
+the added map operations, with no cheaper form that keeps identity and
+evidence separate. These are not macOS figures; the macOS comparison belongs
+to the hosted benchmark job.
+
+Reproduce: `cargo bench --bench classify -- classify/locations`.
