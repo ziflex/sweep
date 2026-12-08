@@ -13,6 +13,13 @@ const DEPTH: usize = 4;
 const FILES: usize = 10;
 
 fn build() -> (ScanBuilder, sweep::storage::NodeId, u64) {
+    build_with(false)
+}
+
+/// `mounts`: every 64th directory below the top level is a mount point of
+/// another device (a `--cross-devices` scan), so finalisation also builds
+/// the filesystem-boundary summary.
+fn build_with(mounts: bool) -> (ScanBuilder, sweep::storage::NodeId, u64) {
     let mut b = ScanBuilder::new();
     let dir = Meta {
         kind: Kind::Dir,
@@ -41,9 +48,11 @@ fn build() -> (ScanBuilder, sweep::storage::NodeId, u64) {
                 } else {
                     ino
                 };
+                let mount = mounts && d > 0 && kind == Kind::Dir && ino.is_multiple_of(64);
                 metas.push(Meta {
                     kind,
-                    dev: 1,
+                    dev: if mount { 2 } else { 1 },
+                    mount_point: mount,
                     ino: id,
                     nlink: 1,
                     size: 1000,
@@ -76,6 +85,22 @@ fn finalize(c: &mut Criterion) {
     g.bench_function("finish", |bch| {
         bch.iter_batched(
             build,
+            |(b, root, _)| {
+                let roots = vec![RootRecord {
+                    requested: PathBuf::from("/r"),
+                    path: Some(PathBuf::from("/r")),
+                    status: RootStatus::Scanned,
+                    node: Some(root),
+                    issue: None,
+                }];
+                b.finish(roots, ScanInfo::default())
+            },
+            BatchSize::LargeInput,
+        )
+    });
+    g.bench_function("finish_with_mounts", |bch| {
+        bch.iter_batched(
+            || build_with(true),
             |(b, root, _)| {
                 let roots = vec![RootRecord {
                     requested: PathBuf::from("/r"),

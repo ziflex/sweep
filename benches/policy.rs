@@ -431,6 +431,8 @@ struct N {
     name: String,
     state: State,
     kids: Option<Vec<N>>,
+    /// A directory on device `dev` that reports itself as a mount point.
+    mount: Option<u64>,
 }
 
 fn file(name: &str) -> N {
@@ -438,6 +440,7 @@ fn file(name: &str) -> N {
         name: name.to_string(),
         state: State::Scanned,
         kids: None,
+        mount: None,
     }
 }
 
@@ -446,6 +449,15 @@ fn dir(name: &str, kids: Vec<N>) -> N {
         name: name.to_string(),
         state: State::Scanned,
         kids: Some(kids),
+        mount: None,
+    }
+}
+
+/// A fully scanned mount of another filesystem (`--cross-devices`).
+fn mounted(name: &str, dev: u64, kids: Vec<N>) -> N {
+    N {
+        mount: Some(dev),
+        ..dir(name, kids)
     }
 }
 
@@ -455,6 +467,7 @@ fn placeholder(name: &str, state: State) -> N {
         name: name.to_string(),
         state,
         kids: Some(Vec::new()),
+        mount: None,
     }
 }
 
@@ -466,9 +479,14 @@ fn add_kids(b: &mut ScanBuilder, parent: NodeId, kids: &mut [N], ino: &mut u64) 
     let metas: Vec<Meta> = kids
         .iter()
         .enumerate()
-        .map(|(i, k)| match k.kids {
-            Some(_) => dir_meta(ino),
-            None => file_meta(ino, 1_000 + (i as u64 * 7919) % 100_000),
+        .map(|(i, k)| match (&k.kids, k.mount) {
+            (Some(_), Some(dev)) => Meta {
+                dev,
+                mount_point: true,
+                ..dir_meta(ino)
+            },
+            (Some(_), None) => dir_meta(ino),
+            (None, _) => file_meta(ino, 1_000 + (i as u64 * 7919) % 100_000),
         })
         .collect();
     let first = b
@@ -493,6 +511,12 @@ fn add_kids(b: &mut ScanBuilder, parent: NodeId, kids: &mut [N], ino: &mut u64) 
 
 /// Builds one tree per `(root path, children)`, each a requested root.
 fn build_trees(trees: Vec<(&str, Vec<N>)>) -> ScanResult {
+    build_trees_with_aliases(trees, &[])
+}
+
+/// [`build_trees`] plus requested roots `(resolved path, index of the tree
+/// it was matched to)`: aliases the scanner established by identity.
+fn build_trees_with_aliases(trees: Vec<(&str, Vec<N>)>, aliases: &[(String, usize)]) -> ScanResult {
     let mut ino = 1;
     let mut b = ScanBuilder::new();
     let mut roots = Vec::new();
@@ -506,6 +530,16 @@ fn build_trees(trees: Vec<(&str, Vec<N>)>) -> ScanResult {
             path: Some(PathBuf::from(path)),
             status: RootStatus::Scanned,
             node: Some(t),
+            issue: None,
+        });
+    }
+    for (path, k) in aliases {
+        let node = roots[*k].node;
+        roots.push(RootRecord {
+            requested: PathBuf::from(path),
+            path: Some(PathBuf::from(path)),
+            status: RootStatus::Duplicate,
+            node,
             issue: None,
         });
     }
@@ -720,6 +754,142 @@ fn interactive(c: &mut Criterion) {
     g.finish();
 }
 
+/// Nested roots related to the covering tree only through recorded
+/// aliases: each `/fw/pNN` tree is also requested as `/h/pNN` (a
+/// duplicate root matched by identity), where the covering tree `/h` holds
+/// an excluded placeholder; half the nested trees hold credentials.
+fn alias_roots(c: &mut Criterion) {
+    let n = if full_run() { 64 } else { 8 };
+    let mut home = vec![dir("docs", files(20))];
+    for i in 0..n {
+        home.push(placeholder(&format!("p{i:02}"), State::Excluded));
+    }
+    let mut trees = vec![("/h", home)];
+    let paths: Vec<String> = (0..n).map(|i| format!("/fw/p{i:02}")).collect();
+    for (i, p) in paths.iter().enumerate() {
+        let mut k = rust_crate("x", 8).kids.unwrap_or_default();
+        if i % 2 == 0 {
+            k.push(dir(".claude", vec![file(".credentials.json")]));
+        }
+        trees.push((p.as_str(), k));
+    }
+    let aliases: Vec<(String, usize)> = (0..n).map(|i| (format!("/h/p{i:02}"), i + 1)).collect();
+    let res = build_trees_with_aliases(trees, &aliases);
+    let points = [
+        ("home", at(&res, "/h")),
+        ("p00", at(&res, "/fw/p00")),
+        ("p00/target", at(&res, "/fw/p00/target")),
+    ];
+    prepared(
+        c,
+        "policy/alias_roots",
+        &res,
+        &home_locations("/h"),
+        &points,
+        1,
+    );
+}
+
+/// One nested tree reachable through several enclosing trees: `/a`, `/b`
+/// and `/c` each hold a placeholder at which the tree `/n` is recorded
+/// (three aliases), and every enclosing tree also holds many crates.
+fn multi_attach(c: &mut Criterion) {
+    let n = if full_run() { 400 } else { 40 };
+    let mut trees = Vec::new();
+    for t in ["/a", "/b", "/c"] {
+        let mut k: Vec<N> = (0..n).map(|i| rust_crate(&format!("c{i:03}"), 2)).collect();
+        k.push(placeholder("shared", State::Excluded));
+        trees.push((t, k));
+    }
+    trees.push(("/n", vec![dir(".claude", vec![file(".credentials.json")])]));
+    let aliases: Vec<(String, usize)> = ["/a/shared", "/b/shared", "/c/shared"]
+        .iter()
+        .map(|p| (p.to_string(), 3))
+        .collect();
+    let res = build_trees_with_aliases(trees, &aliases);
+    let points = [
+        ("a", at(&res, "/a")),
+        ("b", at(&res, "/b")),
+        ("n", at(&res, "/n")),
+        ("a/c000/target", at(&res, "/a/c000/target")),
+    ];
+    prepared(
+        c,
+        "policy/multi_attach",
+        &res,
+        &home_locations("/h"),
+        &points,
+        1,
+    );
+}
+
+/// A large work tree scanned with `--cross-devices`: every 50th crate's
+/// `target/debug` is a fully scanned mount of another device.
+fn boundaries(c: &mut Criterion) {
+    let crates = if full_run() { 5_000 } else { 200 };
+    let mut kids = Vec::new();
+    for i in 0..crates {
+        let name = format!("c{i:05}");
+        if i % 50 == 0 {
+            kids.push(dir(
+                &name,
+                vec![
+                    file("Cargo.toml"),
+                    dir("src", files(4)),
+                    dir(
+                        "target",
+                        vec![file("CACHEDIR.TAG"), mounted("debug", 2, files(4))],
+                    ),
+                ],
+            ));
+        } else {
+            kids.push(rust_crate(&name, 4));
+        }
+    }
+    let res = build_trees(vec![("/r", vec![dir("work", kids)])]);
+    let points = [
+        ("work", at(&res, "/r/work")),
+        ("mounted target", at(&res, "/r/work/c00000/target")),
+        ("plain target", at(&res, "/r/work/c00001/target")),
+    ];
+    prepared(c, "policy/boundaries", &res, &locations(), &points, 100);
+}
+
+/// A Claude Code debug directory with many per-session logs and unrelated
+/// files mixed in: membership is evaluated for every child.
+fn collection_members(c: &mut Criterion) {
+    let n = if full_run() { 20_000 } else { 500 };
+    let mut logs: Vec<N> = (0..n)
+        .map(|i| file(&format!("{:08x}-0000-4000-8000-{:012x}.txt", i, i)))
+        .collect();
+    for i in 0..n / 20 {
+        logs.push(file(&format!("notes{i:04}.db")));
+    }
+    let res = build_trees(vec![(
+        "/r",
+        vec![dir("home", vec![dir(".claude", vec![dir("debug", logs)])])],
+    )]);
+    let points = [
+        ("debug", at(&res, "/r/home/.claude/debug")),
+        (
+            "member",
+            at(
+                &res,
+                "/r/home/.claude/debug/00000000-0000-4000-8000-000000000000.txt",
+            ),
+        ),
+        ("other", at(&res, "/r/home/.claude/debug/notes0000.db")),
+    ];
+    prepared(
+        c,
+        "policy/collection_members",
+        &res,
+        &home_locations("/r/home"),
+        &points,
+        100,
+    );
+}
+
 criterion_group!(
     benches,
     registry,
@@ -728,6 +898,10 @@ criterion_group!(
     deep_nesting,
     nested_roots,
     many_labels,
-    interactive
+    interactive,
+    alias_roots,
+    multi_attach,
+    boundaries,
+    collection_members
 );
 criterion_main!(benches);
