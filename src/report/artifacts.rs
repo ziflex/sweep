@@ -138,6 +138,8 @@ pub struct AlsoItem {
     pub confidence: &'static str,
     pub layer: &'static str,
     pub via: &'static str,
+    /// `observed`, `anchor-outside-scan` or `location-outside-scan`.
+    pub provenance: &'static str,
     /// The entry whose rule produced it, when inherited.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub from: String,
@@ -162,6 +164,11 @@ pub struct ArtifactRow {
     pub source: &'static str,
     pub scope: &'static str,
     pub layer: &'static str,
+    /// `observed`; `anchor-outside-scan` when the registered anchor of the
+    /// location was not in the scan; `location-outside-scan` when the scan
+    /// is rooted inside the location (docs/classification.md, *Registered
+    /// locations and narrow scans*).
+    pub provenance: &'static str,
     /// Subtree figures (they include nested entries of other groups).
     pub allocated_bytes: u64,
     pub logical_bytes: u64,
@@ -236,6 +243,7 @@ fn also_item(res: &ScanResult, e: &Evidence) -> AlsoItem {
         confidence: e.confidence.as_str(),
         layer: r.layer().as_str(),
         via: via_name(e.via),
+        provenance: e.provenance.as_str(),
         from: json_string(&from),
         from_b64: b64(&from),
     }
@@ -326,6 +334,7 @@ pub fn build_artifacts(
                     source: rule.source,
                     scope: rule.scope.as_str(),
                     layer: r.layer.as_str(),
+                    provenance: r.provenance.as_str(),
                     allocated_bytes: r.inclusive.allocated,
                     logical_bytes: r.inclusive.logical,
                     unique_bytes: r.inclusive.unique,

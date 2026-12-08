@@ -12,7 +12,7 @@
 //!   they complement each other. The primary label is chosen by one total
 //!   order ([`Ordering key`](Cand::key)) used everywhere.
 
-use super::model::{Basis, Confidence, Layer, Rule, RuleId, Scope};
+use super::model::{Basis, Confidence, Layer, Provenance, Rule, RuleId, Scope};
 use crate::storage::{NodeId, ScanResult};
 
 const NO_RULE: u16 = u16::MAX;
@@ -23,18 +23,23 @@ pub(crate) const NO_ALT: u32 = u32::MAX;
 pub struct Label {
     rule: u16,
     pub confidence: Confidence,
+    /// Where the observations behind the label come from (occupies what
+    /// would otherwise be padding: a label stays 4 bytes).
+    pub provenance: Provenance,
 }
 
 impl Label {
     pub(crate) const NONE: Label = Label {
         rule: NO_RULE,
         confidence: Confidence::Ambiguous,
+        provenance: Provenance::Observed,
     };
 
-    pub(crate) fn new(rule: RuleId, confidence: Confidence) -> Label {
+    pub(crate) fn new(rule: RuleId, confidence: Confidence, provenance: Provenance) -> Label {
         Label {
             rule: rule.0,
             confidence,
+            provenance,
         }
     }
 
@@ -86,6 +91,9 @@ pub struct Evidence {
     pub rule: RuleId,
     pub confidence: Confidence,
     pub via: Via,
+    /// Where the provider's observations come from; inherited evidence
+    /// keeps its provider's provenance.
+    pub provenance: Provenance,
 }
 
 impl Evidence {
@@ -134,6 +142,7 @@ impl Evidence {
             rule: RuleId(label.rule),
             confidence,
             via,
+            provenance: label.provenance,
         }
     }
 }

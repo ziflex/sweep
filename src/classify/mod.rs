@@ -25,7 +25,10 @@ pub mod summary;
 pub use analysis::Analysis;
 pub use engine::{Locations, classify, find_node};
 pub use index::{BuildStats, Classification, Effective, Evidence, IndexMemory, Label, Tag, Via};
-pub use model::{Basis, Confidence, Ecosystem, Kind, Layer, Marker, Place, Rule, RuleId, Scope};
+pub use model::{
+    Basis, Confidence, Ecosystem, Evid, Expect, Kind, Layer, Marker, Place, Provenance, Rule,
+    RuleId, Scope,
+};
 pub use summary::{
     Acc, ArtifactRoot, Group, GroupBy, Selector, Summary, UnclassifiedDir, unclassified_locations,
 };

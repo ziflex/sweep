@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::platform::{Kind as FsKind, Meta};
-use crate::storage::{ChildSpec, NodeId, ScanBuilder, ScanInfo, ScanResult, State};
+use crate::storage::{ChildSpec, NodeId, RootStatus, ScanBuilder, ScanInfo, ScanResult, State};
 use Confidence::{Ambiguous, Inferred, Recognized};
 use std::collections::BTreeMap;
 
@@ -176,7 +176,6 @@ fn build_trees(fxs: &mut [&mut Fx], roots: Vec<crate::storage::RootRecord>) -> S
 /// [`build_trees`] with requested roots `(resolved path, status, entry
 /// path)`: the scanner matched each root to the entry at `entry path` (by
 /// identity), which may be spelled differently (an alias).
-#[allow(dead_code)] // used from the location tests (next commit)
 fn build_with_roots(
     fxs: &mut [&mut Fx],
     roots: &[(&str, crate::storage::RootStatus, &str)],
@@ -1498,4 +1497,320 @@ fn a_valid_marker_beside_an_invalid_one_is_not_a_conflict() {
         primary(&res, &c, "/Users/u/p/node_modules"),
         Some(("node.node-modules-unanchored", Ambiguous, true))
     );
+}
+
+// ---------------------------------------------------------------------
+// Registered locations across trees and narrow scans
+// (docs/classification.md, *Registered locations and narrow scans*)
+
+/// `(rule id, confidence, direct, provenance)` of the primary label.
+fn evidence(
+    res: &ScanResult,
+    c: &Classification,
+    path: &str,
+) -> Option<(&'static str, Confidence, bool, Provenance)> {
+    c.primary(res, node(res, path))
+        .map(|e| (e.rule().id, e.confidence, e.is_direct(), e.provenance))
+}
+
+/// Every labelled entry as `(path, rule id, confidence, provenance)`,
+/// sorted: a representation independent of node ids.
+fn label_set(
+    res: &ScanResult,
+    c: &Classification,
+) -> Vec<(Vec<u8>, &'static str, Confidence, Provenance)> {
+    let mut v = Vec::new();
+    for t in res.trees() {
+        res.walk(*t, |n| {
+            if let Some(e) = c.primary(res, n.id()) {
+                let mut p = Vec::new();
+                n.path_bytes(&mut p);
+                v.push((p, e.rule().id, e.confidence, e.provenance));
+            }
+            true
+        });
+    }
+    v.sort();
+    v
+}
+
+use Provenance::{AnchorOutside, Observed, Outside};
+
+#[test]
+fn a_scan_rooted_at_a_documented_child_keeps_its_location() {
+    // `sweep artifacts ~/.claude/projects`
+    let mut fx = Fx::new(b"/Users/u/.claude/projects");
+    fx.file(b"p1/s1.jsonl", 300).file(b"p1/s2.jsonl", 300);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.claude/projects"),
+        Some(("claude.sessions", Inferred, true, AnchorOutside)),
+        "the anchor ~/.claude was not observed: inferred, not recognized"
+    );
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.claude/projects/p1/s1.jsonl"),
+        Some(("claude.sessions", Inferred, false, AnchorOutside))
+    );
+}
+
+#[test]
+fn a_scan_rooted_deep_inside_a_location_inherits_its_context() {
+    let mut fx = Fx::new(b"/Users/u/.claude/projects/p1/sub");
+    fx.file(b"s.jsonl", 3);
+    let res = fx.build();
+    let c = run(&res);
+    // The nearest enclosing location (projects, not the home) applies;
+    // no entry is invented for the unobserved ancestors.
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.claude/projects/p1/sub"),
+        Some(("claude.sessions", Inferred, true, Outside))
+    );
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.claude/projects/p1/sub/s.jsonl"),
+        Some(("claude.sessions", Inferred, false, Outside))
+    );
+    assert_eq!(c.direct_len(), 1);
+    assert!(find_node(&res, b"/Users/u/.claude/projects").is_none());
+}
+
+#[test]
+fn unknown_children_of_a_tool_home_get_the_home_as_context() {
+    let mut fx = Fx::new(b"/Users/u/.claude/zz-unknown");
+    fx.file(b"x", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.claude/zz-unknown"),
+        Some(("claude.home", Inferred, true, Outside))
+    );
+}
+
+#[test]
+fn a_directly_scanned_registered_location_is_observed() {
+    let mut fx = Fx::new(b"/Users/u/.codex");
+    fx.file(b"history.jsonl", 1)
+        .file(b"sessions/2026/a.jsonl", 5);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.codex"),
+        Some(("codex.home", Recognized, true, Observed))
+    );
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.codex/history.jsonl"),
+        Some(("codex.history", Recognized, true, Observed))
+    );
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.codex/sessions"),
+        Some(("codex.sessions", Inferred, true, Observed)),
+        "unverified rules keep their own confidence"
+    );
+}
+
+#[test]
+fn a_narrow_scan_inside_an_opaque_store_finds_no_projects() {
+    let mut fx = Fx::new(b"/Users/u/.cargo/registry/src/idx");
+    fx.file(b"serde-1/Cargo.toml", 1)
+        .file(b"serde-1/src/lib.rs", 4)
+        .file(b"serde-1/target/x", 9);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.cargo/registry/src/idx"),
+        Some(("rust.registry", Inferred, true, Outside))
+    );
+    for p in ["serde-1", "serde-1/src", "serde-1/target"] {
+        let p = format!("/Users/u/.cargo/registry/src/idx/{p}");
+        assert_eq!(ids(&res, &c, &p), vec!["rust.registry"], "{p}");
+    }
+}
+
+#[test]
+fn a_narrow_scan_inside_node_modules_finds_no_projects() {
+    let mut fx = Fx::new(b"/Users/u/p/node_modules/dep");
+    fx.file(b"package.json", 1)
+        .file(b"node_modules/z/package.json", 1)
+        .file(b"lib/index.js", 3);
+    let res = fx.build();
+    let c = run(&res);
+    // The name `node_modules` in the resolved root path is context; the
+    // package.json beside it is not observed, so the label stays ambiguous.
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/p/node_modules/dep"),
+        Some(("node.node-modules-unanchored", Ambiguous, true, Outside))
+    );
+    assert_eq!(
+        ids(&res, &c, "/Users/u/p/node_modules/dep/node_modules/z"),
+        vec!["node.node-modules-unanchored"]
+    );
+}
+
+#[test]
+fn an_overridden_tool_home_is_matched_where_it_resolved() {
+    let mut locs = locations();
+    for t in &mut locs.targets {
+        if t.0 == "ai.claude.home" {
+            t.1 = b"/opt/ch".to_vec();
+        }
+    }
+    let mut a = Fx::new(b"/opt/ch/projects");
+    a.file(b"p/s.jsonl", 1);
+    let mut b = Fx::new(b"/Users/u/.claude/projects");
+    b.file(b"p/s.jsonl", 1);
+    let res = build_trees(&mut [&mut a, &mut b], Vec::new());
+    let c = classify(&res, &locs, 1, &cancel_never).unwrap();
+    assert_eq!(
+        evidence(&res, &c, "/opt/ch/projects"),
+        Some(("claude.sessions", Inferred, true, AnchorOutside))
+    );
+    assert_eq!(evidence(&res, &c, "/Users/u/.claude/projects"), None);
+}
+
+#[test]
+fn similar_paths_outside_a_location_are_not_matched() {
+    let mut a = Fx::new(b"/Users/u/.claudex/projects");
+    a.file(b"x", 1);
+    let mut b = Fx::new(b"/Users/u/.claude-old/projects");
+    b.file(b"x", 1);
+    let mut d = Fx::new(b"/Users/u/.Claude/projects");
+    d.file(b"x", 1);
+    let res = build_trees(&mut [&mut a, &mut b, &mut d], Vec::new());
+    let c = run(&res);
+    assert_eq!(c.direct_len(), 0, "{:?}", label_set(&res, &c));
+}
+
+#[test]
+fn a_recorded_alias_of_a_location_resolves_through_the_scanner_match() {
+    // The scanner matched the request `/Users/u/.claude` to the tree it
+    // scanned as `/Users/u/.Claude` (same identity on a case-insensitive
+    // volume). Only that recorded match makes them the same location; the
+    // spelling alone never does.
+    let mut fx = Fx::new(b"/Users/u/.Claude");
+    fx.file(b"projects/p/s.jsonl", 1);
+    let res = build_with_roots(
+        &mut [&mut fx],
+        &[
+            ("/Users/u/.Claude", RootStatus::Scanned, "/Users/u/.Claude"),
+            (
+                "/Users/u/.claude",
+                RootStatus::Duplicate,
+                "/Users/u/.Claude",
+            ),
+        ],
+    );
+    let c = run(&res);
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.Claude"),
+        Some(("claude.home", Recognized, true, Observed))
+    );
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.Claude/projects"),
+        Some(("claude.sessions", Recognized, true, Observed))
+    );
+}
+
+/// `sweep artifacts ~ ~/Library --exclude Library`, trees in either order.
+fn home_and_library(order: [usize; 2]) -> ScanResult {
+    let mut h = Fx::new(HOME);
+    h.dir(b"Library")
+        .state(b"Library", State::Excluded)
+        .file(b".claude/projects/p/s.jsonl", 5)
+        .file(b"Documents/a.txt", 2);
+    let mut l = Fx::new(b"/Users/u/Library");
+    l.file(b"Caches/app/blob", 200)
+        .file(b"Developer/Xcode/DerivedData/App-x/Build/a.o", 50);
+    let mut fxs = [&mut h, &mut l];
+    if order == [1, 0] {
+        fxs.reverse();
+    }
+    build_with_roots(
+        &mut fxs,
+        &[
+            ("/Users/u", RootStatus::Scanned, "/Users/u"),
+            ("/Users/u/Library", RootStatus::Scanned, "/Users/u/Library"),
+        ],
+    )
+}
+
+#[test]
+fn locations_resolve_through_independently_scanned_nested_trees() {
+    let mut sets = Vec::new();
+    for order in [[0, 1], [1, 0]] {
+        let res = home_and_library(order);
+        let c = run(&res);
+        assert_eq!(
+            evidence(&res, &c, "/Users/u/Library/Caches"),
+            Some(("macos.app-caches", Recognized, true, Observed)),
+            "{order:?}"
+        );
+        assert_eq!(
+            evidence(&res, &c, "/Users/u/Library/Caches/app/blob"),
+            Some(("macos.app-caches", Inferred, false, Observed))
+        );
+        assert_eq!(
+            evidence(
+                &res,
+                &c,
+                "/Users/u/Library/Developer/Xcode/DerivedData/App-x"
+            )
+            .map(|e| e.0),
+            Some("apple.derived-data")
+        );
+        assert_eq!(
+            evidence(&res, &c, "/Users/u/.claude/projects"),
+            Some(("claude.sessions", Recognized, true, Observed))
+        );
+        // The resolved node is the nested tree's, not the placeholder.
+        let n = node(&res, "/Users/u/Library/Caches");
+        assert!(res.trees().iter().any(|t| {
+            res.node(*t).name_bytes() == b"/Users/u/Library"
+                && crate::storage::locate::is_below(&res, n, *t)
+        }));
+        sets.push(label_set(&res, &c));
+    }
+    assert_eq!(sets[0], sets[1], "independent of root order");
+}
+
+#[test]
+fn several_narrow_roots_are_classified_independently() {
+    let mut a = Fx::new(b"/Users/u/.claude/projects");
+    a.file(b"p/s.jsonl", 1);
+    let mut b = Fx::new(b"/Users/u/.cargo/registry");
+    b.file(b"cache/idx/serde.crate", 1);
+    let mut d = Fx::new(b"/Users/u/\xffhome/x");
+    d.file(b"y", 1);
+    let res = build_trees(&mut [&mut a, &mut b, &mut d], Vec::new());
+    let c = run(&res);
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.claude/projects"),
+        Some(("claude.sessions", Inferred, true, AnchorOutside))
+    );
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.cargo/registry"),
+        Some(("rust.registry", Inferred, true, AnchorOutside))
+    );
+    // Non-UTF-8 location bytes are matched exactly.
+    let mut locs = locations();
+    locs.targets
+        .push(("ai.codex.home", b"/Users/u/\xffhome".to_vec()));
+    locs.targets
+        .retain(|t| t.0 != "ai.codex.home" || t.1 != b"/Users/u/.codex");
+    let c = classify(&res, &locs, 1, &cancel_never).unwrap();
+    let x = c.primary(&res, find_node(&res, b"/Users/u/\xffhome/x").unwrap());
+    assert_eq!(
+        x.map(|e| (e.rule().id, e.provenance)),
+        Some(("codex.home", Outside))
+    );
+}
+
+#[test]
+fn a_build_directory_whose_manifest_is_outside_the_scan_is_not_a_project_artifact() {
+    let mut fx = Fx::new(b"/Users/u/proj/target");
+    fx.file(b"CACHEDIR.TAG", 1).file(b"debug/app", 100);
+    let res = fx.build();
+    let c = run(&res);
+    // Cargo.toml lies outside the scan: neither the project nor the build
+    // output label is invented.
+    assert_eq!(c.direct_len(), 0, "{:?}", label_set(&res, &c));
 }

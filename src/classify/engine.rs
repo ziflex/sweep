@@ -8,12 +8,15 @@
 //! 4096 directories.
 
 use super::index::{BuildStats, Classification, Direct, Label, NO_ALT};
-use super::model::{Confidence, Evid, Expect, Layer, Marker, Place, Rule, RuleId, Scope};
+use super::model::{
+    Confidence, Evid, Expect, Layer, Marker, Place, Provenance, Rule, RuleId, Scope,
+};
 use super::rules;
 use crate::platform::Kind;
-use crate::storage::{NodeId, ScanResult};
+use crate::storage::locate::components;
+use crate::storage::{EntryPoint, EntryPoints, NodeId, ScanResult};
 use crate::targets::Target;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Instant;
@@ -217,6 +220,215 @@ struct Raw {
     node: u32,
     rule: u16,
     confidence: Confidence,
+    prov: Provenance,
+}
+
+impl Raw {
+    fn observed(node: u32, rule: u16, confidence: Confidence) -> Raw {
+        Raw {
+            node,
+            rule,
+            confidence,
+            prov: Provenance::Observed,
+        }
+    }
+}
+
+/// Whether `actual` matches `pattern` component by component (`*` matches
+/// any one component). Exact bytes.
+fn matches(pattern: &[&[u8]], actual: &[&[u8]]) -> bool {
+    pattern.len() == actual.len()
+        && pattern
+            .iter()
+            .zip(actual)
+            .all(|(p, a)| *p == b"*" || p == a)
+}
+
+/// Descends `parts` from `start` (`*` fans out over every child), pushing
+/// each entry reached with its path as spelled from the entry point.
+fn descend_pattern(
+    res: &ScanResult,
+    start: NodeId,
+    spelled: &[u8],
+    parts: &[&[u8]],
+    out: &mut Vec<(NodeId, Vec<u8>)>,
+) {
+    let mut cur = vec![(start, spelled.to_vec())];
+    for p in parts {
+        let mut next = Vec::new();
+        for (n, path) in &cur {
+            let node = res.node(*n);
+            let mut push = |c: NodeId, name: &[u8]| {
+                let mut q = path.clone();
+                if !q.ends_with(b"/") {
+                    q.push(b'/');
+                }
+                q.extend_from_slice(name);
+                next.push((c, q));
+            };
+            if *p == b"*" {
+                for c in node.children() {
+                    push(c, res.node(c).name_bytes());
+                }
+            } else if let Some(c) = node.child(p) {
+                push(c, p);
+            }
+        }
+        cur = next;
+        if cur.is_empty() {
+            return;
+        }
+    }
+    out.extend(cur);
+}
+
+/// The registered-location labels of a scan (docs/classification.md,
+/// *Registered locations and narrow scans*).
+///
+/// A rule's location is the pattern `anchor ++ path`. Every entry point of
+/// the result (trees and matched requested roots, most specific first) is
+/// compared with it component by component:
+///
+/// * an entry point at or above the location: the rest of the pattern is
+///   descended from it. Provenance is `Observed` when the entry point is at
+///   or above the anchor (the anchor and the layout below it were
+///   observed), `AnchorOutside` otherwise. A location spelled the same way
+///   from several entry points is taken from the most specific one: an
+///   independently scanned nested tree, not the covering tree's excluded
+///   placeholder for it;
+/// * a tree root strictly below the location: the location is unobserved
+///   context. Only subtree rules apply, only the deepest such location per
+///   tree root (as inheritance would choose), and only if no location label
+///   lands on the root itself; provenance `Outside`.
+///
+/// Labels that were not fully observed are capped at `Inferred`.
+fn locations(
+    res: &ScanResult,
+    eps: &EntryPoints<'_>,
+    c: &Compiled,
+    locs: &Locations,
+    stats: &mut BuildStats,
+    raw: &mut Vec<Raw>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<()> {
+    let points: Vec<(Vec<&[u8]>, &EntryPoint<'_>)> = eps
+        .iter()
+        .map(|e| (components(e.path).collect(), e))
+        .collect();
+    let mut claimed: HashSet<(u16, Vec<u8>)> = HashSet::new();
+    let mut labelled: HashSet<(u16, u32)> = HashSet::new();
+    let mut on_node: HashSet<u32> = HashSet::new();
+    // (tree root, location depth, rule)
+    let mut outside: Vec<(u32, usize, u16)> = Vec::new();
+    let mut anchors: Vec<&'static str> = c.loc.keys().copied().collect();
+    anchors.sort_unstable();
+    for a in anchors {
+        let Some(ap) = locs.path_of(a) else { continue };
+        if ap.first() != Some(&b'/') {
+            continue;
+        }
+        let acomps: Vec<&[u8]> = components(ap).collect();
+        for lr in &c.loc[a] {
+            let rule = c.rule(lr.rule);
+            let pat: Vec<&[u8]> = acomps.iter().chain(lr.path.iter()).copied().collect();
+            for (ec, e) in &points {
+                let (en, top, epath) = (&e.node, &e.tree_root, e.path);
+                let k = ec.len();
+                if k <= pat.len() {
+                    if !matches(&pat[..k], ec) {
+                        continue;
+                    }
+                    let prov = if k <= acomps.len() {
+                        Provenance::Observed
+                    } else {
+                        Provenance::AnchorOutside
+                    };
+                    let mut found = Vec::new();
+                    descend_pattern(res, *en, epath, &pat[k..], &mut found);
+                    for (n, spelled) in found {
+                        // Claimed even when rejected below: a less specific
+                        // entry point's view of the same path must not
+                        // stand in for it.
+                        if !claimed.insert((lr.rule, spelled)) || !labelled.insert((lr.rule, n.0)) {
+                            continue;
+                        }
+                        if !rule.entry.describes(res.node(n)) {
+                            stats.rejected += 1;
+                            continue;
+                        }
+                        let confidence = match prov {
+                            Provenance::Observed => rule.confidence,
+                            _ => rule.confidence.max(Confidence::Inferred),
+                        };
+                        on_node.insert(n.0);
+                        raw.push(Raw {
+                            node: n.0,
+                            rule: lr.rule,
+                            confidence,
+                            prov,
+                        });
+                    }
+                } else if *top && rule.scope == Scope::Subtree && matches(&pat, &ec[..pat.len()]) {
+                    outside.push((en.0, pat.len(), lr.rule));
+                }
+            }
+        }
+        if cancelled() {
+            return None;
+        }
+    }
+    outside.sort_unstable();
+    outside.dedup();
+    let mut i = 0;
+    while i < outside.len() {
+        let root = outside[i].0;
+        let mut j = i;
+        while j < outside.len() && outside[j].0 == root {
+            j += 1;
+        }
+        let deepest = outside[i..j].iter().map(|o| o.1).max().unwrap_or(0);
+        if !on_node.contains(&root) {
+            for &(_, d, r) in &outside[i..j] {
+                let rule = c.rule(r);
+                if d != deepest || !rule.entry.describes(res.node(NodeId(root))) {
+                    continue;
+                }
+                raw.push(Raw {
+                    node: root,
+                    rule: r,
+                    confidence: rule.confidence.max(Confidence::Inferred),
+                    prov: Provenance::Outside,
+                });
+            }
+        }
+        i = j;
+    }
+    // Opaque names in a tree root's own resolved path: a scan rooted inside
+    // `…/node_modules/…` or `…/__pycache__/…` is inside an opaque store.
+    // The name of every ancestor of a resolved root path is known (the
+    // scanner resolved it), so the deepest such name gives context; the
+    // root's own name is examined by the project walk.
+    for (ec, e) in &points {
+        let (en, top) = (&e.node, e.tree_root);
+        if !top || ec.len() < 2 {
+            continue;
+        }
+        let found = ec[..ec.len() - 1]
+            .iter()
+            .rev()
+            .find_map(|name| c.named_rule(name).filter(|r| c.rule(*r).opaque));
+        if let Some(r) = found
+            && c.rule(r).entry.describes(res.node(*en))
+        {
+            raw.push(Raw {
+                node: en.0,
+                rule: r,
+                confidence: c.rule(r).confidence.max(Confidence::Inferred),
+                prov: Provenance::Outside,
+            });
+        }
+    }
+    Some(())
 }
 
 /// Classifies `res`. `generation` is the caller's identity of the result
@@ -234,32 +446,10 @@ pub fn classify(
     let mut stats = BuildStats::default();
 
     // 1. Registered locations and the layouts below them.
-    let mut anchors: Vec<&'static str> = c.loc.keys().copied().collect();
-    anchors.sort_unstable();
-    for a in anchors {
-        let Some(p) = locs.path_of(a) else { continue };
-        let Some(anchor) = find_node(res, p) else {
-            continue;
-        };
-        for lr in &c.loc[a] {
-            let rule = c.rule(lr.rule);
-            for n in resolve_path(res, anchor, &lr.path) {
-                if !rule.entry.describes(res.node(n)) {
-                    stats.rejected += 1;
-                    continue;
-                }
-                raw.push(Raw {
-                    node: n.0,
-                    rule: lr.rule,
-                    confidence: rule.confidence,
-                });
-            }
-        }
-        if cancelled() {
-            return None;
-        }
-    }
-    // Entries below which project discovery stops (opaque location labels).
+    let eps = res.entry_points();
+    locations(res, &eps, &c, locs, &mut stats, &mut raw, cancelled)?;
+    // Entries below which project discovery stops (opaque labels found so
+    // far: registered locations, and context from outside the scan).
     let mut loc_opaque: Vec<u32> = raw
         .iter()
         .filter(|r| {
@@ -307,11 +497,7 @@ pub fn classify(
             )
         {
             let rule = c.rule(r);
-            raw.push(Raw {
-                node: n,
-                rule: r,
-                confidence: rule.confidence,
-            });
+            raw.push(Raw::observed(n, r, rule.confidence));
             if rule.opaque {
                 descend = false;
             }
@@ -321,11 +507,7 @@ pub fn classify(
             for s in &c.sigs {
                 if present & s.mask == s.mask {
                     let rule = c.rule(s.rule);
-                    raw.push(Raw {
-                        node: n,
-                        rule: s.rule,
-                        confidence: rule.confidence,
-                    });
+                    raw.push(Raw::observed(n, s.rule, rule.confidence));
                     if rule.opaque {
                         descend = false;
                     }
@@ -336,11 +518,7 @@ pub fn classify(
                 if markers != 0 {
                     let m = markers.trailing_zeros() as usize;
                     let r = c.roots[m];
-                    raw.push(Raw {
-                        node: n,
-                        rule: r,
-                        confidence: c.rule(r).confidence,
-                    });
+                    raw.push(Raw::observed(n, r, c.rule(r).confidence));
                     for b in &c.beside {
                         let applies = if b.markers == 0 {
                             true
@@ -363,15 +541,12 @@ pub fn classify(
                             tn.child(e.name.as_bytes())
                                 .is_some_and(|k| e.expect.evidences(res.node(k)))
                         });
-                        raw.push(Raw {
-                            node: t.0,
-                            rule: b.rule,
-                            confidence: if corroborated {
-                                Confidence::Recognized
-                            } else {
-                                rule.confidence
-                            },
-                        });
+                        let confidence = if corroborated {
+                            Confidence::Recognized
+                        } else {
+                            rule.confidence
+                        };
+                        raw.push(Raw::observed(t.0, b.rule, confidence));
                         if rule.opaque {
                             blocked_kids.push(t.0);
                         }
@@ -447,7 +622,7 @@ fn resolve(mut raw: Vec<Raw>) -> (Vec<Direct>, Vec<Label>) {
             let group = &raw[k..m];
             let best = group[0];
             let brule = &all[usize::from(best.rule)];
-            let mut label = Label::new(RuleId(best.rule), best.confidence);
+            let mut label = Label::new(RuleId(best.rule), best.confidence, best.prov);
             let mut conflicts: Vec<Label> = Vec::new();
             for g in &group[1..] {
                 let r = &all[usize::from(g.rule)];
@@ -457,7 +632,7 @@ fn resolve(mut raw: Vec<Raw>) -> (Vec<Direct>, Vec<Label>) {
                         .iter()
                         .any(|l| l.rule_id() == Some(RuleId(g.rule)))
                 {
-                    conflicts.push(Label::new(RuleId(g.rule), Confidence::Ambiguous));
+                    conflicts.push(Label::new(RuleId(g.rule), Confidence::Ambiguous, g.prov));
                 }
             }
             if !conflicts.is_empty() {

@@ -185,6 +185,26 @@ name_enum! {
 }
 
 name_enum! {
+    /// Where the observations behind a label come from. Classification never
+    /// looks outside the scan; when a scan is rooted inside or below a
+    /// registered location, the location is known from target resolution
+    /// (environment, configuration, defaults) but was not itself observed.
+    Provenance {
+        /// Everything the rule needs was observed in the scan: the
+        /// registered anchor and the layout below it, or the project
+        /// structure.
+        Observed => "observed",
+        /// The labelled entry is in the scan, but its registered anchor (or
+        /// a layout component between them) lies outside the scan.
+        AnchorOutside => "anchor-outside-scan",
+        /// The registered location itself lies outside the scan, and this
+        /// tree root lies inside it: context, not an observed entry. No
+        /// entry is invented for the unobserved location.
+        Outside => "location-outside-scan",
+    }
+}
+
+name_enum! {
     /// Whether a label describes the entry alone or its whole subtree.
     Scope {
         Entry => "entry",

@@ -22,7 +22,7 @@
 //!   as skipped. Nothing becomes zero.
 
 use super::index::{Classification, Direct, Evidence, Label, Via};
-use super::model::{Confidence, Ecosystem, Kind, Layer, RuleId, Scope};
+use super::model::{Confidence, Ecosystem, Kind, Layer, Provenance, RuleId, Scope};
 use crate::storage::{NodeId, ScanResult, Stats};
 use std::collections::HashMap;
 
@@ -138,6 +138,8 @@ pub struct ArtifactRoot {
     pub node: NodeId,
     pub rule: RuleId,
     pub confidence: Confidence,
+    /// Where the observations behind the label come from.
+    pub provenance: Provenance,
     pub layer: Layer,
     /// The label is the entry's primary label (counted as an artifact).
     pub primary: bool,
@@ -431,6 +433,7 @@ impl Summary {
                 node: s.node,
                 rule,
                 confidence: s.label.confidence,
+                provenance: s.label.provenance,
                 layer: s.layer,
                 primary: a.primary,
                 inclusive: res.node(s.node).stats(),
