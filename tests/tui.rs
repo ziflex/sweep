@@ -1374,10 +1374,12 @@ fn cancelling_a_rescan_before_a_root_is_resolved_leaves_it_not_examined() {
     gate.entered
         .recv_timeout(WAIT)
         .expect("rescan resolving /s");
+    // The resolution stays blocked until the cancelled result is installed:
+    // releasing it earlier would let the scanner finish resolving first.
     ctrl(&mut t, 'c');
-    gate.release();
     assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing
         && a.result().is_some_and(|r| r.info().interrupted)));
+    gate.release();
     let r = res(&t);
     let statuses: Vec<_> = r
         .roots()
