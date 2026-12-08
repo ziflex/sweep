@@ -199,41 +199,12 @@ fn resolve_path(res: &ScanResult, start: NodeId, parts: &[&[u8]]) -> Vec<NodeId>
     cur
 }
 
-/// The entry for an absolute path inside the scan: a requested root with
-/// that exact spelling, else a descent through the tree whose root is a
-/// component-wise prefix. Exact bytes; nothing is folded or normalized.
+/// The entry for an absolute path inside the scan, through the storage
+/// layer's location contract ([`crate::storage::locate`]): every tree and
+/// every matched requested root, most specific first, continuing after a
+/// failed descent. Exact bytes; nothing is folded or normalized.
 pub fn find_node(res: &ScanResult, path: &[u8]) -> Option<NodeId> {
-    if path.first() != Some(&b'/') {
-        return None;
-    }
-    for r in res.roots() {
-        let spelled = r.requested.as_os_str().as_bytes() == path
-            || r.path
-                .as_ref()
-                .is_some_and(|p| p.as_os_str().as_bytes() == path);
-        if spelled && let Some(n) = r.node {
-            return Some(n);
-        }
-    }
-    let parts: Vec<&[u8]> = path
-        .split(|b| *b == b'/')
-        .filter(|c| !c.is_empty())
-        .collect();
-    for &t in res.trees() {
-        let name = res.node(t).name_bytes();
-        let tparts: Vec<&[u8]> = name
-            .split(|b| *b == b'/')
-            .filter(|c| !c.is_empty())
-            .collect();
-        if parts.len() >= tparts.len() && parts[..tparts.len()] == tparts[..] {
-            let mut cur = t;
-            for p in &parts[tparts.len()..] {
-                cur = res.node(cur).child(p)?;
-            }
-            return Some(cur);
-        }
-    }
-    None
+    res.entry_points().find(path)
 }
 
 #[derive(Debug, Clone, Copy)]
