@@ -1,9 +1,9 @@
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
- Rust · 1 artifact roots · subtree sizes (nested ones overlap) · Esc back
-         Size Confidence Ecosystem/kind     Path
-       2.0 MB recognized rust/build         /r/app/target
-
-
+ Rust · 3 sources · allocated attributed · subtree sizes overlap · * tool home or project (other contents) · Esc back
+   Attributed     Subtree Root conf. Ecosystem/kind     Path
+       2.0 MB      2.0 MB recognized rust/build         /r/app/target
+       4.1 KB      4.1 KB inferred   rust/source*       /r/app/src
+          0 B      2.0 MB inferred   rust/project*      /r/app
 
 
 

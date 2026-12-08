@@ -5,22 +5,15 @@
 
 use super::Theme;
 use super::explorer::sel_mark;
-use crate::classify::{Acc, Confidence};
+use crate::classify::{Confidence, GroupKey};
 use crate::tui::app::{AnalysisState, App, ArtMode, ArtRow};
-use crate::tui::state::Measure;
 use crate::tui::text;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-fn acc_value(m: Measure, a: &Acc) -> u64 {
-    match m {
-        Measure::Allocated => a.allocated,
-        Measure::Logical => a.logical,
-        Measure::Unique => a.unique,
-    }
-}
+use crate::tui::app::acc_measure as acc_value;
 
 fn conf_short(c: Confidence) -> &'static str {
     match c {
@@ -90,10 +83,18 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             }
         ),
         ArtMode::Roots => format!(
-            " {} · {} artifact roots · subtree sizes (nested ones overlap) · Esc back",
+            " {} · {} sources · {} attributed{} · subtree sizes overlap · * tool home or project (other contents) · Esc back",
             st.focus
                 .map_or("all".to_string(), |f| text::display(f.label().as_bytes())),
-            st.rows.len()
+            st.rows.len(),
+            m.label(),
+            match st.focus {
+                Some(GroupKey::Confidence(c)) => format!(
+                    " at {} (a root's own confidence can differ: its contents inherit at most inferred)",
+                    c.as_str()
+                ),
+                _ => String::new(),
+            }
         ),
         ArtMode::Unclassified => format!(
             " Where unclassified storage sits · {} locations · rows nest, they are not a partition · Esc back",
@@ -112,13 +113,14 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             "  {} {} {} {}",
             text::rpad("Size", 11),
             text::rpad("%", 6),
-            text::rpad("Artifacts", 9),
+            text::rpad("Sources", 9),
             "Group"
         ),
         ArtMode::Roots => format!(
-            "  {} {} {} {}",
-            text::rpad("Size", 11),
-            text::pad("Confidence", 10),
+            "  {} {} {} {} {}",
+            text::rpad("Attributed", 11),
+            text::rpad("Subtree", 11),
+            text::pad("Root conf.", 10),
             text::pad("Ecosystem/kind", 18),
             "Path"
         ),
@@ -152,7 +154,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            let line = row_line(app, &an, t, *row, total, w);
+            let line = row_line(app, &an, t, (c.offset + i, *row), total, w);
             if c.offset + i == c.index {
                 line.style(t.cursor())
             } else {
@@ -167,7 +169,7 @@ fn row_line(
     app: &App,
     an: &crate::classify::Analysis,
     t: Theme,
-    row: ArtRow,
+    (idx, row): (usize, ArtRow),
     total: u64,
     w: usize,
 ) -> Line<'static> {
@@ -195,7 +197,7 @@ fn row_line(
                 Span::styled(
                     format!(
                         "{} ",
-                        text::rpad(&crate::report::format_ucount(g.artifacts), 9)
+                        text::rpad(&crate::report::format_ucount(g.contributors), 9)
                     ),
                     t.dim(),
                 ),
@@ -230,6 +232,8 @@ fn row_line(
             let r = &an.summary.artifacts()[i as usize];
             let rule = r.rule.rule();
             let v = m.of(&r.inclusive);
+            let attributed = st.attributed.get(idx).copied().unwrap_or(r.exclusive);
+            let av = acc_value(m, &attributed);
             let path = app
                 .result()
                 .map(|res| {
@@ -238,7 +242,9 @@ fn row_line(
                     text::display_path(&p, &app.home)
                 })
                 .unwrap_or_default();
-            let nw = w.saturating_sub(2 + 11 + 1 + 10 + 1 + 18 + 1).max(4);
+            let nw = w
+                .saturating_sub(2 + 11 + 1 + 11 + 1 + 10 + 1 + 18 + 1)
+                .max(4);
             Line::from(vec![
                 Span::styled(sel_mark(app, r.node).to_string(), t.mark()),
                 Span::styled(
@@ -248,9 +254,16 @@ fn row_line(
                 Span::styled(
                     format!(
                         "{} ",
-                        text::rpad(&text::size(v, !r.inclusive.complete()), 11)
+                        text::rpad(&text::size(av, attributed.lower_bound()), 11)
                     ),
                     t.plain(),
+                ),
+                Span::styled(
+                    format!(
+                        "{} ",
+                        text::rpad(&text::size(v, !r.inclusive.complete()), 11)
+                    ),
+                    t.dim(),
                 ),
                 Span::styled(
                     format!("{} ", text::pad(conf_short(r.confidence), 10)),
@@ -261,7 +274,15 @@ fn row_line(
                         "{} ",
                         text::pad(
                             &text::fit(
-                                &format!("{}/{}", rule.ecosystem.as_str(), rule.kind.as_str()),
+                                &format!(
+                                    "{}/{}{}",
+                                    rule.ecosystem.as_str(),
+                                    rule.kind.as_str(),
+                                    // A structural provider (tool home, project
+                                    // root) labels what nothing more specific
+                                    // describes.
+                                    if rule.kind.is_structural() { "*" } else { "" }
+                                ),
                                 18
                             ),
                             18

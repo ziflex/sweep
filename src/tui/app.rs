@@ -15,7 +15,8 @@ use super::reconcile::{self, Dropped};
 use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use super::text;
 use crate::classify::{
-    Analysis, Confidence, Ecosystem, Group, GroupBy, Kind as Role, Locations, RuleId, rules,
+    Acc, Analysis, Contribution, Ecosystem, Group, GroupBy, GroupKey, Kind as Role, Locations,
+    Selector,
 };
 use crate::platform::Volume;
 use crate::report::{RootLabel, parse_size};
@@ -452,44 +453,17 @@ pub enum ArtMode {
     Unclassified,
 }
 
-/// Narrows the artifact roots to one group of the partition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Focus {
-    Ecosystem(Ecosystem),
-    Role(Role),
-    Rule(RuleId),
-    Confidence(Confidence),
-}
-
-impl Focus {
-    fn of(by: GroupBy, g: &Group) -> Option<Focus> {
-        match by {
-            GroupBy::Ecosystem => g.ecosystem.map(Focus::Ecosystem),
-            GroupBy::Kind => g.kind.map(Focus::Role),
-            GroupBy::Location => rules::by_id(&g.key).map(Focus::Rule),
-            GroupBy::Confidence => g.confidence.map(Focus::Confidence),
-        }
-    }
-
-    fn accepts(self, rule: RuleId, conf: Confidence) -> bool {
-        let r = rule.rule();
-        match self {
-            Focus::Ecosystem(e) => r.ecosystem == e,
-            Focus::Role(k) => r.kind == k,
-            Focus::Rule(x) => x == rule,
-            Focus::Confidence(c) => c == conf,
-        }
-    }
-
-    pub fn label(self) -> String {
-        match self {
-            Focus::Ecosystem(e) => e.label().to_string(),
-            Focus::Role(k) => k.label().to_string(),
-            Focus::Rule(r) => r.rule().label.to_string(),
-            Focus::Confidence(c) => c.as_str().to_string(),
-        }
+/// `a` in the explorer's measure.
+pub fn acc_measure(m: Measure, a: &Acc) -> u64 {
+    match m {
+        Measure::Allocated => a.allocated,
+        Measure::Logical => a.logical,
+        Measure::Unique => a.unique,
     }
 }
+
+/// The group whose providers the artifacts view lists.
+pub type Focus = GroupKey;
 
 /// One row of the artifacts view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -498,7 +472,9 @@ pub enum ArtRow {
     Group(usize),
     /// The storage no label describes.
     Unclassified,
-    /// Index into `Summary::artifacts()`.
+    /// Index into `Summary::artifacts()`: a provider of the focused
+    /// group's storage (its attributed figure is in
+    /// [`ArtifactsState::attributed`] at the same position).
     Root(u32),
     /// Index into `Analysis::unclassified`.
     Dir(u32),
@@ -513,6 +489,9 @@ pub struct ArtifactsState {
     pub focus: Option<Focus>,
     pub groups: Vec<Group>,
     pub rows: Vec<ArtRow>,
+    /// In [`ArtMode::Roots`], what each row's provider contributes to the
+    /// focused group (parallel to `rows`).
+    pub attributed: Vec<Acc>,
     pub cursor: Cursor,
 }
 
@@ -1997,6 +1976,7 @@ impl App {
         let m = self.measure;
         let a = &mut self.artifacts;
         let sum = &an.summary;
+        a.attributed.clear();
         match a.mode {
             ArtMode::Groups => {
                 a.groups = sum.groups(a.group_by);
@@ -2006,25 +1986,17 @@ impl App {
                 }
             }
             ArtMode::Roots => {
-                let focus = a.focus;
-                let keep = |i: u32| {
-                    let r = &sum.artifacts()[i as usize];
-                    let k = r.rule.rule().kind;
-                    let wanted = match focus {
-                        Some(Focus::Role(x)) => x == k,
-                        Some(Focus::Rule(x)) => x == r.rule,
-                        _ => false,
-                    };
-                    focus.is_none_or(|f| f.accepts(r.rule, r.confidence))
-                        && (!k.is_structural() || wanted)
+                // The providers of the focused group's exclusive figure
+                // (entry-oriented: a recognized root contributes its inherited
+                // entries to the inferred group), largest contribution first,
+                // ties in walk order.
+                let mut c: Vec<Contribution> = match a.focus {
+                    Some(k) => sum.contributors(k, &Selector::default()),
+                    None => Vec::new(),
                 };
-                let mut rows: Vec<u32> = an.roots.iter().copied().filter(|i| keep(*i)).collect();
-                if m != Measure::Allocated {
-                    rows.sort_by_key(|i| {
-                        std::cmp::Reverse(m.of(&sum.artifacts()[*i as usize].inclusive))
-                    });
-                }
-                a.rows = rows.into_iter().map(ArtRow::Root).collect();
+                c.sort_by_key(|x| std::cmp::Reverse(acc_measure(m, &x.attributed)));
+                a.rows = c.iter().map(|x| ArtRow::Root(x.root)).collect();
+                a.attributed = c.into_iter().map(|x| x.attributed).collect();
             }
             ArtMode::Unclassified => {
                 a.rows = (0..an.unclassified.len())
@@ -2045,7 +2017,8 @@ impl App {
         match row {
             Some(ArtRow::Group(i)) => {
                 let by = self.artifacts.group_by;
-                if let Some(f) = self.artifacts.groups.get(i).and_then(|g| Focus::of(by, g)) {
+                if let Some(f) = self.artifacts.groups.get(i).map(|g| g.id) {
+                    debug_assert_eq!(f.group_by(), by);
                     self.artifacts.focus = Some(f);
                     self.artifacts.mode = ArtMode::Roots;
                     self.artifacts.cursor = Cursor::default();

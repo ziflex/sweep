@@ -1814,3 +1814,351 @@ fn a_build_directory_whose_manifest_is_outside_the_scan_is_not_a_project_artifac
     // output label is invented.
     assert_eq!(c.direct_len(), 0, "{:?}", label_set(&res, &c));
 }
+
+// ---------------------------------------------------------------------
+// Selector-aware inclusive accounting and confidence contributions
+// (docs/accounting.md, *Classification accounting*)
+
+fn sel(ecosystems: &[Ecosystem], kinds: &[Kind]) -> Selector {
+    Selector {
+        ecosystems: ecosystems.to_vec(),
+        kinds: kinds.to_vec(),
+    }
+}
+
+fn group(s: &Summary, by: GroupBy, sl: &Selector, key: &str) -> Group {
+    s.groups_where(by, sl)
+        .into_iter()
+        .find(|g| g.key == key)
+        .unwrap_or_else(|| panic!("no group {key}"))
+}
+
+/// ~/.claude: state 1000 + projects (sessions: 64 dir + 64 dir + 3000 +
+/// 3000) + debug (log: 64 dir + 2000); `.claude` itself is a 64-byte dir.
+/// Every figure below is spelled out from these sizes, not read back from
+/// the scan.
+fn claude_home() -> ScanResult {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/other.bin", 1000)
+        .file(b".claude/projects/p/s1.jsonl", 3000)
+        .file(b".claude/projects/p/s2.jsonl", 3000)
+        .file(b".claude/debug/log.txt", 2000);
+    fx.build()
+}
+
+const SESSIONS: u64 = 64 + 64 + 3000 + 3000;
+const DEBUG: u64 = 64 + 2000;
+const CLAUDE: u64 = 64 + 1000 + SESSIONS + DEBUG;
+
+#[test]
+fn an_unselected_ancestor_does_not_hide_a_selected_descendant() {
+    let res = claude_home();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    // --group-by ecosystem --kind session: the enclosing claude.home root
+    // (state) is filtered out; the session root still counts.
+    let g = group(
+        &s,
+        GroupBy::Ecosystem,
+        &sel(&[], &[Kind::Session]),
+        "claude",
+    );
+    assert_eq!(g.exclusive.allocated, SESSIONS);
+    assert_eq!(g.inclusive_allocated, SESSIONS);
+    assert_eq!(g.artifacts, 1);
+    let g = group(&s, GroupBy::Kind, &sel(&[], &[Kind::Session]), "session");
+    assert_eq!(g.inclusive_allocated, SESSIONS);
+    // --kind session,log: two disjoint roots in one ecosystem group.
+    let g = group(
+        &s,
+        GroupBy::Ecosystem,
+        &sel(&[], &[Kind::Session, Kind::Log]),
+        "claude",
+    );
+    assert_eq!(g.inclusive_allocated, SESSIONS + DEBUG);
+    assert_eq!(g.artifacts, 2);
+}
+
+#[test]
+fn a_selected_ancestor_includes_its_selected_descendants_once() {
+    let res = claude_home();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    for sl in [sel(&[], &[]), sel(&[Ecosystem::Claude], &[])] {
+        let g = group(&s, GroupBy::Ecosystem, &sl, "claude");
+        assert_eq!(g.inclusive_allocated, CLAUDE, "{sl:?}");
+        assert_eq!(g.artifacts, 3);
+        assert_eq!(g.exclusive.allocated, CLAUDE);
+        // By confidence the three roots are recognized and nested.
+        let g = group(&s, GroupBy::Confidence, &sl, "recognized");
+        assert_eq!(g.inclusive_allocated, CLAUDE);
+    }
+    // With descendants in other groups, every group counts its own roots;
+    // the figures overlap and add up to more than the scan.
+    let kind = |k: &str| group(&s, GroupBy::Kind, &Selector::default(), k).inclusive_allocated;
+    assert_eq!(kind("state"), CLAUDE);
+    assert_eq!(kind("session"), SESSIONS);
+    assert_eq!(kind("log"), DEBUG);
+    let loc = |k: &str| group(&s, GroupBy::Location, &Selector::default(), k).inclusive_allocated;
+    assert_eq!(loc("claude.home"), CLAUDE);
+    assert_eq!(loc("claude.sessions"), SESSIONS);
+}
+
+/// Library/Caches (macos cache) ⊃ com.apple.dt.Xcode (apple cache) ⊃
+/// nothing; ms-playwright (testing dependency) beside it; a second,
+/// independent tree with an npm cache.
+fn nested_caches() -> ScanResult {
+    let mut h = Fx::new(HOME);
+    h.file(b"Library/Caches/app/blob", 1000)
+        .file(b"Library/Caches/com.apple.dt.Xcode/idx", 2000)
+        .file(b"Library/Caches/ms-playwright/chromium", 4000);
+    let mut n = Fx::new(b"/Users/u/.npm");
+    n.file(b"_cacache/x", 500);
+    build_trees(&mut [&mut h, &mut n], Vec::new())
+}
+
+#[test]
+fn nested_roots_and_independent_trees_under_filters() {
+    let res = nested_caches();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let caches = 64 + (64 + 1000) + (64 + 2000) + (64 + 4000);
+    let xcode = 64 + 2000;
+    let npm = 64 + 64 + 500; // .npm is the tree root (0) + _cacache + x
+    let npm = npm - 64;
+    // Unfiltered, by kind: the macOS cache root includes the Xcode cache;
+    // the independent npm tree adds its own root.
+    let g = group(&s, GroupBy::Kind, &Selector::default(), "cache");
+    assert_eq!(g.inclusive_allocated, caches + npm);
+    assert_eq!(g.artifacts, 3);
+    // --ecosystem apple --kind cache: only the Xcode cache participates; its
+    // filtered-out macOS ancestor does not hide it.
+    let sl = sel(&[Ecosystem::Apple], &[Kind::Cache]);
+    for by in GroupBy::ALL {
+        let gs = s.groups_where(by, &sl);
+        assert_eq!(gs.len(), 1, "{by:?}");
+        assert_eq!(gs[0].inclusive_allocated, xcode, "{by:?}");
+        assert_eq!(gs[0].exclusive.allocated, xcode, "{by:?}");
+    }
+    // --kind dependency: the Playwright browsers inside the macOS cache.
+    let g = group(
+        &s,
+        GroupBy::Ecosystem,
+        &sel(&[], &[Kind::Dependency]),
+        "testing",
+    );
+    assert_eq!(g.inclusive_allocated, 64 + 4000);
+}
+
+#[test]
+fn structural_roots_count_only_when_their_kind_is_asked_for() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".cargo/config.toml", 10)
+        .file(b".cargo/registry/cache/x.crate", 5000)
+        .file(b".cargo/bin/tool", 3000);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let home = 64 + 10 + (64 + 64 + 5000) + (64 + 3000);
+    let registry = 64 + 64 + 5000;
+    let bin = 64 + 3000;
+    let rust = |sl: &Selector| group(&s, GroupBy::Ecosystem, sl, "rust");
+    // Unfiltered: the home is structure, not an artifact; its artifacts
+    // count on their own.
+    let g = rust(&Selector::default());
+    assert_eq!(
+        (g.inclusive_allocated, g.artifacts),
+        (registry + bin + 10, 3)
+    );
+    // --kind home: the home is asked for and includes everything below.
+    let g = rust(&sel(&[], &[Kind::Home]));
+    assert_eq!((g.inclusive_allocated, g.artifacts), (home, 1));
+    // --kind home,cache: the cache root is inside the selected home of the
+    // same ecosystem: counted once.
+    let g = rust(&sel(&[], &[Kind::Home, Kind::Cache]));
+    assert_eq!((g.inclusive_allocated, g.artifacts), (home, 2));
+    // By kind they are separate groups.
+    let sl = sel(&[], &[Kind::Home, Kind::Cache]);
+    assert_eq!(
+        group(&s, GroupBy::Kind, &sl, "home").inclusive_allocated,
+        home
+    );
+    assert_eq!(
+        group(&s, GroupBy::Kind, &sl, "cache").inclusive_allocated,
+        registry
+    );
+    // --kind cache alone.
+    let g = rust(&sel(&[], &[Kind::Cache]));
+    assert_eq!((g.inclusive_allocated, g.artifacts), (registry, 1));
+}
+
+#[test]
+fn filtered_inclusive_figures_keep_hard_links_and_uncertainty() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/other.bin", 1000)
+        .link(b".claude/projects/p/a", 77, 4000)
+        .link(b".claude/debug/a", 77, 4000)
+        .dir(b".claude/projects/q")
+        .state(b".claude/projects/q", State::Unreadable)
+        .dir(b".claude/debug/excluded")
+        .state(b".claude/debug/excluded", State::Excluded);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let sl = sel(&[], &[Kind::Session]);
+    let g = group(&s, GroupBy::Ecosystem, &sl, "claude");
+    // Per path, as du: the link counts its allocation in the session root.
+    assert_eq!(g.inclusive_allocated, 64 + 64 + 4000 + 64);
+    assert!(
+        g.exclusive.lower_bound(),
+        "the unreadable directory stays visible"
+    );
+    // Unique bytes go to the first sighting in path order (debug < projects),
+    // whatever the filter.
+    assert_eq!(g.exclusive.unique, 64 + 64 + 64);
+    let g = group(&s, GroupBy::Ecosystem, &sel(&[], &[Kind::Log]), "claude");
+    assert_eq!(g.exclusive.skipped, 1);
+    assert_eq!(g.exclusive.unique, 64 + 4000);
+}
+
+/// Every group's providers add up to its exclusive figure, for every
+/// partition and selector.
+fn assert_contributions_reconcile(s: &Summary) {
+    let sels = [
+        Selector::default(),
+        sel(&[Ecosystem::Claude], &[]),
+        sel(&[], &[Kind::Session, Kind::Home, Kind::Project]),
+        sel(
+            &[Ecosystem::Rust, Ecosystem::Node],
+            &[Kind::Build, Kind::Dependency],
+        ),
+    ];
+    for sl in &sels {
+        for by in GroupBy::ALL {
+            for g in s.groups_where(by, sl) {
+                let cs = s.contributors(g.id, sl);
+                let mut sum = Acc::default();
+                for x in &cs {
+                    sum.logical += x.attributed.logical;
+                    sum.allocated += x.attributed.allocated;
+                    sum.unique += x.attributed.unique;
+                    sum.entries += x.attributed.entries;
+                    sum.incomplete += x.attributed.incomplete;
+                    sum.skipped += x.attributed.skipped;
+                }
+                assert_eq!(sum, g.exclusive, "{by:?} {} {sl:?}", g.key);
+                assert_eq!(cs.len() as u64, g.contributors, "{by:?} {}", g.key);
+                assert!(g.exclusive.entries == 0 || !cs.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_recognized_root_contributes_its_inherited_entries_to_the_inferred_group() {
+    let res = claude_home();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let all = Selector::default();
+    let inferred = group(&s, GroupBy::Confidence, &all, "inferred");
+    let recognized = group(&s, GroupBy::Confidence, &all, "recognized");
+    // No root is itself inferred, yet the inferred group holds bytes …
+    assert_eq!(inferred.artifacts, 0);
+    assert_eq!(inferred.exclusive.allocated, 1000 + (64 + 6000) + 2000);
+    assert_eq!(recognized.exclusive.allocated, 64 + 64 + 64);
+    assert_eq!(recognized.artifacts, 3);
+    // … and its drill-down names the providers of those bytes.
+    let cs = s.contributors(inferred.id, &all);
+    let by_path: Vec<(String, Confidence, u64)> = cs
+        .iter()
+        .map(|x| {
+            let r = &s.artifacts()[x.root as usize];
+            let mut p = Vec::new();
+            res.node(r.node).path_bytes(&mut p);
+            (
+                String::from_utf8(p).unwrap(),
+                r.confidence,
+                x.attributed.allocated,
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_path,
+        vec![
+            ("/Users/u/.claude".into(), Recognized, 1000),
+            ("/Users/u/.claude/debug".into(), Recognized, 2000),
+            ("/Users/u/.claude/projects".into(), Recognized, 64 + 6000),
+        ]
+    );
+    // The same root is a provider of both groups: its own entry at its own
+    // confidence, its inheritors at inferred. No byte is in both.
+    let p = &s.artifacts()[cs[2].root as usize];
+    assert_eq!(p.by_confidence[Recognized as usize].allocated, 64);
+    assert_eq!(p.by_confidence[Inferred as usize].allocated, 64 + 6000);
+    assert_eq!(p.exclusive.allocated, SESSIONS);
+    assert_eq!(p.inclusive.allocated, SESSIONS);
+    assert_contributions_reconcile(&s);
+}
+
+#[test]
+fn confidence_contributions_of_inferred_ambiguous_and_nested_roots() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".codex/sessions/2026/a.jsonl", 100)
+        .file(b"web/node_modules/x/index.js", 300)
+        .file(b"rs/Cargo.toml", 1)
+        .file(b"rs/target/CACHEDIR.TAG", 1)
+        .file(b"rs/target/debug/app", 900)
+        .file(b".codex/worktrees/w/Cargo.toml", 1)
+        .file(b".codex/worktrees/w/src/lib.rs", 50);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let root = |p: &str| {
+        let n = node(&res, p);
+        s.artifacts()
+            .iter()
+            .find(|r| r.node == n && r.primary)
+            .unwrap_or_else(|| panic!("{p}"))
+    };
+    // A directly inferred root: everything at inferred.
+    let r = root("/Users/u/.codex/sessions");
+    assert_eq!(r.confidence, Inferred);
+    assert_eq!(r.by_confidence[Inferred as usize], r.exclusive);
+    // An ambiguous root: its inheritors stay ambiguous (never upgraded).
+    let r = root("/Users/u/web/node_modules");
+    assert_eq!(r.confidence, Ambiguous);
+    assert_eq!(r.by_confidence[Ambiguous as usize], r.exclusive);
+    // Nested labels override: the recognized build directory's inheritors
+    // are inferred and belong to it, not to the project root.
+    let r = root("/Users/u/rs/target");
+    assert_eq!(r.confidence, Recognized);
+    assert_eq!(r.by_confidence[Inferred as usize].allocated, 64 + 1 + 900);
+    // Complementary layers: the worktree directory's own entry belongs to
+    // its nearer project label; its codex location label is inherited.
+    let w = node(&res, "/Users/u/.codex/worktrees/w");
+    let e = c.effective(&res, w);
+    assert_eq!(e.primary.map(|p| p.rule().id), Some("project.rust"));
+    assert!(e.also.iter().any(|x| x.rule().id == "codex.worktrees"));
+    // Structural providers are listed for the group their bytes are in,
+    // although they are not counted as artifacts.
+    let home = group(&s, GroupBy::Kind, &Selector::default(), "project");
+    assert_eq!(home.artifacts, 0);
+    assert!(home.contributors >= 2);
+    assert!(
+        s.contributors(home.id, &Selector::default())
+            .iter()
+            .all(|x| s.artifacts()[x.root as usize].rule.rule().kind == Kind::Project)
+    );
+    assert_contributions_reconcile(&s);
+    // Filtered confidence grouping.
+    let sl = sel(&[Ecosystem::Rust], &[]);
+    let inferred = group(&s, GroupBy::Confidence, &sl, "inferred");
+    let cs = s.contributors(inferred.id, &sl);
+    assert!(
+        cs.iter()
+            .all(|x| s.artifacts()[x.root as usize].rule.rule().ecosystem == Ecosystem::Rust)
+    );
+    assert_contributions_reconcile(
+        &Summary::compute(&busy_fixture(), &run(&busy_fixture()), &cancel_never).unwrap(),
+    );
+}

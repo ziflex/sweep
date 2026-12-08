@@ -11,7 +11,8 @@ use super::{
     is_zero, issues_of, json_string, presentation, scan_section, system_ns, tool, totals_of, units,
 };
 use crate::classify::{
-    Acc, Classification, Evidence, Group, GroupBy, Selector, Summary, Via, unclassified_locations,
+    Acc, Classification, Confidence, Evidence, Group, GroupBy, Selector, Summary, Via,
+    unclassified_locations,
 };
 use crate::storage::{NodeId, ScanResult};
 use serde::Serialize;
@@ -91,10 +92,15 @@ pub struct GroupRow {
     /// Exclusive: entries attributed to this group by their primary label.
     #[serde(flatten)]
     pub exclusive: Figures,
-    /// Subtree size of the group's outermost artifact roots; overlaps other
-    /// groups, never summed.
+    /// Subtree size of the group's artifact roots in this report, each
+    /// nested root counted once; overlaps other groups, never summed.
     pub inclusive_allocated_bytes: u64,
+    /// Artifact roots of this group in this report (by their own label).
     pub artifacts: u64,
+    /// Labelled entries the exclusive figures come from (structural ones
+    /// included; for confidence groups, every provider of entries at that
+    /// effective confidence).
+    pub contributors: u64,
 }
 
 fn group_row(g: &Group) -> GroupRow {
@@ -107,6 +113,7 @@ fn group_row(g: &Group) -> GroupRow {
         exclusive: figures(&g.exclusive),
         inclusive_allocated_bytes: g.inclusive_allocated,
         artifacts: g.artifacts,
+        contributors: g.contributors,
     }
 }
 
@@ -176,12 +183,28 @@ pub struct ArtifactRow {
     /// Bytes attributed to this label's group (entries below it that carry
     /// a nearer label belong to that label).
     pub exclusive_allocated_bytes: u64,
+    /// `exclusive_allocated_bytes` split by the effective confidence of the
+    /// entries: the root at its own confidence, the entries inheriting its
+    /// label at most `inferred`. What this root contributes to each
+    /// confidence group.
+    pub attributed_by_confidence: ByConfidence,
     pub entries: u64,
     pub complete: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<AlsoItem>,
     #[serde(skip)]
     pub raw_path: Vec<u8>,
+}
+
+/// Allocated bytes per effective confidence (zeros omitted).
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ByConfidence {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub recognized: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inferred: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ambiguous: u64,
 }
 
 /// A directory where unclassified storage sits.
@@ -274,10 +297,7 @@ pub fn build_artifacts(
         .artifacts()
         .iter()
         .filter(|r| {
-            r.primary
-                && o.selector.accepts(r.rule.rule())
-                && (!r.rule.rule().kind.is_structural()
-                    || o.selector.kinds.contains(&r.rule.rule().kind))
+            o.selector.participates(r)
                 && (r.inclusive.allocated >= o.min_size || !r.inclusive.complete())
         })
         .collect();
@@ -339,6 +359,11 @@ pub fn build_artifacts(
                     logical_bytes: r.inclusive.logical,
                     unique_bytes: r.inclusive.unique,
                     exclusive_allocated_bytes: r.exclusive.allocated,
+                    attributed_by_confidence: ByConfidence {
+                        recognized: r.by_confidence[Confidence::Recognized as usize].allocated,
+                        inferred: r.by_confidence[Confidence::Inferred as usize].allocated,
+                        ambiguous: r.by_confidence[Confidence::Ambiguous as usize].allocated,
+                    },
                     entries: r.exclusive.entries,
                     complete: r.inclusive.complete(),
                     also,

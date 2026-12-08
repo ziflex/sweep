@@ -8,10 +8,19 @@
 //!   confidence) therefore add up to the scan totals, whatever the nesting
 //!   of artifacts; nothing is counted twice.
 //! * **Inclusive** figures are the subtree stats of an artifact root. A
-//!   group's inclusive figure sums only its *outermost* roots (no ancestor
-//!   root in the same group), so it never counts a nested root of the same
-//!   group twice; it can include entries attributed to other groups.
-//!   Inclusive figures of different groups overlap and are not summed.
+//!   group's inclusive figure sums the roots that *participate* in the
+//!   report (accepted by the selector; structural ones only when their kind
+//!   is asked for) and have no participating ancestor root in the same
+//!   group, so a nested root is never counted twice and a root whose
+//!   ancestor was filtered out is still counted. It can include entries
+//!   attributed to other groups. Inclusive figures of different groups
+//!   overlap and are not summed.
+//! * **Contributions** say which labelled entries (*providers*) an
+//!   exclusive group figure comes from: a provider's attributed bytes are
+//!   split by the *effective* confidence of the entries it labels (itself
+//!   at its own confidence, inheritors at most `inferred`), so a confidence
+//!   group lists every provider of its bytes, even one whose own
+//!   confidence differs ([`Summary::contributors`]).
 //! * **Unique** uses the scan's own attribution (`Node::counted`): a file
 //!   with hard links in two groups counts its *allocated* bytes in both
 //!   (per path, as `du` does) but its *unique* bytes only in the group of
@@ -76,6 +85,78 @@ impl Selector {
         (self.ecosystems.is_empty() || self.ecosystems.contains(&r.ecosystem))
             && (self.kinds.is_empty() || self.kinds.contains(&r.kind))
     }
+
+    /// Whether an artifact root takes part in a report with this selector:
+    /// its label is the entry's primary label, the selector accepts it, and
+    /// a structural label (project, tool home, source) only when its kind
+    /// was asked for explicitly.
+    pub fn participates(&self, r: &ArtifactRoot) -> bool {
+        let rule = r.rule.rule();
+        r.primary
+            && self.accepts(rule)
+            && (!rule.kind.is_structural() || self.kinds.contains(&rule.kind))
+    }
+}
+
+/// The identity of one group of a partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum GroupKey {
+    Ecosystem(Ecosystem),
+    Kind(Kind),
+    /// A location rule ([`GroupBy::Location`]).
+    Rule(RuleId),
+    Confidence(Confidence),
+}
+
+impl GroupKey {
+    /// The group of `by` that entries labelled by `rule` at `conf` belong to.
+    pub fn of(by: GroupBy, rule: RuleId, conf: Confidence) -> GroupKey {
+        let r = rule.rule();
+        match by {
+            GroupBy::Ecosystem => GroupKey::Ecosystem(r.ecosystem),
+            GroupBy::Kind => GroupKey::Kind(r.kind),
+            GroupBy::Location => GroupKey::Rule(rule),
+            GroupBy::Confidence => GroupKey::Confidence(conf),
+        }
+    }
+
+    pub fn group_by(self) -> GroupBy {
+        match self {
+            GroupKey::Ecosystem(_) => GroupBy::Ecosystem,
+            GroupKey::Kind(_) => GroupBy::Kind,
+            GroupKey::Rule(_) => GroupBy::Location,
+            GroupKey::Confidence(_) => GroupBy::Confidence,
+        }
+    }
+
+    /// Machine key (JSON).
+    pub fn as_string(self) -> String {
+        match self {
+            GroupKey::Ecosystem(e) => e.as_str().to_owned(),
+            GroupKey::Kind(k) => k.as_str().to_owned(),
+            GroupKey::Rule(r) => r.rule().id.to_owned(),
+            GroupKey::Confidence(c) => c.as_str().to_owned(),
+        }
+    }
+
+    /// Human label.
+    pub fn label(self) -> String {
+        match self {
+            GroupKey::Ecosystem(e) => e.label().to_owned(),
+            GroupKey::Kind(k) => k.label().to_owned(),
+            GroupKey::Rule(r) => r.rule().label.to_owned(),
+            GroupKey::Confidence(c) => c.as_str().to_owned(),
+        }
+    }
+}
+
+/// What one provider contributes to one group's exclusive figure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contribution {
+    /// Index into [`Summary::artifacts`].
+    pub root: u32,
+    /// The entries this provider labels that belong to the group.
+    pub attributed: Acc,
 }
 
 /// Partitions a summary can be folded into.
@@ -109,15 +190,12 @@ impl GroupBy {
     pub fn parse(s: &str) -> Option<GroupBy> {
         GroupBy::ALL.into_iter().find(|g| g.as_str() == s)
     }
-
-    fn index(self) -> usize {
-        self as usize
-    }
 }
 
 /// One group of a partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
+    pub id: GroupKey,
     /// Machine key (an ecosystem, kind, rule id or confidence name).
     pub key: String,
     pub label: String,
@@ -125,11 +203,17 @@ pub struct Group {
     pub kind: Option<Kind>,
     pub confidence: Option<Confidence>,
     pub exclusive: Acc,
-    /// Sum of the subtree allocation of the group's outermost artifact
-    /// roots.
+    /// Sum of the subtree allocation of the group's participating artifact
+    /// roots that have no participating ancestor root in the same group
+    /// (root-oriented; see the module documentation).
     pub inclusive_allocated: u64,
-    /// Entries whose primary label matched directly (artifact roots).
+    /// Participating artifact roots of this group (by the root's own label
+    /// and confidence).
     pub artifacts: u64,
+    /// Providers with a nonzero contribution to `exclusive`
+    /// ([`Summary::contributors`]): entry-oriented, so a confidence group
+    /// counts every provider of its bytes.
+    pub contributors: u64,
 }
 
 /// A labelled entry and what is attributed to it.
@@ -148,8 +232,25 @@ pub struct ArtifactRoot {
     /// What is attributed to this label: the entries whose primary label
     /// it provides (itself and the descendants that inherit it).
     pub exclusive: Acc,
-    /// No ancestor root of the same group, per [`GroupBy`] index.
-    outermost: [bool; 4],
+    /// `exclusive` split by the effective confidence of those entries
+    /// (indexed by `Confidence as usize`): the root itself at its own
+    /// confidence, inheritors at most `inferred`.
+    pub by_confidence: [Acc; 3],
+    /// The nearest enclosing artifact root whose label is primary there
+    /// (index into [`Summary::artifacts`]), of any kind.
+    pub enclosing: Option<u32>,
+}
+
+impl ArtifactRoot {
+    /// What this provider contributes to group `key` (zero entries when
+    /// nothing).
+    pub fn attributed_to(&self, key: GroupKey) -> Acc {
+        match key {
+            GroupKey::Confidence(c) => self.by_confidence[c as usize],
+            k if GroupKey::of(k.group_by(), self.rule, self.confidence) == k => self.exclusive,
+            _ => Acc::default(),
+        }
+    }
 }
 
 /// Grouped accounting of one classified scan.
@@ -340,8 +441,10 @@ pub(crate) fn walk(
 #[derive(Default, Clone, Copy)]
 struct ArtAcc {
     exclusive: Acc,
+    by_confidence: [Acc; 3],
     primary: bool,
-    outermost: [bool; 4],
+    /// Slot of the nearest enclosing primary root.
+    enclosing: Option<u32>,
 }
 
 fn node_acc(n: crate::storage::Node<'_>) -> Acc {
@@ -363,16 +466,6 @@ fn node_acc(n: crate::storage::Node<'_>) -> Acc {
     }
 }
 
-fn group_keys(rule: RuleId, conf: Confidence) -> [u32; 4] {
-    let r = rule.rule();
-    [
-        r.ecosystem as u32,
-        r.kind as u32,
-        u32::from(rule.0),
-        conf as u32,
-    ]
-}
-
 impl Summary {
     /// Walks the classified scan once. `None` if cancelled.
     pub fn compute(
@@ -383,8 +476,8 @@ impl Summary {
         let mut excl: HashMap<(u16, Confidence), Acc> = HashMap::new();
         let mut unclassified = Acc::default();
         let mut acc: Vec<ArtAcc> = Vec::new();
-        // Open artifact roots (depth, group keys) on the path to the entry.
-        let mut open: Vec<(u32, [u32; 4])> = Vec::new();
+        // Open primary artifact roots (depth, slot) on the path to the entry.
+        let mut open: Vec<(u32, u32)> = Vec::new();
         let slots = walk(res, cls, cancelled, |v, _arts| {
             while open.last().is_some_and(|o| o.0 >= v.depth) {
                 open.pop();
@@ -400,19 +493,12 @@ impl Summary {
                             acc.resize(i + 1, ArtAcc::default());
                         }
                         acc[i].exclusive.add(&a);
+                        acc[i].by_confidence[e.confidence as usize].add(&a);
                         if e.is_direct() {
-                            let keys = group_keys(e.rule, e.confidence);
-                            for g in GroupBy::ALL {
-                                acc[i].outermost[g.index()] =
-                                    !open.iter().any(|o| o.1[g.index()] == keys[g.index()]);
-                            }
                             acc[i].primary = true;
-                            // Structural roots (a project, the home directory)
-                            // are not counted as artifacts, so they must not
-                            // hide the artifacts below them from the group's
-                            // inclusive figure either.
-                            if v.has_children && !e.rule.rule().kind.is_structural() {
-                                open.push((v.depth, keys));
+                            acc[i].enclosing = open.last().map(|o| o.1);
+                            if v.has_children {
+                                open.push((v.depth, i as u32));
                             }
                         }
                     }
@@ -421,6 +507,9 @@ impl Summary {
             true
         })?;
         let mut artifacts = Vec::new();
+        // Slot → index into `artifacts` (slots of providers without entries
+        // are dropped; a primary root always has at least itself).
+        let mut index: Vec<Option<u32>> = vec![None; slots.len()];
         for (i, s) in slots.iter().enumerate() {
             let a = acc.get(i).copied().unwrap_or_default();
             if a.exclusive.entries == 0 {
@@ -429,6 +518,7 @@ impl Summary {
             let Some(rule) = s.label.rule_id() else {
                 continue;
             };
+            index[i] = Some(artifacts.len() as u32);
             artifacts.push(ArtifactRoot {
                 node: s.node,
                 rule,
@@ -438,7 +528,8 @@ impl Summary {
                 primary: a.primary,
                 inclusive: res.node(s.node).stats(),
                 exclusive: a.exclusive,
-                outermost: a.outermost,
+                by_confidence: a.by_confidence,
+                enclosing: a.enclosing.and_then(|e| index[e as usize]),
             });
         }
         Some(Summary {
@@ -489,49 +580,81 @@ impl Summary {
     /// [`Summary::groups`] restricted to the labels `sel` accepts. The
     /// result is a part of the partition, not a partition: it does not add
     /// up to the scan totals unless the selector is empty.
+    ///
+    /// Inclusive figures are computed over the roots that participate in
+    /// this report ([`Selector::participates`]): a root whose ancestor in
+    /// the same group was filtered out is counted, one whose participating
+    /// ancestor in the same group already includes it is not.
     pub fn groups_where(&self, by: GroupBy, sel: &Selector) -> Vec<Group> {
-        let mut m: HashMap<String, Group> = HashMap::new();
-        let describe = |rule: RuleId, conf: Confidence| -> (String, String, Group) {
+        let mut m: HashMap<GroupKey, Group> = HashMap::new();
+        let new_group = |id: GroupKey, rule: RuleId| -> Group {
             let r = rule.rule();
-            let (key, label) = match by {
-                GroupBy::Ecosystem => (
-                    r.ecosystem.as_str().to_owned(),
-                    r.ecosystem.label().to_owned(),
-                ),
-                GroupBy::Kind => (r.kind.as_str().to_owned(), r.kind.label().to_owned()),
-                GroupBy::Location => (r.id.to_owned(), r.label.to_owned()),
-                GroupBy::Confidence => (conf.as_str().to_owned(), conf.as_str().to_owned()),
-            };
-            let g = Group {
-                key: key.clone(),
-                label: label.clone(),
+            Group {
+                id,
+                key: id.as_string(),
+                label: id.label(),
                 ecosystem: matches!(by, GroupBy::Ecosystem | GroupBy::Location)
                     .then_some(r.ecosystem),
                 kind: matches!(by, GroupBy::Kind | GroupBy::Location).then_some(r.kind),
-                confidence: matches!(by, GroupBy::Confidence).then_some(conf),
+                confidence: match id {
+                    GroupKey::Confidence(c) => Some(c),
+                    _ => None,
+                },
                 exclusive: Acc::default(),
                 inclusive_allocated: 0,
                 artifacts: 0,
-            };
-            (key, label, g)
+                contributors: 0,
+            }
         };
         for (&(rule, conf), a) in &self.excl {
-            if !sel.accepts(RuleId(rule).rule()) {
+            let rule = RuleId(rule);
+            if !sel.accepts(rule.rule()) {
                 continue;
             }
-            let (key, _, g) = describe(RuleId(rule), conf);
-            m.entry(key).or_insert(g).exclusive.add(a);
+            let id = GroupKey::of(by, rule, conf);
+            m.entry(id)
+                .or_insert_with(|| new_group(id, rule))
+                .exclusive
+                .add(a);
         }
-        for r in self.artifacts.iter().filter(|r| r.primary) {
-            let kind = r.rule.rule().kind;
-            if !sel.accepts(r.rule.rule()) || (kind.is_structural() && !sel.kinds.contains(&kind)) {
+        let part: Vec<bool> = self.artifacts.iter().map(|r| sel.participates(r)).collect();
+        let key_of = |r: &ArtifactRoot| GroupKey::of(by, r.rule, r.confidence);
+        for (i, r) in self.artifacts.iter().enumerate() {
+            if sel.accepts(r.rule.rule()) {
+                let ids: &[GroupKey] = match by {
+                    GroupBy::Confidence => &[
+                        GroupKey::Confidence(Confidence::Recognized),
+                        GroupKey::Confidence(Confidence::Inferred),
+                        GroupKey::Confidence(Confidence::Ambiguous),
+                    ],
+                    _ => &[key_of(r)],
+                };
+                for id in ids {
+                    if r.attributed_to(*id).entries > 0 {
+                        m.entry(*id)
+                            .or_insert_with(|| new_group(*id, r.rule))
+                            .contributors += 1;
+                    }
+                }
+            }
+            if !part[i] {
                 continue;
             }
-            let (key, _, g) = describe(r.rule, r.confidence);
-            let e = m.entry(key).or_insert(g);
-            e.artifacts += 1;
-            if r.outermost[by.index()] {
-                e.inclusive_allocated += r.inclusive.allocated;
+            let k = key_of(r);
+            let mut covered = false;
+            let mut up = r.enclosing;
+            while let Some(j) = up {
+                let a = &self.artifacts[j as usize];
+                if part[j as usize] && key_of(a) == k {
+                    covered = true;
+                    break;
+                }
+                up = a.enclosing;
+            }
+            let g = m.entry(k).or_insert_with(|| new_group(k, r.rule));
+            g.artifacts += 1;
+            if !covered {
+                g.inclusive_allocated += r.inclusive.allocated;
             }
         }
         let mut v: Vec<Group> = m.into_values().collect();
@@ -542,6 +665,26 @@ impl Summary {
                 .then_with(|| a.key.cmp(&b.key))
         });
         v
+    }
+
+    /// The providers of group `key`'s exclusive figure under `sel`: every
+    /// labelled entry with a nonzero contribution (structural providers and
+    /// providers whose label is not primary on their own entry included),
+    /// in walk order. Their `attributed` figures add up to the group's
+    /// `exclusive` exactly.
+    pub fn contributors(&self, key: GroupKey, sel: &Selector) -> Vec<Contribution> {
+        self.artifacts
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| sel.accepts(r.rule.rule()))
+            .filter_map(|(i, r)| {
+                let attributed = r.attributed_to(key);
+                (attributed.entries > 0).then_some(Contribution {
+                    root: u32::try_from(i).unwrap_or(u32::MAX),
+                    attributed,
+                })
+            })
+            .collect()
     }
 }
 

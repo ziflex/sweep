@@ -39,7 +39,16 @@ fn classification_fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
         return vec![("Label", "none: no rule describes this entry".into())];
     };
     let describe = |e: &crate::classify::Evidence| -> String {
-        match e.via {
+        let outside = match e.provenance {
+            crate::classify::Provenance::Observed => "",
+            crate::classify::Provenance::AnchorOutside => {
+                " · its registered anchor lies outside the scan"
+            }
+            crate::classify::Provenance::Outside => {
+                " · inside a registered location that lies outside the scan"
+            }
+        };
+        let via = match e.via {
             Via::Direct => "matched this entry".to_string(),
             Via::Inherited { from, distance } => {
                 let mut b = Vec::new();
@@ -51,7 +60,8 @@ fn classification_fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
                     if distance == 1 { "" } else { "s" }
                 )
             }
-        }
+        };
+        format!("{via}{outside}")
     };
     let r = p.rule();
     let mut v = vec![

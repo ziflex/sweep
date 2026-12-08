@@ -68,7 +68,8 @@
         "entries": 20,
         "lower_bound": false,
         "inclusive_allocated_bytes": 2712288,
-        "artifacts": 3
+        "artifacts": 3,
+        "contributors": 7
       },
       {
         "key": "node",
@@ -80,7 +81,8 @@
         "entries": 4,
         "lower_bound": false,
         "inclusive_allocated_bytes": 500000,
-        "artifacts": 1
+        "artifacts": 1,
+        "contributors": 2
       },
       {
         "key": "claude",
@@ -92,7 +94,8 @@
         "entries": 7,
         "lower_bound": false,
         "inclusive_allocated_bytes": 63096,
-        "artifacts": 3
+        "artifacts": 3,
+        "contributors": 3
       }
     ]
   },
@@ -117,6 +120,9 @@
       "logical_bytes": 2000010,
       "unique_bytes": 2004096,
       "exclusive_allocated_bytes": 2004096,
+      "attributed_by_confidence": {
+        "inferred": 2004096
+      },
       "entries": 4,
       "complete": true
     },
@@ -136,6 +142,9 @@
       "logical_bytes": 500000,
       "unique_bytes": 500000,
       "exclusive_allocated_bytes": 500000,
+      "attributed_by_confidence": {
+        "inferred": 500000
+      },
       "entries": 3,
       "complete": true
     },
@@ -155,6 +164,9 @@
       "logical_bytes": 400200,
       "unique_bytes": 408192,
       "exclusive_allocated_bytes": 408192,
+      "attributed_by_confidence": {
+        "inferred": 408192
+      },
       "entries": 9,
       "complete": true
     },
@@ -174,6 +186,9 @@
       "logical_bytes": 300000,
       "unique_bytes": 300000,
       "exclusive_allocated_bytes": 300000,
+      "attributed_by_confidence": {
+        "ambiguous": 300000
+      },
       "entries": 2,
       "complete": true,
       "also": [
@@ -205,6 +220,9 @@
       "logical_bytes": 59100,
       "unique_bytes": 63096,
       "exclusive_allocated_bytes": 9000,
+      "attributed_by_confidence": {
+        "inferred": 9000
+      },
       "entries": 3,
       "complete": true
     },
@@ -224,6 +242,9 @@
       "logical_bytes": 50000,
       "unique_bytes": 50000,
       "exclusive_allocated_bytes": 50000,
+      "attributed_by_confidence": {
+        "inferred": 50000
+      },
       "entries": 3,
       "complete": true
     },
@@ -243,6 +264,9 @@
       "logical_bytes": 100,
       "unique_bytes": 4096,
       "exclusive_allocated_bytes": 4096,
+      "attributed_by_confidence": {
+        "recognized": 4096
+      },
       "entries": 1,
       "complete": true
     }

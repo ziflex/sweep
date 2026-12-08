@@ -1944,3 +1944,83 @@ fn hostile_names_are_safe_in_the_artifacts_view() {
         assert!(!screen.contains('\x1b') && !screen.contains('\u{202e}'));
     }
 }
+
+/// Confidence groups are entry-oriented: the recognized build directory's
+/// own entry is recognized, the entries inheriting its label are inferred.
+/// The inferred group's drill-down lists that directory as the provider of
+/// its bytes (with its own, different confidence), and navigation reaches
+/// the entry. A rescan rebuilds the rows from the new analysis.
+#[test]
+fn confidence_groups_drill_down_to_their_providers() {
+    use sweep::classify::{Confidence, GroupBy, GroupKey};
+    use sweep::tui::app::{ArtMode, ArtRow};
+    let fs = dev();
+    let mut t = classified(&fs, 140, 30);
+    t.key(KeyCode::Char('6'));
+    while t.app().artifacts.group_by != GroupBy::Confidence {
+        t.key(KeyCode::Char('g'));
+    }
+    let inferred = t
+        .app()
+        .artifacts
+        .rows
+        .iter()
+        .position(|r| {
+            matches!(r, ArtRow::Group(i)
+                if t.app().artifacts.groups[*i].id == GroupKey::Confidence(Confidence::Inferred))
+        })
+        .expect("an inferred group");
+    let g = match t.app().artifacts.rows[inferred] {
+        ArtRow::Group(i) => t.app().artifacts.groups[i].clone(),
+        _ => unreachable!(),
+    };
+    assert!(g.exclusive.allocated >= 2_000_000);
+    for _ in 0..inferred {
+        t.key(KeyCode::Down);
+    }
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app().artifacts.mode, ArtMode::Roots);
+    let a = &t.app().artifacts;
+    assert_eq!(a.rows.len() as u64, g.contributors);
+    let total: u64 = a.attributed.iter().map(|x| x.allocated).sum();
+    assert_eq!(
+        total, g.exclusive.allocated,
+        "rows reconcile with the group"
+    );
+    // The largest provider is the recognized build directory.
+    let an = t.app().analysis().unwrap().clone();
+    let ArtRow::Root(first) = a.rows[0] else {
+        panic!("{:?}", a.rows[0])
+    };
+    let r = &an.summary.artifacts()[first as usize];
+    assert_eq!(r.node, node(&t, "/r/app/target"));
+    assert_eq!(r.confidence, Confidence::Recognized);
+    assert!(a.attributed[0].allocated >= 2_000_000);
+    let screen = t.render();
+    assert!(screen.contains("attributed at inferred"), "{screen}");
+    assert!(screen.contains("recognized"), "{screen}");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app().view, View::Explorer);
+    assert_eq!(highlighted_path(&t), "/r/app/target");
+
+    // Rescan with less build output: the drill-down is rebuilt from the new
+    // analysis, never from the stale one.
+    t.key(KeyCode::Char('6'));
+    assert_eq!(t.app().artifacts.mode, ArtMode::Roots);
+    fs.remove("/r/app/target/debug/app");
+    t.key(KeyCode::Char('r'));
+    assert!(t.settle());
+    let an2 = t.app().analysis().expect("reclassified").clone();
+    assert!(!Arc::ptr_eq(&an, &an2));
+    let a = &t.app().artifacts;
+    assert_eq!(a.rows.len(), a.attributed.len());
+    for (row, at) in a.rows.iter().zip(&a.attributed) {
+        let ArtRow::Root(i) = row else { continue };
+        let r = &an2.summary.artifacts()[*i as usize];
+        assert_eq!(
+            r.attributed_to(GroupKey::Confidence(Confidence::Inferred)),
+            *at
+        );
+    }
+    assert!(a.attributed.iter().all(|x| x.allocated < 2_000_000));
+}

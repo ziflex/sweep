@@ -30,7 +30,8 @@ pub use model::{
     RuleId, Scope,
 };
 pub use summary::{
-    Acc, ArtifactRoot, Group, GroupBy, Selector, Summary, UnclassifiedDir, unclassified_locations,
+    Acc, ArtifactRoot, Contribution, Group, GroupBy, GroupKey, Selector, Summary, UnclassifiedDir,
+    unclassified_locations,
 };
 
 #[cfg(test)]
