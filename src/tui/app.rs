@@ -38,10 +38,8 @@ fn selection_note(carried: usize, r: &reconcile::Reconciled) -> String {
         (r.count(Reason::Missing), "path gone"),
         (r.count(Reason::OutsideScope), "outside the new scope"),
         (r.count(Reason::Replaced), "a different object at the path"),
-        (
-            r.count(Reason::Unverifiable) + r.count(Reason::NotExamined),
-            "identity not established",
-        ),
+        (r.count(Reason::NotExamined), "not examined by the rescan"),
+        (r.count(Reason::Unverifiable), "identity not established"),
     ] {
         if n > 0 {
             parts.push(format!("{n} dropped: {what}"));
@@ -761,7 +759,7 @@ impl App {
             let sel = reconcile::capture(r, self.selection.set.iter().copied());
             let dir = self.explorer.dir.map(|d| locate::path_of(r, d));
             let row = self.explorer_row().map(|d| locate::path_of(r, d));
-            (sel, dir, row)
+            (r.clone(), sel, dir, row)
         });
         let request = self.request.clone();
         let loaded = build_loaded(self.generation, result, labels, request);
@@ -776,10 +774,10 @@ impl App {
         let interrupted = self.result().is_some_and(|r| r.info().interrupted);
 
         let mut notes = Vec::new();
-        if let Some((sel, dir, row)) = carried {
+        if let Some((old, sel, dir, row)) = carried {
             let carried = sel.len();
             if let Some(res) = self.result().cloned() {
-                let r = reconcile::reconcile(sel, &res);
+                let r = reconcile::reconcile(sel, &old, &res);
                 self.selection.set.extend(r.kept.iter().copied());
                 if !r.dropped.is_empty() {
                     notes.push(selection_note(carried, &r));

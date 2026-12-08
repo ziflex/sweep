@@ -30,16 +30,23 @@ pub enum Lookup {
 pub fn lookup(res: &ScanResult, path: &[u8]) -> Lookup {
     let mut best: Option<NodeId> = None;
     for (len, t) in covering_trees(res, path) {
-        let (at, rest) = descend_partial(res, t, &path[len..]);
-        if rest {
-            if best.is_none() {
-                best = Some(at);
+        match descend_from(res, t, &path[len..]) {
+            Ok(at) => return Lookup::Found(at),
+            Err((at, _)) => {
+                if best.is_none() {
+                    best = Some(at);
+                }
             }
-        } else {
-            return Lookup::Found(at);
         }
     }
     best.map_or(Lookup::Outside, Lookup::Below)
+}
+
+/// The part of `path` below `root`, if `path` is `root` or lies below it
+/// on a component boundary (exact bytes: `/rs` is not below `/r`).
+pub fn below<'p>(root: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
+    let rest = path.strip_prefix(root)?;
+    (rest.is_empty() || root.ends_with(b"/") || rest.first() == Some(&b'/')).then_some(rest)
 }
 
 fn covering_trees(res: &ScanResult, path: &[u8]) -> Vec<(usize, NodeId)> {
@@ -48,56 +55,40 @@ fn covering_trees(res: &ScanResult, path: &[u8]) -> Vec<(usize, NodeId)> {
         .iter()
         .filter_map(|&t| {
             let tp = res.node(t).name_bytes();
-            let inside = path == tp
-                || (path.starts_with(tp)
-                    && (tp.ends_with(b"/") || path.get(tp.len()) == Some(&b'/')));
-            inside.then_some((tp.len(), t))
+            below(tp, path).map(|_| (tp.len(), t))
         })
         .collect();
     trees.sort_by_key(|a| std::cmp::Reverse(a.0));
     trees
 }
 
-/// Descends as far as the components exist; `true` if some remain.
-fn descend_partial(res: &ScanResult, mut at: NodeId, rest: &[u8]) -> (NodeId, bool) {
-    for comp in rest.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
+/// Descends the components of `rest` from `at`: the entry they name, or
+/// the deepest entry reached and how many components matched.
+pub fn descend_from(
+    res: &ScanResult,
+    mut at: NodeId,
+    rest: &[u8],
+) -> Result<NodeId, (NodeId, usize)> {
+    for (matched, comp) in rest
+        .split(|b| *b == b'/')
+        .filter(|c| !c.is_empty())
+        .enumerate()
+    {
         match res.node(at).child(comp) {
             Some(c) => at = c,
-            None => return (at, true),
+            None => return Err((at, matched)),
         }
     }
-    (at, false)
+    Ok(at)
 }
 
 /// The entry at absolute path `path`, if the result contains it. Trees
 /// whose path is a prefix are tried longest first: a nested root that the
 /// covering traversal never entered is its own tree.
 pub fn find(res: &ScanResult, path: &[u8]) -> Option<NodeId> {
-    let mut trees: Vec<(usize, NodeId)> = res
-        .trees()
-        .iter()
-        .filter_map(|&t| {
-            let tp = res.node(t).name_bytes();
-            let inside = path == tp
-                || (path.starts_with(tp)
-                    && (tp.ends_with(b"/") || path.get(tp.len()) == Some(&b'/')));
-            inside.then_some((tp.len(), t))
-        })
-        .collect();
-    trees.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (len, t) in trees {
-        if let Some(id) = descend(res, t, &path[len..]) {
-            return Some(id);
-        }
-    }
-    None
-}
-
-fn descend(res: &ScanResult, mut at: NodeId, rest: &[u8]) -> Option<NodeId> {
-    for comp in rest.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
-        at = res.node(at).child(comp)?;
-    }
-    Some(at)
+    covering_trees(res, path)
+        .into_iter()
+        .find_map(|(len, t)| descend_from(res, t, &path[len..]).ok())
 }
 
 /// Whether `id` lies strictly below `ancestor`.
@@ -164,6 +155,11 @@ mod tests {
         assert_eq!(lookup(&res, b"/r/sub/gone/deeper"), Lookup::Below(sub));
         assert_eq!(lookup(&res, b"/elsewhere/x"), Lookup::Outside);
         assert!(is_below(&res, x, r));
+        assert_eq!(below(b"/r", b"/r"), Some(&b""[..]));
+        assert_eq!(below(b"/r", b"/r/x"), Some(&b"/x"[..]));
+        assert_eq!(below(b"/r", b"/rs/x"), None);
+        assert_eq!(below(b"/", b"/x"), Some(&b"x"[..]));
+        assert_eq!(descend_from(&res, r, b"/sub/gone/deeper"), Err((sub, 1)));
         assert!(!is_below(&res, r, x));
         assert!(!is_below(&res, x, x));
     }

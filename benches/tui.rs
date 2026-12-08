@@ -322,13 +322,18 @@ fn trees(c: &mut Criterion) {
             for n in [10_000usize, 100_000.min(res.len())] {
                 let picked = spread(&res, n);
                 let carried = reconcile::capture(&res, picked.iter().copied());
-                assert_eq!(reconcile::reconcile(carried.clone(), &again).kept.len(), n);
+                assert_eq!(
+                    reconcile::reconcile(carried.clone(), &res, &again)
+                        .kept
+                        .len(),
+                    n
+                );
                 g.bench_function(
                     format!("capture_and_reconcile_{}k", n.div_ceil(1000)),
                     |bch| {
                         bch.iter(|| {
                             let c = reconcile::capture(&res, picked.iter().copied());
-                            reconcile::reconcile(c, &again)
+                            reconcile::reconcile(c, &res, &again)
                         })
                     },
                 );
