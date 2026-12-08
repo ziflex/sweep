@@ -1,0 +1,1580 @@
+//! The interactive explorer driven without a terminal: the real runtime
+//! (state machine, scan driver, engine, query worker) on an in-memory
+//! filesystem, rendered to ratatui's `TestBackend`.
+//!
+//! Concurrency is synchronised with `MemFs` gates, never with sleeps.
+//! Golden screens live in `tests/golden/tui-*.txt`; `UPDATE_GOLDEN=1`
+//! rewrites them (review the diff).
+
+use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use sweep::platform::{FsError, SysOp, Volume};
+use sweep::scanner::{self, Engine, Exclude};
+use sweep::storage::{NodeId, RootStatus, ScanResult};
+use sweep::testkit::{MEMFS_TIME_NS, MemFs};
+use sweep::tui::app::{Mode, Phase};
+use sweep::tui::driver::DriverEvent;
+use sweep::tui::state::Measure;
+use sweep::tui::{Config, DriverEnv, Harness, Msg, ScanRequest, Scope, View, locate};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn request(roots: &[&str]) -> ScanRequest {
+    ScanRequest {
+        scope: Scope::Paths(roots.iter().map(PathBuf::from).collect()),
+        exclude: Exclude::default(),
+        exclude_raw: Vec::new(),
+        cross_devices: false,
+        probe: false,
+    }
+}
+
+fn config(roots: &[&str]) -> Config {
+    let three_days = 3 * 86_400;
+    let now = UNIX_EPOCH
+        + Duration::from_secs(u64::try_from(MEMFS_TIME_NS / 1_000_000_000).unwrap() + three_days);
+    Config {
+        request: request(roots),
+        measure: Measure::Allocated,
+        min_size: 0,
+        home: PathBuf::from("/home/u"),
+        now,
+        color: false,
+    }
+}
+
+fn env() -> DriverEnv {
+    DriverEnv {
+        home: PathBuf::from("/home/u"),
+        getenv: Arc::new(|_: &str| None),
+        read_file: Arc::new(|_: &Path| None),
+        probe: Arc::new(|_: &str, _: &[&str]| -> Option<String> { panic!("probes must not run") }),
+        volume_of: Arc::new(|p: &Path| -> Result<Volume, FsError> {
+            if p.starts_with("/r") || p.starts_with("/s") {
+                Ok(Volume {
+                    mount_point: "/".into(),
+                    device: "/dev/disk3s1".into(),
+                    fs_type: "apfs".into(),
+                    total: 500_000_000_000,
+                    used: 300_000_000_000,
+                    available: 200_000_000_000,
+                    read_only: false,
+                    local: true,
+                })
+            } else {
+                Err(FsError::os(SysOp::Lstat, libc::ENOENT))
+            }
+        }),
+    }
+}
+
+/// /r with directories of different sizes, a dotfile, an empty directory,
+/// a wide-character name and a hard link spanning two directories.
+fn fixture() -> Arc<MemFs> {
+    let fs = Arc::new(MemFs::new());
+    fs.mkdir_all("/r/apps")
+        .mkdir_all("/r/cache/nested")
+        .mkdir_all("/r/empty")
+        .file("/r/apps/big.bin", 300_000_000, 300_003_328)
+        .file("/r/apps/small.txt", 10_000, 12_288)
+        .file("/r/cache/data", 120_000_000, 120_000_256)
+        .file("/r/cache/nested/deep.log", 5_000, 8_192)
+        .file("/r/.hidden", 1_000, 4_096)
+        .file("/r/名前.txt", 2_000, 4_096)
+        .link("/r/apps/big.bin", "/r/cache/hl");
+    fs
+}
+
+fn harness(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
+    Harness::new(Engine::new(fs.clone(), 2), config(roots), env(), w, h)
+}
+
+fn ready(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
+    let mut t = harness(fs, roots, w, h);
+    assert!(t.settle(), "scan did not finish: {:?}", t.app().phase);
+    t
+}
+
+fn res(t: &Harness) -> Arc<ScanResult> {
+    t.app().result().cloned().expect("a result")
+}
+
+fn node(t: &Harness, path: &str) -> NodeId {
+    locate::find(&res(t), path.as_bytes()).unwrap_or_else(|| panic!("{path} not in the result"))
+}
+
+fn highlighted_path(t: &Harness) -> String {
+    let id = t.app().highlighted().expect("a highlighted row");
+    String::from_utf8(locate::path_of(&res(t), id)).unwrap()
+}
+
+fn ctrl(t: &mut Harness, c: char) {
+    t.key_mod(KeyCode::Char(c), KeyModifiers::CONTROL);
+}
+
+/// Replaces wall-clock figures (scan duration, query time) so screens
+/// compare byte for byte. Durations are Go-style (`12.3ms`, `1.2s`, `450µs`).
+fn normalize(screen: &str) -> String {
+    let mut out = String::with_capacity(screen.len());
+    for line in screen.lines() {
+        let mut first = true;
+        for word in line.split(' ') {
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            let core = word.trim_end_matches([',', ')', ';', '.']);
+            let tail = &word[core.len()..];
+            let is_duration = core.starts_with(|c: char| c.is_ascii_digit())
+                && ["ns", "µs", "ms", "s"].iter().any(|u| core.ends_with(u))
+                && core
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ".hmsnµ".contains(c));
+            if is_duration {
+                out.push_str("<t>");
+                out.push_str(tail);
+            } else {
+                out.push_str(word);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn golden(name: &str, screen: &str) {
+    let got = normalize(screen);
+    assert!(!got.contains('\x1b'), "escape byte in {name}");
+    let path = format!("{}/tests/golden/tui-{name}.txt", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        #[allow(clippy::disallowed_methods)] // writes the repository's own golden file
+        std::fs::write(&path, &got).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{path}: {e} (UPDATE_GOLDEN=1 to create)"));
+    assert_eq!(
+        got, want,
+        "{name} differs from golden (UPDATE_GOLDEN=1 to rewrite)\n--- got ---\n{got}"
+    );
+}
+
+// ---------------------------------------------------------------- browsing
+
+#[test]
+fn single_directory_opens_in_the_explorer_sorted_by_size() {
+    let fs = fixture();
+    let t = ready(&fs, &["/r"], 100, 30);
+    let a = t.app();
+    assert_eq!(a.phase, Phase::Browsing);
+    assert_eq!(a.view, View::Explorer);
+    assert_eq!(a.explorer.dir, Some(node(&t, "/r")));
+    // Allocated, descending; allocated counts hard links per path (like
+    // du), so cache (120 MB + a link to the 300 MB file) leads.
+    assert_eq!(highlighted_path(&t), "/r/cache");
+}
+
+#[test]
+fn navigation_remembers_the_cursor_per_directory() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.key(KeyCode::Down); // apps
+    assert_eq!(highlighted_path(&t), "/r/apps");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app().explorer.dir, Some(node(&t, "/r/apps")));
+    t.key(KeyCode::Char('G'));
+    let inside = highlighted_path(&t);
+    t.key(KeyCode::Backspace);
+    assert_eq!(
+        highlighted_path(&t),
+        "/r/apps",
+        "going up highlights the child we came from"
+    );
+    t.key(KeyCode::Enter);
+    assert_eq!(highlighted_path(&t), inside, "per-directory memory");
+    // Up from the tree root leads to the overview.
+    t.key(KeyCode::Left);
+    t.key(KeyCode::Left);
+    assert_eq!(t.app().view, View::Overview);
+}
+
+#[test]
+fn navigation_never_rescans() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let opened = fs.opened().len();
+    let generation = t.app().generation;
+    for k in [
+        KeyCode::Enter,
+        KeyCode::Down,
+        KeyCode::Backspace,
+        KeyCode::Char('s'),
+        KeyCode::Char('m'),
+        KeyCode::Char('S'),
+        KeyCode::Char('3'),
+        KeyCode::Char('1'),
+        KeyCode::Char('2'),
+    ] {
+        t.key(k);
+    }
+    assert!(t.settle());
+    t.render();
+    assert_eq!(fs.opened().len(), opened, "no directory was read again");
+    assert_eq!(t.app().generation, generation);
+}
+
+#[test]
+fn sort_and_measure_change_the_order_not_the_totals() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let before = res(&t).node(node(&t, "/r")).stats();
+    t.key(KeyCode::Char('s')); // name
+    t.key(KeyCode::Char('g'));
+    assert_eq!(highlighted_path(&t), "/r/.hidden");
+    t.key(KeyCode::Char('S')); // name, descending
+    t.key(KeyCode::Char('g'));
+    assert_eq!(highlighted_path(&t), "/r/名前.txt");
+    t.key(KeyCode::Char('m'));
+    assert_eq!(t.app().measure, Measure::Logical);
+    t.key(KeyCode::Char('m'));
+    assert_eq!(t.app().measure, Measure::Unique);
+    assert_eq!(res(&t).node(node(&t, "/r")).stats(), before);
+}
+
+#[test]
+fn text_input_captures_navigation_keys() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.key(KeyCode::Char('/'));
+    t.chars("qjkGhapp");
+    assert!(t.app().exit.is_none(), "q in an input must not quit");
+    assert!(matches!(t.app().mode, Mode::Input { .. }));
+    assert_eq!(t.app().query, "qjkGhapp");
+    assert_eq!(t.app().explorer.dir, Some(node(&t, "/r")));
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Normal);
+    assert!(t.app().query.is_empty(), "Esc clears the local filter");
+    t.key(KeyCode::Char('/'));
+    t.chars("app");
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app().list_len(), 1);
+    assert_eq!(highlighted_path(&t), "/r/apps");
+}
+
+#[test]
+fn pasted_text_never_runs_commands() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.send(Msg::Paste("q".into()));
+    t.send(Msg::Paste("rRU\n".into()));
+    assert!(t.app().exit.is_none());
+    assert_eq!(t.app().generation, 1, "no rescan");
+    assert_eq!(t.app().mode, Mode::Normal);
+    // Inside an input, a paste is text (control characters removed).
+    t.key(KeyCode::Char('/'));
+    t.send(Msg::Paste("ca\x1b[2J\nche".into()));
+    assert!(!t.app().query.contains('\x1b'));
+    assert!(!t.app().query.contains('\n'));
+}
+
+#[test]
+fn quit_keys_and_signals() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.key(KeyCode::Char('q'));
+    assert_eq!(t.app().exit, Some(0));
+
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    ctrl(&mut t, 'c');
+    assert_eq!(t.app().exit, Some(0), "Ctrl+C while browsing quits");
+
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.send(Msg::Signal);
+    assert_eq!(t.app().exit, Some(130));
+}
+
+// ------------------------------------------------- scanner integration
+
+#[test]
+fn cancellation_mid_scan_leaves_a_browsable_partial_result() {
+    let fs = fixture();
+    let mut gate = fs.gate("/r/cache");
+    let mut t = harness(&fs, &["/r"], 100, 30);
+    gate.entered
+        .recv_timeout(WAIT)
+        .expect("scan reached the gate");
+    assert!(t.pump_until(WAIT, |a| matches!(a.phase, Phase::Scanning(_))));
+    let progress = t.render();
+    assert!(progress.contains("scanning") || progress.contains("resolving"));
+    assert!(!progress.contains('%'), "no fake percentage:\n{progress}");
+
+    // The read stays blocked: cancellation must not wait for it.
+    ctrl(&mut t, 'c');
+    assert_eq!(t.app().phase, Phase::Cancelling);
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    let r = res(&t);
+    assert!(r.info().interrupted);
+    assert!(!r.complete());
+    let screen = t.render();
+    assert!(screen.contains("PARTIAL"), "{screen}");
+    // Still navigable.
+    t.key(KeyCode::Char('g'));
+    t.key(KeyCode::Enter);
+    gate.release();
+}
+
+#[test]
+fn second_ctrl_c_while_cancelling_quits() {
+    let fs = fixture();
+    let mut gate = fs.gate("/r/cache");
+    let mut t = harness(&fs, &["/r"], 100, 30);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    assert!(t.pump_until(WAIT, |a| matches!(a.phase, Phase::Scanning(_))));
+    ctrl(&mut t, 'c');
+    ctrl(&mut t, 'c');
+    assert_eq!(t.app().exit, Some(130));
+    gate.release();
+}
+
+#[test]
+fn ui_stays_responsive_while_a_read_is_blocked() {
+    let fs = fixture();
+    let mut gate = fs.gate("/r/apps");
+    let mut t = harness(&fs, &["/r"], 100, 30);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    for _ in 0..50 {
+        t.key(KeyCode::Char('?'));
+        t.key(KeyCode::Esc);
+        t.render();
+    }
+    t.key(KeyCode::Char('?'));
+    assert!(matches!(t.app().mode, Mode::Help { .. }));
+    assert!(t.app().phase.scanning());
+    gate.release();
+    assert!(t.settle());
+}
+
+#[test]
+fn a_replaced_generation_never_overwrites_the_new_one() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let first = res(&t);
+
+    // Generation 2 is held at a gate; generation 3 replaces it.
+    let mut gate = fs.gate("/r/apps");
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app().generation, 2);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    fs.file("/r/apps/new.bin", 1, 4096);
+    t.key(KeyCode::Char('r'));
+    assert_eq!(t.app().generation, 3);
+    gate.release();
+    assert!(t.settle());
+    let r = res(&t);
+    assert_eq!(t.app().data.as_ref().unwrap().generation, 3);
+    assert!(!r.info().interrupted, "the newest generation completed");
+    assert!(locate::find(&r, b"/r/apps/new.bin").is_some());
+
+    // A late event of an old generation is ignored.
+    t.send(Msg::Driver(DriverEvent::Finished {
+        generation: 1,
+        result: first.clone(),
+        labels: Arc::new(Vec::new()),
+    }));
+    t.send(Msg::Driver(DriverEvent::Failed {
+        generation: 2,
+        message: "stale".into(),
+        interrupted: true,
+    }));
+    assert!(Arc::ptr_eq(&res(&t), &r));
+    assert_eq!(t.app().phase, Phase::Browsing);
+}
+
+#[test]
+fn previous_result_stays_browsable_during_a_rescan() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let mut gate = fs.gate("/r/apps");
+    t.key(KeyCode::Char('r'));
+    gate.entered.recv_timeout(WAIT).unwrap();
+    assert!(t.app().phase.scanning());
+    assert!(t.app().data.is_some());
+    t.key(KeyCode::Down);
+    assert_eq!(highlighted_path(&t), "/r/apps");
+    gate.release();
+    assert!(t.settle());
+}
+
+#[test]
+fn rescan_reconciles_selection_and_position_by_path() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.key(KeyCode::Char(' ')); // cache; Space advances to apps
+    assert_eq!(highlighted_path(&t), "/r/apps");
+    t.key(KeyCode::Enter); // into apps
+    t.key(KeyCode::Char('g'));
+    t.key(KeyCode::Char(' ')); // apps/big.bin
+    assert_eq!(t.app().selection.set.len(), 2);
+    let here = highlighted_path(&t);
+
+    fs.remove("/r/cache");
+    t.key(KeyCode::Char('r'));
+    assert!(
+        matches!(t.app().mode, Mode::Confirm(_)),
+        "confirm with a selection"
+    );
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    let r = res(&t);
+    let selected: Vec<_> = t
+        .app()
+        .selection
+        .set
+        .iter()
+        .map(|id| String::from_utf8(locate::path_of(&r, *id)).unwrap())
+        .collect();
+    assert_eq!(selected, vec!["/r/apps/big.bin".to_string()]);
+    let msg = t.app().message.clone().unwrap_or_default();
+    assert!(msg.contains("1 kept · 1 dropped: path gone"), "{msg}");
+    assert_eq!(t.app().explorer.dir, Some(node(&t, "/r/apps")));
+    assert_eq!(highlighted_path(&t), here);
+}
+
+#[test]
+fn rescan_of_the_highlighted_directory_changes_the_scope() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.key(KeyCode::Down); // apps
+    t.key(KeyCode::Char('R'));
+    assert!(t.settle());
+    let r = res(&t);
+    assert_eq!(r.roots().len(), 1);
+    assert_eq!(r.roots()[0].requested, PathBuf::from("/r/apps"));
+}
+
+#[test]
+fn missing_and_unreadable_roots_are_explicit() {
+    let fs = fixture();
+    fs.mkdir_all("/s/locked")
+        .fail_open("/s/locked", libc::EACCES);
+    let mut t = ready(&fs, &["/r", "/s/locked", "/nope", "/r/cache"], 120, 30);
+    assert_eq!(t.app().view, View::Overview);
+    let screen = t.render();
+    assert!(screen.contains("INCOMPLETE"), "{screen}");
+    assert!(screen.contains("/nope"), "{screen}");
+    assert!(screen.contains("included in"), "covered root:\n{screen}");
+    assert!(!r_complete(&t));
+}
+
+fn r_complete(t: &Harness) -> bool {
+    t.app().data.as_ref().unwrap().complete()
+}
+
+#[test]
+fn unreadable_entries_are_never_shown_as_empty() {
+    let fs = fixture();
+    fs.fail_open("/r/cache/nested", libc::EACCES);
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let screen = t.render();
+    assert!(screen.contains('≥'), "lower bound marker:\n{screen}");
+    t.key(KeyCode::Enter); // cache (first row)
+    let screen = t.render();
+    assert!(screen.contains('!'), "warning mark:\n{screen}");
+}
+
+// ----------------------------------------------------- queries and selection
+
+#[test]
+fn global_search_and_jump_to_location() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.key(KeyCode::Char('F'));
+    t.chars("DEEP");
+    assert!(t.settle());
+    let rows = t.app().search.list.rows.clone().expect("search rows");
+    assert_eq!(rows.rows.len(), 1);
+    t.key(KeyCode::Enter); // leave the input
+    t.key(KeyCode::Enter); // go to location
+    assert_eq!(t.app().view, View::Explorer);
+    assert_eq!(t.app().explorer.dir, Some(node(&t, "/r/cache/nested")));
+    assert_eq!(highlighted_path(&t), "/r/cache/nested/deep.log");
+}
+
+#[test]
+fn largest_files_lists_every_hard_link() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.key(KeyCode::Char('3'));
+    assert!(t.settle());
+    let rows = t.app().files.list.rows.clone().expect("rows");
+    let r = res(&t);
+    let paths: Vec<_> = rows
+        .rows
+        .iter()
+        .map(|id| String::from_utf8(locate::path_of(&r, *id)).unwrap())
+        .collect();
+    assert_eq!(paths, ["/r/apps/big.bin", "/r/cache/hl", "/r/cache/data"]);
+    // Threshold edit: typing in the input does not navigate.
+    t.key(KeyCode::Char('t'));
+    t.chars("200MB");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    let rows = t.app().files.list.rows.clone().unwrap();
+    assert_eq!(rows.rows.len(), 2);
+}
+
+#[test]
+fn selection_never_double_counts_and_unique_is_selection_local() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let r = res(&t);
+    let apps = r.node(node(&t, "/r/apps")).stats();
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Char(' ')); // apps
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Enter);
+    t.key(KeyCode::Char(' ')); // apps/big.bin, inside a selected directory
+    assert!(t.settle());
+    let s = t.app().selection.totals;
+    assert_eq!(s.selected, 2);
+    assert_eq!(s.nested, 1);
+    assert_eq!(s.allocated, apps.allocated, "descendant not added again");
+    assert_eq!(s.logical, apps.logical);
+
+    // Add the other hard link: allocated counts per path (like du), the
+    // selection-local unique counts the shared allocation once.
+    t.key(KeyCode::Backspace); // back on apps
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Enter); // cache
+    t.key(KeyCode::Char('/'));
+    t.chars("hl");
+    t.key(KeyCode::Enter);
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    let s = t.app().selection.totals;
+    let hl = r.node(node(&t, "/r/cache/hl")).stats();
+    assert_eq!(s.allocated, apps.allocated + hl.allocated);
+    let local = t.app().selection.local.expect("local accounting");
+    assert_eq!(local.unique, apps.allocated, "shared allocation once");
+
+    // Clearing needs confirmation.
+    t.key(KeyCode::Char('4'));
+    t.key(KeyCode::Char('U'));
+    assert!(matches!(t.app().mode, Mode::Confirm(_)));
+    t.key(KeyCode::Char('n'));
+    assert_eq!(t.app().selection.set.len(), 3);
+    t.key(KeyCode::Char('U'));
+    t.key(KeyCode::Char('y'));
+    assert!(t.app().selection.set.is_empty());
+}
+
+#[test]
+fn selection_reports_allocation_shared_outside_it() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Char(' ')); // apps: big.bin is also linked from cache/hl
+    assert!(t.settle());
+    let local = t.app().selection.local.unwrap();
+    assert_eq!(local.shared_observed.identities, 1);
+    assert!(local.shared_observed.bytes >= 300_000_000);
+}
+
+// ----------------------------------------------------------- rendering
+
+fn hostile() -> Arc<MemFs> {
+    let fs = Arc::new(MemFs::new());
+    fs.mkdir_all("/r")
+        .file_raw(b"/r/\x1b[2Jclear", 1, 4096)
+        .file_raw(b"/r/\xff\xferaw", 1, 4096)
+        .file_raw(b"/r/\xe2\x80\xaeevil.txt", 1, 4096) // U+202E
+        .file_raw(b"/r/tab\there", 1, 4096)
+        .file("/r/日本語のファイル名.txt", 1, 4096)
+        .file("/r/e\u{301}", 1, 4096)
+        .file("/r/\u{e9}", 1, 4096);
+    fs
+}
+
+#[test]
+fn hostile_names_render_safely_and_distinctly() {
+    let fs = hostile();
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let mut t = ready(&fs, &["/r"], w, h);
+        let screen = t.render();
+        assert!(!screen.contains('\x1b'), "raw ESC at {w}x{h}");
+        assert!(!screen.contains('\u{202e}'), "raw bidi override at {w}x{h}");
+        assert!(!screen.contains('\t'));
+        if w >= 80 {
+            assert!(screen.contains("日本語"), "{screen}");
+        }
+    }
+    let mut t = ready(&fs, &["/r"], 120, 40);
+    t.key(KeyCode::Char('s')); // by name
+    let screen = t.render();
+    let rows: Vec<&str> = screen.lines().filter(|l| l.contains("4.1 KB")).collect();
+    let mut uniq = rows.clone();
+    uniq.sort();
+    uniq.dedup();
+    assert_eq!(rows.len(), 7, "{screen}");
+    assert_eq!(uniq.len(), 7, "distinct names stay distinct:\n{screen}");
+    golden("hostile-120x40", &screen);
+
+    // Canonically equivalent names look alike; details show their bytes.
+    let bytes = |path: &str| {
+        let id = node(&t, path);
+        sweep::tui::views::details::fields(t.app(), id)
+            .into_iter()
+            .find(|(k, _)| *k == "Name bytes")
+            .map(|(_, v)| v)
+    };
+    let nfd = bytes("/r/e\u{301}").expect("non-ASCII name bytes");
+    let nfc = bytes("/r/\u{e9}").expect("non-ASCII name bytes");
+    assert_eq!(nfd, "e\\xcc\\x81");
+    assert_eq!(nfc, "\\xc3\\xa9");
+}
+
+#[test]
+fn resize_down_to_too_small_and_back() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 120, 40);
+    for (w, h) in [
+        (80, 24),
+        (40, 12),
+        (39, 9),
+        (20, 5),
+        (1, 1),
+        (200, 60),
+        (120, 40),
+    ] {
+        t.resize(w, h);
+        let s = t.render();
+        if w < 40 || h < 10 {
+            assert!(s.contains("too small") || w < 20, "{w}x{h}:\n{s}");
+        }
+        t.key(KeyCode::Down);
+        t.key(KeyCode::PageDown);
+    }
+}
+
+#[test]
+fn golden_screens() {
+    for (w, h) in [(120u16, 40u16), (80, 24), (40, 12)] {
+        let fs = fixture();
+        let mut t = ready(&fs, &["/r", "/r/cache", "/nope"], w, h);
+        let sz = format!("{w}x{h}");
+        golden(&format!("overview-{sz}"), &t.render());
+
+        t.key(KeyCode::Enter);
+        golden(&format!("explorer-{sz}"), &t.render());
+
+        t.key(KeyCode::Char(' '));
+        t.key(KeyCode::Char('i'));
+        assert!(t.settle());
+        golden(&format!("details-{sz}"), &t.render());
+        if matches!(t.app().mode, Mode::Details) {
+            t.key(KeyCode::Esc);
+        } else {
+            t.key(KeyCode::Char('i'));
+        }
+
+        t.key(KeyCode::Char('f'));
+        golden(&format!("filter-{sz}"), &t.render());
+        t.key(KeyCode::Esc);
+
+        t.key(KeyCode::Char('3'));
+        assert!(t.settle());
+        golden(&format!("files-{sz}"), &t.render());
+
+        t.key(KeyCode::Char('F'));
+        t.chars("a");
+        assert!(t.settle());
+        golden(&format!("search-{sz}"), &t.render());
+        t.key(KeyCode::Esc);
+
+        t.key(KeyCode::Char('4'));
+        assert!(t.settle());
+        golden(&format!("selection-{sz}"), &t.render());
+
+        t.key(KeyCode::Char('?'));
+        golden(&format!("help-{sz}"), &t.render());
+    }
+}
+
+#[test]
+fn golden_failed_and_progress_screens() {
+    // Progress: held at a gate; elapsed time is normalised.
+    let fs = fixture();
+    let mut gate = fs.gate("/r/cache");
+    let mut t = harness(&fs, &["/r"], 80, 24);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    assert!(t.pump_until(WAIT, |a| {
+        a.progress
+            .as_ref()
+            .is_some_and(|p| p.phase == scanner::Phase::Traversing)
+    }));
+    let s = t.render();
+    assert!(s.contains("Elapsed"), "{s}");
+    assert!(!s.contains('%'));
+    gate.release();
+    assert!(t.settle());
+
+    // Failed: synthetic failure of the current generation (discovery
+    // interrupted before any result existed).
+    let fs = fixture();
+    let mut gate = fs.gate_resolve("/r");
+    let mut t = harness(&fs, &["/r"], 80, 24);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    let generation = t.app().generation;
+    t.send(Msg::Driver(DriverEvent::Failed {
+        generation,
+        message: "target discovery was interrupted".into(),
+        interrupted: true,
+    }));
+    assert!(matches!(t.app().phase, Phase::Failed(_)));
+    golden("failed-80x24", &t.render());
+    gate.release();
+}
+
+#[test]
+fn render_does_no_filesystem_io() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 120, 40);
+    let opened = fs.opened().len();
+    for k in [
+        KeyCode::Char('i'),
+        KeyCode::Enter,
+        KeyCode::Char('1'),
+        KeyCode::Char('3'),
+        KeyCode::Char('?'),
+    ] {
+        t.key(k);
+        t.render();
+    }
+    assert_eq!(fs.opened().len(), opened);
+    let _ = SystemTime::now();
+}
+
+/// A whole session on the real filesystem (navigation, every view, search,
+/// selection, details, rescans, cancellation) leaves the inspected tree
+/// exactly as it was: names, kinds, sizes, modes, inodes, modification and
+/// change times.
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)] // builds its own fixture
+fn a_session_changes_nothing_on_disk() {
+    use std::os::unix::fs::MetadataExt;
+    use sweep::platform::darwin::Darwin;
+
+    fn snapshot(dir: &Path, out: &mut Vec<String>) {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        names.sort();
+        for p in names {
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            out.push(format!(
+                "{} {:o} {} {} {} {} {}",
+                p.display(),
+                m.mode(),
+                m.len(),
+                m.ino(),
+                m.nlink(),
+                m.mtime_nsec() + m.mtime() * 1_000_000_000,
+                m.ctime_nsec() + m.ctime() * 1_000_000_000,
+            ));
+            if m.is_dir() {
+                snapshot(&p, out);
+            }
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(d.path()).unwrap();
+    std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+    std::fs::write(root.join("a/b/c/file"), vec![0u8; 100_000]).unwrap();
+    std::fs::write(root.join("a/top"), b"x").unwrap();
+    std::fs::hard_link(root.join("a/top"), root.join("link")).unwrap();
+    std::os::unix::fs::symlink("a/top", root.join("sym")).unwrap();
+    std::fs::create_dir(root.join("empty")).unwrap();
+    let mut before = Vec::new();
+    snapshot(&root, &mut before);
+
+    let r = root.to_str().unwrap();
+    let mut t = Harness::new(
+        Engine::new(Darwin::default(), 2),
+        config(&[r]),
+        env(),
+        120,
+        40,
+    );
+    assert!(t.settle());
+    for k in "jjkl hgG i 2 3 4 1 m m m s S".chars() {
+        t.key(KeyCode::Char(k));
+        t.render();
+    }
+    t.key(KeyCode::Char('F'));
+    t.chars("file");
+    t.key(KeyCode::Enter);
+    t.key(KeyCode::Enter);
+    t.key(KeyCode::Char(' '));
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    ctrl(&mut t, 'c'); // cancel the rescan (or quit if it already finished)
+    assert!(t.pump_until(WAIT, |a| !a.phase.scanning()));
+    t.render();
+
+    let mut after = Vec::new();
+    snapshot(&root, &mut after);
+    assert_eq!(before, after);
+}
+
+// ------------------------------------------------ lifecycle and shutdown
+
+/// Waits until a thread-exit receiver disconnects (the thread ended).
+fn ended(exited: &crossbeam_channel::Receiver<()>) -> bool {
+    matches!(
+        exited.recv_timeout(WAIT),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    )
+}
+
+fn exits(t: &Harness) -> [crossbeam_channel::Receiver<()>; 2] {
+    [t.rt.driver_exited().clone(), t.rt.queries_exited().clone()]
+}
+
+#[test]
+fn dropping_the_runtime_during_discovery_cancels_it() {
+    let fs = fixture();
+    let (entered_tx, entered) = crossbeam_channel::bounded::<()>(16);
+    let (release, release_rx) = crossbeam_channel::bounded::<()>(0);
+    let mut e = env();
+    // Discovery blocks inside an environment lookup (like a hung probe).
+    e.getenv = Arc::new(move |_: &str| {
+        let _ = entered_tx.try_send(());
+        let _ = release_rx.recv();
+        None
+    });
+    let mut cfg = config(&[]);
+    cfg.request.scope = Scope::Defaults;
+    let t = Harness::new(Engine::new(fs.clone(), 2), cfg, e, 100, 30);
+    entered.recv_timeout(WAIT).expect("discovery started");
+    let [driver, queries] = exits(&t);
+    drop(t);
+    assert!(ended(&driver), "the driver ends while discovery is blocked");
+    assert!(ended(&queries));
+    drop(release);
+}
+
+#[test]
+fn dropping_the_runtime_during_a_blocked_scan_cancels_it() {
+    let fs = fixture();
+    let mut gate = fs.gate("/r/cache");
+    let t = harness(&fs, &["/r"], 100, 30);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    let [driver, queries] = exits(&t);
+    drop(t);
+    // The read stays blocked in the provider; nothing waits for it.
+    assert!(ended(&driver));
+    assert!(ended(&queries));
+    gate.release();
+}
+
+#[test]
+fn dropping_the_runtime_during_follow_up_work_aborts_it() {
+    // After finalization the driver looks volumes up; that may block on a
+    // hung mount. Dropping the runtime aborts the wait.
+    let fs = fixture();
+    let (entered_tx, entered) = crossbeam_channel::bounded::<()>(16);
+    let (release, release_rx) = crossbeam_channel::bounded::<()>(0);
+    let mut e = env();
+    let inner = e.volume_of.clone();
+    e.volume_of = Arc::new(move |p: &Path| {
+        let _ = entered_tx.try_send(());
+        let _ = release_rx.recv();
+        inner(p)
+    });
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), config(&["/r"]), e, 100, 30);
+    entered.recv_timeout(WAIT).expect("volume lookup started");
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    let [driver, _] = exits(&t);
+    drop(t);
+    assert!(ended(&driver));
+    drop(release);
+}
+
+#[test]
+fn dropping_the_runtime_during_a_query_cancels_it() {
+    let fs = fixture();
+    let (entered_tx, entered) = crossbeam_channel::bounded::<()>(16);
+    let exec: sweep::tui::query::Exec = Arc::new(move |_q, cancelled| {
+        let _ = entered_tx.try_send(());
+        // A long query: it only stops when cancelled.
+        while !cancelled() {
+            std::thread::yield_now();
+        }
+        None
+    });
+    let queries = sweep::tui::query::QueryWorker::spawn_with(exec).unwrap();
+    let rt = sweep::tui::Runtime::with_queries(
+        Engine::new(fs.clone(), 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        queries,
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 100, 30);
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    t.key(KeyCode::Char('3')); // largest files: a query
+    entered.recv_timeout(WAIT).expect("query running");
+    let [_, queries] = exits(&t);
+    drop(t);
+    assert!(ended(&queries));
+}
+
+#[test]
+fn shutdown_is_idempotent_and_late_messages_are_ignored() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let before = t.app().view;
+    t.rt.shutdown();
+    t.rt.shutdown();
+    assert!(t.rt.closed());
+    t.key(KeyCode::Char('q'));
+    t.key(KeyCode::Tab);
+    t.send(Msg::Signal);
+    assert_eq!(t.app().exit, None, "no state change after shutdown");
+    assert_eq!(t.app().view, before);
+    let [driver, queries] = exits(&t);
+    assert!(ended(&driver));
+    assert!(ended(&queries));
+}
+
+#[test]
+fn repeated_runtimes_leave_no_threads_behind() {
+    let fs = fixture();
+    let mut all = Vec::new();
+    for i in 0..50 {
+        let mut gate = (i % 2 == 0).then(|| fs.gate("/r/apps"));
+        let t = harness(&fs, &["/r"], 100, 30);
+        all.extend(exits(&t));
+        drop(t);
+        if let Some(g) = gate.as_mut() {
+            g.release();
+        }
+    }
+    for e in &all {
+        assert!(ended(e));
+    }
+}
+
+#[test]
+fn a_stopped_driver_is_reported_once_and_never_spins() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.rt.stop_driver_for_test();
+    assert!(t.pump_until(WAIT, |a| a.scanner_lost));
+    let no_input = crossbeam_channel::never();
+    let signals = crossbeam_channel::never();
+    for _ in 0..3 {
+        assert!(
+            matches!(
+                t.rt.next(&no_input, &signals, Some(Duration::ZERO)),
+                sweep::tui::Next::Timeout
+            ),
+            "a disconnected channel must not be selected again"
+        );
+    }
+    assert_eq!(t.app().phase, Phase::Browsing, "the result stays browsable");
+    t.key(KeyCode::Char('r'));
+    assert!(
+        t.app()
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unavailable")
+    );
+    assert!(!t.app().phase.scanning(), "no scan is pending forever");
+}
+
+#[test]
+fn a_stopped_driver_before_any_result_is_a_failed_session() {
+    let fs = fixture();
+    let mut gate = fs.gate("/r/cache");
+    let mut t = harness(&fs, &["/r"], 100, 30);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    // The thread can only end after its generation: cancel it first.
+    ctrl(&mut t, 'c');
+    t.rt.stop_driver_for_test();
+    gate.release();
+    assert!(t.pump_until(WAIT, |a| a.scanner_lost || a.data.is_some()));
+    // Either the partial result arrived first (browsing, degraded) or the
+    // driver was lost before it: never a pending scan.
+    assert!(t.pump_until(WAIT, |a| a.scanner_lost));
+    assert!(!t.app().phase.scanning());
+}
+
+#[test]
+fn a_stopped_query_thread_fails_pending_queries_and_never_spins() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.rt.stop_queries_for_test();
+    assert!(t.pump_until(WAIT, |a| a.queries_lost));
+    t.key(KeyCode::Char('3'));
+    assert!(
+        t.app().files.list.pending.is_none(),
+        "never pending forever"
+    );
+    let screen = t.render();
+    assert!(screen.contains("stopped unexpectedly"), "{screen}");
+    let no_input = crossbeam_channel::never();
+    let signals = crossbeam_channel::never();
+    assert!(matches!(
+        t.rt.next(&no_input, &signals, Some(Duration::ZERO)),
+        sweep::tui::Next::Timeout
+    ));
+}
+
+#[test]
+fn a_failing_query_is_shown_and_the_next_one_works() {
+    let fs = fixture();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let f = first.clone();
+    let exec: sweep::tui::query::Exec = Arc::new(move |q, cancelled| {
+        if f.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("injected query failure");
+        }
+        sweep::tui::query::execute(q, cancelled)
+    });
+    let rt = sweep::tui::Runtime::with_queries(
+        Engine::new(fs.clone(), 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        sweep::tui::query::QueryWorker::spawn_with(exec).unwrap(),
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 100, 30);
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    t.key(KeyCode::Char('3'));
+    assert!(t.pump_until(WAIT, |a| a.files.list.error.is_some()));
+    assert!(t.render().contains("query failed: injected query failure"));
+    t.key(KeyCode::Char('s')); // another query
+    assert!(t.pump_until(WAIT, |a| a.files.list.rows.is_some()));
+    assert!(t.app().files.list.error.is_none());
+}
+
+#[test]
+fn a_recoverable_provider_panic_leaves_a_browsable_result() {
+    let fs = fixture();
+    fs.panic_on_open("/r/cache");
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let r = res(&t);
+    let cache = r.node(node(&t, "/r/cache"));
+    assert!(
+        !cache.issues().is_empty(),
+        "the panic is an error on the entry"
+    );
+    assert!(!r.complete());
+    t.key(KeyCode::Char('j'));
+    t.key(KeyCode::Enter);
+    assert!(t.render().contains("big.bin") || t.app().explorer.dir.is_some());
+}
+
+// ------------------------------------------- selection across rescans
+
+use sweep::tui::reconcile::Reason;
+
+/// Selects `paths`, applies `change`, rescans with `scope` (the same roots
+/// when `None`) and returns the harness.
+fn reselect(
+    fs: &Arc<MemFs>,
+    paths: &[&str],
+    change: impl FnOnce(&MemFs),
+    scope: Option<&str>,
+) -> Harness {
+    let mut t = ready(fs, &["/r"], 100, 30);
+    for p in paths {
+        let id = node(&t, p);
+        t.rt.app.selection.set.insert(id);
+    }
+    change(fs);
+    match scope {
+        None => t.key(KeyCode::Char('r')),
+        Some(dir) => {
+            let id = node(&t, dir);
+            t.rt.app.goto(id);
+            t.key(KeyCode::Char('R'));
+        }
+    }
+    assert!(matches!(t.app().mode, Mode::Confirm(_)));
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    t
+}
+
+fn kept(t: &Harness) -> Vec<String> {
+    let r = res(t);
+    let v = t
+        .app()
+        .selection
+        .set
+        .iter()
+        .map(|id| String::from_utf8_lossy(&locate::path_of(&r, *id)).into_owned());
+    let mut v: Vec<String> = v.collect();
+    v.sort();
+    v
+}
+
+fn dropped(t: &Harness) -> Vec<(String, Reason)> {
+    t.app()
+        .selection
+        .dropped
+        .iter()
+        .map(|d| (String::from_utf8_lossy(&d.path).into_owned(), d.reason))
+        .collect()
+}
+
+#[test]
+fn unchanged_and_modified_in_place_entries_stay_selected() {
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/apps/small.txt", "/r/cache", "/r/empty"],
+        |fs| fs.modify("/r/apps/small.txt", 99_999),
+        None,
+    );
+    assert_eq!(kept(&t), ["/r/apps/small.txt", "/r/cache", "/r/empty"]);
+    assert!(dropped(&t).is_empty());
+    assert!(t.app().message.is_none(), "{:?}", t.app().message);
+}
+
+#[test]
+fn replaced_objects_lose_their_selection() {
+    type Change = fn(&MemFs);
+    let cases: [(&str, Change); 4] = [
+        ("/r/apps/small.txt", |fs| {
+            fs.replace_file("/r/apps/small.txt", 5)
+        }),
+        ("/r/empty", |fs| fs.replace_dir("/r/empty")),
+        ("/r/apps/small.txt", |fs| {
+            fs.replace_with_symlink("/r/apps/small.txt", "big.bin")
+        }),
+        ("/r/apps/small.txt", |fs| {
+            fs.reuse_inode("/r/apps/small.txt", 7)
+        }),
+    ];
+    for (path, change) in cases {
+        let fs = fixture();
+        let t = reselect(&fs, &[path], change, None);
+        assert!(kept(&t).is_empty(), "{path}");
+        assert_eq!(
+            dropped(&t),
+            [(path.to_string(), Reason::Replaced)],
+            "{path}"
+        );
+        let msg = t.app().message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("1 dropped: a different object at the path"),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn unverifiable_identity_is_not_preserved() {
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/apps/small.txt"],
+        |fs| {
+            fs.fail_lstat("/r/apps/small.txt", libc::EACCES);
+        },
+        None,
+    );
+    assert_eq!(
+        dropped(&t),
+        [("/r/apps/small.txt".to_string(), Reason::Unverifiable)]
+    );
+    // A filesystem that reports no birth time: (dev, ino) alone is not
+    // proof of sameness.
+    let fs = fixture();
+    fs.set_btime("/r/apps/small.txt", 0);
+    let t = reselect(&fs, &["/r/apps/small.txt"], |_| {}, None);
+    assert_eq!(
+        dropped(&t),
+        [("/r/apps/small.txt".to_string(), Reason::Unverifiable)]
+    );
+}
+
+#[test]
+fn renames_and_other_hard_links_are_never_followed() {
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/apps/small.txt", "/r/cache/hl"],
+        |fs| {
+            fs.rename("/r/apps/small.txt", "/r/apps/renamed.txt");
+            fs.remove("/r/cache/hl");
+        },
+        None,
+    );
+    assert!(kept(&t).is_empty(), "nothing transferred: {:?}", kept(&t));
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r/apps/small.txt".to_string(), Reason::Missing),
+            ("/r/cache/hl".to_string(), Reason::Missing)
+        ]
+    );
+}
+
+#[test]
+fn non_utf8_paths_are_carried_by_bytes() {
+    let fs = fixture();
+    fs.file_raw(b"/r/bad\xff.bin", 10, 4096);
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let id = locate::find(&res(&t), b"/r/bad\xff.bin").unwrap();
+    t.rt.app.selection.set.insert(id);
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    let r = res(&t);
+    let ids: Vec<_> = t.app().selection.set.iter().copied().collect();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(locate::path_of(&r, ids[0]), b"/r/bad\xff.bin");
+}
+
+#[test]
+fn partial_and_narrower_rescans_explain_what_was_dropped() {
+    // The rescan cannot read /r/cache: its own identity is still known, the
+    // files inside are unexamined.
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/cache", "/r/cache/data"],
+        |fs| {
+            fs.fail_open("/r/cache", libc::EACCES);
+        },
+        None,
+    );
+    assert_eq!(kept(&t), ["/r/cache"]);
+    assert_eq!(
+        dropped(&t),
+        [("/r/cache/data".to_string(), Reason::NotExamined)]
+    );
+
+    // Rescanning only /r/apps.
+    let fs = fixture();
+    let mut t = reselect(
+        &fs,
+        &["/r/apps/small.txt", "/r/cache/data"],
+        |_| {},
+        Some("/r/apps"),
+    );
+    assert_eq!(kept(&t), ["/r/apps/small.txt"]);
+    assert_eq!(
+        dropped(&t),
+        [("/r/cache/data".to_string(), Reason::OutsideScope)]
+    );
+    let msg = t.app().message.clone().unwrap_or_default();
+    assert!(
+        msg.contains("1 kept · 1 dropped: outside the new scope"),
+        "{msg}"
+    );
+    // D lists the dropped entries with their reasons.
+    t.key(KeyCode::Char('4'));
+    t.key(KeyCode::Char('D'));
+    assert!(matches!(t.app().mode, Mode::Dropped { .. }));
+    let screen = t.render();
+    assert!(screen.contains("/r/cache/data"), "{screen}");
+    assert!(screen.contains("outside the rescanned scope"), "{screen}");
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Normal);
+}
+
+/// The status line text of the last load.
+fn message(t: &Harness) -> String {
+    t.app().message.clone().unwrap_or_default()
+}
+
+#[test]
+fn a_removed_root_is_missing_not_outside_the_scope() {
+    // The selected root itself and a descendant: the requested root is
+    // gone, so both are missing (not "outside the rescanned scope").
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r", "/r/apps/small.txt"],
+        |fs| fs.remove("/r"),
+        None,
+    );
+    assert!(kept(&t).is_empty());
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r".to_string(), Reason::Missing),
+            ("/r/apps/small.txt".to_string(), Reason::Missing)
+        ]
+    );
+    assert!(
+        message(&t).contains("2 dropped: path gone"),
+        "{}",
+        message(&t)
+    );
+}
+
+#[test]
+fn an_inaccessible_root_is_not_examined() {
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/apps/small.txt", "/r/cache"],
+        |fs| {
+            fs.fail_lstat("/r", libc::EACCES);
+        },
+        None,
+    );
+    assert!(kept(&t).is_empty());
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r/apps/small.txt".to_string(), Reason::NotExamined),
+            ("/r/cache".to_string(), Reason::NotExamined)
+        ]
+    );
+    let msg = message(&t);
+    assert!(
+        msg.contains("2 dropped: not examined by the rescan"),
+        "{msg}"
+    );
+    assert!(!msg.contains("identity not established"), "{msg}");
+}
+
+#[test]
+fn cancelling_a_rescan_before_a_root_is_resolved_leaves_it_not_examined() {
+    // Two roots; the rescan is cancelled while the second one is being
+    // resolved: the first was resolved but never traversed, the second
+    // never resolved. Nothing under either was examined — not "outside
+    // the scope" and not "missing" (one of them really is gone).
+    let fs = fixture();
+    fs.mkdir_all("/s/sub").file("/s/sub/f", 10, 4096);
+    let mut t = ready(&fs, &["/r", "/s"], 100, 30);
+    for p in ["/r/apps/small.txt", "/s/sub/f", "/s"] {
+        let id = node(&t, p);
+        t.rt.app.selection.set.insert(id);
+    }
+    fs.remove("/r/apps/small.txt");
+    let mut gate = fs.gate_resolve("/s");
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    gate.entered
+        .recv_timeout(WAIT)
+        .expect("rescan resolving /s");
+    // The resolution stays blocked until the cancelled result is installed:
+    // releasing it earlier would let the scanner finish resolving first.
+    ctrl(&mut t, 'c');
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing
+        && a.result().is_some_and(|r| r.info().interrupted)));
+    gate.release();
+    let r = res(&t);
+    let statuses: Vec<_> = r
+        .roots()
+        .iter()
+        .map(|x| (x.path.is_some(), x.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            (true, RootStatus::NotScanned),
+            (true, RootStatus::NotScanned)
+        ]
+    );
+    assert!(kept(&t).is_empty(), "{:?}", kept(&t));
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r/apps/small.txt".to_string(), Reason::NotExamined),
+            ("/s".to_string(), Reason::NotExamined),
+            ("/s/sub/f".to_string(), Reason::NotExamined)
+        ]
+    );
+    assert!(message(&t).contains("3 dropped: not examined by the rescan"));
+}
+
+#[test]
+fn a_root_cancelled_mid_traversal_keeps_what_was_listed() {
+    // Cancelled while /r/cache is being read: /r's own listing is complete
+    // (a removed entry there is missing), /r/cache's is not (unknown).
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    for p in ["/r/.hidden", "/r/cache/data", "/r/empty"] {
+        let id = node(&t, p);
+        t.rt.app.selection.set.insert(id);
+    }
+    fs.remove("/r/.hidden");
+    let mut gate = fs.gate("/r/cache");
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    gate.entered
+        .recv_timeout(WAIT)
+        .expect("rescan reading /r/cache");
+    ctrl(&mut t, 'c');
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing
+        && a.result().is_some_and(|r| r.info().interrupted)));
+    gate.release();
+    assert_eq!(kept(&t), ["/r/empty"]);
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r/.hidden".to_string(), Reason::Missing),
+            ("/r/cache/data".to_string(), Reason::NotExamined)
+        ]
+    );
+}
+
+#[test]
+fn dropped_entries_under_an_unavailable_root_are_listed_with_the_right_reason() {
+    let fs = fixture();
+    fs.file_raw(b"/r/bad\xff.bin", 10, 4096);
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let id = locate::find(&res(&t), b"/r/bad\xff.bin").unwrap();
+    t.rt.app.selection.set.insert(id);
+    fs.remove("/r");
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    let d = &t.app().selection.dropped;
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].path, b"/r/bad\xff.bin");
+    assert_eq!(d[0].reason, Reason::Missing);
+    t.key(KeyCode::Char('4'));
+    t.key(KeyCode::Char('D'));
+    let screen = t.render();
+    assert!(screen.contains("path no longer exists"), "{screen}");
+    assert!(!screen.contains("outside the rescanned scope"), "{screen}");
+}
+
+// --------------------------------------------------------------- details
+
+/// An entry whose details do not fit a small screen: long, wide-character
+/// path and an error.
+fn deep() -> Arc<MemFs> {
+    let fs = Arc::new(MemFs::new());
+    let dir = "/r/very-long-directory-name-that-will-not-fit/深い階層のディレクトリ名前";
+    fs.mkdir_all(dir)
+        .file(
+            &format!("{dir}/ファイル名がとても長いファイル.bin"),
+            4096,
+            4096,
+        )
+        .mkdir_all("/r/denied");
+    fs.fail_open("/r/denied", libc::EACCES);
+    fs
+}
+
+#[test]
+fn details_scroll_to_the_last_field_in_a_small_terminal() {
+    let fs = deep();
+    let mut t = ready(
+        &fs,
+        &["/r/very-long-directory-name-that-will-not-fit"],
+        40,
+        12,
+    );
+    t.key(KeyCode::Enter); // into the wide-character directory
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.app().mode, Mode::Details);
+    let top = t.render();
+    golden("details-scroll-top-40x12", &top);
+    assert!(top.contains("more"), "a hint that more follows:\n{top}");
+    t.key(KeyCode::Char('G'));
+    let end = t.render();
+    golden("details-scroll-end-40x12", &end);
+    assert!(
+        end.contains("Created"),
+        "the last field is reachable:\n{end}"
+    );
+    t.key(KeyCode::Char('g'));
+    assert_eq!(t.app().details_scroll, 0);
+    t.key(KeyCode::PageDown);
+    assert!(t.app().details_scroll > 0);
+    // Every screen line fits the terminal width (wide characters included).
+    for l in end.lines() {
+        assert!(unicode_width::UnicodeWidthStr::width(l) <= 40, "{l}");
+    }
+}
+
+#[test]
+fn details_panel_focus_scrolls_instead_of_moving() {
+    let fs = deep();
+    let mut t = ready(&fs, &["/r"], 120, 14);
+    let before = highlighted_path(&t);
+    t.key(KeyCode::Char('I'));
+    assert!(t.app().details && t.app().details_focus);
+    t.key(KeyCode::Char('j'));
+    assert_eq!(highlighted_path(&t), before, "j scrolls the focused panel");
+    assert_eq!(t.app().details_scroll, 1);
+    golden("details-panel-focused-120x14", &t.render());
+    t.key(KeyCode::Esc);
+    assert!(t.app().details && !t.app().details_focus);
+    t.key(KeyCode::Char('j'));
+    assert_ne!(highlighted_path(&t), before, "unfocused: j moves");
+    assert_eq!(t.app().details_scroll, 0, "a new entry starts at the top");
+}
+
+#[test]
+fn details_list_every_error() {
+    let fs = deep();
+    let mut t = ready(&fs, &["/r"], 80, 24);
+    let id = node(&t, "/r/denied");
+    t.rt.app.goto(id);
+    t.key(KeyCode::Char('i'));
+    t.key(KeyCode::Char('G'));
+    let screen = t.render();
+    assert!(screen.contains("Error"), "{screen}");
+    assert!(screen.contains("open"), "{screen}");
+}
+
+#[test]
+fn details_scroll_survives_resizing_between_modal_and_panel() {
+    let fs = deep();
+    let mut t = ready(
+        &fs,
+        &["/r/very-long-directory-name-that-will-not-fit"],
+        60,
+        12,
+    );
+    t.key(KeyCode::Enter);
+    t.key(KeyCode::Char('i'));
+    t.key(KeyCode::Char('j'));
+    t.key(KeyCode::Char('j'));
+    let s = t.app().details_scroll;
+    assert!(s > 0);
+    t.resize(130, 12);
+    assert!(t.app().details && t.app().details_focus);
+    assert!(t.app().details_scroll <= s);
+    t.resize(60, 12);
+    assert_eq!(t.app().mode, Mode::Details);
+    t.render();
+}
+
+#[test]
+fn skipped_entries_are_not_shown_as_measured() {
+    let fs = fixture();
+    let mut cfg = config(&["/r"]);
+    cfg.request.exclude = Exclude::new(&["cache".to_string()]).unwrap();
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, env(), 80, 24);
+    assert!(t.settle());
+    let id = node(&t, "/r/cache");
+    let f = sweep::tui::views::details::fields(t.app(), id);
+    assert!(
+        f.iter()
+            .any(|(k, v)| *k == "Size" && v.contains("not measured")),
+        "{f:?}"
+    );
+    assert!(!f.iter().any(|(k, _)| *k == "Allocated"), "{f:?}");
+}

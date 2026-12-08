@@ -19,22 +19,36 @@ fn version() -> sweep::cli::Version {
 #[cfg(target_os = "macos")]
 fn run() -> i32 {
     use std::io::{IsTerminal, Write};
+    use std::os::fd::AsFd;
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use sweep::cli::{self, Deps};
     use sweep::platform::darwin::{self, Backend, Darwin};
     use sweep::scanner::CancelToken;
     use sweep::targets;
 
-    // First Ctrl+C (or SIGTERM) cancels the scan, which returns promptly with
-    // a partial report; a second one terminates immediately, even if a read
-    // is stuck in the kernel (for example on a hung network mount).
+    // First Ctrl+C (or SIGTERM/SIGHUP) cancels the scan, which returns
+    // promptly with a partial report; a second one terminates immediately,
+    // even if a read is stuck in the kernel (for example on a hung network
+    // mount). In the explorer the terminal is in raw mode, so Ctrl+C arrives
+    // as a key, not a signal; signals sent by other processes end the
+    // explorer (first) or exit at once after restoring the terminal (second).
+    // `ctrlc` runs this handler on its own thread, not in signal context, so
+    // restoring (a short lock, a write to the terminal descriptor, termios)
+    // is allowed here. A restoration already claimed by the explorer is
+    // waited for, not mistaken for a finished one; the wait is bounded
+    // (`tui::terminal::RESTORE_WAIT`), so a stuck terminal cannot keep the
+    // process from exiting.
     let cancel = CancelToken::new();
     let token = cancel.clone();
     let probe_cancel = cancel.clone();
     let hits = AtomicUsize::new(0);
+    let tui = sweep::tui::TuiSlot::new();
+    let slot = tui.clone();
     let _ = ctrlc::set_handler(move || {
         if hits.fetch_add(1, Ordering::SeqCst) > 0 {
+            let _ = slot.emergency_restore();
             std::process::exit(cli::EXIT_INTERRUPTED);
         }
         token.cancel();
@@ -53,6 +67,9 @@ fn run() -> i32 {
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut err = std::io::stderr();
     let progress = err.is_terminal();
+    let interactive = std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut d = Deps {
         provider: &factory,
@@ -70,8 +87,11 @@ fn run() -> i32 {
         }),
         progress,
         cancel,
-        volume_of: &darwin::volume_of,
+        volume_of: Arc::new(darwin::volume_of),
         volumes: &darwin::volumes,
+        interactive,
+        tui,
+        terminal_fd: &|| std::io::stdout().as_fd().try_clone_to_owned(),
     };
     let code = cli::run(&mut d, &args);
     drop(d);

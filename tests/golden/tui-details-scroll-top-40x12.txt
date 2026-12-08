@@ -1,0 +1,12 @@
+ sweep  1       allocated · sort size ↓
+ …┌ Details · Esc closes ↓27 more ───┐前
+  │Path           /r/very-long-direct│
+  │               ory-name-that-will-│…
+  │               not-fit/深い階層の │
+  │               ディレクトリ名前/  │
+  │               ファイル名がとても │
+  │               長いファイル.bin   │
+  │Name bytes     \xe3\x83\x95\xe3\x8│
+  │               2\xa1\xe3\x82\xa4\x│
+  └──────────────────────────────────┘
+ ↑↓ scroll · PgUp/PgDn page · g/G top/e…

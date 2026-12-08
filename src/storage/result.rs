@@ -72,8 +72,64 @@ pub struct ScanResult {
     /// Distinct top-level trees, sorted by path bytewise.
     trees: Vec<NodeId>,
     roots: Vec<RootRecord>,
+    /// Allocation identities that may be shared, sorted by key (see
+    /// [`LinkGroup`]). Identities seen once with a link count of one are
+    /// not listed: their only observed path owns them.
+    links: Vec<LinkRecord>,
     totals: Stats,
     info: ScanInfo,
+}
+
+/// Allocation identity: `(device, inode, birth time)`, the only key for
+/// unique bytes (AGENTS.md principle 8). Hard links share all three; an
+/// inode number reused for a different file during or between scans
+/// differs in birth time. A birth time of 0 means the filesystem did not
+/// report one: the identity is then weaker (see [`AllocId::weak`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AllocId {
+    pub dev: u64,
+    pub ino: u64,
+    pub btime: i64,
+}
+
+impl AllocId {
+    /// No birth time was reported: inode reuse cannot be told apart.
+    pub fn weak(&self) -> bool {
+        self.btime == 0
+    }
+}
+
+/// Scan-wide observations of one allocation identity that was seen at more
+/// than one path or with a link count above one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkGroup {
+    /// Namespace entries (paths) in the scan with this identity, excluding
+    /// policy-skipped subtrees.
+    pub paths: u32,
+    /// Smallest and largest link count observed across those entries.
+    /// They differ when links were added or removed during the scan.
+    pub nlink_min: u32,
+    pub nlink_max: u32,
+}
+
+/// Internal form of the allocation key (device as an index into `devs`).
+type AllocKey = (u16, u64, i64);
+
+/// The one definition of allocation identity over stored records: `None`
+/// for directories, entries without metadata and policy-skipped entries
+/// (they own no allocation of their own in unique attribution).
+fn alloc_key(r: &NodeRecord) -> Option<AllocKey> {
+    if r.state().skipped() || r.kind() == Kind::Dir || r.flags & F_HAS_META == 0 {
+        None
+    } else {
+        Some((r.dev, r.ino, r.btime))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LinkRecord {
+    key: AllocKey,
+    group: LinkGroup,
 }
 
 // Compile-time proof that results can be handed to other threads.
@@ -122,31 +178,55 @@ impl ScanResult {
         //    count (which can change during the walk). The first sighting in
         //    preorder owns the bytes. Birth time is part of the key so that an
         //    inode number reused during the scan is not merged with a different
-        //    file (hard links share their birth time).
+        //    file (hard links share their birth time). The same sorted pass
+        //    records, compactly, every identity that may be shared: seen at
+        //    more than one path or with a link count above one.
+        // Flat 24-byte tuples (a nested key tuple would pad to 32 and slow
+        // the sort); the link count is read from the node, which the first
+        // sighting touches anyway.
         let mut ids: Vec<(u16, u64, i64, u32)> = Vec::new();
         for (pos, &n) in order.iter().enumerate() {
             let r = &mut nodes[n as usize];
             r.flags &= !F_COUNTED;
-            let st = r.state();
-            if st.skipped() {
+            if r.state().skipped() {
                 continue;
             }
-            if r.kind() == Kind::Dir || r.flags & F_HAS_META == 0 {
-                r.flags |= F_COUNTED;
-                continue;
+            match alloc_key(r) {
+                None => r.flags |= F_COUNTED,
+                Some((dev, ino, bt)) => ids.push((dev, ino, bt, pos as u32)),
             }
-            ids.push((r.dev, r.ino, r.btime, pos as u32));
         }
         ids.sort_unstable();
-        let mut prev: Option<(u16, u64, i64)> = None;
-        for &(dev, ino, bt, pos) in &ids {
+        let mut links: Vec<LinkRecord> = Vec::new();
+        let mut i = 0;
+        while i < ids.len() {
+            let (dev, ino, bt, first) = ids[i];
             let key = (dev, ino, bt);
-            if prev != Some(key) {
-                nodes[order[pos as usize] as usize].flags |= F_COUNTED;
-                prev = Some(key);
+            let owner = &mut nodes[order[first as usize] as usize];
+            owner.flags |= F_COUNTED;
+            let (mut lo, mut hi) = (owner.nlink, owner.nlink);
+            let mut j = i + 1;
+            while j < ids.len() && (ids[j].0, ids[j].1, ids[j].2) == key {
+                let nl = nodes[order[ids[j].3 as usize] as usize].nlink;
+                lo = lo.min(nl);
+                hi = hi.max(nl);
+                j += 1;
             }
+            let paths = (j - i) as u32;
+            if paths > 1 || hi > 1 {
+                links.push(LinkRecord {
+                    key,
+                    group: LinkGroup {
+                        paths,
+                        nlink_min: lo,
+                        nlink_max: hi,
+                    },
+                });
+            }
+            i = j;
         }
         drop(ids);
+        links.shrink_to_fit();
 
         // 3. Issue counters per node.
         let mut issue_counts: HashMap<u32, (u64, u64)> = HashMap::new();
@@ -231,6 +311,7 @@ impl ScanResult {
             issues,
             trees,
             roots,
+            links,
             totals,
             info,
         }
@@ -342,9 +423,28 @@ impl ScanResult {
             dir_stats: self.stats.capacity() * size_of::<Stats>(),
             issues: self.issues.capacity() * size_of::<Issue>() + self.issue_nodes.capacity() * 4,
             other: self.devs.capacity() * 8
+                + self.links.capacity() * size_of::<LinkRecord>()
                 + self.trees.capacity() * 4
                 + self.roots.capacity() * size_of::<RootRecord>(),
         }
+    }
+
+    /// Scan-wide sharing observations of `id`, if it was seen at more than
+    /// one path or with a link count above one. `None` means: one path, link
+    /// count one, as far as this scan observed. Binary search; no
+    /// allocation.
+    pub fn link_group(&self, id: AllocId) -> Option<LinkGroup> {
+        let dev = u16::try_from(self.devs.iter().position(|d| *d == id.dev)?).ok()?;
+        let key = (dev, id.ino, id.btime);
+        self.links
+            .binary_search_by(|l| l.key.cmp(&key))
+            .ok()
+            .map(|i| self.links[i].group)
+    }
+
+    /// Number of identities with a [`LinkGroup`].
+    pub fn link_groups(&self) -> usize {
+        self.links.len()
     }
 
     /// Index from file identity to every entry (path) with that identity, in
@@ -459,6 +559,42 @@ impl<'a> Node<'a> {
         }
     }
 
+    /// Allocation identity ([`AllocId`]); `None` for directories, entries
+    /// without metadata and policy-skipped entries.
+    pub fn alloc_id(&self) -> Option<AllocId> {
+        alloc_key(self.rec()).map(|(dev, ino, btime)| AllocId {
+            dev: self.r.devs[dev as usize],
+            ino,
+            btime,
+        })
+    }
+
+    /// The `(device, inode, birth time)` triple of any entry with metadata,
+    /// directories included: the identity of the object a path names, used
+    /// to tell an unchanged object from a replacement across scans. For a
+    /// non-directory outside skipped subtrees it equals
+    /// [`Node::alloc_id`].
+    pub fn object_id(&self) -> Option<AllocId> {
+        self.has_meta().then(|| {
+            let f = self.file_id();
+            AllocId {
+                dev: f.dev,
+                ino: f.ino,
+                btime: self.btime_ns(),
+            }
+        })
+    }
+
+    /// Scan-wide sharing observations of this entry's allocation identity.
+    pub fn link_group(&self) -> Option<LinkGroup> {
+        let (dev, ino, btime) = alloc_key(self.rec())?;
+        let key = (dev, ino, btime);
+        let l = &self.r.links;
+        l.binary_search_by(|x| x.key.cmp(&key))
+            .ok()
+            .map(|i| l[i].group)
+    }
+
     /// Metadata was read (false for entries whose `lstat` failed).
     pub fn has_meta(&self) -> bool {
         self.rec().flags & F_HAS_META != 0
@@ -497,7 +633,7 @@ impl<'a> Node<'a> {
     }
 
     /// Children, sorted by name bytewise.
-    pub fn children(&self) -> impl ExactSizeIterator<Item = NodeId> + 'a {
+    pub fn children(&self) -> impl ExactSizeIterator<Item = NodeId> + DoubleEndedIterator + 'a {
         let r = self.rec();
         let start = if r.child_count == 0 { 0 } else { r.first_child };
         (start..start + r.child_count).map(NodeId)
@@ -507,16 +643,23 @@ impl<'a> Node<'a> {
         self.rec().child_count as usize
     }
 
-    /// Child with exactly this name (binary search; bytewise).
+    /// Child with exactly this name (binary search over the contiguous,
+    /// name-sorted child range; bytewise; no allocation).
     pub fn child(&self, name: &[u8]) -> Option<NodeId> {
         let r = self.rec();
         if r.child_count == 0 {
             return None;
         }
-        let ids: Vec<NodeId> = self.children().collect();
-        ids.binary_search_by(|c| name_of(&self.r.nodes, &self.r.names, *c).cmp(name))
-            .ok()
-            .map(|i| ids[i])
+        let (mut lo, mut hi) = (r.first_child, r.first_child + r.child_count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match name_of(&self.r.nodes, &self.r.names, NodeId(mid)).cmp(name) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(NodeId(mid)),
+            }
+        }
+        None
     }
 
     /// Aggregated statistics of the subtree rooted here (including itself).

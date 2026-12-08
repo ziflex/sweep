@@ -1,0 +1,40 @@
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
+ Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB · <t>
+         Size      % Path                                                                               Items Modified
+     300.0 MB  41.7% /r/apps/big.bin                                                                          2024-01-02
++    300.0 MB  41.7% /r/cache/hl (link)                                                                       2024-01-02
++    120.0 MB  16.7% /r/cache/data                                                                            2024-01-02
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ● 1 selected · 420.0 MB allocated
+ ↑↓ move · Enter go to · Space select · t threshold · / filter · s/S sort · m measure · i/I details · ? help

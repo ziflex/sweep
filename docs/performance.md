@@ -185,6 +185,47 @@ The in-memory engine processes 1–1.75M entries/s and finalization 34M
 entries/s, far above the 0.3–0.56M entries/s the kernel delivers: on a warm
 cache, syscalls remain the bottleneck.
 
+## Interactive explorer
+
+`benches/tui.rs` measures the explorer on synthetic results of 100k, 500k and
+1M entries and on a directory with 100,000 children. At 1M entries, moving
+the cursor and drawing a full 200×60 frame takes 0.54 ms, entering a
+directory 2.5 µs and opening the 100k-child directory 2.2 ms. Whole-scan
+queries run off the UI thread (global name search 7.7 ms, selection-local
+accounting over everything 46 ms). Idle CPU in a pseudoterminal is 0.000 s
+over 10 s. Full tables and method: [tui.md](tui.md#performance).
+
+## Re-run after the explorer hardening (task 2a)
+
+Base `aa94ad4` against the hardened head, same machine and session, release
+profile, criterion medians (`--warm-up-time 1 --measurement-time 3`); the
+`finish` row is two interleaved base/head runs. Trees as in
+[tui.md](tui.md#performance) (every 50th file a hard link).
+
+| Benchmark | Base | Head | Change |
+|---|---:|---:|---:|
+| `finalize/finish` (51k entries; now also builds link groups) | 1.44 ms | 1.48 ms | +2.6% |
+| Cursor move + 200×60 frame, 100k / 500k / 1M / wide | 283 / 539 / 542 / 555 µs | 292 / 539 / 539 / 546 µs | +3% / 0 / −1% / −2% |
+| Enter + leave a directory, 100k / 1M | 0.50 / 2.47 µs | 0.52 / 2.47 µs | +4% / 0 |
+| Select + unselect, 100k / 1M | 276 / 278 ns | 293 / 284 ns | +6% / +2% |
+| Wide 100k: open / filter keystroke / listing by type | 2.22 / 4.32 / 5.41 ms | 2.21 / 4.29 / 5.37 ms | ≈ 0 |
+| Global search name, 1M | 7.53 ms | 7.65 ms | +1.5% |
+| Largest files, 1M | 10.1 ms | 9.84 ms | −3% |
+| Selection accounting, whole scan, 100k / 500k / 1M | 8.33 + 0.34 / 44.6 + 1.87 / 93.9 + 3.75 ms (+ hard-link index) | 3.02 / 20.9 / 46.1 ms | −65% / −55% / −51% |
+| Result memory, 500k / 1M | 46 / 92 MiB | 47 / 93 MiB | +1% (link groups) |
+| Rescan carry, 10k / ~100k selected, 1M result | (path only) 4.92 / 36.8 ms | 4.94 / 38.4 ms | +0.4% / +4% |
+| New: details scroll + frame, 1M | | 0.52 ms | |
+| Idle, 10 s in a 160×50 pty (release binaries, 2,000 entries) | 0.000 s CPU, 0 bytes | 0.000 s CPU, 0 bytes | |
+
+The 100k-tree UI figures moved by +3–6% on sub-microsecond to 0.3 ms
+operations, within run-to-run variation at that scale; the same operations
+are unchanged at 500k and 1M. A first head run showed `finish` at +8%: the
+identity sort carried the link count in a nested tuple that padded each
+element from 24 to 32 bytes; reading it from the node instead brought it to
++2.6%. Selection accounting got faster because only identities with a link
+group (2% of the files here) go through the hash map, instead of every
+file.
+
 ## Re-run after the correctness hardening (task 1R.a)
 
 Base `7c2e006` against the hardened head, same machine and session, warm

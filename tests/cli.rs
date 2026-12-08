@@ -67,7 +67,7 @@ impl Env {
         let probe: cli::Probe = Arc::new(|_: &str, _: &[&str]| -> Option<String> {
             panic!("probe must not run in these tests")
         });
-        let volume_of = |p: &Path| -> Result<Volume, FsError> {
+        let volume_of: cli::VolumeOf = Arc::new(|p: &Path| -> Result<Volume, FsError> {
             if p.starts_with("/home/u") {
                 Ok(Volume {
                     mount_point: "/".into(),
@@ -82,7 +82,7 @@ impl Env {
             } else {
                 Err(FsError::os(SysOp::Lstat, libc::ENOENT))
             }
-        };
+        });
         let volumes = || Ok(Vec::new());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = {
@@ -102,8 +102,11 @@ impl Env {
                 probe,
                 progress: false,
                 cancel,
-                volume_of: &volume_of,
+                volume_of,
                 volumes: &volumes,
+                interactive: false,
+                tui: sweep::tui::TuiSlot::new(),
+                terminal_fd: &|| Err(std::io::Error::other("no terminal in tests")),
             };
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             cli::run(&mut d, &args)
@@ -167,6 +170,48 @@ fn scan_text_sizes_and_unicode() {
     ] {
         assert!(e.out.contains(want), "output lacks {want:?}:\n{}", e.out);
     }
+}
+
+/// `sweep explore` needs a terminal; without one it fails before scanning,
+/// explains what to use instead and writes nothing to stdout.
+#[test]
+fn explore_without_a_terminal_fails_cleanly() {
+    let mut e = Env::new();
+    for args in [
+        &["explore"][..],
+        &["explore", "~/proj"],
+        &["explore", "--workers", "2"],
+    ] {
+        assert_eq!(e.run(args), 1, "{args:?}");
+        assert!(e.out.is_empty(), "{args:?}: stdout {:?}", e.out);
+        assert!(e.err.contains(cli::EXPLORE_NEEDS_TERMINAL), "{}", e.err);
+        assert!(!e.err.contains('\x1b'));
+    }
+    assert!(e.fs.opened().is_empty(), "nothing was scanned");
+}
+
+#[test]
+fn explore_validates_options_first() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&["explore", "--follow-symlinks"]), 2);
+    assert!(e.err.contains("never followed"), "{}", e.err);
+    assert_eq!(e.run(&["explore", "--workers", "-1"]), 2);
+    assert_eq!(e.run(&["explore", "--sort", "bogus"]), 2);
+    assert_eq!(e.run(&["explore", "--min-size", "lots"]), 2);
+    assert_eq!(e.run(&["explore", "--exclude", "["]), 2);
+    assert!(e.out.is_empty());
+}
+
+/// Without a terminal, bare `sweep` prints the report (and any report
+/// option is honoured), never escape sequences.
+#[test]
+fn bare_sweep_without_a_terminal_prints_the_report() {
+    let mut e = Env::new();
+    assert_eq!(e.run(&[]), 0, "{}", e.err);
+    assert!(e.out.contains("macOS caches"), "{}", e.out);
+    assert!(!e.out.contains('\x1b'));
+    assert_eq!(e.run(&["--json"]), 0);
+    let _ = e.json();
 }
 
 #[test]
@@ -516,6 +561,12 @@ fn binary_exit_codes_and_clean_json() {
 #[cfg(target_os = "macos")]
 #[test]
 fn binary_sigint_returns_partial_report() {
+    // The first exec of a freshly built binary can take hundreds of
+    // milliseconds on macOS (signature assessment); a signal arriving before
+    // `main` installed its handler would kill the process instead of testing
+    // cancellation. Warm the binary up first.
+    let warm = bin().arg("version").output().unwrap();
+    assert!(warm.status.success());
     let child = bin()
         .args(["scan", "--json", "--no-progress", "--workers", "1", "/usr"])
         .stdout(std::process::Stdio::piped())

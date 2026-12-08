@@ -1,0 +1,24 @@
+ sweep  1  Explorer  3  4  5                            allocated · sort size ↓
+ /r  INCOMPLETE
+         Size                 % Type  Name
+*    420.0 MB █████▉      58.3% dir   cache/
+     300.0 MB ████▏       41.7% dir   apps/
+       4.1 KB              0.0% file  .hidden
+       4.1 KB              0.0% file  名前.txt
+          0 ┌ Filters ─────────────────────────────────────────────┐
+            │ Minimum size (allocated): ▏                          │
+            │ Type:              all                               │
+            │ Hide dotfiles:     no                                │
+            │ Incomplete only:   no                                │
+            │                                                      │
+            │ Filters change only what is shown, never totals.     │
+            │                                                      │
+            │                                                      │
+            └──────────────────────────────────────────────────────┘
+
+
+
+
+
+ ● 1 selected · 420.0 MB allocated
+ ↑↓ field · Space toggle · type a size · ^R reset · Esc/Enter close

@@ -1,0 +1,12 @@
+ sweep  1       allocated · sort size ↓
+ /r  INCOMPLETE
+         Size Name
+     420.0 MB cache/
+     300.0 MB apps/
+       4.1 KB .hidden
+       4.1 KB 名前.txt
+          0 B empty/
+
+
+
+ ↑↓ move · Enter open · ← up · Space se…

@@ -42,6 +42,8 @@ struct Faults {
     vanish: HashMap<Vec<u8>, ()>,
     /// Listing fails with errno after this many entries.
     fail_after: HashMap<Vec<u8>, (usize, i32)>,
+    /// `open_dir` panics (a provider bug the scanner must survive).
+    panic_open: HashMap<Vec<u8>, ()>,
 }
 
 #[derive(Debug)]
@@ -477,6 +479,70 @@ impl MemFs {
         self
     }
 
+    /// `open_dir(path)` panics: a provider bug that the scanner turns into
+    /// an error on that directory.
+    pub fn panic_on_open(&self, path: &str) -> &MemFs {
+        self.faults
+            .lock()
+            .unwrap()
+            .panic_open
+            .insert(path.as_bytes().to_vec(), ());
+        self
+    }
+
+    /// Sets the reported birth time (0: not reported by the filesystem).
+    pub fn set_btime(&self, path: &str, btime: i64) -> &MemFs {
+        let mut nodes = self.nodes();
+        let (idx, _) = self
+            .walk(&nodes, path.as_bytes(), false, SysOp::Lstat)
+            .expect("path");
+        nodes[idx].meta.btime = btime;
+        drop(nodes);
+        self
+    }
+
+    /// Replaces the entry at `path` with a new object that reuses its inode
+    /// number (different birth time, the size given), as a filesystem may
+    /// after a delete and create.
+    pub fn reuse_inode(&self, path: &str, allocated: u64) {
+        let mut nodes = self.nodes();
+        let (idx, _) = self
+            .walk(&nodes, path.as_bytes(), false, SysOp::Lstat)
+            .expect("path");
+        let mut meta = nodes[idx].meta;
+        meta.btime += 1_000_000_000;
+        meta.nlink = 1;
+        meta.size = allocated;
+        meta.allocated = allocated;
+        let (p, name) = self.parent_and_name(&nodes, path.as_bytes());
+        let new = nodes.len();
+        nodes.push(MNode {
+            meta,
+            children: BTreeMap::new(),
+            target: Vec::new(),
+        });
+        nodes[p].children.insert(name.to_vec(), new);
+    }
+
+    /// Rewrites a file in place: same object, new size and times.
+    pub fn modify(&self, path: &str, allocated: u64) {
+        let mut nodes = self.nodes();
+        let (idx, _) = self
+            .walk(&nodes, path.as_bytes(), false, SysOp::Lstat)
+            .expect("path");
+        let m = &mut nodes[idx].meta;
+        m.size = allocated;
+        m.allocated = allocated;
+        m.mtime += 1_000_000_000;
+        m.ctime += 1_000_000_000;
+    }
+
+    /// Replaces a file with a new file (new identity) of the given size.
+    pub fn replace_file(&self, path: &str, allocated: u64) {
+        self.remove(path);
+        self.file(path, allocated, allocated);
+    }
+
     /// Blocks `open_dir(path)` until the returned handle is released or
     /// dropped. `entered` fires each time a reader arrives.
     pub fn gate(&self, path: &str) -> GateHandle {
@@ -710,6 +776,11 @@ impl Provider for MemFs {
     fn open_dir(&self, path: &Path, expect: FileId) -> Result<MemDir, FsError> {
         let raw = bytes(path).to_vec();
         self.pass_gate(&self.gates, &raw);
+        let panics = self.faults.lock().unwrap().panic_open.contains_key(&raw);
+        if panics {
+            // No lock held: the panic poisons nothing.
+            panic!("injected provider panic in open_dir");
+        }
         if let Some(&e) = self.faults.lock().unwrap().open.get(&raw) {
             return Err(err(SysOp::Open, e));
         }

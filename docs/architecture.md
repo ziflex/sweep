@@ -1,7 +1,7 @@
 # Architecture
 
 `sweep` measures where storage goes. This release is **strictly read-only**: it
-scans, accounts and reports. Deciding what may be removed, and removing it, are
+scans, accounts, reports and lets the user explore the result interactively. Deciding what may be removed, and removing it, are
 separate future components that will consume the data described here.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
@@ -15,7 +15,8 @@ One Cargo package: a library with a thin binary.
 
 ```
 src/main.rs                 signals, real dependencies, exit status (no logic)
-src/cli/                    clap commands; scan -> build report -> render; progress line
+src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer
+src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
 src/storage/                arena builder, immutable ScanResult, aggregation  (no OS code)
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
@@ -27,9 +28,11 @@ src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
 ```
 
-Dependency direction: `cli → report → storage ← scanner → platform ← darwin`;
-`targets` stands alone. `storage`, `report`, `scanner` and `platform/mod.rs`
-contain no operating-system calls and are tested against `testkit::MemFs`.
+Dependency direction: `cli → report → storage ← scanner → platform ← darwin`,
+`cli → tui → report/storage/scanner/targets`; `targets` stands alone.
+`storage`, `report`, `scanner`, `tui` and `platform/mod.rs` contain no
+operating-system calls and are tested against `testkit::MemFs` (the explorer
+through `tui::Harness` on ratatui's `TestBackend`).
 
 | Component | Responsibility | Must not |
 |---|---|---|
@@ -39,6 +42,7 @@ contain no operating-system calls and are tested against `testkit::MemFs`.
 | `storage` | Hold the tree, aggregate it, answer queries | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
 | `report` | Turn a `ScanResult` into a view model and render it | scan, or truncate the scan |
+| `tui` | Explore one `ScanResult` at a time: navigation, sorting, filters, search, selection accounting, rescans by generation | compute sizes other than from `stats()`; do I/O while rendering; modify anything |
 | `cli` | Parse flags, run the pipeline, map outcomes to exit codes | contain accounting logic |
 
 ## Ownership and lifecycle
@@ -268,6 +272,126 @@ symlinks, FIFOs, NFD names, > one buffer of entries) and on `/usr`,
 safe, bounds-checked Rust in `platform::attrbuf`, tested on synthetic and
 truncated buffers on every platform (and under Miri in CI).
 
+### Explorer session (`tui`)
+
+```
+main thread: crossbeam select! over ──┬─ input thread (crossterm poll/read, bounded 64)
+  App::update → effects → draw        ├─ driver thread: owns Arc<Engine>; generations:
+  (blocks when idle; 250 ms tick      │    discovery (run_blocking) → spawn_scan → volumes
+   only while a scan runs)            │    events bounded 16, progress bounded 1 latest-wins
+                                      ├─ query thread: search / largest files /
+                                      │    selection accounting (cancellable, latest-wins)
+                                      └─ process signal token (ctrlc handler)
+```
+
+`tui::app::App` is a pure state machine (messages in, effects out). Every
+driver event carries a generation; events of replaced generations are
+ignored. The engine and its pool live for the whole session, so rescans reuse
+the same bounded workers. Rendering reads precomputed rows only. Details:
+[tui.md](tui.md).
+
+#### Terminal ownership
+
+* Exactly one thread owns the terminal: the UI thread that created the
+  `terminal::Session`. The session holds a duplicate of the drawing
+  terminal's descriptor and a record of the changes applied (raw mode,
+  alternate screen, hidden cursor, bracketed paste), each recorded *before*
+  it is attempted so a failure part-way is undone too.
+* **Restoration lifecycle.** The record lives in one small mutex (never held
+  across I/O) with a condvar, together with a phase:
+  `Active` (changes pending restoration) → `Restoring` (claimed, in
+  progress) → `Restored` | `Failed` (could not complete; not retried, since a
+  retry could emit a sequence twice). The first `Session::restore` call
+  *claims* restoration and performs it, writing only the undo sequences for
+  what was recorded to its own descriptor (never to standard error, no
+  standard-stream lock). **Claiming is not completion:** every other caller —
+  normal teardown, the owner-thread panic hook, the emergency path — waits
+  for the claimant's outcome, and a caller whose wait ends first reports
+  `TimedOut`, never success. Later calls get the outcome at once and emit
+  nothing.
+* **Terminal operations and the claim.** Every terminal operation of the
+  owner — each initialisation step of `TerminalGuard::enter` (raw mode,
+  alternate screen, hide cursor, bracketed paste, clear) and every frame
+  (`Session::output` around `Terminal::draw`, and the final flush) — runs
+  inside a bracket that is refused once restoration was claimed and that
+  marks the operation as in flight. The claimant first waits for an
+  operation already in flight on another thread, so no initialisation step
+  or frame (including ratatui's own cursor hiding) can land after the undo
+  sequences; it never waits for its own thread (the panic hook firing inside
+  an operation). A step refused after a claim makes `enter` fail with
+  `Interrupted`; nothing more is applied. The session is registered in the
+  `TuiSlot` before its first change; an emergency restoration closes the
+  slot, so a session that has not registered yet can no longer register and
+  change the terminal while the process exits.
+* **Bounded waits, best effort.** Waits for other threads end after
+  `RESTORE_WAIT` (1 s). If an operation is still in flight at that point
+  (its write is blocked), the claimant writes no sequence (it would queue
+  behind the blocked one and make the forced exit unbounded), still restores
+  the terminal attributes (`TCSANOW` does not wait for output) and ends
+  `Failed`. The restoring thread's own write can still block in the kernel
+  (flow control, a stalled pseudoterminal): restoration is best effort, not
+  unconditional. A failed or timed-out restoration is recorded as a session
+  diagnostic and printed after the explorer returns ("the terminal may not
+  be fully restored …; run `reset`").
+* The process-wide panic hook is installed by the guard and chained to the
+  previous hook. It restores **only** for a panic on the owner thread. A
+  panic on another thread while a session is active is recoverable by
+  construction (scanner workers, the scan driver and the query worker catch
+  their panics and report them as errors or failed answers), so the hook
+  leaves the terminal alone and records the message in the session (bounded);
+  `cli` prints the messages after restoration. When the guard is dropped the
+  previous hook is reinstated.
+* `TuiSlot` (created by `main`, shared with the `ctrlc` handler) holds the
+  active session; a second termination signal calls `emergency_restore`
+  (which returns only once restoration completed or failed, or after the
+  bounded wait) and exits 130. `ctrlc` runs its handler on a dedicated
+  thread, so this is ordinary Rust code, not signal-handler code.
+
+#### Runtime shutdown contract
+
+`tui::run` declares the guard, then the input thread, then the runtime, so
+every exit — quit, signal, `?` on an I/O error, unwinding — drops them in the
+reverse order: runtime (cancels), input (joined; 200 ms poll), guard
+(restores). `Runtime::shutdown` is idempotent and also runs on `Drop`:
+
+1. cancel and abort the current generation's token (scan, discovery,
+   volume lookups on the pool);
+2. invalidate every query and stop the query worker (its mailbox is
+   cleared and its wake channel dropped);
+3. drop the command sender and swap the driver's receivers for `never()`;
+4. mark the runtime closed: `handle` and `apply_effects` ignore anything
+   that still arrives.
+
+No thread that may be blocked in a kernel call is joined; the driver and
+query threads expose an `exited` receiver whose sender lives in the thread,
+so tests observe their exit without sleeps. A disconnected channel yields
+one `Msg::Lost(component)` and is replaced by `never()`, so `select!` never
+spins; the application then shows an explicit degraded state (tui.md).
+
+#### Selection identity
+
+Selections are node ids of one result. Across a rescan they are carried by
+*identity at the same path* (`tui::reconcile`): kind, object identity
+`(dev, ino, birth time)` and, for non-directories, the parent directory's
+traversal identity (namespace entry). Rename following and transfer to
+another hard link are excluded by design; every dropped entry has a reason.
+
+The reason distinguishes the *requested scope* (`ScanResult::roots`: every
+requested root with its resolution status) from the *materialized trees*
+(what was listed, and whether each listing completed). A requested root that
+is missing, inaccessible or was never resolved has no tree, so trees alone
+cannot tell "gone" or "not examined" from "outside the scope". Precedence:
+found through a tree or a root record matched to an entry (covered and
+duplicate roots, aliases resolved by the scanner's identity match) → the
+deepest observation (a complete listing or non-directory ancestor: missing;
+an unread ancestor: not examined; a root recorded missing only if it lies
+deeper than the deepest listed ancestor — a listing that saw it exist
+contradicts it, which stays *not examined*) → a covering inaccessible /
+unresolved root (not examined) → the requests the entry was reached through
+in the old scan, repeated byte for byte (missing; otherwise not examined) →
+outside the scope. Containment is by path components on exact bytes; nothing
+is folded or inferred from lossy forms. Details: tui.md.
+
 ## Storage model
 
 An index-based arena (the Go prototype measured 340–410 B per entry with
@@ -283,6 +407,11 @@ pointer nodes):
 * `Stats` only for directories (and nodes with children); issues in parallel
   arrays sorted by node; messages rendered from `errno` at report time.
 * `NodeId` is a `u32`: more than 4 Gi entries is an explicit `CapacityError`.
+* Link groups: `Vec<(AllocKey, LinkGroup)>` sorted by key, built in the same
+  identity sort that attributes `unique_bytes`, only for identities seen
+  under more than one path or with `nlink > 1` (`paths`, `nlink_min`,
+  `nlink_max`; 40 bytes with the key). `ScanResult::link_group(AllocId)` is a binary
+  search. `AllocId` is the one public spelling of the allocation identity.
 * Ids are stable within one result. All observable output is ordered by name,
   so results are deterministic regardless of arrival order or worker count
   (`deterministic_across_worker_counts`, `deterministic_across_workers`).
@@ -357,18 +486,24 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
 | JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
-| Signals | `ctrlc` (SIGINT/SIGTERM) | first cancels, second exits 130 |
+| Signals | `ctrlc` (SIGINT/SIGTERM/SIGHUP) | first cancels, second exits 130 (restoring the terminal first when the explorer is active) |
+| Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). crossterm's `events` feature adds `mio` and `signal-hook` for SIGWINCH only, which does not conflict with `ctrlc` |
+| Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |
+| Licences | `deny.toml` additionally allows `Zlib` | required by `foldhash`, pulled in through `hashbrown` by ratatui's layout solver (`kasuari`) and cache (`lru`); permissive, OSI-approved |
+| Pseudoterminal tests | `rustix` dev-features `pty`, `termios` | safe API; no new crate |
 | Errors | `thiserror` | |
 | In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
-| Not adopted | `tracing` (no consumer before the TUI), `loom` (the shared protocol is channels plus one atomic flag; every state transition happens on the coordinator thread — nothing custom to model) | revisit with the TUI |
+| Not adopted | `tracing` (the explorer reports through its own state; no log consumer), `loom` (the shared protocols are channels plus atomic flags; scan state transitions happen on the coordinator thread and explorer state on the UI thread — nothing custom to model) | |
 | Read-only guard | clippy `disallowed-methods` (every mutating `std::fs`, `rustix::fs`, `libc` call) denied for all code; fixture-creating tests/examples opt out explicitly at file level | replaces Go's `internal/guard` |
 
 ## How future components consume the data
 
-* **TUI.** Keep an `Engine` and run `Engine::spawn_scan`, which returns a
-  `ScanHandle` (`cancel`, latest-wins `progress` channel, `join`). Navigate the
-  immutable `ScanResult` with `node`, `children`, `stats`, `path`; sorting and
-  filtering belong in the view, exactly as `report::build_scan` does it.
+* **Explorer (implemented, `tui`).** Keeps one `Engine` per session and runs
+  `Engine::spawn_scan` per generation; navigates the immutable `ScanResult`
+  with `node`, `children`, `child`, `stats`, `path_bytes`; sorting and
+  filtering live in `tui::listing`, exactly as `report::build_scan` keeps
+  them out of storage. Its selection is the input a future cleanup planner
+  would consume (after revalidating against the live filesystem).
 * **Classification** is a pure function over node metadata plus the `targets`
   registry; it produces labels and leaves storage unchanged.
 * **Cleanup planning** consumes `unique` vs `allocated` (deleting one hard link
@@ -403,6 +538,19 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 | Configuration reads opened FIFOs (blocking) and silently truncated at 1 MiB | descriptor-checked bounded reads (targets.md) | `targets::file::tests::*` |
 | Probe reader thread could block forever; output truncated | thread-free supervision, process groups, rejection (targets.md) | `targets::probe::tests::*` |
 
+## Review findings on the interactive explorer (task 2a)
+
+| Finding | Resolution | Regression test(s) |
+|---|---|---|
+| P1: the panic hook restored the terminal on *any* thread's panic, including recoverable scanner panics, then the explorer kept running in a cooked terminal | session ownership: only owner-thread panics restore; other threads' messages are recorded and printed after restoration | `tui_pty`: `recoverable_provider_panic_keeps_the_interface_and_reports_afterwards`, `panic_on_the_terminal_thread_restores_before_reporting`, `repeated_sessions_restore_each_time_and_the_panic_hook`; `tui`: `a_recoverable_provider_panic_leaves_a_browsable_result` |
+| P2: selection sharing used an index of entries with observed `nlink > 1`; a link created mid-scan was split | storage link groups from allocation identity; observed / inferred / uncertain figures | `tui::query::tests::*`, `link_groups_record_every_path_of_a_possibly_shared_identity` |
+| P2: selection carried across rescans by path bytes only (moved to a replacement object) | `tui::reconcile` identity check, reasons, `D` list | `unchanged_and_modified_in_place_entries_stay_selected`, `replaced_objects_lose_their_selection`, `unverifiable_identity_is_not_preserved`, `renames_and_other_hard_links_are_never_followed`, `non_utf8_paths_are_carried_by_bytes`, `partial_and_narrower_rescans_explain_what_was_dropped`, `tui::reconcile::tests::*` |
+| P2: emergency restore wrote to stderr only when stderr was a terminal | session-owned terminal descriptor | `redirected_stderr_quit_and_signals_restore_the_terminal`, `terminal_initialization_failure_undoes_what_was_done`, `rendering_failure_restores_and_reports`, `concurrent_restores_all_wait_for_completion` |
+| P2: dropping the runtime cancelled nothing; a disconnected channel made the loop spin | shutdown contract, `Msg::Lost`, degraded states | `dropping_the_runtime_during_{discovery,a_blocked_scan,follow_up_work,a_query}_*`, `shutdown_is_idempotent_and_late_messages_are_ignored`, `repeated_runtimes_leave_no_threads_behind`, `a_stopped_driver_*`, `a_stopped_query_thread_*`, `a_failing_query_is_shown_and_the_next_one_works` |
+| P2 (re-review): `restore` cleared the record before undoing it, so a second signal during a normal restoration exited with the terminal still raw; an initialisation step in flight could land after an emergency restoration | restoration lifecycle (claim ≠ completion), refused/awaited terminal operations, bounded waits, closed slot | `tui::terminal::tests::*`; `tui_pty`: `claimed_restoration_is_not_completion`, `emergency_wait_is_bounded_and_never_reports_success_early`, `concurrent_restores_all_wait_for_completion`, `forced_exit_waits_for_a_restoration_in_progress`, `forced_exit_during_initialization_waits_for_the_step_in_flight`, `forced_exit_with_a_stuck_step_restores_attributes_and_reports_failure`, `panic_while_initializing_restores_without_waiting_for_itself` |
+| P3 (re-review): entries under a missing, inaccessible or unresolved requested root were reported "outside the rescanned scope" | reconciliation reads root records and their status with listing precedence | `tui::reconcile::tests::{unavailable_requested_roots_explain_their_entries, partial_resolution_and_narrower_scopes, listings_outrank_root_records, covered_and_duplicate_roots_are_entry_points, requests_map_aliased_roots, containment_respects_component_boundaries, non_utf8_roots_are_matched_by_bytes}`; `tui`: `a_removed_root_is_missing_not_outside_the_scope`, `an_inaccessible_root_is_not_examined`, `cancelling_a_rescan_before_a_root_is_resolved_leaves_it_not_examined`, `a_root_cancelled_mid_traversal_keeps_what_was_listed`, `dropped_entries_under_an_unavailable_root_are_listed_with_the_right_reason` |
+| P3: details could not scroll | wrapped, scrollable details with focus (`I`) | `details_scroll_to_the_last_field_in_a_small_terminal`, `details_panel_focus_scrolls_instead_of_moving`, `details_scroll_survives_resizing_between_modal_and_panel`, `details_list_every_error`, `skipped_entries_are_not_shown_as_measured` |
+
 ## Known limitations
 
 * Directories are opened by absolute path: paths longer than `PATH_MAX`
@@ -424,4 +572,10 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 * Inode reuse during a scan (delete + create) can merge two files' identities
   if the birth times also match; documented in accounting.md.
 * In-memory tree: see the bytes-per-entry figures in performance.md.
+* Explorer: a thread blocked in a kernel call is abandoned, not joined, at
+  shutdown; SIGKILL and SIGSTOP leave the terminal in raw mode; terminal
+  restoration is best effort (a blocked terminal write ends it `Failed`
+  after a bounded wait, attributes restored, sequences not written); selections
+  are not revalidated between scans and are dropped on filesystems without
+  birth times (tui.md, *Known limitations*).
 * `--follow-symlinks` is deferred (usage error).

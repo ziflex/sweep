@@ -1,0 +1,300 @@
+//! The overview: scan totals, volumes and the requested locations.
+
+use super::explorer::{Cols, SIZE_W, sel_mark};
+use super::{Theme, completeness};
+use crate::report::{format_bytes, format_ucount};
+use crate::storage::RootStatus;
+use crate::tui::app::{App, Loaded, OverviewRow};
+use crate::tui::text;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use std::os::unix::ffi::OsStrExt;
+
+/// Summary lines above the list.
+pub(super) const HEADER_LINES: usize = 4;
+
+pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
+    let Some(d) = app.data.as_ref() else { return };
+    let w = body.width as usize;
+    let res = &d.result;
+    let title = if d.default_targets() {
+        format!(" Default targets ({} present)", d.rows.len())
+    } else {
+        format!(" Requested locations ({})", d.rows.len())
+    };
+    let tag = completeness(app)
+        .map(|(s, _)| format!("  {s}"))
+        .unwrap_or_default();
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(title, t.bold()),
+            Span::styled(tag, t.warn()),
+        ])),
+        context,
+    );
+
+    let info = res.info();
+    let tot = res.totals();
+    let lb = !d.complete();
+    let state = if info.interrupted {
+        (
+            "INTERRUPTED: partial result, figures are lower bounds".to_string(),
+            true,
+        )
+    } else if !d.complete() {
+        (
+            format!(
+                "INCOMPLETE: {}; ≥ marks lower bounds",
+                incomplete_reasons(d)
+            ),
+            true,
+        )
+    } else {
+        ("complete".to_string(), false)
+    };
+    let mut header: Vec<Line<'static>> = vec![
+        Line::from(vec![
+            Span::raw(format!(
+                " Scanned {} entries in {} · ",
+                format_ucount(tot.entries()),
+                crate::report::units::go_duration(crate::report::units::round_ns(
+                    u64::try_from(info.duration.as_nanos()).unwrap_or(u64::MAX),
+                    10_000_000,
+                ))
+            )),
+            Span::styled(state.0, if state.1 { t.warn() } else { t.dim() }),
+        ]),
+        Line::from(Span::raw(text::fit(
+            &format!(
+                " Allocated {} · logical {} · unique {} · {} files · {} dirs (overlaps counted once)",
+                text::size(tot.allocated, lb),
+                text::size(tot.logical, lb),
+                text::size(tot.unique, lb),
+                format_ucount(tot.files),
+                format_ucount(tot.dirs)
+            ),
+            w,
+        ).into_owned())),
+        volumes_line(d, w, t),
+        Line::from(Span::styled(
+            text::fit(&not_present_line(d), w).into_owned(),
+            t.dim(),
+        )),
+    ];
+    header.truncate(HEADER_LINES);
+    let hdr = Rect::new(body.x, body.y, body.width, HEADER_LINES as u16);
+    f.render_widget(Paragraph::new(header), hdr);
+
+    let cols = Cols {
+        kind: false,
+        extra: false,
+        ..Cols::for_width(w, true)
+    };
+    let colh = Rect::new(body.x, body.y + HEADER_LINES as u16, body.width, 1);
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            text::fit(&cols.header(w, "Location"), w).into_owned(),
+            t.dim(),
+        )),
+        colh,
+    );
+    let list_y = body.y + HEADER_LINES as u16 + 1;
+    let list = Rect::new(
+        body.x,
+        list_y,
+        body.width,
+        body.height.saturating_sub(HEADER_LINES as u16 + 1),
+    );
+    if d.rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled(" (no location was found to scan)", t.dim())),
+            list,
+        );
+        return;
+    }
+    let base = app.measure.of(tot);
+    let c = app.overview;
+    let end = (c.offset + list.height as usize).min(d.rows.len());
+    let lines: Vec<Line<'static>> = d.rows[c.offset..end]
+        .iter()
+        .enumerate()
+        .map(|(i, row)| row_line(app, d, t, row, base, cols, w, c.offset + i == c.index))
+        .collect();
+    f.render_widget(Paragraph::new(lines), list);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_line(
+    app: &App,
+    d: &Loaded,
+    t: Theme,
+    row: &OverviewRow,
+    base: u64,
+    cols: Cols,
+    w: usize,
+    cursor: bool,
+) -> Line<'static> {
+    let name = d.root_name(row.root, &app.home);
+    let r = &d.result.roots()[row.root];
+    let path = r
+        .path
+        .as_deref()
+        .unwrap_or(&r.requested)
+        .as_os_str()
+        .as_bytes();
+    let label = d.labels.get(row.root);
+    let mut detail = String::new();
+    if let Some(l) = label {
+        detail.push_str(&format!(
+            "{} · {}",
+            l.category,
+            text::display_path(path, &app.home)
+        ));
+    }
+    let note = match row.status {
+        RootStatus::Scanned => None,
+        RootStatus::Covered => Some(format!(
+            "included in {}",
+            row.via
+                .map_or_else(|| "another location".into(), |j| d.root_name(j, &app.home))
+        )),
+        RootStatus::Duplicate => Some(format!(
+            "same as {}",
+            row.via
+                .map_or_else(|| "another location".into(), |j| d.root_name(j, &app.home))
+        )),
+        RootStatus::Missing => Some("missing".into()),
+        RootStatus::Inaccessible => Some(format!(
+            "inaccessible: {}",
+            r.issue
+                .map_or_else(|| "unknown error".into(), |i| i.err.reason())
+        )),
+        RootStatus::NotScanned => Some("not scanned (interrupted)".into()),
+    };
+    let dependent = matches!(row.status, RootStatus::Covered | RootStatus::Duplicate);
+    match row.node {
+        Some(id)
+            if !matches!(
+                row.status,
+                RootStatus::Inaccessible | RootStatus::NotScanned
+            ) =>
+        {
+            let mut full = name.clone();
+            if let Some(n) = &note {
+                full = format!("{full}  ({n})");
+            }
+            if !detail.is_empty() {
+                full = format!("{full}  {detail}");
+            }
+            let mut line = super::explorer::entry_line(app, t, id, &full, base, cols, w, cursor);
+            if dependent && !cursor {
+                line = line.style(t.dim());
+            }
+            line
+        }
+        _ => {
+            let mark = row.node.map_or(' ', |id| sel_mark(app, id));
+            let s = format!(
+                "{mark}! {} {}  ({})  {}",
+                text::rpad("?", SIZE_W),
+                name,
+                note.unwrap_or_default(),
+                detail
+            );
+            let line = Line::from(Span::styled(text::fit(&s, w).into_owned(), t.warn()));
+            if cursor { line.style(t.cursor()) } else { line }
+        }
+    }
+}
+
+fn volumes_line(d: &Loaded, w: usize, t: Theme) -> Line<'static> {
+    let s = match &d.volumes {
+        None => " Volumes: looking up…".to_string(),
+        Some(v) if v.is_empty() => " Volumes: unavailable".to_string(),
+        Some(v) => {
+            let parts: Vec<String> = v
+                .iter()
+                .map(|v| {
+                    format!(
+                        "{} {} capacity, {} available",
+                        text::display(v.mount_point.as_os_str().as_bytes()),
+                        format_bytes(v.total),
+                        format_bytes(v.available)
+                    )
+                })
+                .collect();
+            format!(
+                " Volumes: {} (per volume; APFS volumes share their container's space, never summed)",
+                parts.join(" · ")
+            )
+        }
+    };
+    Line::from(Span::styled(text::fit(&s, w).into_owned(), t.dim()))
+}
+
+fn not_present_line(d: &Loaded) -> String {
+    let mut parts = Vec::new();
+    if !d.not_present.is_empty() {
+        parts.push(format!(
+            "{} default targets not present on this machine",
+            d.not_present.len()
+        ));
+    }
+    if !d.request.exclude_raw.is_empty() {
+        parts.push(format!(
+            "excluding {}",
+            d.request
+                .exclude_raw
+                .iter()
+                .map(|e| text::display(e.as_bytes()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", parts.join(" · "))
+    }
+}
+
+/// Why a (non-interrupted) result is incomplete, counted per cause.
+fn incomplete_reasons(d: &Loaded) -> String {
+    let tot = d.result.totals();
+    let count = |st: RootStatus| d.result.roots().iter().filter(|r| r.status == st).count();
+    let mut parts = Vec::new();
+    let unread = tot.unreadable + tot.not_scanned;
+    if unread > 0 {
+        parts.push(format!(
+            "{} location{} could not be read",
+            format_ucount(unread),
+            if unread == 1 { "" } else { "s" }
+        ));
+    }
+    let inaccessible = count(RootStatus::Inaccessible);
+    if inaccessible > 0 {
+        parts.push(format!(
+            "{inaccessible} requested location{} inaccessible",
+            plural_verb(inaccessible)
+        ));
+    }
+    if !d.default_targets() {
+        let missing = count(RootStatus::Missing);
+        if missing > 0 {
+            parts.push(format!(
+                "{missing} requested location{} missing",
+                plural_verb(missing)
+            ));
+        }
+    }
+    if parts.is_empty() {
+        parts.push("some data could not be read".into());
+    }
+    parts.join(", ")
+}
+
+fn plural_verb(n: usize) -> &'static str {
+    if n == 1 { " is" } else { "s are" }
+}

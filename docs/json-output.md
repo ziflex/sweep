@@ -138,6 +138,13 @@ exclude, e.g. purgeable space).
 | 2 | usage error (bad flag, unparsable size, `--follow-symlinks`, ...) |
 | 130 | interrupted: during the scan, a partial report was still printed; during target discovery (before any scan), no document is written and stderr says "interrupted during target discovery" |
 
+The interactive explorer (`sweep explore`, or bare `sweep` on a terminal)
+writes no JSON. It exits 0 when quit, 130 after a signal (SIGINT, SIGTERM,
+SIGHUP) or a second Ctrl+C during a cancellation, 1 when started without a
+terminal (`sweep explore` with redirected stdin or stdout; nothing is written
+to stdout) or when the terminal fails, and 2 on usage errors. Bare `sweep`
+with redirected output, or with `--json`, behaves exactly as `sweep scan`.
+
 ## Differences from the Go prototype
 
 All differences keep schema version 1 valid for consumers following the rules

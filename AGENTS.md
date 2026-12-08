@@ -15,9 +15,10 @@ merge or delete it from here.
 
 ## Architectural principles (do not violate)
 
-1. **Single source of truth.** CLI reports and any future TUI consume the same
-   immutable `storage::ScanResult`. Never compute sizes in the presentation
-   layer.
+1. **Single source of truth.** CLI reports and the explorer (`tui`) consume
+   the same immutable `storage::ScanResult`. Never compute sizes in the
+   presentation layer; the explorer's views only read precomputed rows and
+   never perform filesystem I/O, start threads or sort while rendering.
 2. **Scan once, explore many times.** Exploration works on the in-memory arena;
    depth/top/min-size are *presentation* options and must never truncate a scan.
 3. **Read-only.** Nothing in this repository may create, modify, move or delete
@@ -74,6 +75,32 @@ merge or delete it from here.
     `targets::read_config`: regular files only (checked before opening and on
     the descriptor), non-blocking open, size-limited with rejection rather than
     truncation, valid UTF-8, never executed.
+15. **One terminal owner.** Only the explorer's UI thread owns the terminal,
+    through `tui::terminal::Session`: every terminal change is recorded before
+    it is attempted and undone exactly once by `Session::restore` (guard,
+    owner-thread panic hook or `TuiSlot::emergency_restore`), on the
+    session's own descriptor, never via stdout/stderr locks or a redirected
+    stderr. Claiming restoration is not completing it: other callers wait
+    for the outcome and never report success early; a claim refuses further
+    terminal operations (init steps, frames) and waits for one in flight;
+    every wait for another thread is bounded, and an incomplete restoration
+    is reported as failed, never as done. A panic on any other thread must not touch the terminal or print
+    into the interface; background threads catch their panics and report
+    them as errors, and the session keeps their messages for after
+    restoration. Every exit path drops the runtime (`Runtime::shutdown`:
+    cancel, invalidate, close, ignore late events) before the guard; never
+    join a thread that may be blocked in a kernel call, and never spin on a
+    disconnected channel.
+16. **Selections and sharing follow identity.** A selection survives a rescan
+    only where the same path still names the same object (kind, allocation
+    identity, parent); it is never transferred to a renamed entry or another
+    hard link, and every dropped entry has a stated reason derived from both
+    the requested roots (with their status) and the materialized trees;
+    uncertainty is reported as uncertainty ("not examined"), never as
+    "missing" or "outside the scope". Sharing figures
+    come from `storage::LinkGroup` (one allocation-identity definition, never
+    an `nlink > 1` filter) and keep observed, inferred and uncertain sharing
+    apart.
 
 No async runtime, plugin framework, daemon, database or speculative abstraction
 layers. New dependencies need a reason recorded in architecture.md and must pass
@@ -82,7 +109,9 @@ layers. New dependencies need a reason recorded in architecture.md and must pass
 ## Layout
 
 See the table in docs/architecture.md. Rule of thumb: logic goes in
-`scanner`/`storage`/`report`/`targets`; `cli` only wires; `main.rs` is thin.
+`scanner`/`storage`/`report`/`targets`; explorer state and interaction go in
+`tui` (`tui::app` is pure: messages in, effects out); `cli` only wires;
+`main.rs` is thin.
 
 ## Commands
 
@@ -99,7 +128,8 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
 | Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf` |
-| Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` (review the diff!) |
+| Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
+| Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
 
 ## Verification requirements before a change is done
 
@@ -109,6 +139,16 @@ The toolchain is pinned in `rust-toolchain.toml`.
   creates its own fixtures (the only exceptions are the `#[ignore]` qualification
   tests that read system directories).
 * Concurrency tests use gates/barriers in `MemFs`, not sleeps.
+* Explorer behaviour is tested without a terminal through `tui::Harness`
+  (real runtime, `Engine<MemFs>`, ratatui `TestBackend`); never set
+  `Deps::interactive` in in-process tests (it would put the developer's
+  terminal into raw mode). Terminal handling is tested on a pseudoterminal
+  in `tests/tui_pty.rs`; faults (panics, failing writers, several sessions)
+  are injected by re-executing the test binary in a child mode
+  (`SWEEP_PTY_CHILD`), never by hooks in the product.
+* Explorer lifecycle changes keep the shutdown tests in `tests/tui.rs` green
+  (runtime dropped while discovery, a scan, follow-up work or a query is
+  blocked; stopped driver/query threads; repeated runtimes).
 * Anything touching traversal, aggregation or cancellation adds a regression
   test in `tests/scanner.rs` and keeps the worker-count determinism test green.
 * Changes to the JSON output follow the versioning rules in

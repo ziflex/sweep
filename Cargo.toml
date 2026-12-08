@@ -25,6 +25,10 @@ rustix = { version = "1", features = ["event", "fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Terminal explorer (docs/tui.md). Default features off: no layout cache
+# (lru/hashbrown), no macros, no calendar widget.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+unicode-width = "0.2"
 
 # Signal handling is wired only by the macOS binary (`main.rs`); other
 # platforms print an "unsupported" message and never install a handler.
@@ -34,6 +38,8 @@ ctrlc = { version = "3", features = ["termination"] }
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3"
+# Pseudoterminal integration tests (tests/tui_pty.rs); safe rustix API.
+rustix = { version = "1", features = ["pty", "termios", "process"] }
 
 [[bench]]
 name = "engine"
@@ -45,6 +51,10 @@ harness = false
 
 [[bench]]
 name = "darwin_scan"
+harness = false
+
+[[bench]]
+name = "tui"
 harness = false
 
 [profile.release]

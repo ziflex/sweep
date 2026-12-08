@@ -5,9 +5,9 @@ disk space goes — caches, build artifacts, package-manager stores, Xcode data,
 AI-tool state, large files — with honest accounting and explicit statements
 about what it could not see.
 
-> **Status: foundation release (Rust).** `sweep` only *measures*. It never
-> modifies, moves or deletes anything, and it has no cleanup, classification or
-> recommendation features yet. Primary platform: **macOS on Apple silicon**;
+> **Status: foundation release (Rust).** `sweep` only *measures* and lets you
+> explore the measurements. It never modifies, moves or deletes anything, and it
+> has no cleanup, classification or recommendation features yet. Primary platform: **macOS on Apple silicon**;
 > other Unix systems build and run the tests, but scanning is macOS-only for now.
 
 ## Install
@@ -28,8 +28,10 @@ cargo build --release        # produces ./target/release/sweep
 ## Usage
 
 ```bash
-sweep                              # scan the default targets (same as `sweep scan`)
-sweep scan ~/Developer             # scan a directory
+sweep                              # on a terminal: explore the default targets interactively
+sweep explore ~/Developer          # explore a directory (scan once, then navigate)
+sweep | less                       # redirected: the default-target report (same as `sweep scan`)
+sweep scan ~/Developer             # report on a directory
 sweep scan ~/Developer ~/.cache    # several; overlapping roots are read once
 sweep scan ~/Library/Caches --depth 3 --top 30
 sweep scan --min-size 100MB        # hide small entries
@@ -42,6 +44,11 @@ sweep disk                         # volume capacity and free space
 sweep scan --json                  # machine-readable output
 sweep version
 ```
+
+Bare `sweep` opens the explorer only when stdin and stdout are terminals and
+no report option (`--json`, `--depth`, `--top`, `--no-progress`, `--timings`)
+is given; otherwise it prints the same report as before. Scripts are
+unaffected: redirected output never contains escape sequences.
 
 Sizes are shown in decimal units (1 KB = 1000 B, as Finder does); `--min-size`
 accepts `100MB`, `1.5GB`, `64MiB`, … JSON always uses bytes.
@@ -67,6 +74,18 @@ Incomplete scan: 14 locations could not be read. Figures marked ≥ are lower bo
   e.g. ~/Library/Caches/CloudKit: open: operation not permitted
   ...
 ```
+
+### Interactive explorer
+
+`sweep explore [PATH...]` scans once and opens a keyboard-driven explorer
+over the result: overview of the requested locations and volumes, directory
+navigation with size bars, three measures (`m`: allocated, logical, unique),
+sorting (`s`/`S`), filters (`/`, `f`), whole-scan search (`F`), largest files
+(`3`), entry details (`i`) and a selection (Space) whose totals never double
+count. Ctrl+C stops a running scan and lets you browse what was found; `r`
+rescans; `?` shows every key. Selecting marks candidates only — nothing is
+ever deleted. Details, keymap and the selection contract:
+[docs/tui.md](docs/tui.md).
 
 ### What the numbers mean
 
@@ -123,7 +142,7 @@ cargo bench                 # criterion benchmarks
 scripts/bench.sh            # Rust vs Go prototype vs du (see docs/performance.md)
 ```
 
-Documentation: [architecture](docs/architecture.md) ·
+Documentation: [explorer](docs/tui.md) · [architecture](docs/architecture.md) ·
 [accounting](docs/accounting.md) · [targets](docs/targets.md) ·
 [JSON output](docs/json-output.md) · [performance](docs/performance.md) ·
 [contributor rules](AGENTS.md).

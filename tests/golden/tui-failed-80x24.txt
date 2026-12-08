@@ -1,0 +1,24 @@
+ sweep  Overview  2  3  4  5                            allocated · sort size ↓
+ Scan failed
+
+   target discovery was interrupted; press r to scan again
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ r scan again · q quit

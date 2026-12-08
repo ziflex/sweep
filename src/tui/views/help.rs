@@ -1,0 +1,106 @@
+//! Keyboard reference and the meaning of the measurements.
+
+use super::{Theme, centered};
+use crate::tui::app::App;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+
+/// The key map (also documented in docs/tui.md).
+pub const KEYS: &[(&str, &str)] = &[
+    ("↑/k ↓/j", "move"),
+    ("PgUp PgDn ^U ^D", "page"),
+    ("Home/g End/G", "first / last"),
+    (
+        "Enter → l",
+        "open directory · go to an entry's location · details of a file",
+    ),
+    (
+        "← h Backspace",
+        "parent directory (from a top-level location: overview)",
+    ),
+    ("[ ]", "previous / next requested location"),
+    (
+        "Tab Shift+Tab 1-5",
+        "views: overview, explorer, largest files, selection, search",
+    ),
+    ("m", "measure: allocated → logical → unique"),
+    (
+        "s / S",
+        "sort key (size, name, modified, entries, type) / reverse",
+    ),
+    ("/", "filter the current list by name (live)"),
+    (
+        "f / c",
+        "filter form (min size, type, dotfiles, incomplete) / clear filters",
+    ),
+    (
+        "F",
+        "search the whole scan (^T type, ^N name/path, >100MB minimum size)",
+    ),
+    ("t", "largest files: size threshold"),
+    (
+        "Space",
+        "select / unselect (any list); - removes in the selection view",
+    ),
+    ("U", "clear the selection (asks first)"),
+    (
+        "i",
+        "details of the highlighted entry (panel on wide terminals)",
+    ),
+    (
+        "I",
+        "focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list",
+    ),
+    (
+        "D",
+        "selection view: entries the last rescan dropped, and why",
+    ),
+    (
+        "r / R",
+        "rescan the same locations / rescan only the highlighted directory",
+    ),
+    (
+        "Ctrl+C",
+        "stop a running scan (browse the partial result); again, or when idle: quit",
+    ),
+    ("q", "quit (closes a dialog first)"),
+    ("Esc", "close a dialog or leave an input"),
+];
+
+const NOTES: &[&str] = &[
+    "Allocated: storage the filesystem reports for each path (st_blocks), like du. A hard-linked file counts for every path.",
+    "Logical: apparent file length (ls -l). Sparse and compressed files differ from allocated.",
+    "Unique: allocated with each file identity counted once in the whole scan, owned by its first path in path order. A directory's unique figure is smaller when a link partner lives elsewhere in the scan.",
+    "None of these is 'reclaimable' space: APFS clones, snapshots and links outside the scan are invisible to a file walk.",
+    "≥ marks a lower bound: something below could not be read (or the scan was interrupted). Unreadable is never shown as empty.",
+    "Selection marks candidates only. Totals never double count: entries inside a selected directory (+) are included once, and 'unique within the selection' counts each shared allocation once.",
+    "sweep never modifies, moves or deletes anything. Navigation never rescans; r does.",
+];
+
+pub(super) fn render(f: &mut Frame<'_>, _app: &App, t: Theme, area: Rect, scroll: usize) {
+    let r = centered(area, 100, area.height.saturating_sub(2));
+    let mut lines: Vec<Line<'static>> = KEYS
+        .iter()
+        .map(|(k, v)| {
+            Line::from(vec![
+                Span::styled(format!(" {k:<18} "), t.bold()),
+                Span::raw((*v).to_string()),
+            ])
+        })
+        .collect();
+    lines.push(Line::default());
+    for n in NOTES {
+        lines.push(Line::from(Span::styled(format!(" {n}"), t.dim())));
+    }
+    let max = lines.len().saturating_sub(1);
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((u16::try_from(scroll.min(max)).unwrap_or(0), 0))
+            .block(Block::bordered().title(" Help · Esc closes · ↑↓ scroll ")),
+        r,
+    );
+}

@@ -1,0 +1,12 @@
+ sweep  1  2    allocated · sort size ↓
+ Search names: a▏  · type all · ^N matc…
+         Size Path
+*    420.0 MB /r/cache/
+     300.0 MB /r/apps/
++    120.0 MB /r/cache/data
+      12.3 KB /r/apps/small.txt
+
+
+
+ ● 1 selected · 420.0 MB allocated
+ type to search · ^T type · ^N name/pat…

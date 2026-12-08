@@ -1,0 +1,24 @@
+ sweep  1  2  Largest files  4  5                       allocated · sort size ↓
+ Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB · <t>
+         Size      % Path
+     300.0 MB  41.7% /r/apps/big.bin
++    300.0 MB  41.7% /r/cache/hl (link)
++    120.0 MB  16.7% /r/cache/data
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ● 1 selected · 420.0 MB allocated
+ ↑↓ move · Enter go to · Space select · t threshold · / filter · s/S sort · m m…

@@ -1,0 +1,519 @@
+# Interactive explorer (`sweep explore`)
+
+A keyboard-driven terminal explorer over one scan result, in the spirit of
+`ncdu`: scan once, then navigate, sort, filter, search, inspect and select
+without touching the filesystem again. It is **read-only** like the rest of
+`sweep`: selecting entries marks candidates for later work and changes
+nothing on disk.
+
+```bash
+sweep                         # on a terminal: explore the default targets
+sweep explore                 # same, explicitly
+sweep explore ~/Developer ~/.cache
+sweep explore ~/Library/Caches --sort logical --min-size 10MB
+sweep explore . --exclude node_modules --workers 4
+sweep | less                  # not a terminal: the report, as before
+sweep --json                  # report options always print the report
+```
+
+Bare `sweep` opens the explorer only when **stdin and stdout are both
+terminals** (and `TERM` is not `dumb`) and no report-only option is given
+(`--json`, `--depth`, `--top`, `--no-progress`, `--timings`). Otherwise it
+prints exactly the report it printed before this feature. `sweep explore`
+without a terminal exits 1 with:
+
+```text
+sweep: 'explore' needs an interactive terminal (stdin and stdout must be a TTY); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output
+```
+
+and writes nothing to stdout. Escape sequences are only ever written to a
+terminal, never to redirected output.
+
+Options shared with `scan`: `--exclude`, `--cross-devices`, `--workers`,
+`--probe`; `--sort allocated|logical` sets the initial measure and
+`--min-size` the initial explorer filter.
+
+## Screens
+
+Captures are the golden renders from `tests/golden/tui-*.txt` (colour
+removed; `<t>` replaces wall-clock durations).
+
+Explorer (120×40, trimmed): selection mark, size (`≥` for lower bounds), bar
+and percentage of the parent in the active measure, type, name, entry count
+and modification date.
+
+```text
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
+ /r  INCOMPLETE
+         Size                       % Type  Name                                                        Items Modified
+     420.0 MB █████████▍        58.3% dir   cache/                                                          4 2024-01-02
+     300.0 MB ██████▋           41.7% dir   apps/                                                           2 2024-01-02
+       4.1 KB                    0.0% file  .hidden                                                           2024-01-02
+       4.1 KB                    0.0% file  名前.txt                                                          2024-01-02
+          0 B                    0.0% dir   empty/                                                          0 2024-01-02
+ ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I details · F search · ? …
+```
+
+Overview: totals, requested locations with their status (covered and
+duplicate roots are dimmed and never added), volumes.
+
+```text
+ Requested locations (3)  INCOMPLETE
+ Scanned 11 entries in <t> · INCOMPLETE: 1 requested location is missing; ≥ marks lower bounds
+ Allocated ≥ 720.0 MB · logical ≥ 720.0 MB · unique ≥ 420.0 MB · 7 files · 4 dirs (overlaps counted once)
+ Volumes: / 500.0 GB capacity, 200.0 GB available (per volume; APFS volumes share their container's space, never summed)
+         Size                       % Location
+     720.0 MB ████████████████ 100.0% /r
+     420.0 MB █████████▍        58.3% /r/cache  (included in /r)
+ !           ? /nope  (missing)
+```
+
+Largest files and selection (80×24): `+` marks an entry included through a
+selected directory; the second hard link is marked `(link)`.
+
+```text
+ Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB · <t>
+         Size      % Path
+     300.0 MB  41.7% /r/apps/big.bin
++    300.0 MB  41.7% /r/cache/hl (link)
++    120.0 MB  16.7% /r/cache/data
+ ● 1 selected · 420.0 MB allocated
+```
+
+```text
+ Selected entries: candidates only, nothing on disk is changed
+ 1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · allocated 420.0 MB (per path)
+ Unique within the selection 420.0 MB · 300.0 MB also linked from outside it (1 file)
+```
+
+Hostile names are quoted and escaped, never interpreted
+(`tests/golden/tui-hostile-120x40.txt`):
+
+```text
+       4.1 KB ██▎               14.3% file  "\x1b[2Jclear"
+       4.1 KB ██▎               14.3% file  "tab\there"
+       4.1 KB ██▎               14.3% file  "‮evil.txt"
+       4.1 KB ██▎               14.3% file  日本語のファイル名.txt
+       4.1 KB ██▎               14.3% file  "\xff\xferaw"
+```
+
+Layouts degrade down to 40×10; below that a "terminal too small" message is
+shown. Details are a side panel from 120 columns, a modal below.
+
+Details scroll (`tests/golden/tui-details-scroll-{top,end}-40x12.txt`,
+`tui-details-panel-focused-120x14.txt`): fields are wrapped to the width with
+a hanging indent after the 15-column label (wide characters are never
+split), and the border title shows how many lines are hidden above and
+below. Skipped entries say "not measured (skipped by policy …)" instead of a
+size; unreadable and not-scanned entries keep their state, never zero.
+
+```text
+ sweep  1       allocated · sort size ↓
+ …┌ Details · Esc closes ↓27 more ───┐前
+  │Path           /r/very-long-direct│
+  │               ory-name-that-will-│…
+  │               not-fit/深い階層の │
+  │               ディレクトリ名前/  │
+  │               ファイル名がとても │
+  │               長いファイル.bin   │
+  │Name bytes     \xe3\x83\x95\xe3\x8│
+  │               2\xa1\xe3\x82\xa4\x│
+  └──────────────────────────────────┘
+ ↑↓ scroll · PgUp/PgDn page · g/G top/e…
+```
+
+## Keymap
+
+| Key | Action |
+|---|---|
+| ↑/k ↓/j · PgUp PgDn ^U ^D · Home/g End/G | move · page · first / last |
+| Enter → l | open directory · go to an entry's location (lists) · details of a file |
+| ← h Backspace | parent directory (from a top-level location: overview) |
+| `[` `]` | previous / next requested location |
+| Tab Shift+Tab · `1`–`5` | views: overview, explorer, largest files, selection, search |
+| `m` | measure: allocated → logical → unique |
+| `s` / `S` | sort key (size, name, modified, entries, type) / reverse |
+| `/` | filter the current list by name (live) |
+| `f` / `c` | filter form (min size, type, dotfiles, incomplete only) / clear filters |
+| `F` | search the whole scan (^T type, ^N name/path, `>100MB` minimum size token) |
+| `t` | largest files: size threshold (default 100 MB) |
+| Space | select / unselect (any list; advances in the explorer) · `-` removes in the selection view |
+| `U` | clear the selection (asks first) |
+| `i` | details of the highlighted entry (side panel from 120 columns, otherwise a modal); again closes the panel |
+| `I` | open the details panel if needed and focus it, so the movement keys scroll it (a modal is always focused) |
+| in details: ↑/k ↓/j · PgUp PgDn ^U ^D · Home/g End/G · Esc | scroll a line · a page · to the top / end · return focus to the list (panel) or close (modal) |
+| `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
+| `r` / `R` | rescan the same locations / rescan only the highlighted directory (asks first when something is selected) |
+| Ctrl+C | stop a running scan and browse the partial result; again, or when idle: quit |
+| `q` | quit (in a dialog: answers/closes it) |
+| `?` · Esc | help · close a dialog or leave an input |
+
+Text inputs (`/`, `F`, `t`, the filter form's size field) capture every
+printable key, so typing `q`, `j` or `r` there never navigates, quits or
+rescans. Pasted text (bracketed paste) goes into the active input as one line
+with control characters removed; outside an input it is ignored, so a paste
+can never run commands. No key deletes, moves, opens or writes anything.
+
+## Lifecycle
+
+| Phase | Meaning | Ctrl+C |
+|---|---|---|
+| Initializing | before the first scan request | quit |
+| Discovering | resolving default targets (env, config files, `--probe`) on the engine pool | cancel → Failed ("press r") |
+| Scanning (resolving / traversing) | `scanner::Phase` from the progress snapshot | cancel → partial result, browsable |
+| Scanning (finalizing) | `ScanBuilder::finish`: bounded CPU, not interruptible | message only |
+| Cancelling | cancellation sent; the partial result follows promptly | quit at once (exit 130) |
+| Browsing | a result is shown; no scan running | quit |
+| Failed | no result could be produced (message + `r` retries) | quit |
+
+The progress screen shows entries, directories read, allocated so far (hard
+links counted per path), reads in flight and queued, errors, elapsed time,
+the current path and stalled reads ("waiting Ns on …", e.g. a privacy
+prompt or a slow volume). There is **no percentage**: the size of the tree
+is unknown until it has been read. During a rescan the previous result stays
+browsable and the progress appears in the status line.
+
+An interrupted or incomplete result is labelled `PARTIAL: interrupted` /
+`INCOMPLETE` in the header, and every affected figure carries `≥`.
+Unreadable, not-scanned and skipped entries are shown as such, never as
+empty.
+
+## Scanner integration
+
+```
+input thread ── bounded(64) terminal events ──┐
+driver thread ─ bounded(16) lifecycle events ─┤  generation-tagged
+driver ──────── bounded(1) progress, latest-wins
+query thread ── bounded(8) answers ───────────┤  query-id-tagged
+signal token (SIGINT/SIGTERM/SIGHUP) ─────────┤
+tick (250 ms, only while a scan runs) ────────┘
+        ▼ crossbeam select! on the main thread: blocks when idle
+   App::update(msg) → effects (start/cancel scan, query, quit) → draw
+```
+
+* **One `Engine` per session**, owned by the driver thread; its fixed pool
+  serves every generation, target discovery and volume lookups
+  (`Engine::run_blocking`), so nothing filesystem-related runs on the UI
+  thread and rendering performs no I/O.
+* **Generations.** Each scan request increments a generation number; every
+  driver event and progress snapshot carries it, and `App` ignores events of
+  a generation it has replaced. A rescan cancels the running generation
+  first; its finalization completes on the driver thread. A late result of an
+  old generation can never overwrite a newer one
+  (`a_replaced_generation_never_overwrites_the_new_one`).
+* **Latest-wins progress.** The driver forwards only the newest snapshot; a
+  slow frame never builds a backlog.
+* **Cancellation** goes through `ScanHandle::cancel`; the scanner contract
+  (prompt return, blocked reads abandoned, pessimistic `not_scanned`) makes
+  the partial result browsable within milliseconds
+  (`cancellation_mid_scan_leaves_a_browsable_partial_result`, with a read
+  blocked at a gate).
+* **Queries** (global search, largest files, selection-local accounting)
+  run on one long-lived worker with a latest-wins mailbox per kind; a
+  superseded query stops at its next check and its answer is dropped. A
+  query that panics is caught on the worker and answered with a failure the
+  view shows ("could not be computed"); the worker keeps serving.
+* **Navigation never rescans** (`navigation_never_rescans` counts directory
+  opens). Listings are rebuilt only when (directory, sort, measure, filter,
+  name query, generation) changes; sorting uses precomputed keys, ties by
+  name bytes.
+* **Rescan reconciliation** (`tui::reconcile`). Navigation (the current
+  directory and the highlighted entry) is carried by path bytes. The
+  *selection* is carried by identity: before the new result is installed,
+  each selected entry is fingerprinted in the old result (kind, object
+  identity `(dev, ino, birth time)`, parent directory `(dev, ino)`), its
+  path is resolved in the new result (`tui::locate`: the trees and every
+  requested root matched to an entry, deepest first, then one binary search
+  per component), and the fingerprints are compared:
+
+  | Path in the new result | Fingerprint | Outcome | Reason shown |
+  |---|---|---|---|
+  | found | same kind, same object, same parent (where both known) | **kept** | |
+  | found | content changed in place (size, mtime) | **kept** (same object) | |
+  | found | different kind (file → symlink, file → dir …) | dropped | a different object is at this path now |
+  | found | different `(dev, ino)`, or same inode with another birth time (inode reuse) | dropped | a different object is at this path now |
+  | found | a non-directory whose parent directory identity changed | dropped | a different object is at this path now |
+  | found | either side without metadata, or birth time 0 | dropped | identity could not be established |
+  | not found, inside a fully read directory (or below a non-directory) | | dropped | path no longer exists |
+  | the requested root it lies under no longer exists | | dropped | path no longer exists |
+  | not found, below an unreadable / not-scanned / skipped directory | | dropped | not examined by the rescan (root or parent unavailable, or rescan interrupted) |
+  | its requested root is inaccessible, or the rescan was cancelled before the root was resolved or traversed | | dropped | not examined by the rescan (…) |
+  | outside every requested root of the new scan (narrower rescan) | | dropped | outside the rescanned scope |
+
+  *Requested scope versus materialized trees.* The new result has two kinds
+  of evidence: its trees (what was listed and whether each listing
+  completed) and its root records (each requested root with its status:
+  scanned, covered, duplicate, missing, inaccessible, not scanned). A
+  requested root without a tree still says where the rescan was asked to
+  look. Precedence for an entry that is not kept:
+
+  1. **Found** — by descending from any tree or any root record matched to
+     an entry (covered and duplicate roots, and aliases the scanner matched
+     by identity), then the identity check above.
+  2. **Deepest observation** — the deepest ancestor reached in a tree
+     decides: a complete listing that lacks the next component, or a
+     non-directory, means *path no longer exists*; an unreadable, not
+     scanned or skipped directory means *not examined*. A root recorded
+     missing that covers the entry wins only if it lies deeper than that
+     ancestor; if a listing saw that root exist, the observations conflict
+     and the entry stays *not examined*.
+  3. **Covering unavailable root** (no tree covers the entry) — missing:
+     *path no longer exists*; inaccessible or not resolved: *not examined*.
+  4. **The same request** — the roots the entry was reached through in the
+     old scan, requested again with byte-identical arguments (this covers a
+     request whose record now carries only its lexical path, such as
+     `/tmp/x` that used to resolve to `/private/tmp/x`): missing → *path no
+     longer exists*; inaccessible, not resolved, or now resolved somewhere
+     that does not contain the entry → *not examined*.
+  5. Otherwise **outside the rescanned scope**.
+
+  Containment is by whole path components on exact bytes (`/rs` is not
+  below `/r`; non-UTF-8 bytes are compared as they are); nothing is
+  case-folded or inferred from a lossy rendering. Where the evidence cannot
+  tell "gone" from "not looked at", the reason is *not examined*. None of
+  these outcomes keeps the selection.
+
+  The selection is **never transferred** to another path: a renamed entry
+  or another hard link of a selected file is not selected after the rescan.
+  The status line reports "Selection after rescan (N before): X kept · M
+  dropped: <reason> …" (path gone, outside the new scope, a different object
+  at the path, not examined by the rescan, identity not established) and `D` in the selection view lists every dropped
+  path with its reason until the next rescan. Directory identity
+  `(dev, ino)` is compared; directory birth times are compared when both
+  are known.
+
+## Measures
+
+| Measure | Meaning |
+|---|---|
+| Allocated (default) | `st_blocks × 512` per path, like `du`; a hard-linked file counts for every path |
+| Logical | apparent length (`st_size`) |
+| Unique | allocated with each allocation identity `(dev, ino, birth time)` counted once in the whole scan, owned by its first path in path order |
+
+The measure drives sizes, bars, percentages, size ordering and the minimum
+size filter. None of them is "reclaimable" space (see
+[accounting.md](accounting.md)).
+
+## Selection contract
+
+* A selection is a set of node ids of the current result, independent of the
+  cursor. It can be built from every list (explorer, largest files, search).
+* **Effective roots** are selected entries with no selected ancestor.
+  Selected descendants of a selected directory are marked `*` but counted
+  through the ancestor; unselected descendants show `+` ("included").
+* **Logical / allocated** totals sum the effective roots' subtree stats.
+  Nothing is counted twice through nesting. Allocated counts hard links per
+  path, like `du` and like the explorer.
+* **Unique within the selection** is computed for the selection itself, not
+  summed from scan-wide `unique` values: the query worker walks the effective
+  roots (skipping excluded, other-filesystem and already-visited subtrees),
+  adds `allocated` for directories and for entries without metadata, and for
+  other entries adds `allocated` once per allocation identity
+  `(dev, ino, birth time)` within the selection. This is the scan's own
+  attribution rule restricted to the selection, so selecting two hard links
+  of one file counts it once even though scan-wide `unique` may attribute it
+  elsewhere.
+* Sharing is reported separately for what the scan **observed** (other
+  paths of a selected file elsewhere in the scan: "also linked from outside
+  it"), what the kernel's link count **implies** ("has N more links not
+  observed by this scan", with "(perhaps in unread parts)" when the scan is
+  incomplete) and what is **uncertain** (link count changed during the scan,
+  more paths than links, no birth time). Entries without metadata are
+  counted as "without metadata (size unknown)". Semantics and the decision
+  table: [accounting.md](accounting.md#observed-inferred-and-uncertain-sharing).
+* None of these figures, nor the unique total, says what removing the
+  selection would free: APFS clones, snapshots and purgeable space are
+  invisible to a file walk.
+* On rescan the selection is carried only where the same path still names
+  the same object (see reconciliation).
+* Selecting never touches the filesystem; there is no delete, trash or
+  cleanup action.
+
+## Terminal safety and signals
+
+* **Ownership.** One `terminal::Session` exists while the explorer owns the
+  terminal. It is created on the UI thread (the *owner*), holds a duplicate
+  of the descriptor the explorer draws on, and records each terminal change
+  (raw mode, alternate screen, hidden cursor, bracketed paste) *before*
+  attempting it. `Session::restore` undoes exactly the recorded changes,
+  writing to its own descriptor: it takes no standard-stream lock and never
+  writes to a redirected standard error.
+* **Restoration lifecycle.** *Active* (changes pending) → *Restoring* (one
+  caller claimed restoration and is undoing them) → *Restored* or *Failed*.
+  Claiming is not completion: a concurrent caller — the emergency path on a
+  second signal included — waits for the claimant's outcome and never
+  reports success before the undo sequences are written; a repeated call
+  after completion emits nothing. The claim closes the session: an
+  initialisation step or a frame that has not started is refused, and one
+  already in flight finishes before the undo sequences are written, so
+  nothing the explorer writes lands after restoration. Waits for other
+  threads are bounded (1 s): an emergency exit is never held up
+  indefinitely by another thread.
+* **Who restores.** `TerminalGuard` (RAII) on return, on every error path,
+  while unwinding and after a partially completed initialisation; the panic
+  hook only for a panic **on the owner thread** (restore, then the previous
+  hook prints the message on the normal screen); `TuiSlot::emergency_restore`
+  before a forced exit on a second termination signal.
+* **Failure classes.**
+
+  | Failure | Terminal | Report |
+  |---|---|---|
+  | panic in a scanner worker or provider | untouched (the pool catches it; the entry becomes an error in the result) | message kept by the session, printed to stderr as `sweep: recovered internal error: …` after the terminal is restored |
+  | panic in the scan driver or the query worker | untouched; the generation fails / the query answers "could not be computed" | same as above |
+  | driver or query thread gone (channel disconnected) | untouched; explicit degraded state (below) | status line |
+  | panic on the UI thread | restored before the message is printed | panic message, exit 101 |
+  | terminal write / draw / input error | restored by the guard | `sweep: …`, exit 1 |
+  | initialisation fails part-way | the steps already taken are undone | `sweep: …`, exit 1 |
+  | first SIGINT / SIGTERM / SIGHUP | normal teardown | exit 130 |
+  | second signal (UI thread may be stuck) | `emergency_restore` from the `ctrlc` thread — waits (bounded) for a restoration or terminal operation in progress — then exit | exit 130 |
+  | second signal while a terminal write is blocked | after the bounded wait: attributes restored, no sequence written (it would queue behind the blocked write), *Failed* | exit 130; `reset` may be needed |
+  | writing the restore sequences fails | attributes still restored; *Failed*, not retried | `sweep: the terminal may not be fully restored …` after the explorer returns |
+  | SIGKILL, SIGSTOP | not recoverable | `reset` / `stty sane` |
+
+  Panic messages of other threads are never written into the interface and
+  are never silently discarded: up to 16 messages of at most 2 KiB are kept
+  (further ones are counted) and printed once the terminal is restored.
+* **Shutdown contract.** Every exit path of `tui::run` (quit, signal, error
+  return, UI-thread panic) drops the runtime first, then the input thread,
+  then the guard. `Runtime::shutdown` (idempotent, also run by `Drop`)
+  cancels and aborts the current scan generation and its follow-up work
+  (discovery, volume lookups), invalidates every query, stops the query
+  worker, releases the driver's channels and marks the runtime closed so
+  late events are ignored. It never joins a thread that may be blocked in a
+  kernel call: a cancelled read finishes on the engine's pool and its result
+  is discarded. The input thread polls with a 200 ms timeout and is joined.
+* **Degraded states.** A disconnected driver or query channel is reported
+  once (`Msg::Lost`) and the receiver is replaced, so the loop never spins:
+  without a result the phase becomes *Failed* ("the scanner stopped
+  unexpectedly"); with a result it stays browsable and `r`/`R` explain that
+  rescans are unavailable. Without the query worker, pending queries are
+  cleared, lists show the failure and new searches are refused with a
+  message.
+* Entering the explorer never queries the terminal (no cursor-position
+  request), so terminals that do not answer queries work.
+* In raw mode Ctrl+C is a key (handled by the phase table above). Signals
+  from other processes (SIGINT, SIGTERM, SIGHUP) go through the existing
+  `ctrlc` handler, which runs on its own thread (not in signal context): the
+  first ends the session cleanly with exit status 130; a second one restores
+  the terminal through the registered session and exits 130 immediately,
+  even if the UI thread is stuck. With standard error redirected
+  (`sweep explore ~ 2>errors.log`) the escape sequences still go to the
+  terminal and the log receives none (`tests/tui_pty.rs`). No other signal handler is installed (crossterm only
+  watches SIGWINCH for resizes).
+* Not recoverable: SIGKILL and SIGSTOP leave the terminal in raw mode on the
+  alternate screen; `reset` or `stty sane` repairs it. Restoration is best
+  effort: a write to the terminal can block in the kernel (flow control, a
+  stalled pseudoterminal) or fail; the outcome is then *Failed* and
+  reported, never claimed as restored. Ctrl+Z is not bound
+  (raw mode).
+* All names and paths pass through `report::safe`: control, bidi and format
+  characters and invalid UTF-8 are quoted and escaped, so distinct names stay
+  distinct and nothing in a name can drive the terminal. Truncation is
+  width-aware and never splits a wide character. Canonically equivalent
+  names (NFC `é` and NFD `e◌́`) are distinct entries that look alike; the
+  details panel shows their raw name bytes.
+
+## Performance
+
+Synthetic results built with `ScanBuilder` (`benches/tui.rs`), so the
+figures isolate the explorer from scanning.
+
+Apple M2 Max, macOS 26.7.3, rustc 1.100.1, release profile; criterion
+medians (`cargo bench --bench tui -- --warm-up-time 1 --measurement-time 3`).
+Trees: fan-out 10, depth 4 (11,111 directories) with 8 / 44 / 89 files per
+directory; every 50th file is a hard link. Wide: one directory with 100,000
+files.
+
+**UI thread** (must stay under one 16 ms frame):
+
+| Operation | 100k | 500k | 1M | wide 100k |
+|---|---:|---:|---:|---:|
+| Enter a directory and go back (listing build + sort) | 0.52 µs | 1.5 µs | 2.5 µs | 2.21 ms |
+| Cursor move + full 200×60 frame (`TestBackend`) | 0.29 ms | 0.54 ms | 0.54 ms | 0.55 ms |
+| Details panel focused: scroll down + up + full 200×60 frame | 0.31 ms | 0.51 ms | 0.52 ms | |
+| Select + unselect (synchronous totals) | 0.29 µs | 0.28 µs | 0.28 µs | |
+| Local filter keystroke (type + delete: 2 listing rebuilds) | | | | 4.29 ms |
+| Listing build, by size / name / modified / entries / type | | | | 2.21 / 0.78 / 2.25 / 0.74 / 5.37 ms |
+| Listing build, unique measure, by size | | | | 2.19 ms |
+
+**Query worker** (off the UI thread; time until the answer appears):
+
+| Query | 100k | 500k | 1M |
+|---|---:|---:|---:|
+| Global search, name substring | 0.96 ms | 3.98 ms | 7.65 ms |
+| Global search, path substring | 2.30 ms | 11.6 ms | 23.4 ms |
+| Largest files (≥ 45 MB) | 0.92 ms | 4.69 ms | 9.84 ms |
+| Selection accounting, whole scan selected (link groups come with the result) | 3.02 ms | 20.9 ms | 46.1 ms |
+
+**Rescan** (once per installed result, on the UI thread): carrying a
+selection to a new result, every entry kept (the costliest outcome: each
+path resolved and its fingerprint compared).
+
+| Selected entries | 100k-entry result | 500k | 1M |
+|---|---:|---:|---:|
+| 10,000: capture + reconcile / path-only lookup | 2.82 / 2.80 ms | 3.92 / 3.88 ms | 4.94 / 4.92 ms |
+| ~100,000: capture + reconcile / path-only lookup | 27.0 / 26.3 ms | 31.5 / 31.1 ms | 38.4 / 36.8 ms |
+
+Identity checks add under 5% to the path resolution the explorer already
+did. Selecting 100,000 individual entries and rescanning costs one frame
+of 27–38 ms; selections are usually a handful of directories.
+
+**Memory.** The result itself is 10 / 47 / 93 MiB for 100k / 500k / 1M
+entries (`ScanResult::memory_usage`, including link groups: 40 bytes per
+identity seen under several paths or with `nlink > 1`; 2% of the files
+here). The explorer adds one `NodeId` (4 bytes)
+per listed row (390 KiB for the 100k-entry directory), per search or
+largest-files match, and per selected entry, plus a cursor per visited
+directory; selection-local accounting keeps a transient hash map of the
+selection's identities that have a link group.
+
+**Idle.** Release binary in a 160×50 pseudoterminal on a 2,000-entry
+fixture, 10 s without input after the scan: 0.000 s CPU (`ps` resolution
+10 ms) and 0 bytes written to the terminal. Without a running scan the event
+loop blocks in `select!` with no timer.
+
+**Cancellation.** A cancelled generation returns its partial result as soon
+as the scanner's coordinator stops (it does not wait for reads blocked in the
+kernel; see the cancellation figures in [performance.md](performance.md)).
+`cancellation_mid_scan_leaves_a_browsable_partial_result` cancels with a read
+blocked at a gate and browses the result.
+
+Every interactive path stays more than 2.5× under the 16 ms frame budget at
+1M entries. The slowest per-key UI-thread operation is building a
+100,000-row listing sorted by type (5.4 ms): every key ties, so the order
+falls back to name-byte comparisons. The once-per-rescan selection carry
+exceeds a frame only when tens of thousands of entries are selected
+individually.
+
+Interactive operations (navigation, cursor move with a full 200×60 frame,
+local filter keystrokes, selection toggles) run on the UI thread; whole-scan
+queries run on the query worker, so their time is the delay before results
+appear while the interface keeps responding.
+
+When idle (no scan running, no input) the event loop blocks in `select!`
+without a timer; the 250 ms tick runs only while a scan is in progress.
+
+## Known limitations
+
+* Search results are not capped: a query matching most of a 1M-entry scan
+  keeps one `NodeId` (4 bytes) per match; only visible rows are rendered.
+* The listing of a directory is rebuilt (and re-sorted) when the sort,
+  measure or filter changes; it is not cached per combination.
+* Unique figures depend on the scan's first-sighting attribution
+  ([accounting.md](accounting.md)); the selection-local figure does not.
+* The terminal must support the alternate screen and bracketed paste (all
+  common macOS terminals do). Mouse input is not used.
+* A result is a snapshot: entries changed after the scan are not reflected
+  until `r`. A selection is not revalidated against the filesystem between
+  scans.
+* Reconciliation compares object identity, not content: a file modified in
+  place stays selected. On a filesystem without birth times, sameness cannot
+  be established and every selected non-directory is dropped on rescan.
+* Sharing figures reflect the link counts the kernel reported during the
+  scan; links created or removed afterwards are not seen. A query or scan
+  thread blocked in a kernel call cannot be interrupted: shutdown abandons
+  it (the process exit reclaims it).
+* A panic message from a background thread is kept until the session ends;
+  more than 16 are counted, not kept.
+* The bare-`sweep` pseudoterminal test reads system default targets and is
+  `#[ignore]`d; the decision itself is unit-tested.

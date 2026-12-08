@@ -71,6 +71,76 @@ to `unique_bytes` and show `duplicate_link` in `sweep files`.
   counts mean different things per filesystem and metadata backend (APFS
   `st_nlink` is 2 + entries; `ATTR_DIR_LINKCOUNT` is 1) and are not used.
 
+## Selection accounting (explorer)
+
+The explorer's selection ([tui.md](tui.md#selection-contract)) reports:
+
+* **logical / allocated** — sums over the *effective roots* (selected entries
+  with no selected ancestor), so nesting never counts anything twice.
+  Allocated counts each hard link per path, like `du`.
+* **unique within the selection** — the attribution rule above applied to the
+  selection alone: each allocation identity `(dev, ino, birth time)` inside
+  the selected subtrees is counted once; directories add their own
+  allocation. It is computed by walking the selection, never by summing
+  scan-wide `unique_bytes` (which depend on where the identity's first path
+  lies in the whole scan).
+
+### One allocation identity, compact link groups (Rust, 2a)
+
+`storage` defines the allocation identity once (`AllocId`: device, inode,
+birth time of a non-directory with metadata; directories, policy-skipped
+entries and entries without metadata have none). `ScanBuilder::finish`
+already sorts every identity for `unique_bytes`; the same pass records a
+`LinkGroup { paths, nlink_min, nlink_max }` for each identity that was seen
+under more than one path **or** reported a link count above 1. Files seen
+once with `nlink == 1` (the vast majority) cost nothing; the groups are a
+sorted vector searched by binary search.
+
+The explorer's former hard-link index kept only entries whose *observed*
+`nlink` was above 1. A file seen first with `nlink == 1` and then, after a
+link was created mid-scan, under a second path with `nlink == 2` was split:
+the first path was missing from the index, so the second looked shared with
+something outside the scan and the selection reported no sharing inside it
+(reproduced on the reviewed revision: `shared_in_scan = 0`,
+`outside_scan = 1`). Link groups are built from identities, not link counts,
+so every observed path is in its group regardless of `nlink`.
+
+### Observed, inferred and uncertain sharing
+
+For each identity in the selection that has a link group, with `k` paths
+inside the selection and `paths` in the whole scan:
+
+| Condition | Reported as | Kind of statement |
+|---|---|---|
+| birth time 0 (the filesystem reported none) | *sharing uncertain* only | inode reuse cannot be told apart, so nothing else is claimed |
+| `paths > k` | *also linked from outside it* | **observed**: the scan saw the other paths |
+| `nlink_min ≠ nlink_max`, or `nlink_max < paths` | *sharing uncertain* | the link count changed during the scan, or more paths than links (a link removed or renamed while scanning) |
+| else `nlink_max > paths` | *has N more links not observed by this scan* | **inferred** from the kernel's consistently reported link count |
+
+The observed figure is independent of the last two rows: an identity can be
+both observed-shared and uncertain (a link created mid-scan whose other path
+is outside the selection). The uncertain and inferred rows exclude each other.
+
+* "Not observed by this scan" does not say *where* the other links are: outside
+  the requested roots, in an unreadable or not-scanned directory, or in a
+  policy-skipped subtree. When the scan is incomplete or interrupted the
+  explorer adds "(perhaps in unread parts)".
+* Entries without metadata have no identity: they are counted as *without
+  metadata (size unknown)* and the figures that include them are lower bounds.
+* Identities without a link group (seen once, `nlink == 1`) are unshared as
+  far as the scan can tell.
+
+None of these figures is "what removing the selection would free", and
+**unique allocation is never called reclaimable**: the hard-link figures
+bound only what the scan observed or the kernel reported at the time, links
+can be created or removed after the scan, and APFS clones, snapshots and
+purgeable space (below) are invisible to a file walk.
+
+Tests: `tui::query::tests::*` (both links at `nlink` 2; `nlink` 1 then 2 in
+both orders; a link removed during the scan; external links; inconsistent
+counts; no metadata; inode reuse with a different birth time; birth time 0;
+a whole-scan selection) and `storage::tests::link_groups_record_every_path_of_a_possibly_shared_identity`.
+
 ## Concurrent change
 
 A scan is not a snapshot. **(Rust)** guarantees while the tree changes:
