@@ -80,7 +80,11 @@ merge or delete it from here.
     it is attempted and undone exactly once by `Session::restore` (guard,
     owner-thread panic hook or `TuiSlot::emergency_restore`), on the
     session's own descriptor, never via stdout/stderr locks or a redirected
-    stderr. A panic on any other thread must not touch the terminal or print
+    stderr. Claiming restoration is not completing it: other callers wait
+    for the outcome and never report success early; a claim refuses further
+    terminal operations (init steps, frames) and waits for one in flight;
+    every wait for another thread is bounded, and an incomplete restoration
+    is reported as failed, never as done. A panic on any other thread must not touch the terminal or print
     into the interface; background threads catch their panics and report
     them as errors, and the session keeps their messages for after
     restoration. Every exit path drops the runtime (`Runtime::shutdown`:
@@ -90,7 +94,10 @@ merge or delete it from here.
 16. **Selections and sharing follow identity.** A selection survives a rescan
     only where the same path still names the same object (kind, allocation
     identity, parent); it is never transferred to a renamed entry or another
-    hard link, and every dropped entry has a stated reason. Sharing figures
+    hard link, and every dropped entry has a stated reason derived from both
+    the requested roots (with their status) and the materialized trees;
+    uncertainty is reported as uncertainty ("not examined"), never as
+    "missing" or "outside the scope". Sharing figures
     come from `storage::LinkGroup` (one allocation-identity definition, never
     an `nlink > 1` filter) and keep observed, inferred and uncertain sharing
     apart.

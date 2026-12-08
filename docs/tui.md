@@ -222,8 +222,9 @@ tick (250 ms, only while a scan runs) ────────┘
   *selection* is carried by identity: before the new result is installed,
   each selected entry is fingerprinted in the old result (kind, object
   identity `(dev, ino, birth time)`, parent directory `(dev, ino)`), its
-  path is resolved in the new result (`tui::locate`: longest tree prefix,
-  then one binary search per component), and the fingerprints are compared:
+  path is resolved in the new result (`tui::locate`: the trees and every
+  requested root matched to an entry, deepest first, then one binary search
+  per component), and the fingerprints are compared:
 
   | Path in the new result | Fingerprint | Outcome | Reason shown |
   |---|---|---|---|
@@ -233,14 +234,50 @@ tick (250 ms, only while a scan runs) ────────┘
   | found | different `(dev, ino)`, or same inode with another birth time (inode reuse) | dropped | a different object is at this path now |
   | found | a non-directory whose parent directory identity changed | dropped | a different object is at this path now |
   | found | either side without metadata, or birth time 0 | dropped | identity could not be established |
-  | not found, inside a fully read directory | | dropped | path no longer exists |
-  | not found, below an unreadable / not-scanned / skipped directory | | dropped | not examined by the rescan |
-  | outside every tree of the new result (narrower rescan) | | dropped | outside the rescanned scope |
+  | not found, inside a fully read directory (or below a non-directory) | | dropped | path no longer exists |
+  | the requested root it lies under no longer exists | | dropped | path no longer exists |
+  | not found, below an unreadable / not-scanned / skipped directory | | dropped | not examined by the rescan (root or parent unavailable, or rescan interrupted) |
+  | its requested root is inaccessible, or the rescan was cancelled before the root was resolved or traversed | | dropped | not examined by the rescan (…) |
+  | outside every requested root of the new scan (narrower rescan) | | dropped | outside the rescanned scope |
+
+  *Requested scope versus materialized trees.* The new result has two kinds
+  of evidence: its trees (what was listed and whether each listing
+  completed) and its root records (each requested root with its status:
+  scanned, covered, duplicate, missing, inaccessible, not scanned). A
+  requested root without a tree still says where the rescan was asked to
+  look. Precedence for an entry that is not kept:
+
+  1. **Found** — by descending from any tree or any root record matched to
+     an entry (covered and duplicate roots, and aliases the scanner matched
+     by identity), then the identity check above.
+  2. **Deepest observation** — the deepest ancestor reached in a tree
+     decides: a complete listing that lacks the next component, or a
+     non-directory, means *path no longer exists*; an unreadable, not
+     scanned or skipped directory means *not examined*. A root recorded
+     missing that covers the entry wins only if it lies deeper than that
+     ancestor; if a listing saw that root exist, the observations conflict
+     and the entry stays *not examined*.
+  3. **Covering unavailable root** (no tree covers the entry) — missing:
+     *path no longer exists*; inaccessible or not resolved: *not examined*.
+  4. **The same request** — the roots the entry was reached through in the
+     old scan, requested again with byte-identical arguments (this covers a
+     request whose record now carries only its lexical path, such as
+     `/tmp/x` that used to resolve to `/private/tmp/x`): missing → *path no
+     longer exists*; inaccessible, not resolved, or now resolved somewhere
+     that does not contain the entry → *not examined*.
+  5. Otherwise **outside the rescanned scope**.
+
+  Containment is by whole path components on exact bytes (`/rs` is not
+  below `/r`; non-UTF-8 bytes are compared as they are); nothing is
+  case-folded or inferred from a lossy rendering. Where the evidence cannot
+  tell "gone" from "not looked at", the reason is *not examined*. None of
+  these outcomes keeps the selection.
 
   The selection is **never transferred** to another path: a renamed entry
   or another hard link of a selected file is not selected after the rescan.
   The status line reports "Selection after rescan (N before): X kept · M
-  dropped: <reason> …" and `D` in the selection view lists every dropped
+  dropped: <reason> …" (path gone, outside the new scope, a different object
+  at the path, not examined by the rescan, identity not established) and `D` in the selection view lists every dropped
   path with its reason until the next rescan. Directory identity
   `(dev, ino)` is compared; directory birth times are compared when both
   are known.
@@ -298,10 +335,20 @@ size filter. None of them is "reclaimable" space (see
   terminal. It is created on the UI thread (the *owner*), holds a duplicate
   of the descriptor the explorer draws on, and records each terminal change
   (raw mode, alternate screen, hidden cursor, bracketed paste) *before*
-  attempting it. `Session::restore` swaps that record out atomically and
-  undoes exactly the recorded changes, writing to its own descriptor: it
-  takes no standard-stream lock, never writes to a redirected standard
-  error, and a second call (from any path) emits nothing.
+  attempting it. `Session::restore` undoes exactly the recorded changes,
+  writing to its own descriptor: it takes no standard-stream lock and never
+  writes to a redirected standard error.
+* **Restoration lifecycle.** *Active* (changes pending) → *Restoring* (one
+  caller claimed restoration and is undoing them) → *Restored* or *Failed*.
+  Claiming is not completion: a concurrent caller — the emergency path on a
+  second signal included — waits for the claimant's outcome and never
+  reports success before the undo sequences are written; a repeated call
+  after completion emits nothing. The claim closes the session: an
+  initialisation step or a frame that has not started is refused, and one
+  already in flight finishes before the undo sequences are written, so
+  nothing the explorer writes lands after restoration. Waits for other
+  threads are bounded (1 s): an emergency exit is never held up
+  indefinitely by another thread.
 * **Who restores.** `TerminalGuard` (RAII) on return, on every error path,
   while unwinding and after a partially completed initialisation; the panic
   hook only for a panic **on the owner thread** (restore, then the previous
@@ -318,7 +365,9 @@ size filter. None of them is "reclaimable" space (see
   | terminal write / draw / input error | restored by the guard | `sweep: …`, exit 1 |
   | initialisation fails part-way | the steps already taken are undone | `sweep: …`, exit 1 |
   | first SIGINT / SIGTERM / SIGHUP | normal teardown | exit 130 |
-  | second signal (UI thread may be stuck) | `emergency_restore` from the `ctrlc` thread, then exit | exit 130 |
+  | second signal (UI thread may be stuck) | `emergency_restore` from the `ctrlc` thread — waits (bounded) for a restoration or terminal operation in progress — then exit | exit 130 |
+  | second signal while a terminal write is blocked | after the bounded wait: attributes restored, no sequence written (it would queue behind the blocked write), *Failed* | exit 130; `reset` may be needed |
+  | writing the restore sequences fails | attributes still restored; *Failed*, not retried | `sweep: the terminal may not be fully restored …` after the explorer returns |
   | SIGKILL, SIGSTOP | not recoverable | `reset` / `stty sane` |
 
   Panic messages of other threads are never written into the interface and
@@ -352,7 +401,10 @@ size filter. None of them is "reclaimable" space (see
   terminal and the log receives none (`tests/tui_pty.rs`). No other signal handler is installed (crossterm only
   watches SIGWINCH for resizes).
 * Not recoverable: SIGKILL and SIGSTOP leave the terminal in raw mode on the
-  alternate screen; `reset` or `stty sane` repairs it. Ctrl+Z is not bound
+  alternate screen; `reset` or `stty sane` repairs it. Restoration is best
+  effort: a write to the terminal can block in the kernel (flow control, a
+  stalled pseudoterminal) or fail; the outcome is then *Failed* and
+  reported, never claimed as restored. Ctrl+Z is not bound
   (raw mode).
 * All names and paths pass through `report::safe`: control, bidi and format
   characters and invalid UTF-8 are quoted and escaped, so distinct names stay

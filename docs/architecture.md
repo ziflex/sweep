@@ -294,14 +294,45 @@ the same bounded workers. Rendering reads precomputed rows only. Details:
 
 * Exactly one thread owns the terminal: the UI thread that created the
   `terminal::Session`. The session holds a duplicate of the drawing
-  terminal's descriptor and an atomic record of the changes applied (raw
-  mode, alternate screen, hidden cursor, bracketed paste), each marked
-  *before* it is attempted so a failure part-way is undone too.
-* `Session::restore` swaps the record to zero and writes only the undo
-  sequences for what was set, to its own descriptor (never to standard
-  error, no standard-stream lock). Normal teardown (`TerminalGuard`, RAII),
-  the owner-thread panic hook and the emergency path all call it; whichever
-  runs first does the work and the others are no-ops.
+  terminal's descriptor and a record of the changes applied (raw mode,
+  alternate screen, hidden cursor, bracketed paste), each recorded *before*
+  it is attempted so a failure part-way is undone too.
+* **Restoration lifecycle.** The record lives in one small mutex (never held
+  across I/O) with a condvar, together with a phase:
+  `Active` (changes pending restoration) → `Restoring` (claimed, in
+  progress) → `Restored` | `Failed` (could not complete; not retried, since a
+  retry could emit a sequence twice). The first `Session::restore` call
+  *claims* restoration and performs it, writing only the undo sequences for
+  what was recorded to its own descriptor (never to standard error, no
+  standard-stream lock). **Claiming is not completion:** every other caller —
+  normal teardown, the owner-thread panic hook, the emergency path — waits
+  for the claimant's outcome, and a caller whose wait ends first reports
+  `TimedOut`, never success. Later calls get the outcome at once and emit
+  nothing.
+* **Terminal operations and the claim.** Every terminal operation of the
+  owner — each initialisation step of `TerminalGuard::enter` (raw mode,
+  alternate screen, hide cursor, bracketed paste, clear) and every frame
+  (`Session::output` around `Terminal::draw`, and the final flush) — runs
+  inside a bracket that is refused once restoration was claimed and that
+  marks the operation as in flight. The claimant first waits for an
+  operation already in flight on another thread, so no initialisation step
+  or frame (including ratatui's own cursor hiding) can land after the undo
+  sequences; it never waits for its own thread (the panic hook firing inside
+  an operation). A step refused after a claim makes `enter` fail with
+  `Interrupted`; nothing more is applied. The session is registered in the
+  `TuiSlot` before its first change; an emergency restoration closes the
+  slot, so a session that has not registered yet can no longer register and
+  change the terminal while the process exits.
+* **Bounded waits, best effort.** Waits for other threads end after
+  `RESTORE_WAIT` (1 s). If an operation is still in flight at that point
+  (its write is blocked), the claimant writes no sequence (it would queue
+  behind the blocked one and make the forced exit unbounded), still restores
+  the terminal attributes (`TCSANOW` does not wait for output) and ends
+  `Failed`. The restoring thread's own write can still block in the kernel
+  (flow control, a stalled pseudoterminal): restoration is best effort, not
+  unconditional. A failed or timed-out restoration is recorded as a session
+  diagnostic and printed after the explorer returns ("the terminal may not
+  be fully restored …; run `reset`").
 * The process-wide panic hook is installed by the guard and chained to the
   previous hook. It restores **only** for a panic on the owner thread. A
   panic on another thread while a session is active is recoverable by
@@ -312,8 +343,9 @@ the same bounded workers. Rendering reads precomputed rows only. Details:
   previous hook is reinstated.
 * `TuiSlot` (created by `main`, shared with the `ctrlc` handler) holds the
   active session; a second termination signal calls `emergency_restore`
-  and exits 130. `ctrlc` runs its handler on a dedicated thread, so this is
-  ordinary Rust code, not signal-handler code.
+  (which returns only once restoration completed or failed, or after the
+  bounded wait) and exits 130. `ctrlc` runs its handler on a dedicated
+  thread, so this is ordinary Rust code, not signal-handler code.
 
 #### Runtime shutdown contract
 
@@ -343,6 +375,22 @@ Selections are node ids of one result. Across a rescan they are carried by
 `(dev, ino, birth time)` and, for non-directories, the parent directory's
 traversal identity (namespace entry). Rename following and transfer to
 another hard link are excluded by design; every dropped entry has a reason.
+
+The reason distinguishes the *requested scope* (`ScanResult::roots`: every
+requested root with its resolution status) from the *materialized trees*
+(what was listed, and whether each listing completed). A requested root that
+is missing, inaccessible or was never resolved has no tree, so trees alone
+cannot tell "gone" or "not examined" from "outside the scope". Precedence:
+found through a tree or a root record matched to an entry (covered and
+duplicate roots, aliases resolved by the scanner's identity match) → the
+deepest observation (a complete listing or non-directory ancestor: missing;
+an unread ancestor: not examined; a root recorded missing only if it lies
+deeper than the deepest listed ancestor — a listing that saw it exist
+contradicts it, which stays *not examined*) → a covering inaccessible /
+unresolved root (not examined) → the requests the entry was reached through
+in the old scan, repeated byte for byte (missing; otherwise not examined) →
+outside the scope. Containment is by path components on exact bytes; nothing
+is folded or inferred from lossy forms. Details: tui.md.
 
 ## Storage model
 
@@ -497,8 +545,10 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 | P1: the panic hook restored the terminal on *any* thread's panic, including recoverable scanner panics, then the explorer kept running in a cooked terminal | session ownership: only owner-thread panics restore; other threads' messages are recorded and printed after restoration | `tui_pty`: `recoverable_provider_panic_keeps_the_interface_and_reports_afterwards`, `panic_on_the_terminal_thread_restores_before_reporting`, `repeated_sessions_restore_each_time_and_the_panic_hook`; `tui`: `a_recoverable_provider_panic_leaves_a_browsable_result` |
 | P2: selection sharing used an index of entries with observed `nlink > 1`; a link created mid-scan was split | storage link groups from allocation identity; observed / inferred / uncertain figures | `tui::query::tests::*`, `link_groups_record_every_path_of_a_possibly_shared_identity` |
 | P2: selection carried across rescans by path bytes only (moved to a replacement object) | `tui::reconcile` identity check, reasons, `D` list | `unchanged_and_modified_in_place_entries_stay_selected`, `replaced_objects_lose_their_selection`, `unverifiable_identity_is_not_preserved`, `renames_and_other_hard_links_are_never_followed`, `non_utf8_paths_are_carried_by_bytes`, `partial_and_narrower_rescans_explain_what_was_dropped`, `tui::reconcile::tests::*` |
-| P2: emergency restore wrote to stderr only when stderr was a terminal | session-owned terminal descriptor | `redirected_stderr_quit_and_signals_restore_the_terminal`, `terminal_initialization_failure_undoes_what_was_done`, `rendering_failure_restores_and_reports`, `concurrent_and_emergency_restores_emit_once` |
+| P2: emergency restore wrote to stderr only when stderr was a terminal | session-owned terminal descriptor | `redirected_stderr_quit_and_signals_restore_the_terminal`, `terminal_initialization_failure_undoes_what_was_done`, `rendering_failure_restores_and_reports`, `concurrent_restores_all_wait_for_completion` |
 | P2: dropping the runtime cancelled nothing; a disconnected channel made the loop spin | shutdown contract, `Msg::Lost`, degraded states | `dropping_the_runtime_during_{discovery,a_blocked_scan,follow_up_work,a_query}_*`, `shutdown_is_idempotent_and_late_messages_are_ignored`, `repeated_runtimes_leave_no_threads_behind`, `a_stopped_driver_*`, `a_stopped_query_thread_*`, `a_failing_query_is_shown_and_the_next_one_works` |
+| P2 (re-review): `restore` cleared the record before undoing it, so a second signal during a normal restoration exited with the terminal still raw; an initialisation step in flight could land after an emergency restoration | restoration lifecycle (claim ≠ completion), refused/awaited terminal operations, bounded waits, closed slot | `tui::terminal::tests::*`; `tui_pty`: `claimed_restoration_is_not_completion`, `emergency_wait_is_bounded_and_never_reports_success_early`, `concurrent_restores_all_wait_for_completion`, `forced_exit_waits_for_a_restoration_in_progress`, `forced_exit_during_initialization_waits_for_the_step_in_flight`, `forced_exit_with_a_stuck_step_restores_attributes_and_reports_failure`, `panic_while_initializing_restores_without_waiting_for_itself` |
+| P3 (re-review): entries under a missing, inaccessible or unresolved requested root were reported "outside the rescanned scope" | reconciliation reads root records and their status with listing precedence | `tui::reconcile::tests::{unavailable_requested_roots_explain_their_entries, partial_resolution_and_narrower_scopes, listings_outrank_root_records, covered_and_duplicate_roots_are_entry_points, requests_map_aliased_roots, containment_respects_component_boundaries, non_utf8_roots_are_matched_by_bytes}`; `tui`: `a_removed_root_is_missing_not_outside_the_scope`, `an_inaccessible_root_is_not_examined`, `cancelling_a_rescan_before_a_root_is_resolved_leaves_it_not_examined`, `a_root_cancelled_mid_traversal_keeps_what_was_listed`, `dropped_entries_under_an_unavailable_root_are_listed_with_the_right_reason` |
 | P3: details could not scroll | wrapped, scrollable details with focus (`I`) | `details_scroll_to_the_last_field_in_a_small_terminal`, `details_panel_focus_scrolls_instead_of_moving`, `details_scroll_survives_resizing_between_modal_and_panel`, `details_list_every_error`, `skipped_entries_are_not_shown_as_measured` |
 
 ## Known limitations
@@ -523,7 +573,9 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
   if the birth times also match; documented in accounting.md.
 * In-memory tree: see the bytes-per-entry figures in performance.md.
 * Explorer: a thread blocked in a kernel call is abandoned, not joined, at
-  shutdown; SIGKILL and SIGSTOP leave the terminal in raw mode; selections
+  shutdown; SIGKILL and SIGSTOP leave the terminal in raw mode; terminal
+  restoration is best effort (a blocked terminal write ends it `Failed`
+  after a bounded wait, attributes restored, sequences not written); selections
   are not revalidated between scans and are dropped on filesystems without
   birth times (tui.md, *Known limitations*).
 * `--follow-symlinks` is deferred (usage error).
