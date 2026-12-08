@@ -437,10 +437,7 @@ fn rescan_reconciles_selection_and_position_by_path() {
         .collect();
     assert_eq!(selected, vec!["/r/apps/big.bin".to_string()]);
     let msg = t.app().message.clone().unwrap_or_default();
-    assert!(
-        msg.contains("1 kept · 1 dropped: path gone"),
-        "{msg}"
-    );
+    assert!(msg.contains("1 kept · 1 dropped: path gone"), "{msg}");
     assert_eq!(t.app().explorer.dir, Some(node(&t, "/r/apps")));
     assert_eq!(highlighted_path(&t), here);
 }
@@ -832,4 +829,590 @@ fn a_session_changes_nothing_on_disk() {
     let mut after = Vec::new();
     snapshot(&root, &mut after);
     assert_eq!(before, after);
+}
+
+// ------------------------------------------------ lifecycle and shutdown
+
+/// Waits until a thread-exit receiver disconnects (the thread ended).
+fn ended(exited: &crossbeam_channel::Receiver<()>) -> bool {
+    matches!(
+        exited.recv_timeout(WAIT),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    )
+}
+
+fn exits(t: &Harness) -> [crossbeam_channel::Receiver<()>; 2] {
+    [t.rt.driver_exited().clone(), t.rt.queries_exited().clone()]
+}
+
+#[test]
+fn dropping_the_runtime_during_discovery_cancels_it() {
+    let fs = fixture();
+    let (entered_tx, entered) = crossbeam_channel::bounded::<()>(16);
+    let (release, release_rx) = crossbeam_channel::bounded::<()>(0);
+    let mut e = env();
+    // Discovery blocks inside an environment lookup (like a hung probe).
+    e.getenv = Arc::new(move |_: &str| {
+        let _ = entered_tx.try_send(());
+        let _ = release_rx.recv();
+        None
+    });
+    let mut cfg = config(&[]);
+    cfg.request.scope = Scope::Defaults;
+    let t = Harness::new(Engine::new(fs.clone(), 2), cfg, e, 100, 30);
+    entered.recv_timeout(WAIT).expect("discovery started");
+    let [driver, queries] = exits(&t);
+    drop(t);
+    assert!(ended(&driver), "the driver ends while discovery is blocked");
+    assert!(ended(&queries));
+    drop(release);
+}
+
+#[test]
+fn dropping_the_runtime_during_a_blocked_scan_cancels_it() {
+    let fs = fixture();
+    let mut gate = fs.gate("/r/cache");
+    let t = harness(&fs, &["/r"], 100, 30);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    let [driver, queries] = exits(&t);
+    drop(t);
+    // The read stays blocked in the provider; nothing waits for it.
+    assert!(ended(&driver));
+    assert!(ended(&queries));
+    gate.release();
+}
+
+#[test]
+fn dropping_the_runtime_during_follow_up_work_aborts_it() {
+    // After finalization the driver looks volumes up; that may block on a
+    // hung mount. Dropping the runtime aborts the wait.
+    let fs = fixture();
+    let (entered_tx, entered) = crossbeam_channel::bounded::<()>(16);
+    let (release, release_rx) = crossbeam_channel::bounded::<()>(0);
+    let mut e = env();
+    let inner = e.volume_of.clone();
+    e.volume_of = Arc::new(move |p: &Path| {
+        let _ = entered_tx.try_send(());
+        let _ = release_rx.recv();
+        inner(p)
+    });
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), config(&["/r"]), e, 100, 30);
+    entered.recv_timeout(WAIT).expect("volume lookup started");
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    let [driver, _] = exits(&t);
+    drop(t);
+    assert!(ended(&driver));
+    drop(release);
+}
+
+#[test]
+fn dropping_the_runtime_during_a_query_cancels_it() {
+    let fs = fixture();
+    let (entered_tx, entered) = crossbeam_channel::bounded::<()>(16);
+    let exec: sweep::tui::query::Exec = Arc::new(move |_q, cancelled| {
+        let _ = entered_tx.try_send(());
+        // A long query: it only stops when cancelled.
+        while !cancelled() {
+            std::thread::yield_now();
+        }
+        None
+    });
+    let queries = sweep::tui::query::QueryWorker::spawn_with(exec).unwrap();
+    let rt = sweep::tui::Runtime::with_queries(
+        Engine::new(fs.clone(), 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        queries,
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 100, 30);
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    t.key(KeyCode::Char('3')); // largest files: a query
+    entered.recv_timeout(WAIT).expect("query running");
+    let [_, queries] = exits(&t);
+    drop(t);
+    assert!(ended(&queries));
+}
+
+#[test]
+fn shutdown_is_idempotent_and_late_messages_are_ignored() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let before = t.app().view;
+    t.rt.shutdown();
+    t.rt.shutdown();
+    assert!(t.rt.closed());
+    t.key(KeyCode::Char('q'));
+    t.key(KeyCode::Tab);
+    t.send(Msg::Signal);
+    assert_eq!(t.app().exit, None, "no state change after shutdown");
+    assert_eq!(t.app().view, before);
+    let [driver, queries] = exits(&t);
+    assert!(ended(&driver));
+    assert!(ended(&queries));
+}
+
+#[test]
+fn repeated_runtimes_leave_no_threads_behind() {
+    let fs = fixture();
+    let mut all = Vec::new();
+    for i in 0..50 {
+        let mut gate = (i % 2 == 0).then(|| fs.gate("/r/apps"));
+        let t = harness(&fs, &["/r"], 100, 30);
+        all.extend(exits(&t));
+        drop(t);
+        if let Some(g) = gate.as_mut() {
+            g.release();
+        }
+    }
+    for e in &all {
+        assert!(ended(e));
+    }
+}
+
+#[test]
+fn a_stopped_driver_is_reported_once_and_never_spins() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.rt.stop_driver_for_test();
+    assert!(t.pump_until(WAIT, |a| a.scanner_lost));
+    let no_input = crossbeam_channel::never();
+    let signals = crossbeam_channel::never();
+    for _ in 0..3 {
+        assert!(
+            matches!(
+                t.rt.next(&no_input, &signals, Some(Duration::ZERO)),
+                sweep::tui::Next::Timeout
+            ),
+            "a disconnected channel must not be selected again"
+        );
+    }
+    assert_eq!(t.app().phase, Phase::Browsing, "the result stays browsable");
+    t.key(KeyCode::Char('r'));
+    assert!(
+        t.app()
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unavailable")
+    );
+    assert!(!t.app().phase.scanning(), "no scan is pending forever");
+}
+
+#[test]
+fn a_stopped_driver_before_any_result_is_a_failed_session() {
+    let fs = fixture();
+    let mut gate = fs.gate("/r/cache");
+    let mut t = harness(&fs, &["/r"], 100, 30);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    // The thread can only end after its generation: cancel it first.
+    ctrl(&mut t, 'c');
+    t.rt.stop_driver_for_test();
+    gate.release();
+    assert!(t.pump_until(WAIT, |a| a.scanner_lost || a.data.is_some()));
+    // Either the partial result arrived first (browsing, degraded) or the
+    // driver was lost before it: never a pending scan.
+    assert!(t.pump_until(WAIT, |a| a.scanner_lost));
+    assert!(!t.app().phase.scanning());
+}
+
+#[test]
+fn a_stopped_query_thread_fails_pending_queries_and_never_spins() {
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    t.rt.stop_queries_for_test();
+    assert!(t.pump_until(WAIT, |a| a.queries_lost));
+    t.key(KeyCode::Char('3'));
+    assert!(
+        t.app().files.list.pending.is_none(),
+        "never pending forever"
+    );
+    let screen = t.render();
+    assert!(screen.contains("stopped unexpectedly"), "{screen}");
+    let no_input = crossbeam_channel::never();
+    let signals = crossbeam_channel::never();
+    assert!(matches!(
+        t.rt.next(&no_input, &signals, Some(Duration::ZERO)),
+        sweep::tui::Next::Timeout
+    ));
+}
+
+#[test]
+fn a_failing_query_is_shown_and_the_next_one_works() {
+    let fs = fixture();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let f = first.clone();
+    let exec: sweep::tui::query::Exec = Arc::new(move |q, cancelled| {
+        if f.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("injected query failure");
+        }
+        sweep::tui::query::execute(q, cancelled)
+    });
+    let rt = sweep::tui::Runtime::with_queries(
+        Engine::new(fs.clone(), 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        sweep::tui::query::QueryWorker::spawn_with(exec).unwrap(),
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 100, 30);
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    t.key(KeyCode::Char('3'));
+    assert!(t.pump_until(WAIT, |a| a.files.list.error.is_some()));
+    assert!(t.render().contains("query failed: injected query failure"));
+    t.key(KeyCode::Char('s')); // another query
+    assert!(t.pump_until(WAIT, |a| a.files.list.rows.is_some()));
+    assert!(t.app().files.list.error.is_none());
+}
+
+#[test]
+fn a_recoverable_provider_panic_leaves_a_browsable_result() {
+    let fs = fixture();
+    fs.panic_on_open("/r/cache");
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let r = res(&t);
+    let cache = r.node(node(&t, "/r/cache"));
+    assert!(
+        !cache.issues().is_empty(),
+        "the panic is an error on the entry"
+    );
+    assert!(!r.complete());
+    t.key(KeyCode::Char('j'));
+    t.key(KeyCode::Enter);
+    assert!(t.render().contains("big.bin") || t.app().explorer.dir.is_some());
+}
+
+// ------------------------------------------- selection across rescans
+
+use sweep::tui::reconcile::Reason;
+
+/// Selects `paths`, applies `change`, rescans with `scope` (the same roots
+/// when `None`) and returns the harness.
+fn reselect(
+    fs: &Arc<MemFs>,
+    paths: &[&str],
+    change: impl FnOnce(&MemFs),
+    scope: Option<&str>,
+) -> Harness {
+    let mut t = ready(fs, &["/r"], 100, 30);
+    for p in paths {
+        let id = node(&t, p);
+        t.rt.app.selection.set.insert(id);
+    }
+    change(fs);
+    match scope {
+        None => t.key(KeyCode::Char('r')),
+        Some(dir) => {
+            let id = node(&t, dir);
+            t.rt.app.goto(id);
+            t.key(KeyCode::Char('R'));
+        }
+    }
+    assert!(matches!(t.app().mode, Mode::Confirm(_)));
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    t
+}
+
+fn kept(t: &Harness) -> Vec<String> {
+    let r = res(t);
+    let v = t
+        .app()
+        .selection
+        .set
+        .iter()
+        .map(|id| String::from_utf8_lossy(&locate::path_of(&r, *id)).into_owned());
+    let mut v: Vec<String> = v.collect();
+    v.sort();
+    v
+}
+
+fn dropped(t: &Harness) -> Vec<(String, Reason)> {
+    t.app()
+        .selection
+        .dropped
+        .iter()
+        .map(|d| (String::from_utf8_lossy(&d.path).into_owned(), d.reason))
+        .collect()
+}
+
+#[test]
+fn unchanged_and_modified_in_place_entries_stay_selected() {
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/apps/small.txt", "/r/cache", "/r/empty"],
+        |fs| fs.modify("/r/apps/small.txt", 99_999),
+        None,
+    );
+    assert_eq!(kept(&t), ["/r/apps/small.txt", "/r/cache", "/r/empty"]);
+    assert!(dropped(&t).is_empty());
+    assert!(t.app().message.is_none(), "{:?}", t.app().message);
+}
+
+#[test]
+fn replaced_objects_lose_their_selection() {
+    type Change = fn(&MemFs);
+    let cases: [(&str, Change); 4] = [
+        ("/r/apps/small.txt", |fs| {
+            fs.replace_file("/r/apps/small.txt", 5)
+        }),
+        ("/r/empty", |fs| fs.replace_dir("/r/empty")),
+        ("/r/apps/small.txt", |fs| {
+            fs.replace_with_symlink("/r/apps/small.txt", "big.bin")
+        }),
+        ("/r/apps/small.txt", |fs| {
+            fs.reuse_inode("/r/apps/small.txt", 7)
+        }),
+    ];
+    for (path, change) in cases {
+        let fs = fixture();
+        let t = reselect(&fs, &[path], change, None);
+        assert!(kept(&t).is_empty(), "{path}");
+        assert_eq!(
+            dropped(&t),
+            [(path.to_string(), Reason::Replaced)],
+            "{path}"
+        );
+        let msg = t.app().message.clone().unwrap_or_default();
+        assert!(
+            msg.contains("1 dropped: a different object at the path"),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn unverifiable_identity_is_not_preserved() {
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/apps/small.txt"],
+        |fs| {
+            fs.fail_lstat("/r/apps/small.txt", libc::EACCES);
+        },
+        None,
+    );
+    assert_eq!(
+        dropped(&t),
+        [("/r/apps/small.txt".to_string(), Reason::Unverifiable)]
+    );
+    // A filesystem that reports no birth time: (dev, ino) alone is not
+    // proof of sameness.
+    let fs = fixture();
+    fs.set_btime("/r/apps/small.txt", 0);
+    let t = reselect(&fs, &["/r/apps/small.txt"], |_| {}, None);
+    assert_eq!(
+        dropped(&t),
+        [("/r/apps/small.txt".to_string(), Reason::Unverifiable)]
+    );
+}
+
+#[test]
+fn renames_and_other_hard_links_are_never_followed() {
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/apps/small.txt", "/r/cache/hl"],
+        |fs| {
+            fs.rename("/r/apps/small.txt", "/r/apps/renamed.txt");
+            fs.remove("/r/cache/hl");
+        },
+        None,
+    );
+    assert!(kept(&t).is_empty(), "nothing transferred: {:?}", kept(&t));
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r/apps/small.txt".to_string(), Reason::Missing),
+            ("/r/cache/hl".to_string(), Reason::Missing)
+        ]
+    );
+}
+
+#[test]
+fn non_utf8_paths_are_carried_by_bytes() {
+    let fs = fixture();
+    fs.file_raw(b"/r/bad\xff.bin", 10, 4096);
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let id = locate::find(&res(&t), b"/r/bad\xff.bin").unwrap();
+    t.rt.app.selection.set.insert(id);
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    let r = res(&t);
+    let ids: Vec<_> = t.app().selection.set.iter().copied().collect();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(locate::path_of(&r, ids[0]), b"/r/bad\xff.bin");
+}
+
+#[test]
+fn partial_and_narrower_rescans_explain_what_was_dropped() {
+    // The rescan cannot read /r/cache: its own identity is still known, the
+    // files inside are unexamined.
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/cache", "/r/cache/data"],
+        |fs| {
+            fs.fail_open("/r/cache", libc::EACCES);
+        },
+        None,
+    );
+    assert_eq!(kept(&t), ["/r/cache"]);
+    assert_eq!(
+        dropped(&t),
+        [("/r/cache/data".to_string(), Reason::NotExamined)]
+    );
+
+    // Rescanning only /r/apps.
+    let fs = fixture();
+    let mut t = reselect(
+        &fs,
+        &["/r/apps/small.txt", "/r/cache/data"],
+        |_| {},
+        Some("/r/apps"),
+    );
+    assert_eq!(kept(&t), ["/r/apps/small.txt"]);
+    assert_eq!(
+        dropped(&t),
+        [("/r/cache/data".to_string(), Reason::OutsideScope)]
+    );
+    let msg = t.app().message.clone().unwrap_or_default();
+    assert!(
+        msg.contains("1 kept · 1 dropped: outside the new scope"),
+        "{msg}"
+    );
+    // D lists the dropped entries with their reasons.
+    t.key(KeyCode::Char('4'));
+    t.key(KeyCode::Char('D'));
+    assert!(matches!(t.app().mode, Mode::Dropped { .. }));
+    let screen = t.render();
+    assert!(screen.contains("/r/cache/data"), "{screen}");
+    assert!(screen.contains("outside the rescanned scope"), "{screen}");
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Normal);
+}
+
+// --------------------------------------------------------------- details
+
+/// An entry whose details do not fit a small screen: long, wide-character
+/// path and an error.
+fn deep() -> Arc<MemFs> {
+    let fs = Arc::new(MemFs::new());
+    let dir = "/r/very-long-directory-name-that-will-not-fit/深い階層のディレクトリ名前";
+    fs.mkdir_all(dir)
+        .file(
+            &format!("{dir}/ファイル名がとても長いファイル.bin"),
+            4096,
+            4096,
+        )
+        .mkdir_all("/r/denied");
+    fs.fail_open("/r/denied", libc::EACCES);
+    fs
+}
+
+#[test]
+fn details_scroll_to_the_last_field_in_a_small_terminal() {
+    let fs = deep();
+    let mut t = ready(
+        &fs,
+        &["/r/very-long-directory-name-that-will-not-fit"],
+        40,
+        12,
+    );
+    t.key(KeyCode::Enter); // into the wide-character directory
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.app().mode, Mode::Details);
+    let top = t.render();
+    golden("details-scroll-top-40x12", &top);
+    assert!(top.contains("more"), "a hint that more follows:\n{top}");
+    t.key(KeyCode::Char('G'));
+    let end = t.render();
+    golden("details-scroll-end-40x12", &end);
+    assert!(
+        end.contains("Created"),
+        "the last field is reachable:\n{end}"
+    );
+    t.key(KeyCode::Char('g'));
+    assert_eq!(t.app().details_scroll, 0);
+    t.key(KeyCode::PageDown);
+    assert!(t.app().details_scroll > 0);
+    // Every screen line fits the terminal width (wide characters included).
+    for l in end.lines() {
+        assert!(unicode_width::UnicodeWidthStr::width(l) <= 40, "{l}");
+    }
+}
+
+#[test]
+fn details_panel_focus_scrolls_instead_of_moving() {
+    let fs = deep();
+    let mut t = ready(&fs, &["/r"], 120, 14);
+    let before = highlighted_path(&t);
+    t.key(KeyCode::Char('I'));
+    assert!(t.app().details && t.app().details_focus);
+    t.key(KeyCode::Char('j'));
+    assert_eq!(highlighted_path(&t), before, "j scrolls the focused panel");
+    assert_eq!(t.app().details_scroll, 1);
+    golden("details-panel-focused-120x14", &t.render());
+    t.key(KeyCode::Esc);
+    assert!(t.app().details && !t.app().details_focus);
+    t.key(KeyCode::Char('j'));
+    assert_ne!(highlighted_path(&t), before, "unfocused: j moves");
+    assert_eq!(t.app().details_scroll, 0, "a new entry starts at the top");
+}
+
+#[test]
+fn details_list_every_error() {
+    let fs = deep();
+    let mut t = ready(&fs, &["/r"], 80, 24);
+    let id = node(&t, "/r/denied");
+    t.rt.app.goto(id);
+    t.key(KeyCode::Char('i'));
+    t.key(KeyCode::Char('G'));
+    let screen = t.render();
+    assert!(screen.contains("Error"), "{screen}");
+    assert!(screen.contains("open"), "{screen}");
+}
+
+#[test]
+fn details_scroll_survives_resizing_between_modal_and_panel() {
+    let fs = deep();
+    let mut t = ready(
+        &fs,
+        &["/r/very-long-directory-name-that-will-not-fit"],
+        60,
+        12,
+    );
+    t.key(KeyCode::Enter);
+    t.key(KeyCode::Char('i'));
+    t.key(KeyCode::Char('j'));
+    t.key(KeyCode::Char('j'));
+    let s = t.app().details_scroll;
+    assert!(s > 0);
+    t.resize(130, 12);
+    assert!(t.app().details && t.app().details_focus);
+    assert!(t.app().details_scroll <= s);
+    t.resize(60, 12);
+    assert_eq!(t.app().mode, Mode::Details);
+    t.render();
+}
+
+#[test]
+fn skipped_entries_are_not_shown_as_measured() {
+    let fs = fixture();
+    let mut cfg = config(&["/r"]);
+    cfg.request.exclude = Exclude::new(&["cache".to_string()]).unwrap();
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, env(), 80, 24);
+    assert!(t.settle());
+    let id = node(&t, "/r/cache");
+    let f = sweep::tui::views::details::fields(t.app(), id);
+    assert!(
+        f.iter()
+            .any(|(k, v)| *k == "Size" && v.contains("not measured")),
+        "{f:?}"
+    );
+    assert!(!f.iter().any(|(k, _)| *k == "Allocated"), "{f:?}");
 }

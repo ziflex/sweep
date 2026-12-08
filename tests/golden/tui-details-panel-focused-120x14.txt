@@ -1,0 +1,14 @@
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
+ /r  INCOMPLETE
+         Size                 % Type  Name                                ┌ Details · Esc back ↑1 ↓8 more ─────────────┐
+       4.1 KB ██████████ 100.0% dir   very-long-directory-name-that-will-…│               hat-will-not-fit             │
+ !      ≥ 0 B              0.0% dir   denied/                             │Type           dir                          │
+                                                                          │State          scanned                      │
+                                                                          │Allocated      4.1 KB                       │
+                                                                          │Logical        4.1 KB                       │
+                                                                          │Unique (scan)  4.1 KB                       │
+                                                                          │Contains       1 file · 1 dir               │
+                                                                          │Complete       yes                          │
+                                                                          └────────────────────────────────────────────┘
+
+ details: ↑↓ scroll · PgUp/PgDn page · g/G top/end · Esc back to the list · i close

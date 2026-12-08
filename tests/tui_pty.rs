@@ -17,14 +17,21 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
+use sweep::tui::Session;
+use sweep::tui::terminal::{LEAVE_ALT, PASTE_OFF, SHOW_CURSOR};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-/// Terminal modes that must survive a session unchanged.
+/// Terminal modes that must survive a session unchanged. `PENDIN` is
+/// left out: the BSD tty driver sets it itself whenever canonical mode is
+/// switched back on ("retype pending input") and clears it at the next
+/// read; it is not a mode the explorer changes.
 fn modes(t: &Termios) -> String {
+    let mut local = t.local_modes;
+    local.remove(rustix::termios::LocalModes::PENDIN);
     format!(
         "{:?} {:?} {:?} {:?}",
-        t.input_modes, t.output_modes, t.control_modes, t.local_modes
+        t.input_modes, t.output_modes, t.control_modes, local
     )
 }
 
@@ -159,9 +166,6 @@ fn sweep(home: &Path) -> Command {
 }
 
 const ENTER_ALT: &[u8] = b"\x1b[?1049h";
-const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
-const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
-const PASTE_OFF: &[u8] = b"\x1b[?2004l";
 
 fn assert_restored(pty: &Pty, before: &Termios) {
     for (what, seq) in [
@@ -321,4 +325,372 @@ fn piped_output_never_gets_escape_sequences() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("interactive terminal"));
+}
+
+// ------------------------------------------------- session restoration
+
+fn count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+#[test]
+fn session_restore_emits_each_recorded_sequence_once() {
+    let mut pty = Pty::open(80, 24);
+    let s = Session::without_raw_mode(pty.slave.try_clone().unwrap());
+    s.mark_for_test(true, true, true);
+    s.restore();
+    s.restore(); // nothing left
+    pty.wait_for(LEAVE_ALT);
+    pty.drain();
+    assert_eq!(pty.seen, [PASTE_OFF, SHOW_CURSOR, LEAVE_ALT].concat());
+    assert!(!s.changed());
+}
+
+#[test]
+fn session_restore_undoes_only_what_was_changed() {
+    let mut pty = Pty::open(80, 24);
+    let s = Session::without_raw_mode(pty.slave.try_clone().unwrap());
+    s.mark_for_test(true, false, false); // initialization stopped after the alternate screen
+    s.restore();
+    pty.wait_for(LEAVE_ALT);
+    pty.drain();
+    assert_eq!(pty.seen, LEAVE_ALT);
+}
+
+#[test]
+fn concurrent_and_emergency_restores_emit_once() {
+    let mut pty = Pty::open(80, 24);
+    let s = std::sync::Arc::new(Session::without_raw_mode(pty.slave.try_clone().unwrap()));
+    s.mark_for_test(true, true, true);
+    let hs: Vec<_> = (0..8)
+        .map(|_| {
+            let s = s.clone();
+            std::thread::spawn(move || s.restore())
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    pty.wait_for(LEAVE_ALT);
+    pty.drain();
+    for seq in [PASTE_OFF, SHOW_CURSOR, LEAVE_ALT] {
+        assert_eq!(count(&pty.seen, seq), 1);
+    }
+}
+
+// ------------------------------------------- child sessions with faults
+//
+// The test binary re-executes itself (`--exact child`) with
+// `SWEEP_PTY_CHILD=<case>`; the child runs `sweep::tui::run` on an
+// in-memory filesystem with the pseudoterminal as its standard streams
+// (or standard error redirected to a file) and with injected faults.
+
+use std::os::fd::AsFd;
+use std::sync::Arc;
+use sweep::scanner::{CancelToken, Engine, Exclude};
+use sweep::testkit::MemFs;
+use sweep::tui::state::Measure;
+use sweep::tui::{Config, DriverEnv, ScanRequest, Scope, TuiSlot};
+
+/// Writes through to `inner`, failing or panicking as the case asks.
+struct Faulty<W: Write> {
+    inner: W,
+    case: String,
+    flushes: usize,
+}
+
+impl<W: Write> Write for Faulty<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.case == "init-fail" && contains(buf, b"\x1b[?25l") {
+            return Err(std::io::Error::other("injected write failure"));
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushes += 1;
+        // Four flushes initialize the terminal; later ones end frames.
+        if self.flushes == 7 {
+            match self.case.as_str() {
+                "ui-panic" => panic!("injected panic on the terminal thread"),
+                "render-fail" => return Err(std::io::Error::other("injected render failure")),
+                _ => {}
+            }
+        }
+        self.inner.flush()
+    }
+}
+
+fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
+    let cfg = Config {
+        request: ScanRequest {
+            scope: Scope::Paths(vec![PathBuf::from("/r")]),
+            exclude: Exclude::default(),
+            exclude_raw: Vec::new(),
+            cross_devices: false,
+            probe: false,
+        },
+        measure: Measure::Allocated,
+        min_size: 0,
+        home: PathBuf::from("/home/u"),
+        now: std::time::SystemTime::now(),
+        color: false,
+    };
+    let env = DriverEnv {
+        home: PathBuf::from("/home/u"),
+        getenv: Arc::new(|_: &str| None),
+        read_file: Arc::new(|_: &Path| None),
+        probe: Arc::new(|_: &str, _: &[&str]| None),
+        volume_of: Arc::new(|_: &Path| {
+            Err(sweep::platform::FsError::os(
+                sweep::platform::SysOp::Lstat,
+                libc::ENOENT,
+            ))
+        }),
+    };
+    let mut out = Faulty {
+        inner: std::io::stdout(),
+        case: case.to_string(),
+        flushes: 0,
+    };
+    let tty = std::io::stdout().as_fd().try_clone_to_owned().unwrap();
+    let session = Arc::new(Session::new(tty));
+    let o = sweep::tui::run(
+        Engine::new(fs.clone(), 2),
+        cfg,
+        env,
+        &mut out,
+        session,
+        slot.clone(),
+        &CancelToken::new(),
+    );
+    for d in &o.diagnostics {
+        eprintln!("diagnostic: {d}");
+    }
+    match o.result {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+#[test]
+fn child() {
+    let Ok(case) = std::env::var("SWEEP_PTY_CHILD") else {
+        return; // only meaningful as a re-executed child
+    };
+    let fs = Arc::new(MemFs::new());
+    fs.mkdir_all("/r/bad")
+        .file("/r/alpha.bin", 1 << 20, 1 << 20)
+        .file("/r/beta.bin", 1 << 19, 1 << 19);
+    if case == "provider-panic" {
+        fs.panic_on_open("/r/bad");
+    }
+    let slot = TuiSlot::new();
+    let code = child_session(&fs, &case, &slot);
+    if case == "twice" {
+        let again = child_session(&fs, &case, &slot);
+        assert_eq!(again, 0);
+        // The previous panic hook is back: a later panic prints normally.
+        let _ = std::thread::spawn(|| panic!("after-sessions panic")).join();
+    }
+    eprintln!("child-exit {code}");
+    std::process::exit(code);
+}
+
+fn spawn_child(case: &str, pty: &Pty, stderr: Stdio) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child", "--nocapture", "--test-threads=1", "-q"])
+        .env_clear()
+        .env("SWEEP_PTY_CHILD", case)
+        .env("TERM", "xterm-256color")
+        .env("RUST_BACKTRACE", "0")
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(stderr)
+        .spawn()
+        .unwrap()
+}
+
+fn position(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+#[test]
+fn recoverable_provider_panic_keeps_the_interface_and_reports_afterwards() {
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = spawn_child("provider-panic", &pty, pty.stdio());
+    pty.wait_for(ENTER_ALT);
+    pty.wait_for(b"alpha.bin");
+    // The worker panicked and the scan recovered: still in the explorer.
+    assert!(
+        !contains(&pty.seen, LEAVE_ALT),
+        "terminal restored too early"
+    );
+    assert!(
+        !contains(&pty.seen, b"injected provider panic"),
+        "printed into the UI"
+    );
+    let during = tcgetattr(&pty.slave).unwrap();
+    assert_ne!(modes(&during), modes(&before), "still in raw mode");
+    // Browsing still works.
+    pty.send(b"?");
+    pty.wait_for(b"Help");
+    pty.send(b"q");
+    pty.send(b"q");
+    let status = wait_exit(child);
+    pty.drain();
+    assert_eq!(status.code(), Some(0));
+    assert_restored(&pty, &before);
+    let restored_at = position(&pty.seen, LEAVE_ALT).unwrap();
+    let reported_at = position(&pty.seen, b"injected provider panic").expect("reported");
+    assert!(reported_at > restored_at, "reported only after restoration");
+}
+
+#[test]
+fn panic_on_the_terminal_thread_restores_before_reporting() {
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("errors.log");
+    let child = spawn_child("ui-panic", &pty, Stdio::from(File::create(&log).unwrap()));
+    pty.wait_for(ENTER_ALT);
+    // Force frames until the injected panic.
+    let deadline = Instant::now() + WAIT;
+    while !contains(&pty.seen, LEAVE_ALT) && Instant::now() < deadline {
+        pty.send(b"j");
+        if let Ok(c) = pty.rx.recv_timeout(Duration::from_millis(100)) {
+            pty.seen.extend(c);
+        }
+    }
+    let status = wait_exit(child);
+    pty.drain();
+    assert_eq!(status.code(), Some(101), "the panic propagates");
+    assert_restored(&pty, &before);
+    let errors = std::fs::read(&log).unwrap();
+    assert!(contains(&errors, b"injected panic on the terminal thread"));
+    assert!(!errors.contains(&0x1b), "escape bytes in redirected stderr");
+}
+
+#[test]
+fn terminal_initialization_failure_undoes_what_was_done() {
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = spawn_child("init-fail", &pty, pty.stdio());
+    let status = wait_exit(child);
+    pty.drain();
+    assert_eq!(status.code(), Some(1));
+    // The alternate screen was entered, then hiding the cursor failed:
+    // both are undone, bracketed paste was never enabled.
+    assert!(contains(&pty.seen, ENTER_ALT));
+    assert!(contains(&pty.seen, LEAVE_ALT));
+    assert!(contains(&pty.seen, SHOW_CURSOR));
+    let after = tcgetattr(&pty.slave).unwrap();
+    assert_eq!(modes(&after), modes(&before), "raw mode undone");
+    assert!(contains(&pty.seen, b"injected write failure"));
+}
+
+#[test]
+fn rendering_failure_restores_and_reports() {
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = spawn_child("render-fail", &pty, pty.stdio());
+    pty.wait_for(ENTER_ALT);
+    let deadline = Instant::now() + WAIT;
+    while !contains(&pty.seen, b"child-exit") && Instant::now() < deadline {
+        pty.send(b"j");
+        if let Ok(c) = pty.rx.recv_timeout(Duration::from_millis(100)) {
+            pty.seen.extend(c);
+        }
+    }
+    let status = wait_exit(child);
+    pty.drain();
+    assert_eq!(status.code(), Some(1));
+    assert_restored(&pty, &before);
+    let restored_at = position(&pty.seen, LEAVE_ALT).unwrap();
+    let reported_at = position(&pty.seen, b"injected render failure").expect("reported");
+    assert!(reported_at > restored_at);
+}
+
+#[test]
+fn repeated_sessions_restore_each_time_and_the_panic_hook() {
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = spawn_child("twice", &pty, pty.stdio());
+    for _ in 0..2 {
+        let start = pty.seen.len();
+        let deadline = Instant::now() + WAIT;
+        while !contains(&pty.seen[start..], b"alpha.bin") && Instant::now() < deadline {
+            if let Ok(c) = pty.rx.recv_timeout(Duration::from_millis(100)) {
+                pty.seen.extend(c);
+            }
+        }
+        pty.send(b"q");
+        let deadline = Instant::now() + WAIT;
+        while count(&pty.seen[start..], LEAVE_ALT) == 0 && Instant::now() < deadline {
+            if let Ok(c) = pty.rx.recv_timeout(Duration::from_millis(100)) {
+                pty.seen.extend(c);
+            }
+        }
+    }
+    let status = wait_exit(child);
+    pty.drain();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(count(&pty.seen, ENTER_ALT), 2);
+    assert_eq!(count(&pty.seen, LEAVE_ALT), 2);
+    assert_restored(&pty, &before);
+    // Printed by the original hook, not captured by a stale session.
+    assert!(contains(&pty.seen, b"after-sessions panic"));
+}
+
+// ------------------------------------- the binary with stderr redirected
+
+fn explore_with_redirected_stderr(h: &Path, pty: &Pty, log: &Path) -> Child {
+    sweep(h)
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(Stdio::from(File::create(log).unwrap()))
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn redirected_stderr_quit_and_signals_restore_the_terminal() {
+    let (_d, h) = home();
+    // TERM then HUP: two distinct signals are both delivered (two equal
+    // standard signals may coalesce), so the second reliably takes the
+    // emergency path while the first is being handled.
+    for how in ["q", "TERM", "TERM HUP"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("errors.log");
+        let mut pty = Pty::open(100, 30);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let child = explore_with_redirected_stderr(&h, &pty, &log);
+        pty.wait_for(b"big.bin");
+        let pid = child.id().to_string();
+        match how {
+            "q" => pty.send(b"q"),
+            _ => {
+                for sig in how.split(' ') {
+                    Command::new("kill")
+                        .args([format!("-{sig}").as_str(), pid.as_str()])
+                        .status()
+                        .unwrap();
+                }
+            }
+        }
+        let status = wait_exit(child);
+        pty.drain();
+        let want = if how == "q" { 0 } else { 130 };
+        assert_eq!(status.code(), Some(want), "{how}");
+        assert_restored(&pty, &before);
+        let errors = std::fs::read(&log).unwrap();
+        assert!(
+            !errors.contains(&0x1b),
+            "{how}: escape bytes in redirected stderr"
+        );
+    }
 }
