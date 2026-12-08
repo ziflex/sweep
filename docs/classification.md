@@ -71,8 +71,17 @@ never says what may be deleted.
   order; ties are broken by that order. A test builds the same tree in two
   insertion orders and compares every label.
 * **Cancellable.** `classify` and `Summary::compute` take a cancellation
-  predicate (checked every 4096 directories or entries) and return `None`
-  when it fires; no partial index is ever returned.
+  predicate (checked every 4096 directories or entries) and stop when it
+  fires (`classify` returns `None`, `Summary::compute`
+  `ComputeError::Cancelled`); no partial index is ever returned.
+* **Bound to one scan result.** A `Classification` records the
+  `ScanIdentity` of the result it was built from
+  ([architecture.md](architecture.md#scan-identity)); `Summary`,
+  `unclassified_locations`, `Analysis`, the `artifacts` report, the
+  explorer and the policy assessor accept it only for that same result
+  (`belongs_to`), and refuse any other with `ComputeError::Mismatch` (or
+  `AssessError::Mismatch`), whatever its entry count, root paths or
+  generation. Clones and shared (`Arc`) copies keep the binding.
 * **No plugins, no database, no async, no scripting.** Adding a rule means
   adding a line to `src/classify/rules/` (see
   [Adding or changing a rule](#adding-or-changing-a-rule)).

@@ -9,13 +9,17 @@ and the Claude Desktop application. Method, environment and privacy rules:
   worktrees, data-usage, IAM, settings, environment-variable, memory,
   skills and plugins pages; key `claude-code-docs` (documented), read
   2026-12-08 with Claude Code 2.1.335 installed.
-* **Experiments**: key `claude-code-experiment` (experimentally-observed),
+* **Experiments**: key `claude-code-experiment` (uncontrolled-observation),
   the bundled Claude Code 2.1.335 with `HOME` and `CLAUDE_CONFIG_DIR` set to
-  scratch directories and no credentials.
+  scratch directories and no credentials; isolation was not established
+  ([README.md](README.md#experiment-isolation)), so it supports layout
+  only.
 * **Host listing**: names only; key `host-observation` (unverified).
-* **Version applicability**: documented cleanup behaviour is qualified for
-  `claude-code 2.1.335 ≤ v < 2.2.0`; the documentation states when some
-  features arrived (for example `claude purge` in 2.1.288).
+* **Version applicability**: the documentation was read with Claude Code
+  2.1.335 installed and is not versioned, so documented behaviour applies to
+  exactly `claude-code 2.1.335` (`Exact`). The documentation states when
+  some features arrived (for example `claude purge` in 2.1.288), but no
+  range was documented as a whole, so none is claimed.
 * Claude Code is not open source and Claude Desktop is closed source:
   nothing here is `source-confirmed`.
 
@@ -54,33 +58,38 @@ Claude Code periodically removes old data itself:
   `.claude.json`, `settings.json`, and a few caches and policy files.
   Documented.
 
-So most of `~/.claude` is *tool-managed* by age, but the parts a user
-cannot regenerate (memory, credentials, settings, prompt history) are
-explicitly kept.
+So Claude Code removes most of `~/.claude` itself by age, but the parts a
+user cannot regenerate (memory, credentials, settings, prompt history) are
+explicitly kept. That the tool removes something by itself is lifecycle
+evidence, not a disposition or a capability: sweep never delegates to it
+(docs/policy.md, *Native-only cleanup*). Where the tool's own removal is
+per file (debug logs, shell snapshots), that is evidence of the removal
+scope; where it also edits shared history or configuration (`claude
+purge`), it is evidence that removing the unit has effects outside it.
 
 ## Lifecycle by family
 
 | Entry | Authority | Tool cleanup | Loss if removed outside the tool | Validation | Evidence | Rule → policy |
 |---|---|---|---|---|---|---|
-| `projects/<project>/<session>.jsonl` (+ session dir) | Authoritative session record; needed for `--resume`, `--continue` and rewind. | Sweep after `cleanupPeriodDays`; `claude purge <path>` removes one project's transcripts, memory, tasks, debug and file-history entries, history lines and its `.claude.json` entry (shell snapshots and backups stay). | Session history, resume, rewind. | No active session. | documented; experiment | `claude.sessions` → `claude.transcripts` (tool-managed) |
-| `projects/<project>/memory/` | Auto memory, written by Claude for the user. Authoritative. | **Never** by the sweep; `claude purge` removes it. | Accumulated memory, permanently. | — | documented; experiment | `claude.auto-memory` → `ai.memories` (protected) |
-| `file-history/<session>/` | Checkpoints of edited files (the 100 most recent per session). Bash-made changes are not tracked; not a substitute for version control. | Sweep. | Rewind targets. | No active session. | documented | `claude.file-history` → `claude.file-history` (tool-managed) |
-| `history.jsonl` | Prompt history. | Never by the sweep. | Prompt recall. | — | documented | `claude.history` → `ai.prompt-history` (retain) |
-| `plans/`, `tasks/`, `uploads/` | Plans, task lists, uploaded files. | Sweep. | User-visible work products. | No active session. | documented | `claude.plans`, `claude.tasks`, `claude.uploads` → `claude.user-work` (retain) |
-| `backups/` | Backups of `.claude.json` (five newest kept). | Sweep keeps five. | The recovery path for `.claude.json`. | — | documented; experiment | `claude.backups` → `ai.config-backups` (retain) |
-| `debug/<session>.txt` | Written only with `--debug` (or `CLAUDE_CODE_DEBUG_LOGS_DIR`). | Sweep. | Diagnostics. | No active session. | documented | `claude.debug` → `ai.debug-logs` (conditional) |
-| `paste-cache/` | Large pasted content referenced by transcripts. | Sweep. | Paste content of live transcripts. | No active session. | documented | `claude.paste-cache` → `claude.paste-cache` (conditional) |
-| `session-env/` | Per-session environment. | Sweep. | Live session state. | App stopped, no active session. | documented | `claude.session-env` → `ai.session-runtime` (conditional) |
-| `sessions/` | One small file per **running** session (observed `<pid>.json` and a key file), removed on exit. | Removed on exit. | Live session coordination. | No running session. | documented; experiment | `claude.running-sessions` → `ai.session-runtime` (conditional) |
-| `shell-snapshots/` | Shell environment snapshots. | Removed on clean exit; sweep. | — | No active session. | documented | `claude.shell-snapshots` → `ai.shell-snapshots` (tool-managed) |
-| `todos/`, `statsig/` | Legacy. | Sweep. | — | — | documented | `claude.legacy-todos`, `claude.legacy-statsig` → `claude.legacy` (tool-managed) |
-| `plugins/` (`installed_plugins.json`, marketplaces, caches) | Installed plugins; location movable with `CLAUDE_CODE_PLUGIN_CACHE_DIR`. | `claude plugin` / marketplace removal; `.trash` swept. | Plugins must be reinstalled (network); configuration referencing them breaks. | App stopped. | documented; experiment | `claude.plugins` → `claude.plugins` (tool-managed) |
-| `skills/`, `commands/`, `agents/` | User-authored extensions (`skills/synced/` is downloaded and overwritten). | `skills/.trash` swept. | User work, permanently. | — | documented | `claude.skills`, `claude.commands`, `claude.agents` → `ai.user-extensions` (protected) |
-| `CLAUDE.md` | User instructions. | — | Permanent. | — | documented | `claude.instructions` → `ai.user-instructions` (protected) |
-| `settings.json`, `.claude.json` | Configuration and global state. | — | Configuration, onboarding, per-project state. | — | documented; experiment | `claude.settings`, `claude.global-config`, `claude.config-dir-global-config` → `ai.settings` (protected) |
-| `.credentials.json` | Credentials when the Keychain is unavailable (mode 0600); on macOS the Keychain is primary. | — | Authentication. | — | documented | `claude.credentials` → `credentials` (protected) |
-| `<repo>/.claude/` | Project configuration (`settings.json` is usually committed; `settings.local.json` is not). | — | Local, uncommitted settings. | — | documented | `claude.project-config` → `claude.project-config` (retain) |
-| `<repo>/.claude/worktrees/<name>/` | Agent worktree on branch `worktree-<name>`. Clean, unnamed worktrees are removed on exit; with work present the user is asked. **Gitignored files do not count as work and can be lost.** Old background/subagent worktrees are swept after `cleanupPeriodDays`. | As stated. | Uncommitted and untracked work. | Worktree clean, ownership, no active session. | documented | `claude.project-worktrees` → `ai.worktrees` (conditional) |
+| `projects/<project>/<session>.jsonl` (+ session dir) | Authoritative session record; needed for `--resume`, `--continue` and rewind. | Sweep after `cleanupPeriodDays`; `claude purge <path>` removes one project's transcripts, memory, tasks, debug and file-history entries, history lines and its `.claude.json` entry (shell snapshots and backups stay). | Session history, resume, rewind. | No active session. | documented; experiment | `claude.sessions` → `claude.transcripts` (retain, coordinated) |
+| `projects/<project>/memory/` | Auto memory, written by Claude for the user. Authoritative. | **Never** by the sweep; `claude purge` removes it. | Accumulated memory, permanently. | — | documented; experiment | `claude.auto-memory` → `ai.memories` (protected, unsupported) |
+| `file-history/<session>/` | Checkpoints of edited files (the 100 most recent per session). Bash-made changes are not tracked; not a substitute for version control. | Sweep. | Rewind targets. | No active session. | documented | `claude.file-history` → `claude.file-history` (conditional, coordinated) |
+| `history.jsonl` | Prompt history. | Never by the sweep. | Prompt recall. | — | documented | `claude.history` → `ai.prompt-history` (retain, unsupported) |
+| `plans/`, `tasks/`, `uploads/` | Plans, task lists, uploaded files. | Sweep. | User-visible work products. | No active session. | documented | `claude.plans`, `claude.tasks`, `claude.uploads` → `claude.user-work` (retain, unsupported) |
+| `backups/` | Backups of `.claude.json` (five newest kept). | Sweep keeps five. | The recovery path for `.claude.json`. | — | documented; experiment | `claude.backups` → `ai.config-backups` (retain, unsupported) |
+| `debug/<session>.txt` | Written only with `--debug` (or `CLAUDE_CODE_DEBUG_LOGS_DIR`). | Sweep. | Diagnostics. | No active session. | documented | `claude.debug` → `claude.debug-logs` (conditional, native) |
+| `paste-cache/` | Large pasted content referenced by transcripts. | Sweep. | Paste content of live transcripts. | No active session. | documented | `claude.paste-cache` → `claude.paste-cache` (conditional, coordinated) |
+| `session-env/` | Per-session environment. | Sweep. | Live session state. | App stopped, no active session. | documented | `claude.session-env` → `ai.session-runtime` (conditional, coordinated) |
+| `sessions/` | One small file per **running** session (observed `<pid>.json` and a key file), removed on exit. | Removed on exit. | Live session coordination. | No running session. | documented; experiment | `claude.running-sessions` → `ai.session-runtime` (conditional, coordinated) |
+| `shell-snapshots/` | Shell environment snapshots. | Removed on clean exit; sweep. | — | No active session. | documented | `claude.shell-snapshots` → `ai.shell-snapshots` (conditional, native) |
+| `todos/`, `statsig/` | Legacy. | Sweep. | — | — | documented | `claude.legacy-todos`, `claude.legacy-statsig` → `claude.legacy` (conditional, unsupported) |
+| `plugins/` (`installed_plugins.json`, marketplaces, caches) | Installed plugins; location movable with `CLAUDE_CODE_PLUGIN_CACHE_DIR`. | `claude plugin` / marketplace removal; `.trash` swept. | Plugins must be reinstalled (network); configuration referencing them breaks. | App stopped. | documented; experiment | `claude.plugins` → `claude.plugins` (retain, coordinated) |
+| `skills/`, `commands/`, `agents/` | User-authored extensions (`skills/synced/` is downloaded and overwritten). | `skills/.trash` swept. | User work, permanently. | — | documented | `claude.skills`, `claude.commands`, `claude.agents` → `ai.user-extensions` (protected, unsupported) |
+| `CLAUDE.md` | User instructions. | — | Permanent. | — | documented | `claude.instructions` → `ai.user-instructions` (protected, unsupported) |
+| `settings.json`, `.claude.json` | Configuration and global state. | — | Configuration, onboarding, per-project state. | — | documented; experiment | `claude.settings`, `claude.global-config`, `claude.config-dir-global-config` → `ai.settings` (protected, unsupported) |
+| `.credentials.json` | Credentials when the Keychain is unavailable (mode 0600); on macOS the Keychain is primary. | — | Authentication. | — | documented | `claude.credentials` → `credentials` (protected, unsupported) |
+| `<repo>/.claude/` | Project configuration (`settings.json` is usually committed; `settings.local.json` is not). | — | Local, uncommitted settings. | — | documented | `claude.project-config` → `claude.project-config` (retain, unsupported) |
+| `<repo>/.claude/worktrees/<name>/` | Agent worktree on branch `worktree-<name>`. Clean, unnamed worktrees are removed on exit; with work present the user is asked. **Gitignored files do not count as work and can be lost.** Old background/subagent worktrees are swept after `cleanupPeriodDays`. | As stated. | Uncommitted and untracked work. | Worktree clean, ownership, no active session. | documented | `claude.project-worktrees` → `ai.worktrees` (conditional, coordinated) |
 
 ## Claude Desktop
 
@@ -92,22 +101,22 @@ policy.
 | Location | Entries | Status | Rule → policy |
 |---|---|---|---|
 | `~/Library/Application Support/Claude` | `Cache`, `Code Cache`, `GPUCache` | conventional | `claude-desktop.cache`, `.code-cache`, `.gpu-cache` → `claude-desktop.web-caches` (conditional, `layout-verified`) |
-| | `Local Storage`, `IndexedDB` | conventional | `claude-desktop.local-storage`, `.indexeddb` → `claude-desktop.web-storage` (retain) |
-| | `logs` | conventional | `claude-desktop.logs` → `claude-desktop.logs` (conditional) |
+| | `Local Storage`, `IndexedDB` | conventional | `claude-desktop.local-storage`, `.indexeddb` → `claude-desktop.web-storage` (retain, unsupported) |
+| | `logs` | conventional | `claude-desktop.logs` → `claude-desktop.logs` (conditional, unsupported) |
 | | `Cookies`, `Crashpad`, `sentry`, `Session Storage`, `Service Worker`, Dawn caches | conventional | — |
-| | `claude_desktop_config.json` | documented (MCP configuration) | `claude-desktop.config` → `ai.settings` (protected) |
+| | `claude_desktop_config.json` | documented (MCP configuration) | `claude-desktop.config` → `ai.settings` (protected, unsupported) |
 | | `claude-code/<version>/` (bundled Claude Code builds), `claude-code-sessions`, `local-agent-mode-sessions`, `git-shadow` (hash directories, `cli-temp-roots.json`), `git-worktrees.json`, `worktree-dep-seed`, `uv-runtime`, `Claude Extensions`, `dxt-staging`, `downloads-under-way` | unverified | — (`unknown`) |
 | `~/Library/Caches/com.anthropic.claudefordesktop` | URL cache (`Cache.db` with WAL) | conventional | — |
 | `~/Library/Caches/com.anthropic.claudefordesktop.ShipIt` | Updater state and logs | conventional (Squirrel/ShipIt) | — |
 | `~/Library/Caches/claude-cli-nodejs` | Claude Code cache | unverified | `claude.cli-cache` (no policy) |
-| `~/Library/Logs/Claude` | `main`, `mcp`, per-server logs | conventional | `claude-desktop.logs-library` → `claude-desktop.logs` (conditional) |
+| `~/Library/Logs/Claude` | `main`, `mcp`, per-server logs | conventional | `claude-desktop.logs-library` → `claude-desktop.logs` (conditional, unsupported) |
 
 `desktopSessionCleanupPeriodDays` (documented since 2.1.248) governs the
 retention of desktop and agent-mode session transcripts; which of the
 directories above it applies to was not established, so they stay
 `unknown`.
 
-## Official mechanisms
+## Tool lifecycle (evidence, never an operation)
 
 | Mechanism | Effect | Evidence |
 |---|---|---|
@@ -116,6 +125,9 @@ directories above it applies to was not established, so they stay
 | Exit of a session | Removes `sessions/<pid>` files, shell snapshots and clean unnamed worktrees. | documented; experiment |
 | `claude plugin …` / marketplace removal | Uninstalls plugins. | documented |
 | `/logout` | Removes credentials. | documented |
+
+Sweep never runs these; they are recorded on the policies as lifecycle
+evidence.
 
 ## Unresolved
 

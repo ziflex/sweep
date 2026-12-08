@@ -206,6 +206,40 @@ requested name is used.
 5. A directory seen twice during traversal (concurrent rename, HFS+ directory
    hard links) becomes `already_visited` with a `changed` warning.
 
+### Nested roots and attachments
+
+Arena parents never cross between trees, so a consumer that aggregates
+*logical* descendants follows `storage::locate::attachments(result)`: for
+every tree, its `Anchor` (`At` the entry of another tree that holds the
+tree root's parent directory, `Below` the deepest recorded entry on the way
+when intermediate directories were not recorded, or `Detached`) and its
+`representation` (the entry of another tree at exactly the tree root's
+path, normally an excluded, other-filesystem or already-visited
+placeholder). Resolution uses the same `EntryPoints` as every other lookup
+(aliases and covered roots included), skips entry points inside the tree
+itself, and costs trees × path depth. Duplicate and covered roots are not
+trees, so following attachments never counts an entry twice. A
+representation with content of its own (the same location observed twice)
+is reported, never merged silently. The cleanup policy folds attached trees
+into every logical ancestor (protected content in a nested root dominates
+the covering tree) and resolves units across them (`CrossTree`).
+
+### Scan identity
+
+A `ScanResult` carries a `ScanIdentity`, created once by
+`ScanResult::from_builder`: a data-free `Arc` allocation compared by
+address (`Arc::ptr_eq`). Every holder keeps the allocation alive, so its
+address cannot be reused while anything refers to it; no global counter,
+clock or filesystem access is involved (it runs under Miri). `with_timing`
+and cloning preserve it. Everything derived from a result
+(`Classification`, `Summary`, `Analysis`, `policy::Assessor`, and future
+plans) records the identity and is accepted only by `belongs_to(result)`:
+entry counts, root paths and generation numbers are never treated as
+identity (two scans of the same filesystem have equal counts and paths).
+The explorer installs a classification only if it belongs to the result it
+displays; the CLI report and the summary refuse a mismatch
+(`ComputeError::Mismatch`). The identity is process-local.
+
 ### Identity-verified reads (`platform::darwin`)
 
 * `open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)`. Root
@@ -284,7 +318,8 @@ A pure function of two inputs: the immutable `ScanResult` and the resolved
 registry (`classify::Locations`: home and each target's path). It reads no
 file, runs no process and starts no thread; it works on the in-memory arena by
 exact child-name lookups. Output is a `Classification`, a sparse sorted index of
-16-byte direct labels for exactly one scan generation, plus `Summary`
+16-byte direct labels bound to exactly one scan result by its
+[identity](#scan-identity), plus `Summary`
 (grouped accounting folded from the scan's own per-entry figures) and, bundled
 for the explorer, `Analysis`. Ownership follows the scan's: built once, shared
 immutably (`Arc`), never mutated, dropped with its result. The CLI runs it
@@ -315,15 +350,19 @@ The module has no `unsafe` and no OS code, so it is covered by Miri in CI.
 
 A pure function of the immutable `ScanResult`, its `Classification`, a
 validated `policy::Registry` (a static table bound to classification *rule
-ids*, checked once by `Registry::new`) and a `ToolContext` (tool versions;
-always unknown until version detection exists). `Assessor::new` prepares one
+ids*, checked once by `Registry::new`) and a `ToolContext` (exact tool
+releases; always unknown until version detection exists). `Assessor::new` prepares one
 scan result in memory proportional to the *directly labelled* entries (the
 classification index is already sparse): nearest labelled ancestor, covering
 policy, own contribution and a fold of everything labelled below, built
 bottom-up without allocation per scanned entry; cancellation is checked
-every 4096 labelled entries. `Assessor::assess(entry)` answers on demand
-with an `Assessment` (disposition, impacts, preconditions, mechanism, the
-applied policies and sorted typed reasons). Nothing in it is a permission:
+every 4096 labelled entries, and one fold per tree follows the
+[attachments](#nested-roots-and-attachments). `Assessor::assess(entry)`
+answers on demand with an `Assessment` (disposition, capability, cleanup
+unit, effects, impacts, preconditions, the applied policies and sorted typed
+reasons). Sweep never delegates cleanup to a tool: tool mechanisms are
+research-only lifecycle evidence on the policies and never reach an
+assessment. Nothing in it is a permission:
 the most restrictive contribution wins, protected descendants always
 dominate, weak, inherited, contextual or ambiguous evidence only ever makes
 an affirmative policy more conditional, and every affirmative result

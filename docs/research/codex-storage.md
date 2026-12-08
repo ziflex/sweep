@@ -6,19 +6,23 @@ one home directory. Method, environment and privacy rules:
 
 * **Source**: `openai/codex` @ `342ed2d7` (`codex-rs`), key `codex-source`
   (source-confirmed). The pinned commit was compared with the bundled
-  `codex-cli 0.174.0-alpha.17`: every name the CLI created in experiments
-  is produced by the code read. Paths below are crate-relative.
-* **Experiments**: key `codex-experiment` (experimentally-observed), the
+  `codex-cli 0.174.0-alpha.17` only by the names that release created in
+  an uncontrolled experiment: every such name is produced by the code read.
+  No release tag was compared. Paths below are crate-relative.
+* **Experiments**: key `codex-experiment` (uncontrolled-observation), the
   bundled CLI with `HOME` and `CODEX_HOME` set to an empty scratch
-  directory.
+  directory; isolation was not established
+  ([README.md](README.md#experiment-isolation)), so it supports layout
+  only.
 * **Host listing**: names only, under the developer's `~/.codex` and
   `~/Library/...`; key `host-observation` (unverified). Nothing below rests
   on it alone unless stated.
-* **Version applicability**: source-confirmed behaviour is qualified for
-  the range `codex 0.174.0 ≤ v < 0.175.0`. Codex is pre-1.0 and changes its
+* **Version applicability**: source-confirmed behaviour applies to exactly
+  `codex 0.174.0-alpha.17` (`Pinned` to the commit above), the one release
+  the source was compared with. It is not generalized to `0.174.0`, to
+  other pre-releases or to the 0.174 line: Codex is pre-1.0 and changes its
   on-disk layout between releases (several database files carry a schema
-  number in their name, and the host shows an older worktree layout), so
-  policies that depend on a behaviour carry that range.
+  number in their name, and the host shows an older worktree layout).
 
 ## Home resolution
 
@@ -43,11 +47,11 @@ removed outside the tool**, **Run-time validation** a planner would need.
 
 | Entry | Creator / authority | Tool cleanup | Loss if removed outside the tool | Validation | Evidence | Rule → policy |
 |---|---|---|---|---|---|---|
-| `sessions/YYYY/MM/DD/rollout-*.jsonl` | Every session appends its rollout (the full thread record). Authoritative. | None by age. *Archive* moves a rollout to `archived_sessions/`; *delete* removes the rollouts and then the database rows under a per-thread lifecycle lock, refusing while a writer holds the thread. Rollout compression rewrites files by rename. | Thread history, resume, and the thread rows of `state_5.sqlite` become dangling. | No live writer (`thread-writer-locks/`), app stopped. Use the app's archive/delete. | source: `rollout/src/lib.rs`, `thread-store/src/local/{archive_thread,delete_thread}.rs`, `rollout/src/writer_lock.rs` | `codex.sessions` → `ai.transcripts` (retain) |
+| `sessions/YYYY/MM/DD/rollout-*.jsonl` | Every session appends its rollout (the full thread record). Authoritative. | None by age. *Archive* moves a rollout to `archived_sessions/`; *delete* removes the rollouts and then the database rows under a per-thread lifecycle lock, refusing while a writer holds the thread. Rollout compression rewrites files by rename. | Thread history, resume, and the thread rows of `state_5.sqlite` become dangling. | No live writer (`thread-writer-locks/`), app stopped. Use the app's archive/delete. | source: `rollout/src/lib.rs`, `thread-store/src/local/{archive_thread,delete_thread}.rs`, `rollout/src/writer_lock.rs` | `codex.sessions` → `ai.transcripts` (retain, coordinated) |
 | `archived_sessions/` | Archive operation (a move). Authoritative. | Same delete path as above. | As above. | As above. | source | `codex.archived-sessions` → `ai.transcripts` |
 | `session_index.jsonl` (+ `.lock`) | Index of thread names. Derived but not rebuilt from rollouts in the code read. | None. | Thread names in pickers. | App stopped. | source: `rollout/src/session_index.rs` | — (`unknown`) |
 | `thread-writer-locks/` | One lock per live thread writer (+ `.coordination.lock`). Runtime coordination. | Released by the writer. | A running session can lose exclusion. | Never while a session runs. | source: `rollout/src/writer_lock.rs` | — |
-| `history.jsonl` | Prompt history (one line per submitted message). Authoritative. | Trimmed to `history.max_bytes` when configured. | Prompt recall. | — | source: `message-history/src/lib.rs` | `codex.history` → `ai.prompt-history` (retain) |
+| `history.jsonl` | Prompt history (one line per submitted message). Authoritative. | Trimmed to `history.max_bytes` when configured. | Prompt recall. | — | source: `message-history/src/lib.rs` | `codex.history` → `ai.prompt-history` (retain, unsupported) |
 
 ### Databases
 
@@ -62,8 +66,8 @@ which reports itself unavailable instead.
 
 | Entry | Content | Tool cleanup | Loss | Evidence | Rule → policy |
 |---|---|---|---|---|---|
-| `state_5.sqlite` | Thread metadata, projects, sections, attachments. Partly backfilled from rollouts, but holds more than the rollouts do. | Rebuilt empty on corruption. | Thread organization, projects, metadata not in rollouts. | source: `state/src/sqlite.rs` | `codex.state-db` → `codex.state-db` (retain) |
-| `logs_2.sqlite` | Structured logs. | **Ten-day retention** with background reclamation. | Diagnostic history. | source: `state/src/runtime/logs_maintenance.rs` | `codex.logs-db` → `codex.logs-db` (tool-managed) |
+| `state_5.sqlite` | Thread metadata, projects, sections, attachments. Partly backfilled from rollouts, but holds more than the rollouts do. | Rebuilt empty on corruption. | Thread organization, projects, metadata not in rollouts. | source: `state/src/sqlite.rs` | `codex.state-db` → `codex.state-db` (retain, coordinated) |
+| `logs_2.sqlite` | Structured logs. | **Ten-day retention** with background reclamation. | Diagnostic history. | source: `state/src/runtime/logs_maintenance.rs` | `codex.logs-db` → `codex.logs-db` (conditional, unsupported) |
 | `goals_1.sqlite`, `memories_1.sqlite`, `memories_v2_1.sqlite` | Goals and the memory pipeline's state. | Rebuilt on corruption; memories reset by `codex debug clear-memories`. | Goals, memory pipeline state. | source | — (`unknown`) |
 | `queue_1.sqlite` | Durable queue of user messages not yet delivered. | — | Undelivered messages. | source | — |
 | `thread_history_1.sqlite` | Thread history store. **Not rebuilt** on corruption. | — | Thread history. | source | — |
@@ -97,27 +101,27 @@ not make it `unknown`; protected content inside it still dominates.
 
 | Entry | Lifecycle | Evidence | Rule → policy |
 |---|---|---|---|
-| `tmp/arg0-macos/codex-arg0<random>/{.lock, apply_patch, applypatch}` | Per-process helper aliases placed on `PATH`, guarded by a lock. Created by *any* invocation (even `--version`); a later invocation removes directories whose lock is free. A running process depends on its own directory. | source: `core/src/config/permissions.rs`; experiment | `codex.tmp` → `ai.session-runtime` (conditional) |
+| `tmp/arg0-macos/codex-arg0<random>/{.lock, apply_patch, applypatch}` | Per-process helper aliases placed on `PATH`, guarded by a lock. Created by *any* invocation (even `--version`); a later invocation removes directories whose lock is free. A running process depends on its own directory. | source: `core/src/config/permissions.rs`; experiment | `codex.tmp` → `ai.session-runtime` (conditional, coordinated) |
 | `.tmp/` | Rollout maintenance and compression locks, plugin sync staging (`plugins/`, `plugins.sha`, `plugins.sync.lock`), installed marketplaces. | source: `core-plugins/src/installed_marketplaces.rs`, `rollout` | — (`unknown`: mixes locks with installed marketplaces) |
-| `shell_snapshots/` | Shell environment snapshots for sessions. **Three-day retention**, removed automatically. | source: `core/src/shell_snapshot.rs` | `codex.shell-snapshots` → `ai.shell-snapshots` (tool-managed) |
+| `shell_snapshots/` | Shell environment snapshots for sessions. **Three-day retention**, removed automatically. | source: `core/src/shell_snapshot.rs` | `codex.shell-snapshots` → `ai.shell-snapshots` (conditional, native) |
 | `ipc/ipc.sock` | IDE context socket. | source | — |
-| `log/` (`codex-tui.log`) | Text log of the terminal UI. Append-only; no rotation found. | source | `codex.logs` → `ai.debug-logs` (conditional) |
+| `log/` (`codex-tui.log`) | Text log of the terminal UI. Append-only; no rotation found. | source | `codex.logs` → `codex.logs` (conditional, unsupported) |
 
 ### User-authored and generated state
 
 | Entry | Authority | Tool cleanup | Evidence | Rule → policy |
 |---|---|---|---|---|
-| `config.toml` | User configuration. | — | source | `codex.config` → `ai.settings` (protected) |
-| `AGENTS.md` | User instructions for every session. | — | source | `codex.instructions` → `ai.user-instructions` (protected) |
+| `config.toml` | User configuration. | — | source | `codex.config` → `ai.settings` (protected, unsupported) |
+| `AGENTS.md` | User instructions for every session. | — | source | `codex.instructions` → `ai.user-instructions` (protected, unsupported) |
 | `rules/` (`default.rules`), `hooks.json` | User execution policy and hooks. | — | source | — |
-| `auth.json` | Credentials (store mode `file`, the default; `keyring` uses the macOS Keychain service `Codex Auth`; `auto`, `ephemeral`). | `codex logout` | source: `login/src/auth/storage.rs` | `codex.auth` → `credentials` (protected) |
-| `memories/` (+ `memories_v2/`, `memories_extensions/`) | Generated by the memory pipeline from sessions, but the user's accumulated memory; no regeneration path once sessions are gone. | `codex debug clear-memories` (resets roots and the memory databases) | source: `memories/write`, `cli/src/main.rs` | `codex.memories` → `ai.memories` (protected) |
-| `skills/` | User skills. | — | source: `skills/src/lib.rs` | `codex.skills` → `ai.user-extensions` (protected) |
-| `skills/.system/` | Bundled system skills, **reinstalled from the binary** (marker `.codex-system-skills.marker`). | Reinstalled at start-up. | source | `codex.system-skills` → `codex.system-skills` (regenerable) |
-| `prompts/` | Custom prompts (older releases). Not found in the source read. | — | unverified | `codex.prompts` → `ai.user-extensions` (protected) |
-| `plugins/` (`cache/`, staging) | Installed plugins and their cache. | `codex plugin uninstall` removes a plugin and its cache. | source: `core-plugins` | `codex.plugins` → `codex.plugins` (tool-managed) |
-| `cache/` | Connector and plugin-catalog caches, refetched from the network. | — | source: `connectors`, `core-plugins` | `codex.cache` → `codex.caches` (regenerable) |
-| `models_cache.json` | Model list, refetched. | — | source: `models-manager/src/manager.rs` | `codex.models-cache` → `codex.caches` (regenerable) |
+| `auth.json` | Credentials (store mode `file`, the default; `keyring` uses the macOS Keychain service `Codex Auth`; `auto`, `ephemeral`). | `codex logout` | source: `login/src/auth/storage.rs` | `codex.auth` → `credentials` (protected, unsupported) |
+| `memories/` (+ `memories_v2/`, `memories_extensions/`) | Generated by the memory pipeline from sessions, but the user's accumulated memory; no regeneration path once sessions are gone. | `codex debug clear-memories` (resets roots and the memory databases) | source: `memories/write`, `cli/src/main.rs` | `codex.memories` → `ai.memories` (protected, unsupported) |
+| `skills/` | User skills. | — | source: `skills/src/lib.rs` | `codex.skills` → `ai.user-extensions` (protected, unsupported) |
+| `skills/.system/` | Bundled system skills, **reinstalled from the binary** (marker `.codex-system-skills.marker`). | Reinstalled at start-up. | source | `codex.system-skills` → `codex.system-skills` (regenerable, native) |
+| `prompts/` | Custom prompts (older releases). Not found in the source read. | — | unverified | `codex.prompts` → `ai.user-extensions` (protected, unsupported) |
+| `plugins/` (`cache/`, staging) | Installed plugins and their cache. | `codex plugin uninstall` removes a plugin and its cache. | source: `core-plugins` | `codex.plugins` → `codex.plugins` (conditional, unsupported) |
+| `cache/` | Connector and plugin-catalog caches, refetched from the network. | — | source: `connectors`, `core-plugins` | `codex.cache` → `codex.caches` (regenerable, unsupported) |
+| `models_cache.json` | Model list, refetched. | — | source: `models-manager/src/manager.rs` | `codex.models-cache` → `codex.caches` (regenerable, unsupported) |
 | `generated_images/`, `attachments`, `visualizations/` | User-visible generated output and attachments. | — | source (names) | — |
 | `installation_id` | Installation identity. | — | source | — |
 
@@ -144,7 +148,7 @@ Classification labels the Application Support directory as
 desktop shell is closed source; nothing here is promoted beyond its
 convention.
 
-## Official mechanisms
+## Tool lifecycle (evidence, never an operation)
 
 | Mechanism | Effect | Evidence |
 |---|---|---|
@@ -156,6 +160,12 @@ convention.
 | Built-in retention | Logs database (ten days), shell snapshots (three days), `tmp/arg0-*` (next invocation). | source; experiment |
 
 No general `codex clean`/`prune` command exists in the source read.
+
+These are recorded as lifecycle evidence on the policies (what removal by
+the tool itself touches, and how the tool retains data). Sweep never runs
+them, and none of them qualifies a capability: sweep's capability rests on
+its own understanding of the unit and its effects (docs/policy.md,
+*Native-only cleanup*).
 
 ## Unresolved
 

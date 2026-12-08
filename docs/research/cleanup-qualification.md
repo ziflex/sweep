@@ -40,9 +40,13 @@ Preconditions: `application-stopped`, `no-active-session`.
 Conclusion: "no process uses this" cannot be *established*. It can only be
 made unlikely. A planner should combine the tool's own session records,
 process identity `(pid, start time)`, open descriptors and mapped regions,
-and lock probes, and treat any positive signal as blocking. The tool's own
-mechanism (`claude purge`, Codex thread delete, `codex plugin uninstall`)
-is preferable wherever it exists, because the tool takes its own locks.
+and lock probes, and treat any positive signal as blocking. The tools' own
+mechanisms (`claude purge`, Codex thread delete, `codex plugin uninstall`)
+take the tools' own locks; that is evidence of what coordination removal
+needs (lifecycle evidence), not something sweep would run: sweep never
+delegates cleanup (AGENTS.md principle 19), so a unit whose removal needs a
+tool's locks or index updates is `coordinated` until sweep itself can
+perform that coordination.
 
 ## Git worktrees
 
@@ -79,13 +83,18 @@ What a planner must establish, all of it racy:
 4. **No active session** using it as its working directory (process
    current directories via `proc_pidinfo(PROC_PIDVNODEPATHINFO)`; tool
    session records).
-5. Removal through `git worktree remove` (never a recursive delete), after
-   revalidating 1–4, so the main repository's metadata stays consistent.
+5. **Coordination with the repository**: removing the worktree directory
+   leaves `<repo>/.git/worktrees/<id>` behind, so a linked worktree is a
+   `coordinated` unit (effect `repository-metadata`). `git worktree remove`
+   and `prune` are lifecycle evidence of what that coordination involves;
+   sweep never runs them. A future native approach would have to update the
+   repository's administrative entry itself, after revalidating 1–4.
 
-Running `git` is process execution: it is outside `sweep` today (AGENTS.md
-principle 10) and would need the same supervision as `--probe`. Reading the
-Git metadata files directly is possible but must then handle every format
-Git supports (packed refs, reftable, alternate object stores).
+Running `git` is process execution, and cleanup through it would be
+delegation: both are outside `sweep` (AGENTS.md principles 10 and 19).
+Reading the Git metadata files directly (for 1–3) is possible but must
+then handle every format Git supports (packed refs, reftable, alternate
+object stores).
 
 ## Filesystem
 
@@ -103,7 +112,7 @@ Preconditions: `live-identity-revalidated`, `no-protected-descendants`,
 | APFS snapshots and Time Machine local snapshots | Blocks referenced by a snapshot are not freed until the snapshot is deleted. | advisory |
 | Mount points and other filesystems | A removal must not cross into another device; compare `dev` of each directory with its parent. | reliable |
 | Active writers | A file being written can be recreated or extended during removal (logs, WAL files). | racy; see processes above |
-| SQLite databases | `X`, `X-wal`, `X-shm` (and `X-journal`) are one unit and must never be split. With the database open, removal is unsafe; the tool's own mechanism is required. | reliable as a rule |
+| SQLite databases | `X`, `X-wal`, `X-shm` (and `X-journal`) are one unit and must never be split. With the database open, removal is unsafe. A database whose rows other data refers to is `coordinated` (effect `application-index`); sweep never uses the tool's mechanism instead. | reliable as a rule |
 | Partial removal | A recursive removal can fail halfway (permissions, `EBUSY`, new entries). The result must report what was removed and what remains, never success. | — |
 | Moving to Trash | Keeps data recoverable but does not free space until emptied, and Trash on another volume differs. | — |
 
@@ -118,17 +127,21 @@ Preconditions: `live-identity-revalidated`, `no-protected-descendants`,
    evidence with explicit uncertainty.
 3. **Git worktree qualification**: linked-worktree identity, ownership
    records per tool, and state including ignored files and unreachable
-   commits. Either supervised `git` execution or a complete metadata
-   reader.
+   commits, from a complete, read-only metadata reader (never `git`
+   execution for cleanup).
 4. **Version detection**: filling `policy::ToolContext` (today always
-   unknown) from the installed tools, only with `--probe`; until then every
-   version-specific affirmative policy is at least `conditional`.
-5. **Planner output that carries the assessment**: disposition, impacts,
-   preconditions and reasons per entry, the sizing from `unique` bytes, and
-   which preconditions were established, with how.
+   unknown) with exact releases, pre-release tags included, only with
+   `--probe`; until then every version-specific affirmative policy is at
+   least `conditional` and `unsupported`.
+5. **Planner output that carries the assessment**: disposition, capability,
+   unit, effects, impacts, preconditions and reasons per *unit* (never an
+   entry inside a unit), bound to the scan identity, the sizing from
+   `unique` bytes, and which preconditions were established, with how.
 6. **A reviewed exception to the read-only guard** (AGENTS.md principle 3,
    `clippy.toml`) for exactly one mutating module, with descriptor-relative
    operations only, dry-run by default and explicit confirmation.
-7. **Tool mechanisms first**: where a policy names a mechanism
-   (`tool-managed`), a planner should recommend it instead of removing
-   files.
+7. **Native-only**: sweep performs every operation itself, on `native`
+   units first; `coordinated` units need sweep's own implementation of the
+   coordination (index, configuration or repository metadata updates)
+   before they can be planned. Tool mechanisms are lifecycle evidence and
+   are never run or recommended in place of sweep's own operation.

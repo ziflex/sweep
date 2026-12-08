@@ -34,8 +34,9 @@ applications bundle.
 
 * **Evidence status on every claim.** Each observation is tagged
   `source-confirmed`, `documented`, `experimentally-observed`,
-  `conventional` or `unverified` ([sources.md](sources.md)), with the tool
-  version it applies to. A layout confirmed by source is not, by itself, a
+  `uncontrolled-observation`, `conventional` or `unverified`
+  ([sources.md](sources.md)), with the releases it applies to (never more
+  than were read or observed). A layout confirmed by source is not, by itself, a
   confirmed cleanup behaviour; the tables name the behaviour's own evidence.
 * **Real user state is listed, never read.** The developer's Codex and
   Claude directories were inspected by entry *name and metadata only*
@@ -43,11 +44,13 @@ applications bundle.
   databases, logs) was opened. Only tool-defined names are recorded here;
   session ids, project names, user names and paths are replaced by
   placeholders such as `<session>` and `<project>`.
-* **Experiments are confined to scratch directories.** Binaries ran only
-  with `HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR` pointing at freshly
-  created, disposable directories, without credentials, with short
-  offline invocations (`--version`, `--help`, `login status`, `mcp list`,
-  `-p` without credentials). The real tool state was never modified.
+* **Experiments were pointed at scratch directories, not isolated.**
+  Binaries ran with `HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR` pointing at
+  freshly created, disposable directories, without credentials, with short
+  invocations intended to stay offline. That is redirection, not isolation;
+  see [Experiment isolation](#experiment-isolation). The real tool state
+  was not modified (the redirected directories held everything the tools
+  were observed to write).
 * **Source is read, not executed.** The Codex repository was cloned
   shallowly at a pinned commit outside the repository and only read.
 * **Closed-source applications.** For Claude Desktop and the Codex desktop
@@ -60,9 +63,39 @@ applications bundle.
 * `~/.codex` means `$CODEX_HOME` (default `~/.codex`); `~/.claude` means
   `$CLAUDE_CONFIG_DIR` (default `~/.claude`).
 * "Cleanup behaviour" is what the *tool itself* removes, when, and through
-  which supported mechanism. "Loss" is what is gone if the entry is removed
+  which supported mechanism (lifecycle evidence; sweep never runs it). "Loss" is what is gone if the entry is removed
   outside the tool.
 * "Classification" names the `sweep` rule id that labels the entry
   ([../classification.md](../classification.md)); "policy" names the policy
   id ([../policy.md](../policy.md#policy-inventory)). A dash means the entry
   has no rule (or no policy) and resolves to `unknown`.
+
+## Experiment isolation
+
+Task 4 recorded its experiments as `experimentally-observed`. Task 4a
+re-examined what was actually established and downgraded them to
+`uncontrolled-observation`; no history was reconstructed, and no new
+experiment was run, because adequate isolation could not be established on
+this machine with the tools at hand.
+
+| Property | Used in the Task 4 experiments | Established? |
+|---|---|---|
+| Configuration redirection | `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR` set to fresh scratch directories | yes |
+| No credentials | none supplied; `-p` and `login status` without a login | yes (for the files in the scratch directories) |
+| Invocations | `--version`, `--help`, `login status`, `mcp list`, `-p` (Claude Code 2.1.335, `codex-cli 0.174.0-alpha.17`), Git 2.56.1 worktree commands in a disposable repository | recorded |
+| Network restriction | none; the invocations were only *intended* to stay offline | **no** |
+| Credential stores | the user's login Keychain was reachable; Claude Code keys its Keychain entry by configuration directory, so a redirected directory reads a different entry, but access was not prevented | **no** |
+| Write boundary | none enforced; writes outside the scratch directories were not prevented or audited | **no** |
+| Process supervision | processes were run directly, without a supervised process group, timeouts or a record of children | **no** |
+
+Consequences:
+
+* The observations remain useful as **layout** evidence (which names a
+  release creates), tagged `uncontrolled-observation`; they qualify no
+  consequence, regeneration or removal-scope claim, no regenerable
+  disposition and no native capability.
+* A new experiment is admissible only with all four properties
+  established (for example: a dedicated user account or VM without
+  network, no Keychain access, a sandbox profile that denies writes
+  outside the scratch directory, a supervised process group), and never
+  against the user's real tool state.
