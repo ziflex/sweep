@@ -116,13 +116,24 @@ fn ctrl(t: &mut Harness, c: char) {
 
 /// Replaces wall-clock figures (scan duration, query time) so screens
 /// compare byte for byte. Durations are Go-style (`12.3ms`, `1.2s`, `450µs`).
-fn normalize(screen: &str) -> String {
+/// A line that fills the screen `width` is clipped by the terminal after a
+/// duration-dependent number of characters: such a line is cut as if the
+/// duration had been `MAX_DURATION` characters wide, so the comparison does
+/// not depend on how long the scan took.
+fn normalize(screen: &str, width: Option<usize>) -> String {
+    const MAX_DURATION: usize = 10;
     let mut out = String::with_capacity(screen.len());
     for line in screen.lines() {
+        let full = width.is_some_and(|w| line.chars().count() >= w);
+        let mut l = String::with_capacity(line.len());
+        // (chars of `l` after the first placeholder, original start column)
+        let mut first_duration: Option<(usize, usize)> = None;
+        let mut col = 0usize;
         let mut first = true;
         for word in line.split(' ') {
             if !first {
-                out.push(' ');
+                l.push(' ');
+                col += 1;
             }
             first = false;
             let core = word.trim_end_matches([',', ')', ';', '.']);
@@ -133,19 +144,48 @@ fn normalize(screen: &str) -> String {
                     .chars()
                     .all(|c| c.is_ascii_digit() || ".hmsnµ".contains(c));
             if is_duration {
-                out.push_str("<t>");
-                out.push_str(tail);
+                l.push_str("<t>");
+                if first_duration.is_none() {
+                    first_duration = Some((l.chars().count(), col));
+                }
+                l.push_str(tail);
             } else {
-                out.push_str(word);
+                l.push_str(word);
             }
+            col += word.chars().count();
         }
+        if let (true, Some(w), Some((at, start))) = (full, width, first_duration) {
+            let keep = w.saturating_sub(start + MAX_DURATION);
+            l = l.chars().take(at + keep).collect();
+        }
+        out.push_str(&l);
         out.push('\n');
     }
     out
 }
 
+/// The width encoded in a golden name (`overview-80x24` → 80).
+fn width_of(name: &str) -> Option<usize> {
+    let dims = name.rsplit('-').next()?;
+    dims.split('x').next()?.parse().ok()
+}
+
+#[test]
+fn golden_normalization_does_not_depend_on_the_duration() {
+    // The same 40-column line, clipped after durations of different widths.
+    let line = |d: &str| {
+        let full = format!("Scanned 11 entries in {d} · 1 location is missing");
+        full.chars().take(40).collect::<String>()
+    };
+    let short = normalize(&line("3ms"), Some(40));
+    assert_eq!(normalize(&line("123.456ms"), Some(40)), short);
+    assert_eq!(normalize(&line("1.2s"), Some(40)), short);
+    // Lines narrower than the screen keep their text.
+    assert_eq!(normalize("took 3ms · done", Some(40)), "took <t> · done\n");
+}
+
 fn golden(name: &str, screen: &str) {
-    let got = normalize(screen);
+    let got = normalize(screen, width_of(name));
     assert!(!got.contains('\x1b'), "escape byte in {name}");
     let path = format!("{}/tests/golden/tui-{name}.txt", env!("CARGO_MANIFEST_DIR"));
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
