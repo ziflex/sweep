@@ -9,7 +9,10 @@
 //! Measured: registry validation, `Assessor::new` (the per-scan preparation
 //! proportional to labelled entries), assessing every artifact root of the
 //! summary, 1 000 point assessments spread over the result, the nested
-//! worktree case, and the memory of the assessor next to the classification
+//! worktree case, an artifact 200 levels deep, independently scanned nested
+//! roots (excluded placeholders in a covering tree), a result with ~100k
+//! labelled entries, repeated interactive assessment of a browsed
+//! directory, and the memory of the assessor next to the classification
 //! index it is derived from. `cargo test --benches` runs every benchmark once
 //! on the small input; `cargo bench --bench policy` measures all sizes and
 //! prints the figures `docs/performance.md` quotes.
@@ -322,7 +325,7 @@ fn trees(c: &mut Criterion) {
         let t1 = Instant::now();
         let all: Vec<Assessment> = roots.iter().map(|n| a.assess(*n)).collect();
         let assess = t1.elapsed();
-        let mut by = [0usize; 6];
+        let mut by = vec![0usize; Disposition::ALL.len()];
         for x in &all {
             by[x.disposition.restrictiveness() as usize] += 1;
         }
@@ -423,5 +426,309 @@ fn nested_worktrees(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, registry, trees, nested_worktrees);
+
+/// A synthetic entry: a file (`kids: None`) or a directory.
+struct N {
+    name: String,
+    state: State,
+    kids: Option<Vec<N>>,
+}
+
+fn file(name: &str) -> N {
+    N {
+        name: name.to_string(),
+        state: State::Scanned,
+        kids: None,
+    }
+}
+
+fn dir(name: &str, kids: Vec<N>) -> N {
+    N {
+        name: name.to_string(),
+        state: State::Scanned,
+        kids: Some(kids),
+    }
+}
+
+/// A directory the covering traversal did not enter (no children).
+fn placeholder(name: &str, state: State) -> N {
+    N {
+        name: name.to_string(),
+        state,
+        kids: Some(Vec::new()),
+    }
+}
+
+fn add_kids(b: &mut ScanBuilder, parent: NodeId, kids: &mut [N], ino: &mut u64) {
+    if kids.is_empty() {
+        return;
+    }
+    kids.sort_by(|a, b| a.name.cmp(&b.name));
+    let metas: Vec<Meta> = kids
+        .iter()
+        .enumerate()
+        .map(|(i, k)| match k.kids {
+            Some(_) => dir_meta(ino),
+            None => file_meta(ino, 1_000 + (i as u64 * 7919) % 100_000),
+        })
+        .collect();
+    let first = b
+        .add_children(
+            parent,
+            kids.iter().zip(&metas).map(|(k, m)| ChildSpec {
+                name: k.name.as_bytes(),
+                meta: Some(m),
+                kind: m.kind,
+                state: k.state,
+            }),
+        )
+        .unwrap();
+    for (i, k) in kids.iter_mut().enumerate() {
+        if k.state == State::Scanned
+            && let Some(sub) = k.kids.as_mut()
+        {
+            add_kids(b, NodeId::from_index(first.index() + i), sub, ino);
+        }
+    }
+}
+
+/// Builds one tree per `(root path, children)`, each a requested root.
+fn build_trees(trees: Vec<(&str, Vec<N>)>) -> ScanResult {
+    let mut ino = 1;
+    let mut b = ScanBuilder::new();
+    let mut roots = Vec::new();
+    for (path, mut kids) in trees {
+        let t = b
+            .add_tree(path.as_bytes(), &dir_meta(&mut ino), State::Scanned)
+            .unwrap();
+        add_kids(&mut b, t, &mut kids, &mut ino);
+        roots.push(RootRecord {
+            requested: PathBuf::from(path),
+            path: Some(PathBuf::from(path)),
+            status: RootStatus::Scanned,
+            node: Some(t),
+            issue: None,
+        });
+    }
+    b.finish(roots, ScanInfo::default())
+}
+
+fn files(n: usize) -> Vec<N> {
+    (0..n).map(|i| file(&format!("f{i:04}.dat"))).collect()
+}
+
+fn rust_crate(name: &str, n: usize) -> N {
+    dir(
+        name,
+        vec![
+            file("Cargo.toml"),
+            dir("src", files(n)),
+            dir(
+                "target",
+                vec![file("CACHEDIR.TAG"), dir("debug", files(n))],
+            ),
+        ],
+    )
+}
+
+fn home_locations(home: &str) -> Locations {
+    let targets = sweep::targets::resolve(&sweep::targets::Env {
+        home: PathBuf::from(home),
+        getenv: &|_| None,
+        read_file: &|_| None,
+        probe: None,
+    });
+    Locations::from_targets(std::path::Path::new(home), &targets)
+}
+
+/// Finds an absolute path through the result's entry points.
+fn at(res: &ScanResult, path: &str) -> NodeId {
+    sweep::storage::locate::find(res, path.as_bytes()).unwrap_or_else(|| panic!("{path}"))
+}
+
+fn prepared(
+    c: &mut Criterion,
+    group: &str,
+    res: &ScanResult,
+    locs: &Locations,
+    points: &[(&str, NodeId)],
+    rounds: usize,
+) {
+    let cls = classify(res, locs, 1, &|| false).unwrap();
+    let reg = Registry::builtin().unwrap();
+    let tools = ToolContext::unknown();
+    let a = Assessor::new(res, &cls, &reg, &tools, &|| false).unwrap();
+    for (name, n) in points {
+        let x = a.assess(*n);
+        eprintln!(
+            "{group}: entries={} labelled={} {name}={:?} reasons={}",
+            res.len(),
+            cls.direct_len(),
+            x.disposition,
+            x.reasons.len()
+        );
+    }
+    let mut g = c.benchmark_group(group);
+    g.sample_size(10);
+    g.bench_function("assessor_new", |b| {
+        b.iter(|| Assessor::new(res, &cls, &reg, &tools, &|| false).unwrap())
+    });
+    g.bench_function(format!("assess_points_x{rounds}"), |b| {
+        b.iter(|| {
+            (0..rounds)
+                .map(|_| {
+                    points
+                        .iter()
+                        .map(|(_, n)| a.assess(*n).reasons.len())
+                        .sum::<usize>()
+                })
+                .sum::<usize>()
+        })
+    });
+    g.finish();
+}
+
+/// A Rust crate 200 directories deep, with labelled entries on the way.
+fn deep_nesting(c: &mut Criterion) {
+    let depth = if full_run() { 200 } else { 20 };
+    let mut cur = rust_crate("crate", 8);
+    for i in (0..depth).rev() {
+        let mut k = files(2);
+        k.push(cur);
+        if i % 10 == 0 {
+            k.push(dir("node_modules", files(2)));
+            k.push(file("package.json"));
+        }
+        cur = dir(&format!("d{i:03}"), k);
+    }
+    let res = build_trees(vec![("/r", vec![cur])]);
+    let mut deep = String::from("/r");
+    for i in 0..depth {
+        deep.push_str(&format!("/d{i:03}"));
+    }
+    let points = [
+        ("top", at(&res, "/r")),
+        ("middle", at(&res, &format!("/r/d000/d001"))),
+        ("target", at(&res, &format!("{deep}/crate/target"))),
+        ("leaf", at(&res, &format!("{deep}/crate/target/debug/f0000.dat"))),
+    ];
+    prepared(c, "policy/deep_nesting", &res, &locations(), &points, 1);
+}
+
+/// `sweep /h /h/p0 … /h/.claude` with the nested roots excluded from the
+/// covering traversal: each nested root is its own tree, and the covering
+/// tree holds placeholders for them.
+fn nested_roots(c: &mut Criterion) {
+    let n = if full_run() { 64 } else { 8 };
+    let mut home = vec![
+        placeholder(".claude", State::Excluded),
+        dir("docs", files(20)),
+    ];
+    let mut trees = Vec::new();
+    for i in 0..n {
+        home.push(placeholder(&format!("p{i:02}"), State::Excluded));
+    }
+    let mut paths = Vec::new();
+    for i in 0..n {
+        paths.push(format!("/h/p{i:02}"));
+    }
+    trees.push(("/h", home));
+    trees.push((
+        "/h/.claude",
+        vec![
+            file(".credentials.json"),
+            dir("debug", files(8)),
+            file("settings.json"),
+        ],
+    ));
+    for p in &paths {
+        let c = rust_crate("x", 8);
+        trees.push((p.as_str(), c.kids.unwrap_or_default()));
+    }
+    let res = build_trees(trees);
+    let mut points = vec![("home", at(&res, "/h")), ("claude", at(&res, "/h/.claude"))];
+    points.push(("p00/target", at(&res, "/h/p00/target")));
+    points.push(("p00/leaf", at(&res, "/h/p00/target/debug/f0000.dat")));
+    prepared(
+        c,
+        "policy/nested_roots",
+        &res,
+        &home_locations("/h"),
+        &points,
+        1,
+    );
+}
+
+/// ~100k entries with a direct label (Rust crates with `target` and
+/// `src`, Node packages with `node_modules`).
+fn many_labels(c: &mut Criterion) {
+    let crates = if full_run() { 25_000 } else { 1_000 };
+    let mut kids = Vec::new();
+    for i in 0..crates {
+        if i % 2 == 0 {
+            kids.push(rust_crate(&format!("c{i:05}"), 0));
+        } else {
+            kids.push(dir(
+                &format!("c{i:05}"),
+                vec![file("package.json"), dir("node_modules", files(1))],
+            ));
+        }
+    }
+    let res = build_trees(vec![("/r", vec![dir("work", kids)])]);
+    let points = [("work", at(&res, "/r/work")), ("top", at(&res, "/r"))];
+    prepared(c, "policy/many_labels", &res, &locations(), &points, 1);
+}
+
+/// The explorer browsing one directory: every child of `/r/mono` (1 000
+/// entries) assessed, ten times over one assessor.
+fn interactive(c: &mut Criterion) {
+    let shape = Shape {
+        packages: 2,
+        files: 2,
+        depth: 1,
+        misc: 1,
+        mono: 1000,
+        sessions: 10,
+        worktrees: 1,
+    };
+    let res = build(&shape);
+    let mono = find(&res, "/r/mono");
+    let names: Vec<String> = (0..1000).map(|i| format!("child{i}")).collect();
+    let points: Vec<(&str, NodeId)> = res
+        .node(mono)
+        .children()
+        .zip(&names)
+        .map(|(c, n)| (n.as_str(), c))
+        .collect();
+    let mut g = c.benchmark_group("policy/interactive");
+    g.sample_size(10);
+    let cls = classify(&res, &locations(), 1, &|| false).unwrap();
+    let reg = Registry::builtin().unwrap();
+    let tools = ToolContext::unknown();
+    let a = Assessor::new(&res, &cls, &reg, &tools, &|| false).unwrap();
+    g.bench_function("browse_1000_x10", |b| {
+        b.iter(|| {
+            (0..10)
+                .map(|_| {
+                    points
+                        .iter()
+                        .map(|(_, n)| a.assess(*n).reasons.len())
+                        .sum::<usize>()
+                })
+                .sum::<usize>()
+        })
+    });
+    g.finish();
+}
+
+criterion_group!(
+    benches,
+    registry,
+    trees,
+    nested_worktrees,
+    deep_nesting,
+    nested_roots,
+    many_labels,
+    interactive
+);
 criterion_main!(benches);
