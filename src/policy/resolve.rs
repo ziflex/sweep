@@ -413,6 +413,12 @@ pub struct Assessor<'a> {
     tree_facts: Vec<Facts>,
     /// The tree's representation in another tree has content of its own.
     tree_conflict: Vec<bool>,
+    /// The tree holding each attachment's anchor and representation (or
+    /// [`NO`]): an assessment only checks attachments into its own tree.
+    tree_anchor_in: Vec<(u32, u32)>,
+    /// `(tree root, rank in path order)`, sorted by root id: trees are
+    /// ordered by path, so entries of different trees compare by rank.
+    tree_rank: Vec<(u32, u32)>,
     /// Companion suffixes of the registry's policies.
     suffixes: Vec<&'static str>,
     git_repository: Option<RuleId>,
@@ -457,9 +463,19 @@ impl<'a> Assessor<'a> {
             attach: Vec::new(),
             tree_facts: Vec::new(),
             tree_conflict: Vec::new(),
+            tree_anchor_in: Vec::new(),
+            tree_rank: Vec::new(),
             suffixes,
             git_repository: crate::classify::rules::by_id("git.repository"),
         };
+        let mut rank: Vec<(u32, u32)> = res
+            .trees()
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.0, u32::try_from(i).unwrap_or(u32::MAX)))
+            .collect();
+        rank.sort_unstable();
+        a.tree_rank = rank;
         // Nearest labelled ancestors. A parent's id is smaller than its
         // children's, and `directs` is sorted by id, so `up[i] < i`.
         for (i, d) in directs.iter().enumerate() {
@@ -537,6 +553,7 @@ impl<'a> Assessor<'a> {
             + (self.kids.capacity() + self.kid_start.capacity()) * 4
             + self.attach.capacity() * std::mem::size_of::<Attachment>()
             + self.tree_conflict.capacity()
+            + (self.tree_anchor_in.capacity() + self.tree_rank.capacity()) * 8
             + self.suffixes.capacity() * std::mem::size_of::<&str>()
     }
 
@@ -730,7 +747,16 @@ impl<'a> Assessor<'a> {
         };
         let mut nested = NO;
         let mut duplicate = NO;
+        let mine = if self.attach.len() > 1 {
+            locate::tree_of(res, node).0
+        } else {
+            NO
+        };
         for (k, at) in self.attach.iter().enumerate() {
+            let (anchor_in, rep_in) = self.tree_anchor_in[k];
+            if anchor_in != mine && rep_in != mine && at.tree != node {
+                continue;
+            }
             let rep_here = at
                 .representation
                 .is_some_and(|r| r == node || self.is_below(r, node));
@@ -1412,6 +1438,18 @@ impl<'a> Assessor<'a> {
         }
         self.tree_facts = total;
         self.tree_conflict = conflict;
+        self.tree_anchor_in = self
+            .attach
+            .iter()
+            .map(|a| {
+                let anchor = match a.anchor {
+                    Anchor::At(x) | Anchor::Below(x) => locate::tree_of(res, x).0,
+                    Anchor::Detached => NO,
+                };
+                let rep = a.representation.map_or(NO, |r| locate::tree_of(res, r).0);
+                (anchor, rep)
+            })
+            .collect();
         Ok(())
     }
 
@@ -1500,11 +1538,14 @@ impl<'a> Assessor<'a> {
                     y = py;
                 }
                 _ => {
-                    // Different trees: compare their root paths.
-                    let (mut pa, mut pb) = (Vec::new(), Vec::new());
-                    res.node(x).path_bytes(&mut pa);
-                    res.node(y).path_bytes(&mut pb);
-                    return pa.cmp(&pb).then(x.cmp(&y));
+                    // Different trees: their order by root path (the
+                    // result's tree order).
+                    let rank = |t: NodeId| {
+                        self.tree_rank
+                            .binary_search_by_key(&t.0, |r| r.0)
+                            .map_or(u32::MAX, |i| self.tree_rank[i].1)
+                    };
+                    return rank(x).cmp(&rank(y)).then(x.cmp(&y));
                 }
             }
         }

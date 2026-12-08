@@ -464,3 +464,64 @@ release build, criterion medians, 10 samples; assessment is single-threaded.
 
 Reproduce: `cargo bench --bench policy` (`cargo test --benches` runs each
 case once on the smallest input and prints the same figures).
+
+### Re-run after native-only cleanup, units and cross-tree resolution (task 4a)
+
+Same machine, method and inputs; criterion medians against the saved
+Task 4 baseline (`cargo bench --bench policy -- --save-baseline task4` at
+`fa7fa4f`, then `-- --baseline task4`). The bench gained four shapes before
+any code change, so every row has a before figure: deep nesting (an
+artifact 200 levels down), nested roots (64 excluded placeholders plus
+independently scanned `~/.claude` and project trees), many labels (25k
+crates, 62 500 labelled entries) and interactive browsing (1 000 points,
+ten times over one assessor).
+
+| Case | Before (Task 4) | After (Task 4a) | Change |
+|---|---:|---:|---:|
+| registry validation (32 policies) | 4.18 µs | 4.51 µs | +7% |
+| 100k: `Assessor::new` | 44.9 µs | 55.5 µs | +24% |
+| 100k: assess every artifact root | 164 µs | 225 µs | +39% |
+| 100k: 1 000 spread points | 558 µs | 650 µs | +14% |
+| 400k: `Assessor::new` | 126 µs | 149 µs | +16% |
+| 400k: assess every artifact root | 448 µs | 595 µs | +32% |
+| 400k: 1 000 spread points | 1.42 ms | 1.54 ms | +7% |
+| 800k: `Assessor::new` | 441 µs | 506 µs | +13% |
+| 800k: assess every artifact root | 1.55 ms | 2.09 ms | +34% |
+| 800k: 1 000 spread points | 2.27 ms | 2.43 ms | +5% |
+| nested worktrees: `Assessor::new` | 6.98 ms | 12.6 ms | +78% |
+| nested worktrees: assess top | 322 ns | 456 ns | +41% |
+| deep nesting: `Assessor::new` | 23.7 µs | 24.2 µs | +2% |
+| deep nesting: four points | 2.08 µs | 3.96 µs | +91% |
+| nested roots: `Assessor::new` | 7.92 µs | 35.4 µs | +357% |
+| nested roots: four points | 0.54 µs | 2.07 µs | +297% |
+| many labels: `Assessor::new` | 3.57 ms | 3.91 ms | +8% |
+| many labels: two points | 746 µs | 693 µs | −7% |
+| interactive: 1 000 points × 10 | 1.31 ms | 1.76 ms | +35% |
+
+Memory: 58 / 164 / 534 KiB before, 63 / 177 / 574 KiB after at
+100k / 400k / 844k entries (about 57 bytes per labelled entry: the covering
+collection is now recorded too, and the fold carries capability and
+effects); per tree, one attachment, fold, conflict bit and rank.
+`size_of::<Assessment>()` went from 88 to 72 bytes (no mechanism),
+`Reason` stays 12 bytes, `Policy` went from 160 to 128 bytes.
+
+Where the time goes, and why it is accepted:
+
+* **Every assessment resolves a unit** (own labels, a walk to the nearest
+  unit-defining ancestor, the companion check for unlabelled files): about
+  +0.05 µs per artifact root, +0.1–0.2 µs per point, proportional to the
+  path depth. Deep nesting shows it most (200 levels: 1 µs per point).
+* **Nested roots** were cheap before because they were ignored: the
+  baseline assessed the home as `unknown` although `~/.claude` was
+  protected (the F4 defect). Preparing now folds each of the 65 trees
+  (35 µs) and an assessment checks only the attachments into its own tree;
+  entries of different trees are ordered by the tree's rank in path order
+  instead of by allocating their root paths (that alone took the points
+  from 8.5 µs to 2.1 µs during this work).
+* **Hardened coverage** checks that every covered entry lies in a
+  qualified linked worktree (a walk to the collection with a gitfile
+  lookup per level): +5.6 ms over 1 365 nested worktree and project labels
+  in 513k entries.
+
+The architecture stays sparse: nothing is allocated per scanned entry, and
+preparation remains proportional to labelled entries and trees.
