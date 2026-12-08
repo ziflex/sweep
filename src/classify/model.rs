@@ -6,6 +6,9 @@
 //! question that this crate does not answer (docs/classification.md,
 //! *Safety limitations*).
 
+use crate::platform::Kind as FsKind;
+use crate::storage::{Node, State};
+
 macro_rules! name_enum {
     ($(#[$m:meta])* $n:ident { $($(#[$vm:meta])* $var:ident => $s:literal),+ $(,)? }) => {
         $(#[$m])*
@@ -189,6 +192,18 @@ name_enum! {
     }
 }
 
+impl Scope {
+    /// The entry kind a registered-location rule of this scope describes:
+    /// every documented single-entry location is a regular file (settings,
+    /// history, credentials); every subtree location is a directory.
+    pub const fn location_entry(self) -> Expect {
+        match self {
+            Scope::Entry => Expect::FILE,
+            Scope::Subtree => Expect::DIR,
+        }
+    }
+}
+
 name_enum! {
     /// Independent sources of labels. An entry can carry one label of each
     /// layer; they complement each other (an agent worktree that contains a
@@ -198,6 +213,79 @@ name_enum! {
         Location => "location",
         /// Project structure found in the scanned tree.
         Project => "project",
+    }
+}
+
+/// The filesystem entry kinds a rule or an item of evidence accepts.
+///
+/// Typed predicates make classification depend on what the scan actually
+/// observed about an entry, not only on its name: a directory called
+/// `Cargo.toml` is not a Cargo manifest, and a symbolic link is never
+/// treated as its destination (links are not followed for evidence).
+/// Only entries whose metadata was read can satisfy a predicate: a kind
+/// guessed from a directory listing alone (no `lstat`) is not evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Expect(u8);
+
+impl Expect {
+    /// A regular file.
+    pub const FILE: Expect = Expect(1 << FsKind::File as u8);
+    /// A directory.
+    pub const DIR: Expect = Expect(1 << FsKind::Dir as u8);
+    /// A regular file or a directory (`.git` is a directory in a clone and
+    /// a file in a linked worktree).
+    pub const FILE_OR_DIR: Expect = Expect(Self::FILE.0 | Self::DIR.0);
+
+    fn kind_ok(self, k: FsKind) -> bool {
+        // Symlink, Unknown and Other are never in a set.
+        matches!(k, FsKind::File | FsKind::Dir) && self.0 & (1 << k as u8) != 0
+    }
+
+    /// The entry a rule labels: its kind is established (metadata read) and
+    /// expected. Any scan state is accepted: an unreadable directory is
+    /// still a directory, and its unread contents stay unknown.
+    pub fn describes(self, n: Node<'_>) -> bool {
+        n.has_meta() && self.kind_ok(n.kind())
+    }
+
+    /// An entry used as evidence for another one (a project marker, a
+    /// signature file, a corroborating child): kind established and
+    /// expected, and not excluded by policy (an excluded entry is outside
+    /// the requested scope and is not used as evidence).
+    pub fn evidences(self, n: Node<'_>) -> bool {
+        self.describes(n) && n.state() != State::Excluded
+    }
+
+    /// Human-readable name (documentation and diagnostics).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Expect::FILE => "file",
+            Expect::DIR => "directory",
+            _ => "file or directory",
+        }
+    }
+}
+
+/// A named child expected to be of a given kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evid {
+    pub name: &'static str,
+    pub expect: Expect,
+}
+
+/// A regular file named `name`.
+pub const fn file(name: &'static str) -> Evid {
+    Evid {
+        name,
+        expect: Expect::FILE,
+    }
+}
+
+/// A directory named `name`.
+pub const fn dir(name: &'static str) -> Evid {
+    Evid {
+        name,
+        expect: Expect::DIR,
     }
 }
 
@@ -258,6 +346,15 @@ impl Marker {
         }
     }
 
+    /// The kind of entry the marker must be: a regular file, except `.git`
+    /// (a directory in a clone, a file in a linked worktree).
+    pub fn expect(self) -> Expect {
+        match self {
+            Marker::Git => Expect::FILE_OR_DIR,
+            _ => Expect::FILE,
+        }
+    }
+
     pub fn ecosystem(self) -> Ecosystem {
         match self {
             Marker::CargoToml => Ecosystem::Rust,
@@ -299,11 +396,11 @@ pub enum Place {
     Beside {
         markers: &'static [Marker],
         path: &'static str,
-        corroborate: &'static [&'static str],
+        corroborate: &'static [Evid],
     },
     /// A directory that has every listed child (the tool's own signature
     /// files), whatever its name.
-    Signature { all: &'static [&'static str] },
+    Signature { all: &'static [Evid] },
     /// A directory with exactly one of these names, in any context. Only
     /// for names a tool or standard defines and users do not pick.
     Named { names: &'static [&'static str] },
@@ -324,6 +421,10 @@ pub struct Rule {
     /// stores, build outputs and caches are not projects of their own.
     pub opaque: bool,
     pub place: Place,
+    /// The kind of entry the rule describes. A path or name occupied by an
+    /// entry of another kind (a file where a directory is documented, a
+    /// symbolic link) does not match.
+    pub entry: Expect,
     /// Evidence inventory key (docs/classification.md, *Source and evidence
     /// inventory*).
     pub source: &'static str,
@@ -332,6 +433,12 @@ pub struct Rule {
 impl Rule {
     pub const fn opaque(mut self) -> Rule {
         self.opaque = true;
+        self
+    }
+
+    /// Overrides the described entry kind.
+    pub const fn describes(mut self, e: Expect) -> Rule {
+        self.entry = e;
         self
     }
 

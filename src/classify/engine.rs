@@ -8,7 +8,7 @@
 //! 4096 directories.
 
 use super::index::{BuildStats, Classification, Direct, Label, NO_ALT};
-use super::model::{Confidence, Layer, Marker, Place, Rule, RuleId, Scope};
+use super::model::{Confidence, Evid, Expect, Layer, Marker, Place, Rule, RuleId, Scope};
 use super::rules;
 use crate::platform::Kind;
 use crate::storage::{NodeId, ScanResult};
@@ -58,7 +58,7 @@ struct Beside {
     /// Bits of `keys` (0 = any project marker).
     markers: u64,
     path: Vec<&'static [u8]>,
-    corroborate: Vec<&'static [u8]>,
+    corroborate: &'static [Evid],
 }
 
 struct Sig {
@@ -74,9 +74,11 @@ struct LocRule {
 /// The rule table prepared for matching. Cheap to build (a few hundred
 /// rules); built per classification so no global state is needed.
 struct Compiled {
-    /// Child names whose presence is tested in every directory: the
-    /// markers (index = `Marker as usize`) then the signature files.
-    keys: Vec<&'static [u8]>,
+    /// Typed children whose presence is tested in every directory: the
+    /// markers (index = `Marker as usize`) then the signature entries. A
+    /// key is present only when a child of that name satisfies its
+    /// [`Expect::evidences`] predicate.
+    keys: Vec<(&'static [u8], Expect)>,
     marker_mask: u64,
     roots: [u16; Marker::ALL.len()],
     beside: Vec<Beside>,
@@ -96,12 +98,14 @@ fn comps(path: &'static str) -> Vec<&'static [u8]> {
 impl Compiled {
     fn new() -> Compiled {
         let all = rules::all();
-        let mut keys: Vec<&'static [u8]> =
-            Marker::ALL.iter().map(|m| m.file().as_bytes()).collect();
-        let key = |name: &'static str, keys: &mut Vec<&'static [u8]>| -> u64 {
-            let b = name.as_bytes();
-            let i = keys.iter().position(|k| *k == b).unwrap_or_else(|| {
-                keys.push(b);
+        let mut keys: Vec<(&'static [u8], Expect)> = Marker::ALL
+            .iter()
+            .map(|m| (m.file().as_bytes(), m.expect()))
+            .collect();
+        let key = |e: &Evid, keys: &mut Vec<(&'static [u8], Expect)>| -> u64 {
+            let k = (e.name.as_bytes(), e.expect);
+            let i = keys.iter().position(|x| *x == k).unwrap_or_else(|| {
+                keys.push(k);
                 keys.len() - 1
             });
             1u64 << i
@@ -135,10 +139,11 @@ impl Compiled {
                     rule: idx,
                     markers: markers.iter().fold(0, |a, m| a | (1u64 << (*m as u32))),
                     path: comps(path),
-                    corroborate: corroborate.iter().map(|s| s.as_bytes()).collect(),
+                    corroborate,
                 }),
                 Place::Signature { all: files } => {
                     let mask = files.iter().fold(0, |a, f| a | key(f, &mut keys));
+                    debug_assert!(keys.len() <= 64, "key bitmask overflow");
                     c.sigs.push(Sig { rule: idx, mask });
                 }
                 Place::Named { names } => {
@@ -163,12 +168,12 @@ impl Compiled {
             .map(|(_, r)| *r)
     }
 
-    /// Which of `keys` are children of `node`.
+    /// Which of `keys` are children of `node` of the expected kind.
     fn present(&self, res: &ScanResult, node: NodeId) -> u64 {
         let n = res.node(node);
         let mut m = 0u64;
-        for (i, k) in self.keys.iter().enumerate() {
-            if n.child(k).is_some() {
+        for (i, (name, expect)) in self.keys.iter().enumerate() {
+            if n.child(name).is_some_and(|c| expect.evidences(res.node(c))) {
                 m |= 1 << i;
             }
         }
@@ -239,6 +244,10 @@ pub fn classify(
         for lr in &c.loc[a] {
             let rule = c.rule(lr.rule);
             for n in resolve_path(res, anchor, &lr.path) {
+                if !rule.entry.describes(res.node(n)) {
+                    stats.rejected += 1;
+                    continue;
+                }
                 raw.push(Raw {
                     node: n.0,
                     rule: lr.rule,
@@ -285,13 +294,18 @@ pub fn classify(
         stats.directories += 1;
         let mut blocked_kids: Vec<u32> = Vec::new();
         let mut descend = true;
+        // Labels of this directory itself need its kind established by its
+        // own metadata (a kind known only from a listing is not enough).
+        let typed = Expect::DIR.describes(node);
 
-        if let Some(r) = c.named_rule(
-            node.name_bytes()
-                .rsplit(|b| *b == b'/')
-                .next()
-                .unwrap_or(&[]),
-        ) {
+        if typed
+            && let Some(r) = c.named_rule(
+                node.name_bytes()
+                    .rsplit(|b| *b == b'/')
+                    .next()
+                    .unwrap_or(&[]),
+            )
+        {
             let rule = c.rule(r);
             raw.push(Raw {
                 node: n,
@@ -302,7 +316,7 @@ pub fn classify(
                 descend = false;
             }
         }
-        if descend && node.child_count() > 0 {
+        if typed && descend && node.child_count() > 0 {
             let present = c.present(res, id);
             for s in &c.sigs {
                 if present & s.mask == s.mask {
@@ -341,10 +355,14 @@ pub fn classify(
                         };
                         let rule = c.rule(b.rule);
                         let tn = res.node(t);
-                        if tn.kind() != Kind::Dir && rule.kind != super::model::Kind::Repository {
+                        if !rule.entry.describes(tn) {
+                            stats.rejected += 1;
                             continue;
                         }
-                        let corroborated = b.corroborate.iter().any(|k| tn.child(k).is_some());
+                        let corroborated = b.corroborate.iter().any(|e| {
+                            tn.child(e.name.as_bytes())
+                                .is_some_and(|k| e.expect.evidences(res.node(k)))
+                        });
                         raw.push(Raw {
                             node: t.0,
                             rule: b.rule,

@@ -23,7 +23,7 @@
     "sort": "allocated"
   },
   "classification": {
-    "ruleset_version": 1,
+    "ruleset_version": 2,
     "rules": 169,
     "group_by": "ecosystem",
     "classify_ms": 0

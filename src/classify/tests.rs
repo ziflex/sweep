@@ -7,6 +7,7 @@
 use super::*;
 use crate::platform::{Kind as FsKind, Meta};
 use crate::storage::{ChildSpec, NodeId, ScanBuilder, ScanInfo, ScanResult, State};
+use Confidence::{Ambiguous, Inferred, Recognized};
 use std::collections::BTreeMap;
 
 const HOME: &[u8] = b"/Users/u";
@@ -17,6 +18,9 @@ struct Tn {
     alloc: u64,
     ino: Option<u64>,
     state: Option<State>,
+    /// The entry's metadata could not be read (`lstat` failed): only the
+    /// kind reported by the directory listing is known.
+    nometa: bool,
     kids: BTreeMap<Vec<u8>, Tn>,
 }
 
@@ -93,9 +97,23 @@ impl Fx {
         self
     }
 
+    /// A file whose metadata could not be read (unreadable, kind from the
+    /// listing only).
+    fn nometa(&mut self, rel: &[u8], kind: FsKind) -> &mut Self {
+        let n = self.at(rel);
+        n.kind = Some(kind);
+        n.alloc = 0;
+        n.nometa = true;
+        n.state = Some(State::Unreadable);
+        self
+    }
+
     fn build(&mut self) -> ScanResult {
-        let mut b = ScanBuilder::new();
-        let mut ino = 1_000_000u64;
+        build_trees(&mut [self], Vec::new())
+    }
+
+    /// Adds this tree to `b`; inode numbers continue from `ino`.
+    fn add_to(&self, b: &mut ScanBuilder, ino: &mut u64) -> NodeId {
         let meta = |t: &Tn, ino: &mut u64| {
             *ino += 1;
             Meta {
@@ -112,7 +130,7 @@ impl Fx {
         let root = b
             .add_tree(
                 &self.root,
-                &meta(&self.top, &mut ino),
+                &meta(&self.top, ino),
                 self.top.state.unwrap_or(State::Scanned),
             )
             .unwrap();
@@ -124,13 +142,13 @@ impl Fx {
             if t.kids.is_empty() {
                 continue;
             }
-            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, &mut ino)).collect();
+            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, ino)).collect();
             let first = b
                 .add_children(
                     id,
                     t.kids.iter().zip(&metas).map(|((n, k), m)| ChildSpec {
                         name: n,
-                        meta: Some(m),
+                        meta: (!k.nometa).then_some(m),
                         kind: m.kind,
                         state: k.state.unwrap_or(State::Scanned),
                     }),
@@ -140,8 +158,43 @@ impl Fx {
                 queue.push((NodeId::from_index(first.index() + j), k));
             }
         }
-        b.finish(Vec::new(), ScanInfo::default())
+        root
     }
+}
+
+/// Builds several trees (in the given order) into one result, with the
+/// given requested-root records.
+fn build_trees(fxs: &mut [&mut Fx], roots: Vec<crate::storage::RootRecord>) -> ScanResult {
+    let mut b = ScanBuilder::new();
+    for (i, fx) in fxs.iter().enumerate() {
+        let mut ino = 1_000_000 + 100_000 * i as u64;
+        fx.add_to(&mut b, &mut ino);
+    }
+    b.finish(roots, ScanInfo::default())
+}
+
+/// [`build_trees`] with requested roots `(resolved path, status, entry
+/// path)`: the scanner matched each root to the entry at `entry path` (by
+/// identity), which may be spelled differently (an alias).
+#[allow(dead_code)] // used from the location tests (next commit)
+fn build_with_roots(
+    fxs: &mut [&mut Fx],
+    roots: &[(&str, crate::storage::RootStatus, &str)],
+) -> ScanResult {
+    // Node ids depend only on the build order, so a first build tells where
+    // the entries are.
+    let probe = build_trees(fxs, Vec::new());
+    let recs = roots
+        .iter()
+        .map(|(p, st, at)| crate::storage::RootRecord {
+            requested: std::path::PathBuf::from(p),
+            path: Some(std::path::PathBuf::from(p)),
+            status: *st,
+            node: find_node(&probe, at.as_bytes()),
+            issue: None,
+        })
+        .collect();
+    build_trees(fxs, recs)
 }
 
 fn locations() -> Locations {
@@ -244,19 +297,27 @@ fn claude_code_layout_is_recognized_and_unknown_state_stays_generic() {
 #[test]
 fn entry_scope_labels_do_not_leak_to_children() {
     let mut fx = Fx::new(HOME);
-    // A directory that happens to have the name of an entry-scope file.
+    fx.file(b".claude/history.jsonl", 3);
+    // A directory that happens to have the name of an entry-scope file
+    // (a registered *file* location occupied by a directory).
     fx.file(b".claude/settings.json/inner", 3);
     let res = fx.build();
     let c = run(&res);
     assert_eq!(
-        primary(&res, &c, "/Users/u/.claude/settings.json").map(|p| p.0),
-        Some("claude.settings")
+        primary(&res, &c, "/Users/u/.claude/history.jsonl"),
+        Some(("claude.history", Recognized, true))
     );
-    // The child falls back to the surrounding location, not the entry rule.
+    // The documented file rule does not describe a directory: the entry
+    // and its child fall back to the surrounding location.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/settings.json"),
+        Some(("claude.home", Inferred, false))
+    );
     assert_eq!(
         primary(&res, &c, "/Users/u/.claude/settings.json/inner").map(|p| p.0),
         Some("claude.home")
     );
+    assert!(c.build_stats().rejected >= 1);
 }
 
 #[test]
@@ -1184,4 +1245,257 @@ fn analysis_orders_roots_by_size_then_path_and_is_cancellable() {
     assert_eq!(a.roots, b.roots);
     assert_eq!(a.unclassified, b.unclassified);
     assert!(Analysis::compute(&res, &locations(), 3, &|| true).is_none());
+}
+
+// ---------------------------------------------------------------------
+// Typed evidence (docs/classification.md, *Typed evidence*)
+
+#[test]
+fn a_directory_named_like_a_marker_is_not_a_marker() {
+    // project/Cargo.toml/ and project/target/CACHEDIR.TAG/ are directories.
+    let mut fx = Fx::new(HOME);
+    fx.dir(b"project/Cargo.toml")
+        .dir(b"project/target/CACHEDIR.TAG")
+        .file(b"project/target/important-data.bin", 100);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(primary(&res, &c, "/Users/u/project"), None);
+    assert_eq!(primary(&res, &c, "/Users/u/project/target"), None);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/project/target/important-data.bin"),
+        None
+    );
+}
+
+#[test]
+fn incorrectly_typed_corroboration_does_not_raise_confidence() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"a/Cargo.toml", 1)
+        .dir(b"a/target/CACHEDIR.TAG")
+        .file(b"b/Cargo.toml", 1)
+        .file(b"b/target/CACHEDIR.TAG", 1)
+        .file(b"c/package.json", 1)
+        .file(b"c/node_modules/.bin", 1)
+        .dir(b"c/node_modules/.package-lock.json")
+        .file(b"d/package.json", 1)
+        .dir(b"d/node_modules/.bin");
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/a/target"),
+        Some(("rust.target", Inferred, true)),
+        "a CACHEDIR.TAG directory is not the tag file"
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/b/target"),
+        Some(("rust.target", Recognized, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/c/node_modules"),
+        Some(("node.node-modules", Inferred, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/d/node_modules"),
+        Some(("node.node-modules", Recognized, true))
+    );
+}
+
+#[test]
+fn symbolic_link_markers_and_signatures_are_not_evidence() {
+    let mut fx = Fx::new(HOME);
+    fx.symlink(b"p/Cargo.toml")
+        .dir(b"p/target")
+        .symlink(b"venv/pyvenv.cfg")
+        .file(b"venv/lib/x.py", 1)
+        .symlink(b"cm/CMakeCache.txt")
+        .dir(b"cm/CMakeFiles")
+        .file(b"cm2/CMakeCache.txt", 1)
+        .symlink(b"cm2/CMakeFiles");
+    let res = fx.build();
+    let c = run(&res);
+    for p in [
+        "/Users/u/p",
+        "/Users/u/p/target",
+        "/Users/u/venv",
+        "/Users/u/cm",
+        "/Users/u/cm2",
+    ] {
+        assert_eq!(primary(&res, &c, p), None, "{p}");
+    }
+}
+
+#[test]
+fn markers_without_metadata_prove_nothing() {
+    let mut fx = Fx::new(HOME);
+    fx.nometa(b"p/Cargo.toml", FsKind::File)
+        .dir(b"p/target")
+        .file(b"q/Cargo.toml", 1)
+        .nometa(b"q/target", FsKind::Dir);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(primary(&res, &c, "/Users/u/p"), None);
+    assert_eq!(primary(&res, &c, "/Users/u/p/target"), None);
+    // The marker is valid, but the build directory's own kind was never
+    // established: no artifact label is invented for it.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/q"),
+        Some(("project.rust", Inferred, true))
+    );
+    assert_eq!(primary(&res, &c, "/Users/u/q/target"), None);
+}
+
+#[test]
+fn valid_file_markers_and_directory_signatures_are_recognized() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"build/CMakeCache.txt", 1)
+        .file(b"build/CMakeFiles/x.o", 5)
+        .file(b"flat/CMakeCache.txt", 1)
+        .file(b"flat/CMakeFiles", 1)
+        .file(b"env/pyvenv.cfg", 1)
+        .dir(b"envdir/pyvenv.cfg");
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/build"),
+        Some(("cpp.cmake-build", Recognized, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/flat"),
+        None,
+        "CMakeFiles must be a directory"
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/env"),
+        Some(("python.venv", Recognized, true))
+    );
+    assert_eq!(primary(&res, &c, "/Users/u/envdir"), None);
+}
+
+#[test]
+fn git_directories_and_worktree_files_are_both_repository_data() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"clone/.git/HEAD", 1)
+        .file(b"clone/README", 1)
+        .file(b"wt/.git", 1)
+        .file(b"wt/README", 1)
+        .symlink(b"ln/.git");
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/clone"),
+        Some(("project.git", Inferred, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/clone/.git"),
+        Some(("git.repository", Inferred, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/wt"),
+        Some(("project.git", Inferred, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/wt/.git"),
+        Some(("git.repository", Inferred, true))
+    );
+    assert_eq!(primary(&res, &c, "/Users/u/ln"), None);
+    assert_eq!(primary(&res, &c, "/Users/u/ln/.git"), None);
+}
+
+#[test]
+fn registered_locations_occupied_by_the_wrong_kind_are_not_labelled() {
+    let mut fx = Fx::new(HOME);
+    // A file where the session directory is documented, a symbolic link
+    // where the debug directory is.
+    fx.file(b".claude/projects", 7)
+        .symlink(b".claude/debug")
+        .file(b".claude/history.jsonl", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/projects"),
+        Some(("claude.home", Inferred, false))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/debug"),
+        Some(("claude.home", Inferred, false))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/history.jsonl"),
+        Some(("claude.history", Recognized, true))
+    );
+    assert_eq!(c.build_stats().rejected, 2);
+}
+
+#[test]
+fn an_unreadable_build_directory_is_identified_by_its_surroundings() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"p/Cargo.toml", 1)
+        .file(b"p/src/main.rs", 1)
+        .dir(b"p/target")
+        .state(b"p/target", State::Unreadable);
+    let res = fx.build();
+    let c = run(&res);
+    // Name, kind and project structure were observed; the contents were
+    // not, so nothing corroborates and the label stays inferred.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/p/target"),
+        Some(("rust.target", Inferred, true))
+    );
+    let sum = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let t = sum
+        .artifacts()
+        .iter()
+        .find(|r| r.rule.rule().id == "rust.target")
+        .unwrap();
+    assert!(!t.inclusive.complete(), "its size stays a lower bound");
+    assert!(t.exclusive.lower_bound());
+}
+
+#[test]
+fn excluded_evidence_is_not_evidence_but_unscanned_directories_are() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"p/Cargo.toml", 1)
+        .state(b"p/Cargo.toml", State::Excluded)
+        .dir(b"p/target")
+        .file(b"q/Cargo.toml", 1)
+        .file(b"q/target/CACHEDIR.TAG", 1)
+        .state(b"q/target/CACHEDIR.TAG", State::Excluded)
+        .file(b"cm/CMakeCache.txt", 1)
+        .dir(b"cm/CMakeFiles")
+        .state(b"cm/CMakeFiles", State::NotScanned);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(primary(&res, &c, "/Users/u/p"), None);
+    assert_eq!(primary(&res, &c, "/Users/u/p/target"), None);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/q/target"),
+        Some(("rust.target", Inferred, true))
+    );
+    // An unscanned directory's own kind was observed; its contents were
+    // not needed.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/cm"),
+        Some(("cpp.cmake-build", Recognized, true))
+    );
+}
+
+#[test]
+fn a_valid_marker_beside_an_invalid_one_is_not_a_conflict() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"p/Cargo.toml", 1)
+        .dir(b"p/package.json")
+        .file(b"p/target/CACHEDIR.TAG", 1)
+        .file(b"p/node_modules/x/index.js", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(ids(&res, &c, "/Users/u/p"), vec!["project.rust"]);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/p/target"),
+        Some(("rust.target", Recognized, true))
+    );
+    // No valid package.json: node_modules is only a name.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/p/node_modules"),
+        Some(("node.node-modules-unanchored", Ambiguous, true))
+    );
 }

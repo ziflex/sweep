@@ -207,6 +207,10 @@ pub struct BuildStats {
     pub directories: u64,
     /// Rule matches before conflict resolution.
     pub matches: u64,
+    /// Candidate labels rejected because the entry at the documented path
+    /// or name is not of the kind the rule describes (a file where a
+    /// directory is documented, a symbolic link, unknown metadata).
+    pub rejected: u64,
     pub elapsed: std::time::Duration,
 }
 

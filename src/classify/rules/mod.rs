@@ -28,6 +28,7 @@ macro_rules! target {
             confidence: $crate::classify::model::Confidence::$conf,
             opaque: false,
             place: $crate::classify::model::Place::Target($target),
+            entry: $crate::classify::model::Scope::$scope.location_entry(),
             source: $src,
         }
     };
@@ -48,6 +49,7 @@ macro_rules! under {
                 anchor: $anchor,
                 path: $path,
             },
+            entry: $crate::classify::model::Scope::$scope.location_entry(),
             source: $src,
         }
     };
@@ -55,7 +57,7 @@ macro_rules! under {
 
 /// `Place::Beside`: an entry next to project markers.
 macro_rules! beside {
-    ($id:literal, $label:literal, $eco:ident, $kind:ident, $scope:ident, [$($m:ident),*], $path:literal, [$($c:literal),*], $src:expr) => {
+    ($id:literal, $label:literal, $eco:ident, $kind:ident, $scope:ident, [$($m:ident),*], $path:literal, [$($c:expr),*], $src:expr) => {
         $crate::classify::model::Rule {
             id: $id,
             label: $label,
@@ -69,6 +71,7 @@ macro_rules! beside {
                 path: $path,
                 corroborate: &[$($c),*],
             },
+            entry: $crate::classify::model::Expect::DIR,
             source: $src,
         }
     };
@@ -76,7 +79,7 @@ macro_rules! beside {
 
 /// `Place::Signature`: a directory recognized by its own files.
 macro_rules! sig {
-    ($id:literal, $label:literal, $eco:ident, $kind:ident, $scope:ident, $conf:ident, [$($f:literal),+], $src:expr) => {
+    ($id:literal, $label:literal, $eco:ident, $kind:ident, $scope:ident, $conf:ident, [$($f:expr),+], $src:expr) => {
         $crate::classify::model::Rule {
             id: $id,
             label: $label,
@@ -86,6 +89,7 @@ macro_rules! sig {
             confidence: $crate::classify::model::Confidence::$conf,
             opaque: false,
             place: $crate::classify::model::Place::Signature { all: &[$($f),+] },
+            entry: $crate::classify::model::Expect::DIR,
             source: $src,
         }
     };
@@ -103,6 +107,7 @@ macro_rules! named {
             confidence: $crate::classify::model::Confidence::$conf,
             opaque: false,
             place: $crate::classify::model::Place::Named { names: &[$($n),+] },
+            entry: $crate::classify::model::Expect::DIR,
             source: $src,
         }
     };
@@ -135,7 +140,13 @@ pub fn by_id(id: &str) -> Option<crate::classify::model::RuleId> {
 
 /// Version of the rule set's *semantics* (reported in JSON). Incremented
 /// when an existing rule changes meaning, not when rules are added.
-pub const RULESET_VERSION: u32 = 1;
+///
+/// * 2: typed evidence. Markers, signatures and corroborating entries must
+///   be of the documented kind (with metadata, not excluded), described
+///   entries must be of the rule's kind, and registered locations resolve
+///   across overlapping trees and from scans rooted inside them (with
+///   their provenance).
+pub const RULESET_VERSION: u32 = 2;
 
 /// Pseudo-location: the user's home directory.
 pub const HOME: &str = "home";
@@ -158,6 +169,27 @@ mod tests {
                 || matches!(b, b'.' | b'-' | b'_')));
         }
         assert!(all().len() < usize::from(u16::MAX));
+    }
+
+    /// Every rule names the kind of entry it describes, consistently with
+    /// its place (docs/classification.md, *Typed evidence*).
+    #[test]
+    fn described_entry_kinds_are_audited() {
+        use crate::classify::model::{Expect, Scope};
+        for r in all() {
+            let want = match r.place {
+                Place::Target(_) | Place::Under { .. } => match r.scope {
+                    Scope::Entry => Expect::FILE,
+                    Scope::Subtree => Expect::DIR,
+                },
+                Place::Beside { path: ".git", .. } => Expect::FILE_OR_DIR,
+                Place::Beside { .. }
+                | Place::ProjectRoot(_)
+                | Place::Signature { .. }
+                | Place::Named { .. } => Expect::DIR,
+            };
+            assert_eq!(r.entry, want, "rule {}", r.id);
+        }
     }
 
     #[test]

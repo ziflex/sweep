@@ -5,7 +5,7 @@
 //! name both the artifact and the marker that gives it meaning.
 
 use super::{beside, named, sig};
-use crate::classify::model::{Confidence, Kind, Marker, Place, Rule, Scope};
+use crate::classify::model::{Confidence, Expect, Kind, Marker, Place, Rule, Scope, dir, file};
 
 const CARGO: &str = "cargo-book";
 const MAVEN: &str = "maven-docs";
@@ -30,7 +30,7 @@ static ARTIFACTS: &[Rule] = &[
         Subtree,
         [CargoToml],
         "target",
-        ["CACHEDIR.TAG", ".rustc_info.json"],
+        [file("CACHEDIR.TAG"), file(".rustc_info.json")],
         CARGO
     )
     .opaque(),
@@ -87,7 +87,7 @@ static ARTIFACTS: &[Rule] = &[
         Subtree,
         [PomXml],
         "target",
-        ["classes", "maven-status", "maven-archiver"],
+        [dir("classes"), dir("maven-status"), dir("maven-archiver")],
         MAVEN
     )
     .opaque(),
@@ -104,7 +104,7 @@ static ARTIFACTS: &[Rule] = &[
             SettingsGradleKts
         ],
         "build",
-        ["classes", "libs", "tmp"],
+        [dir("classes"), dir("libs"), dir("tmp")],
         GRADLE
     )
     .opaque(),
@@ -145,7 +145,12 @@ static ARTIFACTS: &[Rule] = &[
         Subtree,
         [PackageJson, PnpmWorkspace],
         "node_modules",
-        [".package-lock.json", ".bin", ".pnpm", ".yarn-integrity"],
+        [
+            file(".package-lock.json"),
+            dir(".bin"),
+            dir(".pnpm"),
+            file(".yarn-integrity")
+        ],
         NPM
     )
     .opaque(),
@@ -157,7 +162,11 @@ static ARTIFACTS: &[Rule] = &[
         Subtree,
         [PackageJson],
         "coverage",
-        ["lcov.info", "coverage-final.json", "lcov-report"],
+        [
+            file("lcov.info"),
+            file("coverage-final.json"),
+            dir("lcov-report")
+        ],
         TOOLS
     )
     .opaque(),
@@ -194,7 +203,7 @@ static ARTIFACTS: &[Rule] = &[
         Subtree,
         [PyprojectToml],
         "htmlcov",
-        ["index.html", "status.json"],
+        [file("index.html"), file("status.json")],
         TOOLS
     )
     .opaque(),
@@ -223,7 +232,8 @@ static ARTIFACTS: &[Rule] = &[
         [],
         GIT
     )
-    .opaque(),
+    .opaque()
+    .describes(Expect::FILE_OR_DIR),
     // Agent tooling inside a project
     beside!(
         "claude.project-config",
@@ -255,7 +265,7 @@ static ARTIFACTS: &[Rule] = &[
         Dependency,
         Subtree,
         Recognized,
-        ["pyvenv.cfg"],
+        [file("pyvenv.cfg")],
         PEP405
     )
     .opaque(),
@@ -266,7 +276,7 @@ static ARTIFACTS: &[Rule] = &[
         Build,
         Subtree,
         Recognized,
-        ["CMakeCache.txt", "CMakeFiles"],
+        [file("CMakeCache.txt"), dir("CMakeFiles")],
         CMAKE
     )
     .opaque(),
@@ -319,6 +329,7 @@ pub(super) fn rules() -> Vec<Rule> {
             confidence: Confidence::Inferred,
             opaque: false,
             place: Place::ProjectRoot(*m),
+            entry: Expect::DIR,
             source: root_source(*m),
         })
         .collect();
