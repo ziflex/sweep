@@ -75,6 +75,25 @@ merge or delete it from here.
     `targets::read_config`: regular files only (checked before opening and on
     the descriptor), non-blocking open, size-limited with rejection rather than
     truncation, valid UTF-8, never executed.
+15. **One terminal owner.** Only the explorer's UI thread owns the terminal,
+    through `tui::terminal::Session`: every terminal change is recorded before
+    it is attempted and undone exactly once by `Session::restore` (guard,
+    owner-thread panic hook or `TuiSlot::emergency_restore`), on the
+    session's own descriptor, never via stdout/stderr locks or a redirected
+    stderr. A panic on any other thread must not touch the terminal or print
+    into the interface; background threads catch their panics and report
+    them as errors, and the session keeps their messages for after
+    restoration. Every exit path drops the runtime (`Runtime::shutdown`:
+    cancel, invalidate, close, ignore late events) before the guard; never
+    join a thread that may be blocked in a kernel call, and never spin on a
+    disconnected channel.
+16. **Selections and sharing follow identity.** A selection survives a rescan
+    only where the same path still names the same object (kind, allocation
+    identity, parent); it is never transferred to a renamed entry or another
+    hard link, and every dropped entry has a stated reason. Sharing figures
+    come from `storage::LinkGroup` (one allocation-identity definition, never
+    an `nlink > 1` filter) and keep observed, inferred and uncertain sharing
+    apart.
 
 No async runtime, plugin framework, daemon, database or speculative abstraction
 layers. New dependencies need a reason recorded in architecture.md and must pass
@@ -117,7 +136,12 @@ The toolchain is pinned in `rust-toolchain.toml`.
   (real runtime, `Engine<MemFs>`, ratatui `TestBackend`); never set
   `Deps::interactive` in in-process tests (it would put the developer's
   terminal into raw mode). Terminal handling is tested on a pseudoterminal
-  in `tests/tui_pty.rs`.
+  in `tests/tui_pty.rs`; faults (panics, failing writers, several sessions)
+  are injected by re-executing the test binary in a child mode
+  (`SWEEP_PTY_CHILD`), never by hooks in the product.
+* Explorer lifecycle changes keep the shutdown tests in `tests/tui.rs` green
+  (runtime dropped while discovery, a scan, follow-up work or a query is
+  blocked; stopped driver/query threads; repeated runtimes).
 * Anything touching traversal, aggregation or cancellation adds a regression
   test in `tests/scanner.rs` and keeps the worker-count determinism test green.
 * Changes to the JSON output follow the versioning rules in

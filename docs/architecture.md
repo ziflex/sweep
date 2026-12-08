@@ -280,7 +280,7 @@ main thread: crossbeam select! over ──┬─ input thread (crossterm poll/re
   (blocks when idle; 250 ms tick      │    discovery (run_blocking) → spawn_scan → volumes
    only while a scan runs)            │    events bounded 16, progress bounded 1 latest-wins
                                       ├─ query thread: search / largest files /
-                                      │    selection-local unique (cancellable, latest-wins)
+                                      │    selection accounting (cancellable, latest-wins)
                                       └─ process signal token (ctrlc handler)
 ```
 
@@ -289,6 +289,60 @@ driver event carries a generation; events of replaced generations are
 ignored. The engine and its pool live for the whole session, so rescans reuse
 the same bounded workers. Rendering reads precomputed rows only. Details:
 [tui.md](tui.md).
+
+#### Terminal ownership
+
+* Exactly one thread owns the terminal: the UI thread that created the
+  `terminal::Session`. The session holds a duplicate of the drawing
+  terminal's descriptor and an atomic record of the changes applied (raw
+  mode, alternate screen, hidden cursor, bracketed paste), each marked
+  *before* it is attempted so a failure part-way is undone too.
+* `Session::restore` swaps the record to zero and writes only the undo
+  sequences for what was set, to its own descriptor (never to standard
+  error, no standard-stream lock). Normal teardown (`TerminalGuard`, RAII),
+  the owner-thread panic hook and the emergency path all call it; whichever
+  runs first does the work and the others are no-ops.
+* The process-wide panic hook is installed by the guard and chained to the
+  previous hook. It restores **only** for a panic on the owner thread. A
+  panic on another thread while a session is active is recoverable by
+  construction (scanner workers, the scan driver and the query worker catch
+  their panics and report them as errors or failed answers), so the hook
+  leaves the terminal alone and records the message in the session (bounded);
+  `cli` prints the messages after restoration. When the guard is dropped the
+  previous hook is reinstated.
+* `TuiSlot` (created by `main`, shared with the `ctrlc` handler) holds the
+  active session; a second termination signal calls `emergency_restore`
+  and exits 130. `ctrlc` runs its handler on a dedicated thread, so this is
+  ordinary Rust code, not signal-handler code.
+
+#### Runtime shutdown contract
+
+`tui::run` declares the guard, then the input thread, then the runtime, so
+every exit — quit, signal, `?` on an I/O error, unwinding — drops them in the
+reverse order: runtime (cancels), input (joined; 200 ms poll), guard
+(restores). `Runtime::shutdown` is idempotent and also runs on `Drop`:
+
+1. cancel and abort the current generation's token (scan, discovery,
+   volume lookups on the pool);
+2. invalidate every query and stop the query worker (its mailbox is
+   cleared and its wake channel dropped);
+3. drop the command sender and swap the driver's receivers for `never()`;
+4. mark the runtime closed: `handle` and `apply_effects` ignore anything
+   that still arrives.
+
+No thread that may be blocked in a kernel call is joined; the driver and
+query threads expose an `exited` receiver whose sender lives in the thread,
+so tests observe their exit without sleeps. A disconnected channel yields
+one `Msg::Lost(component)` and is replaced by `never()`, so `select!` never
+spins; the application then shows an explicit degraded state (tui.md).
+
+#### Selection identity
+
+Selections are node ids of one result. Across a rescan they are carried by
+*identity at the same path* (`tui::reconcile`): kind, object identity
+`(dev, ino, birth time)` and, for non-directories, the parent directory's
+traversal identity (namespace entry). Rename following and transfer to
+another hard link are excluded by design; every dropped entry has a reason.
 
 ## Storage model
 
@@ -305,6 +359,11 @@ pointer nodes):
 * `Stats` only for directories (and nodes with children); issues in parallel
   arrays sorted by node; messages rendered from `errno` at report time.
 * `NodeId` is a `u32`: more than 4 Gi entries is an explicit `CapacityError`.
+* Link groups: `Vec<(AllocKey, LinkGroup)>` sorted by key, built in the same
+  identity sort that attributes `unique_bytes`, only for identities seen
+  under more than one path or with `nlink > 1` (`paths`, `nlink_min`,
+  `nlink_max`; 40 bytes with the key). `ScanResult::link_group(AllocId)` is a binary
+  search. `AllocId` is the one public spelling of the allocation identity.
 * Ids are stable within one result. All observable output is ordered by name,
   so results are deterministic regardless of arrival order or worker count
   (`deterministic_across_worker_counts`, `deterministic_across_workers`).
@@ -431,6 +490,17 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 | Configuration reads opened FIFOs (blocking) and silently truncated at 1 MiB | descriptor-checked bounded reads (targets.md) | `targets::file::tests::*` |
 | Probe reader thread could block forever; output truncated | thread-free supervision, process groups, rejection (targets.md) | `targets::probe::tests::*` |
 
+## Review findings on the interactive explorer (task 2a)
+
+| Finding | Resolution | Regression test(s) |
+|---|---|---|
+| P1: the panic hook restored the terminal on *any* thread's panic, including recoverable scanner panics, then the explorer kept running in a cooked terminal | session ownership: only owner-thread panics restore; other threads' messages are recorded and printed after restoration | `tui_pty`: `recoverable_provider_panic_keeps_the_interface_and_reports_afterwards`, `panic_on_the_terminal_thread_restores_before_reporting`, `repeated_sessions_restore_each_time_and_the_panic_hook`; `tui`: `a_recoverable_provider_panic_leaves_a_browsable_result` |
+| P2: selection sharing used an index of entries with observed `nlink > 1`; a link created mid-scan was split | storage link groups from allocation identity; observed / inferred / uncertain figures | `tui::query::tests::*`, `link_groups_record_every_path_of_a_possibly_shared_identity` |
+| P2: selection carried across rescans by path bytes only (moved to a replacement object) | `tui::reconcile` identity check, reasons, `D` list | `unchanged_and_modified_in_place_entries_stay_selected`, `replaced_objects_lose_their_selection`, `unverifiable_identity_is_not_preserved`, `renames_and_other_hard_links_are_never_followed`, `non_utf8_paths_are_carried_by_bytes`, `partial_and_narrower_rescans_explain_what_was_dropped`, `tui::reconcile::tests::*` |
+| P2: emergency restore wrote to stderr only when stderr was a terminal | session-owned terminal descriptor | `redirected_stderr_quit_and_signals_restore_the_terminal`, `terminal_initialization_failure_undoes_what_was_done`, `rendering_failure_restores_and_reports`, `concurrent_and_emergency_restores_emit_once` |
+| P2: dropping the runtime cancelled nothing; a disconnected channel made the loop spin | shutdown contract, `Msg::Lost`, degraded states | `dropping_the_runtime_during_{discovery,a_blocked_scan,follow_up_work,a_query}_*`, `shutdown_is_idempotent_and_late_messages_are_ignored`, `repeated_runtimes_leave_no_threads_behind`, `a_stopped_driver_*`, `a_stopped_query_thread_*`, `a_failing_query_is_shown_and_the_next_one_works` |
+| P3: details could not scroll | wrapped, scrollable details with focus (`I`) | `details_scroll_to_the_last_field_in_a_small_terminal`, `details_panel_focus_scrolls_instead_of_moving`, `details_scroll_survives_resizing_between_modal_and_panel`, `details_list_every_error`, `skipped_entries_are_not_shown_as_measured` |
+
 ## Known limitations
 
 * Directories are opened by absolute path: paths longer than `PATH_MAX`
@@ -452,4 +522,8 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 * Inode reuse during a scan (delete + create) can merge two files' identities
   if the birth times also match; documented in accounting.md.
 * In-memory tree: see the bytes-per-entry figures in performance.md.
+* Explorer: a thread blocked in a kernel call is abandoned, not joined, at
+  shutdown; SIGKILL and SIGSTOP leave the terminal in raw mode; selections
+  are not revalidated between scans and are dropped on filesystems without
+  birth times (tui.md, *Known limitations*).
 * `--follow-symlinks` is deferred (usage error).
