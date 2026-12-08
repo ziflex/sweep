@@ -23,11 +23,14 @@ never says what may be deleted.
 6. [Grouped storage accounting](#grouped-storage-accounting)
 7. [Unclassified storage](#unclassified-storage)
 8. [Uncertainty: what stays unknown](#uncertainty-what-stays-unknown)
-9. [Safety contract](#safety-contract)
-10. [Adding or changing a rule](#adding-or-changing-a-rule)
-11. [Rule inventory](#rule-inventory)
-12. [Source and evidence inventory](#source-and-evidence-inventory)
-13. [Known limitations](#known-limitations)
+9. [Command line: `sweep artifacts`](#command-line-sweep-artifacts)
+10. [Explorer](#explorer)
+11. [JSON](#json)
+12. [Safety contract](#safety-contract)
+13. [Adding or changing a rule](#adding-or-changing-a-rule)
+14. [Rule inventory](#rule-inventory)
+15. [Source and evidence inventory](#source-and-evidence-inventory)
+16. [Known limitations](#known-limitations)
 
 ## Design in one page
 
@@ -251,6 +254,122 @@ deeper). Rows nest, so they are a discovery aid and not a partition.
 * Context that the scan does not include (a project marker outside the scanned
   roots) cannot be seen: a `target` directory whose `Cargo.toml` is outside
   the scan is unclassified.
+
+## Command line: `sweep artifacts`
+
+```bash
+sweep artifacts [PATH...]              # default: your home directory
+sweep artifacts ~/Developer --ecosystem rust,node --min-size 100MB
+sweep artifacts --kind build,dependency --group-by kind
+sweep artifacts ~ --unclassified       # where storage no rule describes sits
+sweep artifacts ~ --json
+```
+
+It scans once (the same engine and traversal flags as `sweep scan`:
+`--exclude`, `--cross-devices`, `--workers`, `--probe`, `--no-progress`),
+classifies the immutable result and prints the grouped summary followed by the
+artifact roots. Target discovery, existence checks and root resolution run on
+the engine's pool. Ctrl+C during the scan classifies what was read (the
+figures are lower bounds, marked `≥`); Ctrl+C during classification stops with
+the interrupted exit status and prints no partial classification.
+
+| Option | Effect |
+|---|---|
+| `--ecosystem a,b` / `--kind a,b` | Only artifacts of these ecosystems / kinds (names as in the rule inventory; unknown names are a usage error, exit 2). The summary then shows that part of the partition and says it is not the whole (`reconciles: false`). |
+| `--min-size SIZE` | Hide artifacts below this allocated size; roots with unread parts always stay (they are lower bounds). |
+| `--unclassified` | List the directories where unclassified storage sits instead of the artifacts. |
+| `--group-by ecosystem\|kind\|location\|confidence` | The partition of the summary (default `ecosystem`). |
+| `--top N` | Rows listed (default 20; `0` = all). Presentation only: it never truncates the scan or the totals. |
+| `--json` | The `kind: "artifacts"` document ([JSON](#json)). |
+
+Sample (the golden fixture, `tests/golden/artifacts.golden.txt`):
+
+```text
+Scanned 40 entries in 1.5s (INCOMPLETE - some locations could not be read); classified with 169 rules
+
+Storage by ecosystem (each entry's own bytes are counted in exactly one group)
+  ALLOCATED     LOGICAL ARTIFACTS  GROUP
+     2.7 MB      2.7 MB         3  Rust
+   500.0 KB    500.0 KB         1  Node.js
+    63.1 KB     59.1 KB         3  Claude
+ ≥ 266.4 KB  ≥ 250.2 KB            unclassified (no label describes it)
+   ≥ 3.5 MB    ≥ 3.5 MB            TOTAL (equals the scan total)
+
+≥ marks figures that are minimums: some entries could not be read.
+
+Artifacts (7 of 7 shown; subtree sizes, which can include nested artifacts)
+  ALLOCATED  CONFIDENCE  ECOSYSTEM/KIND   PATH
+     2.0 MB  recognized  rust/build       ~/work/app/target
+             Rust build output - project-marker evidence, rule rust.target, source cargo-book
+   500.0 KB  inferred    node/dependency  ~/work/web/node_modules
+             Installed Node.js dependencies - project-marker evidence, rule node.node-modules, source npm-docs
+   408.2 KB  recognized  rust/cache       ~/.cargo/registry
+             Cargo registry cache and sources - layout evidence, rule rust.registry, source cargo-book
+   300.0 KB  ambiguous   rust/build       ~/work/mix/target
+             Rust build output - project-marker evidence, rule rust.target, source cargo-book; conflicts with jvm.maven-target (ambiguous)
+    63.1 KB  recognized  claude/state     ~/.claude
+             Claude Code home directory (other contents) - registered-location evidence, rule claude.home, source claude-code-docs
+    50.0 KB  recognized  claude/session   ~/.claude/projects
+             Claude Code session transcripts - layout evidence, rule claude.sessions, source claude-code-docs
+     4.1 KB  recognized  claude/config    ~/.claude/settings.json
+             Claude Code settings - layout evidence, rule claude.settings, source claude-code-docs
+
+Labels describe what a location is, with the evidence shown; they say nothing about whether it may be deleted.
+```
+
+Reading it: the groups and the *unclassified* line add up to the scan total
+(`TOTAL (equals the scan total)`); each artifact row shows the subtree size
+(inclusive, so nested artifacts overlap) and, below it, the evidence: basis,
+rule id and source key. `ambiguous` rows name the rule they conflict with.
+`≥` marks lower bounds. Structural labels (a project directory, the home
+directory) are accounted for in the groups but are not listed as artifacts
+unless requested with `--kind project,home,source`.
+
+## Explorer
+
+The explorer classifies the finished scan on the query worker
+(`Spec::Classify`, generation-tagged, latest-wins, cancelled when the result is
+replaced or the session ends); until it arrives the other views work and the
+Artifacts view says it is pending. A rescan drops the analysis with its result,
+so a label can never describe a different scan. If classification fails
+(a panic is caught and reported) the explorer keeps working without labels and
+the Artifacts view says why.
+
+* **Label column** (explorer listing from 80 columns; narrower terminals keep
+  the existing columns and the details panel carries the label): `ecosystem/kind`, with
+  `~` for inferred and `?` for ambiguous labels, `↳` for a label inherited from
+  an ancestor and `+` when complementary labels exist. Plain data is blank.
+* **Details** (`i`): `Label`, `Role` (ecosystem · kind), `Confidence`,
+  `Evidence` (basis · rule id · source key), `Provenance` (matched this entry,
+  or inherited from which ancestor and how many levels up) and one `Also` line
+  per complementary label or alternative of an ambiguous label. Without a
+  label: `none: no rule describes this entry`; while the analysis is pending:
+  `classifying…`.
+* **Filters** (`f`): Ecosystem, Role and *Unclassified only* join the existing
+  filters. They change only what the listing shows, never totals.
+* **Artifacts view** (`6`): groups by ecosystem (`g` cycles ecosystem, kind,
+  location, confidence); `Enter` on a group lists its artifact roots, `Enter`
+  on a root jumps to its location in the explorer, `Space` selects it through
+  the existing selection model, `u` shows where unclassified storage sits,
+  `Esc` goes back. Rows are precomputed when the analysis arrives or a choice
+  changes; drawing reads them and nothing else, and navigation does no I/O.
+* Names are rendered with the same sanitiser as everywhere else, evidence
+  strings are static rule text, and every row is fitted to the terminal width.
+
+Details of the keys: [tui.md](tui.md).
+
+## JSON
+
+`kind: "artifacts"`, additive within schema version 1
+([json-output.md](json-output.md)): `scan`, `presentation`, `classification`
+(`ruleset_version`, `rules`, `group_by`, `classify_ms`), `totals` (as in `scan`),
+`accounting` (`attribution: "exclusive"`, `reconciles`, `partition_complete`,
+`scan_allocated_bytes`, `attributed_allocated_bytes`, `unclassified`, `groups`),
+`matched`, `artifacts` (path, rule, label, ecosystem, kind, confidence, basis,
+source, scope, layer, subtree and exclusive figures, `complete`, `also`) or, with
+`--unclassified`, `unclassified_locations`, and `issues`. Evidence and
+provenance (`basis`, `source`, `rule`, `layer`, `also[].via`) are part of every
+artifact.
 
 ## Safety contract
 

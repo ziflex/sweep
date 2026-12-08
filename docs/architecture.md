@@ -21,6 +21,7 @@ src/report/                 view model (depth/top/min-size/sort), text + JSON re
 src/storage/                arena builder, immutable ScanResult, aggregation  (no OS code)
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
 src/targets/                registry of well-known locations, passive resolution, opt-in probes
+src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
 src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader
@@ -29,7 +30,8 @@ src/testkit.rs              in-memory Provider with fault injection and gates (t
 ```
 
 Dependency direction: `cli → report → storage ← scanner → platform ← darwin`,
-`cli → tui → report/storage/scanner/targets`; `targets` stands alone.
+`cli → tui → report/storage/scanner/targets/classify`; `classify → storage/targets`
+(registered locations only: `targets` types, never the filesystem); `targets` stands alone.
 `storage`, `report`, `scanner`, `tui` and `platform/mod.rs` contain no
 operating-system calls and are tested against `testkit::MemFs` (the explorer
 through `tui::Harness` on ratatui's `TestBackend`).
@@ -41,6 +43,7 @@ through `tui::Harness` on ratatui's `TestBackend`).
 | `scanner` | Build the tree concurrently under fixed bounds; honour cancellation | decide what is "junk"; print anything |
 | `storage` | Hold the tree, aggregate it, answer queries | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
+| `classify` | Label what a scan contains from locations, layouts, project markers and names; group the scan's own figures by label | read the filesystem, a file's content or a credential; run tools; say what may be deleted; compute sizes of its own |
 | `report` | Turn a `ScanResult` into a view model and render it | scan, or truncate the scan |
 | `tui` | Explore one `ScanResult` at a time: navigation, sorting, filters, search, selection accounting, rescans by generation | compute sizes other than from `stats()`; do I/O while rendering; modify anything |
 | `cli` | Parse flags, run the pipeline, map outcomes to exit codes | contain accounting logic |
@@ -272,6 +275,22 @@ symlinks, FIFOs, NFD names, > one buffer of entries) and on `/usr`,
 safe, bounds-checked Rust in `platform::attrbuf`, tested on synthetic and
 truncated buffers on every platform (and under Miri in CI).
 
+### Classification (`classify`)
+
+A pure function of two inputs: the immutable `ScanResult` and the resolved
+registry (`classify::Locations`: home and each target's path). It reads no
+file, runs no process and starts no thread; it works on the in-memory arena by
+exact child-name lookups. Output is a `Classification`, a sparse sorted index of
+16-byte direct labels for exactly one scan generation, plus `Summary`
+(grouped accounting folded from the scan's own per-entry figures) and, bundled
+for the explorer, `Analysis`. Ownership follows the scan's: built once, shared
+immutably (`Arc`), never mutated, dropped with its result. The CLI runs it
+after the scan; the explorer runs it on the query thread (`Spec::Classify`,
+latest-wins, generation-checked) so the UI thread only ever reads the finished
+index. Cancellation is a predicate checked every 4096 units of work.
+Behaviour, evidence and the rule inventory: [classification.md](classification.md).
+The module has no `unsafe` and no OS code, so it is covered by Miri in CI.
+
 ### Explorer session (`tui`)
 
 ```
@@ -280,7 +299,8 @@ main thread: crossbeam select! over ──┬─ input thread (crossterm poll/re
   (blocks when idle; 250 ms tick      │    discovery (run_blocking) → spawn_scan → volumes
    only while a scan runs)            │    events bounded 16, progress bounded 1 latest-wins
                                       ├─ query thread: search / largest files /
-                                      │    selection accounting (cancellable, latest-wins)
+                                      │    selection accounting / classification
+                                      │    (cancellable, latest-wins per kind)
                                       └─ process signal token (ctrlc handler)
 ```
 

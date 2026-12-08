@@ -405,7 +405,11 @@ impl Summary {
                                     !open.iter().any(|o| o.1[g.index()] == keys[g.index()]);
                             }
                             acc[i].primary = true;
-                            if v.has_children {
+                            // Structural roots (a project, the home directory)
+                            // are not counted as artifacts, so they must not
+                            // hide the artifacts below them from the group's
+                            // inclusive figure either.
+                            if v.has_children && !e.rule.rule().kind.is_structural() {
                                 open.push((v.depth, keys));
                             }
                         }

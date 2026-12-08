@@ -122,6 +122,42 @@ size; unreadable and not-scanned entries keep their state, never zero.
  ↑↓ scroll · PgUp/PgDn page · g/G top/e…
 ```
 
+### Artifact labels and the artifacts view
+
+The classification ([classification.md](classification.md)) runs once per scan
+result on the query thread. The explorer listing gains a **Label** column
+(from 80 columns): `ecosystem/kind`, `~` inferred, `?` ambiguous, `↳`
+inherited from an ancestor, `+` more labels (see the details). Plain data has
+no label. The details show the label, confidence, evidence (basis, rule,
+source) and provenance. The filter form filters by ecosystem, role and
+unclassified storage; filters never change totals.
+
+View `6`, **Artifacts**: storage by ecosystem (exclusive attribution; the rows
+plus *unclassified* add up to the scan total), `g` cycles the grouping, Enter
+on a group lists its artifact roots (subtree sizes, nested ones overlap), Enter
+on a root opens its location in the explorer, Space selects it (the ordinary
+selection: totals never double count), `u` lists the directories where
+unclassified storage sits, Esc goes back. While the analysis is pending the view
+says so and every other view keeps working; a failed analysis is stated and
+the explorer works without labels. A rescan invalidates the analysis with its
+result.
+
+```text
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ Storage by ecosystem · allocated · each entry's own bytes in exactly one group · g changes grouping
+         Size      % Artifacts Group
+       2.0 MB  57.1%         1 Rust
+     500.0 KB  14.2%         1 Node.js
+       1.0 MB  28.7%           unclassified: no label describes it (Enter: where it sits)
+```
+
+```text
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ Rust · 1 artifact roots · subtree sizes (nested ones overlap) · Esc back
+         Size Confidence Ecosystem/kind     Path
+       2.0 MB recognized rust/build         /r/app/target
+```
+
 ## Keymap
 
 | Key | Action |
@@ -130,13 +166,14 @@ size; unreadable and not-scanned entries keep their state, never zero.
 | Enter → l | open directory · go to an entry's location (lists) · details of a file |
 | ← h Backspace | parent directory (from a top-level location: overview) |
 | `[` `]` | previous / next requested location |
-| Tab Shift+Tab · `1`–`5` | views: overview, explorer, largest files, selection, search |
+| Tab Shift+Tab · `1`–`6` | views: overview, explorer, largest files, selection, search, artifacts |
 | `m` | measure: allocated → logical → unique |
 | `s` / `S` | sort key (size, name, modified, entries, type) / reverse |
 | `/` | filter the current list by name (live) |
-| `f` / `c` | filter form (min size, type, dotfiles, incomplete only) / clear filters |
+| `f` / `c` | filter form (min size, type, dotfiles, incomplete only, ecosystem, role, unclassified only) / clear filters |
 | `F` | search the whole scan (^T type, ^N name/path, `>100MB` minimum size token) |
 | `t` | largest files: size threshold (default 100 MB) |
+| `g` / `u` · Enter · Esc (artifacts view) | cycle the grouping (ecosystem, kind, location, confidence) / where unclassified storage sits · open a group, or go to an artifact's location · back |
 | Space | select / unselect (any list; advances in the explorer) · `-` removes in the selection view |
 | `U` | clear the selection (asks first) |
 | `i` | details of the highlighted entry (side panel from 120 columns, otherwise a modal); again closes the panel |

@@ -102,6 +102,18 @@ merge or delete it from here.
     an `nlink > 1` filter) and keep observed, inferred and uncertain sharing
     apart.
 
+17. **Classification is evidence, not policy.** `classify` labels what a scan
+    contains from registered locations, documented layouts, project markers and
+    naming conventions, with the evidence and a confidence
+    (recognized/inferred/ambiguous); it never reads file contents or
+    credentials, never runs `git` or build tools, never traverses again, and
+    never says what may be deleted: no "safe", "disposable", "stale" or
+    "reclaimable" in rules, reports, JSON or the explorer. Unknown is a
+    first-class result (unclassified), never guessed. Grouped figures reuse the
+    scan's per-entry accounting: the groups plus the unclassified storage equal
+    the scan totals. Every rule is documented in docs/classification.md with its
+    source; verification status is stated (`codex-unverified`, observed, ...).
+
 No async runtime, plugin framework, daemon, database or speculative abstraction
 layers. New dependencies need a reason recorded in architecture.md and must pass
 `cargo deny check`.
@@ -109,7 +121,7 @@ layers. New dependencies need a reason recorded in architecture.md and must pass
 ## Layout
 
 See the table in docs/architecture.md. Rule of thumb: logic goes in
-`scanner`/`storage`/`report`/`targets`; explorer state and interaction go in
+`scanner`/`storage`/`report`/`targets`/`classify`; explorer state and interaction go in
 `tui` (`tui::app` is pure: messages in, effects out); `cli` only wires;
 `main.rs` is thin.
 
@@ -127,7 +139,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
-| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf` |
+| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify::` |
 | Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
 | Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
 
@@ -149,6 +161,11 @@ The toolchain is pinned in `rust-toolchain.toml`.
 * Explorer lifecycle changes keep the shutdown tests in `tests/tui.rs` green
   (runtime dropped while discovery, a scan, follow-up work or a query is
   blocked; stopped driver/query threads; repeated runtimes).
+* Rule changes keep `rules_are_documented` / `sources_are_inventoried` green
+  (every rule id and source appears in docs/classification.md), carry a
+  positive and a negative-control test in `src/classify/tests.rs`, and never
+  raise confidence beyond the evidence (name-only evidence is never
+  `recognized`). Classification output must stay independent of worker count.
 * Anything touching traversal, aggregation or cancellation adds a regression
   test in `tests/scanner.rs` and keeps the worker-count determinism test green.
 * Changes to the JSON output follow the versioning rules in

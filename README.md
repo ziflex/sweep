@@ -38,6 +38,9 @@ sweep scan --min-size 100MB        # hide small entries
 sweep scan ~/Developer --sort logical
 sweep scan ~/Developer --exclude node_modules   # names/globs match the base name; patterns with '/' match the full path
 sweep files ~ --min-size 500MB     # largest files
+sweep artifacts ~/Developer        # what the storage is: Rust/Node/JVM/… build output, AI tool state, caches
+sweep artifacts --ecosystem rust,node --min-size 100MB --group-by kind
+sweep artifacts --unclassified     # where storage that no rule describes sits
 sweep targets                      # list recognized targets and whether they exist
 sweep targets --probe              # also ask go/npm/brew for their locations (runs those tools)
 sweep disk                         # volume capacity and free space
@@ -81,11 +84,31 @@ Incomplete scan: 14 locations could not be read. Figures marked ≥ are lower bo
 over the result: overview of the requested locations and volumes, directory
 navigation with size bars, three measures (`m`: allocated, logical, unique),
 sorting (`s`/`S`), filters (`/`, `f`), whole-scan search (`F`), largest files
-(`3`), entry details (`i`) and a selection (Space) whose totals never double
+(`3`), entry details with the classification evidence (`i`), label
+column and filters, an artifacts view (`6`) and a selection (Space) whose totals never double
 count. Ctrl+C stops a running scan and lets you browse what was found; `r`
 rescans; `?` shows every key. Selecting marks candidates only — nothing is
 ever deleted. Details, keymap and the selection contract:
 [docs/tui.md](docs/tui.md).
+
+### Artifact classification
+
+`sweep artifacts [PATH...]` (and the explorer's *Artifacts* view, key `6`)
+says **what** measured storage is: Rust `target/`, Node `node_modules/`,
+Gradle and Maven output, Python environments, CMake builds, Xcode
+`DerivedData`, Homebrew caches, Playwright browsers, JetBrains caches, Claude
+Code and Codex state (sessions, history, config, credentials, plugins, logs,
+caches, worktrees), macOS caches and logs, mail, messages, backups, cloud
+folders … Every label carries its evidence (registered location, documented
+layout, project marker or naming convention) and a confidence (`recognized`,
+`inferred`, `ambiguous`); what no rule describes stays **unclassified** and is
+reported as such. The groups plus the unclassified storage add up to the scan
+total, so nothing is counted twice.
+
+**Recognition is not permission:** a label is never advice. There is no
+"safe to delete", "stale" or "reclaimable" anywhere in the output, and nothing
+acts on a label. Rules, evidence, sources and limits:
+[docs/classification.md](docs/classification.md).
 
 ### What the numbers mean
 

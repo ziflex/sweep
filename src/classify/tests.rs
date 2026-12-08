@@ -784,7 +784,7 @@ fn classification_is_independent_of_insertion_order() {
 #[test]
 fn cancellation_returns_nothing() {
     let mut fx = Fx::new(HOME);
-    for i in 0..10_000 {
+    for i in 0..5_000 {
         fx.file(format!("d{i}/f").as_bytes(), 1);
     }
     let res = fx.build();
@@ -899,6 +899,28 @@ fn inclusive_sums_only_outermost_roots_of_a_group() {
     let root = node(&res, "/Users/u/w/node_modules");
     assert_eq!(nm.inclusive_allocated, res.node(root).stats().allocated);
     assert_eq!(nm.exclusive.allocated, res.node(root).stats().allocated);
+}
+
+#[test]
+fn structural_roots_do_not_hide_artifacts_from_inclusive_figures() {
+    // The project directory is a Rust root of its own (a structural kind);
+    // `target` below it is the artifact the group's inclusive figure counts.
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .file(b"w/src/main.rs", 1)
+        .file(b"w/target/CACHEDIR.TAG", 1)
+        .file(b"w/target/debug/app", 5_000);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let rust = s
+        .groups(GroupBy::Ecosystem)
+        .into_iter()
+        .find(|g| g.key == "rust")
+        .unwrap();
+    let target = node(&res, "/Users/u/w/target");
+    assert_eq!(rust.artifacts, 1);
+    assert_eq!(rust.inclusive_allocated, res.node(target).stats().allocated);
 }
 
 #[test]

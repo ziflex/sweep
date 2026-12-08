@@ -116,12 +116,13 @@ jobs:
         # storage arena, getattrlistbulk buffer parsing (on synthetic buffers),
         # units/quoting, glob matching, error classification, and the
         # explorer's listing, path resolution, selection reconciliation and
-        # width-aware text fitting and wrapping.
+        # width-aware text fitting and wrapping, and the artifact
+        # classification engine, index and grouped accounting.
         run: >
           cargo +nightly miri test --lib --
           storage:: platform::attrbuf:: report::units:: scanner::exclude:: platform::tests::
           tui::listing:: tui::locate:: tui::reconcile:: tui::text:: tui::state::
-          tui::views::details::
+          tui::views::details:: classify::
 
   asan:
     name: AddressSanitizer (macOS, platform + scanner)

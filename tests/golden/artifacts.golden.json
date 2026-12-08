@@ -67,7 +67,7 @@
         "unique_bytes": 2716384,
         "entries": 20,
         "lower_bound": false,
-        "inclusive_allocated_bytes": 0,
+        "inclusive_allocated_bytes": 2712288,
         "artifacts": 3
       },
       {
@@ -79,7 +79,7 @@
         "unique_bytes": 500000,
         "entries": 4,
         "lower_bound": false,
-        "inclusive_allocated_bytes": 0,
+        "inclusive_allocated_bytes": 500000,
         "artifacts": 1
       },
       {

@@ -57,6 +57,10 @@ harness = false
 name = "tui"
 harness = false
 
+[[bench]]
+name = "classify"
+harness = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
