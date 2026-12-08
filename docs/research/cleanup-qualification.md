@@ -104,13 +104,13 @@ Preconditions: `live-identity-revalidated`, `no-protected-descendants`,
 | Concern | Technique | Class |
 |---|---|---|
 | The entry is still the scanned object | Compare `(dev, ino, birth time)` (the scan's allocation identity, AGENTS.md principle 8) and kind, from `fstat` on a descriptor opened without following links. | reliable at that instant, then racy |
-| Rename or replacement between check and action | Act through descriptors: open the parent with `O_DIRECTORY \| O_NOFOLLOW`, verify it, then `openat`/`unlinkat` relative to that descriptor; never re-resolve a path. | reliable when every step is descriptor-relative |
+| Rename or replacement between check and action | Act through descriptors: open the parent with `O_DIRECTORY \| O_NOFOLLOW`, verify it, then `openat`/`unlinkat` relative to that descriptor; never re-resolve a path. | **reduces, does not eliminate** the race: the parent descriptor stays bound to the verified directory, but `unlinkat(parent, name)` still resolves `name` at the moment of the call, so the entry can be replaced between its identity check and the removal (and a directory's contents can change while it is being emptied). Live revalidation immediately before each step remains required, and a mismatch must stop the operation. |
 | Symbolic-link substitution | `O_NOFOLLOW` on every component (or `openat` walking one component at a time with `O_NOFOLLOW`); a link where a directory was scanned is a changed object. | reliable with descriptor walks |
 | New content since the scan | A recursive action must walk again and revalidate each entry; anything new is unclassified and therefore `unknown`. | racy, needs a policy decision |
 | Hard links | Removing one name frees nothing while other links exist (`nlink`), and the other names keep the data. The scan's `unique` bytes and `LinkGroup` say what is shared within the scope; sharing outside the scope is invisible. | advisory for sizing |
 | APFS clones | Cloned files share blocks; removing one frees only its unshared blocks. Not observable through `stat`. | advisory |
 | APFS snapshots and Time Machine local snapshots | Blocks referenced by a snapshot are not freed until the snapshot is deleted. | advisory |
-| Mount points and other filesystems | A removal must not cross into another device; compare `dev` of each directory with its parent. | reliable |
+| Mount points and other filesystems | A removal must not cross into another filesystem. Comparing `dev` with the parent is **not sufficient**: a mount of the same device (bind or nullfs-style mounts, a volume mounted twice) keeps the device id, and APFS volume-group members can share it. Combine the mount status the kernel reports for each directory (`ATTR_DIR_MOUNTSTATUS`, or the mount table for the `fstatat` backend) with the device comparison, and treat either as a boundary. The scan records both (`Node::is_fs_boundary`, `Node::fs_boundaries_below`); the policy never assigns `native` to a unit with a boundary inside (`FilesystemBoundary`). | reliable for what the kernel reports at that instant; a mount made after the check is a live-revalidation concern |
 | Active writers | A file being written can be recreated or extended during removal (logs, WAL files). | racy; see processes above |
 | SQLite databases | `X`, `X-wal`, `X-shm` (and `X-journal`) are one unit and must never be split. With the database open, removal is unsafe. A database whose rows other data refers to is `coordinated` (effect `application-index`); sweep never uses the tool's mechanism instead. | reliable as a rule |
 | Partial removal | A recursive removal can fail halfway (permissions, `EBUSY`, new entries). The result must report what was removed and what remains, never success. | — |
@@ -140,6 +140,10 @@ Preconditions: `live-identity-revalidated`, `no-protected-descendants`,
 6. **A reviewed exception to the read-only guard** (AGENTS.md principle 3,
    `clippy.toml`) for exactly one mutating module, with descriptor-relative
    operations only, dry-run by default and explicit confirmation.
+   Descriptor-relative operations narrow the window for path
+   substitution but do not close it (the final component is still
+   resolved by `unlinkat`), so every step revalidates identity and stops
+   on a mismatch, and no unit crosses a filesystem boundary.
 7. **Native-only**: sweep performs every operation itself, on `native`
    units first; `coordinated` units need sweep's own implementation of the
    coordination (index, configuration or repository metadata updates)

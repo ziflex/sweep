@@ -305,8 +305,10 @@ preconditions, applied, reasons }`.
 **On demand, sparse.** The assessor stores a few words per *directly
 labelled* entry (the classification index is already sparse): the nearest
 labelled ancestor, the covering policy and its collection, the entry's own
-contribution and a fold of everything labelled below it; and one
-attachment and fold per *tree*. Nothing is allocated per scanned entry.
+contribution and a fold of everything labelled below it; and, per
+*tree*, its attachments (one per scanner-established relationship), its
+own fold, the trees directly inside it and whether it lies on a cycle of
+that relation. Nothing is allocated per scanned entry.
 Every other entry is resolved when asked. Preparation checks cancellation
 every 4096 labelled entries.
 
@@ -320,9 +322,11 @@ For one entry:
    `with-companions` sibling (`CompanionOf`, `WithinUnit`), or its place
    relative to the nearest *unit-defining* ancestor (a bound,
    subtree-scoped, uncovered label): a member, inside a unit, inside a
-   collection but not a member, or, following tree attachments, inside a
-   unit of another tree (`CrossTree`). An entry with a unit of its own
-   inside another unit is at most `coordinated` (`EnclosingUnit`).
+   collection but not a member, or, following **every** tree attachment
+   (aliases included, each tree once), inside a unit of another tree
+   (`CrossTree`; with several enclosing units, the most restrictive one).
+   An entry with a unit of its own inside another unit is at most
+   `coordinated` (`EnclosingUnit`).
 3. **Qualification of each label.**
    * No policy for the rule: `unknown`, `unsupported`, `unbounded`, with
      `unknown-consequences` (`NoPolicy`).
@@ -345,9 +349,15 @@ For one entry:
        `conditional`, `layout-verified`, `unsupported` (`WeakEvidence`);
      * version of that evidence unknown: at least `conditional`,
        `tool-version-established`, `unsupported` (`UnknownVersion`);
-       unqualified: `unknown`, `unsupported` (`VersionUnqualified`);
-     * `native` additionally needs the removal-scope evidence qualified for
-       the established release.
+       evidence read in source at a revision no release is established to
+       correspond to: at least `conditional`, `unsupported`
+       (`NoReleaseCorrespondence`); unqualified: `unknown`, `unsupported`
+       (`VersionUnqualified`). These are one diagnosis of one joint
+       qualification ([Evidence](#evidence));
+     * a member label whose name format is not qualified for the
+       established release: `unsupported` (`MembershipUnqualified`);
+     * `native` additionally needs the removal-scope claim qualified,
+       jointly, for the established release.
 4. **Combination.** The most restrictive disposition and the least
    supported capability win; effects, impacts and preconditions are
    unioned; policies with different dispositions add a `Conflict` reason.
@@ -364,29 +374,51 @@ For one entry:
      label bound to a policy is never skipped.
 5. **Descendants, across trees.** Every labelled entry below contributes
    its own qualified labels, capability and effects. Trees attached at or
-   below the entry ([attachments](architecture.md#nested-roots-and-attachments))
-   contribute their whole fold, transitively (`NestedTree`); each tree is
-   attached once, so nothing is counted twice. If the strictest is
-   `unknown`, `retain` or `protected`, the entry is at least that
-   (`Descendants`, with a count and the first such entry in path order). A
-   location observed twice with content (`DuplicateObservation`) makes the
-   unit unresolved and the capability `unsupported`.
-6. **The entry itself.** No metadata: at least `unknown`. A placeholder
+   below the entry by any relationship
+   ([attachments](architecture.md#nested-roots-and-attachments): the stored
+   root path and every recorded alias, on both sides) and every tree
+   reachable from them through further attachments contribute their own
+   fold **once each** (a visited set: several, equivalent and transitive
+   relationships never count a tree twice; `NestedTree` names the first
+   directly attached tree). If the strictest is `unknown`, `retain` or
+   `protected`, the entry is at least that (`Descendants`, with a count
+   and the first such entry in path order). A location observed twice
+   with content (`DuplicateObservation`) makes the unit unresolved and the
+   capability `unsupported`. Relationships no consistent scan produces (a
+   tree that lies, transitively, inside itself) are reported, never
+   resolved: `InconsistentAttachment` (unit unresolved, `unsupported`);
+   if the entry's own tree is among them, the whole tree is logically
+   below the entry and is folded once instead of its subtree.
+6. **Filesystem boundaries.** A cleanup unit never spans filesystems.
+   Boundaries below the entry (a directory reported as a mount point, an
+   entry on another device than its examined parent, an `other-fs`
+   placeholder), in its tree and in every tree logically inside it, plus
+   one for each such tree whose attachment crosses into another
+   filesystem without a placeholder standing for it (its root is a mount
+   point, its device differs from its anchor's, or the directories in
+   between were never recorded), give `FilesystemBoundary { count }` and
+   `unsupported`. The **disposition is unchanged**: a build directory with
+   a mounted filesystem inside it is still regenerable output; sweep's own
+   removal of it is not supported. The count comes from the scan
+   ([architecture](architecture.md#filesystem-boundaries)), never from a
+   filesystem query, and does not depend on `--cross-devices`.
+7. **The entry itself.** No metadata: at least `unknown`. A placeholder
    the scan did not enter: at least `unknown` (`NotExamined`). An
    incomplete subtree: at least `conditional` plus `complete-observation`
    and `no-protected-descendants` (`Incomplete`); nested trees never make
-   the covering traversal complete. A mount point: at least `conditional`
-   plus `complete-observation`. Any of these: `unsupported`. Symbolic
+   the covering traversal complete. A mount point, or any entry that is
+   itself a filesystem boundary: at least `conditional` plus
+   `complete-observation` (`MountPoint`). Any of these: `unsupported`. Symbolic
    links (`SymbolicLink`) and shared storage (`SharedAllocations`) are
    reported.
-7. **Derived requirements.** Every affirmative result requires
+8. **Derived requirements.** Every affirmative result requires
    `live-identity-revalidated`; any loss requires
    `information-loss-acknowledged`; `unknown` carries
    `unknown-consequences`; an unresolved unit adds `unbounded`. Effects
    outside the unit or a `retain` disposition: at least `coordinated`. No
    applied policy, an unresolved unit, a `protected` or `unknown`
    disposition, or an incompletely observed entry: `unsupported`.
-8. Reasons are sorted by a key independent of node ids and deduplicated.
+9. Reasons are sorted by a key independent of node ids and deduplicated.
 
 ## Invariants
 
@@ -394,7 +426,7 @@ For one entry:
 |---|---|---|
 | 1 | Unknown evidence never produces unconditional cleanup eligibility. | No policy → `unknown`, `unsupported`; every affirmative result carries `live-identity-revalidated`; `unknown` sits above every affirmative disposition. P1, P15. |
 | 2 | Ambiguous classification cannot silently become affirmative, or be covered. | Ambiguous labels give `unknown`; coverage requires unambiguous labels. P4, A13. |
-| 3 | Protected content dominates every enclosing unit, in its tree and across trees. | Descendant and tree folds with `at_least`; protected is never covered. P3, P11, A11, A13, reference and metamorphic tests. |
+| 3 | Protected content dominates every enclosing unit, in its tree and across trees, by every scanner-established relationship. | Descendant and tree folds with `at_least`, over every attachment (aliases on both sides, transitively, each tree once); protected is never covered. P3, P11, A11, A13, B10–B14, reference (with alias respelling) and metamorphic tests. |
 | 4 | A recognized classification does not imply a qualified policy. | Binding is by rule id; most rules have none. P1. |
 | 5 | Incomplete observations cannot establish the absence of protected content. | `complete-observation`, `no-protected-descendants`, `unsupported` on any incomplete subtree. P10, P11. |
 | 6 | Contextual classification cannot qualify an enclosing artifact. | Non-observed provenance turns an affirmative policy into `unknown`. P7. |
@@ -402,7 +434,8 @@ For one entry:
 | 8 | Disposition, capability, unit and effects are independent, and none is authorization. | Separate fields; the registry accepts `native` only on affirmative dispositions with resolved units and local effects. A1, A2, A16. |
 | 9 | Sweep never delegates cleanup. | Lifecycle evidence has no method and never reaches an assessment; no execution surface in `src/policy`. A4, A18. |
 | 10 | A descendant never stands for its enclosing unit; an unresolved boundary has no native capability. | `WithinUnit`, `NotAMember`, `CrossTree`; unresolved → `unsupported`. P6, A7, A8, A9, A10. |
-| 11 | Every native result is fully qualified. | Affirmative, resolved unit, local effects, direct or member labels only, controlled evidence whose disposition and removal-scope claims apply to the established release, complete observation. `check_invariants`, A3, A8, A14, A15. |
+| 11 | Every native result is fully qualified. | Affirmative, resolved unit, local effects, direct or member labels only, each claim qualified by one item that is strong, of the family and applicable to the established release (joint), qualified membership, complete observation, no filesystem boundary and no inconsistent attachment. `check_invariants`, A3, A8, A14, A15, B1–B9, B15–B19. |
+| 13 | A cleanup unit never spans filesystems. | `FilesystemBoundary` from the scan's boundary counts (mount flag, device change, `other-fs` placeholder) and from nested trees attached across one; disposition unchanged, capability `unsupported`. B15–B20. |
 | 12 | Derived data is bound to exactly one scan result, by identity. | `ScanIdentity`; `belongs_to` everywhere; `AssessError::Mismatch`. A5, A6. |
 
 Conflicts are resolved conservatively without blocking legitimate future
@@ -423,10 +456,11 @@ rest), so a planner can establish it rather than guess.
 | Incomplete scan | `complete-observation` + `no-protected-descendants`, at least `conditional`, `unsupported`. |
 | Nested artifacts | Each labelled entry below contributes; a unit inside a unit is at most `coordinated` (`EnclosingUnit`). |
 | Protected descendants | Always dominate, across trees. |
-| Nested, covered and duplicate roots | A nested root's tree is attached to the covering tree's placeholder (or its deepest recorded ancestor) and folded into every logical ancestor; covered and duplicate roots are not trees, so nothing is counted twice; aliases resolve through `storage::locate` entry points. |
+| Nested, covered and duplicate roots | A nested root's tree is attached to the covering tree's placeholder (or its deepest recorded ancestor), by its stored path and by every recorded alias, and folded into every logical ancestor once; covered and duplicate roots are not trees, so nothing is counted twice; aliases resolve through `storage::locate` entry points. |
 | Hard links | `SharedAllocations`; the disposition is unchanged (a sizing matter for the planner). |
 | Symbolic links | Never followed; a link is never a member; a link only inherits (at most `conditional`). |
-| Filesystem boundaries | A mount point adds `complete-observation`; another filesystem's placeholder is `NotExamined`; a tree mounted below is attached like any nested root. |
+| Filesystem boundaries | Any boundary below (mount flag even on the same device, device change, `other-fs` placeholder, a nested tree attached across one) adds `FilesystemBoundary` and `unsupported`, with or without `--cross-devices`; the disposition is unchanged. The boundary entry itself is a `MountPoint` (`complete-observation`); another filesystem's placeholder is also `NotExamined`. |
+| Aliases | A tree related to another only through a recorded alias (a requested root matched to it by identity) is attached by that relationship; aliases of the enclosing tree resolve through entry points. Several relationships count a tree once; a cycle is `InconsistentAttachment`. |
 | SQLite auxiliary files | `-wal`, `-shm` and `-journal` siblings of a `with-companions` database are `WithinUnit` of it, with its disposition (`CompanionOf`); an irregular companion leaves the database's unit unresolved. |
 
 ## Registry validation
@@ -437,14 +471,23 @@ rest), so a planner can establish it rather than guess.
   id, binds nothing, declares `unknown`, has no evidence or states no
   effects;
 * for some rule, no evidence of its family establishes `consequences`;
-* a `regenerable` policy lacks, for some rule, `regeneration` evidence at
-  least `experimentally-observed`;
+* a `regenerable` policy lacks, for some rule, one `regeneration` item
+  that is at least `experimentally-observed` and states its applicability
+  (joint: `WeakRegenerable`);
 * an affirmative policy does not require `live-identity-revalidated`; a
   loss is stated without `information-loss-acknowledged`;
 * a `native` policy is not affirmative, has an `unresolved` unit model,
   has effects beyond the unit and its companions, or lacks, for some rule,
-  `removal-scope` evidence at least `experimentally-observed` with stated
-  applicability;
+  one `removal-scope` item that is both at least
+  `experimentally-observed` and could apply to some release (joint:
+  `NativeWithoutRemovalEvidence`);
+* a `native` collection's member names are `Unestablished`
+  (`NativeUnestablishedMembership`) or rest on a basis that can never
+  qualify (`NativeUnqualifiedMembership`); a member format's `basis` is
+  not one of the policy's own `layout` items for the rule's family
+  (`MembershipBasisMissing`);
+* an applicability `basis` (independence, range, release record) is not
+  one of the policy's own evidence keys (`UnknownBasis`);
 * a `members` model is bound to an entry-scoped rule, or a
   `with-companions` model to a subtree-scoped rule, without suffixes or
   without the `companion-files` effect;
@@ -504,26 +547,35 @@ is the model; members are named in the next column.
 
 **Version applicability.** Claude Code evidence applies to exactly
 `claude-code 2.1.335` (`Exact`); Codex source evidence is pinned to commit
-`342ed2d` and applies to exactly `codex 0.174.0-alpha.17`, the one release
-it was compared with (`Pinned`); Cargo evidence is release-independent
-(`Independent`, basis `cargo-book`); npm, Git, Electron, macOS and
-credential-name evidence states no applicability (`Unknown`). With an
-unknown version (always, today) every version-specific affirmative policy
-is at least `conditional`, `tool-version-established` and `unsupported`.
+`342ed2d` with **no established release correspondence**
+(`Pinned { correspondence: Unestablished }`: the `rust-v0.174.0-alpha.17`
+tag points at another commit, from which the pinned revision has diverged,
+and the snapshot source differs between them; see
+[sources](research/sources.md)), so it describes that revision and
+qualifies no release (`NoReleaseCorrespondence`); Cargo evidence is
+release-independent (`Independent`, basis `cargo-book`); npm, Git,
+Electron, macOS and credential-name evidence states no applicability
+(`Unknown`). With an unknown version (always, today) every
+version-specific affirmative policy is at least `conditional`,
+`tool-version-established` and `unsupported`.
 
 **Capability justification.**
 
-* `native` only where research establishes both the disposition and the
-  removal scope for the release: Cargo `target` (the Cargo book documents
-  the directory as build output removed as a whole); per-session debug
-  logs and shell snapshots (the tools themselves remove the individual
-  files: Claude Code on exit and by its retention sweep, Codex after three
-  days, so removing one file is an effect the tool already produces); and
-  Codex's bundled skills (Codex clears and rewrites `skills/.system` at
-  start-up). The bundled skills lie inside the protected
-  `codex.skills` directory, whose units are unresolved: assessed, the
-  directory is a unit inside another, so at most `coordinated`
-  (`EnclosingUnit`).
+* `native` only where research establishes, jointly for the release, the
+  disposition, the removal scope and (for a collection) the member names:
+  Cargo `target` (the Cargo book documents the directory as build output
+  removed as a whole, independently of the release), and only for a
+  target with no filesystem boundary inside it. Nothing else qualifies
+  today:
+  * per-session debug logs and Claude Code shell snapshots: the
+    documentation states that the files are removed, but not what they
+    are named, so no entry is established to be a member
+    (`MembershipUnestablished`);
+  * Codex shell snapshots and bundled skills: the removal scope and the
+    snapshot names are read in source at a revision no release is
+    established to correspond to (`NoReleaseCorrespondence`). The
+    mechanisms themselves are exercised with test-only tables
+    (`src/policy/tests.rs`).
 * `coordinated` where removing a unit touches state outside it that the
   research identifies: transcripts (indexes, shared history and
   configuration), the Codex state database (its own rows and companions),
@@ -535,6 +587,20 @@ is at least `conditional`, `tool-version-established` and `unsupported`.
   directory, the Codex plugin cache), files appended to by running
   processes without stated removal behaviour (`codex.logs`), and the Codex
   log database (what Codex does when it is missing is not established).
+
+**Why the inventory changed (Task 4b).**
+
+* Evidence qualifies jointly, item by item; the Codex source revision has
+  no established release correspondence, so `codex.system-skills` is
+  `unsupported` (still `regenerable`).
+* `ai.shell-snapshots` split into `claude.shell-snapshots` (names not
+  established) and `codex.shell-snapshots` (names from the pinned source,
+  not qualified for any release); both `unsupported`.
+  `claude.debug-logs` is `unsupported` (names not established).
+  `ai.config-backups` states the `.claude.json.backup.<digits>` format
+  (from an uncontrolled observation: `MembershipUnqualified`).
+* No unit spans a filesystem boundary (`FilesystemBoundary`); dispositions
+  are unchanged.
 
 **Why the inventory changed (Task 4a).**
 
@@ -576,6 +642,30 @@ is at least `conditional`, `tool-version-established` and `unsupported`.
 | P15 | Unknown-policy fallback | `p15_unknown_policy_fallback` |
 | P16 | No I/O or mutation | `p16_evaluation_performs_no_io_and_no_mutation`, `tests/readonly.rs` |
 
+| ID | Scenario (Task 4b) | Test |
+|---|---|---|
+| B1 | Strong evidence for the established release qualifies | `b1_strong_evidence_for_the_established_release_qualifies` |
+| B2 | Strong evidence for release A and weak evidence for B never qualify B | `b2_strong_inapplicable_and_weak_applicable_evidence_do_not_combine` |
+| B3 | Applicable evidence for another claim does not qualify the removal scope | `b3_applicable_evidence_for_another_claim_does_not_qualify_removal_scope` |
+| B4 | Evidence of another tool family does not qualify | `b4_evidence_of_another_tool_family_does_not_qualify`; registry: `registry_judges_strength_and_applicability_on_the_same_item` |
+| B5 | Source without release correspondence qualifies no release | `b5_source_without_release_correspondence_never_qualifies_a_release`, P8 |
+| B6 | A member of the researched format, qualified for the release | `b6_a_qualified_member_is_individually_removable` |
+| B7 | An arbitrary regular file in a collection is not a member | `b7_an_arbitrary_regular_file_in_a_collection_is_not_a_member` |
+| B8 | Misleading names and kinds (suffix, case, short UUID, symlink, directory, no metadata) | `b8_misleading_names_and_kinds_are_not_members` |
+| B9 | Known members stay assessable; the collection takes in nothing unknown | `b9_known_members_stay_assessable_but_the_collection_takes_in_nothing_unknown`, `membership_needs_its_format_evidence_qualified_for_the_release`, `every_collection_policy_states_its_member_qualification` |
+| B10 | A nested tree related only through its alias dominates its ancestors | `b10_a_nested_tree_related_only_through_its_alias_dominates_its_ancestors` |
+| B11 | Aliases on the enclosing side and on both sides | `b11_aliases_on_the_enclosing_side_and_on_both_sides`, `storage::locate::aliases_on_both_sides_give_every_relationship_once` |
+| B12 | Several and equivalent relationships count a tree once | `b12_several_relationships_count_each_tree_once`, `metamorphic_alias_order_and_equivalent_spellings_change_nothing` |
+| B13 | Transitive and conflicting relationships | `b13_transitive_and_conflicting_relationships` |
+| B14 | Cyclic relationships terminate and are reported | `b14_cyclic_relationships_terminate_and_are_reported`, `storage::locate::an_alias_inside_its_own_tree_is_not_a_relationship` |
+| B15 | A fully scanned mount inside a build directory (`--cross-devices`) | `tests/policy.rs::b15_a_fully_scanned_mount_inside_a_build_directory_is_never_native` |
+| B16 | A same-device mount | `tests/policy.rs::b16_a_same_device_mount_is_a_boundary` |
+| B17 | A nested tree attached across a boundary (by path or alias), counted once | `b17_a_nested_tree_attached_across_a_boundary_is_one` |
+| B18 | Flag only, device only, both, at depth; native control | `b18_no_native_unit_spans_a_filesystem_boundary` |
+| B19 | Aggregation and memory of boundary counts | `b19_boundaries_are_counted_once_and_compactly`, `storage::tests::filesystem_boundaries_need_examined_entries_and_cost_nothing_when_absent`, `tests/scanner.rs::filesystem_boundaries_are_counted_independently_of_workers` |
+| B20 | Boundaries come from the result, never from I/O | P16 |
+
+
 | A1 | Regenerable but unsupported | `a1_a2_disposition_and_capability_are_separate`, P8 (Codex caches) |
 | A2 | Native regenerable artifact with `application-stopped` | `a1_a2_disposition_and_capability_are_separate`, P2 |
 | A3 | Tool lifecycle effects beyond the unit are never native | `a3_tool_lifecycle_effects_beyond_the_unit_are_never_native` |
@@ -583,7 +673,7 @@ is at least `conditional`, `tool-version-established` and `unsupported`.
 | A5 | Unrelated scan with the same count, same root paths with a different observation, reused generation, different node assignment | `a5_a6_the_assessor_is_bound_to_exactly_one_scan_result`, `tests/policy.rs::a_classification_of_an_identical_scan_is_rejected`, classify `derived_data_is_bound_to_one_scan_result` |
 | A6 | Valid sharing and cloning | `a5_a6_the_assessor_is_bound_to_exactly_one_scan_result`, classify `shared_and_cloned_representations_keep_their_binding` |
 | A7 | A descendant of a whole artifact is within it | P6 |
-| A8 | Collection members and non-members (debug logs, a symbolic link) | `a8_collection_members_and_non_members` |
+| A8 | Collection members and non-members (debug logs, a symbolic link) | B6–B9 |
 | A9 | Linked worktrees vs buckets and `.git` directories | `a9_linked_worktrees_are_the_members_not_their_buckets`, P5 |
 | A10 | SQLite database and companions | `a10_sqlite_database_and_companions_are_one_unit` |
 | A11 | Protected content in a nested root; entries of a nested root inside a unit | `a11_protected_content_in_a_nested_root_dominates_its_logical_ancestors`, `a11_entries_of_a_nested_tree_see_the_enclosing_unit` |
@@ -594,7 +684,7 @@ is at least `conditional`, `tool-version-established` and `unsupported`.
 | A16 | Registry rejections (claims, native, units, lifecycle, cover) | `registry_rejects_tables_that_would_weaken_an_invariant` |
 | A17 | Determinism across worker counts and root order, including capability, unit and effects | `tests/policy.rs::assessments_do_not_depend_on_workers_or_root_order`, P14, `metamorphic_unrelated_trees_and_root_order_change_nothing` |
 | A18 | No execution surface | `tests/readonly.rs::policy_layer_is_pure`, `lifecycle_evidence_has_no_execution_surface` |
-| — | Naive reference across trees | `assessments_agree_with_a_naive_reference_across_trees` |
+| — | Naive reference across trees (an alias-only tree; protected paths respelled through recorded aliases) | `assessments_agree_with_a_naive_reference_across_trees` |
 | — | Metamorphic: added protected content never lowers an ancestor | `metamorphic_adding_protected_content_never_lowers_an_ancestor` |
 
 Each scenario has a negative control.
@@ -646,9 +736,25 @@ Future proposals, not contracts (see
 * Coverage does not cross tree boundaries: a worktree scanned as its own
   root is assessed without the worktree policy's coverage (more
   restrictive, never less).
-* Bundled skills (`codex.system-skills`) are native by policy but always lie
-  inside the protected, unresolved `codex.skills` directory, so no
-  assessment of them is native.
+* Bundled skills (`codex.system-skills`) lie inside the protected,
+  unresolved `codex.skills` directory; even with a release
+  correspondence, no assessment of them would be native
+  (`EnclosingUnit`).
+* Classification resolves paths through entry points one alias at a
+  time: a location spelled through two aliases in sequence (an alias of a
+  tree that is itself reached through another alias) is not found, so its
+  labels are missing (more `unknown`, never less restrictive). Assessment
+  follows such chains (attachments are transitive).
+* Inconsistent attachments (a cycle) are reported, not resolved: the
+  scanner's identity matching makes them impossible for one consistent
+  observation.
+* A nested tree whose intermediate directories were never recorded
+  (`Below`) is counted as crossing a filesystem boundary: nothing shows
+  that it does not.
+* Descriptor-relative operations would reduce, not remove, the race
+  between a revalidation and a removal
+  ([research](research/cleanup-qualification.md)); live revalidation stays
+  required.
 * A collection's member count and a linked worktree's identification are
   computed on demand per assessment (proportional to the collection's
   entries and the path depth).

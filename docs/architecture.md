@@ -209,20 +209,43 @@ requested name is used.
 ### Nested roots and attachments
 
 Arena parents never cross between trees, so a consumer that aggregates
-*logical* descendants follows `storage::locate::attachments(result)`: for
-every tree, its `Anchor` (`At` the entry of another tree that holds the
-tree root's parent directory, `Below` the deepest recorded entry on the way
-when intermediate directories were not recorded, or `Detached`) and its
-`representation` (the entry of another tree at exactly the tree root's
-path, normally an excluded, other-filesystem or already-visited
-placeholder). Resolution uses the same `EntryPoints` as every other lookup
-(aliases and covered roots included), skips entry points inside the tree
-itself, and costs trees × path depth. Duplicate and covered roots are not
-trees, so following attachments never counts an entry twice. A
+*logical* descendants follows `storage::locate::attachments(result)`.
+
+**Contract.** A tree has one attachment per scanner-established spelling
+of its root that places it inside another tree: its stored path and the
+resolved path of every requested root the scanner matched to the tree
+root by identity (`RootRecord::node`: duplicate spellings, firmlink-style
+aliases). Nothing else is a spelling: no path is derived from text, no
+name is folded, a requested (unresolved) spelling is never used. Each
+attachment states its `Anchor` (`At` the entry of another tree that holds
+the spelling's parent directory, `Below` the deepest recorded entry on the
+way when intermediate directories were not recorded, or `Detached`), its
+`representation` (the entry of another tree at exactly that spelling,
+normally an excluded, other-filesystem or already-visited placeholder) and
+whether it came from an `alias`. Resolution uses the same `EntryPoints` as
+every other lookup (aliases of the *enclosing* tree and covered roots
+included), skips entry points inside the tree itself (an alias inside its
+own tree is no relationship), and costs (trees + requested roots) × path
+depth. Equal relationships (same anchor and representation) are reported
+once; a tree no spelling places anywhere has one `Detached` attachment;
+output is grouped by tree in tree order, spellings in byte order, so it is
+independent of root order and worker count.
+
+**Consumers** must follow every attachment and count each tree once per
+aggregate: several relationships of one tree are legitimate (the same
+directory reached under two recorded spellings), transitive ones compose
+(a tree inside a tree inside a tree), and inconsistent ones (a tree that
+lies, transitively, inside itself) are impossible for one consistent
+observation and are reported, never resolved. Duplicate and covered roots
+are not trees, so following attachments never counts an entry twice. A
 representation with content of its own (the same location observed twice)
-is reported, never merged silently. The cleanup policy folds attached trees
-into every logical ancestor (protected content in a nested root dominates
-the covering tree) and resolves units across them (`CrossTree`).
+is reported, never merged silently. The cleanup policy keeps each tree's
+own fold and the "directly inside" relation between trees (sorted,
+deduplicated edges; cycles found once with an iterative Tarjan pass) and
+folds every reachable tree into an assessment once (a visited set);
+protected content in a nested root dominates every logical ancestor, and
+units resolve across trees (`CrossTree`, the most restrictive enclosing
+unit over every relationship).
 
 ### Scan identity
 
@@ -356,8 +379,11 @@ scan result in memory proportional to the *directly labelled* entries (the
 classification index is already sparse): nearest labelled ancestor, covering
 policy, own contribution and a fold of everything labelled below, built
 bottom-up without allocation per scanned entry; cancellation is checked
-every 4096 labelled entries, and one fold per tree follows the
-[attachments](#nested-roots-and-attachments). `Assessor::assess(entry)`
+every 4096 labelled entries, and per tree its own fold, its attachments,
+the trees directly inside it, a cycle flag and its filesystem-boundary
+count follow the [attachments](#nested-roots-and-attachments) (linear in
+trees plus attachments; an assessment that reaches nested trees walks
+them once each). `Assessor::assess(entry)`
 answers on demand with an `Assessment` (disposition, capability, cleanup
 unit, effects, impacts, preconditions, the applied policies and sorted typed
 reasons). Sweep never delegates cleanup to a tool: tool mechanisms are
@@ -509,6 +535,11 @@ pointer nodes):
   name is its absolute path; paths are rebuilt by walking parents.
 * `Stats` only for directories (and nodes with children); issues in parallel
   arrays sorted by node; messages rendered from `errno` at report time.
+* Filesystem boundaries: a `Vec<u32>` aligned with the `Stats` slots, the
+  number of boundaries strictly below each directory (saturating),
+  allocated only when the scan observed at least one boundary (0 bytes
+  otherwise, 4 bytes per directory slot then; reported under `dir_stats`).
+  See [Filesystem boundaries](#filesystem-boundaries).
 * `NodeId` is a `u32`: more than 4 Gi entries is an explicit `CapacityError`.
 * Link groups: `Vec<(AllocKey, LinkGroup)>` sorted by key, built in the same
   identity sort that attributes `unique_bytes`, only for identities seen
@@ -541,8 +572,29 @@ lower bounds (`≥`, `lower_bound: true`).
 then an identity sort of all non-directory entries by `(dev, ino, birthtime,
 preorder position)` — the first sighting in preorder owns the bytes
 (`unique_bytes`), independent of the `nlink` observed at scan time — then a
-reverse-preorder accumulation of `Stats`. Details and limitations:
+reverse-preorder accumulation of `Stats` (and, in the same loop, of
+filesystem-boundary counts). Details and limitations:
 [accounting.md](accounting.md).
+
+### Filesystem boundaries
+
+An entry is a *filesystem boundary* (`Node::is_fs_boundary`) when it is a
+directory the kernel reported as a mount point, an entry whose device
+differs from its parent's (both examined; an entry without metadata has no
+device to compare), or an `other_filesystem` placeholder. Either signal
+suffices: the device id alone misses a mount of the same device (a bind or
+nullfs-style mount), and the mount flag alone is not reported by every
+kernel path. A tree root is a boundary only by its flag or state.
+`Node::fs_boundaries_below` is the precomputed count strictly below a
+directory, O(1); it is the same with any worker count and with or without
+`--cross-devices` (without it, the boundary is the placeholder; with it,
+the mounted directory). The result is immutable, so the table is never
+invalidated within a result; a rescan builds a new result (and a new
+`ScanIdentity`) with its own table. Consumers that need a boundary
+*between* trees (a nested root on another filesystem) derive it from the
+attachment: the cleanup policy counts one when the nested root is a mount
+point, is on another device than its anchor, or is attached `Below`,
+unless the representation already stands for the boundary.
 
 ## Partial scans and errors
 
@@ -689,3 +741,6 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
   are not revalidated between scans and are dropped on filesystems without
   birth times (tui.md, *Known limitations*).
 * `--follow-symlinks` is deferred (usage error).
+* Filesystem boundaries are as complete as the metadata: with the `fstatat`
+  backend a volume mounted after the provider was created *and* sharing its
+  parent's device id carries no mount flag and is not a boundary.

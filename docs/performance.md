@@ -525,3 +525,65 @@ Where the time goes, and why it is accepted:
 
 The architecture stays sparse: nothing is allocated per scanned entry, and
 preparation remains proportional to labelled entries and trees.
+
+### Re-run after evidence, membership, alias and boundary correctness (task 4b)
+
+Criterion medians, `cargo bench --bench policy --bench finalize`, baseline
+`bea100a` (the four new workloads added *before* any fix, so every row has
+a before figure) saved with `--save-baseline base4b` and the head compared
+with `--baseline base4b`, run back to back on an idle machine (Apple
+silicon, release profile). Between separate sessions the same binary
+drifted by up to ±8% (`files_top50`, which no change touches, moved
+3.46 → 4.06 ms between runs), so the first comparison was redone this way
+and only differences beyond that are discussed.
+
+| Case | Before (`bea100a`) | After | Change |
+|---|---:|---:|---:|
+| registry validation (32 → 33 policies) | 4.3 µs | 4.4 µs | +2% |
+| 100k: `Assessor::new` / every artifact root / 1 000 points | 52.9 µs / 208 µs / 612 µs | 53.1 µs / 210 µs / 615 µs | 0 / +1% / +1% |
+| 400k: same | 142 µs / 571 µs / 1.46 ms | 142 µs / 571 µs / 1.47 ms | 0 / 0 / 0 |
+| 800k: same | 483 µs / 1.96 ms / 2.23 ms | 485 µs / 2.01 ms / 2.23 ms | 0 / +2% / 0 |
+| nested worktrees: `Assessor::new` / top | 12.0 ms / 438 ns | 12.1 ms / 441 ns | +1% / +1% |
+| deep nesting: `Assessor::new` / four points | 21.8 µs / 3.8 µs | 21.9 µs / 3.2 µs | 0 / −15% |
+| many labels: `Assessor::new` / two points | 3.66 ms / 676 µs | 3.68 ms / 674 µs | +1% / 0 |
+| interactive: 1 000 points × 10 | 1.67 ms | 1.68 ms | +1% |
+| nested roots (65 trees): `Assessor::new` / four points | 33.7 µs / 2.0 µs | 38.6 µs / 3.4 µs | +15% / +72% |
+| **alias roots** (64 trees related only by alias): `Assessor::new` / three points | 46.2 µs / 570 ns | 76.4 µs / 3.4 µs | +65% / +496% |
+| **multi-attachment** (4 trees, 3 alias relationships into one): `Assessor::new` / four points | 182 µs / 13.8 µs | 186 µs / 14.0 µs | +2% / +1% |
+| **boundaries** (70k entries, every 50th target mounted): `Assessor::new` / 100 rounds | 831 µs / 6.78 ms | 842 µs / 6.77 ms | +1% / 0 |
+| **collection members** (21k files in `debug/`): `Assessor::new` / 100 rounds | 696 ns / 1.70 ms | 920 ns / 56 µs | +32% / −97% |
+| `finish` (≈ 51k entries, no boundary) | 1.48 ms | 1.50 ms | +2% |
+| `finish` with mounts (every 64th directory) | 1.48 ms | 1.57 ms | +6% |
+| report depth 2 (JSON) / files top 50 | 89.6 µs / 3.51 ms | 89.8 µs / 3.54 ms | 0 / +1% |
+
+Memory: the assessor holds 63 / 177 / 574 KiB at 100k / 400k / 844k
+entries, as before (nothing per scanned entry, nothing new per labelled
+entry). Per tree it now keeps its attachments (one per relationship), its
+own fold, its "directly inside" edges, a cycle flag and a boundary count
+instead of one attachment, a transitive fold, a conflict bit and a rank.
+The scan result gains the boundary table only when a boundary exists:
+4 bytes per directory slot (under 0.5 % of the result in the fixtures above), 0 bytes
+otherwise.
+
+Where the time goes, and why it is accepted:
+
+* **Alias and nested roots** do more work because they are now correct.
+  The baseline assessed the alias-only home as `unknown` (the F3 defect:
+  64 aliased trees were ignored). An assessment now walks the trees
+  logically below the entry once each (a visited set over 64–65 trees,
+  about 0.4–1 µs per point); preparation computes the "directly inside"
+  edges and the cycle pass once.
+* **Collection members** got faster: the debug collection now stops at
+  the first entry that nothing establishes to be a member instead of
+  counting 21k structural "members" (the F2 defect).
+* **Boundaries** are counted in the existing aggregation loop. While
+  measuring, two avoidable costs showed up and were removed before this
+  table: `finish` re-read each child's parent record (+7%; the loop
+  already holds it, and the builder now records whether any mount flag,
+  `other-fs` entry or second device was seen, so a scan without one skips
+  the check), and every cross-tree enclosure lookup allocated a visited
+  set even with one tree or no attachment (+27% on `assess_artifacts`;
+  now a fast path). What remains (+6%) is paid only by scans that contain
+  boundaries.
+* **Joint evidence qualification and name matching** are not measurable
+  on the artifact workloads: both evaluate a few static items per label.
