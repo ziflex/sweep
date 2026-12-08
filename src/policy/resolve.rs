@@ -222,6 +222,11 @@ pub enum Reason {
     /// first such tree in path order). Each tree's content is still
     /// counted once.
     InconsistentAttachment { tree: NodeId },
+    /// `count` filesystem boundaries (mount points, device changes,
+    /// `other-fs` placeholders, nested trees attached across one) lie
+    /// below the entry: a cleanup unit never spans filesystems, so sweep's
+    /// own removal is not supported. The disposition is unchanged.
+    FilesystemBoundary { count: u32 },
 }
 
 impl Reason {
@@ -253,6 +258,7 @@ impl Reason {
             Reason::NoReleaseCorrespondence { policy } => (22, policy.0, 0),
             Reason::MembershipUnqualified { policy } => (23, policy.0, 0),
             Reason::InconsistentAttachment { .. } => (24, 0, 0),
+            Reason::FilesystemBoundary { .. } => (25, 0, 0),
         }
     }
 }
@@ -380,6 +386,11 @@ pub struct Assessor<'a> {
     /// inner_start[t + 1]]`, sorted, without duplicates.
     inner: Vec<u32>,
     inner_start: Vec<u32>,
+    /// Per tree: filesystem boundaries it brings into an enclosing
+    /// assessment (those below its root, plus one if any of its
+    /// attachments crosses into another filesystem or cannot be shown not
+    /// to).
+    tree_bounds: Vec<u32>,
     /// Per tree: it lies (transitively) inside itself. Scanner identity
     /// makes this impossible for consistent relationships, so it is
     /// reported, never resolved.
@@ -441,6 +452,7 @@ impl<'a> Assessor<'a> {
             inner: Vec::new(),
             inner_start: Vec::new(),
             cyclic: Vec::new(),
+            tree_bounds: Vec::new(),
             tree_conflict: Vec::new(),
             tree_anchor_in: Vec::new(),
             tree_rank: Vec::new(),
@@ -533,6 +545,7 @@ impl<'a> Assessor<'a> {
             + self.attach.capacity() * std::mem::size_of::<Attachment>()
             + (self.att_start.capacity() + self.inner.capacity() + self.inner_start.capacity()) * 4
             + self.cyclic.capacity()
+            + self.tree_bounds.capacity() * 4
             + self.tree_conflict.capacity()
             + (self.tree_anchor_in.capacity() + self.tree_rank.capacity()) * 8
             + self.suffixes.capacity() * std::mem::size_of::<&str>()
@@ -758,6 +771,9 @@ impl<'a> Assessor<'a> {
         // Everything logically inside: each tree once, however many
         // relationships lead to it.
         let mut inconsistent = NO;
+        // Filesystem boundaries a removal of the entry would cross, in its
+        // tree and in every tree logically inside it.
+        let mut bounds = n.fs_boundaries_below();
         if !direct.is_empty() {
             let mine = self.tree_index(NodeId(mine)).unwrap_or(usize::MAX);
             let inside = self.inside(&direct);
@@ -766,13 +782,22 @@ impl<'a> Assessor<'a> {
             // (which holds the entry's subtree) instead, still once.
             if inside.contains(&mine) {
                 f = Facts::NONE;
+                bounds = 0;
             }
             for t in inside {
                 if self.cyclic[t] {
                     inconsistent = self.path_min(inconsistent, res.trees()[t].0);
                 }
                 f = self.merge(f, self.tree_own[t]);
+                bounds = bounds.saturating_add(self.tree_bounds[t]);
             }
+        }
+        if bounds > 0 {
+            // A cleanup unit never spans filesystems: what the entry *is*
+            // (its disposition) is unchanged, sweep's own removal of it is
+            // not supported.
+            capability = Capability::Unsupported;
+            reasons.push(Reason::FilesystemBoundary { count: bounds });
         }
         if nested != NO {
             reasons.push(Reason::NestedTree {
@@ -858,7 +883,7 @@ impl<'a> Assessor<'a> {
         if n.kind() == FsKind::Symlink {
             reasons.push(Reason::SymbolicLink);
         }
-        if n.mount_point() {
+        if n.mount_point() || n.is_fs_boundary() {
             disposition = disposition.at_least(Disposition::Conditional);
             pre = pre.with(Precondition::ObservationComplete);
             reasons.push(Reason::MountPoint);
@@ -1568,7 +1593,47 @@ impl<'a> Assessor<'a> {
         self.tree_conflict = conflict;
         self.tree_anchor_in = anchor_in;
         self.cyclic = self.cycles();
+        self.tree_bounds = res
+            .trees()
+            .iter()
+            .enumerate()
+            .map(|(t, &root)| {
+                let (s, e) = (self.att_start[t] as usize, self.att_start[t + 1] as usize);
+                let crosses = self.attach[s..e].iter().any(|a| self.crosses(a));
+                res.node(root)
+                    .fs_boundaries_below()
+                    .saturating_add(u32::from(crosses))
+            })
+            .collect();
         Ok(())
+    }
+
+    /// The attachment places its tree on another filesystem than the
+    /// entry it is attached to, or cannot be shown not to, and no entry of
+    /// another tree already stands for that boundary: the root is a mount
+    /// point; the root and its anchor (both examined) are on different
+    /// devices; or the directories between anchor and root were never
+    /// recorded (`Below`). A representation that is itself a boundary (an
+    /// `other-fs` placeholder, a mount point) is counted where it lies.
+    fn crosses(&self, a: &Attachment) -> bool {
+        let res = self.res;
+        if a.representation
+            .is_some_and(|r| res.node(r).is_fs_boundary())
+        {
+            return false;
+        }
+        let root = res.node(a.tree);
+        if root.mount_point() || root.state() == State::OtherFs {
+            return true;
+        }
+        match a.anchor {
+            Anchor::Below(_) => true,
+            Anchor::At(x) => {
+                let x = res.node(x);
+                x.has_meta() && root.has_meta() && x.file_id().dev != root.file_id().dev
+            }
+            Anchor::Detached => false,
+        }
     }
 
     /// Trees on a cycle of the "directly inside" graph (a strongly

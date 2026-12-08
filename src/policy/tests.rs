@@ -126,6 +126,7 @@ fn check_invariants(a: &Assessment) {
                 | Reason::EnclosingUnit { .. }
                 | Reason::DuplicateObservation { .. }
                 | Reason::InconsistentAttachment { .. }
+                | Reason::FilesystemBoundary { .. }
                 | Reason::NoPolicy { .. }
                 | Reason::Unclassified => true,
                 _ => false,
@@ -1160,7 +1161,13 @@ fn p16_evaluation_performs_no_io_and_no_mutation() {
     fx.file(b"p/Cargo.toml", 1)
         .file(b"p/target/CACHEDIR.TAG", 1)
         .file(b"p/target/.rustc_info.json", 1)
-        .file(b"p/target/debug/x", 9);
+        .file(b"p/target/debug/x", 9)
+        // B20: boundaries are read from the result, never probed.
+        .file(b"q/Cargo.toml", 1)
+        .file(b"q/target/CACHEDIR.TAG", 1)
+        .file(b"q/target/.rustc_info.json", 1)
+        .file(b"q/target/vol/x", 9)
+        .mount(b"q/target/vol", 7, true);
     let res = fx.build();
     let c = run(&res);
     let (before_res, before_c) = (format!("{res:?}"), format!("{c:?}"));
@@ -1174,6 +1181,11 @@ fn p16_evaluation_performs_no_io_and_no_mutation() {
     assert_eq!(
         seen[node(&res, "/nonexistent/sweep-policy/u/p/target").index()].disposition,
         Regenerable
+    );
+    let q = &seen[node(&res, "/nonexistent/sweep-policy/u/q/target").index()];
+    assert!(
+        has(q, |r| *r == Reason::FilesystemBoundary { count: 1 }),
+        "{q:?}"
     );
     drop(ax);
     assert_eq!(format!("{res:?}"), before_res);
@@ -2995,4 +3007,154 @@ fn metamorphic_alias_order_and_equivalent_spellings_change_nothing() {
         ],
     );
     assert_eq!(canon_all(&res), base);
+}
+
+// ---- filesystem boundaries (B15–B19; B20 in P16)
+
+fn target_with_mount(m: Option<(u64, bool)>, at: &[u8]) -> ScanResult {
+    let mut fx = Fx::new(HOME);
+    rust_target(&mut fx, "p", true);
+    if let Some((dev, flag)) = m {
+        let mut f = at.to_vec();
+        f.extend_from_slice(b"/f");
+        fx.file(&f, 5).mount(at, dev, flag);
+    }
+    fx.build()
+}
+
+#[test]
+fn b18_no_native_unit_spans_a_filesystem_boundary() {
+    // Negative control: no boundary, native.
+    let a = assess(&target_with_mount(None, b""), "/Users/u/p/target");
+    assert_eq!(a.capability, Capability::Native, "{a:?}");
+    assert!(!has(&a, |r| matches!(r, Reason::FilesystemBoundary { .. })));
+    // The mount flag on the same device (device ids alone would miss it),
+    // a device change without the flag, and both, at any depth.
+    for m in [(1, true), (9, false), (9, true)] {
+        for at in [b"p/target/disk".as_slice(), b"p/target/debug/deep/disk"] {
+            let res = target_with_mount(Some(m), at);
+            let a = assess(&res, "/Users/u/p/target");
+            check_invariants(&a);
+            assert_eq!(a.disposition, Regenerable, "{m:?}: disposition unchanged");
+            assert_eq!(a.unit, CleanupUnit::Artifact);
+            assert_eq!(a.capability, Capability::Unsupported, "{m:?}: {a:?}");
+            assert!(
+                has(&a, |r| *r == Reason::FilesystemBoundary { count: 1 }),
+                "{a:?}"
+            );
+            // Ancestors see it too; the mount itself is a mount point.
+            let p = assess(&res, "/Users/u/p");
+            assert!(has(&p, |r| *r == Reason::FilesystemBoundary { count: 1 }));
+            let mut path = b"/Users/u/".to_vec();
+            path.extend_from_slice(at);
+            let d = assess(&res, std::str::from_utf8(&path).unwrap());
+            check_invariants(&d);
+            assert!(has(&d, |r| *r == Reason::MountPoint), "{d:?}");
+            assert_ne!(d.capability, Capability::Native);
+            // Siblings outside the boundary are unaffected.
+            let app = assess(&res, "/Users/u/p/target/debug/app");
+            assert!(!has(&app, |r| matches!(
+                r,
+                Reason::FilesystemBoundary { .. }
+            )));
+        }
+    }
+}
+
+#[test]
+fn b19_boundaries_are_counted_once_and_compactly() {
+    let mut fx = Fx::new(HOME);
+    rust_target(&mut fx, "p", true);
+    fx.file(b"p/target/a/f", 1)
+        .mount(b"p/target/a", 9, true)
+        .file(b"p/target/a/b/f", 1)
+        .mount(b"p/target/a/b", 10, false)
+        .dir(b"p/target/c")
+        .state(b"p/target/c", State::OtherFs);
+    let res = fx.build();
+    let t = node(&res, "/Users/u/p/target");
+    assert_eq!(res.node(t).fs_boundaries_below(), 3);
+    assert_eq!(
+        res.node(node(&res, "/Users/u/p/target/a"))
+            .fs_boundaries_below(),
+        1
+    );
+    assert!(res.node(node(&res, "/Users/u/p/target/c")).is_fs_boundary());
+    let a = assess(&res, "/Users/u/p/target");
+    assert!(
+        has(&a, |r| *r == Reason::FilesystemBoundary { count: 3 }),
+        "{a:?}"
+    );
+    // Without boundaries nothing is allocated for them.
+    let plain = target_with_mount(None, b"");
+    let one = target_with_mount(Some((9, true)), b"p/target/disk");
+    let (mp, mo) = (plain.memory_usage(), one.memory_usage());
+    assert!(mo.dir_stats > mp.dir_stats, "{mp:?} {mo:?}");
+    assert_eq!(
+        plain.node(node(&plain, "/Users/u")).fs_boundaries_below(),
+        0
+    );
+}
+
+#[test]
+fn b17_a_nested_tree_attached_across_a_boundary_is_one() {
+    // The home holds an `other-fs` placeholder for `p/target/disk`; the
+    // mounted filesystem is scanned as its own tree (by its stored path, or
+    // only through an alias): the boundary is counted once, where the
+    // placeholder stands, and the target is not native.
+    for alias in [false, true] {
+        let mut home = Fx::new(HOME);
+        rust_target(&mut home, "p", true);
+        home.dir(b"p/target/disk")
+            .state(b"p/target/disk", State::OtherFs);
+        let stored: &[u8] = if alias {
+            b"/Volumes/disk"
+        } else {
+            b"/Users/u/p/target/disk"
+        };
+        let mut disk = Fx::new(stored);
+        disk.file(b"f", 1).mount(b"", 9, true);
+        let stored = std::str::from_utf8(stored).unwrap();
+        let mut roots = vec![("/Users/u", SCANNED, "/Users/u"), (stored, SCANNED, stored)];
+        if alias {
+            roots.push(("/Users/u/p/target/disk", DUPLICATE, "/Volumes/disk"));
+        }
+        let res = build_with_roots(&mut [&mut home, &mut disk], &roots);
+        let a = assess(&res, "/Users/u/p/target");
+        check_invariants(&a);
+        assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
+        assert!(
+            has(&a, |r| *r == Reason::FilesystemBoundary { count: 1 }),
+            "{alias}: {a:?}"
+        );
+    }
+    // A nested tree on another device whose representation is not a
+    // boundary (an excluded placeholder): the attachment itself crosses.
+    let mut home = Fx::new(HOME);
+    rust_target(&mut home, "p", true);
+    home.dir(b"p/target/disk")
+        .state(b"p/target/disk", State::Excluded);
+    let mut disk = Fx::new(b"/Users/u/p/target/disk");
+    disk.file(b"f", 1).mount(b"", 9, false);
+    let res = build_trees(&mut [&mut home, &mut disk], Vec::new());
+    let a = assess(&res, "/Users/u/p/target");
+    assert!(
+        has(&a, |r| *r == Reason::FilesystemBoundary { count: 1 }),
+        "{a:?}"
+    );
+    // Negative control: the same nested tree on the same device, not a
+    // mount, adds no boundary (the excluded placeholder still makes the
+    // target incomplete).
+    let mut home = Fx::new(HOME);
+    rust_target(&mut home, "p", true);
+    home.dir(b"p/target/disk")
+        .state(b"p/target/disk", State::Excluded);
+    let mut disk = Fx::new(b"/Users/u/p/target/disk");
+    disk.file(b"f", 1);
+    let res = build_trees(&mut [&mut home, &mut disk], Vec::new());
+    let a = assess(&res, "/Users/u/p/target");
+    assert!(
+        !has(&a, |r| matches!(r, Reason::FilesystemBoundary { .. })),
+        "{a:?}"
+    );
 }

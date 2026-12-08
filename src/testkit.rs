@@ -438,6 +438,21 @@ impl MemFs {
         self
     }
 
+    /// Creates a directory the kernel reports as a mount point on the
+    /// **same** device as its parent (a bind or nullfs-style mount, a
+    /// volume mounted again): the device id alone does not reveal it.
+    pub fn mount_same_device(&self, path: &str) -> &MemFs {
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.mkdir_all(parent);
+        }
+        let mut m = dir_meta(0, 0);
+        m.mount_point = true;
+        self.insert(path, m, b"");
+        self
+    }
+
     /// Opening the directory fails with `errno`.
     pub fn fail_open(&self, path: &str, errno: i32) -> &MemFs {
         self.faults

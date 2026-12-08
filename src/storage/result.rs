@@ -114,6 +114,10 @@ pub struct ScanResult {
     names: Vec<u8>,
     devs: Vec<u64>,
     stats: Vec<Stats>,
+    /// Filesystem boundaries strictly below each directory, aligned with
+    /// `stats` slots; empty when the scan observed none (see
+    /// [`Node::fs_boundaries_below`]).
+    fs_bounds: Vec<u32>,
     /// Issue owners, sorted; `issues[i]` belongs to `issue_nodes[i]`.
     issue_nodes: Vec<NodeId>,
     issues: Vec<Issue>,
@@ -158,6 +162,23 @@ pub struct LinkGroup {
     /// They differ when links were added or removed during the scan.
     pub nlink_min: u32,
     pub nlink_max: u32,
+}
+
+/// The entry starts another filesystem than its parent's: a directory the
+/// kernel reported as a mount point, an entry whose device differs from
+/// its parent's (both examined), or a placeholder the scan did not enter
+/// because it is on another filesystem. The device alone is not enough (a
+/// mount of the same device keeps it), and neither is the mount flag alone
+/// (not every kernel path reports it): either suffices.
+fn is_fs_boundary(nodes: &[NodeRecord], r: &NodeRecord) -> bool {
+    if r.flags & F_MOUNT_POINT != 0 || r.state() == State::OtherFs {
+        return true;
+    }
+    if r.parent == NONE || r.flags & F_HAS_META == 0 {
+        return false;
+    }
+    let p = &nodes[r.parent as usize];
+    p.flags & F_HAS_META != 0 && p.dev != r.dev
 }
 
 /// Internal form of the allocation key (device as an index into `devs`).
@@ -306,6 +327,13 @@ impl ScanResult {
         }
 
         // 5. Post-order aggregation: reverse preorder visits children first.
+        //    Filesystem boundaries are counted in the same pass, into a side
+        //    table allocated only if the scan observed one.
+        let mut fs_bounds: Vec<u32> = if nodes.iter().any(|r| is_fs_boundary(&nodes, r)) {
+            vec![0; ndirs]
+        } else {
+            Vec::new()
+        };
         for &n in order.iter().rev() {
             let r = nodes[n as usize];
             let mut s = self_stats(&r, issue_counts.get(&n).copied().unwrap_or_default());
@@ -320,6 +348,16 @@ impl ScanResult {
                     self_stats(cr, issue_counts.get(&c).copied().unwrap_or_default())
                 };
                 s.add(&cs);
+                if !fs_bounds.is_empty() && r.stats != NONE {
+                    let below = if cr.stats != NONE {
+                        fs_bounds[cr.stats as usize]
+                    } else {
+                        0
+                    };
+                    let b = below.saturating_add(u32::from(is_fs_boundary(&nodes, cr)));
+                    let slot = &mut fs_bounds[r.stats as usize];
+                    *slot = slot.saturating_add(b);
+                }
                 if !cr.state().skipped() {
                     match cr.kind() {
                         Kind::File => s.files += 1,
@@ -357,6 +395,7 @@ impl ScanResult {
             names,
             devs,
             stats,
+            fs_bounds,
             issue_nodes,
             issues,
             trees,
@@ -475,7 +514,7 @@ impl ScanResult {
         MemoryUsage {
             nodes: self.nodes.capacity() * size_of::<NodeRecord>(),
             names: self.names.capacity(),
-            dir_stats: self.stats.capacity() * size_of::<Stats>(),
+            dir_stats: self.stats.capacity() * size_of::<Stats>() + self.fs_bounds.capacity() * 4,
             issues: self.issues.capacity() * size_of::<Issue>() + self.issue_nodes.capacity() * 4,
             other: self.devs.capacity() * 8
                 + self.links.capacity() * size_of::<LinkRecord>()
@@ -657,6 +696,24 @@ impl<'a> Node<'a> {
 
     pub fn mount_point(&self) -> bool {
         self.rec().flags & F_MOUNT_POINT != 0
+    }
+
+    /// The entry starts another filesystem than its parent's (mount flag,
+    /// device change between examined entries, or an `other-fs`
+    /// placeholder). A tree root is one only by its mount flag or state.
+    pub fn is_fs_boundary(&self) -> bool {
+        is_fs_boundary(&self.r.nodes, self.rec())
+    }
+
+    /// Filesystem boundaries strictly below this entry (saturating). O(1):
+    /// computed once when the result is built, never by a walk.
+    pub fn fs_boundaries_below(&self) -> u32 {
+        let r = self.rec();
+        if r.stats == NONE || self.r.fs_bounds.is_empty() {
+            0
+        } else {
+            self.r.fs_bounds[r.stats as usize]
+        }
     }
 
     /// The entry's allocated bytes count towards `unique` (false for the

@@ -357,3 +357,79 @@ fn a_classification_of_an_identical_scan_is_rejected() {
     let ok = Assessor::new(&shared, &ca, &reg, &tools, &|| false).unwrap();
     assert_eq!(ok.scan(), shared.identity());
 }
+
+fn scan_cross(fs: MemFs, roots: &[&str], workers: usize) -> ScanResult {
+    let mut o = ScanOptions::new(roots.iter().map(PathBuf::from).collect());
+    o.cross_devices = true;
+    Engine::new(Arc::new(fs), workers)
+        .scan(&o, &CancelToken::new(), None)
+        .unwrap()
+}
+
+fn assess_at(res: &ScanResult, p: &str) -> Assessment {
+    let cls = classify(res, &locations(), 1, &|| false).unwrap();
+    let reg = Registry::builtin().unwrap();
+    let tools = ToolContext::unknown();
+    let a = Assessor::new(res, &cls, &reg, &tools, &|| false).unwrap();
+    let n = sweep::storage::locate::find(res, p.as_bytes()).unwrap();
+    a.assess(n)
+}
+
+/// B15. With `--cross-devices` the mounted filesystem below `target/` is
+/// fully scanned, so the build directory is complete: before Task 4b it
+/// was `regenerable` and `native` across the mount. The disposition is
+/// unchanged; sweep's own removal is not supported.
+#[test]
+fn b15_a_fully_scanned_mount_inside_a_build_directory_is_never_native() {
+    for workers in [1, 8] {
+        let res = scan_cross(fixture(), &["/h"], workers);
+        let t = assess_at(&res, "/h/work/vol/target");
+        assert_eq!(t.disposition, Disposition::Regenerable, "{t:?}");
+        assert_eq!(t.unit, CleanupUnit::Artifact);
+        assert_eq!(t.capability, Capability::Unsupported, "{t:?}");
+        assert!(
+            t.reasons.contains(&Reason::FilesystemBoundary { count: 1 }),
+            "{t:?}"
+        );
+        assert!(!t.reasons.contains(&Reason::Incomplete), "{t:?}");
+        let disk = assess_at(&res, "/h/work/vol/target/disk");
+        assert!(disk.reasons.contains(&Reason::MountPoint), "{disk:?}");
+        // Negative control in the same scan: no boundary, native.
+        let lib = assess_at(&res, "/h/work/lib/target");
+        assert_eq!(lib.capability, Capability::Native, "{lib:?}");
+    }
+    // Without `--cross-devices` the mount is an `other-fs` placeholder:
+    // the same boundary, and the target is incomplete as well.
+    let res = scan(fixture(), &["/h"], 2);
+    let t = assess_at(&res, "/h/work/vol/target");
+    assert!(t.reasons.contains(&Reason::FilesystemBoundary { count: 1 }));
+    assert_eq!(t.capability, Capability::Unsupported);
+}
+
+/// B16. A mount of the **same** device (the device id does not change):
+/// the kernel's mount flag alone reveals the boundary.
+#[test]
+fn b16_a_same_device_mount_is_a_boundary() {
+    let fs = || {
+        let m = fixture();
+        m.file("/h/work/lib/target/debug/m/f", 1, 4096)
+            .mount_same_device("/h/work/lib/target/debug/m");
+        m
+    };
+    let cross = scan_cross(fs(), &["/h"], 4);
+    let n = sweep::storage::locate::find(&cross, b"/h/work/lib/target/debug/m").unwrap();
+    let parent = cross.node(n).parent().unwrap();
+    assert_eq!(
+        cross.node(n).file_id().dev,
+        cross.node(parent).file_id().dev
+    );
+    assert!(cross.node(n).mount_point());
+    let t = assess_at(&cross, "/h/work/lib/target");
+    assert_eq!(t.disposition, Disposition::Regenerable, "{t:?}");
+    assert_eq!(t.capability, Capability::Unsupported, "{t:?}");
+    assert!(t.reasons.contains(&Reason::FilesystemBoundary { count: 1 }));
+    let plain = scan(fs(), &["/h"], 4);
+    let t = assess_at(&plain, "/h/work/lib/target");
+    assert_eq!(t.capability, Capability::Unsupported, "{t:?}");
+    assert!(t.reasons.contains(&Reason::FilesystemBoundary { count: 1 }));
+}

@@ -19,6 +19,11 @@ pub(crate) struct Tn {
     /// The entry's metadata could not be read (`lstat` failed): only the
     /// kind reported by the directory listing is known.
     pub(crate) nometa: bool,
+    /// Device of the entry and (unless they set their own) its
+    /// descendants; the parent's when `None` (1 at a tree root).
+    pub(crate) dev: Option<u64>,
+    /// The kernel reported the directory as a mount point.
+    pub(crate) mount_point: bool,
     pub(crate) kids: BTreeMap<Vec<u8>, Tn>,
 }
 
@@ -106,6 +111,16 @@ impl Fx {
         self
     }
 
+    /// `rel` starts another filesystem: device `dev` for it and its
+    /// descendants, and the kernel's mount flag `flag` (a mount of the same
+    /// device keeps the device; not every report carries the flag).
+    pub(crate) fn mount(&mut self, rel: &[u8], dev: u64, flag: bool) -> &mut Self {
+        let n = self.at(rel);
+        n.dev = Some(dev);
+        n.mount_point = flag;
+        self
+    }
+
     pub(crate) fn build(&mut self) -> ScanResult {
         build_trees(&mut [self], Vec::new())
     }
@@ -116,16 +131,17 @@ impl Fx {
     pub(crate) fn build_depth_first(&mut self) -> ScanResult {
         let mut b = ScanBuilder::new();
         let mut ino = 1_000_000;
-        let meta = |t: &Tn, ino: &mut u64| {
+        let meta = |t: &Tn, ino: &mut u64, dev: u64| {
             *ino += 1;
             Meta {
                 kind: t.kind.unwrap_or(FsKind::Dir),
-                dev: 1,
+                dev: t.dev.unwrap_or(dev),
                 ino: t.ino.unwrap_or(*ino),
                 nlink: if t.ino.is_some() { 2 } else { 1 },
                 size: t.alloc,
                 allocated: t.alloc,
                 btime: 7,
+                mount_point: t.mount_point,
                 ..Meta::default()
             }
         };
@@ -133,13 +149,15 @@ impl Fx {
             b: &mut ScanBuilder,
             id: NodeId,
             t: &Tn,
+            dev: u64,
             ino: &mut u64,
-            meta: &dyn Fn(&Tn, &mut u64) -> Meta,
+            meta: &dyn Fn(&Tn, &mut u64, u64) -> Meta,
         ) {
             if t.kids.is_empty() {
                 return;
             }
-            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, ino)).collect();
+            let dev = t.dev.unwrap_or(dev);
+            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, ino, dev)).collect();
             let first = b
                 .add_children(
                     id,
@@ -152,51 +170,53 @@ impl Fx {
                 )
                 .unwrap();
             for (j, k) in t.kids.values().enumerate().rev() {
-                rec(b, NodeId::from_index(first.index() + j), k, ino, meta);
+                rec(b, NodeId::from_index(first.index() + j), k, dev, ino, meta);
             }
         }
         let root = b
             .add_tree(
                 &self.root,
-                &meta(&self.top, &mut ino),
+                &meta(&self.top, &mut ino, 1),
                 self.top.state.unwrap_or(State::Scanned),
             )
             .unwrap();
-        rec(&mut b, root, &self.top, &mut ino, &meta);
+        rec(&mut b, root, &self.top, 1, &mut ino, &meta);
         b.finish(Vec::new(), ScanInfo::default())
     }
 
     /// Adds this tree to `b`; inode numbers continue from `ino`.
     pub(crate) fn add_to(&self, b: &mut ScanBuilder, ino: &mut u64) -> NodeId {
-        let meta = |t: &Tn, ino: &mut u64| {
+        let meta = |t: &Tn, ino: &mut u64, dev: u64| {
             *ino += 1;
             Meta {
                 kind: t.kind.unwrap_or(FsKind::Dir),
-                dev: 1,
+                dev: t.dev.unwrap_or(dev),
                 ino: t.ino.unwrap_or(*ino),
                 nlink: if t.ino.is_some() { 2 } else { 1 },
                 size: t.alloc,
                 allocated: t.alloc,
                 btime: 7,
+                mount_point: t.mount_point,
                 ..Meta::default()
             }
         };
         let root = b
             .add_tree(
                 &self.root,
-                &meta(&self.top, ino),
+                &meta(&self.top, ino, 1),
                 self.top.state.unwrap_or(State::Scanned),
             )
             .unwrap();
-        let mut queue: Vec<(NodeId, &Tn)> = vec![(root, &self.top)];
+        let mut queue: Vec<(NodeId, &Tn, u64)> = vec![(root, &self.top, 1)];
         let mut i = 0;
         while i < queue.len() {
-            let (id, t) = queue[i];
+            let (id, t, dev) = queue[i];
             i += 1;
             if t.kids.is_empty() {
                 continue;
             }
-            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, ino)).collect();
+            let dev = t.dev.unwrap_or(dev);
+            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, ino, dev)).collect();
             let first = b
                 .add_children(
                     id,
@@ -209,7 +229,7 @@ impl Fx {
                 )
                 .unwrap();
             for (j, k) in t.kids.values().enumerate() {
-                queue.push((NodeId::from_index(first.index() + j), k));
+                queue.push((NodeId::from_index(first.index() + j), k, dev));
             }
         }
         root
