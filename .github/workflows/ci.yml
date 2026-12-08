@@ -115,11 +115,13 @@ jobs:
         # Pure code with the most index arithmetic and byte parsing: the
         # storage arena, getattrlistbulk buffer parsing (on synthetic buffers),
         # units/quoting, glob matching, error classification, and the
-        # explorer's listing, path resolution and width-aware text fitting.
+        # explorer's listing, path resolution, selection reconciliation and
+        # width-aware text fitting and wrapping.
         run: >
           cargo +nightly miri test --lib --
           storage:: platform::attrbuf:: report::units:: scanner::exclude:: platform::tests::
-          tui::listing:: tui::locate:: tui::text:: tui::state::
+          tui::listing:: tui::locate:: tui::reconcile:: tui::text:: tui::state::
+          tui::views::details::
 
   asan:
     name: AddressSanitizer (macOS, platform + scanner)
