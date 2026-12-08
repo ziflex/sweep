@@ -11,6 +11,7 @@
 
 use super::listing::sort_keyed;
 use super::state::{Measure, Sort, TypeFilter, contains_folded, fold};
+use crate::classify::{Analysis, Locations};
 use crate::platform::Kind;
 use crate::storage::{AllocId, LinkGroup, Node, NodeId, ScanResult};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
@@ -29,6 +30,8 @@ pub enum QueryKind {
     Search = 0,
     Files = 1,
     Selection = 2,
+    /// Classification of the whole result (once per generation).
+    Classify = 3,
 }
 
 /// Global search over names or paths.
@@ -61,11 +64,18 @@ pub struct SelectionSpec {
     pub roots: Vec<NodeId>,
 }
 
+/// Classifies the whole result against the resolved registered locations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifySpec {
+    pub locations: Arc<Locations>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Spec {
     Search(SearchSpec),
     Files(FilesSpec),
     Selection(SelectionSpec),
+    Classify(ClassifySpec),
 }
 
 impl Spec {
@@ -74,6 +84,7 @@ impl Spec {
             Spec::Search(_) => QueryKind::Search,
             Spec::Files(_) => QueryKind::Files,
             Spec::Selection(_) => QueryKind::Selection,
+            Spec::Classify(_) => QueryKind::Classify,
         }
     }
 }
@@ -151,11 +162,24 @@ pub struct QueryFailure {
     pub message: String,
 }
 
+/// A shared, immutable analysis; equal only to itself.
+#[derive(Debug, Clone)]
+pub struct AnalysisHandle(pub Arc<Analysis>);
+
+impl PartialEq for AnalysisHandle {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+
+impl Eq for AnalysisHandle {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
     Search(Rows),
     Files(Rows),
     Selection(SelectionAccounting),
+    Classified(AnalysisHandle),
     Failed(QueryFailure),
 }
 
@@ -169,8 +193,8 @@ pub struct Answer {
 
 #[derive(Debug)]
 struct Mailbox {
-    slots: Mutex<[Option<Query>; 3]>,
-    latest: [AtomicU64; 3],
+    slots: Mutex<[Option<Query>; 4]>,
+    latest: [AtomicU64; 4],
     stop: AtomicBool,
 }
 
@@ -206,8 +230,13 @@ impl QueryWorker {
     #[doc(hidden)]
     pub fn spawn_with(exec: Exec) -> std::io::Result<QueryWorker> {
         let mailbox = Arc::new(Mailbox {
-            slots: Mutex::new([None, None, None]),
-            latest: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            slots: Mutex::new([None, None, None, None]),
+            latest: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
             stop: AtomicBool::new(false),
         });
         let (wake, wake_rx) = bounded::<()>(1);
@@ -270,7 +299,12 @@ impl QueryWorker {
     /// answer is discarded). Idempotent; never waits for the thread.
     pub fn shutdown(&mut self) {
         self.mailbox.stop.store(true, Ordering::SeqCst);
-        for k in [QueryKind::Search, QueryKind::Files, QueryKind::Selection] {
+        for k in [
+            QueryKind::Search,
+            QueryKind::Files,
+            QueryKind::Selection,
+            QueryKind::Classify,
+        ] {
             self.cancel(k);
         }
         self.wake = None;
@@ -335,6 +369,8 @@ pub fn execute(q: &Query, cancelled: &dyn Fn() -> bool) -> Option<Output> {
         Spec::Search(s) => search(&q.result, s, cancelled).map(Output::Search),
         Spec::Files(s) => largest_files(&q.result, s, cancelled).map(Output::Files),
         Spec::Selection(s) => selection(&q.result, s, cancelled).map(Output::Selection),
+        Spec::Classify(s) => Analysis::compute(&q.result, &s.locations, q.generation, cancelled)
+            .map(|a| Output::Classified(AnalysisHandle(Arc::new(a)))),
     }
 }
 

@@ -1,5 +1,5 @@
  sweep  1       allocated · sort size ↓
- …┌ Details · Esc closes ↑27 ────────┐前
+ …┌ Details · Esc closes ↑30 ────────┐前
   │Modified       2024-01-02T03:04:05│
   │               Z (3d ago)         │…
   │Accessed       2024-01-02T03:04:05│

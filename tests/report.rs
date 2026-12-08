@@ -522,3 +522,253 @@ fn scan_text_golden() {
     );
     golden("scan.golden.txt", &text_scan(&r, None));
 }
+
+// ------------------------------------------------------------- artifacts
+
+fn artifacts_fixture() -> MemFs {
+    let m = MemFs::new();
+    m.file("/h/work/app/Cargo.toml", 100, 4096)
+        .file("/h/work/app/src/main.rs", 100, 4096)
+        .file("/h/work/app/target/CACHEDIR.TAG", 10, 4096)
+        .file("/h/work/app/target/debug/app", 2_000_000, 2_000_000)
+        .file("/h/work/mix/Cargo.toml", 1, 4096)
+        .file("/h/work/mix/pom.xml", 1, 4096)
+        .file("/h/work/mix/target/z", 300_000, 300_000)
+        .file("/h/work/web/package.json", 100, 4096)
+        .file("/h/work/web/node_modules/dep/index.js", 500_000, 500_000)
+        .file("/h/work/lone/target/x", 250_000, 250_000)
+        .file("/h/.claude/projects/a/s.jsonl", 50_000, 50_000)
+        .file("/h/.claude/settings.json", 100, 4096)
+        .file("/h/.claude/odd/blob", 9_000, 9_000)
+        .file("/h/.cargo/registry/cache/c.crate", 400_000, 400_000)
+        .file("/h/.cargo/registry/src/i/dep-1/Cargo.toml", 100, 4096)
+        .file("/h/.cargo/registry/src/i/dep-1/target/x", 100, 4096)
+        .file("/h/locked/f", 1, 4096)
+        .fail_open("/h/locked", libc::EPERM);
+    m
+}
+
+fn artifacts_report(
+    sel: sweep::classify::Selector,
+    by: sweep::classify::GroupBy,
+    unclassified: bool,
+) -> report::ArtifactsReport {
+    artifacts_report_of(artifacts_fixture(), &["/h"], sel, by, unclassified)
+}
+
+fn artifacts_report_of(
+    fs: MemFs,
+    roots: &[&str],
+    sel: sweep::classify::Selector,
+    by: sweep::classify::GroupBy,
+    unclassified: bool,
+) -> report::ArtifactsReport {
+    use sweep::classify::{Locations, Summary, classify};
+    let res = scan_fs(fs, roots);
+    let targets = sweep::targets::resolve(&sweep::targets::Env {
+        home: PathBuf::from("/h"),
+        getenv: &|_| None,
+        read_file: &|_| None,
+        probe: None,
+    });
+    let locs = Locations::from_targets(std::path::Path::new("/h"), &targets);
+    let cls = classify(&res, &locs, 1, &|| false).unwrap();
+    let sum = Summary::compute(&res, &cls, &|| false).unwrap();
+    report::build_artifacts(
+        &res,
+        &cls,
+        &sum,
+        &report::ArtifactOptions {
+            top: 0,
+            min_size: 0,
+            sort: SortKey::Allocated,
+            group_by: by,
+            selector: sel,
+            unclassified,
+        },
+        &meta(),
+        0,
+    )
+}
+
+#[test]
+fn artifacts_goldens() {
+    use sweep::classify::{GroupBy, Selector};
+    let r = artifacts_report(Selector::default(), GroupBy::Ecosystem, false);
+    golden("artifacts.golden.json", &json(&r));
+    let mut out = Vec::new();
+    report::write_artifacts_text(
+        &r,
+        &mut out,
+        &TextOptions {
+            home: Some(PathBuf::from("/h")),
+        },
+    )
+    .unwrap();
+    golden("artifacts.golden.txt", &String::from_utf8(out).unwrap());
+}
+
+#[test]
+fn artifacts_groups_reconcile_for_every_partition() {
+    use sweep::classify::{GroupBy, Selector};
+    for by in GroupBy::ALL {
+        let r = artifacts_report(Selector::default(), by, false);
+        let u = r.accounting.unclassified.unwrap();
+        let sum: u64 = r
+            .accounting
+            .groups
+            .iter()
+            .map(|g| g.exclusive.allocated_bytes)
+            .sum::<u64>()
+            + u.allocated_bytes;
+        assert_eq!(sum, r.totals.allocated_bytes, "{by:?}");
+        let logical: u64 = r
+            .accounting
+            .groups
+            .iter()
+            .map(|g| g.exclusive.logical_bytes)
+            .sum::<u64>()
+            + u.logical_bytes;
+        assert_eq!(logical, r.totals.logical_bytes, "{by:?}");
+        assert!(r.accounting.reconciles);
+        // Incomplete storage stays a lower bound, never zero.
+        assert!(r.totals.lower_bound);
+        assert!(
+            r.accounting
+                .groups
+                .iter()
+                .any(|g| g.exclusive.incomplete > 0)
+                || u.incomplete > 0
+        );
+    }
+}
+
+#[test]
+fn artifacts_conflict_is_reported_as_ambiguous_with_alternatives() {
+    use sweep::classify::{GroupBy, Selector};
+    let r = artifacts_report(Selector::default(), GroupBy::Confidence, false);
+    let row = r
+        .artifacts
+        .iter()
+        .find(|a| a.path == "/h/work/mix/target")
+        .unwrap();
+    assert_eq!(row.confidence, "ambiguous");
+    assert!(row.also.iter().any(|a| a.confidence == "ambiguous"));
+    // Opaque stores do not make projects: nothing is found inside the registry.
+    assert!(r.artifacts.iter().all(|a| !a.path.contains("dep-1")));
+    // A lone `target` is not an artifact.
+    assert!(r.artifacts.iter().all(|a| a.path != "/h/work/lone/target"));
+}
+
+// ----------------------------------------- narrow scans and requested roots
+// (docs/classification.md, *Registered locations and narrow scans*)
+
+fn claude_fs() -> MemFs {
+    let m = MemFs::new();
+    m.file("/h/.claude/projects/p1/session.jsonl", 40_000, 40_960)
+        .file("/h/.claude/projects/p1/other.jsonl", 9_000, 12_288)
+        .file("/h/.claude/history.jsonl", 100, 4096)
+        .file("/h/.claude/settings.json", 100, 4096);
+    m
+}
+
+fn artifacts_of(roots: &[&str]) -> report::ArtifactsReport {
+    use sweep::classify::{GroupBy, Selector};
+    artifacts_report_of(
+        claude_fs(),
+        roots,
+        Selector::default(),
+        GroupBy::Kind,
+        false,
+    )
+}
+
+fn text_of(r: &report::ArtifactsReport) -> String {
+    let mut out = Vec::new();
+    report::write_artifacts_text(
+        r,
+        &mut out,
+        &TextOptions {
+            home: Some(PathBuf::from("/h")),
+        },
+    )
+    .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+fn row<'a>(r: &'a report::ArtifactsReport, path: &str) -> &'a report::ArtifactRow {
+    r.artifacts
+        .iter()
+        .find(|a| a.path == path)
+        .unwrap_or_else(|| panic!("no artifact at {path}"))
+}
+
+/// `sweep artifacts ~/.claude` and `sweep artifacts ~/.claude ~/.claude/projects`
+/// observe the same entries and must say the same.
+#[test]
+fn a_redundant_covered_root_does_not_change_the_artifacts_report() {
+    let a = artifacts_of(&["/h/.claude"]);
+    let b = artifacts_of(&["/h/.claude", "/h/.claude/projects"]);
+    let c = artifacts_of(&["/h/.claude/projects", "/h/.claude"]);
+    for r in [&a, &b, &c] {
+        let s = row(r, "/h/.claude/projects");
+        assert_eq!(
+            (s.rule, s.confidence, s.provenance),
+            ("claude.sessions", "recognized", "observed")
+        );
+    }
+    let rows = |r: &report::ArtifactsReport| {
+        r.artifacts
+            .iter()
+            .map(|a| {
+                (
+                    a.path.clone(),
+                    a.rule,
+                    a.confidence,
+                    a.provenance,
+                    a.allocated_bytes,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&a), rows(&b));
+    assert_eq!(rows(&a), rows(&c));
+    assert!(!text_of(&b).contains("outside the scan"));
+}
+
+/// `sweep artifacts ~/.claude/projects/p1/session.jsonl` keeps the context
+/// of the enclosing location, labelled as context, with only its own bytes.
+#[test]
+fn a_file_scan_inside_a_location_is_context_with_its_own_bytes() {
+    let r = artifacts_of(&["/h/.claude/projects/p1/session.jsonl"]);
+    assert_eq!(r.artifacts.len(), 1);
+    let a = &r.artifacts[0];
+    assert_eq!(
+        (a.rule, a.confidence, a.provenance),
+        ("claude.sessions", "inferred", "location-outside-scan")
+    );
+    assert_eq!(
+        a.allocated_bytes, 40_960,
+        "the file, not the enclosing artifact"
+    );
+    assert_eq!(a.entries, 1);
+    assert_eq!(r.totals.allocated_bytes, 40_960);
+    let u = r.accounting.unclassified.as_ref();
+    assert!(u.is_none_or(|u| u.allocated_bytes == 0));
+    assert!(r.accounting.reconciles);
+    assert!(text_of(&r).contains("context only: location outside the scan"));
+    // A scan of the directory around it says the same about the directory.
+    let d = artifacts_of(&["/h/.claude/projects/p1"]);
+    let da = row(&d, "/h/.claude/projects/p1");
+    assert_eq!(
+        (da.rule, da.confidence, da.provenance),
+        (a.rule, a.confidence, a.provenance)
+    );
+    // Direct recognition of the location from its parent is not context.
+    let p = artifacts_of(&["/h/.claude/projects"]);
+    assert_eq!(
+        row(&p, "/h/.claude/projects").provenance,
+        "anchor-outside-scan"
+    );
+    assert!(text_of(&p).contains("anchor outside the scan"));
+}

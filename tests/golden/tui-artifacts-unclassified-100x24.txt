@@ -1,0 +1,24 @@
+ sweep  1  2  3  4  5  Artifacts                                            allocated · sort size ↓
+ Where unclassified storage sits · 5 locations · rows nest, they are not a partition · Esc back
+  Unclassified       Total Location
+        1.0 MB      3.5 MB /r
+      700.0 KB    700.0 KB /r/notes/readme.txt
+      300.0 KB    300.0 KB /r/lone/target/x
+        4.1 KB      4.1 KB /r/app/Cargo.toml
+        4.1 KB      4.1 KB /r/web/package.json
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ↑↓ move · Enter go to · Space select · Esc back · m measure · i/I details · ? help

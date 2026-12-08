@@ -1,10 +1,10 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort path ↑
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort path ↑
  Selected entries: candidates only, nothing on disk is changed
  1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · allocated 420.0 MB (per path)
  Unique within the selection 420.0 MB · 300.0 MB also linked from outside it (1 file)
 
-         Size      % Type  Path                                                                         Items Modified
-*    420.0 MB  58.3% dir   /r/cache/                                                                        4 2024-01-02
+         Size      % Type  Label                  Path                                                  Items Modified
+*    420.0 MB  58.3% dir                          /r/cache/                                                 4 2024-01-02
 
 
 

@@ -1,0 +1,30 @@
+Scanned 40 entries in 1.5s (INCOMPLETE - some locations could not be read); classified with 169 rules
+
+Storage by ecosystem (each entry's own bytes are counted in exactly one group)
+  ALLOCATED     LOGICAL ARTIFACTS  GROUP
+     2.7 MB      2.7 MB         3  Rust
+   500.0 KB    500.0 KB         1  Node.js
+    63.1 KB     59.1 KB         3  Claude
+ ≥ 266.4 KB  ≥ 250.2 KB            unclassified (no label describes it)
+   ≥ 3.5 MB    ≥ 3.5 MB            TOTAL (equals the scan total)
+
+≥ marks figures that are minimums: some entries could not be read.
+
+Artifacts (7 of 7 shown; subtree sizes, which can include nested artifacts)
+  ALLOCATED  CONFIDENCE  ECOSYSTEM/KIND   PATH
+     2.0 MB  recognized  rust/build       ~/work/app/target
+             Rust build output - project-marker evidence, rule rust.target, source cargo-book
+   500.0 KB  inferred    node/dependency  ~/work/web/node_modules
+             Installed Node.js dependencies - project-marker evidence, rule node.node-modules, source npm-docs
+   408.2 KB  recognized  rust/cache       ~/.cargo/registry
+             Cargo registry cache and sources - layout evidence, rule rust.registry, source cargo-book
+   300.0 KB  ambiguous   rust/build       ~/work/mix/target
+             Rust build output - project-marker evidence, rule rust.target, source cargo-book; conflicts with jvm.maven-target (ambiguous)
+    63.1 KB  recognized  claude/state     ~/.claude
+             Claude Code home directory (other contents) - registered-location evidence, rule claude.home, source claude-code-docs
+    50.0 KB  recognized  claude/session   ~/.claude/projects
+             Claude Code session transcripts - layout evidence, rule claude.sessions, source claude-code-docs
+     4.1 KB  recognized  claude/config    ~/.claude/settings.json
+             Claude Code settings - layout evidence, rule claude.settings, source claude-code-docs
+
+Labels describe what a location is, with the evidence shown; they say nothing about whether it may be deleted.

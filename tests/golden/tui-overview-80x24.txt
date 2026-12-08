@@ -1,6 +1,6 @@
- sweep  Overview  2  3  4  5                            allocated · sort size ↓
+ sweep  Overview  2  3  4  5  6                         allocated · sort size ↓
  Requested locations (3)  INCOMPLETE
- Scanned 11 entries in <t> · INCOMPLETE: 1 requested location is missing; ≥ marks
+ Scanned 11 entries in <t> · INCOMPLETE: 1 requested location is missing;
  Allocated ≥ 720.0 MB · logical ≥ 720.0 MB · unique ≥ 420.0 MB · 7 files · 4 di…
  Volumes: / 500.0 GB capacity, 200.0 GB available (per volume; APFS volumes sha…
 

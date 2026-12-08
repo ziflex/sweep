@@ -232,19 +232,19 @@ fn components(p: &[u8]) -> usize {
 
 impl<'a> Scope<'a> {
     fn new(old: &'a ScanResult, new: &'a ScanResult) -> Scope<'a> {
-        let mut entries: Vec<(&[u8], NodeId)> = new
-            .trees()
+        // The storage layer's entry points: every tree, and every requested
+        // root matched to an entry at its resolved path.
+        let entries: Vec<(&[u8], NodeId)> = new
+            .entry_points()
             .iter()
-            .map(|&t| (new.node(t).name_bytes(), t))
+            .map(|e| (e.path, e.node))
             .collect();
         let mut unavailable = Vec::new();
         let mut requests: HashMap<&OsStr, Vec<&RootRecord>> = HashMap::new();
         for r in new.roots() {
             requests.entry(r.requested.as_os_str()).or_default().push(r);
-            match (r.node, r.path.as_deref()) {
-                (Some(n), Some(p)) => entries.push((p.as_os_str().as_bytes(), n)),
-                (None, Some(p)) => unavailable.push((p, r.status)),
-                _ => {}
+            if let (None, Some(p)) = (r.node, r.path.as_deref()) {
+                unavailable.push((p, r.status));
             }
         }
         let mut old_roots: HashMap<NodeId, Vec<&OsStr>> = HashMap::new();

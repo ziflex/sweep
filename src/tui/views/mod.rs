@@ -4,6 +4,7 @@
 //!
 //! Screen layout (rows): header · context line · body · status · key hints.
 
+mod artifacts;
 pub mod details;
 mod explorer;
 mod help;
@@ -86,7 +87,7 @@ pub fn list_rows(app: &App) -> usize {
     let body = h.saturating_sub(4);
     let extra = match app.view {
         View::Overview => overview::HEADER_LINES + 1,
-        View::Explorer | View::Files | View::Search => 1,
+        View::Explorer | View::Files | View::Search | View::Artifacts => 1,
         View::Selection => lists::SELECTION_HEADER_LINES + 1,
     };
     body.saturating_sub(extra).max(1)
@@ -134,6 +135,7 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             View::Files => lists::render_files(f, app, t, context, main),
             View::Search => lists::render_search(f, app, t, context, main),
             View::Selection => lists::render_selection(f, app, t, context, main),
+            View::Artifacts => artifacts::render(f, app, t, context, main),
         }
         if let (Some(p), Some(id)) = (panel, app.highlighted()) {
             details::render_panel(f, app, t, p, id);
@@ -175,6 +177,7 @@ fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
             View::Search => app.search.sort.label(),
             View::Selection => "path ↑".into(),
             View::Overview => "size ↓".into(),
+            View::Artifacts => "size ↓".into(),
             View::Explorer => app.sort.label(),
         }
     );
@@ -242,6 +245,23 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         if f.incomplete_only {
             parts.push("incomplete only".into());
         }
+        if let Some(e) = f.ecosystem {
+            parts.push(format!("ecosystem {}", e.as_str()));
+        }
+        if let Some(k) = f.role {
+            parts.push(format!("role {}", k.as_str()));
+        }
+        if f.unclassified {
+            parts.push("unclassified only".into());
+        }
+        if f.needs_labels()
+            && app
+                .data
+                .as_ref()
+                .is_some_and(|d| !matches!(d.analysis, crate::tui::app::AnalysisState::Ready(_)))
+        {
+            parts.push("labels not available: label filters not applied".into());
+        }
         if !app.query.is_empty() {
             parts.push(format!("name ~ {}", text::display(app.query.as_bytes())));
         }
@@ -288,7 +308,7 @@ fn hints_text(app: &App) -> String {
         } => " size such as 500MB, 1.5GB or 0 for all · Enter apply · Esc cancel",
         Mode::Input { .. } => " type to filter · ↑↓ move · Enter keep · Esc clear",
         Mode::Filter { .. } => {
-            " ↑↓ field · Space toggle · type a size · ^R reset · Esc/Enter close"
+            " ↑↓ field · Space change · type a size · ^R reset · Esc/Enter close"
         }
         Mode::Confirm(_) => " y confirm · n cancel",
         Mode::Help { .. } => " ↑↓ scroll · Esc close",
@@ -317,6 +337,14 @@ fn hints_text(app: &App) -> String {
                 View::Search => {
                     " / edit query · Enter go to · Space select · s/S sort · i/I details · ? help"
                 }
+                View::Artifacts => match app.artifacts.mode {
+                    crate::tui::app::ArtMode::Groups => {
+                        " ↑↓ move · Enter artifacts of the group · g grouping · u unclassified · m measure · i/I details · ? help"
+                    }
+                    _ => {
+                        " ↑↓ move · Enter go to · Space select · Esc back · m measure · i/I details · ? help"
+                    }
+                },
                 View::Selection => {
                     if app.selection.dropped.is_empty() {
                         " Enter go to · Space/- remove · U clear all · i/I details · ? help"
@@ -414,8 +442,20 @@ fn filter_form(
             "Incomplete only:   {}",
             if fl.incomplete_only { "yes" } else { "no" }
         ),
+        format!(
+            "Ecosystem:         {}",
+            fl.ecosystem.map_or("any", |e| e.as_str())
+        ),
+        format!(
+            "Role:              {}",
+            fl.role.map_or("any", |k| k.as_str())
+        ),
+        format!(
+            "Unclassified only: {}",
+            if fl.unclassified { "yes" } else { "no" }
+        ),
     ];
-    let r = centered(area, 56, 10);
+    let r = centered(area, 56, 13);
     let inner = r.width.saturating_sub(4) as usize;
     let mut lines: Vec<Line<'static>> = rows
         .iter()

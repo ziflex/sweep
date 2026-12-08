@@ -5,6 +5,7 @@
 //! The JSON documents keep the Go prototype's schema version 1, field names
 //! and field order (docs/json-output.md); additions are new enum values only.
 
+mod artifacts;
 mod text;
 pub mod units;
 
@@ -865,4 +866,9 @@ pub struct TextOptions {
     pub home: Option<std::path::PathBuf>,
 }
 
+pub use artifacts::{
+    Accounting, AlsoItem, ArtifactOptions, ArtifactRow, ArtifactsMatched, ArtifactsReport,
+    ClassificationSection, Figures, GroupRow, UnclassifiedRow, build_artifacts,
+    write_artifacts_text,
+};
 pub use text::{write_disk_text, write_files_text, write_scan_text, write_targets_text};

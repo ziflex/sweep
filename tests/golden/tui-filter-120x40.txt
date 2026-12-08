@@ -1,13 +1,11 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
  /r  INCOMPLETE
-         Size                       % Type  Name                                                        Items Modified
-*    420.0 MB █████████▍        58.3% dir   cache/                                                          4 2024-01-02
-     300.0 MB ██████▋           41.7% dir   apps/                                                           2 2024-01-02
-       4.1 KB                    0.0% file  .hidden                                                           2024-01-02
-       4.1 KB                    0.0% file  名前.txt                                                          2024-01-02
-          0 B                    0.0% dir   empty/                                                          0 2024-01-02
-
-
+         Size                       % Type  Label                  Name                                 Items Modified
+*    420.0 MB █████████▍        58.3% dir                          cache/                                   4 2024-01-02
+     300.0 MB ██████▋           41.7% dir                          apps/                                    2 2024-01-02
+       4.1 KB                    0.0% file                         .hidden                                    2024-01-02
+       4.1 KB                    0.0% file                         名前.txt                                   2024-01-02
+          0 B                    0.0% dir                          empty/                                   0 2024-01-02
 
 
 
@@ -18,6 +16,9 @@
                                 │ Type:              all                               │
                                 │ Hide dotfiles:     no                                │
                                 │ Incomplete only:   no                                │
+                                │ Ecosystem:         any                               │
+                                │ Role:              any                               │
+                                │ Unclassified only: no                                │
                                 │                                                      │
                                 │ Filters change only what is shown, never totals.     │
                                 │                                                      │
@@ -35,6 +36,5 @@
 
 
 
-
  ● 1 selected · 420.0 MB allocated
- ↑↓ field · Space toggle · type a size · ^R reset · Esc/Enter close
+ ↑↓ field · Space change · type a size · ^R reset · Esc/Enter close

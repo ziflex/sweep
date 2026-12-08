@@ -71,6 +71,51 @@ to `unique_bytes` and show `duplicate_link` in `sweep files`.
   counts mean different things per filesystem and metadata backend (APFS
   `st_nlink` is 2 + entries; `ATTR_DIR_LINKCOUNT` is 1) and are not used.
 
+## Grouped accounting (classification) (Rust, 3a)
+
+`sweep artifacts` and the explorer's artifacts view group the scan's own
+per-entry figures by label ([classification.md](classification.md#grouped-storage-accounting)).
+Two kinds of figure, never mixed:
+
+* **Entry-oriented (exclusive).** Each entry's own bytes are in exactly one
+  group, by the label and the *effective* confidence of that entry (an
+  inherited label is at most `inferred`). Groups plus unclassified storage
+  equal the scan totals; `unique_bytes` keep the scan's attribution (first
+  path of an identity in the scan). The **contributors** of a group are the
+  labelled entries whose descendants provide these bytes; their attributed
+  figures add up to the group exactly. A recognized directory can contribute
+  to the `inferred` group (its contents), so "recognized roots" and "bytes
+  attributed as recognized" are different numbers.
+* **Root-oriented (inclusive).** The subtree size of an artifact root. A
+  group's inclusive total is **computed per report**: it sums the roots that
+  take part in it (selected by `--ecosystem`/`--kind`; structural roots only
+  when their kind is selected) without a participating ancestor in the same
+  group. Filtering never makes a selected root disappear behind an
+  unselected ancestor (`--kind session` counts `~/.claude/projects` although
+  `~/.claude` is not selected), and nesting never counts a subtree twice
+  within a group. Inclusive figures of different groups overlap and are
+  never added; they keep hard links per path (like `du`) and are lower
+  bounds when the subtree is incomplete.
+
+**Contextual providers (narrow scans).** When a scan is rooted inside a
+registered location (`~/.claude/projects/p1/session.jsonl`), the root carries
+the location's label as *context* (`provenance: location-outside-scan`,
+[classification.md](classification.md#registered-locations-and-narrow-scans)).
+Its figures are the observed storage of the materialized root only: the file's
+own bytes, or the scanned subtree. They do not claim the enclosing artifact
+was measured, so nothing here is "the size of the sessions". The entries are
+still in exactly one group (`inferred` at most), groups plus unclassified
+storage still equal the scan totals, hard links keep the scan's first-path
+attribution, and an unreadable or cancelled root stays a lower bound.
+Redundant requested roots (covered by another root) add no entries and no
+bytes and do not change any figure.
+
+Tests: `src/classify/tests.rs` (`file_only_scans_account_only_for_observed_storage`,
+`mixed_narrow_and_broad_trees_reconcile_and_agree`, `an_unselected_ancestor_does_not_hide_a_selected_descendant`,
+`filtered_inclusive_figures_keep_hard_links_and_uncertainty`,
+`every_consumer_agrees_with_effective_on_every_entry`,
+`confidence_contributions_of_inferred_ambiguous_and_nested_roots`).
+
 ## Selection accounting (explorer)
 
 The explorer's selection ([tui.md](tui.md#selection-contract)) reports:

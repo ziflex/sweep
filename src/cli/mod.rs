@@ -161,6 +161,52 @@ modified; selecting only marks entries. Requires an interactive terminal.")]
         common: Traversal,
         paths: Vec<PathBuf>,
     },
+    /// Recognize development artifacts, tool data and caches, with evidence
+    #[command(
+        long_about = "Scan directories (default: your home directory), then classify what was found:
+which tool or ecosystem an entry belongs to, what role it plays and how sure that is.
+Labels come from registered locations, documented layouts, project markers
+(Cargo.toml, package.json, ...) and naming conventions, always with the evidence;
+nothing is read from file contents and no tool is executed.
+
+Sizes are exact for what was scanned. Each entry's own bytes are counted in exactly one group,
+so the groups plus the unclassified storage add up to the scan total.
+A label says what something is, never whether it may be deleted.",
+        after_help = "Examples:
+  sweep artifacts ~/Developer
+  sweep artifacts ~ --ecosystem rust,node --min-size 500MB
+  sweep artifacts ~/Developer --group-by kind --json
+  sweep artifacts ~ --unclassified --min-size 1GB
+
+Ecosystems: codex, claude, rust, go, node, jvm, python, cpp, apple, homebrew,
+testing, ide, git, macos, personal, cloud, generic. Kinds: build, cache,
+dependency, toolchain, log, session, history, config, credentials, memory,
+plugin, temp, output, workspace, state, app-data, backup, mail, messages,
+cloud, documents, project, source, repository, platform, home."
+    )]
+    Artifacts {
+        /// Only these ecosystems (comma-separated or repeated)
+        #[arg(long, value_delimiter = ',')]
+        ecosystem: Vec<String>,
+        /// Only these artifact kinds (comma-separated or repeated)
+        #[arg(long, value_delimiter = ',')]
+        kind: Vec<String>,
+        /// Hide artifacts with allocated size below this (e.g. 100MB); unreadable ones stay
+        #[arg(long)]
+        min_size: Option<String>,
+        /// Show where storage that no rule describes sits, instead of the artifacts
+        #[arg(long)]
+        unclassified: bool,
+        /// Partition of the summary: ecosystem, kind, location or confidence
+        #[arg(long, default_value = "ecosystem")]
+        group_by: String,
+        /// Maximum rows listed (0 = unlimited)
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true)]
+        top: i64,
+        #[command(flatten)]
+        common: Traversal,
+        paths: Vec<PathBuf>,
+    },
     /// List the recognized scan targets and whether they exist
     Targets {
         /// Machine-readable JSON on stdout
@@ -361,6 +407,28 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
             common,
             paths,
         }) => run_files(d, &min_size, top, &common, &paths),
+        Some(Cmd::Artifacts {
+            ecosystem,
+            kind,
+            min_size,
+            unclassified,
+            group_by,
+            top,
+            common,
+            paths,
+        }) => run_artifacts(
+            d,
+            &ArtifactArgs {
+                ecosystem: &ecosystem,
+                kind: &kind,
+                min_size: min_size.as_deref(),
+                unclassified,
+                group_by: &group_by,
+                top,
+            },
+            &common,
+            &paths,
+        ),
         Some(Cmd::Targets { json, probe }) => run_targets(d, json, &probe),
         Some(Cmd::Disk { json, paths }) => run_disk(d, json, &paths),
         Some(Cmd::Version) => run_version(d),
@@ -800,6 +868,108 @@ fn run_files<P: Provider>(
         &meta,
     );
     d.emit(&rep, t.json, |r, w, o| report::write_files_text(r, w, o))?;
+    if t.timings {
+        print_timings(d, &res, t0.elapsed());
+    }
+    finish(d, &res, t.json, true, false)
+}
+
+struct ArtifactArgs<'x> {
+    ecosystem: &'x [String],
+    kind: &'x [String],
+    min_size: Option<&'x str>,
+    unclassified: bool,
+    group_by: &'x str,
+    top: i64,
+}
+
+fn parse_names<T: Copy>(
+    what: &str,
+    raw: &[String],
+    parse: impl Fn(&str) -> Option<T>,
+    valid: impl Fn() -> String,
+) -> Result<Vec<T>, Fail> {
+    let mut out = Vec::new();
+    for r in raw {
+        let v = parse(r.trim().to_ascii_lowercase().as_str()).ok_or_else(|| {
+            usage(format!(
+                "unknown {what} {} (use one of: {})",
+                report::units::quote(r.as_bytes()),
+                valid()
+            ))
+        })?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn run_artifacts<P: Provider>(
+    d: &mut Deps<'_, P>,
+    a: &ArtifactArgs<'_>,
+    t: &Traversal,
+    paths: &[PathBuf],
+) -> Res {
+    use crate::classify::{self, Ecosystem, GroupBy, Locations, Selector, Summary};
+    let mut plan = validate(t, a.top)?;
+    let min_size = match a.min_size {
+        Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
+        None => 0,
+    };
+    let selector = Selector {
+        ecosystems: parse_names("ecosystem", a.ecosystem, Ecosystem::parse, Ecosystem::names)?,
+        kinds: parse_names("kind", a.kind, classify::Kind::parse, classify::Kind::names)?,
+    };
+    let group_by = GroupBy::parse(a.group_by).ok_or_else(|| {
+        usage(format!(
+            "invalid --group-by {} (use ecosystem, kind, location or confidence)",
+            report::units::quote(a.group_by.as_bytes())
+        ))
+    })?;
+    plan.exclude = compile_exclude(d, &t.exclude)?;
+    let provider = (d.provider)(t.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let roots = if paths.is_empty() {
+        vec![d.home.clone()]
+    } else {
+        paths.iter().map(|p| d.expand(p)).collect()
+    };
+    let engine = Engine::new(provider, plan.workers);
+    // Registered locations are resolved on the pool (cancellable), also for
+    // explicit paths: they decide which scanned directories are recognized
+    // as a tool's home.
+    let targets = d.resolve_targets(&engine, t.probe.enabled())?;
+    let res = scan(d, &engine, roots, &plan, t)?;
+    let locs = Locations::from_targets(&d.home, &targets);
+    let cancel = d.cancel.clone();
+    let stop = || cancel.is_cancelled();
+    let t0 = Instant::now();
+    let interrupted = || Fail::Exit(EXIT_INTERRUPTED, "interrupted during classification".into());
+    let cls = classify::classify(&res, &locs, 0, &stop).ok_or_else(interrupted)?;
+    let sum = Summary::compute(&res, &cls, &stop).ok_or_else(interrupted)?;
+    let mut meta = d.meta();
+    meta.params = report::ScanParams {
+        cross_devices: t.cross_devices,
+        exclude: plan.exclude_raw.clone(),
+        workers: plan.workers,
+    };
+    let opts = report::ArtifactOptions {
+        top: a.top as usize,
+        min_size,
+        sort: plan.sort,
+        group_by,
+        selector,
+        unclassified: a.unclassified,
+    };
+    let rep = report::build_artifacts(
+        &res,
+        &cls,
+        &sum,
+        &opts,
+        &meta,
+        u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+    );
+    d.emit(&rep, t.json, |r, w, o| {
+        report::write_artifacts_text(r, w, o)
+    })?;
     if t.timings {
         print_timings(d, &res, t0.elapsed());
     }

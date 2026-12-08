@@ -7,6 +7,19 @@ use super::{
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 
+/// Safe and compact for a terminal: control characters escaped, home
+/// directory abbreviated to `~` at a `/` boundary.
+pub(super) fn display_path(home: Option<&[u8]>, s: &[u8]) -> String {
+    if let Some(h) = home.filter(|h| !h.is_empty())
+        && (s == h || (s.starts_with(h) && s.get(h.len()) == Some(&b'/')))
+    {
+        let mut v = b"~".to_vec();
+        v.extend_from_slice(&s[h.len()..]);
+        return safe(&v);
+    }
+    safe(s)
+}
+
 struct T<'a, W: Write> {
     w: W,
     home: Option<&'a [u8]>,
@@ -16,14 +29,7 @@ impl<W: Write> T<'_, W> {
     /// Safe and compact for a terminal: control characters escaped, home
     /// directory abbreviated to `~` at a `/` boundary.
     fn display(&self, s: &[u8]) -> String {
-        if let Some(h) = self.home.filter(|h| !h.is_empty())
-            && (s == h || (s.starts_with(h) && s.get(h.len()) == Some(&b'/')))
-        {
-            let mut v = b"~".to_vec();
-            v.extend_from_slice(&s[h.len()..]);
-            return safe(&v);
-        }
-        safe(s)
+        display_path(self.home, s)
     }
 }
 

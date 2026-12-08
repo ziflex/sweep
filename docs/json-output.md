@@ -39,7 +39,7 @@ newline.
 | Field | Type | |
 |---|---|---|
 | `schema_version` | int | `1` |
-| `kind` | string | `scan`, `files`, `targets` or `disk` |
+| `kind` | string | `scan`, `files`, `artifacts` *(added)*, `targets` or `disk` |
 | `tool` | `{name, version}` | |
 | `generated_at` | time | |
 
@@ -115,6 +115,69 @@ matches before `--top`), `files: [{path, path_b64?, logical_bytes,
 allocated_bytes, nlink?, duplicate_link?, modified_at?}]` (never `null`), `issues`.
 `duplicate_link` marks the second and later paths of a file identity (hard
 links), in traversal order.
+
+## `kind: "artifacts"` (`sweep artifacts`) *(added)*
+
+A new document kind, additive within schema version 1: existing documents are
+unchanged and consumers that ignore unknown kinds are unaffected. The golden is
+`tests/golden/artifacts.golden.json`.
+
+* `scan`, `presentation`, `totals`, `issues`: as in `scan`.
+* `classification`: `{ruleset_version, rules, group_by, classify_ms}`.
+  `ruleset_version` changes when a rule's meaning changes; new rules do not
+  change it. It is **2** since typed evidence (classification.md, *Typed
+  evidence*): existing rules no longer match entries of the wrong kind. The
+  evidence-aggregation and contextual-attribution corrections that followed
+  (redundant requested roots, narrow regular-file roots) change no rule's
+  meaning and ship in the same, not yet released, `artifacts` document kind,
+  so the version stays 2.
+* `accounting`: `{attribution: "exclusive", reconciles, partition_complete,
+  scan_allocated_bytes, attributed_allocated_bytes, unclassified?, groups}`.
+  Each entry's own bytes are in exactly one group, so `groups` plus
+  `unclassified` add up to the scan totals (`reconciles`; `false` only when an
+  `--ecosystem`/`--kind` selection shows part of the partition).
+  `groups[]`: `{key, label, ecosystem?, kind?, confidence?, allocated_bytes,
+  logical_bytes, unique_bytes, entries, incomplete?, skipped?, lower_bound,
+  inclusive_allocated_bytes, artifacts, contributors}`.
+  `inclusive_allocated_bytes` sums the subtrees of the group's roots that are
+  in this report (selected by `--ecosystem`/`--kind`) and have no such
+  ancestor root in the same group; it overlaps other groups: do not add it
+  across groups. `artifacts` counts those roots; `contributors` *(added)*
+  counts the labelled entries the group's exclusive bytes come from (with
+  `--group-by confidence`, by the confidence each entry is attributed at, so
+  a group can have contributors and no artifact of its own confidence).
+  `lower_bound: true` means unread parts (never zero).
+* `matched`: `{count, omitted}` (before and after `--top`).
+* `artifacts[]` (never `null`): `{path, path_b64?, rule, label, ecosystem, kind,
+  confidence, basis, source, scope, layer, allocated_bytes, logical_bytes,
+  unique_bytes, exclusive_allocated_bytes, attributed_by_confidence?,
+  provenance, entries, complete, also?}`.
+  `confidence` ∈ `recognized|inferred|ambiguous`; `basis` ∈
+  `registered-location|layout|project-marker|naming-convention` (evidence kind); `source` is a key
+  of the source inventory in classification.md; `scope` ∈ `entry|subtree`;
+  `layer` ∈ `location|project`; `also[]`: `{rule, label, ecosystem, kind,
+  confidence, layer, via: direct|inherited, provenance, from?, from_b64?}`.
+  `provenance` *(added)* ∈ `observed|anchor-outside-scan|location-outside-scan`:
+  whether the registered location behind the label was itself in the scan
+  (classification.md, *Registered locations and narrow scans*). It is the
+  strongest provenance among the scan's entry points that reached the entry,
+  so a redundant requested root never weakens it. `location-outside-scan` is
+  context: the scan was rooted inside the location (a directory or a regular
+  file), and the row's figures are that root's own storage, not the enclosing
+  artifact's. No field was added or changed for this.
+  `attributed_by_confidence` *(added)*: `{recognized?, inferred?,
+  ambiguous?}`, the root's `exclusive_allocated_bytes` split by the
+  confidence each entry is attributed at (the root's own entry at the root's
+  confidence, inheriting entries at most `inferred`); zero values are
+  omitted, the values add up to `exclusive_allocated_bytes`.
+* With `--unclassified`, `unclassified_locations[]`: `{path, path_b64?,
+  unclassified_allocated_bytes, allocated_bytes, complete}` replaces `artifacts`
+  rows.
+
+Ecosystem, kind, confidence and basis are enumerations that may gain values;
+tolerate unknown ones. No field says that anything may be deleted, is stale or
+is reclaimable. Ordering is deterministic (size descending, then path bytes) for
+any worker count.
 
 ## `kind: "targets"` (`sweep targets`)
 

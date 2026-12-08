@@ -15,9 +15,11 @@
 //! this module touches the filesystem.
 
 mod builder;
+pub mod locate;
 mod result;
 
 pub use builder::{CapacityError, ChildSpec, ScanBuilder};
+pub use locate::{EntryPoint, EntryPoints, Lookup};
 pub use result::{AllocId, LinkGroup, MemoryUsage, Node, ScanInfo, ScanResult};
 
 use crate::platform::{ErrClass, FsError};

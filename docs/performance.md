@@ -185,6 +185,110 @@ The in-memory engine processes 1–1.75M entries/s and finalization 34M
 entries/s, far above the 0.3–0.56M entries/s the kernel delivers: on a warm
 cache, syscalls remain the bottleneck.
 
+## Artifact classification (task 3)
+
+`benches/classify.rs` builds developer-machine shaped results straight from
+`ScanBuilder` (no filesystem): a Node/Rust monorepo with `node_modules` and
+`target`, an AI tool home, a flat monorepo with a marker in every directory,
+and plain data the project walk must look through. Linux x86-64 container,
+release build, criterion (`--warm-up-time 1 --measurement-time 2`), **not**
+the Apple M2 Max of the tables above: absolute numbers on Apple silicon will
+differ, the shape of the results should not.
+
+| Entries | Result memory | Classify | Group summary | Whole analysis¹ | Index | Peak RSS² |
+|---:|---:|---:|---:|---:|---:|---:|
+| 95k (12.7k dirs examined) | 9 MiB | 2.2 ms | 2.8 ms | 8.3 ms | 15 KiB | 16 MiB |
+| 380k (44k dirs) | 40 MiB | 7.7 ms | 13.3 ms | 34.7 ms | 47 KiB | 56 MiB |
+| 779k (94k dirs) | 82 MiB | 17.1 ms | 29.0 ms | 78.1 ms | 156 KiB | 106 MiB |
+
+¹ classification + grouped accounting + the explorer's artifact and
+unclassified lists. ² Whole process, including the synthetic result.
+
+* **Index size** is the sparse list of direct labels (16 B each, ~10k labels
+  at 779k entries): it is a rounding error next to the result (0.2%).
+* **Lookups**: the label of 1 000 spread nodes costs 80–140 µs (≈ 0.1 µs per
+  node, walking to the nearest labelled ancestors); the grouped report folds
+  in 2–32 µs; the label column of a 100 000-child directory takes 39 µs
+  (`child_tags` resolves inherited labels once).
+* **Cancellation**: from raising the flag to `classify` returning, 64–583 µs
+  (checked every 4096 units of work); an already cancelled call returns in
+  15 µs and never yields a partial index.
+* **Explorer** (200×60, 10k-package directory): a frame of the artifacts view
+  0.16 ms, the explorer with the label column 0.2 ms, regrouping 16 µs,
+  toggling the unclassified list 8 µs; rebuilding a listing with the ecosystem
+  or *unclassified* filter 1.0 / 0.7 ms (0.1 ms without) — all far below the
+  16 ms frame budget, and all on precomputed data.
+* **A finding the first run exposed**: listing a row for every unclassified
+  file made the analysis 4.2 s at 2.4M entries (sorting rows by path).
+  `unclassified_locations` now never lists rows below 1/4096 of the
+  unclassified storage and builds each path once; the same shape is 8–78 ms.
+* Determinism and worker-count independence are tests, not measurements
+  (`classify::tests`, `tests/cli.rs`).
+
+Reproduce: `cargo bench --bench classify` (`cargo test --benches` runs each
+case once on the smallest input).
+
+## Classification hardening (task 3a)
+
+Same benches, before (PR head `d63d0e0`) and after typed evidence,
+entry-point location resolution, narrow-scan context, selector-aware
+inclusive figures and confidence contributions. **Apple M2 Max, macOS 26.7
+arm64**, release build, criterion medians (`--warm-up-time 1
+--measurement-time 2`, 10 samples); both builds measured on the same machine
+in the same session.
+
+| Case | Before | After | Change |
+|---|---:|---:|---:|
+| classify, 95k entries | 2.65 ms | 2.96 ms | +11% |
+| classify, 380k | 9.10 ms | 10.18 ms | +11% |
+| classify, 779k | 19.9 ms | 21.8 ms | +10% |
+| group summary, 95k / 380k / 779k | 2.89 / 13.5 / 30.6 ms | 2.88 / 13.8 / 30.9 ms | ±2% |
+| whole analysis, 95k / 380k / 779k | 8.8 / 36.3 / 79.1 ms | 9.0 / 35.4 / 80.6 ms | ±2% |
+| grouped report (unfiltered), 95k / 380k / 779k | 2.97 / 7.18 / 20.3 µs | 2.16 / 5.77 / 18.3 µs | −10–27% |
+| grouped report, `--kind build,cache,session`, 95k / 380k / 779k | — | 2.83 / 7.95 / 25.9 µs | new |
+| confidence drill-down (`contributors`, inferred), 95k / 380k / 779k | — | 8.5 / 20.2 / 64.8 µs | new |
+| label column, 100 000-child directory | 40.5 µs | 40.0 µs | ±1% |
+| wide directory classify | 86.7 µs | 87.6 µs | +1% |
+| explorer: artifacts frame 200×60 | 162 µs | 155 µs | −4% |
+| explorer: regroup / unclassified toggle | 22.8 / 11.1 µs | 19.8 / 9.9 µs | −11–13% |
+| explorer: listing with ecosystem / unclassified filter | 687 / 722 µs | 671 / 661 µs | −2–8% |
+| index size, 95k / 380k / 779k | 15 / 47 / 156 KiB | 15 / 47 / 156 KiB | unchanged (16-byte direct labels, provenance in the padding byte) |
+
+New shape, **nested roots** (`classify/nested`): a Rust crate with agent
+worktrees four wide and six deep, 188k entries and 19 113 artifact roots,
+most of them nested in a root of the same group:
+
+| Case | After |
+|---|---:|
+| classify | 5.5 ms |
+| group summary | 18.6 ms |
+| whole analysis | 38.5 ms |
+| grouped report with a selector, by ecosystem / kind / location / confidence | 204 / 198 / 205 / 191 µs |
+| confidence drill-down (`contributors`) | 134 µs |
+
+* **Investigated: the grouped report.** The first implementation of
+  selector-aware inclusive figures was 8–12× slower than before (24 µs at
+  95k, 243 µs at 779k): it hashed every artifact root twice and read full
+  rows (10× larger than what grouping needs). Grouping now uses dense slots
+  per dimension, a compact per-root table (inclusive bytes, enclosing root,
+  rule, confidence, primary) and contributor counts folded once per scan;
+  it is faster than before although it now recomputes inclusive totals per
+  selector.
+* **Investigated: classify +10–11%.** Phase timing: location resolution over
+  entry points takes 20–30 µs, the rest is the project walk. Disabling the
+  typed checks in the walk (the per-directory kind check, the per-marker
+  kind and state check) for a measurement did not change the time (10.14 /
+  10.43 ms against 10.18 ms at 380k), so the predicates are not the cost; the
+  walk's logic is otherwise unchanged and the difference is not explained
+  further. It is ≈ 0.3 ms per 100k entries and does not show in the whole
+  analysis (±2%), which is what a scan waits for.
+* **Cancellation** (single-shot, flag raised from another thread): 0.1–0.9 ms
+  on both builds; noisy, as the first run already showed. An already
+  cancelled call returns in 13 µs (12–13 µs before).
+* Peak RSS is not reported on macOS by the bench harness.
+
+Reproduce: `cargo bench --bench classify` on each commit.
+
 ## Interactive explorer
 
 `benches/tui.rs` measures the explorer on synthetic results of 100k, 500k and
@@ -277,3 +381,42 @@ directories that have nested file roots; one extra progress snapshot per scan.
 
 Reproduce: `scripts/bench.sh [-n RUNS] [-g GO_BINARY] [extra-dir ...]` and
 `cargo bench`.
+
+## Registered-location evidence and narrow scans (task 3b)
+
+New bench group `classify/locations` (`benches/classify.rs`, anchors from the
+real target registry for `/r/home`): a 30.7k-entry home with Claude, Cargo,
+Codex and `Library/Caches` locations; the same scan with 2 402 redundant
+covered requested roots; the `/private/var/folders/*/*/C` wildcard location
+(12.8k entries); and a narrow directory root and a narrow regular-file root.
+Measured on **Linux x86-64, Xeon 2.30 GHz, 4 vCPU (shared VM, so noisy)**,
+release build, criterion medians, 10 samples. Before = the reviewed head
+`26835ef`'s engine, after = this change, same session, same benches.
+
+| Case | Before | After | Change |
+|---|---:|---:|---:|
+| broad home, 30.7k entries | 339.8 µs | 360.2 µs | +6.0% (not significant, p = 0.25) |
+| 2 402 overlapping requested roots | 1 073 µs | 1 078 µs | +0.4% |
+| wildcard `*/*/C` location, 12.8k entries | 1 740 µs | 1 708 µs | −1.8% |
+| narrow directory root, 41 entries | 21.8 µs | 23.2 µs | +6.2% (+1.4 µs; p < 0.05 in one of two runs) |
+| narrow file root, 1 entry | 22.4 µs | 22.0 µs | −1.8% |
+
+What changed in cost: the per-rule bookkeeping (a spelling → entry map and an
+entry → provenance map, both reused and cleared per rule) replaces global
+sets keyed by `(rule, path)` and `(rule, node)`, so nothing is retained across
+rules. Entry points are still compared once per rule, the same work as before;
+there is no extra traversal and no extra path allocation (the spelled paths
+`descend_pattern` already produced are moved into the map). The overlapping
+case, which is where the old engine did redundant work for every covered root,
+is unchanged.
+
+The narrow cases are dominated by the fixed cost of compiling the rule table
+(`Compiled::new`, about 20 µs) that every classification pays; the +1.4 µs on
+the directory root is the only difference that reproduced in a second run and
+is below anything a user can observe. It was investigated rather than
+optimized away: an allocation per rule was found and removed; the remainder is
+the added map operations, with no cheaper form that keeps identity and
+evidence separate. These are not macOS figures; the macOS comparison belongs
+to the hosted benchmark job.
+
+Reproduce: `cargo bench --bench classify -- classify/locations`.

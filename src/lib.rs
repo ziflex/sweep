@@ -6,6 +6,7 @@
 //! wires commands. [`targets`] names well-known locations. Nothing here
 //! modifies the filesystem; see docs/architecture.md.
 
+pub mod classify;
 pub mod cli;
 pub mod platform;
 pub mod report;

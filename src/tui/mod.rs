@@ -508,6 +508,7 @@ impl Harness {
                 && a.data
                     .as_ref()
                     .is_some_and(|d| d.generation == a.generation && d.volumes.is_some())
+                && !a.data.as_ref().is_some_and(|d| d.analysis.pending())
                 && a.files.list.pending.is_none()
                 && a.search.list.pending.is_none()
                 && a.selection.pending.is_none()

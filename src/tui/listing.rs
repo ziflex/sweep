@@ -4,6 +4,7 @@
 //! never sort. Holds node ids (4 bytes per row), never copies of entries.
 
 use super::state::{Filter, Measure, Sort, SortKey, contains_folded, fold, kind_rank};
+use crate::classify::{Classification, Tag};
 use crate::storage::{NodeId, ScanResult};
 
 /// What a listing was built from; a listing is reused while this is equal.
@@ -16,6 +17,8 @@ pub struct ListingKey {
     pub sort: Sort,
     pub filter: Filter,
     pub query: String,
+    /// The classification the label filters were applied with.
+    pub classified: bool,
 }
 
 /// Rows of one directory.
@@ -31,7 +34,7 @@ pub struct Listing {
 }
 
 impl Listing {
-    pub fn build(res: &ScanResult, key: ListingKey) -> Listing {
+    pub fn build(res: &ScanResult, key: ListingKey, cls: Option<&Classification>) -> Listing {
         let dir = res.node(key.dir);
         let m = key.measure;
         let total = m.of(&dir.stats());
@@ -41,10 +44,22 @@ impl Listing {
         // (primary key, id); children are stored in name order, so a stable
         // sort keeps name order among equal keys.
         let mut keyed: Vec<(u64, NodeId)> = Vec::with_capacity(dir.child_count());
-        for c in dir.children() {
+        // Primary labels of the children, in child order, only when a
+        // label filter needs them (resolved in bulk: unlabelled children
+        // share what they inherit).
+        let mut tags: Vec<Option<Tag>> = Vec::new();
+        let label_filter = key.filter.needs_labels() && cls.is_some();
+        if let (true, Some(cls)) = (label_filter, cls) {
+            tags.reserve(dir.child_count());
+            cls.child_tags(res, key.dir, |_, t| tags.push(t));
+        }
+        for (i, c) in dir.children().enumerate() {
             let n = res.node(c);
             let st = n.stats();
-            if !key.filter.accepts(&n, &st, m) || !contains_folded(n.name_bytes(), &q) {
+            if !key.filter.accepts(&n, &st, m)
+                || !contains_folded(n.name_bytes(), &q)
+                || (label_filter && !key.filter.accepts_label(tags[i]))
+            {
                 hidden += 1;
                 hidden_value += m.of(&st);
                 continue;
@@ -197,19 +212,20 @@ mod tests {
             sort: Sort::default(),
             filter: Filter::default(),
             query: String::new(),
+            classified: false,
         }
     }
 
     #[test]
     fn sorts_by_every_key_with_name_ties() {
         let (res, root) = fixture();
-        let l = Listing::build(&res, key(root));
+        let l = Listing::build(&res, key(root), None);
         assert_eq!(names(&res, &l), ["a", "c", "d", "b", ".hid"]);
         assert_eq!(l.total, 95);
         let mut k = key(root);
         k.sort = Sort::default().reversed();
         assert_eq!(
-            names(&res, &Listing::build(&res, k.clone())),
+            names(&res, &Listing::build(&res, k.clone(), None)),
             [".hid", "b", "d", "a", "c"]
         );
         k.sort = Sort {
@@ -217,7 +233,7 @@ mod tests {
             desc: false,
         };
         assert_eq!(
-            names(&res, &Listing::build(&res, k.clone())),
+            names(&res, &Listing::build(&res, k.clone(), None)),
             [".hid", "a", "b", "c", "d"]
         );
         k.sort = Sort {
@@ -225,7 +241,7 @@ mod tests {
             desc: true,
         };
         assert_eq!(
-            names(&res, &Listing::build(&res, k.clone())),
+            names(&res, &Listing::build(&res, k.clone(), None)),
             ["d", "c", "b", "a", ".hid"]
         );
         k.sort = Sort {
@@ -233,20 +249,20 @@ mod tests {
             desc: true,
         };
         assert_eq!(
-            names(&res, &Listing::build(&res, k.clone())),
+            names(&res, &Listing::build(&res, k.clone(), None)),
             [".hid", "c", "b", "d", "a"]
         );
         k.sort = Sort {
             key: SortKey::Entries,
             desc: true,
         };
-        assert_eq!(names(&res, &Listing::build(&res, k.clone()))[0], "b");
+        assert_eq!(names(&res, &Listing::build(&res, k.clone(), None))[0], "b");
         k.sort = Sort {
             key: SortKey::Kind,
             desc: false,
         };
         assert_eq!(
-            names(&res, &Listing::build(&res, k.clone())),
+            names(&res, &Listing::build(&res, k.clone(), None)),
             ["b", "a", "c", "d", ".hid"]
         );
     }
@@ -256,7 +272,7 @@ mod tests {
         let (res, root) = fixture();
         let mut k = key(root);
         k.measure = Measure::Logical;
-        let l = Listing::build(&res, k);
+        let l = Listing::build(&res, k, None);
         assert_eq!(l.total, 190);
     }
 
@@ -266,7 +282,7 @@ mod tests {
         let mut k = key(root);
         k.filter.hide_hidden = true;
         k.filter.min_size = 25;
-        let l = Listing::build(&res, k.clone());
+        let l = Listing::build(&res, k.clone(), None);
         // c (30, incomplete) stays; d (20) and b (10) and .hid hidden.
         assert_eq!(names(&res, &l), ["a", "c"]);
         assert_eq!((l.hidden, l.hidden_value, l.total), (3, 35, 95));
@@ -274,15 +290,15 @@ mod tests {
             incomplete_only: true,
             ..Filter::default()
         };
-        assert_eq!(names(&res, &Listing::build(&res, k.clone())), ["c"]);
+        assert_eq!(names(&res, &Listing::build(&res, k.clone(), None)), ["c"]);
         k.filter = Filter {
             kind: super::super::state::TypeFilter::Dirs,
             ..Filter::default()
         };
-        assert_eq!(names(&res, &Listing::build(&res, k.clone())), ["b"]);
+        assert_eq!(names(&res, &Listing::build(&res, k.clone(), None)), ["b"]);
         k.filter = Filter::default();
         k.query = "D".into();
-        assert_eq!(names(&res, &Listing::build(&res, k)), ["d", ".hid"]);
+        assert_eq!(names(&res, &Listing::build(&res, k, None)), ["d", ".hid"]);
     }
 
     #[test]
@@ -295,6 +311,7 @@ mod tests {
                 dir: a,
                 ..key(root)
             },
+            None,
         );
         assert!(l.rows.is_empty());
         assert_eq!(l.hidden, 0);

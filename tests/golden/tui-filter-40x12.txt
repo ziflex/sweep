@@ -1,12 +1,12 @@
- sweep  1       allocated · sort size ↓
 ┌ Filters ─────────────────────────────┐
 │ Minimum size (allocated): ▏          │
 │ Type:              all               │
 │ Hide dotfiles:     no                │
 │ Incomplete only:   no                │
+│ Ecosystem:         any               │
+│ Role:              any               │
+│ Unclassified only: no                │
 │                                      │
 │ Filters change only what is shown,…  │
 │                                      │
-│                                      │
 └──────────────────────────────────────┘
- ↑↓ field · Space toggle · type a size …
