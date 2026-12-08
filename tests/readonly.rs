@@ -166,6 +166,16 @@ fn policy_layer_is_pure() {
         "platform::darwin",
         "Provider",
         "unsafe",
+        // No execution surface (A18): sweep never delegates cleanup.
+        "std::os",
+        "libc",
+        "rustix",
+        ".spawn(",
+        ".output(",
+        ".status(",
+        "exec(",
+        "remove_file",
+        "remove_dir",
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
@@ -203,4 +213,28 @@ fn classification_does_not_import_policy() {
             f.display()
         );
     }
+}
+
+/// A18: tool lifecycle is research evidence only. `Lifecycle` has no
+/// method besides its constructor, assessments do not carry it, and nothing
+/// in the policy layer reads it outside validation.
+#[test]
+fn lifecycle_evidence_has_no_execution_surface() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let model = code_only(&std::fs::read_to_string(root.join("src/policy/model.rs")).unwrap());
+    let start = model.find("impl Lifecycle {").expect("impl Lifecycle");
+    let body = &model[start..];
+    let end = body.find("\n}").expect("end of impl");
+    let fns: Vec<&str> = body[..end].lines().filter(|l| l.contains("fn ")).collect();
+    assert_eq!(fns.len(), 1, "{fns:?}");
+    assert!(fns[0].contains("const fn new"), "{fns:?}");
+    let resolve = code_only(&std::fs::read_to_string(root.join("src/policy/resolve.rs")).unwrap());
+    assert!(
+        !resolve.contains("lifecycle"),
+        "resolution reads lifecycle evidence"
+    );
+    assert!(
+        !resolve.contains("Lifecycle"),
+        "resolution reads lifecycle evidence"
+    );
 }

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use sweep::classify::{Classification, Locations, classify};
 use sweep::policy::{
-    AssessError, Assessment, Assessor, Disposition, Precondition, Reason, Registry, Role,
-    ToolContext,
+    AssessError, Assessment, Assessor, Boundary, Capability, CleanupUnit, Disposition, Effect,
+    Precondition, Reason, Registry, Role, ToolContext, Version,
 };
 use sweep::scanner::{CancelToken, Engine, ScanOptions};
 use sweep::storage::{NodeId, ScanResult};
@@ -88,8 +88,12 @@ fn render(res: &ScanResult, a: &Assessment) -> String {
             let role = match p.role {
                 Role::Direct => "direct".to_owned(),
                 Role::Inherited { from } => format!("inherited from {}", path(res, from)),
+                Role::Companion { of } => format!("companion of {}", path(res, of)),
             };
-            format!("{:?}/{:?} {role} -> {:?}", p.policy, p.rule, p.contribution)
+            format!(
+                "{:?}/{:?} {role} -> {:?}/{:?}",
+                p.policy, p.rule, p.contribution, p.capability
+            )
         })
         .collect();
     let reasons: Vec<String> = a
@@ -107,19 +111,42 @@ fn render(res: &ScanResult, a: &Assessment) -> String {
                 "Descendants {{ {strictest:?}, {count}, {} }}",
                 path(res, example)
             ),
+            Reason::EnclosingUnit { unit } => format!("EnclosingUnit {}", path(res, unit)),
+            Reason::NestedTree { tree } => format!("NestedTree {}", path(res, tree)),
+            Reason::CompanionOf { unit } => format!("CompanionOf {}", path(res, unit)),
+            Reason::DuplicateObservation { tree } => {
+                format!("DuplicateObservation {}", path(res, tree))
+            }
             other => format!("{other:?}"),
         })
         .collect();
+    let unit = match a.unit {
+        CleanupUnit::Unresolved(b) => match b {
+            Boundary::WithinUnit { unit } => format!("within {}", path(res, unit)),
+            Boundary::NotAMember { collection } => {
+                format!("not a member of {}", path(res, collection))
+            }
+            Boundary::CrossTree { anchor } => format!("cross-tree {}", path(res, anchor)),
+            Boundary::ConflictingRepresentation { other } => {
+                format!("conflicting {}", path(res, other))
+            }
+            Boundary::IrregularCompanion { entry } => format!("irregular {}", path(res, entry)),
+            other => format!("{other:?}"),
+        },
+        u => format!("{u:?}"),
+    };
     format!(
-        "{:?} {:?} {:?} {:?} {applied:?} {reasons:?}",
-        a.disposition, a.impacts, a.preconditions, a.mechanism
+        "{:?} {:?} {unit} {:?} {:?} {:?} {applied:?} {reasons:?}",
+        a.disposition, a.capability, a.effects, a.impacts, a.preconditions
     )
 }
 
 /// Every entry of every tree, by path.
 fn assess_all(res: &ScanResult, cls: &Classification) -> BTreeMap<String, Assessment> {
     let reg = Registry::builtin().unwrap();
-    let tools = ToolContext::unknown();
+    // A qualified release, so that capability, units and effects are
+    // exercised too (A17).
+    let tools = ToolContext::unknown().with_version("claude-code", Version::new(2, 1, 335));
     let a = Assessor::new(res, cls, &reg, &tools, &|| false).unwrap();
     let mut out = BTreeMap::new();
     for &t in res.trees() {
@@ -169,11 +196,13 @@ fn filesystem_edge_cases_reach_the_assessment() {
         lib.preconditions
             .contains(Precondition::IdentityRevalidated)
     );
-    assert!(lib.mechanism.is_some());
+    assert_eq!(lib.capability, Capability::Native, "{lib:?}");
+    assert_eq!(lib.unit, CleanupUnit::Artifact);
 
     // Unreadable directory inside: the absence of protected content is not
     // established (invariant 5).
     let app = at("/h/work/app/target");
+    assert_eq!(app.capability, Capability::Unsupported, "{app:?}");
     assert!(has("/h/work/app/target", Reason::Incomplete), "{app:?}");
     assert!(app.disposition.at_least(Disposition::Conditional) == app.disposition);
     assert_ne!(app.disposition, Disposition::Regenerable);
@@ -254,7 +283,18 @@ fn filesystem_edge_cases_reach_the_assessment() {
                 "{p}"
             );
         } else {
-            assert!(a.mechanism.is_none(), "{p}");
+            assert_ne!(a.capability, Capability::Native, "{p}");
+        }
+        if matches!(a.disposition, Disposition::Protected | Disposition::Unknown) {
+            assert_eq!(a.capability, Capability::Unsupported, "{p}");
+        }
+        if !a.unit.is_resolved() {
+            assert_eq!(a.capability, Capability::Unsupported, "{p}");
+            assert!(a.effects.contains(Effect::Unbounded), "{p}");
+        }
+        if a.capability == Capability::Native {
+            assert!(a.unit.is_resolved() && a.effects.is_local(), "{p}: {a:?}");
+            assert!(!a.reasons.contains(&Reason::Incomplete), "{p}");
         }
         if a.impacts.has_loss() {
             assert!(
@@ -279,4 +319,29 @@ fn a_classification_of_another_scan_is_rejected() {
         Assessor::new(&a, &cls, &reg, &tools, &|| false).err(),
         Some(AssessError::Mismatch)
     );
+}
+
+/// A5: identity, not counts or paths. Two scans of the same filesystem have
+/// the same entry count, the same root paths and (here) the same
+/// classification generation, and are still different results.
+#[test]
+fn a_classification_of_an_identical_scan_is_rejected() {
+    let a = scan(fixture(), &["/h"], 2);
+    let b = scan(fixture(), &["/h"], 4);
+    assert_eq!(a.len(), b.len());
+    let (ca, cb) = (
+        classify(&a, &locations(), 7, &|| false).unwrap(),
+        classify(&b, &locations(), 7, &|| false).unwrap(),
+    );
+    assert_eq!(ca.generation(), cb.generation());
+    let reg = Registry::builtin().unwrap();
+    let tools = ToolContext::unknown();
+    assert_eq!(
+        Assessor::new(&a, &cb, &reg, &tools, &|| false).err(),
+        Some(AssessError::Mismatch)
+    );
+    // Shared ownership keeps the binding.
+    let shared = Arc::new(a);
+    let ok = Assessor::new(&shared, &ca, &reg, &tools, &|| false).unwrap();
+    assert_eq!(ok.scan(), shared.identity());
 }

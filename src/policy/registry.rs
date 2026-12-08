@@ -1,13 +1,19 @@
 //! A validated policy table bound to the classification rules.
 //!
 //! The registry is a value built once and passed explicitly (no global
-//! state). Validation rejects tables that could weaken an invariant: a
-//! regenerable policy on conventional evidence, an affirmative policy
-//! without live revalidation, a loss without acknowledgement, a cover of
-//! protected content (docs/policy.md, *Registry validation*).
+//! state). Validation rejects tables that could weaken an invariant
+//! (docs/policy.md, *Registry validation*): an affirmative claim on weak or
+//! inapplicable evidence, a native capability without a qualified unit,
+//! local effects and removal-scope evidence for every rule, an affirmative
+//! policy without live revalidation, a loss without acknowledgement, a
+//! cover of protected content or outside qualified units, lifecycle
+//! evidence without a source.
 
-use super::model::{Disposition, EvidenceStatus, Policy, PolicyId, Precondition};
-use crate::classify::model::RuleId;
+use super::model::{
+    Applicability, Capability, Claim, Disposition, Effect, Policy, PolicyId, Precondition,
+    UnitModel,
+};
+use crate::classify::model::{RuleId, Scope};
 use crate::classify::rules;
 
 const NONE: u16 = u16::MAX;
@@ -30,14 +36,44 @@ pub enum RegistryError {
     NoEvidence(&'static str),
     #[error("policy {0} binds no rule")]
     NoRules(&'static str),
-    #[error("regenerable policy {0} rests on evidence weaker than an observation")]
-    WeakRegenerable(&'static str),
+    #[error("policy {policy} has no evidence of the consequences for rule {rule}")]
+    NoConsequenceEvidence {
+        policy: &'static str,
+        rule: &'static str,
+    },
+    #[error(
+        "regenerable policy {policy} rests on regeneration evidence weaker than an observation for rule {rule}"
+    )]
+    WeakRegenerable {
+        policy: &'static str,
+        rule: &'static str,
+    },
     #[error("policy {0} is affirmative but does not require live identity revalidation")]
     MissingRevalidation(&'static str),
     #[error("policy {0} states an information loss but does not require acknowledgement")]
     MissingAcknowledgement(&'static str),
-    #[error("tool-managed policy {0} names no mechanism")]
-    ToolManagedWithoutMechanism(&'static str),
+    #[error("policy {0} is native but its disposition is not affirmative")]
+    NativeNotAffirmative(&'static str),
+    #[error("policy {0} is native but its unit boundaries are unresolved")]
+    NativeUnresolvedUnit(&'static str),
+    #[error("policy {0} is native but removing a unit has effects outside it")]
+    NativeEffectsNotLocal(&'static str),
+    #[error(
+        "policy {policy} is native without qualified, version-applicable removal-scope evidence for rule {rule}"
+    )]
+    NativeWithoutRemovalEvidence {
+        policy: &'static str,
+        rule: &'static str,
+    },
+    #[error("policy {policy}: the unit model does not fit rule {rule}")]
+    UnitModelMismatch {
+        policy: &'static str,
+        rule: &'static str,
+    },
+    #[error("policy {0} states no effects")]
+    NoEffects(&'static str),
+    #[error("policy {0} cites lifecycle evidence that is not among its own evidence")]
+    LifecycleWithoutEvidence(&'static str),
     #[error("policy {policy} cannot cover rule {rule}")]
     InvalidCover {
         policy: &'static str,
@@ -76,6 +112,7 @@ impl Registry {
                     policy: p.id,
                     rule: r,
                 })?;
+                validate_rule(p, r, rid)?;
                 let slot = &mut by_rule[usize::from(rid.0)];
                 if *slot != NONE {
                     return Err(RegistryError::DuplicateBinding { rule: r });
@@ -121,11 +158,12 @@ impl Registry {
                 // Protected content is never covered: a parent policy
                 // cannot override a protected descendant.
                 Some((_, q)) if q.disposition == Disposition::Protected => return Err(bad),
-                // The coverer must state every consequence and require
-                // every precondition of what it covers.
+                // The coverer must state every consequence, require every
+                // precondition and include every effect of what it covers.
                 Some((_, q))
                     if !p.impacts.includes(q.impacts)
-                        || !p.preconditions.includes(q.preconditions) =>
+                        || !p.preconditions.includes(q.preconditions)
+                        || !p.effects.includes(q.effects) =>
                 {
                     return Err(bad);
                 }
@@ -150,10 +188,8 @@ fn validate(p: &'static Policy) -> Result<(), RegistryError> {
     if p.evidence.is_empty() {
         return Err(RegistryError::NoEvidence(p.id));
     }
-    if p.disposition == Disposition::Regenerable
-        && p.strength() < EvidenceStatus::ExperimentallyObserved.strength()
-    {
-        return Err(RegistryError::WeakRegenerable(p.id));
+    if p.effects.is_empty() {
+        return Err(RegistryError::NoEffects(p.id));
     }
     if p.disposition.is_affirmative()
         && !p.preconditions.contains(Precondition::IdentityRevalidated)
@@ -163,14 +199,86 @@ fn validate(p: &'static Policy) -> Result<(), RegistryError> {
     if p.impacts.has_loss() && !p.preconditions.contains(Precondition::LossAcknowledged) {
         return Err(RegistryError::MissingAcknowledgement(p.id));
     }
-    if p.disposition == Disposition::ToolManaged && p.mechanism.is_none() {
-        return Err(RegistryError::ToolManagedWithoutMechanism(p.id));
+    if p.capability == Capability::Native {
+        if !p.disposition.is_affirmative() {
+            return Err(RegistryError::NativeNotAffirmative(p.id));
+        }
+        if p.unit == UnitModel::Unresolved {
+            return Err(RegistryError::NativeUnresolvedUnit(p.id));
+        }
+        if !p.effects.is_local() {
+            return Err(RegistryError::NativeEffectsNotLocal(p.id));
+        }
     }
-    if !p.covers.is_empty() && p.disposition == Disposition::Protected {
-        // Nothing to gain: protected already dominates.
-        return Err(RegistryError::InvalidCover {
+    if p.lifecycle
+        .iter()
+        .any(|l| !p.evidence.iter().any(|e| e.source == l.source))
+    {
+        return Err(RegistryError::LifecycleWithoutEvidence(p.id));
+    }
+    if !p.covers.is_empty() {
+        if p.disposition == Disposition::Protected {
+            // Nothing to gain: protected already dominates.
+            return Err(RegistryError::InvalidCover {
+                policy: p.id,
+                rule: p.covers[0],
+            });
+        }
+        // Coverage states the consequences of structure *inside qualified
+        // units*: only a collection of identified members can do that.
+        if !matches!(p.unit, UnitModel::Members(_)) {
+            return Err(RegistryError::InvalidCover {
+                policy: p.id,
+                rule: p.covers[0],
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Per-rule checks: evidence applies per tool family, and the unit model
+/// must fit what the rule describes.
+fn validate_rule(p: &'static Policy, r: &'static str, rid: RuleId) -> Result<(), RegistryError> {
+    let rule = rid.rule();
+    if p.evidence_for(rule, Claim::Consequences).next().is_none() {
+        return Err(RegistryError::NoConsequenceEvidence {
             policy: p.id,
-            rule: p.covers[0],
+            rule: r,
+        });
+    }
+    if p.disposition == Disposition::Regenerable
+        && !p
+            .evidence_for(rule, Claim::Regeneration)
+            .any(|e| e.status.qualifies())
+    {
+        return Err(RegistryError::WeakRegenerable {
+            policy: p.id,
+            rule: r,
+        });
+    }
+    if p.capability == Capability::Native
+        && !p
+            .evidence_for(rule, Claim::RemovalScope)
+            .any(|e| e.status.qualifies() && !matches!(e.applies, Applicability::Unknown))
+    {
+        return Err(RegistryError::NativeWithoutRemovalEvidence {
+            policy: p.id,
+            rule: r,
+        });
+    }
+    let fits = match p.unit {
+        UnitModel::Whole | UnitModel::Unresolved => true,
+        UnitModel::Members(_) => rule.scope == Scope::Subtree,
+        UnitModel::WithCompanions(sfx) => {
+            rule.scope == Scope::Entry
+                && !sfx.is_empty()
+                && p.effects.contains(Effect::CompanionFiles)
+        }
+    };
+    if !fits {
+        return Err(RegistryError::UnitModelMismatch {
+            policy: p.id,
+            rule: r,
         });
     }
     Ok(())

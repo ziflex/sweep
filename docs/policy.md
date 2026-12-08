@@ -1,19 +1,22 @@
 # Cleanup policy
 
 This document is the authoritative contract of the policy layer
-(`src/policy/`). It says what removing a classified artifact would *cost*
-and what must be *established first*. It never says that anything may be
-removed.
+(`src/policy/`). It says what removing a classified artifact would *cost*,
+what one removable *unit* is, what removing it *touches*, whether sweep has
+an understood approach of its *own*, and what must be *established first*.
+It never says that anything may be removed.
 
-* **Accepted contract**: [Layering](#layering), [Model](#model),
-  [Resolution](#resolution), [Invariants](#invariants),
-  [Edge cases](#edge-cases), [Registry validation](#registry-validation),
+* **Accepted contract**: [Layering](#layering),
+  [Native-only cleanup](#native-only-cleanup), [Model](#model),
+  [Scan identity](#scan-identity), [Resolution](#resolution),
+  [Invariants](#invariants), [Edge cases](#edge-cases),
+  [Registry validation](#registry-validation),
   [Policy inventory](#policy-inventory).
 * **Research findings**: [research/codex-storage.md](research/codex-storage.md),
   [research/claude-storage.md](research/claude-storage.md),
   [research/cleanup-qualification.md](research/cleanup-qualification.md),
   sources in [research/sources.md](research/sources.md).
-* **Future proposals** (not implemented): [What a planner must add](#what-a-planner-must-add).
+* **Future proposals** (not implemented): [Task 5 prerequisites](#task-5-prerequisites).
 
 ## Layering
 
@@ -21,8 +24,8 @@ removed.
 |---|---|---|---|
 | Measurement | What exists, and how much storage does it occupy? | `scanner`, `storage` | implemented |
 | Classification | What is it, and what evidence supports the label? | `classify` | implemented |
-| **Cleanup policy** | What are the consequences and prerequisites of removal? | `policy` | **this layer** |
-| Planning | Which concrete entries should be considered? | — | future (Task 5) |
+| **Cleanup policy** | What are the consequences, units, effects and prerequisites of removal, and does sweep have an approach of its own? | `policy` | **this layer** |
+| Planning | Which concrete units should be considered? | — | future (Task 5) |
 | Execution | Revalidate, authorize, execute, report. | — | future (Tasks 6–7) |
 
 Each layer consumes the previous one and never reaches back:
@@ -33,12 +36,31 @@ Each layer consumes the previous one and never reaches back:
 * `policy` reads the immutable `ScanResult`, the `Classification` index and
   its own static table. It performs no filesystem access, starts no process
   or thread, reads no file contents and mutates nothing. `#![forbid(unsafe_code)]`,
-  and `tests/readonly.rs` rejects `std::fs`, `std::process`, `std::thread`,
-  `std::env`, locks and lazily initialized globals in `src/policy`.
+  and `tests/readonly.rs` rejects `std::fs`, `std::process`, `std::os`,
+  `std::thread`, `std::env`, process spawning, locks and lazily initialized
+  globals in `src/policy`.
 * There is no `sweep plan` or `sweep clean` command, and no CLI, JSON or
   explorer output of policy in this version. The layer is a library.
 * Execution must not infer authorization from classification or policy.
   Nothing in an assessment is a permission.
+
+## Native-only cleanup
+
+Sweep owns every cleanup operation it may perform in the future. It never
+delegates cleanup to an external tool, command or application, directly or
+indirectly: not `claude purge`, `codex plugin uninstall`, `git worktree
+remove` or `prune`, `cargo clean`, `npm cache clean`, nor an application's
+own delete action (AGENTS.md principle 19).
+
+What a tool does by itself is **lifecycle evidence**: research about the
+artifact (which effects the tool's own removal has, how it retains or
+recreates data). It is recorded on the policy (`Policy::lifecycle`), has no
+method and no execution surface, and never appears in an assessment
+(`tests/readonly.rs`, `lifecycle_evidence_has_no_execution_surface`). A tool
+mechanism is never a reason to consider removal, and never a substitute for
+sweep's own qualification: when a tool's own removal edits shared history or
+configuration, that is evidence that removing the unit has effects outside
+it.
 
 ## Model
 
@@ -49,14 +71,25 @@ A **policy** (`policy::Policy`) is declarative Rust data:
 | `id` | Stable identifier (listed in the [inventory](#policy-inventory)). |
 | `rules` | Classification rule ids it applies to. **Policies bind to rule ids, never to a kind.** Each rule has at most one policy; most have none. |
 | `disposition` | The assessment of the artifact family (below). Never `unknown`. |
+| `capability` | Whether sweep has an understood approach of its own (below). Independent of the disposition. |
+| `unit` | How the artifact decomposes into independently removable units (below). |
+| `effects` | What removing one unit touches (below). |
 | `impacts` | Potential consequences of removal (several). |
 | `preconditions` | What must be established, against the live system, before a planner may even propose an operation. |
-| `evidence` | Keys into [research/sources.md](research/sources.md), each with its status. |
-| `versions` | `stable`, `unstated`, or a `range` of tool releases the evidence was qualified for. |
-| `mechanism` | The tool's own supported way: a command, a setting, an app action, or built-in retention. Documentation only; never executed. |
-| `granularity` | `whole` (parts are not independent) or `entries` (each child is a unit). |
-| `covers` | Rules of nested entries whose consequences the policy already states (a worktree's `.git` and project structure). Validated; never protected content. |
+| `evidence` | Keys into [research/sources.md](research/sources.md), each with its status, the claims it establishes, the tool family it speaks about and the releases it applies to. |
+| `lifecycle` | What the tool does by itself (research evidence only; [above](#native-only-cleanup)). |
+| `covers` | Rules of nested entries whose consequences the policy already states (a linked worktree's gitfile and project structure). Validated; only a collection of qualified members covers, and never protected content. |
 | `explanation` | Human-readable consequences. |
+
+Four questions are kept apart, and none of them is the fifth,
+*authorization*, which no layer in this version answers:
+
+| Question | Field | Example |
+|---|---|---|
+| What kind of data is it with respect to removal? | `disposition` | `regenerable` |
+| What is one independently removable unit? | `unit` | the whole `target` directory |
+| What does removing it touch? | `effects` | the unit's contents only |
+| Does sweep have an understood approach of its own? | `capability` | `native` |
 
 ### Disposition
 
@@ -67,17 +100,71 @@ Ordered by restrictiveness (`Disposition::restrictiveness`, explicit):
 | `protected` | Sensitive, authoritative or potentially irreplaceable. |
 | `retain` | Expected to be preserved during normal cleanup. |
 | `unknown` | Insufficient evidence to assess removal. |
-| `tool-managed` | The tool has a supported mechanism that should be used instead. |
-| `conditional` | Removal requires additional validation (the preconditions). |
-| `regenerable` | Can be regenerated under documented conditions. |
+| `conditional` | Removal requires additional qualification (the preconditions). |
+| `regenerable` | Reproducible under established conditions. |
 
-`regenerable`, `conditional` and `tool-managed` are *affirmative*: they
-describe how removal could be considered, always with preconditions.
-`protected` and `retain` are *restrictive*. None of them is a permission.
+`regenerable` and `conditional` are *affirmative*: they describe how
+removal could be considered, always with preconditions. `protected` and
+`retain` are *restrictive*. None of them is a permission. `unknown` sits
+between the restrictive and the affirmative dispositions, so that combining
+a qualified policy with an unqualified label can never yield anything
+affirmative. The former `tool-managed` disposition is gone: who would
+execute an operation is not a property of the data.
 
-Deviation from the proposal: `unknown` sits between the restrictive and the
-affirmative dispositions, so that combining a qualified policy with an
-unqualified label can never yield anything affirmative.
+### Capability
+
+| Capability | Meaning |
+|---|---|
+| `native` | Removal can be expressed as sweep-controlled filesystem operations on a qualified, independently removable unit whose effects stay inside the unit and its companion files. |
+| `coordinated` | Removal also requires coordinating application- or repository-specific state outside the unit (an index, a configuration entry, repository metadata, a live session). Sweep would have to understand and perform that coordination itself; it never delegates it. |
+| `unsupported` | No sufficiently qualified approach exists. |
+
+`native` is never a permission and never an implementation: no cleanup
+operation exists in this version. A regenerable artifact can be
+`unsupported` (Codex caches: regeneration is established, the removal scope
+is not), and a `retain` artifact can be `coordinated` (the Codex state
+database). Combination only ever lowers capability.
+
+### Units
+
+`UnitModel`, per policy:
+
+| Model | Unit | Example |
+|---|---|---|
+| `whole` | The described entry; nothing inside it is removable on its own. | `rust.target` |
+| `members` (`regular-file`) | Each regular file directly inside the collection. Anything else directly inside (a symbolic link, a directory) is not a member. | Claude Code debug logs, shell snapshots |
+| `members` (`directory`) | Each directory directly inside. | Claude Code checkpoints (`file-history/<session>`) |
+| `members` (`linked-worktree`) | Each directory inside the collection whose `.git` is a *regular file* carrying an observed, unambiguous `git.repository` label (the outermost one). Hash buckets are not members. | Codex `worktrees/<bucket>/<repo>`, Claude `.claude/worktrees/<name>` |
+| `with-companions` | The described file and its siblings named by appending the suffixes. | SQLite `X`, `X-wal`, `X-shm`, `X-journal` |
+| `unresolved` | The research does not establish the boundaries. | transcripts, session runtime |
+
+An assessment resolves the unit of one entry (`CleanupUnit`): `file`,
+`subtree` (a member), `artifact` (a whole), `with-companions` (with the
+companion count), `collection` (with the member count; every entry belongs
+to a member and the subtree is fully observed; a collection's capability
+applies member by member, the collection directory itself is not a unit),
+or `unresolved` with a typed `Boundary`:
+
+| Boundary | When |
+|---|---|
+| `NoPolicy` | No policy states a unit. |
+| `ModelUnresolved` | The policy's model is `unresolved`. |
+| `WithinUnit { unit }` | The entry lies inside a unit (an artifact, a member, or the database of a companion file). **Selecting a descendant never selects its enclosing unit.** |
+| `NotAMember { collection }` | The entry is, or lies in, something inside a collection that is not a member (a symbolic link among log files, a hash bucket, a repository with a `.git` directory). |
+| `ConflictingModels` | Policies with different models apply. |
+| `CrossTree { anchor }` | A unit-defining artifact of another tree encloses the entry (independently scanned nested root). |
+| `ConflictingRepresentation { other }` | The same location is observed twice with content. |
+| `IrregularCompanion { entry }` | A companion is not a regular file. |
+| `Incomplete` | The observation needed to establish the unit is incomplete. |
+
+### Effects
+
+`unit-contents`, `companion-files`, `repository-metadata` (a linked
+worktree's administrative entry in its repository), `application-index`
+(rows or references that point at the unit), `shared-configuration`,
+`shared-history`, `unbounded` (not established). Only `unit-contents` and
+`companion-files` are *local*; anything else needs coordination, and an
+unresolved unit always adds `unbounded`.
 
 ### Impacts
 
@@ -93,14 +180,10 @@ unqualified label can never yield anything affirmative.
 `application-stopped`, `no-active-session`, `git-worktree-clean`,
 `repository-ownership-established`, `no-protected-descendants`,
 `required-data-recoverable`, `tool-version-established`,
-`live-identity-revalidated`, `information-loss-acknowledged`, and three
-added by this work:
-
-* `complete-observation`: parts of the subtree were unreadable, not scanned
-  or skipped; they must be observed before anything is concluded about
-  them;
-* `classification-confirmed`: the label is inferred, not recognized;
-* `layout-verified`: the policy's evidence is a convention only.
+`live-identity-revalidated`, `information-loss-acknowledged`,
+`complete-observation` (parts of the subtree were unreadable, not scanned
+or skipped), `classification-confirmed` (the label is inferred) and
+`layout-verified` (the policy's evidence is a convention only).
 
 Preconditions are distinct from evidence (what the classification and the
 policy rest on) and from the disposition. They are requirements for a
@@ -109,221 +192,317 @@ processes, Git state or the live filesystem.
 
 ### Evidence
 
-| Status | Meaning |
-|---|---|
-| `source-confirmed` | Established from applicable source code at a pinned revision. |
-| `documented` | Stated by official documentation. |
-| `experimentally-observed` | Reproduced in a controlled environment. |
-| `conventional` | An established layout convention. |
-| `unverified` | Insufficient supporting evidence. |
+| Status | Strength | Meaning |
+|---|---|---|
+| `source-confirmed` | 5 | Established from applicable source code at a pinned revision. |
+| `documented` | 4 | Stated by official documentation. |
+| `experimentally-observed` | 3 | Reproduced in an experiment whose isolation was established (no network, no credential store, an enforced write boundary, supervised processes). |
+| `uncontrolled-observation` | 2 | Observed in an experiment whose isolation was *not* established. Never qualifies a regenerable disposition or a native capability. |
+| `conventional` | 1 | An established layout convention. |
+| `unverified` | 0 | Insufficient supporting evidence. |
 
-A source-confirmed *classification* is not a source-confirmed *cleanup
-behaviour*: each policy cites the evidence for its consequences, and the
-research documents name the code paths.
+Each item states the **claims** it establishes: `layout` (where something
+is), `consequences` (what removing it costs), `regeneration` (how it is
+recreated), `removal-scope` (that removing one unit affects only the stated
+effects) and `lifecycle` (what the tool does itself). A layout is not a
+consequence, and a source-confirmed *classification* is not a
+source-confirmed *cleanup behaviour*.
+
+Evidence is **per tool family**: an item names the classify `Ecosystem` it
+speaks about (or none, for all), so a policy that spans Claude Code and
+Codex qualifies each rule only on its own family's evidence.
+
+**Version applicability** (`Applicability`) is stated, never stretched:
+
+| Applicability | Meaning | Qualifies when |
+|---|---|---|
+| `Unknown` | Nothing stated. | never (the version is "unknown") |
+| `Independent { basis }` | The behaviour does not depend on the release (a long-standing documented contract named by `basis`). | always |
+| `Exact { tool, releases }` | Read or observed for exactly these releases (pre-release tag included). | the established release is one of them |
+| `Pinned { tool, revision, releases }` | Source read at a pinned revision; `releases` are those the revision was established to correspond to. | the established release is one of them |
+| `Range { tool, from, until, basis }` | Documented for `from ≤ v < until` (final releases only); `basis` documents the range. | a final release in the range |
+
+A pre-release is never inside a range and never equal to its final
+release: `0.174.0-alpha.17` is neither `0.174.0` nor `0.174.0-alpha.18`.
+For a claim, the best state over its evidence counts: *qualified*, then
+*unknown* (no release established, or unknown applicability), then
+*unqualified* (a known release outside every item).
+
+## Scan identity
+
+A `ScanResult` carries a `ScanIdentity` created once when the result is
+built (an allocation compared by address, kept alive by every holder, so it
+can never be reused while anything refers to it). A `Classification`, a
+`Summary`, an `Analysis` and an `Assessor` are bound to exactly the result
+they were derived from: `belongs_to(result)` compares identities, not entry
+counts, root paths or generation numbers. Clones and shared ownership
+(`Arc`, `Clone`, `with_timing`) keep the identity. `Assessor::new` rejects a
+classification of another result (`AssessError::Mismatch`), and
+`Assessor::scan()` exposes the identity a future plan must bind to. The
+identity is process-local; persisting it is a Task 5 prerequisite.
 
 ## Resolution
 
 `Assessor::new(result, classification, registry, tools, cancelled)`
 prepares one scan result; `Assessor::assess(entry)` returns an
-`Assessment { disposition, impacts, preconditions, mechanism, applied,
-reasons }`.
+`Assessment { disposition, capability, unit, effects, impacts,
+preconditions, applied, reasons }`.
 
 **On demand, sparse.** The assessor stores a few words per *directly
 labelled* entry (the classification index is already sparse): the nearest
-labelled ancestor, the covering policy, the entry's own contribution and a
-fold of everything labelled below it. Nothing is allocated per scanned
-entry. Every other entry is resolved when asked by walking to its nearest
-labelled ancestor and folding that ancestor's labelled children that lie
-below it. Preparation checks cancellation every 4096 labelled entries.
+labelled ancestor, the covering policy and its collection, the entry's own
+contribution and a fold of everything labelled below it; and one
+attachment and fold per *tree*. Nothing is allocated per scanned entry.
+Every other entry is resolved when asked. Preparation checks cancellation
+every 4096 labelled entries.
 
 For one entry:
 
 1. **Labels.** `Classification::effective` gives the primary label and
    every complementary or conflicting one (both layers, alternatives).
-   No label: `unknown` (`Unclassified`).
-2. **Qualification of each label.**
-   * No policy for the rule: `unknown` with `unknown-consequences`
-     (`NoPolicy`).
+   No label (and not a companion file): `unknown` (`Unclassified`).
+2. **Unit.** The entry's own direct, uncovered, bound labels define its
+   unit ([Units](#units)). Otherwise it is a companion file of a
+   `with-companions` sibling (`CompanionOf`, `WithinUnit`), or its place
+   relative to the nearest *unit-defining* ancestor (a bound,
+   subtree-scoped, uncovered label): a member, inside a unit, inside a
+   collection but not a member, or, following tree attachments, inside a
+   unit of another tree (`CrossTree`). An entry with a unit of its own
+   inside another unit is at most `coordinated` (`EnclosingUnit`).
+3. **Qualification of each label.**
+   * No policy for the rule: `unknown`, `unsupported`, `unbounded`, with
+     `unknown-consequences` (`NoPolicy`).
    * A restrictive policy (`protected`, `retain`) applies **as declared**,
-     whatever the confidence, provenance or inheritance: weak evidence may
-     make an assessment more restrictive, never less.
+     whatever the confidence, provenance or inheritance; `protected` is
+     always `unsupported`, `retain` at most `coordinated`.
    * An affirmative policy is degraded by everything the evidence does not
-     establish, in this order:
+     establish:
      * provenance `anchor-outside-scan` or `location-outside-scan`:
-       `unknown` (`Contextual`);
-     * confidence `ambiguous` (every conflicting alternative is
-       ambiguous): `unknown` (`Ambiguous`);
-     * inherited from an ancestor: at least `conditional` (`Inherited`);
-       for a `whole` policy add `application-inconsistency`; if the
-       provider's own label is not recognized, add
-       `classification-confirmed`;
-     * direct and `inferred`: at least `conditional` plus
-       `classification-confirmed` (`Inferred`);
-     * evidence weaker than an observation: at least `conditional` plus
-       `layout-verified` (`WeakEvidence`);
-     * versions `unstated`, or a `range` whose tool version is not in the
-       `ToolContext`: at least `conditional` plus `tool-version-established`
-       (`UnknownVersion`); a known version outside the range: `unknown`
-       (`VersionOutOfRange`).
-3. **Combination.** The most restrictive contribution wins; impacts and
-   preconditions are unioned; policies with different dispositions add a
-   `Conflict` reason. Nothing is ever lowered.
-   * Labels covered by the enclosing policy (`covers`) are stated by that
-     policy, which reaches the entry as an inherited label (`Covered`).
-   * Inherited *structural* labels (project roots, tool homes) say where
-     the entry is, not what it is; they carry no consequences when
-     another label describes the entry.
-4. **Descendants.** Every labelled entry below contributes its own
-   qualified labels (as direct evidence about itself). If the strictest is
+       `unknown`, `unsupported` (`Contextual`);
+     * confidence `ambiguous`: `unknown`, `unsupported` (`Ambiguous`);
+     * inherited: at least `conditional` (`Inherited`); unless the entry is
+       a qualified member of the label's collection, `unsupported`, and for
+       a `whole` policy `application-inconsistency`; a provider that is not
+       recognized adds `classification-confirmed` and `unsupported`;
+     * direct and `inferred`: at least `conditional`,
+       `classification-confirmed`, `unsupported` (`Inferred`);
+     * disposition evidence (regeneration for `regenerable`, consequences
+       otherwise) weaker than a controlled observation: at least
+       `conditional`, `layout-verified`, `unsupported` (`WeakEvidence`);
+     * version of that evidence unknown: at least `conditional`,
+       `tool-version-established`, `unsupported` (`UnknownVersion`);
+       unqualified: `unknown`, `unsupported` (`VersionUnqualified`);
+     * `native` additionally needs the removal-scope evidence qualified for
+       the established release.
+4. **Combination.** The most restrictive disposition and the least
+   supported capability win; effects, impacts and preconditions are
+   unioned; policies with different dispositions add a `Conflict` reason.
+   Nothing is ever lowered.
+   * Labels covered by the enclosing collection's policy (`covers`) are
+     stated by that policy (`Covered`). Coverage is hardened: the
+     collection label is observed and unambiguous; every covered label is
+     observed and unambiguous; the covered entry is, or lies in, a
+     qualified member; and a covered label more restrictive than the
+     coverer is accepted only as the member's own gitfile.
+   * An inherited *structural* label without a policy (project roots, tool
+     homes) says where the entry is, not what it is; it carries no
+     consequences when something else describes the entry. A structural
+     label bound to a policy is never skipped.
+5. **Descendants, across trees.** Every labelled entry below contributes
+   its own qualified labels, capability and effects. Trees attached at or
+   below the entry ([attachments](architecture.md#nested-roots-and-attachments))
+   contribute their whole fold, transitively (`NestedTree`); each tree is
+   attached once, so nothing is counted twice. If the strictest is
    `unknown`, `retain` or `protected`, the entry is at least that
-   (`Descendants`, with a count and the first such entry in path order).
-   Impacts and preconditions below are unioned in.
-5. **The entry itself.** No metadata: at least `unknown`. A placeholder
-   the scan did not enter (excluded, other filesystem, already visited): at
-   least `unknown` (`NotExamined`). An incomplete subtree (unreadable, not
-   scanned or skipped parts): at least `conditional` plus
-   `complete-observation` and `no-protected-descendants` (`Incomplete`). A
-   mount point: at least `conditional` plus `complete-observation`. A
-   symbolic link (`SymbolicLink`) and shared storage (`SharedAllocations`:
-   a hard-linked file, or a directory whose unique bytes are below its
-   allocated bytes) are reported.
-6. **Derived requirements.** Every affirmative result requires
+   (`Descendants`, with a count and the first such entry in path order). A
+   location observed twice with content (`DuplicateObservation`) makes the
+   unit unresolved and the capability `unsupported`.
+6. **The entry itself.** No metadata: at least `unknown`. A placeholder
+   the scan did not enter: at least `unknown` (`NotExamined`). An
+   incomplete subtree: at least `conditional` plus `complete-observation`
+   and `no-protected-descendants` (`Incomplete`); nested trees never make
+   the covering traversal complete. A mount point: at least `conditional`
+   plus `complete-observation`. Any of these: `unsupported`. Symbolic
+   links (`SymbolicLink`) and shared storage (`SharedAllocations`) are
+   reported.
+7. **Derived requirements.** Every affirmative result requires
    `live-identity-revalidated`; any loss requires
-   `information-loss-acknowledged`; `unknown` always carries
-   `unknown-consequences`.
-7. **Mechanism** is reported only for an affirmative result whose own
-   policies all name the same mechanism.
+   `information-loss-acknowledged`; `unknown` carries
+   `unknown-consequences`; an unresolved unit adds `unbounded`. Effects
+   outside the unit or a `retain` disposition: at least `coordinated`. No
+   applied policy, an unresolved unit, a `protected` or `unknown`
+   disposition, or an incompletely observed entry: `unsupported`.
 8. Reasons are sorted by a key independent of node ids and deduplicated.
 
 ## Invariants
 
 | # | Invariant | Enforced by |
 |---|---|---|
-| 1 | Unknown evidence never produces unconditional cleanup eligibility. | No policy → `unknown`; every affirmative result carries `live-identity-revalidated` (step 6); `unknown` sits above every affirmative disposition. Tests P1, P15. |
-| 2 | Ambiguous classification cannot silently become affirmative. | Ambiguous labels (and every conflicting alternative) give `unknown`. Test P4. |
-| 3 | A parent policy cannot override a protected descendant. | Descendant fold (step 4) with `at_least`; the registry rejects covering a protected policy. Tests P3, P11, `protected_content_always_dominates_every_ancestor`. |
-| 4 | A recognized classification does not imply a qualified policy. | Binding is by rule id; most rules have none and resolve to `unknown`. Test P1. |
-| 5 | Incomplete observations cannot establish the absence of protected content. | `complete-observation` and `no-protected-descendants` on any incomplete subtree; protected content that *was* observed still wins. Tests P10, P11. |
-| 6 | Contextual classification cannot establish that an enclosing artifact is eligible. | Non-observed provenance turns an affirmative policy into `unknown`. Test P7. |
-| 7 | Policy resolution cannot create authorization. | There is no permission field; the assessor takes only shared references; every affirmative result has preconditions only a planner can establish. Tests P16 and the invariant sweep. |
+| 1 | Unknown evidence never produces unconditional cleanup eligibility. | No policy → `unknown`, `unsupported`; every affirmative result carries `live-identity-revalidated`; `unknown` sits above every affirmative disposition. P1, P15. |
+| 2 | Ambiguous classification cannot silently become affirmative, or be covered. | Ambiguous labels give `unknown`; coverage requires unambiguous labels. P4, A13. |
+| 3 | Protected content dominates every enclosing unit, in its tree and across trees. | Descendant and tree folds with `at_least`; protected is never covered. P3, P11, A11, A13, reference and metamorphic tests. |
+| 4 | A recognized classification does not imply a qualified policy. | Binding is by rule id; most rules have none. P1. |
+| 5 | Incomplete observations cannot establish the absence of protected content. | `complete-observation`, `no-protected-descendants`, `unsupported` on any incomplete subtree. P10, P11. |
+| 6 | Contextual classification cannot qualify an enclosing artifact. | Non-observed provenance turns an affirmative policy into `unknown`. P7. |
+| 7 | Policy resolution cannot create authorization. | No permission field or vocabulary; shared references only; every affirmative result has preconditions only a planner can establish. P16. |
+| 8 | Disposition, capability, unit and effects are independent, and none is authorization. | Separate fields; the registry accepts `native` only on affirmative dispositions with resolved units and local effects. A1, A2, A16. |
+| 9 | Sweep never delegates cleanup. | Lifecycle evidence has no method and never reaches an assessment; no execution surface in `src/policy`. A4, A18. |
+| 10 | A descendant never stands for its enclosing unit; an unresolved boundary has no native capability. | `WithinUnit`, `NotAMember`, `CrossTree`; unresolved → `unsupported`. P6, A7, A8, A9, A10. |
+| 11 | Every native result is fully qualified. | Affirmative, resolved unit, local effects, direct or member labels only, controlled evidence whose disposition and removal-scope claims apply to the established release, complete observation. `check_invariants`, A3, A8, A14, A15. |
+| 12 | Derived data is bound to exactly one scan result, by identity. | `ScanIdentity`; `belongs_to` everywhere; `AssessError::Mismatch`. A5, A6. |
 
 Conflicts are resolved conservatively without blocking legitimate future
 cleanup: the affirmative policy stays visible in `applied` with its own
-contribution, and the reasons say exactly which evidence is missing
-(confirm the classification, establish the version, observe the rest), so
-a planner can establish it rather than guess.
+contribution and capability, and the reasons say exactly which evidence is
+missing (confirm the classification, establish the version, observe the
+rest), so a planner can establish it rather than guess.
 
 ## Edge cases
 
 | Case | Behaviour |
 |---|---|
-| Direct vs inherited label | Inherited affirmative → at least `conditional`; restrictive applies as declared. |
+| Direct vs inherited label | Inherited affirmative → at least `conditional`; `unsupported` unless the entry is a qualified member; restrictive applies as declared. |
 | Contextual label (narrow scan) | Affirmative → `unknown`; restrictive applies. |
 | Ambiguous / conflicting classification | Affirmative → `unknown`; `Conflict` names the policies. |
-| Unknown tool version | `tool-version-established`; out-of-range version → `unknown`. No version detection exists yet: `ToolContext::unknown()` is the only context in production use. |
-| Unverified layout | Conventional evidence caps at `conditional` with `layout-verified`; the registry rejects a regenerable policy on it. Inferred rules add `classification-confirmed`. |
-| Incomplete scan | `complete-observation` + `no-protected-descendants`, at least `conditional`. |
-| Nested artifacts | Each labelled entry below contributes; affirmative ones only add their impacts and preconditions. |
-| Protected descendants | Always dominate. |
-| Overlapping roots | A nested root's placeholder in the covering tree is skipped, so the covering artifact is incomplete; the nested tree is assessed on its own. Covered and duplicate roots share one entry, so one assessment. |
-| Hard links | `SharedAllocations`; the disposition is unchanged (removing one link frees nothing, a sizing matter for the planner). A directory's sharing with paths outside the scan is not visible. |
-| Symbolic links | Never followed; classification never labels a link directly, so a link only inherits (at most `conditional`). The assessment describes the link, not its destination. |
-| Filesystem boundaries | A mount point adds `complete-observation`; another filesystem's placeholder is `NotExamined`. |
-| SQLite auxiliary files | `-wal`, `-shm` and `-journal` siblings carry no rule of their own, so they resolve to `unknown`; database policies state that the files are one unit. |
+| Unknown tool version | `tool-version-established`, `unsupported`; an unqualified release → `unknown`. No version detection exists yet: `ToolContext::unknown()` is the only context in production use, so only release-independent evidence (Cargo) is `native` today. |
+| Unverified layout | Conventional or uncontrolled evidence caps at `conditional` with `layout-verified`; the registry rejects a regenerable or native policy on it. |
+| Incomplete scan | `complete-observation` + `no-protected-descendants`, at least `conditional`, `unsupported`. |
+| Nested artifacts | Each labelled entry below contributes; a unit inside a unit is at most `coordinated` (`EnclosingUnit`). |
+| Protected descendants | Always dominate, across trees. |
+| Nested, covered and duplicate roots | A nested root's tree is attached to the covering tree's placeholder (or its deepest recorded ancestor) and folded into every logical ancestor; covered and duplicate roots are not trees, so nothing is counted twice; aliases resolve through `storage::locate` entry points. |
+| Hard links | `SharedAllocations`; the disposition is unchanged (a sizing matter for the planner). |
+| Symbolic links | Never followed; a link is never a member; a link only inherits (at most `conditional`). |
+| Filesystem boundaries | A mount point adds `complete-observation`; another filesystem's placeholder is `NotExamined`; a tree mounted below is attached like any nested root. |
+| SQLite auxiliary files | `-wal`, `-shm` and `-journal` siblings of a `with-companions` database are `WithinUnit` of it, with its disposition (`CompanionOf`); an irregular companion leaves the database's unit unresolved. |
 
 ## Registry validation
 
 `Registry::new` rejects a table where:
 
 * a policy names an unknown rule, binds a rule already bound, repeats an
-  id, binds nothing, declares `unknown`, or has no evidence;
-* a `regenerable` policy rests on evidence weaker than
-  `experimentally-observed`;
-* an affirmative policy does not require `live-identity-revalidated`;
-* a policy states a loss without requiring `information-loss-acknowledged`;
-* a `tool-managed` policy names no mechanism;
+  id, binds nothing, declares `unknown`, has no evidence or states no
+  effects;
+* for some rule, no evidence of its family establishes `consequences`;
+* a `regenerable` policy lacks, for some rule, `regeneration` evidence at
+  least `experimentally-observed`;
+* an affirmative policy does not require `live-identity-revalidated`; a
+  loss is stated without `information-loss-acknowledged`;
+* a `native` policy is not affirmative, has an `unresolved` unit model,
+  has effects beyond the unit and its companions, or lacks, for some rule,
+  `removal-scope` evidence at least `experimentally-observed` with stated
+  applicability;
+* a `members` model is bound to an entry-scoped rule, or a
+  `with-companions` model to a subtree-scoped rule, without suffixes or
+  without the `companion-files` effect;
+* a lifecycle item cites a source that is not among the policy's evidence;
 * a cover names a protected policy's rule, a rule without a policy that is
-  not structural, or a policy whose impacts or preconditions the coverer
-  does not include; or a protected policy declares covers.
+  not structural, or a policy whose impacts, preconditions or effects the
+  coverer does not include; or the coverer is protected or not a
+  `members` collection.
 
 Unit tests also check that every credentials, mail, messages, backup,
 documents and cloud rule is protected, that no session, history, memory,
 configuration or workspace rule is regenerable, that every memory rule is
-restrictive, that no policy text uses permission vocabulary, and that every
-policy and evidence key is documented here and in the source inventory.
+restrictive, that no policy or lifecycle text uses permission vocabulary,
+and that every policy, evidence key, lifecycle source and applicability
+basis is documented here and in the source inventory.
 
 ## Policy inventory
 
-Rules not listed have no policy and resolve to `unknown`.
+Rules not listed have no policy and resolve to `unknown`. The unit column
+is the model; members are named in the next column.
 
-| Policy | Disposition | Rules | Impacts | Preconditions | Mechanism | Evidence | Versions |
-|---|---|---|---|---|---|---|---|
-| `credentials` | protected | `claude.credentials`, `codex.auth`, `rust.cargo-credentials`, `jvm.maven-security` | authentication reset, permanent loss | loss acknowledged | — | `claude-code-docs`, `codex-source`, `credential-files` | stable |
-| `ai.user-instructions` | protected | `claude.instructions`, `codex.instructions` | permanent loss | loss acknowledged | — | `claude-code-docs`, `codex-source` | stable |
-| `ai.memories` | protected | `claude.auto-memory`, `codex.memories` | permanent loss | loss acknowledged | — | `claude-code-docs`, `codex-source` | unstated |
-| `ai.user-extensions` | protected | `claude.skills`, `claude.commands`, `claude.agents`, `codex.skills`, `codex.prompts` | permanent loss | loss acknowledged | — | `claude-code-docs`, `codex-source` | unstated |
-| `ai.settings` | protected | `claude.settings`, `claude.global-config`, `claude.config-dir-global-config`, `codex.config`, `claude-desktop.config` | configuration reset, authentication reset, permanent loss | loss acknowledged | — | `claude-code-docs`, `claude-code-experiment`, `codex-source` | unstated |
-| `personal-data` | protected | `personal.documents`, `personal.desktop`, `personal.downloads`, `personal.pictures`, `personal.movies`, `personal.music`, `personal.mail`, `personal.messages`, `personal.device-backups`, `cloud.icloud-drive`, `cloud.provider-storage` | permanent loss | loss acknowledged | — | `macos-conventions` | stable |
-| `ai.transcripts` | retain | `codex.sessions`, `codex.archived-sessions` | session history loss, permanent loss, application inconsistency | application stopped, loss acknowledged | archive or delete the thread in Codex | `codex-source` | codex 0.174 |
-| `ai.prompt-history` | retain | `claude.history`, `codex.history` | session history loss | loss acknowledged | — | `claude-code-docs`, `codex-source` | unstated |
-| `claude.user-work` | retain | `claude.plans`, `claude.tasks`, `claude.uploads` | permanent loss | loss acknowledged, no active session | `cleanupPeriodDays` | `claude-code-docs` | claude-code 2.1 |
-| `ai.config-backups` | retain | `claude.backups` | recovery checkpoint loss | loss acknowledged | keeps five newest | `claude-code-docs`, `claude-code-experiment` | claude-code 2.1 |
-| `codex.state-db` | retain | `codex.state-db` | session history loss, permanent loss, application inconsistency | application stopped, loss acknowledged | — | `codex-source` | codex 0.174 |
-| `claude-desktop.web-storage` | retain | `claude-desktop.local-storage`, `claude-desktop.indexeddb` | authentication reset, configuration reset, permanent loss | application stopped, loss acknowledged | — | `electron-convention` | unstated |
-| `claude.project-config` | retain | `claude.project-config` | configuration reset | — | — | `claude-code-docs` | unstated |
-| `git.repository` | retain | `git.repository` | uncommitted changes loss, permanent loss | loss acknowledged | — | `git-docs` | stable |
-| `claude.transcripts` | tool-managed | `claude.sessions` | session history loss, recovery checkpoint loss, permanent loss | no active session, loss acknowledged, identity revalidated | `claude purge <project path>` | `claude-code-docs`, `claude-code-experiment` | claude-code 2.1 |
-| `claude.file-history` | tool-managed | `claude.file-history` | recovery checkpoint loss | no active session, loss acknowledged, identity revalidated | `cleanupPeriodDays` | `claude-code-docs` | claude-code 2.1 |
-| `claude.legacy` | tool-managed | `claude.legacy-todos`, `claude.legacy-statsig` | permanent loss | loss acknowledged, identity revalidated | retention sweep | `claude-code-docs` | claude-code 2.1 |
-| `ai.shell-snapshots` | tool-managed | `claude.shell-snapshots`, `codex.shell-snapshots` | application inconsistency | no active session, identity revalidated | removed on exit / after three days | `claude-code-docs`, `codex-source` | unstated |
-| `codex.logs-db` | tool-managed | `codex.logs-db` | permanent loss, application inconsistency | application stopped, loss acknowledged, identity revalidated | ten-day retention | `codex-source` | codex 0.174 |
-| `claude.plugins` | tool-managed | `claude.plugins` | network download, configuration reset, application inconsistency | application stopped, identity revalidated | `claude plugin` | `claude-code-docs`, `claude-code-experiment` | claude-code 2.1 |
-| `codex.plugins` | tool-managed | `codex.plugins` | network download, application inconsistency | application stopped, identity revalidated | `codex plugin uninstall` | `codex-source` | codex 0.174 |
-| `node.npm-cache` | tool-managed | `node.npm-cache` | network download, temporary performance degradation | application stopped, identity revalidated | `npm cache verify` | `npm-docs` | stable |
-| `ai.worktrees` | conditional | `claude.project-worktrees`, `codex.worktrees` | uncommitted changes loss, permanent loss, application inconsistency | worktree clean, ownership established, no active session, loss acknowledged, identity revalidated | `git worktree remove` | `claude-code-docs`, `codex-source` | unstated |
-| `ai.debug-logs` | conditional | `claude.debug`, `codex.logs` | permanent loss | no active session, loss acknowledged, identity revalidated | — | `claude-code-docs`, `codex-source` | unstated |
-| `ai.session-runtime` | conditional | `claude.session-env`, `claude.running-sessions`, `codex.tmp` | application inconsistency | application stopped, no active session, identity revalidated | — | `claude-code-docs`, `codex-source`, `codex-experiment` | unstated |
-| `claude.paste-cache` | conditional | `claude.paste-cache` | session history loss | no active session, loss acknowledged, identity revalidated | `cleanupPeriodDays` | `claude-code-docs` | claude-code 2.1 |
-| `claude-desktop.web-caches` | conditional | `claude-desktop.cache`, `claude-desktop.code-cache`, `claude-desktop.gpu-cache` | network download, temporary performance degradation | application stopped, identity revalidated, layout verified | — | `electron-convention` | unstated |
-| `claude-desktop.logs` | conditional | `claude-desktop.logs`, `claude-desktop.logs-library` | permanent loss | application stopped, loss acknowledged, identity revalidated, layout verified | — | `electron-convention` | unstated |
-| `codex.system-skills` | regenerable | `codex.system-skills` | temporary performance degradation | application stopped, identity revalidated | — | `codex-source` | codex 0.174 |
-| `codex.caches` | regenerable | `codex.cache`, `codex.models-cache` | network download, temporary performance degradation | application stopped, identity revalidated | — | `codex-source` | codex 0.174 |
-| `rust.target` | regenerable | `rust.target` | expensive recomputation | application stopped, identity revalidated | `cargo clean` | `cargo-book` | stable |
+| Policy | Disposition | Capability | Unit | Members or companions | Rules | Effects | Impacts | Preconditions | Evidence |
+|---|---|---|---|---|---|---|---|---|---|
+| `credentials` | protected | unsupported | whole | — | `claude.credentials`, `codex.auth`, `rust.cargo-credentials`, `jvm.maven-security` | unit contents | authentication reset, permanent loss | loss acknowledged | `claude-code-docs`, `codex-source`, `credential-files` |
+| `ai.user-instructions` | protected | unsupported | whole | — | `claude.instructions`, `codex.instructions` | unit contents | permanent loss | loss acknowledged | `claude-code-docs`, `codex-source` |
+| `ai.memories` | protected | unsupported | whole | — | `claude.auto-memory`, `codex.memories` | unit contents | permanent loss | loss acknowledged | `claude-code-docs`, `codex-source` |
+| `ai.user-extensions` | protected | unsupported | unresolved | — | `claude.skills`, `claude.commands`, `claude.agents`, `codex.skills`, `codex.prompts` | unit contents | permanent loss | loss acknowledged | `claude-code-docs`, `codex-source` |
+| `ai.settings` | protected | unsupported | whole | — | `claude.settings`, `claude.global-config`, `claude.config-dir-global-config`, `codex.config`, `claude-desktop.config` | unit contents | configuration reset, authentication reset, permanent loss | loss acknowledged | `claude-code-docs`, `claude-code-experiment`, `codex-source` |
+| `personal-data` | protected | unsupported | unresolved | — | `personal.documents`, `personal.desktop`, `personal.downloads`, `personal.pictures`, `personal.movies`, `personal.music`, `personal.mail`, `personal.messages`, `personal.device-backups`, `cloud.icloud-drive`, `cloud.provider-storage` | unit contents | permanent loss | loss acknowledged | `macos-conventions` |
+| `ai.transcripts` | retain | coordinated | unresolved | — | `codex.sessions`, `codex.archived-sessions` | unit contents, application index | session history loss, permanent loss, application inconsistency | application stopped, loss acknowledged | `codex-source` |
+| `ai.prompt-history` | retain | unsupported | whole | — | `claude.history`, `codex.history` | unit contents | session history loss | loss acknowledged | `claude-code-docs`, `codex-source` |
+| `claude.user-work` | retain | unsupported | unresolved | — | `claude.plans`, `claude.tasks`, `claude.uploads` | unit contents, application index | permanent loss | loss acknowledged, no active session | `claude-code-docs` |
+| `ai.config-backups` | retain | unsupported | members | regular files | `claude.backups` | unit contents | recovery checkpoint loss | loss acknowledged | `claude-code-docs`, `claude-code-experiment` |
+| `codex.state-db` | retain | coordinated | with-companions | `-wal`, `-shm`, `-journal` | `codex.state-db` | unit contents, companion files, application index | session history loss, permanent loss, application inconsistency | application stopped, loss acknowledged | `codex-source` |
+| `claude-desktop.web-storage` | retain | unsupported | whole | — | `claude-desktop.local-storage`, `claude-desktop.indexeddb` | unit contents | authentication reset, configuration reset, permanent loss | application stopped, loss acknowledged | `electron-convention` |
+| `claude.project-config` | retain | unsupported | whole | — | `claude.project-config` | unit contents | configuration reset | — | `claude-code-docs` |
+| `git.repository` | retain | unsupported | whole | — | `git.repository` | unit contents | uncommitted changes loss, permanent loss | loss acknowledged | `git-docs` |
+| `claude.transcripts` | retain | coordinated | unresolved | — | `claude.sessions` | unit contents, application index, shared history, shared configuration | session history loss, recovery checkpoint loss, permanent loss | no active session, loss acknowledged | `claude-code-docs`, `claude-code-experiment` |
+| `claude.file-history` | conditional | coordinated | members | directories | `claude.file-history` | unit contents, application index | recovery checkpoint loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` |
+| `claude.legacy` | conditional | unsupported | whole | — | `claude.legacy-todos`, `claude.legacy-statsig` | unit contents | permanent loss | loss acknowledged, identity revalidated | `claude-code-docs` |
+| `ai.shell-snapshots` | conditional | native | members | regular files | `claude.shell-snapshots`, `codex.shell-snapshots` | unit contents | application inconsistency | no active session, identity revalidated | `claude-code-docs` (with removal scope), `codex-source` (with removal scope) |
+| `codex.logs-db` | conditional | unsupported | with-companions | `-wal`, `-shm`, `-journal` | `codex.logs-db` | unit contents, companion files | permanent loss, application inconsistency | application stopped, loss acknowledged, identity revalidated | `codex-source` |
+| `claude.plugins` | retain | coordinated | whole | — | `claude.plugins` | unit contents, shared configuration, application index | network download, configuration reset, application inconsistency, permanent loss | application stopped, loss acknowledged | `claude-code-docs`, `claude-code-experiment` |
+| `codex.plugins` | conditional | unsupported | whole | — | `codex.plugins` | unit contents, unbounded | network download, application inconsistency | application stopped, identity revalidated | `codex-source` |
+| `node.npm-cache` | conditional | unsupported | whole | — | `node.npm-cache` | unit contents, unbounded | network download, temporary performance degradation | application stopped, identity revalidated | `npm-docs` |
+| `ai.worktrees` | conditional | coordinated | members | linked worktrees | `claude.project-worktrees`, `codex.worktrees` | unit contents, repository metadata | uncommitted changes loss, permanent loss, application inconsistency | worktree clean, ownership established, no active session, loss acknowledged, identity revalidated | `claude-code-docs`, `codex-source`, `git-docs` |
+| `claude.debug-logs` | conditional | native | members | regular files | `claude.debug` | unit contents | permanent loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` (with removal scope) |
+| `codex.logs` | conditional | unsupported | whole | — | `codex.logs` | unit contents | permanent loss | application stopped, loss acknowledged, identity revalidated | `codex-source` |
+| `ai.session-runtime` | conditional | coordinated | unresolved | — | `claude.session-env`, `claude.running-sessions`, `codex.tmp` | unit contents, application index | application inconsistency | application stopped, no active session, identity revalidated | `claude-code-docs`, `codex-source`, `codex-experiment` |
+| `claude.paste-cache` | conditional | coordinated | unresolved | — | `claude.paste-cache` | unit contents, application index | session history loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` |
+| `claude-desktop.web-caches` | conditional | unsupported | whole | — | `claude-desktop.cache`, `claude-desktop.code-cache`, `claude-desktop.gpu-cache` | unit contents | network download, temporary performance degradation | application stopped, identity revalidated, layout verified | `electron-convention` |
+| `claude-desktop.logs` | conditional | unsupported | whole | — | `claude-desktop.logs`, `claude-desktop.logs-library` | unit contents | permanent loss | application stopped, loss acknowledged, identity revalidated, layout verified | `electron-convention` |
+| `codex.system-skills` | regenerable | native | whole | — | `codex.system-skills` | unit contents | temporary performance degradation | application stopped, identity revalidated | `codex-source` (regeneration, removal scope) |
+| `codex.caches` | regenerable | unsupported | whole | — | `codex.cache`, `codex.models-cache` | unit contents | network download, temporary performance degradation | application stopped, identity revalidated | `codex-source` (regeneration) |
+| `rust.target` | regenerable | native | whole | — | `rust.target` | unit contents | expensive recomputation | application stopped, identity revalidated | `cargo-book` (regeneration, removal scope) |
 
-`codex 0.174` is the range `0.174.0 ≤ v < 0.175.0`; `claude-code 2.1` is
-`2.1.335 ≤ v < 2.2.0`. With an unknown version (always, today) every
-version-specific affirmative policy is at least `conditional` with
-`tool-version-established`.
+**Version applicability.** Claude Code evidence applies to exactly
+`claude-code 2.1.335` (`Exact`); Codex source evidence is pinned to commit
+`342ed2d` and applies to exactly `codex 0.174.0-alpha.17`, the one release
+it was compared with (`Pinned`); Cargo evidence is release-independent
+(`Independent`, basis `cargo-book`); npm, Git, Electron, macOS and
+credential-name evidence states no applicability (`Unknown`). With an
+unknown version (always, today) every version-specific affirmative policy
+is at least `conditional`, `tool-version-established` and `unsupported`.
 
-Why some hypotheses changed after research:
+**Capability justification.**
 
-* **Claude Code transcripts** are `tool-managed`, not `retain`: Claude Code
-  removes them itself after `cleanupPeriodDays` (default 30) and offers
-  `claude purge`. They still state session-history and checkpoint loss,
-  and auto memory inside them (`projects/*/memory`, never swept by the
-  tool) is protected, so a scanned `projects` directory with memory is
-  `protected` as a whole.
-* **Codex transcripts** are `retain`: they are the authoritative thread
-  record, the state database indexes them, and Codex deletes threads only
-  through its lifecycle-locked delete path.
-* **Debug logs** are `conditional`; the Codex log *database* is
-  `tool-managed` (built-in ten-day retention).
-* **Temporary execution data** is `conditional` (`ai.session-runtime`):
-  live sessions depend on it. Shell snapshots are `tool-managed`: both tools
-  remove them.
-* **Application caches** are `regenerable` only where the source shows how
-  they are recreated (Codex caches, bundled skills, Cargo `target`). The
-  Claude Desktop browser caches rest on a convention and stay
-  `conditional`.
-* **Configuration backups** are `retain`: they are the only recovery path
-  for `.claude.json`.
-* **`git.repository`** is `retain`, not `protected`: a protected policy can
-  never be covered, and a linked worktree's `.git` must be coverable by
-  the worktree policy.
+* `native` only where research establishes both the disposition and the
+  removal scope for the release: Cargo `target` (the Cargo book documents
+  the directory as build output removed as a whole); per-session debug
+  logs and shell snapshots (the tools themselves remove the individual
+  files: Claude Code on exit and by its retention sweep, Codex after three
+  days, so removing one file is an effect the tool already produces); and
+  Codex's bundled skills (Codex clears and rewrites `skills/.system` at
+  start-up). The bundled skills lie inside the protected
+  `codex.skills` directory, whose units are unresolved: assessed, the
+  directory is a unit inside another, so at most `coordinated`
+  (`EnclosingUnit`).
+* `coordinated` where removing a unit touches state outside it that the
+  research identifies: transcripts (indexes, shared history and
+  configuration), the Codex state database (its own rows and companions),
+  checkpoints (referenced by transcripts), linked worktrees (repository
+  metadata), plugins (configuration), session runtime and paste cache
+  (live sessions, transcripts).
+* `unsupported` everywhere else: protected data, closed-source layouts,
+  caches whose removal scope is not stated (Codex caches, the npm
+  directory, the Codex plugin cache), files appended to by running
+  processes without stated removal behaviour (`codex.logs`), and the Codex
+  log database (what Codex does when it is missing is not established).
+
+**Why the inventory changed (Task 4a).**
+
+* `tool-managed` is gone. Claude Code transcripts, plugins and checkpoints,
+  the Codex log database and plugin cache, shell snapshots, legacy
+  directories and the npm directory were reassessed on their consequences
+  alone: transcripts and plugins are `retain` (authoritative record;
+  per-plugin data and configuration references), the rest `conditional`.
+* `ai.debug-logs` split into `claude.debug-logs` (documented per-file
+  removal) and `codex.logs` (an append-only log with no stated removal
+  behaviour).
+* `codex.caches` stays `regenerable` (the source refetches the data) but is
+  `unsupported`: nothing establishes what else refers to it.
+* Versions no longer generalize from one observed release to a minor
+  range, and the two tool experiments are `uncontrolled-observation`
+  ([research/README.md](research/README.md#experiment-isolation)).
+* **`git.repository`** is `retain`, not `protected`: a linked worktree's
+  gitfile must be coverable by the worktree policy; a `.git` *directory*
+  is never covered.
 
 ## Test matrix
 
-| ID | Scenario | Test (`src/policy/tests.rs`) |
+| ID | Scenario | Test (`src/policy/tests.rs` unless stated) |
 |---|---|---|
 | P1 | Recognized artifact with no qualified policy | `p1_recognized_artifact_without_policy_is_unknown` |
 | P2 | Qualified regenerable artifact | `p2_qualified_regenerable_artifact` |
@@ -337,10 +516,31 @@ Why some hypotheses changed after research:
 | P10 | Incomplete observations | `p10_incomplete_observation_cannot_establish_absence_of_protected_content` |
 | P11 | Protected descendant within a potentially regenerable directory | `p11_protected_descendant_inside_a_regenerable_directory` |
 | P12 | Conditional worktree policy | `p12_conditional_worktree_policy` |
-| P13 | Tool-managed cleanup mechanism | `p13_tool_managed_mechanism` |
+| P13 | Tool lifecycle is evidence, never an operation | `p13_lifecycle_is_evidence_never_an_operation` |
 | P14 | Deterministic resolution | `p14_resolution_is_deterministic` (and `tests/policy.rs` across worker counts) |
 | P15 | Unknown-policy fallback | `p15_unknown_policy_fallback` |
 | P16 | No I/O or mutation | `p16_evaluation_performs_no_io_and_no_mutation`, `tests/readonly.rs` |
+
+| A1 | Regenerable but unsupported | `a1_a2_disposition_and_capability_are_separate`, P8 (Codex caches) |
+| A2 | Native regenerable artifact with `application-stopped` | `a1_a2_disposition_and_capability_are_separate`, P2 |
+| A3 | Tool lifecycle effects beyond the unit are never native | `a3_tool_lifecycle_effects_beyond_the_unit_are_never_native` |
+| A4 | No tool operation in an assessment | `a4_assessments_carry_no_tool_operation`, `tests/readonly.rs` |
+| A5 | Unrelated scan with the same count, same root paths with a different observation, reused generation, different node assignment | `a5_a6_the_assessor_is_bound_to_exactly_one_scan_result`, `tests/policy.rs::a_classification_of_an_identical_scan_is_rejected`, classify `derived_data_is_bound_to_one_scan_result` |
+| A6 | Valid sharing and cloning | `a5_a6_the_assessor_is_bound_to_exactly_one_scan_result`, classify `shared_and_cloned_representations_keep_their_binding` |
+| A7 | A descendant of a whole artifact is within it | P6 |
+| A8 | Collection members and non-members (debug logs, a symbolic link) | `a8_collection_members_and_non_members` |
+| A9 | Linked worktrees vs buckets and `.git` directories | `a9_linked_worktrees_are_the_members_not_their_buckets`, P5 |
+| A10 | SQLite database and companions | `a10_sqlite_database_and_companions_are_one_unit` |
+| A11 | Protected content in a nested root; entries of a nested root inside a unit | `a11_protected_content_in_a_nested_root_dominates_its_logical_ancestors`, `a11_entries_of_a_nested_tree_see_the_enclosing_unit` |
+| A12 | Duplicate and covered roots counted once; a location observed twice | `a12_duplicate_and_covered_roots_are_counted_once`, `a12_a_location_observed_twice_with_content_is_unresolved`, `storage::locate` attachment tests |
+| A13 | Hardened coverage | `a13_coverage_is_hardened` |
+| A14 | Exact pre-release applicability | P8 |
+| A15 | Unknown or unqualified version | P8, A8 |
+| A16 | Registry rejections (claims, native, units, lifecycle, cover) | `registry_rejects_tables_that_would_weaken_an_invariant` |
+| A17 | Determinism across worker counts and root order, including capability, unit and effects | `tests/policy.rs::assessments_do_not_depend_on_workers_or_root_order`, P14, `metamorphic_unrelated_trees_and_root_order_change_nothing` |
+| A18 | No execution surface | `tests/readonly.rs::policy_layer_is_pure`, `lifecycle_evidence_has_no_execution_surface` |
+| — | Naive reference across trees | `assessments_agree_with_a_naive_reference_across_trees` |
+| — | Metamorphic: added protected content never lowers an ancestor | `metamorphic_adding_protected_content_never_lowers_an_ancestor` |
 
 Each scenario has a negative control.
 
@@ -349,21 +549,34 @@ Each scenario has a negative control.
 Measured with `benches/policy.rs`; figures and method in
 [performance.md](performance.md#cleanup-policy).
 
-## What a planner must add
+## Task 5 prerequisites
 
 Future proposals, not contracts (see
 [research/cleanup-qualification.md](research/cleanup-qualification.md)):
 
-* establish each precondition against the live system at planning time and
-  again immediately before execution (identity `(dev, ino, birth time)`,
-  no symbolic-link substitution, no running owner process, clean
-  worktree, ownership);
-* a version probe filling `ToolContext` (only with `--probe`, AGENTS.md
-  principle 10);
-* sizing from `unique` bytes, never `allocated` (hard links, APFS clones
-  and snapshots free nothing);
-* an explicit, reviewed exception to the read-only guard for the first
-  mutating module.
+* **Bind every plan to a scan identity.** A plan is derived from one
+  `Assessor` and carries `Assessor::scan()`; persisting a plan across
+  processes needs a persistent identity (a content-independent nonce
+  recorded with the result), which does not exist yet.
+* **Enumerate units, not entries.** A plan item is a resolved
+  `CleanupUnit` (a member, an artifact, a database with its companions);
+  an `unresolved` unit is never planned, and selecting an entry inside a
+  unit never selects the unit.
+* **Native operations only.** Sweep's own operations for `native` units
+  (and, later, the coordination `coordinated` units need, implemented by
+  sweep itself) are new, explicitly reviewed features with their own
+  exception to the read-only guard. No tool command is ever run.
+* **Establish each precondition** against the live system at planning
+  time and again immediately before execution (identity
+  `(dev, ino, birth time)`, no symbolic-link substitution, no running owner
+  process, clean worktree, ownership).
+* **A version probe** filling `ToolContext` with exact releases, pre-release
+  tags included (only with `--probe`, AGENTS.md principle 10). Until then
+  only release-independent evidence is native.
+* **Re-qualify evidence** for every release a plan should cover, with
+  isolated experiments ([research/README.md](research/README.md#experiment-isolation)).
+* **Sizing** from `unique` bytes, never `allocated` (hard links, APFS
+  clones and snapshots free nothing).
 
 ## Limitations
 
@@ -371,7 +584,17 @@ Future proposals, not contracts (see
   tool directory has no labels and is `unknown`.
 * `Stats` does not tell excluded, other-filesystem and already-visited
   placeholders apart below an entry; the reason says "incomplete".
-* Version ranges are the releases the evidence was read for. Later releases
-  are out of range until re-qualified.
+* Evidence applies to the releases it was read or observed for. Any other
+  release is unqualified until re-qualified.
 * Policies for closed-source applications rest on conventions and stay
-  conditional.
+  conditional and unsupported.
+* Coverage does not cross tree boundaries: a worktree scanned as its own
+  root is assessed without the worktree policy's coverage (more
+  restrictive, never less).
+* Bundled skills (`codex.system-skills`) are native by policy but always lie
+  inside the protected, unresolved `codex.skills` directory, so no
+  assessment of them is native.
+* A collection's member count and a linked worktree's identification are
+  computed on demand per assessment (proportional to the collection's
+  entries and the path depth).
+* `ScanIdentity` is process-local.

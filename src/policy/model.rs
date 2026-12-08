@@ -1,24 +1,31 @@
 //! The vocabulary of cleanup policy: what removing a classified artifact
 //! would cost (impacts), what must be established first (preconditions),
-//! how it is assessed overall (disposition), and on which evidence.
+//! how the artifact family is assessed (disposition), whether sweep has an
+//! understood way to remove it itself (capability), what one removable unit
+//! is (unit model) and what removing it touches (effects), all on evidence
+//! whose claims and version applicability are stated.
 //!
 //! None of these words is a permission. A disposition is an assessment of
-//! consequences; nothing in this module, or anywhere in the crate, turns an
-//! assessment into an authorization (docs/policy.md, *Invariants*).
+//! consequences and a capability is an assessment of sweep's own approach;
+//! nothing in this module, or anywhere in the crate, turns either into an
+//! authorization (docs/policy.md, *Invariants*). Sweep never delegates
+//! cleanup to a tool: what a tool does itself is recorded as
+//! [`Lifecycle`] *evidence* and has no execution surface (AGENTS.md
+//! principle 19).
 
-use crate::classify::model::name_enum;
+use crate::classify::model::{Ecosystem, Rule, name_enum};
 
 name_enum! {
-    /// The overall assessment of removing an artifact. Never a permission.
+    /// The assessment of an artifact family: what kind of data it is with
+    /// respect to removal. Never a permission, and independent of
+    /// [`Capability`] (a regenerable artifact may have no supported
+    /// approach; a native-capable one still has preconditions).
     Disposition {
-        /// Can be regenerated under documented conditions; the
-        /// preconditions still apply.
+        /// Reproducible under established conditions; the preconditions
+        /// still apply.
         Regenerable => "regenerable",
-        /// Removal needs additional validation (the preconditions).
+        /// Removal depends on additional qualification (the preconditions).
         Conditional => "conditional",
-        /// The tool has a supported mechanism of its own (a command, a
-        /// setting, a built-in retention) that should be used instead.
-        ToolManaged => "tool-managed",
         /// Not enough evidence to assess removal.
         Unknown => "unknown",
         /// Expected to be preserved during normal cleanup.
@@ -35,10 +42,9 @@ impl Disposition {
         match self {
             Disposition::Regenerable => 0,
             Disposition::Conditional => 1,
-            Disposition::ToolManaged => 2,
-            Disposition::Unknown => 3,
-            Disposition::Retain => 4,
-            Disposition::Protected => 5,
+            Disposition::Unknown => 2,
+            Disposition::Retain => 3,
+            Disposition::Protected => 4,
         }
     }
 
@@ -53,9 +59,9 @@ impl Disposition {
     }
 
     /// Dispositions that describe *how* removal could be considered
-    /// (regenerable, conditional, tool-managed), as opposed to those that
-    /// argue against it or admit ignorance. Still not a permission: every
-    /// affirmative assessment carries preconditions.
+    /// (regenerable, conditional), as opposed to those that argue against
+    /// it or admit ignorance. Still not a permission: every affirmative
+    /// assessment carries preconditions.
     pub const fn is_affirmative(self) -> bool {
         self.restrictiveness() < Disposition::Unknown.restrictiveness()
     }
@@ -64,6 +70,47 @@ impl Disposition {
     /// restrictive, never less, so these apply whatever the confidence.
     pub const fn is_restrictive(self) -> bool {
         self.restrictiveness() > Disposition::Unknown.restrictiveness()
+    }
+}
+
+name_enum! {
+    /// Whether sweep has a sufficiently understood approach of its *own*
+    /// to remove one unit of the artifact. Sweep never delegates cleanup to
+    /// an external tool, command or application (AGENTS.md principle 19).
+    /// Not a permission and not an implementation: no cleanup operation
+    /// exists in this version.
+    Capability {
+        /// Removal can be expressed as sweep-controlled filesystem
+        /// operations on a qualified, independently removable unit whose
+        /// effects stay inside the unit (and its companion files).
+        Native => "native",
+        /// Removal also requires coordinating application- or
+        /// repository-specific state outside the unit (an index, a
+        /// configuration entry, repository metadata, a live session).
+        Coordinated => "coordinated",
+        /// No sufficiently qualified approach exists.
+        Unsupported => "unsupported",
+    }
+}
+
+impl Capability {
+    /// Larger is less supported. Explicit.
+    pub const fn restrictiveness(self) -> u8 {
+        match self {
+            Capability::Native => 0,
+            Capability::Coordinated => 1,
+            Capability::Unsupported => 2,
+        }
+    }
+
+    /// The less supported of `self` and `floor`; combination never raises
+    /// a capability.
+    pub const fn at_least(self, floor: Capability) -> Capability {
+        if floor.restrictiveness() > self.restrictiveness() {
+            floor
+        } else {
+            self
+        }
     }
 }
 
@@ -126,11 +173,58 @@ name_enum! {
 }
 
 name_enum! {
+    /// What removing one unit touches. A [`Capability::Native`] unit has
+    /// only local effects ([`Effects::is_local`]).
+    Effect {
+        /// The resources inside the unit itself.
+        UnitContents => "unit-contents",
+        /// Sibling resources that belong to the unit (a SQLite database's
+        /// `-wal`, `-shm` and `-journal` files).
+        CompanionFiles => "companion-files",
+        /// Metadata in another repository (a linked worktree's entry in
+        /// `<repo>/.git/worktrees/<id>`).
+        RepositoryMetadata => "repository-metadata",
+        /// An application's index or records that refer to the unit (a
+        /// database row, a transcript reference, a checkpoint list).
+        ApplicationIndex => "application-index",
+        /// Entries in a configuration file shared with other artifacts.
+        SharedConfiguration => "shared-configuration",
+        /// Lines of a history shared with other artifacts.
+        SharedHistory => "shared-history",
+        /// The effects were not established.
+        Unbounded => "unbounded",
+    }
+}
+
+name_enum! {
+    /// What an item of evidence establishes. A layout (where something is)
+    /// is not a consequence (what removing it costs), and neither is a
+    /// regeneration path or a removal scope.
+    Claim {
+        /// Where the artifact lives and what it looks like.
+        Layout => "layout",
+        /// What removing it would cost (the policy's impacts).
+        Consequences => "consequences",
+        /// How and when it is recreated.
+        Regeneration => "regeneration",
+        /// That removing one unit affects only the stated effects.
+        RemovalScope => "removal-scope",
+        /// What the tool itself does with it ([`Lifecycle`]).
+        Lifecycle => "lifecycle",
+    }
+}
+
+name_enum! {
     /// How an item of evidence was established, strongest first.
     EvidenceStatus {
         SourceConfirmed => "source-confirmed",
         Documented => "documented",
         ExperimentallyObserved => "experimentally-observed",
+        /// Observed in an experiment whose isolation (network, credential
+        /// stores, write boundaries, supervision) was not established.
+        /// Weaker than a controlled observation; never enough to qualify a
+        /// regenerable disposition or a native capability.
+        UncontrolledObservation => "uncontrolled-observation",
         Conventional => "conventional",
         Unverified => "unverified",
     }
@@ -140,12 +234,19 @@ impl EvidenceStatus {
     /// Larger is stronger. Explicit (declaration order is not a contract).
     pub const fn strength(self) -> u8 {
         match self {
-            EvidenceStatus::SourceConfirmed => 4,
-            EvidenceStatus::Documented => 3,
-            EvidenceStatus::ExperimentallyObserved => 2,
+            EvidenceStatus::SourceConfirmed => 5,
+            EvidenceStatus::Documented => 4,
+            EvidenceStatus::ExperimentallyObserved => 3,
+            EvidenceStatus::UncontrolledObservation => 2,
             EvidenceStatus::Conventional => 1,
             EvidenceStatus::Unverified => 0,
         }
+    }
+
+    /// At least a controlled observation: strong enough to qualify an
+    /// affirmative claim.
+    pub const fn qualifies(self) -> bool {
+        self.strength() >= EvidenceStatus::ExperimentallyObserved.strength()
     }
 }
 
@@ -213,6 +314,16 @@ bitset!(
     Preconditions,
     Precondition
 );
+bitset!(
+    /// A set of [`Effect`]s.
+    Effects,
+    Effect
+);
+bitset!(
+    /// A set of [`Claim`]s.
+    Claims,
+    Claim
+);
 
 impl Impacts {
     /// Any impact that loses information.
@@ -221,16 +332,18 @@ impl Impacts {
     }
 }
 
-/// One item of evidence behind a policy: a key in the research source
-/// inventory (docs/research/sources.md) and how it was established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EvidenceRef {
-    pub status: EvidenceStatus,
-    pub source: &'static str,
+impl Effects {
+    /// The effects a native unit may have: its own contents and its
+    /// companion files.
+    pub const LOCAL: Effects = Effects::of(&[Effect::UnitContents, Effect::CompanionFiles]);
+
+    /// Nothing outside the unit and its companion files is affected.
+    pub const fn is_local(self) -> bool {
+        Effects::LOCAL.includes(self)
+    }
 }
 
-/// A release version (`major.minor.patch`; pre-release tags are not
-/// ordered and are recorded in the research documents instead).
+/// A release version (`major.minor.patch`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
     pub major: u32,
@@ -254,50 +367,238 @@ impl std::fmt::Display for Version {
     }
 }
 
-/// The releases a policy's evidence applies to.
+/// One identified release of a tool, pre-release tag included
+/// (`0.174.0-alpha.17` is not `0.174.0` and not `0.174.0-alpha.18`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Release {
+    pub version: Version,
+    pub pre: Option<&'static str>,
+}
+
+impl Release {
+    pub const fn new(version: Version) -> Release {
+        Release { version, pre: None }
+    }
+
+    pub const fn pre(version: Version, tag: &'static str) -> Release {
+        Release {
+            version,
+            pre: Some(tag),
+        }
+    }
+}
+
+impl std::fmt::Display for Release {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.pre {
+            Some(t) => write!(f, "{}-{t}", self.version),
+            None => write!(f, "{}", self.version),
+        }
+    }
+}
+
+/// The releases an item of evidence applies to. Evidence never stretches
+/// beyond what was read or observed: an observation of one pre-release
+/// applies to that pre-release only, and a range needs its own basis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Versions {
-    /// Nothing is stated: behaves as an unknown version.
-    Unstated,
-    /// The evidence describes behaviour that does not depend on a release
-    /// (a documented, long-standing layout).
-    Stable,
-    /// Qualified for `tool` releases `from <= v < until` (`until: None`:
-    /// no upper bound was established, which is never the case for
-    /// undocumented layouts).
+pub enum Applicability {
+    /// Nothing is stated or established.
+    Unknown,
+    /// The behaviour does not depend on the tool's release; `basis` is the
+    /// evidence key that establishes this (a long-standing documented
+    /// contract).
+    Independent { basis: &'static str },
+    /// Read or observed for exactly these releases.
+    Exact {
+        tool: &'static str,
+        releases: &'static [Release],
+    },
+    /// Source read at a pinned revision; `releases` are the releases the
+    /// revision was established to correspond to (possibly none).
+    Pinned {
+        tool: &'static str,
+        revision: &'static str,
+        releases: &'static [Release],
+    },
+    /// Documented for the releases `from <= v < until` (final releases
+    /// only: a pre-release is never inside a range); `basis` is the
+    /// evidence key that documents the range.
     Range {
         tool: &'static str,
         from: Version,
-        until: Option<Version>,
+        until: Version,
+        basis: &'static str,
     },
 }
 
-/// The tool's own supported way of dealing with an artifact. Documentation
-/// only: sweep never executes it (AGENTS.md principle 10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mechanism {
-    /// A command of the tool.
-    Command(&'static str),
-    /// A setting that controls the tool's own retention.
-    Setting(&'static str),
-    /// An action in the tool's user interface.
-    AppInterface(&'static str),
-    /// The tool removes the artifact by itself (built-in retention).
-    Automatic(&'static str),
+impl Applicability {
+    /// The tool whose version decides applicability, if any.
+    pub const fn tool(&self) -> Option<&'static str> {
+        match *self {
+            Applicability::Unknown | Applicability::Independent { .. } => None,
+            Applicability::Exact { tool, .. }
+            | Applicability::Pinned { tool, .. }
+            | Applicability::Range { tool, .. } => Some(tool),
+        }
+    }
 }
 
-/// Whether parts of an artifact are independent units.
+/// One item of evidence behind a policy: a key in the research source
+/// inventory (docs/research/sources.md), how it was established, what it
+/// establishes, for which tool family and for which releases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Granularity {
-    /// The artifact is one unit: removing a part of it can leave the tool
-    /// inconsistent.
+pub struct EvidenceRef {
+    pub status: EvidenceStatus,
+    pub source: &'static str,
+    pub supports: Claims,
+    /// The rules this evidence applies to, by their ecosystem (`None`: every
+    /// rule of the policy). A policy that combines tool families keeps each
+    /// family's evidence apart.
+    pub family: Option<Ecosystem>,
+    pub applies: Applicability,
+}
+
+impl EvidenceRef {
+    /// Evidence of `status` from `source` establishing `claims` for every
+    /// rule of the policy, with unknown applicability.
+    pub const fn new(
+        status: EvidenceStatus,
+        source: &'static str,
+        claims: &[Claim],
+    ) -> EvidenceRef {
+        EvidenceRef {
+            status,
+            source,
+            supports: Claims::of(claims),
+            family: None,
+            applies: Applicability::Unknown,
+        }
+    }
+
+    pub const fn family(mut self, e: Ecosystem) -> EvidenceRef {
+        self.family = Some(e);
+        self
+    }
+
+    pub const fn applies(mut self, a: Applicability) -> EvidenceRef {
+        self.applies = a;
+        self
+    }
+
+    /// Whether this evidence speaks about `rule` (its family).
+    pub fn applies_to(&self, rule: &Rule) -> bool {
+        self.family.is_none_or(|f| f == rule.ecosystem)
+    }
+}
+
+name_enum! {
+    /// How a tool deals with an artifact by itself.
+    LifecycleKind {
+        /// A command of the tool.
+        Command => "command",
+        /// A setting that controls the tool's own retention.
+        Setting => "setting",
+        /// An action in the tool's user interface.
+        ApplicationAction => "application-action",
+        /// The tool removes the artifact by itself.
+        AutomaticRetention => "automatic-retention",
+        /// The tool recreates the artifact by itself.
+        Regeneration => "regeneration",
+    }
+}
+
+/// What a tool does with an artifact by itself. **Research evidence about
+/// the artifact's lifecycle, never an operation**: sweep does not execute
+/// commands, change settings or drive applications (AGENTS.md principle
+/// 19). There is deliberately no method on this type, and assessments do
+/// not carry it; a future planner must not turn it into an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lifecycle {
+    pub kind: LifecycleKind,
+    /// What the tool does, in words.
+    pub describes: &'static str,
+    /// What the tool's own mechanism touches, which can exceed the
+    /// artifact (a command that also edits shared configuration).
+    pub effects: Effects,
+    /// The evidence key it is documented by (one of the policy's own).
+    pub source: &'static str,
+}
+
+impl Lifecycle {
+    pub const fn new(
+        kind: LifecycleKind,
+        describes: &'static str,
+        effects: &[Effect],
+        source: &'static str,
+    ) -> Lifecycle {
+        Lifecycle {
+            kind,
+            describes,
+            effects: Effects::of(effects),
+            source,
+        }
+    }
+}
+
+/// What one independently removable member of a collection is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Member {
+    /// Each regular file directly inside the collection (a symbolic link,
+    /// a directory or anything else directly inside is *not* a member).
+    RegularFile,
+    /// Each directory directly inside the collection.
+    Directory,
+    /// Each linked Git worktree anywhere inside the collection: a directory
+    /// whose `.git` is a regular file carrying the `git.repository` label.
+    /// Intermediate directories (Codex's hash buckets) are not members.
+    LinkedWorktree,
+}
+
+impl Member {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Member::RegularFile => "regular-file",
+            Member::Directory => "directory",
+            Member::LinkedWorktree => "linked-worktree",
+        }
+    }
+}
+
+/// How an artifact decomposes into independently removable units. Never
+/// assumed: a policy states it, and `Unresolved` is the honest answer when
+/// the research does not establish the boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitModel {
+    /// The described entry is one unit; nothing inside it is independently
+    /// removable.
     Whole,
-    /// Each child is an independent unit (one worktree, one cache entry).
-    Entries,
+    /// The described entry is a collection of independently removable
+    /// members; the collection itself is not a unit.
+    Members(Member),
+    /// The described file together with sibling files named by appending
+    /// these suffixes is one unit (SQLite `-wal`, `-shm`, `-journal`).
+    WithCompanions(&'static [&'static str]),
+    /// The unit boundaries were not established.
+    Unresolved,
 }
 
-/// A cleanup policy: the consequences and prerequisites of removing the
-/// artifacts that the listed classification rules describe.
+impl UnitModel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnitModel::Whole => "whole",
+            UnitModel::Members(_) => "members",
+            UnitModel::WithCompanions(_) => "with-companions",
+            UnitModel::Unresolved => "unresolved",
+        }
+    }
+}
+
+/// SQLite companion files (WAL journaling, rollback journal).
+pub const SQLITE_COMPANIONS: &[&str] = &["-wal", "-shm", "-journal"];
+
+/// A cleanup policy: the consequences, prerequisites, unit boundaries and
+/// effects of removing the artifacts that the listed classification rules
+/// describe, and whether sweep has an understood approach of its own.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
     /// Stable identifier (documented in docs/policy.md).
@@ -308,15 +609,22 @@ pub struct Policy {
     pub rules: &'static [&'static str],
     /// Never [`Disposition::Unknown`]: unknown is the absence of a policy.
     pub disposition: Disposition,
+    /// Sweep's own approach to removing one unit (validated: native needs
+    /// an affirmative disposition, resolved units, local effects and
+    /// removal-scope evidence for every rule).
+    pub capability: Capability,
+    pub unit: UnitModel,
+    /// What removing one unit touches.
+    pub effects: Effects,
     pub impacts: Impacts,
     pub preconditions: Preconditions,
     pub evidence: &'static [EvidenceRef],
-    pub versions: Versions,
-    pub mechanism: Option<Mechanism>,
-    pub granularity: Granularity,
+    /// What the tools themselves do (research evidence only).
+    pub lifecycle: &'static [Lifecycle],
     /// Rules of nested entries whose consequences this policy already
     /// states (a worktree's `.git` and project structure). Validated by the
-    /// registry; a protected policy is never coverable.
+    /// registry; a protected policy is never coverable, and only a
+    /// collection of qualified members covers.
     pub covers: &'static [&'static str],
     pub explanation: &'static str,
 }
@@ -331,15 +639,32 @@ impl Policy {
             id,
             rules,
             disposition,
+            capability: Capability::Unsupported,
+            unit: UnitModel::Whole,
+            effects: Effects::of(&[Effect::UnitContents]),
             impacts: Impacts::EMPTY,
             preconditions: Preconditions::EMPTY,
             evidence: &[],
-            versions: Versions::Unstated,
-            mechanism: None,
-            granularity: Granularity::Whole,
+            lifecycle: &[],
             covers: &[],
             explanation: "",
         }
+    }
+
+    pub const fn capability(mut self, c: Capability) -> Policy {
+        self.capability = c;
+        self
+    }
+
+    pub const fn unit(mut self, u: UnitModel) -> Policy {
+        self.unit = u;
+        self
+    }
+
+    /// The complete effect set of removing one unit.
+    pub const fn effects(mut self, e: &[Effect]) -> Policy {
+        self.effects = Effects::of(e);
+        self
     }
 
     pub const fn impacts(mut self, i: &[Impact]) -> Policy {
@@ -357,18 +682,8 @@ impl Policy {
         self
     }
 
-    pub const fn versions(mut self, v: Versions) -> Policy {
-        self.versions = v;
-        self
-    }
-
-    pub const fn mechanism(mut self, m: Mechanism) -> Policy {
-        self.mechanism = Some(m);
-        self
-    }
-
-    pub const fn entries(mut self) -> Policy {
-        self.granularity = Granularity::Entries;
+    pub const fn lifecycle(mut self, l: &'static [Lifecycle]) -> Policy {
+        self.lifecycle = l;
         self
     }
 
@@ -382,13 +697,33 @@ impl Policy {
         self
     }
 
-    /// The strongest evidence status (0 when there is none).
-    pub fn strength(&self) -> u8 {
+    /// Evidence that speaks about `rule` and establishes `claim`.
+    pub fn evidence_for<'a>(
+        &'a self,
+        rule: &'a Rule,
+        claim: Claim,
+    ) -> impl Iterator<Item = &'a EvidenceRef> + 'a {
         self.evidence
             .iter()
+            .filter(move |e| e.supports.contains(claim) && e.applies_to(rule))
+    }
+
+    /// The strongest status of the evidence for `claim` about `rule` (0
+    /// when there is none).
+    pub fn strength_for(&self, rule: &Rule, claim: Claim) -> u8 {
+        self.evidence_for(rule, claim)
             .map(|e| e.status.strength())
             .max()
             .unwrap_or(0)
+    }
+
+    /// The claim an affirmative disposition rests on: regeneration for a
+    /// regenerable policy, consequences otherwise.
+    pub const fn disposition_claim(&self) -> Claim {
+        match self.disposition {
+            Disposition::Regenerable => Claim::Regeneration,
+            _ => Claim::Consequences,
+        }
     }
 }
 
@@ -405,11 +740,20 @@ mod tests {
         for d in Disposition::ALL {
             assert_eq!(Disposition::parse(d.as_str()), Some(*d));
         }
+        for c in Capability::ALL {
+            assert_eq!(Capability::parse(c.as_str()), Some(*c));
+        }
         for i in Impact::ALL {
             assert_eq!(Impact::parse(i.as_str()), Some(*i));
         }
         for p in Precondition::ALL {
             assert_eq!(Precondition::parse(p.as_str()), Some(*p));
+        }
+        for e in Effect::ALL {
+            assert_eq!(Effect::parse(e.as_str()), Some(*e));
+        }
+        for s in EvidenceStatus::ALL {
+            assert_eq!(EvidenceStatus::parse(s.as_str()), Some(*s));
         }
         let mut r: Vec<u8> = Disposition::ALL
             .iter()
@@ -417,6 +761,9 @@ mod tests {
             .collect();
         r.dedup();
         assert_eq!(r.len(), Disposition::ALL.len());
+        let mut s: Vec<u8> = EvidenceStatus::ALL.iter().map(|s| s.strength()).collect();
+        s.dedup();
+        assert_eq!(s.len(), EvidenceStatus::ALL.len());
         assert_eq!(
             Disposition::Regenerable.at_least(Disposition::Protected),
             Disposition::Protected
@@ -427,6 +774,16 @@ mod tests {
         );
         assert!(!Disposition::Unknown.is_affirmative());
         assert!(!Disposition::Unknown.is_restrictive());
+        assert_eq!(
+            Capability::Native.at_least(Capability::Coordinated),
+            Capability::Coordinated
+        );
+        assert_eq!(
+            Capability::Unsupported.at_least(Capability::Native),
+            Capability::Unsupported
+        );
+        assert!(!EvidenceStatus::UncontrolledObservation.qualifies());
+        assert!(EvidenceStatus::ExperimentallyObserved.qualifies());
     }
 
     #[test]
@@ -439,5 +796,16 @@ mod tests {
         assert!(s.includes(Preconditions::of(&[Precondition::AppStopped])));
         assert!(!Impacts::of(&[Impact::NetworkDownload]).has_loss());
         assert!(Impacts::of(&[Impact::SessionHistoryLoss]).has_loss());
+        assert!(Effects::of(&[Effect::UnitContents, Effect::CompanionFiles]).is_local());
+        assert!(!Effects::of(&[Effect::UnitContents, Effect::SharedHistory]).is_local());
+        assert!(!Effects::of(&[Effect::Unbounded]).is_local());
+    }
+
+    #[test]
+    fn releases_keep_their_pre_release_identity() {
+        let a = Release::pre(Version::new(0, 174, 0), "alpha.17");
+        assert_ne!(a, Release::new(Version::new(0, 174, 0)));
+        assert_ne!(a, Release::pre(Version::new(0, 174, 0), "alpha.18"));
+        assert_eq!(a.to_string(), "0.174.0-alpha.17");
     }
 }

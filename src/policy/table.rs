@@ -4,52 +4,133 @@
 //!
 //! Most classification rules deliberately have no policy: their artifacts
 //! resolve to `unknown`. A policy is added only where research qualified
-//! the consequences of removal.
+//! the consequences of removal. Disposition and capability are assessed
+//! separately: a regenerable artifact can have no qualified approach, and
+//! what a tool does itself is [`Lifecycle`] evidence, never an operation
+//! sweep would run.
 
-use super::model::Disposition::{Conditional, Protected, Regenerable, Retain, ToolManaged};
+use super::model::Capability::{Coordinated, Native};
+use super::model::Claim::{Consequences, Layout, Lifecycle as Lc, Regeneration, RemovalScope};
+use super::model::Disposition::{Conditional, Protected, Regenerable, Retain};
+use super::model::Effect::{
+    ApplicationIndex, CompanionFiles, RepositoryMetadata, SharedConfiguration, SharedHistory,
+    Unbounded, UnitContents,
+};
 use super::model::EvidenceStatus::{
-    Conventional, Documented, ExperimentallyObserved, SourceConfirmed,
+    Conventional, Documented, SourceConfirmed, UncontrolledObservation,
 };
 use super::model::Impact::*;
+use super::model::LifecycleKind::{
+    ApplicationAction, AutomaticRetention, Command, Regeneration as Regenerates, Setting,
+};
 use super::model::Precondition::*;
-use super::model::{EvidenceRef, Mechanism, Policy, Version, Versions};
+use super::model::{
+    Applicability, EvidenceRef, Lifecycle, Member, Policy, Release, SQLITE_COMPANIONS, UnitModel,
+    Version,
+};
+use crate::classify::model::Ecosystem;
 
-const fn ev(status: super::model::EvidenceStatus, source: &'static str) -> EvidenceRef {
-    EvidenceRef { status, source }
+// ---- Version applicability (docs/research/README.md, *Environment*).
+
+/// Claude Code: the documentation was read, and the experiments ran, with
+/// 2.1.335 installed. Nothing establishes other releases.
+const CLAUDE_V: Applicability = Applicability::Exact {
+    tool: "claude-code",
+    releases: &[Release::new(Version::new(2, 1, 335))],
+};
+
+/// Codex: source read at a pinned commit; the only release it was compared
+/// with is the bundled `0.174.0-alpha.17` (by the names it creates, in an
+/// uncontrolled experiment). Not the 0.174 line, not 0.174.0.
+const CODEX_V: Applicability = Applicability::Pinned {
+    tool: "codex",
+    revision: "342ed2d7056a53e9788f3badb9be21beb825b0d9",
+    releases: &[Release::pre(Version::new(0, 174, 0), "alpha.17")],
+};
+
+/// Cargo's `target` directory and `cargo clean` are long-standing,
+/// documented behaviour that does not depend on a release.
+const CARGO_V: Applicability = Applicability::Independent {
+    basis: "cargo-book",
+};
+
+// ---- Evidence (docs/research/sources.md). Each item states what it
+// establishes (claims), for which family of rules and which releases.
+
+const fn ev(
+    status: super::model::EvidenceStatus,
+    source: &'static str,
+    claims: &[super::model::Claim],
+) -> EvidenceRef {
+    EvidenceRef::new(status, source, claims)
 }
 
-// Evidence (docs/research/sources.md).
-const CODEX_SRC: EvidenceRef = ev(SourceConfirmed, "codex-source");
-const CODEX_EXP: EvidenceRef = ev(ExperimentallyObserved, "codex-experiment");
-const CLAUDE_DOCS: EvidenceRef = ev(Documented, "claude-code-docs");
-const CLAUDE_EXP: EvidenceRef = ev(ExperimentallyObserved, "claude-code-experiment");
-const ELECTRON: EvidenceRef = ev(Conventional, "electron-convention");
-const CARGO: EvidenceRef = ev(Documented, "cargo-book");
-const NPM: EvidenceRef = ev(Documented, "npm-docs");
-const GIT: EvidenceRef = ev(Documented, "git-docs");
-const MACOS: EvidenceRef = ev(Conventional, "macos-conventions");
-const CRED_NAMES: EvidenceRef = ev(Documented, "credential-files");
-
-/// Claude Code releases the documentation was read for (2.1.x line, read
-/// with 2.1.335 installed). Later minors must be re-qualified.
-const CLAUDE: Versions = Versions::Range {
-    tool: "claude-code",
-    from: Version::new(2, 1, 335),
-    until: Some(Version::new(2, 2, 0)),
-};
-
-/// Codex releases matching the pinned source revision (0.174 pre-releases,
-/// bundled as 0.174.0-alpha.17). File names such as `state_5.sqlite` carry
-/// a schema version and change between releases.
-const CODEX: Versions = Versions::Range {
-    tool: "codex",
-    from: Version::new(0, 174, 0),
-    until: Some(Version::new(0, 175, 0)),
-};
+const CLAUDE_DOCS: EvidenceRef = ev(Documented, "claude-code-docs", &[Layout, Consequences, Lc])
+    .family(Ecosystem::Claude)
+    .applies(CLAUDE_V);
+/// The documentation also states that Claude Code removes these per-session
+/// files itself (on exit, by the retention sweep): removing one file is a
+/// bounded effect the tool already produces.
+const CLAUDE_DOCS_REMOVAL: EvidenceRef = ev(
+    Documented,
+    "claude-code-docs",
+    &[Layout, Consequences, Lc, RemovalScope],
+)
+.family(Ecosystem::Claude)
+.applies(CLAUDE_V);
+/// Isolation was not established (docs/research/README.md, *Experiment
+/// isolation*): layout only.
+const CLAUDE_EXP: EvidenceRef = ev(UncontrolledObservation, "claude-code-experiment", &[Layout])
+    .family(Ecosystem::Claude)
+    .applies(CLAUDE_V);
+const CODEX_SRC: EvidenceRef = ev(SourceConfirmed, "codex-source", &[Layout, Consequences, Lc])
+    .family(Ecosystem::Codex)
+    .applies(CODEX_V);
+/// The code read refetches these caches; it says nothing about what else
+/// refers to them, so no removal scope.
+const CODEX_SRC_REGEN: EvidenceRef = ev(
+    SourceConfirmed,
+    "codex-source",
+    &[Layout, Consequences, Lc, Regeneration],
+)
+.family(Ecosystem::Codex)
+.applies(CODEX_V);
+/// Codex clears and rewrites `skills/.system` from its binary at start-up.
+const CODEX_SRC_REGEN_REMOVAL: EvidenceRef = ev(
+    SourceConfirmed,
+    "codex-source",
+    &[Layout, Consequences, Lc, Regeneration, RemovalScope],
+)
+.family(Ecosystem::Codex)
+.applies(CODEX_V);
+/// Codex removes snapshot files itself after three days.
+const CODEX_SRC_REMOVAL: EvidenceRef = ev(
+    SourceConfirmed,
+    "codex-source",
+    &[Layout, Consequences, Lc, RemovalScope],
+)
+.family(Ecosystem::Codex)
+.applies(CODEX_V);
+const CODEX_EXP: EvidenceRef = ev(UncontrolledObservation, "codex-experiment", &[Layout])
+    .family(Ecosystem::Codex)
+    .applies(CODEX_V);
+const ELECTRON: EvidenceRef = ev(Conventional, "electron-convention", &[Layout, Consequences]);
+const CARGO: EvidenceRef = ev(
+    Documented,
+    "cargo-book",
+    &[Layout, Consequences, Lc, Regeneration, RemovalScope],
+)
+.family(Ecosystem::Rust)
+.applies(CARGO_V);
+const NPM: EvidenceRef =
+    ev(Documented, "npm-docs", &[Layout, Consequences, Lc]).family(Ecosystem::Node);
+const GIT: EvidenceRef = ev(Documented, "git-docs", &[Layout, Consequences, Lc]);
+const MACOS: EvidenceRef = ev(Conventional, "macos-conventions", &[Layout, Consequences]);
+const CRED_NAMES: EvidenceRef = ev(Documented, "credential-files", &[Layout, Consequences]);
 
 /// Project structure nested in an agent worktree: its consequences are the
 /// worktree's (uncommitted changes, ownership), stated by the worktree
-/// policy.
+/// policy, and only inside a qualified linked worktree.
 const WORKTREE_CONTENTS: &[&str] = &[
     "git.repository",
     "project.git",
@@ -72,6 +153,13 @@ const WORKTREE_CONTENTS: &[&str] = &[
     "jvm.src",
 ];
 
+const CLEANUP_PERIOD: Lifecycle = Lifecycle::new(
+    Setting,
+    "Claude Code's retention sweep removes entries older than cleanupPeriodDays (default 30)",
+    &[UnitContents],
+    "claude-code-docs",
+);
+
 pub(super) static POLICIES: &[Policy] = &[
     // ---- Protected: credentials, user-authored content, personal data.
     Policy::new(
@@ -87,10 +175,23 @@ pub(super) static POLICIES: &[Policy] = &[
     .impacts(&[AuthReset, PermanentInformationLoss])
     .requires(&[LossAcknowledged])
     .evidence(&[CLAUDE_DOCS, CODEX_SRC, CRED_NAMES])
-    .versions(Versions::Stable)
+    .lifecycle(&[
+        Lifecycle::new(
+            Command,
+            "/logout removes Claude Code's stored credentials",
+            &[UnitContents],
+            "claude-code-docs",
+        ),
+        Lifecycle::new(
+            Command,
+            "codex logout removes Codex's stored credentials",
+            &[UnitContents],
+            "codex-source",
+        ),
+    ])
     .explain(
         "Login credentials and tokens. Removing them signs the tool out; secrets kept only \
-         there are lost. Logging out through the tool is the supported way to revoke them.",
+         there are lost.",
     ),
     Policy::new(
         "ai.user-instructions",
@@ -100,7 +201,6 @@ pub(super) static POLICIES: &[Policy] = &[
     .impacts(&[PermanentInformationLoss])
     .requires(&[LossAcknowledged])
     .evidence(&[CLAUDE_DOCS, CODEX_SRC])
-    .versions(Versions::Stable)
     .explain("Instructions the user wrote for the agent. Nothing regenerates them."),
     Policy::new(
         "ai.memories",
@@ -110,6 +210,25 @@ pub(super) static POLICIES: &[Policy] = &[
     .impacts(&[PermanentInformationLoss])
     .requires(&[LossAcknowledged])
     .evidence(&[CLAUDE_DOCS, CODEX_SRC])
+    .lifecycle(&[
+        Lifecycle::new(
+            Command,
+            "claude purge <project path> also removes the project's auto memory",
+            &[
+                UnitContents,
+                SharedHistory,
+                SharedConfiguration,
+                ApplicationIndex,
+            ],
+            "claude-code-docs",
+        ),
+        Lifecycle::new(
+            Command,
+            "codex debug clear-memories resets the memory roots and the memory databases",
+            &[UnitContents, ApplicationIndex],
+            "codex-source",
+        ),
+    ])
     .explain(
         "Knowledge the agent accumulated across sessions. Claude Code's retention sweep never \
          deletes it; Codex rebuilds memories only by re-running its memory pipeline over \
@@ -126,13 +245,14 @@ pub(super) static POLICIES: &[Policy] = &[
         ],
         Protected,
     )
+    .unit(UnitModel::Unresolved)
     .impacts(&[PermanentInformationLoss])
     .requires(&[LossAcknowledged])
     .evidence(&[CLAUDE_DOCS, CODEX_SRC])
     .explain(
         "Skills, commands, subagents and prompts the user installed or wrote. Synced or bundled \
          copies inside are not told apart from user-authored ones, so the whole directory is \
-         protected.",
+         protected and its units are not established.",
     ),
     Policy::new(
         "ai.settings",
@@ -169,10 +289,10 @@ pub(super) static POLICIES: &[Policy] = &[
         ],
         Protected,
     )
+    .unit(UnitModel::Unresolved)
     .impacts(&[PermanentInformationLoss])
     .requires(&[LossAcknowledged])
     .evidence(&[MACOS])
-    .versions(Versions::Stable)
     .explain("The user's own documents, messages, backups and synced cloud files."),
     // ---- Retain: authoritative history and state.
     Policy::new(
@@ -180,6 +300,9 @@ pub(super) static POLICIES: &[Policy] = &[
         &["codex.sessions", "codex.archived-sessions"],
         Retain,
     )
+    .capability(Coordinated)
+    .unit(UnitModel::Unresolved)
+    .effects(&[UnitContents, ApplicationIndex])
     .impacts(&[
         SessionHistoryLoss,
         PermanentInformationLoss,
@@ -187,14 +310,16 @@ pub(super) static POLICIES: &[Policy] = &[
     ])
     .requires(&[AppStopped, LossAcknowledged])
     .evidence(&[CODEX_SRC])
-    .versions(CODEX)
-    .mechanism(Mechanism::AppInterface(
-        "archive or delete the thread in Codex",
-    ))
+    .lifecycle(&[Lifecycle::new(
+        ApplicationAction,
+        "archive moves a thread's rollout to archived_sessions; delete removes its rollouts and \
+         then its state-database rows under a per-thread lifecycle lock",
+        &[UnitContents, ApplicationIndex],
+        "codex-source",
+    )])
     .explain(
         "Codex rollouts are the authoritative record of every thread; the state database \
-         indexes them. Codex deletes a thread by removing its rollouts and its database rows \
-         under a lifecycle lock, never by removing the directory.",
+         indexes them, so removing a rollout leaves dangling thread rows.",
     ),
     Policy::new(
         "ai.prompt-history",
@@ -204,34 +329,48 @@ pub(super) static POLICIES: &[Policy] = &[
     .impacts(&[SessionHistoryLoss])
     .requires(&[LossAcknowledged])
     .evidence(&[CLAUDE_DOCS, CODEX_SRC])
+    .lifecycle(&[Lifecycle::new(
+        Setting,
+        "Codex trims history.jsonl to history.max_bytes when configured",
+        &[UnitContents],
+        "codex-source",
+    )])
     .explain(
-        "Prompt history for recall and search. Claude Code keeps it until deleted; Codex \
-             trims it to its configured size.",
+        "Prompt history for recall and search, one file shared by every project. Claude Code \
+         keeps it until deleted; Codex trims it to its configured size.",
     ),
     Policy::new(
         "claude.user-work",
         &["claude.plans", "claude.tasks", "claude.uploads"],
         Retain,
     )
+    .unit(UnitModel::Unresolved)
+    .effects(&[UnitContents, ApplicationIndex])
     .impacts(&[PermanentInformationLoss])
     .requires(&[LossAcknowledged, NoActiveSession])
     .evidence(&[CLAUDE_DOCS])
-    .versions(CLAUDE)
-    .mechanism(Mechanism::Setting("cleanupPeriodDays"))
+    .lifecycle(&[CLEANUP_PERIOD])
     .explain(
-        "Plans, task lists and uploaded files are user work. Claude Code's retention sweep \
-         removes them after cleanupPeriodDays; sweep does not anticipate it.",
+        "Plans, task lists and uploaded files are user work, referenced by sessions. Claude \
+         Code's retention sweep removes them after cleanupPeriodDays; sweep does not \
+         anticipate it.",
     ),
     Policy::new("ai.config-backups", &["claude.backups"], Retain)
+        .unit(UnitModel::Members(Member::RegularFile))
         .impacts(&[RecoveryCheckpointLoss])
         .requires(&[LossAcknowledged])
         .evidence(&[CLAUDE_DOCS, CLAUDE_EXP])
-        .versions(CLAUDE)
-        .mechanism(Mechanism::Automatic(
-            "keeps the five newest copies of .claude.json",
-        ))
+        .lifecycle(&[Lifecycle::new(
+            AutomaticRetention,
+            "Claude Code keeps the five newest copies of .claude.json",
+            &[UnitContents],
+            "claude-code-docs",
+        )])
         .explain("Backups of .claude.json, the only way to recover it after corruption."),
     Policy::new("codex.state-db", &["codex.state-db"], Retain)
+        .capability(Coordinated)
+        .unit(UnitModel::WithCompanions(SQLITE_COMPANIONS))
+        .effects(&[UnitContents, CompanionFiles, ApplicationIndex])
         .impacts(&[
             SessionHistoryLoss,
             PermanentInformationLoss,
@@ -239,11 +378,17 @@ pub(super) static POLICIES: &[Policy] = &[
         ])
         .requires(&[AppStopped, LossAcknowledged])
         .evidence(&[CODEX_SRC])
-        .versions(CODEX)
+        .lifecycle(&[Lifecycle::new(
+            Regenerates,
+            "on corruption at start-up Codex backs up the damaged file and creates an empty one",
+            &[UnitContents, CompanionFiles],
+            "codex-source",
+        )])
         .explain(
             "The state database is partly rebuilt from rollouts but also holds projects, \
              sections, goals and attachments that exist nowhere else. It is a WAL database: \
-             its -wal and -shm files are part of it and are never removed separately.",
+             its -wal and -shm files are part of the same unit and are never removed \
+             separately.",
         ),
     Policy::new(
         "claude-desktop.web-storage",
@@ -265,110 +410,193 @@ pub(super) static POLICIES: &[Policy] = &[
         .impacts(&[UncommittedChangesLoss, PermanentInformationLoss])
         .requires(&[LossAcknowledged])
         .evidence(&[GIT])
-        .versions(Versions::Stable)
         .explain(
             "Repository data: history, unpushed commits, stashes and configuration may exist \
              nowhere else.",
         ),
-    // ---- Tool-managed: the tool has its own mechanism.
-    Policy::new("claude.transcripts", &["claude.sessions"], ToolManaged)
+    Policy::new("claude.transcripts", &["claude.sessions"], Retain)
+        .capability(Coordinated)
+        .unit(UnitModel::Unresolved)
+        .effects(&[
+            UnitContents,
+            ApplicationIndex,
+            SharedHistory,
+            SharedConfiguration,
+        ])
         .impacts(&[
             SessionHistoryLoss,
             RecoveryCheckpointLoss,
             PermanentInformationLoss,
         ])
-        .requires(&[NoActiveSession, LossAcknowledged, IdentityRevalidated])
+        .requires(&[NoActiveSession, LossAcknowledged])
         .evidence(&[CLAUDE_DOCS, CLAUDE_EXP])
-        .versions(CLAUDE)
-        .mechanism(Mechanism::Command("claude purge <project path>"))
+        .lifecycle(&[
+            CLEANUP_PERIOD,
+            Lifecycle::new(
+                Command,
+                "claude purge <project path> removes one project's transcripts together with its \
+                 auto memory, tasks, debug and checkpoint entries, its history lines and its \
+                 .claude.json entry",
+                &[
+                    UnitContents,
+                    SharedHistory,
+                    SharedConfiguration,
+                    ApplicationIndex,
+                ],
+                "claude-code-docs",
+            ),
+        ])
         .explain(
-            "Session transcripts enable resume, continue and rewind. Claude Code removes them \
-             after cleanupPeriodDays (default 30); `claude purge` removes one project's \
-             transcripts together with its history lines and configuration entry. Auto memory \
-             inside is protected separately.",
+            "Session transcripts enable resume, continue and rewind. A project directory also \
+             holds auto memory, which is protected; the unit of one session (its transcript \
+             and its session directory) is not established. The tool's own removal edits \
+             shared history and configuration as well.",
         ),
-    Policy::new("claude.file-history", &["claude.file-history"], ToolManaged)
+    // ---- Conditional: removal depends on additional qualification.
+    Policy::new("claude.file-history", &["claude.file-history"], Conditional)
+        .capability(Coordinated)
+        .unit(UnitModel::Members(Member::Directory))
+        .effects(&[UnitContents, ApplicationIndex])
         .impacts(&[RecoveryCheckpointLoss])
         .requires(&[NoActiveSession, LossAcknowledged, IdentityRevalidated])
         .evidence(&[CLAUDE_DOCS])
-        .versions(CLAUDE)
-        .mechanism(Mechanism::Setting("cleanupPeriodDays"))
+        .lifecycle(&[CLEANUP_PERIOD])
         .explain(
-            "Checkpoint snapshots that /rewind restores (the 100 most recent per session). The \
-             retention sweep removes them with the session.",
+            "Checkpoint snapshots, one directory per session, that /rewind restores (the 100 \
+             most recent per session). The session's transcript refers to them.",
         ),
     Policy::new(
         "claude.legacy",
         &["claude.legacy-todos", "claude.legacy-statsig"],
-        ToolManaged,
+        Conditional,
     )
     .impacts(&[PermanentInformationLoss])
     .requires(&[LossAcknowledged, IdentityRevalidated])
     .evidence(&[CLAUDE_DOCS])
-    .versions(CLAUDE)
-    .mechanism(Mechanism::Automatic(
-        "removed by the retention sweep; not written by current releases",
-    ))
-    .explain("Directories of earlier releases that Claude Code's own sweep removes."),
+    .lifecycle(&[Lifecycle::new(
+        AutomaticRetention,
+        "removed by Claude Code's retention sweep; not written by current releases",
+        &[UnitContents],
+        "claude-code-docs",
+    )])
+    .explain(
+        "Directories of earlier releases that Claude Code's own sweep removes. Their removal \
+         scope is not established.",
+    ),
     Policy::new(
         "ai.shell-snapshots",
         &["claude.shell-snapshots", "codex.shell-snapshots"],
-        ToolManaged,
+        Conditional,
     )
+    .capability(Native)
+    .unit(UnitModel::Members(Member::RegularFile))
     .impacts(&[ApplicationInconsistency])
     .requires(&[NoActiveSession, IdentityRevalidated])
-    .evidence(&[CLAUDE_DOCS, CODEX_SRC])
-    .mechanism(Mechanism::Automatic(
-        "removed on clean exit (Claude Code) or after three days (Codex)",
-    ))
-    .entries()
+    .evidence(&[CLAUDE_DOCS_REMOVAL, CODEX_SRC_REMOVAL])
+    .lifecycle(&[
+        Lifecycle::new(
+            AutomaticRetention,
+            "Claude Code removes a session's snapshot on clean exit; the retention sweep \
+             clears leftovers",
+            &[UnitContents],
+            "claude-code-docs",
+        ),
+        Lifecycle::new(
+            AutomaticRetention,
+            "Codex removes snapshots older than three days",
+            &[UnitContents],
+            "codex-source",
+        ),
+    ])
     .explain(
-        "Snapshots of the user's shell environment applied to commands of a running session. \
-         Both tools remove them themselves; a running session depends on its snapshot.",
+        "Snapshots of the user's shell environment, one file per session, applied to commands \
+         of a running session. Both tools remove the files themselves; a running session \
+         depends on its snapshot.",
     ),
-    Policy::new("codex.logs-db", &["codex.logs-db"], ToolManaged)
+    Policy::new("codex.logs-db", &["codex.logs-db"], Conditional)
+        .unit(UnitModel::WithCompanions(SQLITE_COMPANIONS))
+        .effects(&[UnitContents, CompanionFiles])
         .impacts(&[PermanentInformationLoss, ApplicationInconsistency])
         .requires(&[AppStopped, LossAcknowledged, IdentityRevalidated])
         .evidence(&[CODEX_SRC])
-        .versions(CODEX)
-        .mechanism(Mechanism::Automatic("rows older than ten days are removed"))
+        .lifecycle(&[Lifecycle::new(
+            AutomaticRetention,
+            "rows older than ten days are deleted and the space reclaimed in the background",
+            &[UnitContents],
+            "codex-source",
+        )])
         .explain(
-            "Diagnostic log database with built-in ten-day retention and background \
-             reclamation. A WAL database: its -wal and -shm files belong to it.",
+            "Diagnostic log database with built-in ten-day retention of its rows. A WAL \
+             database: its -wal and -shm files belong to it. What Codex does when the file is \
+             missing was not established.",
         ),
-    Policy::new("claude.plugins", &["claude.plugins"], ToolManaged)
-        .impacts(&[NetworkDownload, ConfigReset, ApplicationInconsistency])
-        .requires(&[AppStopped, IdentityRevalidated])
+    Policy::new("claude.plugins", &["claude.plugins"], Retain)
+        .capability(Coordinated)
+        .effects(&[UnitContents, SharedConfiguration, ApplicationIndex])
+        .impacts(&[
+            NetworkDownload,
+            ConfigReset,
+            ApplicationInconsistency,
+            PermanentInformationLoss,
+        ])
+        .requires(&[AppStopped, LossAcknowledged])
         .evidence(&[CLAUDE_DOCS, CLAUDE_EXP])
-        .versions(CLAUDE)
-        .mechanism(Mechanism::Command("claude plugin"))
+        .lifecycle(&[
+            Lifecycle::new(
+                Command,
+                "claude plugin commands and marketplace removal uninstall plugins",
+                &[UnitContents, SharedConfiguration, ApplicationIndex],
+                "claude-code-docs",
+            ),
+            Lifecycle::new(
+                AutomaticRetention,
+                "the retention sweep empties plugins/.trash",
+                &[UnitContents],
+                "claude-code-docs",
+            ),
+        ])
         .explain(
-            "Installed plugins, marketplaces and the install record, managed by `claude plugin` \
-             commands. Per-plugin data may not be re-creatable.",
+            "Installed plugins, marketplaces and the install record; configuration refers to \
+             them, and per-plugin data may not be re-creatable.",
         ),
-    Policy::new("codex.plugins", &["codex.plugins"], ToolManaged)
+    Policy::new("codex.plugins", &["codex.plugins"], Conditional)
+        .effects(&[UnitContents, Unbounded])
         .impacts(&[NetworkDownload, ApplicationInconsistency])
         .requires(&[AppStopped, IdentityRevalidated])
         .evidence(&[CODEX_SRC])
-        .versions(CODEX)
-        .mechanism(Mechanism::Command("codex plugin uninstall"))
+        .lifecycle(&[Lifecycle::new(
+            Command,
+            "codex plugin uninstall removes a plugin and its local cache",
+            &[UnitContents, Unbounded],
+            "codex-source",
+        )])
         .explain(
-            "Installed plugin cache; `codex plugin uninstall` removes a plugin and its cache.",
+            "Installed plugin cache. What else refers to an installed plugin was not \
+             established.",
         ),
-    Policy::new("node.npm-cache", &["node.npm-cache"], ToolManaged)
+    Policy::new("node.npm-cache", &["node.npm-cache"], Conditional)
+        .effects(&[UnitContents, Unbounded])
         .impacts(&[NetworkDownload, TemporaryPerformanceDegradation])
         .requires(&[AppStopped, IdentityRevalidated])
         .evidence(&[NPM])
-        .versions(Versions::Stable)
-        .mechanism(Mechanism::Command("npm cache verify"))
-        .entries()
-        .explain("The npm content cache; npm verifies and garbage-collects it itself."),
-    // ---- Conditional: removal needs live validation.
+        .lifecycle(&[Lifecycle::new(
+            Command,
+            "npm cache verify garbage-collects and verifies the content cache",
+            &[UnitContents],
+            "npm-docs",
+        )])
+        .explain(
+            "The npm directory: the documented content cache plus other npm data (npx \
+             installs, logs). The cache's boundary inside it is not established.",
+        ),
     Policy::new(
         "ai.worktrees",
         &["claude.project-worktrees", "codex.worktrees"],
         Conditional,
     )
+    .capability(Coordinated)
+    .unit(UnitModel::Members(Member::LinkedWorktree))
+    .effects(&[UnitContents, RepositoryMetadata])
     .impacts(&[
         UncommittedChangesLoss,
         PermanentInformationLoss,
@@ -381,49 +609,102 @@ pub(super) static POLICIES: &[Policy] = &[
         LossAcknowledged,
         IdentityRevalidated,
     ])
-    .evidence(&[CLAUDE_DOCS, CODEX_SRC])
-    .mechanism(Mechanism::Command("git worktree remove"))
-    .entries()
+    .evidence(&[CLAUDE_DOCS, CODEX_SRC, GIT])
     .covers(WORKTREE_CONTENTS)
+    .lifecycle(&[
+        Lifecycle::new(
+            Command,
+            "git worktree remove refuses modified or untracked files but deletes ignored files, \
+             and removes the repository's administrative entry",
+            &[UnitContents, RepositoryMetadata],
+            "git-docs",
+        ),
+        Lifecycle::new(
+            Command,
+            "git worktree prune removes administrative entries of worktrees that no longer exist",
+            &[RepositoryMetadata],
+            "git-docs",
+        ),
+        Lifecycle::new(
+            AutomaticRetention,
+            "the Codex desktop application keeps the newest worktrees and refuses ones with \
+             ignored files",
+            &[UnitContents, RepositoryMetadata],
+            "codex-source",
+        ),
+        Lifecycle::new(
+            AutomaticRetention,
+            "Claude Code removes clean, unnamed worktrees on exit",
+            &[UnitContents, RepositoryMetadata],
+            "claude-code-docs",
+        ),
+    ])
     .explain(
         "Agent worktrees are linked Git worktrees with their own branches. Uncommitted, \
          untracked and ignored files and unpushed commits exist only there, and the source \
-         repository keeps metadata about them. Each tool removes them through Git (Codex \
-         refuses while ignored files are present; Claude Code removes clean ones on exit).",
+         repository keeps metadata about each of them, so removing one is coordinated with \
+         that repository.",
     ),
-    Policy::new(
-        "ai.debug-logs",
-        &["claude.debug", "codex.logs"],
-        Conditional,
-    )
-    .impacts(&[PermanentInformationLoss])
-    .requires(&[NoActiveSession, LossAcknowledged, IdentityRevalidated])
-    .evidence(&[CLAUDE_DOCS, CODEX_SRC])
-    .entries()
-    .explain(
-        "Diagnostic logs: written by running sessions, useful only for troubleshooting. Claude \
-         Code's sweep also removes its debug logs.",
-    ),
+    Policy::new("claude.debug-logs", &["claude.debug"], Conditional)
+        .capability(Native)
+        .unit(UnitModel::Members(Member::RegularFile))
+        .impacts(&[PermanentInformationLoss])
+        .requires(&[NoActiveSession, LossAcknowledged, IdentityRevalidated])
+        .evidence(&[CLAUDE_DOCS_REMOVAL])
+        .lifecycle(&[CLEANUP_PERIOD])
+        .explain(
+            "Diagnostic logs, one file per session, useful only for troubleshooting and \
+             written by running sessions. Claude Code's sweep removes the files itself.",
+        ),
+    Policy::new("codex.logs", &["codex.logs"], Conditional)
+        .impacts(&[PermanentInformationLoss])
+        .requires(&[AppStopped, LossAcknowledged, IdentityRevalidated])
+        .evidence(&[CODEX_SRC])
+        .explain(
+            "The terminal UI's text log, appended to by running processes; no rotation was \
+             found, and what Codex does when it is missing was not established.",
+        ),
     Policy::new(
         "ai.session-runtime",
         &["claude.session-env", "claude.running-sessions", "codex.tmp"],
         Conditional,
     )
+    .capability(Coordinated)
+    .unit(UnitModel::Unresolved)
+    .effects(&[UnitContents, ApplicationIndex])
     .impacts(&[ApplicationInconsistency])
     .requires(&[AppStopped, NoActiveSession, IdentityRevalidated])
     .evidence(&[CLAUDE_DOCS, CODEX_SRC, CODEX_EXP])
-    .entries()
+    .lifecycle(&[
+        Lifecycle::new(
+            AutomaticRetention,
+            "Claude Code removes a session's records on exit",
+            &[UnitContents],
+            "claude-code-docs",
+        ),
+        Lifecycle::new(
+            AutomaticRetention,
+            "a later Codex invocation removes helper directories whose lock is free",
+            &[UnitContents],
+            "codex-source",
+        ),
+    ])
     .explain(
-        "Per-session environment, running-session records and per-process helper files. \
-         Live sessions depend on them; the tools remove them when sessions end.",
+        "Per-session environment, running-session records and per-process helper files, \
+         guarded by locks and read by other live sessions.",
     ),
     Policy::new("claude.paste-cache", &["claude.paste-cache"], Conditional)
+        .capability(Coordinated)
+        .unit(UnitModel::Unresolved)
+        .effects(&[UnitContents, ApplicationIndex])
         .impacts(&[SessionHistoryLoss])
         .requires(&[NoActiveSession, LossAcknowledged, IdentityRevalidated])
         .evidence(&[CLAUDE_DOCS])
-        .versions(CLAUDE)
-        .mechanism(Mechanism::Setting("cleanupPeriodDays"))
-        .explain("Contents of large pastes; recalled prompts lose the pasted text."),
+        .lifecycle(&[CLEANUP_PERIOD])
+        .explain(
+            "Contents of large pastes, referenced by transcripts; recalled prompts lose the \
+             pasted text.",
+        ),
     Policy::new(
         "claude-desktop.web-caches",
         &[
@@ -454,12 +735,19 @@ pub(super) static POLICIES: &[Policy] = &[
     ])
     .evidence(&[ELECTRON])
     .explain("Desktop application logs (diagnostics only, by convention)."),
-    // ---- Regenerable: reproducible under documented conditions.
+    // ---- Regenerable: reproducible under established conditions.
     Policy::new("codex.system-skills", &["codex.system-skills"], Regenerable)
+        .capability(Native)
         .impacts(&[TemporaryPerformanceDegradation])
         .requires(&[AppStopped, IdentityRevalidated])
-        .evidence(&[CODEX_SRC])
-        .versions(CODEX)
+        .evidence(&[CODEX_SRC_REGEN_REMOVAL])
+        .lifecycle(&[Lifecycle::new(
+            Regenerates,
+            "Codex clears skills/.system and reinstalls the skills embedded in its binary at \
+             start-up",
+            &[UnitContents],
+            "codex-source",
+        )])
         .explain(
             "Skills embedded in the Codex binary, reinstalled into skills/.system at startup \
              (the directory is cleared and rewritten by Codex itself).",
@@ -471,21 +759,27 @@ pub(super) static POLICIES: &[Policy] = &[
     )
     .impacts(&[NetworkDownload, TemporaryPerformanceDegradation])
     .requires(&[AppStopped, IdentityRevalidated])
-    .evidence(&[CODEX_SRC])
-    .versions(CODEX)
-    .entries()
+    .evidence(&[CODEX_SRC_REGEN])
+    .lifecycle(&[Lifecycle::new(
+        Regenerates,
+        "connector, plugin-catalog and model-catalog data are fetched again from the service",
+        &[UnitContents],
+        "codex-source",
+    )])
     .explain(
         "Connector, plugin-catalog and model-catalog caches, fetched again from the service \
-         (network and sign-in required).",
+         (network and sign-in required). What else refers to them was not established.",
     ),
     Policy::new("rust.target", &["rust.target"], Regenerable)
+        .capability(Native)
         .impacts(&[ExpensiveRecomputation])
         .requires(&[AppStopped, IdentityRevalidated])
         .evidence(&[CARGO])
-        .versions(Versions::Stable)
-        .mechanism(Mechanism::Command("cargo clean"))
-        .explain(
-            "Cargo build output, rebuilt by the next build; `cargo clean` is the documented way \
-             to remove it.",
-        ),
+        .lifecycle(&[Lifecycle::new(
+            Command,
+            "cargo clean removes the target directory",
+            &[UnitContents],
+            "cargo-book",
+        )])
+        .explain("Cargo build output, rebuilt by the next build."),
 ];

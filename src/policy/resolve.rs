@@ -1,39 +1,71 @@
 //! Policy resolution: from the classification evidence of one entry to an
-//! [`Assessment`] of what removing it would cost and what must be
-//! established first.
+//! [`Assessment`] of what removing it would cost, what one removable unit
+//! is, what removing it touches, whether sweep has an understood approach
+//! of its own, and what must be established first.
 //!
 //! * **On demand.** [`Assessor::new`] folds the policies of the *directly
-//!   labelled* entries only (the sparse classification index), so memory is
-//!   proportional to labelled entries, never to the scan. Every other entry
-//!   is assessed when asked.
+//!   labelled* entries only (the sparse classification index) and the
+//!   attachments of the result's trees, so memory is proportional to
+//!   labelled entries and trees, never to the scan. Every other entry is
+//!   assessed when asked.
 //! * **Pure.** Reads the immutable `ScanResult`, `Classification` and
 //!   `Registry`; no filesystem access, no process, no thread, no mutation.
-//! * **Conservative.** Combination only ever raises restrictiveness: weak,
-//!   ambiguous, contextual, inherited, version-unknown or incomplete
-//!   evidence degrades an affirmative policy, protected content anywhere
-//!   below wins, and nothing in an assessment is a permission
-//!   (docs/policy.md, *Resolution*).
+//! * **Conservative.** Combination only ever raises restrictiveness and
+//!   lowers capability: weak, ambiguous, contextual, inherited,
+//!   version-unknown or incomplete evidence degrades an affirmative
+//!   policy; protected content anywhere below, in this tree or in a nested
+//!   one, wins; a descendant never stands for its enclosing unit; and
+//!   nothing in an assessment is a permission (docs/policy.md,
+//!   *Resolution*).
 
 use super::model::{
-    Disposition, EvidenceStatus, Granularity, Impact, Impacts, Mechanism, Policy, PolicyId,
-    Precondition, Preconditions, Version, Versions,
+    Applicability, Capability, Claim, Disposition, Effect, Effects, EvidenceStatus, Impact,
+    Impacts, Member, Policy, PolicyId, Precondition, Preconditions, Release, UnitModel, Version,
 };
 use super::registry::Registry;
 use crate::classify::index::Direct;
-use crate::classify::model::{Confidence, Layer, Provenance, RuleId, Scope};
+use crate::classify::model::{Confidence, Layer, Provenance, Rule, RuleId, Scope};
 use crate::classify::{Classification, Evidence, Via};
 use crate::platform::Kind as FsKind;
-use crate::storage::{NodeId, ScanResult, State};
+use crate::storage::locate::{self, Anchor, Attachment};
+use crate::storage::{NodeId, ScanIdentity, ScanResult, State};
 use std::cmp::Ordering;
 
 const NO: u32 = u32::MAX;
+const NO_COVER: u16 = u16::MAX;
 const CANCEL_EVERY: usize = 4096;
 
-/// Tool versions known to the caller (from a future version probe). Policy
+/// One identified release of a tool as a caller established it (a future
+/// version probe), pre-release tag included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolRelease {
+    pub version: Version,
+    pub pre: Option<Box<str>>,
+}
+
+impl ToolRelease {
+    pub fn new(version: Version) -> ToolRelease {
+        ToolRelease { version, pre: None }
+    }
+
+    pub fn pre(version: Version, tag: &str) -> ToolRelease {
+        ToolRelease {
+            version,
+            pre: Some(tag.into()),
+        }
+    }
+
+    /// The same release, pre-release identity included.
+    pub fn is(&self, r: &Release) -> bool {
+        self.version == r.version && self.pre.as_deref() == r.pre
+    }
+}
+
+/// Tool releases known to the caller (from a future version probe). Policy
 /// evaluation never determines a version itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolContext {
-    versions: Vec<(&'static str, Version)>,
+    releases: Vec<(&'static str, ToolRelease)>,
 }
 
 impl ToolContext {
@@ -43,19 +75,34 @@ impl ToolContext {
         ToolContext::default()
     }
 
-    pub fn with_version(mut self, tool: &'static str, v: Version) -> ToolContext {
-        self.versions.retain(|(t, _)| *t != tool);
-        self.versions.push((tool, v));
-        self.versions.sort_unstable();
+    /// A final release of `tool`.
+    pub fn with_version(self, tool: &'static str, v: Version) -> ToolContext {
+        self.with_release(tool, ToolRelease::new(v))
+    }
+
+    pub fn with_release(mut self, tool: &'static str, r: ToolRelease) -> ToolContext {
+        self.releases.retain(|(t, _)| *t != tool);
+        self.releases.push((tool, r));
+        self.releases.sort_by_key(|(t, _)| *t);
         self
     }
 
-    pub fn version(&self, tool: &str) -> Option<Version> {
-        self.versions
+    pub fn release(&self, tool: &str) -> Option<&ToolRelease> {
+        self.releases
             .iter()
             .find(|(t, _)| *t == tool)
-            .map(|(_, v)| *v)
+            .map(|(_, r)| r)
     }
+}
+
+/// Whether the evidence for a claim applies to the established release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum VersionState {
+    /// Known, and outside what the evidence applies to.
+    Unqualified,
+    /// Not established (or the evidence states none).
+    Unknown,
+    Qualified,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -73,6 +120,8 @@ pub enum Role {
     Direct,
     /// Through a label inherited from the ancestor `from`.
     Inherited { from: NodeId },
+    /// The entry is a companion file of the unit `of` (a SQLite `-wal`).
+    Companion { of: NodeId },
 }
 
 /// A policy that applied to the assessed entry, and what it contributed
@@ -83,6 +132,75 @@ pub struct Applied {
     pub rule: RuleId,
     pub role: Role,
     pub contribution: Disposition,
+    pub capability: Capability,
+}
+
+/// Why the unit of an entry is not established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Boundary {
+    /// No policy states what a unit is.
+    NoPolicy,
+    /// The policy does not establish unit boundaries.
+    ModelUnresolved { policy: PolicyId },
+    /// The entry lies inside the unit `unit`: it is not removable on its
+    /// own, and selecting it never stands for the unit.
+    WithinUnit { unit: NodeId },
+    /// The entry is (or lies in) something inside the collection
+    /// `collection` that is not one of its members (a symbolic link among
+    /// log files, a bucket directory, a `.git` directory where a linked
+    /// worktree has a `.git` file).
+    NotAMember { collection: NodeId },
+    /// Policies with different unit models apply.
+    ConflictingModels,
+    /// A unit-defining artifact of another tree encloses the entry
+    /// (independently scanned nested root).
+    CrossTree { anchor: NodeId },
+    /// The same location is observed twice with content (a nested tree and
+    /// a non-placeholder entry of another tree).
+    ConflictingRepresentation { other: NodeId },
+    /// A companion file is not a regular file.
+    IrregularCompanion { entry: NodeId },
+    /// The observation needed to establish the unit is incomplete.
+    Incomplete,
+}
+
+/// One independently removable unit, as far as the evidence establishes
+/// it. Selecting a descendant never selects its enclosing unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupUnit {
+    /// A regular file that is one member of a collection.
+    File,
+    /// A directory that is one member of a collection.
+    Subtree,
+    /// The described artifact as a whole.
+    Artifact,
+    /// A file together with its companion files (counted).
+    WithCompanions {
+        companions: u32,
+    },
+    /// A collection whose every entry belongs to one of `members`
+    /// qualified members. Not itself a single unit.
+    Collection {
+        members: u32,
+    },
+    Unresolved(Boundary),
+}
+
+impl CleanupUnit {
+    pub fn is_resolved(self) -> bool {
+        !matches!(self, CleanupUnit::Unresolved(_))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CleanupUnit::File => "file",
+            CleanupUnit::Subtree => "subtree",
+            CleanupUnit::Artifact => "artifact",
+            CleanupUnit::WithCompanions { .. } => "with-companions",
+            CleanupUnit::Collection { .. } => "collection",
+            CleanupUnit::Unresolved(_) => "unresolved",
+        }
+    }
 }
 
 /// Why an assessment is what it is. Every degradation has a reason.
@@ -109,12 +227,13 @@ pub enum Reason {
         rule: RuleId,
         provenance: Provenance,
     },
-    /// The policy's evidence is a convention or unverified.
+    /// The policy's evidence for its disposition is a convention, an
+    /// uncontrolled observation or unverified.
     WeakEvidence { policy: PolicyId },
     /// The tool version is not established.
     UnknownVersion { policy: PolicyId },
-    /// The established tool version is outside the qualified range.
-    VersionOutOfRange { policy: PolicyId },
+    /// The established tool release is not one the evidence applies to.
+    VersionUnqualified { policy: PolicyId },
     /// Policies with different dispositions apply to the entry.
     Conflict { first: PolicyId, second: PolicyId },
     /// A label of this entry is covered by the enclosing policy `by`.
@@ -135,6 +254,17 @@ pub enum Reason {
     /// Storage is shared with other paths (hard links): removing this path
     /// may free less than its allocated size.
     SharedAllocations,
+    /// The entry is a unit of its own but lies inside the unit `unit`:
+    /// removing it changes that unit too.
+    EnclosingUnit { unit: NodeId },
+    /// An independently scanned tree lies logically below the entry; its
+    /// contents are part of this assessment (`tree` is the first in path
+    /// order).
+    NestedTree { tree: NodeId },
+    /// The entry is a companion file of the unit `unit`.
+    CompanionOf { unit: NodeId },
+    /// A location below (or at) the entry is observed twice with content.
+    DuplicateObservation { tree: NodeId },
 }
 
 impl Reason {
@@ -151,7 +281,7 @@ impl Reason {
             Reason::Contextual { rule, .. } => (7, rule.0, 0),
             Reason::WeakEvidence { policy } => (8, policy.0, 0),
             Reason::UnknownVersion { policy } => (9, policy.0, 0),
-            Reason::VersionOutOfRange { policy } => (10, policy.0, 0),
+            Reason::VersionUnqualified { policy } => (10, policy.0, 0),
             Reason::Conflict { first, second } => (11, first.0, second.0),
             Reason::Covered { rule, by } => (12, rule.0, by.0),
             Reason::Incomplete => (13, 0, 0),
@@ -159,25 +289,33 @@ impl Reason {
             Reason::SymbolicLink => (15, 0, 0),
             Reason::MountPoint => (16, 0, 0),
             Reason::SharedAllocations => (17, 0, 0),
+            Reason::EnclosingUnit { .. } => (18, 0, 0),
+            Reason::NestedTree { .. } => (19, 0, 0),
+            Reason::CompanionOf { .. } => (20, 0, 0),
+            Reason::DuplicateObservation { .. } => (21, 0, 0),
         }
     }
 }
 
 /// The policy assessment of one entry. An assessment, not an
-/// authorization: there is no field that permits anything, and every
-/// affirmative disposition carries preconditions that only a future
-/// planner can establish against the live system.
+/// authorization: there is no field that permits anything, nothing names
+/// a tool's command, and every affirmative disposition carries
+/// preconditions that only a future planner can establish against the
+/// live system.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
     pub node: NodeId,
     pub disposition: Disposition,
+    /// Sweep's own approach to removing the unit (never a delegation).
+    pub capability: Capability,
+    pub unit: CleanupUnit,
+    /// What removing the unit touches.
+    pub effects: Effects,
     pub impacts: Impacts,
     pub preconditions: Preconditions,
-    /// The tool's mechanism, when the disposition is affirmative and every
-    /// policy of the entry's own labels names the same one.
-    pub mechanism: Option<Mechanism>,
-    /// Policies of the entry's own (direct or inherited) labels, in rule
-    /// order. Descendants are summarized in [`Reason::Descendants`].
+    /// Policies of the entry's own (direct, inherited or companion)
+    /// labels, in rule order. Descendants are summarized in
+    /// [`Reason::Descendants`].
     pub applied: Vec<Applied>,
     /// Sorted, without duplicates.
     pub reasons: Vec<Reason>,
@@ -189,6 +327,9 @@ struct Facts {
     /// Labelled entries folded in.
     n: u32,
     strictest: Disposition,
+    /// Least supported capability.
+    capability: Capability,
+    effects: Effects,
     impacts: Impacts,
     pre: Preconditions,
     /// Entries at least `unknown`.
@@ -201,6 +342,8 @@ impl Facts {
     const NONE: Facts = Facts {
         n: 0,
         strictest: Disposition::Regenerable,
+        capability: Capability::Native,
+        effects: Effects::EMPTY,
         impacts: Impacts::EMPTY,
         pre: Preconditions::EMPTY,
         restrictive: 0,
@@ -211,9 +354,34 @@ impl Facts {
 /// One qualified label.
 struct Qualified {
     disposition: Disposition,
+    capability: Capability,
+    effects: Effects,
     impacts: Impacts,
     pre: Preconditions,
     policy: Option<(PolicyId, &'static Policy)>,
+}
+
+/// How an entry relates to the nearest unit-defining artifact above it.
+#[derive(Debug, Clone, Copy)]
+enum Enclosure {
+    None,
+    /// The entry is one member of the collection `coll`.
+    Member {
+        coll: NodeId,
+        kind: Member,
+    },
+    /// The entry lies inside the unit `unit`.
+    Within {
+        unit: NodeId,
+    },
+    NotAMember {
+        coll: NodeId,
+    },
+    Unresolved(Boundary),
+    CrossTree {
+        anchor: NodeId,
+        floor: Disposition,
+    },
 }
 
 /// Assesses entries of one scan result against one registry.
@@ -226,8 +394,10 @@ pub struct Assessor<'a> {
     /// Per direct entry (aligned with `cls.directs()`): nearest labelled
     /// ancestor (index) or [`NO`].
     up: Vec<u32>,
-    /// Policy covering the entry's labels, or `u16::MAX`.
+    /// Policy covering the entry's labels, or [`NO_COVER`].
     cover: Vec<u16>,
+    /// The collection whose policy covers the entry (or [`NO`]).
+    cover_at: Vec<u32>,
     /// The entry's own contribution to enclosing assessments.
     contrib: Vec<Facts>,
     /// Fold of every labelled entry below (excluding itself).
@@ -236,12 +406,22 @@ pub struct Assessor<'a> {
     /// entries whose `up` is `k - 1` (`k = 0`: no labelled ancestor).
     kids: Vec<u32>,
     kid_start: Vec<u32>,
+    /// Per tree (aligned with `res.trees()`).
+    attach: Vec<Attachment>,
+    /// Fold of every labelled entry of the tree and of the trees attached
+    /// inside it, transitively.
+    tree_facts: Vec<Facts>,
+    /// The tree's representation in another tree has content of its own.
+    tree_conflict: Vec<bool>,
+    /// Companion suffixes of the registry's policies.
+    suffixes: Vec<&'static str>,
+    git_repository: Option<RuleId>,
 }
 
 impl<'a> Assessor<'a> {
     /// Prepares assessments for `res`. Cost and memory are proportional to
-    /// the entries with a direct label; `cancelled` is checked every 4096 of
-    /// them.
+    /// the entries with a direct label and to the trees; `cancelled` is
+    /// checked every 4096 labelled entries.
     pub fn new(
         res: &'a ScanResult,
         cls: &'a Classification,
@@ -254,6 +434,14 @@ impl<'a> Assessor<'a> {
         }
         let directs = cls.directs();
         let len = directs.len();
+        let mut suffixes: Vec<&'static str> = Vec::new();
+        for p in reg.all() {
+            if let UnitModel::WithCompanions(s) = p.unit {
+                suffixes.extend_from_slice(s);
+            }
+        }
+        suffixes.sort_unstable();
+        suffixes.dedup();
         let mut a = Assessor {
             res,
             cls,
@@ -261,10 +449,16 @@ impl<'a> Assessor<'a> {
             tools,
             up: Vec::with_capacity(len),
             cover: Vec::with_capacity(len),
+            cover_at: Vec::with_capacity(len),
             contrib: Vec::with_capacity(len),
             below: vec![Facts::NONE; len],
             kids: Vec::new(),
             kid_start: Vec::new(),
+            attach: Vec::new(),
+            tree_facts: Vec::new(),
+            tree_conflict: Vec::new(),
+            suffixes,
+            git_repository: crate::classify::rules::by_id("git.repository"),
         };
         // Nearest labelled ancestors. A parent's id is smaller than its
         // children's, and `directs` is sorted by id, so `up[i] < i`.
@@ -272,15 +466,10 @@ impl<'a> Assessor<'a> {
             if i % CANCEL_EVERY == 0 && cancelled() {
                 return Err(AssessError::Cancelled);
             }
-            let mut cur = res.node(NodeId(d.node)).parent();
-            let mut up = NO;
-            while let Some(p) = cur {
-                if let Some(j) = a.index_of(p) {
-                    up = u32::try_from(j).unwrap_or(NO);
-                    break;
-                }
-                cur = res.node(p).parent();
-            }
+            let up = a
+                .labelled_ancestor(NodeId(d.node))
+                .and_then(|j| u32::try_from(j).ok())
+                .unwrap_or(NO);
             a.up.push(up);
         }
         // Coverage and own contributions, ancestors first.
@@ -288,9 +477,10 @@ impl<'a> Assessor<'a> {
             if i % CANCEL_EVERY == 0 && cancelled() {
                 return Err(AssessError::Cancelled);
             }
-            let cover = a.coverer(i, d);
+            let (cover, at) = a.coverer(i, d);
             a.cover.push(cover);
-            let f = if cover != u16::MAX {
+            a.cover_at.push(at);
+            let f = if cover != NO_COVER {
                 Facts::NONE
             } else {
                 a.own_facts(d)
@@ -326,15 +516,28 @@ impl<'a> Assessor<'a> {
         }
         a.kids = kids;
         a.kid_start = start;
+        a.prepare_trees(cancelled)?;
         Ok(a)
     }
 
-    /// Bytes held by the prepared state (proportional to labelled entries).
+    /// The scan result this assessor (and everything it returns) is bound
+    /// to.
+    pub fn scan(&self) -> &ScanIdentity {
+        self.res.identity()
+    }
+
+    /// Bytes held by the prepared state (proportional to labelled entries
+    /// and trees).
     pub fn memory_usage(&self) -> usize {
         self.up.capacity() * 4
             + self.cover.capacity() * 2
-            + (self.contrib.capacity() + self.below.capacity()) * std::mem::size_of::<Facts>()
+            + self.cover_at.capacity() * 4
+            + (self.contrib.capacity() + self.below.capacity() + self.tree_facts.capacity())
+                * std::mem::size_of::<Facts>()
             + (self.kids.capacity() + self.kid_start.capacity()) * 4
+            + self.attach.capacity() * std::mem::size_of::<Attachment>()
+            + self.tree_conflict.capacity()
+            + self.suffixes.capacity() * std::mem::size_of::<&str>()
     }
 
     /// Assesses `node`. Reads only the in-memory result, index and
@@ -343,37 +546,105 @@ impl<'a> Assessor<'a> {
         let res = self.res;
         let n = res.node(node);
         let eff = self.cls.effective(res, node);
+        let me = self.index_of(node);
         let mut reasons = Vec::new();
         let mut applied: Vec<Applied> = Vec::new();
         let mut disposition = Disposition::Regenerable;
+        let mut capability = Capability::Native;
+        let mut effects = Effects::EMPTY;
         let mut impacts = Impacts::EMPTY;
         let mut pre = Preconditions::EMPTY;
-        let me = self.index_of(node);
 
         let labels: Vec<&Evidence> = eff.primary.iter().chain(eff.also.iter()).collect();
-        if labels.is_empty() {
-            disposition = Disposition::Unknown;
-            reasons.push(Reason::Unclassified);
-        }
-        // Labels of this entry covered by an enclosing policy are stated by
-        // that policy (which reaches the entry as an inherited label).
+        // Labels of this entry covered by an enclosing collection are
+        // stated by that collection's policy (which reaches the entry as an
+        // inherited label).
         let cover = me
             .map(|i| self.cover[i])
-            .filter(|c| *c != u16::MAX)
+            .filter(|c| *c != NO_COVER)
             .map(PolicyId);
         let covered = |e: &Evidence| {
             cover.is_some_and(|c| e.is_direct() && self.reg.get(c).covers.contains(&e.rule().id))
         };
-        // An inherited structural label (inside a project, a tool home)
-        // says where the entry is, not what it is: it carries no
-        // consequences when another label describes the entry.
-        let structural = |e: &Evidence| !e.is_direct() && e.rule().kind.is_structural();
+        let companion = if labels
+            .iter()
+            .any(|e| e.is_direct() && !covered(e) && self.bound(e.rule))
+        {
+            None
+        } else {
+            self.companion_of(node)
+        };
+        // An inherited structural label without a policy (inside a
+        // project, a tool home) says where the entry is, not what it is: it
+        // carries no consequences when something else describes the entry.
+        // A structural label bound to a policy is never skipped.
+        let structural =
+            |e: &Evidence| !e.is_direct() && e.rule().kind.is_structural() && !self.bound(e.rule);
         let substantive = |e: &Evidence| !covered(e) && !structural(e);
-        let skip_covered = labels.iter().any(|e| substantive(e));
-        let mut mech: Option<Option<Mechanism>> = None;
-        let mut mech_agree = true;
+        let skip = labels.iter().any(|e| substantive(e)) || companion.is_some();
+        if labels.is_empty() && companion.is_none() {
+            disposition = Disposition::Unknown;
+            reasons.push(Reason::Unclassified);
+        }
+
+        // The unit: the entry's own, or its place in an enclosing one.
+        let own = self.own_unit(
+            node,
+            labels
+                .iter()
+                .copied()
+                .filter(|e| e.is_direct() && !covered(e)),
+        );
+        let enclosure = self.enclosure(node);
+        let mut member_of = None;
+        let unit = match (own, companion) {
+            (Some(u), _) => {
+                let outer = match enclosure {
+                    Enclosure::None | Enclosure::Member { .. } => None,
+                    Enclosure::Within { unit } => Some(unit),
+                    Enclosure::NotAMember { coll } => Some(coll),
+                    Enclosure::Unresolved(_) => self.nearest_unit_ancestor(node),
+                    Enclosure::CrossTree { anchor, .. } => Some(anchor),
+                };
+                if let Some(unit) = outer {
+                    capability = capability.at_least(Capability::Coordinated);
+                    reasons.push(Reason::EnclosingUnit { unit });
+                }
+                u
+            }
+            (None, Some((db, _))) => {
+                reasons.push(Reason::CompanionOf { unit: db });
+                CleanupUnit::Unresolved(Boundary::WithinUnit { unit: db })
+            }
+            (None, None) => match enclosure {
+                Enclosure::None => CleanupUnit::Unresolved(Boundary::NoPolicy),
+                Enclosure::Member { coll, kind } => {
+                    member_of = Some(coll);
+                    match kind {
+                        Member::RegularFile => CleanupUnit::File,
+                        Member::Directory | Member::LinkedWorktree => CleanupUnit::Subtree,
+                    }
+                }
+                Enclosure::Within { unit } => {
+                    CleanupUnit::Unresolved(Boundary::WithinUnit { unit })
+                }
+                Enclosure::NotAMember { coll } => {
+                    CleanupUnit::Unresolved(Boundary::NotAMember { collection: coll })
+                }
+                Enclosure::Unresolved(b) => CleanupUnit::Unresolved(b),
+                Enclosure::CrossTree { anchor, .. } => {
+                    CleanupUnit::Unresolved(Boundary::CrossTree { anchor })
+                }
+            },
+        };
+        if let Enclosure::CrossTree { floor, .. } = enclosure {
+            // The enclosing artifact's consequences reach across the tree
+            // boundary: never weaker than if the trees were one.
+            disposition = disposition.at_least(floor.at_least(Disposition::Conditional));
+        }
+
         for e in labels {
-            if skip_covered && !substantive(e) {
+            if skip && !substantive(e) {
                 if let Some(by) = cover.filter(|_| covered(e)) {
                     reasons.push(Reason::Covered { rule: e.rule, by });
                 }
@@ -383,22 +654,53 @@ impl<'a> Assessor<'a> {
                 Via::Direct => None,
                 Via::Inherited { from, .. } => Some(from),
             };
-            let q = self.qualify(e.rule, e.confidence, e.provenance, from, Some(&mut reasons));
-            disposition = disposition.at_least(q.disposition);
-            impacts = impacts.union(q.impacts);
-            pre = pre.union(q.pre);
-            if let Some((pid, p)) = q.policy {
+            let member = from.is_some() && from == member_of;
+            let q = self.qualify(
+                e.rule,
+                e.confidence,
+                e.provenance,
+                from,
+                member,
+                Some(&mut reasons),
+            );
+            self.fold(
+                &q,
+                &mut disposition,
+                &mut capability,
+                &mut effects,
+                &mut impacts,
+                &mut pre,
+            );
+            if let Some((pid, _)) = q.policy {
                 applied.push(Applied {
                     policy: pid,
                     rule: e.rule,
                     role: from.map_or(Role::Direct, |from| Role::Inherited { from }),
                     contribution: q.disposition,
+                    capability: q.capability,
                 });
-                match mech {
-                    None => mech = Some(p.mechanism),
-                    Some(m) if m != p.mechanism => mech_agree = false,
-                    Some(_) => {}
-                }
+            }
+        }
+        if let Some((db, l)) = companion {
+            // A companion belongs to its database: it has the database's
+            // consequences, and is never removable on its own.
+            let q = self.qualify(l.0, l.1, l.2, None, false, Some(&mut reasons));
+            self.fold(
+                &q,
+                &mut disposition,
+                &mut capability,
+                &mut effects,
+                &mut impacts,
+                &mut pre,
+            );
+            if let Some((pid, _)) = q.policy {
+                applied.push(Applied {
+                    policy: pid,
+                    rule: l.0,
+                    role: Role::Companion { of: db },
+                    contribution: q.disposition,
+                    capability: q.capability,
+                });
             }
         }
         applied.sort_by_key(|a| (a.rule, a.policy));
@@ -421,14 +723,69 @@ impl<'a> Assessor<'a> {
             }
         }
 
-        // Labelled entries below.
-        let f = match me {
+        // Labelled entries below, in this tree and in nested trees.
+        let mut f = match me {
             Some(i) => self.below[i],
             None => self.below_unlabelled(node),
+        };
+        let mut nested = NO;
+        let mut duplicate = NO;
+        for (k, at) in self.attach.iter().enumerate() {
+            let rep_here = at
+                .representation
+                .is_some_and(|r| r == node || self.is_below(r, node));
+            let anchored = match at.anchor {
+                Anchor::At(x) | Anchor::Below(x) => x == node || self.is_below(x, node),
+                Anchor::Detached => false,
+            };
+            if anchored || rep_here {
+                f = self.merge(f, self.tree_facts[k]);
+                nested = self.path_min(nested, at.tree.0);
+            }
+            if self.tree_conflict[k] && (rep_here || at.tree == node) {
+                duplicate = self.path_min(duplicate, at.tree.0);
+            }
+        }
+        if nested != NO {
+            reasons.push(Reason::NestedTree {
+                tree: NodeId(nested),
+            });
+        }
+        if duplicate != NO {
+            capability = Capability::Unsupported;
+            reasons.push(Reason::DuplicateObservation {
+                tree: NodeId(duplicate),
+            });
+        }
+        let unit = match unit {
+            CleanupUnit::Unresolved(_) => unit,
+            _ if duplicate != NO
+                && self.attach.iter().any(|a| {
+                    a.representation == Some(node) || (a.tree == node && a.representation.is_some())
+                }) =>
+            {
+                let other = self
+                    .attach
+                    .iter()
+                    .find_map(|a| {
+                        if a.representation == Some(node) {
+                            Some(a.tree)
+                        } else if a.tree == node {
+                            a.representation
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(node);
+                CleanupUnit::Unresolved(Boundary::ConflictingRepresentation { other })
+            }
+            u => u,
         };
         if f.n > 0 {
             impacts = impacts.union(f.impacts);
             pre = pre.union(f.pre);
+            effects = effects.union(f.effects);
+            capability = capability.at_least(f.capability);
             if !f.strictest.is_affirmative() {
                 disposition = disposition.at_least(f.strictest);
                 reasons.push(Reason::Descendants {
@@ -440,15 +797,18 @@ impl<'a> Assessor<'a> {
         }
 
         // What the scan observed about the entry itself.
+        let mut observed = true;
         if !n.has_meta() {
             disposition = disposition.at_least(Disposition::Unknown);
             reasons.push(Reason::NoMetadata);
+            observed = false;
         }
         let st = n.stats();
         if n.state().skipped() {
             disposition = disposition.at_least(Disposition::Unknown);
             reasons.push(Reason::NotExamined { state: n.state() });
-        } else if !st.complete() || st.skipped > 0 {
+            observed = false;
+        } else if !st.complete() || st.skipped > 0 || n.state().incomplete() {
             // Unobserved parts may hold anything, protected content
             // included.
             disposition = disposition.at_least(Disposition::Conditional);
@@ -456,6 +816,7 @@ impl<'a> Assessor<'a> {
                 .with(Precondition::ObservationComplete)
                 .with(Precondition::NoProtectedDescendants);
             reasons.push(Reason::Incomplete);
+            observed = false;
         }
         if n.kind() == FsKind::Symlink {
             reasons.push(Reason::SymbolicLink);
@@ -464,6 +825,7 @@ impl<'a> Assessor<'a> {
             disposition = disposition.at_least(Disposition::Conditional);
             pre = pre.with(Precondition::ObservationComplete);
             reasons.push(Reason::MountPoint);
+            observed = false;
         }
         let shared = if n.kind() == FsKind::Dir {
             st.unique < st.allocated
@@ -484,21 +846,363 @@ impl<'a> Assessor<'a> {
         if disposition == Disposition::Unknown {
             impacts = impacts.with(Impact::UnknownConsequences);
         }
-        let mechanism = match mech {
-            Some(m) if mech_agree && disposition.is_affirmative() => m,
-            _ => None,
-        };
+        if !unit.is_resolved() {
+            effects = effects.with(Effect::Unbounded);
+        }
+        if effects.is_empty() {
+            effects = effects.with(Effect::UnitContents);
+        }
+        // Capability: sweep's own approach exists only for a resolved unit
+        // of an affirmative, fully observed artifact whose effects stay
+        // inside the unit.
+        if !effects.is_local() || disposition == Disposition::Retain {
+            capability = capability.at_least(Capability::Coordinated);
+        }
+        if applied.is_empty()
+            || !unit.is_resolved()
+            || !observed
+            || matches!(disposition, Disposition::Protected | Disposition::Unknown)
+        {
+            capability = Capability::Unsupported;
+        }
         reasons.sort_by_key(Reason::key);
         reasons.dedup_by_key(|r| r.key());
         Assessment {
             node,
             disposition,
+            capability,
+            unit,
+            effects,
             impacts,
             preconditions: pre,
-            mechanism,
             applied,
             reasons,
         }
+    }
+
+    fn fold(
+        &self,
+        q: &Qualified,
+        disposition: &mut Disposition,
+        capability: &mut Capability,
+        effects: &mut Effects,
+        impacts: &mut Impacts,
+        pre: &mut Preconditions,
+    ) {
+        *disposition = disposition.at_least(q.disposition);
+        *capability = capability.at_least(q.capability);
+        *effects = effects.union(q.effects);
+        *impacts = impacts.union(q.impacts);
+        *pre = pre.union(q.pre);
+    }
+
+    // ---- units
+
+    fn bound(&self, r: RuleId) -> bool {
+        self.reg.policy_for(r).is_some()
+    }
+
+    /// The unit the entry's own (direct, uncovered, bound) labels define.
+    fn own_unit<'e>(
+        &self,
+        node: NodeId,
+        labels: impl Iterator<Item = &'e Evidence>,
+    ) -> Option<CleanupUnit> {
+        let mut model: Option<(PolicyId, UnitModel)> = None;
+        for e in labels {
+            let Some((pid, p)) = self.reg.policy_for(e.rule) else {
+                continue;
+            };
+            match model {
+                None => model = Some((pid, p.unit)),
+                Some((_, m)) if m != p.unit => {
+                    return Some(CleanupUnit::Unresolved(Boundary::ConflictingModels));
+                }
+                Some(_) => {}
+            }
+        }
+        let (pid, model) = model?;
+        Some(match model {
+            UnitModel::Whole => CleanupUnit::Artifact,
+            UnitModel::Unresolved => {
+                CleanupUnit::Unresolved(Boundary::ModelUnresolved { policy: pid })
+            }
+            UnitModel::Members(m) => self.collection(node, m),
+            UnitModel::WithCompanions(sfx) => self.with_companions(node, sfx),
+        })
+    }
+
+    /// Fully observed, with every entry inside one qualified member.
+    fn collection(&self, node: NodeId, m: Member) -> CleanupUnit {
+        if !self.complete(node) {
+            return CleanupUnit::Unresolved(Boundary::Incomplete);
+        }
+        let n = self.res.node(node);
+        let mut members = 0u32;
+        for c in n.children() {
+            let ok = match m {
+                Member::RegularFile | Member::Directory => self.is_member_kind(c, m),
+                Member::LinkedWorktree => match self.worktrees_in(c) {
+                    Some(k) => {
+                        members = members.saturating_add(k);
+                        continue;
+                    }
+                    None => false,
+                },
+            };
+            if !ok {
+                return CleanupUnit::Unresolved(Boundary::NotAMember { collection: node });
+            }
+            members = members.saturating_add(1);
+        }
+        CleanupUnit::Collection { members }
+    }
+
+    /// Linked worktrees covering every entry of `d` (a worktree, or a
+    /// directory of directories that are), or `None`.
+    fn worktrees_in(&self, d: NodeId) -> Option<u32> {
+        if self.is_worktree(d) {
+            return Some(1);
+        }
+        let n = self.res.node(d);
+        if n.kind() != FsKind::Dir || !n.has_meta() || n.child_count() == 0 {
+            return None;
+        }
+        let mut k = 0u32;
+        for c in n.children() {
+            k = k.saturating_add(self.worktrees_in(c)?);
+        }
+        Some(k)
+    }
+
+    fn with_companions(&self, node: NodeId, sfx: &[&str]) -> CleanupUnit {
+        let res = self.res;
+        let Some(parent) = res.node(node).parent() else {
+            return CleanupUnit::Unresolved(Boundary::Incomplete);
+        };
+        let p = res.node(parent);
+        if p.state() != State::Scanned || !p.has_meta() {
+            return CleanupUnit::Unresolved(Boundary::Incomplete);
+        }
+        let name = res.node(node).name_bytes();
+        let mut companions = 0u32;
+        let mut buf = Vec::with_capacity(name.len() + 8);
+        for s in sfx {
+            buf.clear();
+            buf.extend_from_slice(name);
+            buf.extend_from_slice(s.as_bytes());
+            if let Some(c) = p.child(&buf) {
+                let cn = res.node(c);
+                if cn.kind() != FsKind::File || !cn.has_meta() {
+                    return CleanupUnit::Unresolved(Boundary::IrregularCompanion { entry: c });
+                }
+                companions += 1;
+            }
+        }
+        CleanupUnit::WithCompanions { companions }
+    }
+
+    /// The database whose companion file `node` is, with the database's
+    /// label (rule, confidence, provenance).
+    fn companion_of(&self, node: NodeId) -> Option<(NodeId, (RuleId, Confidence, Provenance))> {
+        let res = self.res;
+        let name = res.node(node).name_bytes();
+        let parent = res.node(node).parent()?;
+        for s in &self.suffixes {
+            let Some(stem) = name.strip_suffix(s.as_bytes()) else {
+                continue;
+            };
+            if stem.is_empty() {
+                continue;
+            }
+            let Some(db) = res.node(parent).child(stem) else {
+                continue;
+            };
+            let Some(i) = self.index_of(db) else { continue };
+            if self.cover[i] != NO_COVER {
+                continue;
+            }
+            for l in self.direct_labels(&self.cls.directs()[i]) {
+                let Some(r) = l.rule_id() else { continue };
+                if let Some((_, p)) = self.reg.policy_for(r)
+                    && let UnitModel::WithCompanions(sfx) = p.unit
+                    && sfx.contains(s)
+                {
+                    return Some((db, (r, l.confidence, l.provenance)));
+                }
+            }
+        }
+        None
+    }
+
+    /// The unit-defining policies of a direct entry: bound, subtree-scoped,
+    /// uncovered labels. `None` when there is none.
+    fn unit_defining(&self, i: usize) -> Option<Result<(PolicyId, &'static Policy), ()>> {
+        if self.cover[i] != NO_COVER {
+            return None;
+        }
+        let mut found: Option<(PolicyId, &'static Policy)> = None;
+        for l in self.direct_labels(&self.cls.directs()[i]) {
+            let Some(r) = l.rule_id() else { continue };
+            if r.rule().scope != Scope::Subtree {
+                continue;
+            }
+            let Some((pid, p)) = self.reg.policy_for(r) else {
+                continue;
+            };
+            match found {
+                None => found = Some((pid, p)),
+                Some((_, q)) if q.unit != p.unit => return Some(Err(())),
+                Some(_) => {}
+            }
+        }
+        found.map(Ok)
+    }
+
+    /// The nearest unit-defining ancestor of `node` in its tree.
+    fn nearest_unit_ancestor(&self, node: NodeId) -> Option<NodeId> {
+        let mut cur = self.res.node(node).parent();
+        while let Some(a) = cur {
+            if self
+                .index_of(a)
+                .and_then(|i| self.unit_defining(i))
+                .is_some()
+            {
+                return Some(a);
+            }
+            cur = self.res.node(a).parent();
+        }
+        None
+    }
+
+    /// How `node` relates to the nearest unit-defining artifact above it,
+    /// across tree attachments.
+    fn enclosure(&self, node: NodeId) -> Enclosure {
+        let res = self.res;
+        // In the entry's own tree.
+        let mut cur = res.node(node).parent();
+        while let Some(a) = cur {
+            if let Some(i) = self.index_of(a)
+                && let Some(def) = self.unit_defining(i)
+            {
+                let Ok((pid, p)) = def else {
+                    return Enclosure::Unresolved(Boundary::ConflictingModels);
+                };
+                return match p.unit {
+                    UnitModel::Whole | UnitModel::WithCompanions(_) => {
+                        Enclosure::Within { unit: a }
+                    }
+                    UnitModel::Unresolved => {
+                        Enclosure::Unresolved(Boundary::ModelUnresolved { policy: pid })
+                    }
+                    UnitModel::Members(m) => match self.member_for(a, m, node) {
+                        Some(x) if x == node => Enclosure::Member { coll: a, kind: m },
+                        Some(x) => Enclosure::Within { unit: x },
+                        None => Enclosure::NotAMember { coll: a },
+                    },
+                };
+            }
+            cur = res.node(a).parent();
+        }
+        // Across attachments: the logical ancestors in other trees.
+        let mut tree = locate::tree_of(res, node);
+        for _ in 0..self.attach.len() {
+            let Some(k) = self.tree_index(tree) else {
+                break;
+            };
+            let start = match self.attach[k].anchor {
+                Anchor::At(x) | Anchor::Below(x) => x,
+                Anchor::Detached => break,
+            };
+            let mut cur = Some(start);
+            while let Some(a) = cur {
+                if let Some(i) = self.index_of(a)
+                    && let Some(def) = self.unit_defining(i)
+                {
+                    let floor = match def {
+                        Ok((_, p)) if p.disposition.is_restrictive() => p.disposition,
+                        Ok(_) => Disposition::Conditional,
+                        Err(()) => Disposition::Unknown,
+                    };
+                    return Enclosure::CrossTree { anchor: a, floor };
+                }
+                cur = res.node(a).parent();
+            }
+            tree = locate::tree_of(res, start);
+        }
+        Enclosure::None
+    }
+
+    /// The member of collection `coll` (with members `m`) that is `x` or
+    /// contains it, if any.
+    fn member_for(&self, coll: NodeId, m: Member, x: NodeId) -> Option<NodeId> {
+        let res = self.res;
+        match m {
+            Member::RegularFile | Member::Directory => {
+                let mut c = x;
+                loop {
+                    let p = res.node(c).parent()?;
+                    if p == coll {
+                        break;
+                    }
+                    c = p;
+                }
+                self.is_member_kind(c, m).then_some(c)
+            }
+            Member::LinkedWorktree => {
+                // The outermost linked worktree between `x` and `coll`.
+                let mut best = None;
+                let mut c = x;
+                while c != coll {
+                    if self.is_worktree(c) {
+                        best = Some(c);
+                    }
+                    c = res.node(c).parent()?;
+                }
+                best
+            }
+        }
+    }
+
+    fn is_member_kind(&self, c: NodeId, m: Member) -> bool {
+        let n = self.res.node(c);
+        n.has_meta()
+            && match m {
+                Member::RegularFile => n.kind() == FsKind::File,
+                Member::Directory => n.kind() == FsKind::Dir,
+                Member::LinkedWorktree => self.is_worktree(c),
+            }
+    }
+
+    /// A directory whose `.git` is a regular file carrying an observed,
+    /// unambiguous `git.repository` label (a linked worktree's gitfile).
+    fn is_worktree(&self, d: NodeId) -> bool {
+        let res = self.res;
+        let n = res.node(d);
+        if n.kind() != FsKind::Dir || !n.has_meta() {
+            return false;
+        }
+        let Some(g) = n.child(b".git") else {
+            return false;
+        };
+        let gn = res.node(g);
+        if gn.kind() != FsKind::File || !gn.has_meta() {
+            return false;
+        }
+        let (Some(rid), Some(i)) = (self.git_repository, self.index_of(g)) else {
+            return false;
+        };
+        self.direct_labels(&self.cls.directs()[i]).any(|l| {
+            l.rule_id() == Some(rid)
+                && l.confidence != Confidence::Ambiguous
+                && l.provenance == Provenance::Observed
+        })
+    }
+
+    fn complete(&self, node: NodeId) -> bool {
+        let n = self.res.node(node);
+        let st = n.stats();
+        n.state() == State::Scanned && n.has_meta() && st.complete() && st.skipped == 0
     }
 
     // ---- preparation helpers
@@ -508,6 +1212,22 @@ impl<'a> Assessor<'a> {
             .directs()
             .binary_search_by_key(&node.0, |d| d.node)
             .ok()
+    }
+
+    fn labelled_ancestor(&self, node: NodeId) -> Option<usize> {
+        let mut cur = self.res.node(node).parent();
+        while let Some(p) = cur {
+            if let Some(j) = self.index_of(p) {
+                return Some(j);
+            }
+            cur = self.res.node(p).parent();
+        }
+        None
+    }
+
+    fn tree_index(&self, root: NodeId) -> Option<usize> {
+        // Few trees: a scan is cheaper than an index.
+        self.attach.iter().position(|a| a.tree == root)
     }
 
     /// Every label stored on a direct entry, both layers and alternatives.
@@ -524,35 +1244,69 @@ impl<'a> Assessor<'a> {
             })
     }
 
-    /// The policy covering every label of direct entry `i`, or `u16::MAX`.
-    fn coverer(&self, i: usize, d: &'a Direct) -> u16 {
+    /// The policy covering every label of direct entry `i` and the
+    /// collection it covers from, or ([`NO_COVER`], [`NO`]). Coverage is
+    /// hardened: the coverer is an observed, unambiguous collection label;
+    /// every covered label is observed and unambiguous; the entry lies in a
+    /// qualified member of the collection; and a restrictive covered label
+    /// is accepted only as the member's own gitfile.
+    fn coverer(&self, i: usize, d: &'a Direct) -> (u16, u32) {
+        const NONE: (u16, u32) = (NO_COVER, NO);
         let u = self.up[i];
         if u == NO {
-            return u16::MAX;
+            return NONE;
         }
         let u = u as usize;
-        let covers_all = |p: &Policy| {
-            self.direct_labels(d)
-                .all(|l| l.rule_id().is_some_and(|r| p.covers.contains(&r.rule().id)))
+        let node = NodeId(d.node);
+        let covers_all = |p: &Policy, member: NodeId| {
+            let gitfile = self.res.node(node).parent() == Some(member)
+                && self.res.node(node).name_bytes() == b".git"
+                && self.res.node(node).kind() == FsKind::File;
+            self.direct_labels(d).all(|l| {
+                let Some(r) = l.rule_id() else { return false };
+                let restrictive = self
+                    .reg
+                    .policy_for(r)
+                    .is_some_and(|(_, q)| q.disposition.at_least(p.disposition) != p.disposition);
+                p.covers.contains(&r.rule().id)
+                    && l.confidence != Confidence::Ambiguous
+                    && l.provenance == Provenance::Observed
+                    && (!restrictive || gitfile)
+            })
+        };
+        let qualified = |p: &Policy, coll: NodeId| match p.unit {
+            UnitModel::Members(m) => self.member_for(coll, m, node),
+            _ => None,
         };
         let parent = &self.cls.directs()[u];
-        for l in self.direct_labels(parent) {
-            let Some(r) = l.rule_id() else { continue };
-            if r.rule().scope != Scope::Subtree {
-                continue;
+        if self.cover[u] == NO_COVER {
+            for l in self.direct_labels(parent) {
+                let Some(r) = l.rule_id() else { continue };
+                if r.rule().scope != Scope::Subtree
+                    || l.confidence == Confidence::Ambiguous
+                    || l.provenance != Provenance::Observed
+                {
+                    continue;
+                }
+                if let Some((pid, p)) = self.reg.policy_for(r)
+                    && !p.covers.is_empty()
+                    && let Some(member) = qualified(p, NodeId(parent.node))
+                    && covers_all(p, member)
+                {
+                    return (pid.0, parent.node);
+                }
             }
-            if let Some((pid, p)) = self.reg.policy_for(r)
-                && !p.covers.is_empty()
-                && covers_all(p)
-            {
-                return pid.0;
-            }
+            return NONE;
         }
         let inherited = self.cover[u];
-        if inherited != u16::MAX && covers_all(self.reg.get(PolicyId(inherited))) {
-            return inherited;
+        let at = self.cover_at[u];
+        let p = self.reg.get(PolicyId(inherited));
+        if let Some(member) = qualified(p, NodeId(at))
+            && covers_all(p, member)
+        {
+            return (inherited, at);
         }
-        u16::MAX
+        NONE
     }
 
     /// What a direct entry's own labels contribute to an enclosing
@@ -564,8 +1318,10 @@ impl<'a> Assessor<'a> {
         };
         for l in self.direct_labels(d) {
             let Some(r) = l.rule_id() else { continue };
-            let q = self.qualify(r, l.confidence, l.provenance, None, None);
+            let q = self.qualify(r, l.confidence, l.provenance, None, false, None);
             f.strictest = f.strictest.at_least(q.disposition);
+            f.capability = f.capability.at_least(q.capability);
+            f.effects = f.effects.union(q.effects);
             f.impacts = f.impacts.union(q.impacts);
             f.pre = f.pre.union(q.pre);
         }
@@ -596,6 +1352,8 @@ impl<'a> Assessor<'a> {
         Facts {
             n: a.n.saturating_add(b.n),
             strictest: a.strictest.at_least(b.strictest),
+            capability: a.capability.at_least(b.capability),
+            effects: a.effects.union(b.effects),
             impacts: a.impacts.union(b.impacts),
             pre: a.pre.union(b.pre),
             restrictive: a.restrictive.saturating_add(b.restrictive),
@@ -603,20 +1361,68 @@ impl<'a> Assessor<'a> {
         }
     }
 
+    /// Fold over the labelled entries at or below `node` in its tree.
+    fn subtree_facts(&self, node: NodeId) -> Facts {
+        match self.index_of(node) {
+            Some(i) => self.merge(self.contrib[i], self.below[i]),
+            None => self.below_unlabelled(node),
+        }
+    }
+
+    /// Attachments and per-tree folds, nested trees included transitively
+    /// (a tree is attached once, so nothing is counted twice).
+    fn prepare_trees(&mut self, cancelled: &dyn Fn() -> bool) -> Result<(), AssessError> {
+        let res = self.res;
+        self.attach = locate::attachments(res);
+        let t = self.attach.len();
+        let mut own = Vec::with_capacity(t);
+        let mut conflict = Vec::with_capacity(t);
+        for a in &self.attach {
+            if cancelled() {
+                return Err(AssessError::Cancelled);
+            }
+            own.push(self.subtree_facts(a.tree));
+            conflict.push(a.representation.is_some_and(|r| {
+                let n = res.node(r);
+                !n.state().skipped() && n.child_count() > 0
+            }));
+        }
+        // Children of each tree in the attachment forest.
+        let mut parent = vec![usize::MAX; t];
+        for (k, a) in self.attach.iter().enumerate() {
+            if let Anchor::At(x) | Anchor::Below(x) = a.anchor
+                && let Some(j) = self.tree_index(locate::tree_of(res, x))
+                && j != k
+            {
+                parent[k] = j;
+            }
+        }
+        // Each tree's fold reaches every ancestor tree once (bounded: an
+        // attachment cycle, which aliases could in principle produce, adds
+        // nothing a second time that changes the fold's dispositions).
+        let mut total = own.clone();
+        for k in 0..t {
+            let mut seen = 0usize;
+            let mut j = parent[k];
+            while j != usize::MAX && j != k && seen < t {
+                total[j] = self.merge(total[j], own[k]);
+                j = parent[j];
+                seen += 1;
+            }
+        }
+        self.tree_facts = total;
+        self.tree_conflict = conflict;
+        Ok(())
+    }
+
     /// Fold over the labelled entries below an entry without a direct
     /// label: the forest children of its nearest labelled ancestor that lie
     /// below it.
     fn below_unlabelled(&self, node: NodeId) -> Facts {
-        let res = self.res;
-        let mut cur = res.node(node).parent();
-        let mut anc = NO;
-        while let Some(p) = cur {
-            if let Some(j) = self.index_of(p) {
-                anc = u32::try_from(j).unwrap_or(NO);
-                break;
-            }
-            cur = res.node(p).parent();
-        }
+        let anc = self
+            .labelled_ancestor(node)
+            .and_then(|j| u32::try_from(j).ok())
+            .unwrap_or(NO);
         let k = slot(anc);
         let (lo, hi) = (self.kid_start[k] as usize, self.kid_start[k + 1] as usize);
         let directs = self.cls.directs();
@@ -714,14 +1520,46 @@ impl<'a> Assessor<'a> {
             .map(|l| l.confidence)
     }
 
-    /// Qualifies one label: the policy's own consequences, degraded by
-    /// everything the evidence does not establish.
+    /// Whether the evidence for `claim` about `rule` applies to the
+    /// established release: the best over that evidence.
+    fn version_state(&self, p: &Policy, rule: &Rule, claim: Claim) -> VersionState {
+        let mut best: Option<VersionState> = None;
+        for e in p.evidence_for(rule, claim) {
+            let s = match e.applies {
+                Applicability::Unknown => VersionState::Unknown,
+                Applicability::Independent { .. } => VersionState::Qualified,
+                Applicability::Exact { tool, releases }
+                | Applicability::Pinned { tool, releases, .. } => match self.tools.release(tool) {
+                    None => VersionState::Unknown,
+                    Some(r) if releases.iter().any(|x| r.is(x)) => VersionState::Qualified,
+                    Some(_) => VersionState::Unqualified,
+                },
+                Applicability::Range {
+                    tool, from, until, ..
+                } => match self.tools.release(tool) {
+                    None => VersionState::Unknown,
+                    Some(r) if r.pre.is_none() && r.version >= from && r.version < until => {
+                        VersionState::Qualified
+                    }
+                    Some(_) => VersionState::Unqualified,
+                },
+            };
+            best = Some(best.map_or(s, |b| b.max(s)));
+        }
+        best.unwrap_or(VersionState::Unknown)
+    }
+
+    /// Qualifies one label: the policy's own consequences and capability,
+    /// degraded by everything the evidence does not establish. `member`:
+    /// the label is inherited from a collection the entry is a qualified
+    /// member of.
     fn qualify(
         &self,
         rule: RuleId,
         confidence: Confidence,
         provenance: Provenance,
         inherited_from: Option<NodeId>,
+        member: bool,
         mut why: Option<&mut Vec<Reason>>,
     ) -> Qualified {
         let mut note = |r: Reason| {
@@ -733,6 +1571,8 @@ impl<'a> Assessor<'a> {
             note(Reason::NoPolicy { rule });
             return Qualified {
                 disposition: Disposition::Unknown,
+                capability: Capability::Unsupported,
+                effects: Effects::of(&[Effect::Unbounded]),
                 impacts: Impacts::of(&[Impact::UnknownConsequences]),
                 pre: Preconditions::EMPTY,
                 policy: None,
@@ -740,6 +1580,8 @@ impl<'a> Assessor<'a> {
         };
         let mut q = Qualified {
             disposition: p.disposition,
+            capability: p.capability,
+            effects: p.effects,
             impacts: p.impacts,
             pre: p.preconditions,
             policy: Some((pid, p)),
@@ -747,55 +1589,85 @@ impl<'a> Assessor<'a> {
         // Restrictive policies apply whatever the strength of the evidence:
         // weak evidence may only make an assessment more conservative.
         if p.disposition.is_restrictive() {
+            if p.disposition == Disposition::Protected {
+                q.capability = Capability::Unsupported;
+            } else {
+                q.capability = q.capability.at_least(Capability::Coordinated);
+            }
             return q;
         }
         if provenance != Provenance::Observed {
             // Context from outside the scan never qualifies an artifact.
             note(Reason::Contextual { rule, provenance });
             q.disposition = Disposition::Unknown;
+            q.capability = Capability::Unsupported;
             return q;
         }
         if confidence == Confidence::Ambiguous {
             note(Reason::Ambiguous { rule });
             q.disposition = Disposition::Unknown;
+            q.capability = Capability::Unsupported;
             return q;
         }
         if let Some(from) = inherited_from {
             note(Reason::Inherited { rule, from });
             q.disposition = q.disposition.at_least(Disposition::Conditional);
-            if p.granularity == Granularity::Whole {
-                q.impacts = q.impacts.with(Impact::ApplicationInconsistency);
+            if !member {
+                // Not one of the provider's units: the label says where the
+                // entry is, not that it is removable on its own.
+                q.capability = Capability::Unsupported;
+                if p.unit == UnitModel::Whole {
+                    q.impacts = q.impacts.with(Impact::ApplicationInconsistency);
+                }
             }
             if self.stored_confidence(from, rule) != Some(Confidence::Recognized) {
                 note(Reason::Inferred { rule });
                 q.pre = q.pre.with(Precondition::ClassificationConfirmed);
+                q.capability = Capability::Unsupported;
             }
         } else if confidence == Confidence::Inferred {
             note(Reason::Inferred { rule });
             q.disposition = q.disposition.at_least(Disposition::Conditional);
             q.pre = q.pre.with(Precondition::ClassificationConfirmed);
+            q.capability = Capability::Unsupported;
         }
-        if p.strength() < EvidenceStatus::ExperimentallyObserved.strength() {
+        let r = rule.rule();
+        let claim = p.disposition_claim();
+        if p.strength_for(r, claim) < EvidenceStatus::ExperimentallyObserved.strength() {
             note(Reason::WeakEvidence { policy: pid });
             q.disposition = q.disposition.at_least(Disposition::Conditional);
             q.pre = q.pre.with(Precondition::LayoutVerified);
+            q.capability = Capability::Unsupported;
         }
-        let unknown_version = |q: &mut Qualified, note: &mut dyn FnMut(Reason)| {
-            note(Reason::UnknownVersion { policy: pid });
-            q.disposition = q.disposition.at_least(Disposition::Conditional);
-            q.pre = q.pre.with(Precondition::ToolVersionEstablished);
-        };
-        match p.versions {
-            Versions::Stable => {}
-            Versions::Unstated => unknown_version(&mut q, &mut note),
-            Versions::Range { tool, from, until } => match self.tools.version(tool) {
-                None => unknown_version(&mut q, &mut note),
-                Some(v) if v >= from && until.is_none_or(|u| v < u) => {}
-                Some(_) => {
-                    note(Reason::VersionOutOfRange { policy: pid });
-                    q.disposition = Disposition::Unknown;
+        match self.version_state(p, r, claim) {
+            VersionState::Qualified => {}
+            VersionState::Unknown => {
+                note(Reason::UnknownVersion { policy: pid });
+                q.disposition = q.disposition.at_least(Disposition::Conditional);
+                q.pre = q.pre.with(Precondition::ToolVersionEstablished);
+                q.capability = Capability::Unsupported;
+            }
+            VersionState::Unqualified => {
+                note(Reason::VersionUnqualified { policy: pid });
+                q.disposition = Disposition::Unknown;
+                q.capability = Capability::Unsupported;
+            }
+        }
+        if q.capability == Capability::Native {
+            // A native approach rests on the removal scope, for this
+            // release.
+            match self.version_state(p, r, Claim::RemovalScope) {
+                VersionState::Qualified => {}
+                VersionState::Unknown => {
+                    note(Reason::UnknownVersion { policy: pid });
+                    q.pre = q.pre.with(Precondition::ToolVersionEstablished);
+                    q.capability = Capability::Unsupported;
                 }
-            },
+                VersionState::Unqualified => {
+                    note(Reason::VersionUnqualified { policy: pid });
+                    q.capability = Capability::Unsupported;
+                }
+            }
         }
         q
     }

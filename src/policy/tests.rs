@@ -2,6 +2,7 @@
 //! (`classify::fixture`): no filesystem access, no processes. The P-numbers
 //! refer to the scenarios of docs/policy.md, *Test matrix*.
 
+use super::model::Claim::{Consequences, Layout, Regeneration, RemovalScope};
 use super::model::Disposition::*;
 use super::model::EvidenceStatus::{Conventional, Documented};
 use super::model::Precondition as P;
@@ -64,17 +65,22 @@ fn rule(id: &str) -> crate::classify::model::RuleId {
     rules::by_id(id).unwrap_or_else(|| panic!("no rule {id}"))
 }
 
-const DOC: EvidenceRef = EvidenceRef {
-    status: Documented,
-    source: "cargo-book",
-};
-const CONV: EvidenceRef = EvidenceRef {
-    status: Conventional,
-    source: "electron-convention",
-};
+/// Documented, release-independent evidence of every claim.
+const DOC: EvidenceRef = EvidenceRef::new(
+    Documented,
+    "cargo-book",
+    &[Layout, Consequences, Regeneration, RemovalScope],
+)
+.applies(Applicability::Independent {
+    basis: "cargo-book",
+});
+const CONV: EvidenceRef =
+    EvidenceRef::new(Conventional, "electron-convention", &[Layout, Consequences]);
 
-/// Every affirmative assessment carries live revalidation, and none is
-/// without preconditions (invariants 1 and 7).
+/// Every affirmative assessment carries live revalidation, none is without
+/// preconditions, and a native capability needs everything the invariants
+/// of docs/policy.md list (resolved unit, local effects, affirmative and
+/// fully qualified evidence, complete observation).
 fn check_invariants(a: &Assessment) {
     if a.disposition.is_affirmative() {
         assert!(!a.preconditions.is_empty(), "{a:?}");
@@ -86,8 +92,44 @@ fn check_invariants(a: &Assessment) {
     if a.disposition == Unknown {
         assert!(a.impacts.contains(Impact::UnknownConsequences), "{a:?}");
     }
-    if a.mechanism.is_some() {
+    if !a.unit.is_resolved() {
+        assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
+        assert!(a.effects.contains(Effect::Unbounded), "{a:?}");
+    }
+    if matches!(a.disposition, Protected | Unknown) {
+        assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
+    }
+    if a.disposition == Retain {
+        assert_ne!(a.capability, Capability::Native, "{a:?}");
+    }
+    if a.capability == Capability::Native {
         assert!(a.disposition.is_affirmative(), "{a:?}");
+        assert!(a.unit.is_resolved(), "{a:?}");
+        assert!(a.effects.is_local(), "{a:?}");
+        assert!(a.preconditions.contains(P::IdentityRevalidated), "{a:?}");
+        assert!(!a.applied.is_empty(), "{a:?}");
+        let member = matches!(a.unit, CleanupUnit::File | CleanupUnit::Subtree);
+        for r in &a.reasons {
+            let bad = match r {
+                Reason::Inherited { .. } => !member,
+                Reason::Incomplete
+                | Reason::NotExamined { .. }
+                | Reason::NoMetadata
+                | Reason::MountPoint
+                | Reason::Inferred { .. }
+                | Reason::Ambiguous { .. }
+                | Reason::Contextual { .. }
+                | Reason::WeakEvidence { .. }
+                | Reason::UnknownVersion { .. }
+                | Reason::VersionUnqualified { .. }
+                | Reason::EnclosingUnit { .. }
+                | Reason::DuplicateObservation { .. }
+                | Reason::NoPolicy { .. }
+                | Reason::Unclassified => true,
+                _ => false,
+            };
+            assert!(!bad, "native despite {r:?}: {a:?}");
+        }
     }
 }
 
@@ -127,8 +169,7 @@ fn p1_recognized_artifact_without_policy_is_unknown() {
     // made it unknown.
     static T: &[Policy] = &[Policy::new("t", &["claude.home"], Regenerable)
         .requires(&[P::IdentityRevalidated])
-        .evidence(&[DOC])
-        .versions(Versions::Stable)];
+        .evidence(&[DOC])];
     let reg = Registry::new(T).unwrap();
     let c = run(&res);
     let a = assess_in(&res, &c, &reg, "/Users/u/.claude");
@@ -143,7 +184,8 @@ fn p2_qualified_regenerable_artifact() {
     let res = fx.build();
     let a = assess(&res, "/Users/u/p/target");
     assert_eq!(a.disposition, Regenerable, "{a:?}");
-    assert_eq!(a.mechanism, Some(Mechanism::Command("cargo clean")));
+    assert_eq!(a.capability, Capability::Native, "{a:?}");
+    assert_eq!(a.unit, CleanupUnit::Artifact);
     assert!(a.preconditions.contains(P::IdentityRevalidated));
     assert!(a.preconditions.contains(P::AppStopped));
     assert!(a.impacts.contains(Impact::ExpensiveRecomputation));
@@ -157,6 +199,7 @@ fn p2_qualified_regenerable_artifact() {
     assert_eq!(a.disposition, Conditional, "{a:?}");
     assert!(a.preconditions.contains(P::ClassificationConfirmed));
     assert!(has(&a, |r| matches!(r, Reason::Inferred { .. })));
+    assert_eq!(a.capability, Capability::Unsupported);
     check_invariants(&a);
 }
 
@@ -178,7 +221,7 @@ fn p3_protected_credentials_and_configuration() {
         let a = assess(&res, p);
         assert_eq!(a.disposition, Protected, "{p}");
         assert!(a.preconditions.contains(P::LossAcknowledged));
-        assert_eq!(a.mechanism, None);
+        assert_eq!(a.capability, Capability::Unsupported);
         check_invariants(&a);
     }
     // The tool home has no policy of its own, but its protected contents
@@ -214,8 +257,7 @@ fn p4_ambiguous_classification_is_never_affirmative() {
     static T: &[Policy] = &[
         Policy::new("t", &["rust.target", "jvm.maven-target"], Regenerable)
             .requires(&[P::IdentityRevalidated])
-            .evidence(&[DOC])
-            .versions(Versions::Stable),
+            .evidence(&[DOC]),
     ];
     let reg = Registry::new(T).unwrap();
     let c = run(&res);
@@ -233,25 +275,24 @@ fn p5_conflicting_policies_resolve_conservatively() {
     let res = fx.build();
     static T: &[Policy] = &[
         Policy::new("a", &["rust.target"], Regenerable)
+            .capability(Capability::Native)
             .requires(&[P::IdentityRevalidated])
-            .evidence(&[DOC])
-            .versions(Versions::Stable)
-            .mechanism(Mechanism::Command("cargo clean")),
-        Policy::new("b", &["jvm.maven-target"], ToolManaged)
+            .evidence(&[DOC]),
+        Policy::new("b", &["jvm.maven-target"], Conditional)
+            .capability(Capability::Native)
             .requires(&[P::IdentityRevalidated])
-            .evidence(&[DOC])
-            .versions(Versions::Stable)
-            .mechanism(Mechanism::Command("mvn clean")),
+            .evidence(&[DOC]),
     ];
     let reg = Registry::new(T).unwrap();
     let c = run(&res);
     let a = assess_in(&res, &c, &reg, "/Users/u/mix/target");
     assert_eq!(a.disposition, Unknown);
     assert!(has(&a, |r| matches!(r, Reason::Conflict { .. })), "{a:?}");
-    assert_eq!(a.mechanism, None);
+    assert_eq!(a.capability, Capability::Unsupported);
 
     // Complementary labels (a build directory inside an agent worktree):
-    // the stricter one wins, and differing mechanisms cancel out.
+    // the stricter one wins, and the build directory is a unit of its own
+    // inside the worktree unit: never native.
     let mut fx = Fx::new(HOME);
     fx.file(b"repo/Cargo.toml", 1)
         .file(b"repo/.claude/worktrees/w/.git", 1)
@@ -262,7 +303,13 @@ fn p5_conflicting_policies_resolve_conservatively() {
     let res = fx.build();
     let a = assess(&res, "/Users/u/repo/.claude/worktrees/w/target");
     assert_eq!(a.disposition, Conditional, "{a:?}");
-    assert_eq!(a.mechanism, None);
+    assert_ne!(a.capability, Capability::Native, "{a:?}");
+    assert_eq!(a.unit, CleanupUnit::Artifact);
+    let w = node(&res, "/Users/u/repo/.claude/worktrees/w");
+    assert!(
+        has(&a, |r| *r == Reason::EnclosingUnit { unit: w }),
+        "{a:?}"
+    );
     assert!(has(&a, |r| matches!(r, Reason::Conflict { .. })));
     assert!(a.preconditions.contains(P::WorktreeClean));
     check_invariants(&a);
@@ -283,6 +330,13 @@ fn p6_inherited_classification_is_never_regenerable() {
         // inconsistent.
         assert!(a.impacts.contains(Impact::ApplicationInconsistency));
         assert_eq!(policy_ids(&reg, &a), vec!["rust.target"]);
+        // ... and never a unit of its own (A7).
+        let target = node(&res, "/Users/u/p/target");
+        assert_eq!(
+            a.unit,
+            CleanupUnit::Unresolved(Boundary::WithinUnit { unit: target })
+        );
+        assert_eq!(a.capability, Capability::Unsupported);
         check_invariants(&a);
     }
     // An inherited label from an inferred provider needs confirmation too.
@@ -341,21 +395,33 @@ fn p8_unknown_tool_version_requires_establishing_it() {
     assert!(has(&a, |r| matches!(r, Reason::UnknownVersion { .. })));
     check_invariants(&a);
 
-    let inside = ToolContext::unknown().with_version("codex", Version::new(0, 174, 0));
+    // Exactly the release the evidence applies to (A14): regenerable, but
+    // no native approach, since nothing establishes the removal scope (A1).
+    let inside = ToolContext::unknown().with_release(
+        "codex",
+        ToolRelease::pre(Version::new(0, 174, 0), "alpha.17"),
+    );
     let a = assessor(&res, &c, &reg, &inside).assess(n);
     assert_eq!(a.disposition, Regenerable, "{a:?}");
+    assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
     assert!(!a.preconditions.contains(P::ToolVersionEstablished));
     check_invariants(&a);
 
-    let later = ToolContext::unknown().with_version("codex", Version::new(0, 175, 0));
-    let a = assessor(&res, &c, &reg, &later).assess(n);
-    assert_eq!(a.disposition, Unknown, "{a:?}");
-    assert!(has(&a, |r| matches!(r, Reason::VersionOutOfRange { .. })));
-    let earlier = ToolContext::unknown().with_version("codex", Version::new(0, 173, 9));
-    assert_eq!(
-        assessor(&res, &c, &reg, &earlier).assess(n).disposition,
-        Unknown
-    );
+    // Neighbouring releases are not the observed one.
+    for other in [
+        ToolRelease::new(Version::new(0, 174, 0)),
+        ToolRelease::new(Version::new(0, 174, 1)),
+        ToolRelease::pre(Version::new(0, 174, 0), "alpha.18"),
+        ToolRelease::new(Version::new(0, 175, 0)),
+        ToolRelease::new(Version::new(0, 173, 9)),
+    ] {
+        let t = ToolContext::unknown().with_release("codex", other.clone());
+        let a = assessor(&res, &c, &reg, &t).assess(n);
+        assert_eq!(a.disposition, Unknown, "{other:?}: {a:?}");
+        assert!(has(&a, |r| matches!(r, Reason::VersionUnqualified { .. })));
+        assert_eq!(a.capability, Capability::Unsupported);
+        check_invariants(&a);
+    }
 }
 
 #[test]
@@ -387,10 +453,10 @@ fn p9_unverified_layouts_stay_conditional_or_restrictive() {
     static WEAK: &[Policy] = &[Policy::new("w", &["claude-desktop.cache"], Regenerable)
         .requires(&[P::IdentityRevalidated])
         .evidence(&[CONV])];
-    assert_eq!(
+    assert!(matches!(
         Registry::new(WEAK).unwrap_err(),
-        RegistryError::WeakRegenerable("w")
-    );
+        RegistryError::WeakRegenerable { policy: "w", .. }
+    ));
 }
 
 #[test]
@@ -556,42 +622,51 @@ fn p12_conditional_worktree_policy() {
 }
 
 #[test]
-fn p13_tool_managed_mechanism() {
+fn p13_lifecycle_is_evidence_never_an_operation() {
     let mut fx = Fx::new(HOME);
     fx.file(b".claude/file-history/s/a@v1", 10)
         .file(b".codex/plugins/cache/p/x", 1);
     let res = fx.build();
-    let a = assess(&res, "/Users/u/.claude/file-history");
-    assert_eq!(a.disposition, ToolManaged, "{a:?}");
-    assert_eq!(a.mechanism, Some(Mechanism::Setting("cleanupPeriodDays")));
-    assert!(a.impacts.contains(Impact::RecoveryCheckpointLoss));
-    check_invariants(&a);
-    let a = assess(&res, "/Users/u/.codex/plugins");
-    assert_eq!(
-        a.mechanism,
-        Some(Mechanism::Command("codex plugin uninstall"))
-    );
-    // Negative control: two policies naming different mechanisms give
-    // none (P5 covers the complementary-label case).
-    static T: &[Policy] = &[
-        Policy::new("a", &["claude.file-history"], ToolManaged)
-            .requires(&[P::IdentityRevalidated])
-            .evidence(&[DOC])
-            .versions(Versions::Stable)
-            .mechanism(Mechanism::Command("one")),
-        Policy::new("b", &["claude.home"], ToolManaged)
-            .requires(&[P::IdentityRevalidated])
-            .evidence(&[DOC])
-            .versions(Versions::Stable)
-            .mechanism(Mechanism::Command("two")),
-    ];
-    let reg = Registry::new(T).unwrap();
     let c = run(&res);
-    let a = assess_in(&res, &c, &reg, "/Users/u/.claude/file-history/s");
-    // Inherited from file-history; the home's label is not this entry's.
-    assert_eq!(a.mechanism, Some(Mechanism::Command("one")));
-    let a = assess_in(&res, &c, &reg, "/Users/u/.claude");
-    assert_eq!(a.mechanism, Some(Mechanism::Command("two")));
+    let reg = builtin();
+    // What Claude Code does itself (its retention setting) is recorded on
+    // the policy, and does not make the artifact anything but conditional.
+    let fh = reg.policy_for(rule("claude.file-history")).unwrap().1;
+    assert!(!fh.lifecycle.is_empty());
+    let a = assess_in(&res, &c, &reg, "/Users/u/.claude/file-history");
+    assert_eq!(a.disposition, Conditional, "{a:?}");
+    assert!(a.impacts.contains(Impact::RecoveryCheckpointLoss));
+    assert_eq!(a.capability, Capability::Unsupported, "version unknown");
+    check_invariants(&a);
+    // With the release established, a checkpoint directory is a member,
+    // and still only coordinated: transcripts refer to it.
+    let t = ToolContext::unknown().with_version("claude-code", Version::new(2, 1, 335));
+    let ax = assessor(&res, &c, &reg, &t);
+    let a = ax.assess(node(&res, "/Users/u/.claude/file-history/s"));
+    assert_eq!(a.unit, CleanupUnit::Subtree, "{a:?}");
+    assert_eq!(a.capability, Capability::Coordinated, "{a:?}");
+    assert!(a.effects.contains(Effect::ApplicationIndex));
+    check_invariants(&a);
+    // A plugin's removal effects are not established.
+    let a = assess_in(&res, &c, &reg, "/Users/u/.codex/plugins");
+    assert_eq!(a.disposition, Conditional, "{a:?}");
+    assert!(a.effects.contains(Effect::Unbounded));
+    assert_ne!(a.capability, Capability::Native);
+    // Negative control: lifecycle evidence must be one of the policy's own
+    // sources.
+    static T: &[Policy] = &[Policy::new("a", &["claude.file-history"], Conditional)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[DOC])
+        .lifecycle(&[Lifecycle::new(
+            LifecycleKind::Command,
+            "x",
+            &[Effect::UnitContents],
+            "claude-code-docs",
+        )])];
+    assert!(matches!(
+        Registry::new(T).unwrap_err(),
+        RegistryError::LifecycleWithoutEvidence("a")
+    ));
 }
 
 /// Layout-independent form of an assessment: node ids become paths.
@@ -602,14 +677,16 @@ fn canonical(res: &ScanResult, reg: &Registry, a: &Assessment) -> String {
         .iter()
         .map(|x| {
             format!(
-                "{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}",
                 reg.get(x.policy).id,
                 x.rule.rule().id,
                 match x.role {
                     Role::Direct => "direct".to_string(),
                     Role::Inherited { from } => path(from),
+                    Role::Companion { of } => format!("companion {}", path(of)),
                 },
-                x.contribution.as_str()
+                x.contribution.as_str(),
+                x.capability.as_str()
             )
         })
         .collect();
@@ -629,15 +706,33 @@ fn canonical(res: &ScanResult, reg: &Registry, a: &Assessment) -> String {
                 strictest.as_str(),
                 path(example)
             ),
+            Reason::EnclosingUnit { unit } => format!("enclosing {}", path(unit)),
+            Reason::NestedTree { tree } => format!("nested {}", path(tree)),
+            Reason::CompanionOf { unit } => format!("companion {}", path(unit)),
+            Reason::DuplicateObservation { tree } => format!("duplicate {}", path(tree)),
             other => format!("{other:?}"),
         })
         .collect();
+    let unit = match a.unit {
+        CleanupUnit::Unresolved(b) => match b {
+            Boundary::WithinUnit { unit } => format!("within {}", path(unit)),
+            Boundary::NotAMember { collection } => format!("not-a-member {}", path(collection)),
+            Boundary::CrossTree { anchor } => format!("cross-tree {}", path(anchor)),
+            Boundary::ConflictingRepresentation { other } => {
+                format!("conflicting {}", path(other))
+            }
+            Boundary::IrregularCompanion { entry } => format!("irregular {}", path(entry)),
+            other => format!("{other:?}"),
+        },
+        u => format!("{u:?}"),
+    };
     format!(
-        "{} {:?} {:?} {:?} {applied:?} {reasons:?}",
+        "{} {} {unit} {:?} {:?} {:?} {applied:?} {reasons:?}",
         a.disposition.as_str(),
+        a.capability.as_str(),
+        a.effects.iter().collect::<Vec<_>>(),
         a.impacts.iter().collect::<Vec<_>>(),
         a.preconditions.iter().collect::<Vec<_>>(),
-        a.mechanism
     )
 }
 
@@ -732,7 +827,7 @@ fn p15_unknown_policy_fallback() {
     for i in 0..res.len() {
         let a = ax.assess(NodeId::from_index(i));
         assert!(!a.disposition.is_affirmative(), "{a:?}");
-        assert_eq!(a.mechanism, None);
+        assert_eq!(a.capability, Capability::Unsupported);
     }
 }
 
@@ -835,7 +930,7 @@ fn assessor_rejects_foreign_indexes_and_honours_cancellation() {
     );
     let ax = assessor(&res, &c, &reg, &tools);
     assert!(ax.memory_usage() > 0);
-    assert!(ax.memory_usage() <= c.direct_len() * 128 + 64);
+    assert!(ax.memory_usage() <= c.direct_len() * 128 + res.trees().len() * 64 + 256);
 }
 
 #[test]
@@ -925,11 +1020,115 @@ fn registry_rejects_tables_that_would_weaken_an_invariant() {
             .impacts(&[Impact::SessionHistoryLoss])
             .evidence(&[DOC])]
     );
+    // Evidence is per claim (A16).
     rejects!(
-        RegistryError::ToolManagedWithoutMechanism(_),
-        [Policy::new("x", &["claude.home"], ToolManaged)
+        RegistryError::NoConsequenceEvidence { .. },
+        [
+            Policy::new("x", &["claude.home"], Retain).evidence(&[EvidenceRef::new(
+                Documented,
+                "cargo-book",
+                &[Layout]
+            )])
+        ]
+    );
+    rejects!(
+        RegistryError::NoConsequenceEvidence { .. },
+        [Policy::new("x", &["claude.home"], Retain)
+            .evidence(&[DOC.family(crate::classify::model::Ecosystem::Rust)])]
+    );
+    rejects!(
+        RegistryError::WeakRegenerable { .. },
+        [Policy::new("x", &["rust.target"], Regenerable)
+            .requires(&[P::IdentityRevalidated])
+            .evidence(&[EvidenceRef::new(Documented, "cargo-book", &[Consequences])])]
+    );
+    // Native needs an affirmative disposition, resolved units, local
+    // effects and qualified, version-applicable removal-scope evidence.
+    rejects!(
+        RegistryError::NativeNotAffirmative(_),
+        [Policy::new("x", &["rust.target"], Retain)
+            .capability(Capability::Native)
+            .evidence(&[DOC])]
+    );
+    rejects!(
+        RegistryError::NativeUnresolvedUnit(_),
+        [Policy::new("x", &["rust.target"], Conditional)
+            .capability(Capability::Native)
+            .unit(UnitModel::Unresolved)
             .requires(&[P::IdentityRevalidated])
             .evidence(&[DOC])]
+    );
+    rejects!(
+        RegistryError::NativeEffectsNotLocal(_),
+        [Policy::new("x", &["rust.target"], Conditional)
+            .capability(Capability::Native)
+            .effects(&[Effect::UnitContents, Effect::SharedConfiguration])
+            .requires(&[P::IdentityRevalidated])
+            .evidence(&[DOC])]
+    );
+    rejects!(
+        RegistryError::NativeWithoutRemovalEvidence { .. },
+        [Policy::new("x", &["rust.target"], Conditional)
+            .capability(Capability::Native)
+            .requires(&[P::IdentityRevalidated])
+            .evidence(&[
+                EvidenceRef::new(Documented, "cargo-book", &[Layout, Consequences]).applies(
+                    Applicability::Independent {
+                        basis: "cargo-book"
+                    }
+                )
+            ])]
+    );
+    rejects!(
+        RegistryError::NativeWithoutRemovalEvidence { .. },
+        [Policy::new("x", &["rust.target"], Conditional)
+            .capability(Capability::Native)
+            .requires(&[P::IdentityRevalidated])
+            .evidence(&[EvidenceRef::new(
+                Documented,
+                "cargo-book",
+                &[Consequences, RemovalScope]
+            )])]
+    );
+    rejects!(
+        RegistryError::NativeWithoutRemovalEvidence { .. },
+        [Policy::new("x", &["rust.target"], Conditional)
+            .capability(Capability::Native)
+            .requires(&[P::IdentityRevalidated])
+            .evidence(&[EvidenceRef::new(
+                super::model::EvidenceStatus::UncontrolledObservation,
+                "codex-experiment",
+                &[Consequences, RemovalScope]
+            )
+            .applies(Applicability::Independent {
+                basis: "cargo-book"
+            })])]
+    );
+    rejects!(
+        RegistryError::UnitModelMismatch { .. },
+        [Policy::new("x", &["codex.state-db"], Retain)
+            .unit(UnitModel::Members(Member::RegularFile))
+            .evidence(&[DOC])]
+    );
+    rejects!(
+        RegistryError::UnitModelMismatch { .. },
+        [Policy::new("x", &["codex.state-db"], Retain)
+            .unit(UnitModel::WithCompanions(super::model::SQLITE_COMPANIONS))
+            .evidence(&[DOC])]
+    );
+    rejects!(
+        RegistryError::NoEffects(_),
+        [Policy::new("x", &["claude.home"], Retain)
+            .effects(&[])
+            .evidence(&[DOC])]
+    );
+    // Coverage only from a collection of qualified members.
+    rejects!(
+        RegistryError::InvalidCover { .. },
+        [Policy::new("w", &["claude.project-worktrees"], Conditional)
+            .requires(&[P::IdentityRevalidated])
+            .evidence(&[DOC])
+            .covers(&["project.rust"])]
     );
     // Covers: protected content, a non-structural rule without policy, and
     // a coverer that does not state the covered consequences.
@@ -937,6 +1136,7 @@ fn registry_rejects_tables_that_would_weaken_an_invariant() {
         RegistryError::InvalidCover { .. },
         [
             Policy::new("w", &["claude.project-worktrees"], Conditional)
+                .unit(UnitModel::Members(Member::LinkedWorktree))
                 .requires(&[P::IdentityRevalidated])
                 .evidence(&[DOC])
                 .covers(&["claude.credentials"]),
@@ -946,6 +1146,7 @@ fn registry_rejects_tables_that_would_weaken_an_invariant() {
     rejects!(
         RegistryError::InvalidCover { .. },
         [Policy::new("w", &["claude.project-worktrees"], Conditional)
+            .unit(UnitModel::Members(Member::LinkedWorktree))
             .requires(&[P::IdentityRevalidated])
             .evidence(&[DOC])
             .covers(&["node.node-modules"])]
@@ -954,6 +1155,7 @@ fn registry_rejects_tables_that_would_weaken_an_invariant() {
         RegistryError::InvalidCover { .. },
         [
             Policy::new("w", &["claude.project-worktrees"], Conditional)
+                .unit(UnitModel::Members(Member::LinkedWorktree))
                 .requires(&[P::IdentityRevalidated])
                 .evidence(&[DOC])
                 .covers(&["git.repository"]),
@@ -1017,15 +1219,7 @@ fn no_policy_text_claims_permission() {
     let reg = builtin();
     for p in reg.all() {
         let mut texts = vec![p.id, p.explanation];
-        if let Some(
-            Mechanism::Command(m)
-            | Mechanism::Setting(m)
-            | Mechanism::AppInterface(m)
-            | Mechanism::Automatic(m),
-        ) = p.mechanism
-        {
-            texts.push(m);
-        }
+        texts.extend(p.lifecycle.iter().map(|l| l.describes));
         for t in texts {
             for w in t
                 .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1038,6 +1232,9 @@ fn no_policy_text_claims_permission() {
     }
     for d in Disposition::ALL {
         assert!(!BANNED.contains(&d.as_str()));
+    }
+    for c in Capability::ALL {
+        assert!(!BANNED.contains(&c.as_str()));
     }
 }
 
@@ -1053,6 +1250,16 @@ fn policies_are_documented() {
         assert!(
             line.contains(&format!("| {} |", p.disposition.as_str())),
             "{}: documented disposition differs",
+            p.id
+        );
+        assert!(
+            line.contains(&format!("| {} |", p.capability.as_str())),
+            "{}: documented capability differs",
+            p.id
+        );
+        assert!(
+            line.contains(&format!("| {} |", p.unit.as_str())),
+            "{}: documented unit model differs",
             p.id
         );
         for r in p.rules {
@@ -1081,8 +1288,697 @@ fn policy_sources_are_inventoried() {
                 e.source
             );
         }
-        if let Versions::Range { tool, .. } = p.versions {
-            assert!(doc.contains(&format!("`{tool}`")), "{tool}");
+        for e in p.evidence {
+            match e.applies {
+                Applicability::Independent { basis } | Applicability::Range { basis, .. } => {
+                    assert!(doc.contains(&format!("| `{basis}` |")), "{basis}");
+                }
+                _ => {}
+            }
+            if let Some(tool) = e.applies.tool() {
+                assert!(doc.contains(&format!("`{tool}`")), "{tool}");
+            }
         }
+        for l in p.lifecycle {
+            assert!(doc.contains(&format!("| `{}` |", l.source)), "{}", l.source);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// A1–A16: native-only cleanup, units, identity, nested trees, versions
+// (docs/policy.md, *Test matrix*). A17 and A18 live in tests/policy.rs and
+// tests/readonly.rs.
+
+fn claude_release() -> ToolContext {
+    ToolContext::unknown().with_version("claude-code", Version::new(2, 1, 335))
+}
+
+fn codex_release() -> ToolContext {
+    ToolContext::unknown().with_release(
+        "codex",
+        ToolRelease::pre(Version::new(0, 174, 0), "alpha.17"),
+    )
+}
+
+fn assess_with(res: &ScanResult, tools: &ToolContext, path: &str) -> Assessment {
+    let c = run(res);
+    let reg = builtin();
+    let a = assessor(res, &c, &reg, tools).assess(node(res, path));
+    check_invariants(&a);
+    a
+}
+
+#[test]
+fn a1_a2_disposition_and_capability_are_separate() {
+    let mut fx = Fx::new(HOME);
+    rust_target(&mut fx, "p", true);
+    let res = fx.build();
+    let c = run(&res);
+    // A1: regenerable, without any approach of sweep's own.
+    static NONE: &[Policy] = &[Policy::new("t", &["rust.target"], Regenerable)
+        .requires(&[P::IdentityRevalidated, P::AppStopped])
+        .evidence(&[DOC])];
+    let reg = Registry::new(NONE).unwrap();
+    let a = assess_in(&res, &c, &reg, "/Users/u/p/target");
+    assert_eq!(
+        (a.disposition, a.capability),
+        (Regenerable, Capability::Unsupported)
+    );
+    check_invariants(&a);
+    // A2: the built-in Cargo policy is native, and still requires the
+    // application to be stopped and the identity to be revalidated.
+    let a = assess(&res, "/Users/u/p/target");
+    assert_eq!(
+        (a.disposition, a.capability),
+        (Regenerable, Capability::Native)
+    );
+    assert!(a.preconditions.contains(P::AppStopped));
+    assert!(a.preconditions.contains(P::IdentityRevalidated));
+    assert_eq!(a.effects, Effects::of(&[Effect::UnitContents]));
+    check_invariants(&a);
+}
+
+#[test]
+fn a3_tool_lifecycle_effects_beyond_the_unit_are_never_native() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/projects/-w/s.jsonl", 10)
+        .file(b".claude/debug/a.txt", 3);
+    let res = fx.build();
+    let reg = builtin();
+    let p = reg.policy_for(rule("claude.sessions")).unwrap().1;
+    // The tool's own removal edits shared history and configuration.
+    assert!(p.lifecycle.iter().any(|l| !l.effects.is_local()));
+    assert!(!p.effects.is_local());
+    for path in [
+        "/Users/u/.claude/projects",
+        "/Users/u/.claude/projects/-w/s.jsonl",
+    ] {
+        let a = assess_with(&res, &claude_release(), path);
+        assert_eq!(a.disposition, Retain, "{path}: {a:?}");
+        assert_ne!(a.capability, Capability::Native, "{path}");
+        assert!(!a.effects.is_local(), "{path}: {a:?}");
+    }
+    // Negative control: per-session debug logs, whose removal Claude Code
+    // documents as file removal, are native for the documented release.
+    let a = assess_with(&res, &claude_release(), "/Users/u/.claude/debug/a.txt");
+    assert_eq!(a.capability, Capability::Native, "{a:?}");
+}
+
+#[test]
+fn a4_assessments_carry_no_tool_operation() {
+    let mut fx = Fx::new(HOME);
+    rich(&mut fx);
+    let res = fx.build();
+    let c = run(&res);
+    let reg = builtin();
+    let tools = claude_release();
+    let ax = assessor(&res, &c, &reg, &tools);
+    let texts: Vec<&str> = reg
+        .all()
+        .iter()
+        .flat_map(|p| p.lifecycle.iter().map(|l| l.describes))
+        .collect();
+    assert!(!texts.is_empty());
+    for i in 0..res.len() {
+        let a = ax.assess(NodeId::from_index(i));
+        let dbg = format!("{a:?}");
+        for t in &texts {
+            assert!(!dbg.contains(t), "{dbg}");
+        }
+        for w in [
+            "purge",
+            "uninstall",
+            "clean",
+            "prune",
+            "Command",
+            "lifecycle",
+        ] {
+            assert!(!dbg.contains(w), "{w} in {dbg}");
+        }
+    }
+}
+
+#[test]
+fn a5_a6_the_assessor_is_bound_to_exactly_one_scan_result() {
+    let mut fx = Fx::new(HOME);
+    rich(&mut fx);
+    let (r1, r2, r3) = (fx.build(), fx.build(), fx.build_depth_first());
+    // Same paths, same counts, same generation: still different results.
+    assert_eq!(r1.len(), r2.len());
+    let (c1, c2) = (run(&r1), run(&r2));
+    assert_eq!(c1.generation(), c2.generation());
+    assert_eq!(c1.entries(), c2.entries());
+    let reg = builtin();
+    let tools = ToolContext::unknown();
+    for (res, c) in [(&r1, &c2), (&r2, &c1), (&r3, &c1)] {
+        assert_eq!(
+            Assessor::new(res, c, &reg, &tools, &cancel_never).unwrap_err(),
+            AssessError::Mismatch
+        );
+    }
+    // Identical root paths with a different observation.
+    let mut other = Fx::new(HOME);
+    rich(&mut other);
+    other.file(b"random/a/b", 6);
+    let r4 = other.build();
+    assert_eq!(r4.len(), r1.len());
+    assert!(Assessor::new(&r4, &c1, &reg, &tools, &cancel_never).is_err());
+    // Valid sharing and cloning keep the binding (A6).
+    let shared = std::sync::Arc::new(fx.build());
+    let cs = run(&shared);
+    let held = std::sync::Arc::clone(&shared);
+    let cloned = cs.clone();
+    let ax = Assessor::new(&held, &cloned, &reg, &tools, &cancel_never).unwrap();
+    assert_eq!(ax.scan(), shared.identity());
+    let timed = fx.build();
+    let ct = run(&timed);
+    let timed = timed.with_timing(std::time::SystemTime::UNIX_EPOCH, std::time::Duration::ZERO);
+    assert!(Assessor::new(&timed, &ct, &reg, &tools, &cancel_never).is_ok());
+}
+
+#[test]
+fn a8_collection_members_and_non_members() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/debug/a.txt", 3)
+        .file(b".claude/debug/b.txt", 3)
+        .symlink(b".claude/debug/latest");
+    let res = fx.build();
+    let t = claude_release();
+    let debug = node(&res, "/Users/u/.claude/debug");
+    let a = assess_with(&res, &t, "/Users/u/.claude/debug/a.txt");
+    assert_eq!(a.unit, CleanupUnit::File, "{a:?}");
+    assert_eq!(a.capability, Capability::Native);
+    assert_eq!(a.disposition, Conditional);
+    // The symbolic link is not a member, and so the directory is not a
+    // collection of members.
+    let a = assess_with(&res, &t, "/Users/u/.claude/debug/latest");
+    assert_eq!(
+        a.unit,
+        CleanupUnit::Unresolved(Boundary::NotAMember { collection: debug })
+    );
+    let a = assess_with(&res, &t, "/Users/u/.claude/debug");
+    assert_eq!(
+        a.unit,
+        CleanupUnit::Unresolved(Boundary::NotAMember { collection: debug })
+    );
+    assert_eq!(a.capability, Capability::Unsupported);
+    // Unknown release: never native (A15).
+    let a = assess_with(
+        &res,
+        &ToolContext::unknown(),
+        "/Users/u/.claude/debug/a.txt",
+    );
+    assert_eq!(a.capability, Capability::Unsupported);
+    assert!(a.preconditions.contains(P::ToolVersionEstablished));
+    // Negative control: only regular files.
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/debug/a.txt", 3)
+        .file(b".claude/debug/b.txt", 3);
+    let res = fx.build();
+    let a = assess_with(&res, &t, "/Users/u/.claude/debug");
+    assert_eq!(a.unit, CleanupUnit::Collection { members: 2 }, "{a:?}");
+    // A file nested deeper is inside no member.
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/debug/sub/c.txt", 3);
+    let res = fx.build();
+    let a = assess_with(&res, &t, "/Users/u/.claude/debug/sub/c.txt");
+    assert!(!a.unit.is_resolved(), "{a:?}");
+}
+
+#[test]
+fn a9_linked_worktrees_are_the_members_not_their_buckets() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".codex/worktrees/ab12/repo/.git", 1)
+        .file(b".codex/worktrees/ab12/repo/Cargo.toml", 1)
+        .file(b".codex/worktrees/ab12/repo/src/main.rs", 4);
+    let res = fx.build();
+    let t = codex_release();
+    let wt = node(&res, "/Users/u/.codex/worktrees");
+    let repo = node(&res, "/Users/u/.codex/worktrees/ab12/repo");
+    let a = assess_with(&res, &t, "/Users/u/.codex/worktrees/ab12/repo");
+    assert_eq!(a.unit, CleanupUnit::Subtree, "{a:?}");
+    assert_eq!(a.capability, Capability::Coordinated);
+    assert!(a.effects.contains(Effect::RepositoryMetadata));
+    let a = assess_with(&res, &t, "/Users/u/.codex/worktrees/ab12");
+    assert_eq!(
+        a.unit,
+        CleanupUnit::Unresolved(Boundary::NotAMember { collection: wt })
+    );
+    let a = assess_with(&res, &t, "/Users/u/.codex/worktrees/ab12/repo/src/main.rs");
+    assert_eq!(
+        a.unit,
+        CleanupUnit::Unresolved(Boundary::WithinUnit { unit: repo })
+    );
+    let a = assess_with(&res, &t, "/Users/u/.codex/worktrees");
+    assert_eq!(a.unit, CleanupUnit::Collection { members: 1 }, "{a:?}");
+    // Negative control: a `.git` directory is a repository, not a linked
+    // worktree's gitfile: nothing covers it, and it is retained.
+    let mut fx = Fx::new(HOME);
+    fx.file(b".codex/worktrees/cd34/repo/.git/HEAD", 1)
+        .file(b".codex/worktrees/cd34/repo/Cargo.toml", 1);
+    let res = fx.build();
+    let wt = node(&res, "/Users/u/.codex/worktrees");
+    let a = assess_with(&res, &t, "/Users/u/.codex/worktrees/cd34/repo/.git");
+    assert_eq!(a.disposition, Retain, "{a:?}");
+    assert!(!has(&a, |r| matches!(r, Reason::Covered { .. })));
+    let a = assess_with(&res, &t, "/Users/u/.codex/worktrees/cd34/repo");
+    assert_eq!(
+        a.unit,
+        CleanupUnit::Unresolved(Boundary::NotAMember { collection: wt })
+    );
+    assert_eq!(a.disposition, Retain, "{a:?}");
+    assert_eq!(
+        assess_with(&res, &t, "/Users/u/.codex/worktrees").disposition,
+        Retain
+    );
+}
+
+#[test]
+fn a10_sqlite_database_and_companions_are_one_unit() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".codex/state_5.sqlite", 7)
+        .file(b".codex/state_5.sqlite-wal", 3)
+        .file(b".codex/state_5.sqlite-shm", 1)
+        .file(b".codex/state_5.sqlite-old", 1);
+    let res = fx.build();
+    let t = codex_release();
+    let db = node(&res, "/Users/u/.codex/state_5.sqlite");
+    let a = assess_with(&res, &t, "/Users/u/.codex/state_5.sqlite");
+    assert_eq!(
+        a.unit,
+        CleanupUnit::WithCompanions { companions: 2 },
+        "{a:?}"
+    );
+    assert_eq!(a.disposition, Retain);
+    assert!(a.effects.contains(Effect::CompanionFiles));
+    for c in ["-wal", "-shm"] {
+        let p = format!("/Users/u/.codex/state_5.sqlite{c}");
+        let a = assess_with(&res, &t, &p);
+        assert_eq!(
+            a.unit,
+            CleanupUnit::Unresolved(Boundary::WithinUnit { unit: db }),
+            "{p}"
+        );
+        assert!(has(&a, |r| *r == Reason::CompanionOf { unit: db }));
+        assert_eq!(a.disposition, Retain, "{p}: {a:?}");
+        assert_eq!(a.capability, Capability::Unsupported);
+    }
+    // Negative control: another suffix is not a companion.
+    let a = assess_with(&res, &t, "/Users/u/.codex/state_5.sqlite-old");
+    assert!(!has(&a, |r| matches!(r, Reason::CompanionOf { .. })));
+    // An irregular companion leaves the unit unresolved.
+    let mut fx = Fx::new(HOME);
+    fx.file(b".codex/state_5.sqlite", 7)
+        .dir(b".codex/state_5.sqlite-wal");
+    let res = fx.build();
+    let wal = node(&res, "/Users/u/.codex/state_5.sqlite-wal");
+    let a = assess_with(&res, &t, "/Users/u/.codex/state_5.sqlite");
+    assert_eq!(
+        a.unit,
+        CleanupUnit::Unresolved(Boundary::IrregularCompanion { entry: wal })
+    );
+}
+
+/// `/Users/u` with `.claude` as a placeholder of `state`, and
+/// `/Users/u/.claude` scanned as its own tree (in the given order).
+fn nested_claude(state: State, nested_first: bool) -> ScanResult {
+    let mut home = Fx::new(HOME);
+    home.file(b"p/x", 1)
+        .dir(b".claude")
+        .state(b".claude", state);
+    let mut claude = Fx::new(b"/Users/u/.claude");
+    claude.file(b".credentials.json", 1).file(b"debug/a.txt", 2);
+    if nested_first {
+        build_trees(&mut [&mut claude, &mut home], Vec::new())
+    } else {
+        build_trees(&mut [&mut home, &mut claude], Vec::new())
+    }
+}
+
+#[test]
+fn a11_protected_content_in_a_nested_root_dominates_its_logical_ancestors() {
+    for state in [State::Excluded, State::OtherFs, State::AlreadyVisited] {
+        for first in [false, true] {
+            let res = nested_claude(state, first);
+            assert_eq!(res.trees().len(), 2);
+            let c = run(&res);
+            let reg = builtin();
+            let tools = ToolContext::unknown();
+            let ax = assessor(&res, &c, &reg, &tools);
+            let nested = res
+                .trees()
+                .iter()
+                .copied()
+                .find(|t| res.node(*t).name_bytes() == b"/Users/u/.claude")
+                .unwrap();
+            let home = res
+                .trees()
+                .iter()
+                .copied()
+                .find(|t| res.node(*t).name_bytes() == HOME)
+                .unwrap();
+            let placeholder = res.node(home).child(b".claude").unwrap();
+            for n in [home, placeholder] {
+                let a = ax.assess(n);
+                check_invariants(&a);
+                assert_eq!(a.disposition, Protected, "{state:?} {first}: {a:?}");
+                assert_eq!(a.capability, Capability::Unsupported);
+                assert!(has(&a, |r| *r == Reason::NestedTree { tree: nested }));
+            }
+        }
+    }
+    // Through an unrecorded intermediate directory.
+    let mut home = Fx::new(HOME);
+    home.dir(b"x").state(b"x", State::Excluded);
+    let mut claude = Fx::new(b"/Users/u/x/y/.claude");
+    claude.file(b".credentials.json", 1);
+    let res = build_trees(&mut [&mut home, &mut claude], Vec::new());
+    let c = classify(
+        &res,
+        &claude_home_at(b"/Users/u/x/y/.claude"),
+        1,
+        &cancel_never,
+    )
+    .unwrap();
+    let reg = builtin();
+    let a = assess_in(&res, &c, &reg, "/Users/u/x");
+    assert_eq!(a.disposition, Protected, "{a:?}");
+    // Negative control: without the nested tree, the home is not protected
+    // (only not examined below).
+    let mut home = Fx::new(HOME);
+    home.file(b"p/x", 1)
+        .dir(b".claude")
+        .state(b".claude", State::Excluded);
+    let res = home.build();
+    let a = assess(&res, "/Users/u");
+    assert_ne!(a.disposition, Protected, "{a:?}");
+}
+
+#[test]
+fn a11_entries_of_a_nested_tree_see_the_enclosing_unit() {
+    // `p/target` is excluded from the project scan and scanned on its own:
+    // its files are still inside the target artifact.
+    let mut proj = Fx::new(b"/Users/u/p");
+    proj.file(b"Cargo.toml", 1)
+        .file(b"target/CACHEDIR.TAG", 1)
+        .file(b"target/.rustc_info.json", 1)
+        .dir(b"target/debug")
+        .state(b"target/debug", State::Excluded);
+    let mut debug = Fx::new(b"/Users/u/p/target/debug");
+    debug.file(b"app", 9);
+    let res = build_trees(&mut [&mut proj, &mut debug], Vec::new());
+    let target = node(&res, "/Users/u/p/target");
+    let a = assess(&res, "/Users/u/p/target/debug/app");
+    assert_eq!(
+        a.unit,
+        CleanupUnit::Unresolved(Boundary::CrossTree { anchor: target }),
+        "{a:?}"
+    );
+    assert_eq!(a.capability, Capability::Unsupported);
+    assert!(a.disposition.at_least(Conditional) == a.disposition);
+    // The artifact itself is incomplete in its own tree: never native.
+    let a = assess(&res, "/Users/u/p/target");
+    assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
+    assert!(has(&a, |r| *r == Reason::Incomplete));
+}
+
+#[test]
+fn a12_duplicate_and_covered_roots_are_counted_once() {
+    let mut home = Fx::new(HOME);
+    home.file(b".claude/.credentials.json", 1)
+        .file(b".claude/settings.json", 1);
+    let res = build_with_roots(
+        &mut [&mut home],
+        &[
+            ("/Users/u", crate::storage::RootStatus::Scanned, "/Users/u"),
+            (
+                "/Users/u/.claude",
+                crate::storage::RootStatus::Covered,
+                "/Users/u/.claude",
+            ),
+            (
+                "/Users/U",
+                crate::storage::RootStatus::Duplicate,
+                "/Users/u",
+            ),
+        ],
+    );
+    assert_eq!(res.trees().len(), 1);
+    let a = assess(&res, "/Users/u");
+    // The same as without the root records: nothing is counted twice.
+    let mut plain = Fx::new(HOME);
+    plain
+        .file(b".claude/.credentials.json", 1)
+        .file(b".claude/settings.json", 1);
+    let b = assess(&plain.build(), "/Users/u");
+    let count = |a: &Assessment| {
+        a.reasons.iter().find_map(|r| match r {
+            Reason::Descendants { count, .. } => Some(*count),
+            _ => None,
+        })
+    };
+    assert_eq!(count(&a), count(&b), "{a:?}");
+    assert_eq!(a.disposition, Protected);
+    assert!(!has(&a, |r| matches!(r, Reason::NestedTree { .. })));
+}
+
+#[test]
+fn a13_coverage_is_hardened() {
+    let worktree = |fx: &mut Fx| {
+        fx.file(b"repo/Cargo.toml", 1)
+            .file(b"repo/.claude/worktrees/w/.git", 1)
+            .file(b"repo/.claude/worktrees/w/proj/Cargo.toml", 1);
+    };
+    // Negative control: plain project structure inside a linked worktree is
+    // covered by the worktree policy.
+    let mut fx = Fx::new(HOME);
+    worktree(&mut fx);
+    let res = fx.build();
+    let a = assess(&res, "/Users/u/repo/.claude/worktrees/w");
+    assert_eq!(a.disposition, Conditional, "{a:?}");
+    // Protected content is never covered.
+    let mut fx = Fx::new(HOME);
+    worktree(&mut fx);
+    fx.file(b"repo/.claude/worktrees/w/.claude/.credentials.json", 1);
+    let res = fx.build();
+    let c = classify(
+        &res,
+        &claude_home_at(b"/Users/u/repo/.claude/worktrees/w/.claude"),
+        1,
+        &cancel_never,
+    )
+    .unwrap();
+    let reg = builtin();
+    let a = assess_in(&res, &c, &reg, "/Users/u/repo/.claude/worktrees/w");
+    assert_eq!(a.disposition, Protected, "{a:?}");
+    // Ambiguous structure is never covered.
+    let mut fx = Fx::new(HOME);
+    worktree(&mut fx);
+    fx.file(b"repo/.claude/worktrees/w/mix/Cargo.toml", 1)
+        .file(b"repo/.claude/worktrees/w/mix/pom.xml", 1);
+    let res = fx.build();
+    let c = run(&res);
+    let mix = c.effective(&res, node(&res, "/Users/u/repo/.claude/worktrees/w/mix"));
+    if mix
+        .primary
+        .iter()
+        .chain(mix.also.iter())
+        .any(|e| e.is_direct() && e.confidence == crate::classify::model::Confidence::Ambiguous)
+    {
+        let a = assess_in(&res, &c, &reg, "/Users/u/repo/.claude/worktrees/w");
+        assert!(!a.disposition.is_affirmative(), "{a:?}");
+    }
+    // Structure outside a qualified member (a worktree without a gitfile)
+    // is not covered.
+    let mut fx = Fx::new(HOME);
+    fx.file(b"repo/Cargo.toml", 1)
+        .file(b"repo/.claude/worktrees/w/proj/Cargo.toml", 1);
+    let res = fx.build();
+    let a = assess(&res, "/Users/u/repo/.claude/worktrees/w/proj");
+    assert!(!has(&a, |r| matches!(r, Reason::Covered { .. })), "{a:?}");
+    assert!(!a.disposition.is_affirmative(), "{a:?}");
+}
+
+// ---------------------------------------------------------------------
+// Reference implementation and metamorphic tests
+
+/// Naive reference: an entry is protected when it, or any entry whose path
+/// lies below its path in *any* tree, carries a direct label bound to a
+/// protected policy. Path prefixes, not arena parents.
+fn reference_protected(res: &ScanResult, c: &Classification, reg: &Registry) -> Vec<Vec<u8>> {
+    (0..res.len())
+        .map(NodeId::from_index)
+        .filter(|&n| {
+            let e = c.effective(res, n);
+            e.primary.iter().chain(e.also.iter()).any(|x| {
+                x.is_direct()
+                    && reg
+                        .policy_for(x.rule)
+                        .is_some_and(|(_, p)| p.disposition == Protected)
+            })
+        })
+        .map(|n| crate::storage::locate::path_of(res, n))
+        .collect()
+}
+
+fn multi_tree(order: &[usize]) -> ScanResult {
+    let mut home = Fx::new(HOME);
+    rich(&mut home);
+    // The placeholder holds nothing: the nested tree is the observation.
+    home.top.kids.remove(b".claude".as_slice());
+    home.dir(b".claude").state(b".claude", State::Excluded);
+    home.dir(b"q/deep").state(b"q/deep", State::OtherFs);
+    let mut claude = Fx::new(b"/Users/u/.claude");
+    claude
+        .file(b".credentials.json", 1)
+        .file(b"debug/a.txt", 2)
+        .file(b"projects/-w/s.jsonl", 3);
+    let mut deep = Fx::new(b"/Users/u/q/deep/inner");
+    deep.file(b".codex/auth.json", 1);
+    let mut all = [home, claude, deep];
+    let mut picked: Vec<&mut Fx> = Vec::new();
+    let mut rest: Vec<Option<&mut Fx>> = all.iter_mut().map(Some).collect();
+    for &i in order {
+        if let Some(f) = rest[i].take() {
+            picked.push(f);
+        }
+    }
+    build_trees(&mut picked, Vec::new())
+}
+
+#[test]
+fn assessments_agree_with_a_naive_reference_across_trees() {
+    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+        let res = multi_tree(&order);
+        let mut locs = locations();
+        locs.targets
+            .push(("ai.codex.home", b"/Users/u/q/deep/inner/.codex".to_vec()));
+        let c = classify(&res, &locs, 1, &cancel_never).unwrap();
+        let reg = builtin();
+        let protected = reference_protected(&res, &c, &reg);
+        assert!(protected.len() >= 3, "{protected:?}");
+        let tools = ToolContext::unknown();
+        let ax = assessor(&res, &c, &reg, &tools);
+        for i in 0..res.len() {
+            let n = NodeId::from_index(i);
+            let p = crate::storage::locate::path_of(&res, n);
+            let a = ax.assess(n);
+            check_invariants(&a);
+            let below = protected
+                .iter()
+                .any(|q| crate::storage::locate::below(&p, q).is_some());
+            if below {
+                assert_eq!(
+                    a.disposition,
+                    Protected,
+                    "{order:?} {}",
+                    String::from_utf8_lossy(&p)
+                );
+                assert_eq!(a.capability, Capability::Unsupported);
+            }
+        }
+    }
+}
+
+#[test]
+fn metamorphic_adding_protected_content_never_lowers_an_ancestor() {
+    let mut fx = Fx::new(HOME);
+    rich(&mut fx);
+    let before = fx.build();
+    fx.file(b"p/target/debug/.claude/.credentials.json", 1);
+    let after = fx.build();
+    let locs = moved("ai.claude.home", b"/Users/u/p/target/debug/.claude");
+    let (cb, ca) = (
+        classify(&before, &locs, 1, &cancel_never).unwrap(),
+        classify(&after, &locs, 1, &cancel_never).unwrap(),
+    );
+    let reg = builtin();
+    let tools = ToolContext::unknown();
+    let (xb, xa) = (
+        assessor(&before, &cb, &reg, &tools),
+        assessor(&after, &ca, &reg, &tools),
+    );
+    for i in 0..before.len() {
+        let n = NodeId::from_index(i);
+        let path = before.node(n).path();
+        let m = find_node(&after, path.as_os_str().as_encoded_bytes()).unwrap();
+        let (b, a) = (xb.assess(n), xa.assess(m));
+        assert!(
+            a.disposition.restrictiveness() >= b.disposition.restrictiveness(),
+            "{}",
+            path.display()
+        );
+        assert!(
+            a.capability.restrictiveness() >= b.capability.restrictiveness(),
+            "{}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn metamorphic_unrelated_trees_and_root_order_change_nothing() {
+    let reg = builtin();
+    let tools = claude_release();
+    let canon_all = |res: &ScanResult| {
+        let c = run(res);
+        let ax = assessor(res, &c, &reg, &tools);
+        let mut out: Vec<(Vec<u8>, String)> = (0..res.len())
+            .map(NodeId::from_index)
+            .map(|n| {
+                (
+                    crate::storage::locate::path_of(res, n),
+                    canonical(res, &reg, &ax.assess(n)),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let mut home = Fx::new(HOME);
+    rich(&mut home);
+    let base = canon_all(&home.build());
+    let mut other = Fx::new(b"/Volumes/elsewhere");
+    other
+        .file(b".claude/.credentials.json", 1)
+        .file(b"x/Cargo.toml", 1);
+    for res in [
+        build_trees(&mut [&mut home, &mut other], Vec::new()),
+        build_trees(&mut [&mut other, &mut home], Vec::new()),
+    ] {
+        let with: Vec<(Vec<u8>, String)> = canon_all(&res)
+            .into_iter()
+            .filter(|(p, _)| p.starts_with(HOME))
+            .collect();
+        assert_eq!(with, base);
+    }
+    // Root order of nested trees.
+    let canon = |o: &[usize]| canon_all(&multi_tree(o));
+    let first = canon(&[0, 1, 2]);
+    assert_eq!(canon(&[2, 0, 1]), first);
+    assert_eq!(canon(&[1, 2, 0]), first);
+}
+
+#[test]
+fn a12_a_location_observed_twice_with_content_is_unresolved() {
+    let mut home = Fx::new(HOME);
+    home.file(b".claude/debug/a.txt", 1);
+    let mut claude = Fx::new(b"/Users/u/.claude");
+    claude.file(b"debug/a.txt", 1);
+    let res = build_trees(&mut [&mut home, &mut claude], Vec::new());
+    let c = run(&res);
+    let reg = builtin();
+    let tools = claude_release();
+    let ax = assessor(&res, &c, &reg, &tools);
+    let home_claude = res.node(res.trees()[0]).child(b".claude").unwrap();
+    for n in [home_claude, res.trees()[0], res.trees()[1]] {
+        let a = ax.assess(n);
+        check_invariants(&a);
+        assert!(
+            has(&a, |r| matches!(r, Reason::DuplicateObservation { .. })),
+            "{a:?}"
+        );
+        assert_eq!(a.capability, Capability::Unsupported);
     }
 }
