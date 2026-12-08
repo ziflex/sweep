@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use sweep::tui::Session;
-use sweep::tui::terminal::{LEAVE_ALT, PASTE_OFF, SHOW_CURSOR};
+use sweep::tui::terminal::{LEAVE_ALT, PASTE_OFF, Restoration, SHOW_CURSOR};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -338,8 +338,8 @@ fn session_restore_emits_each_recorded_sequence_once() {
     let mut pty = Pty::open(80, 24);
     let s = Session::without_raw_mode(pty.slave.try_clone().unwrap());
     s.mark_for_test(true, true, true);
-    s.restore();
-    s.restore(); // nothing left
+    assert_eq!(s.restore(), Restoration::Restored);
+    assert_eq!(s.restore(), Restoration::Restored); // nothing left
     pty.wait_for(LEAVE_ALT);
     pty.drain();
     assert_eq!(pty.seen, [PASTE_OFF, SHOW_CURSOR, LEAVE_ALT].concat());
@@ -351,7 +351,7 @@ fn session_restore_undoes_only_what_was_changed() {
     let mut pty = Pty::open(80, 24);
     let s = Session::without_raw_mode(pty.slave.try_clone().unwrap());
     s.mark_for_test(true, false, false); // initialization stopped after the alternate screen
-    s.restore();
+    assert_eq!(s.restore(), Restoration::Restored);
     pty.wait_for(LEAVE_ALT);
     pty.drain();
     assert_eq!(pty.seen, LEAVE_ALT);
@@ -369,7 +369,7 @@ fn concurrent_and_emergency_restores_emit_once() {
         })
         .collect();
     for h in hs {
-        h.join().unwrap();
+        assert_eq!(h.join().unwrap(), Restoration::Restored);
     }
     pty.wait_for(LEAVE_ALT);
     pty.drain();

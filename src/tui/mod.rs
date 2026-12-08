@@ -348,7 +348,7 @@ fn run_session<P: Provider>(
     // Drop order on every path (return, `?`, unwinding) is the reverse of
     // declaration: runtime (cancels work), input (stops its thread), guard
     // (restores the terminal).
-    let mut guard = terminal::TerminalGuard::enter(out, session, slot)?;
+    let mut guard = terminal::TerminalGuard::enter(out, session.clone(), slot)?;
     let input = input::InputThread::spawn()?;
     let size = guard.terminal.size()?;
     let mut rt = Runtime::new(engine, cfg, env, Instant::now())?;
@@ -356,14 +356,18 @@ fn run_session<P: Provider>(
     event_loop(
         &mut rt,
         &mut guard.terminal,
+        Some(&session),
         &input.events,
         signals.waiter(),
     )
 }
 
+/// `session`, when the terminal is real: frames are drawn as session output,
+/// so none is written once restoration was claimed.
 fn event_loop<B: Backend>(
     rt: &mut Runtime,
     terminal: &mut Terminal<B>,
+    session: Option<&terminal::Session>,
     input: &Receiver<Event>,
     signals: &Receiver<()>,
 ) -> Result<i32, TuiError>
@@ -371,9 +375,17 @@ where
     B::Error: Into<std::io::Error>,
 {
     loop {
-        terminal
-            .draw(|f| views::render(f, &rt.app))
-            .map_err(|e| TuiError::Terminal(e.into()))?;
+        let mut draw = || {
+            terminal
+                .draw(|f| views::render(f, &rt.app))
+                .map(drop)
+                .map_err(Into::into)
+        };
+        match session {
+            Some(s) => s.output(draw),
+            None => draw(),
+        }
+        .map_err(TuiError::Terminal)?;
         match rt.next(input, signals, None) {
             Next::Msg(m) => rt.handle(m),
             Next::Timeout => {}
@@ -595,7 +607,7 @@ mod tests {
             },
         )
         .unwrap();
-        let r = event_loop(&mut rt, &mut term, &input, &never());
+        let r = event_loop(&mut rt, &mut term, None, &input, &never());
         assert!(matches!(r, Err(TuiError::InputClosed)));
         let (d, q) = (rt.driver_exited().clone(), rt.queries_exited().clone());
         drop(rt); // what `run` does on the error path
@@ -622,7 +634,7 @@ mod tests {
             },
         )
         .unwrap();
-        let r = event_loop(&mut rt, &mut term, &never(), &never());
+        let r = event_loop(&mut rt, &mut term, None, &never(), &never());
         assert!(matches!(r, Err(TuiError::Terminal(e)) if e.to_string().contains("injected")));
         let d = rt.driver_exited().clone();
         drop(rt);
