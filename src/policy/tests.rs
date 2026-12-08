@@ -125,6 +125,7 @@ fn check_invariants(a: &Assessment) {
                 | Reason::NoReleaseCorrespondence { .. }
                 | Reason::EnclosingUnit { .. }
                 | Reason::DuplicateObservation { .. }
+                | Reason::InconsistentAttachment { .. }
                 | Reason::NoPolicy { .. }
                 | Reason::Unclassified => true,
                 _ => false,
@@ -1023,6 +1024,7 @@ fn canonical(res: &ScanResult, reg: &Registry, a: &Assessment) -> String {
             Reason::NestedTree { tree } => format!("nested {}", path(tree)),
             Reason::CompanionOf { unit } => format!("companion {}", path(unit)),
             Reason::DuplicateObservation { tree } => format!("duplicate {}", path(tree)),
+            Reason::InconsistentAttachment { tree } => format!("inconsistent {}", path(tree)),
             other => format!("{other:?}"),
         })
         .collect();
@@ -1041,6 +1043,7 @@ fn canonical(res: &ScanResult, reg: &Registry, a: &Assessment) -> String {
                 format!("conflicting {}", path(other))
             }
             Boundary::IrregularCompanion { entry } => format!("irregular {}", path(entry)),
+            Boundary::InconsistentAttachment { tree } => format!("inconsistent {}", path(tree)),
             other => format!("{other:?}"),
         },
         u => format!("{u:?}"),
@@ -2455,9 +2458,23 @@ fn a13_coverage_is_hardened() {
 
 /// Naive reference: an entry is protected when it, or any entry whose path
 /// lies below its path in *any* tree, carries a direct label bound to a
-/// protected policy. Path prefixes, not arena parents.
+/// protected policy. Path prefixes, not arena parents; every protected path
+/// is also spelled through each recorded alias of a tree root (repeatedly,
+/// so aliases compose), the way the scanner established them.
 fn reference_protected(res: &ScanResult, c: &Classification, reg: &Registry) -> Vec<Vec<u8>> {
-    (0..res.len())
+    let aliases: Vec<(Vec<u8>, Vec<u8>)> = res
+        .roots()
+        .iter()
+        .filter_map(|r| {
+            let t = r.node?;
+            if res.node(t).parent().is_some() {
+                return None;
+            }
+            let s = r.path.as_ref()?.as_os_str().as_encoded_bytes().to_vec();
+            Some((res.node(t).name_bytes().to_vec(), s))
+        })
+        .collect();
+    let mut out: Vec<Vec<u8>> = (0..res.len())
         .map(NodeId::from_index)
         .filter(|&n| {
             let e = c.effective(res, n);
@@ -2469,7 +2486,26 @@ fn reference_protected(res: &ScanResult, c: &Classification, reg: &Registry) -> 
             })
         })
         .map(|n| crate::storage::locate::path_of(res, n))
-        .collect()
+        .collect();
+    for _ in 0..aliases.len() {
+        let mut more = Vec::new();
+        for p in &out {
+            for (stored, alias) in &aliases {
+                if let Some(rest) = crate::storage::locate::below(stored, p) {
+                    let mut q = alias.clone();
+                    q.extend_from_slice(rest);
+                    if !out.contains(&q) && !more.contains(&q) {
+                        more.push(q);
+                    }
+                }
+            }
+        }
+        if more.is_empty() {
+            break;
+        }
+        out.extend(more);
+    }
+    out
 }
 
 fn multi_tree(order: &[usize]) -> ScanResult {
@@ -2479,6 +2515,7 @@ fn multi_tree(order: &[usize]) -> ScanResult {
     home.top.kids.remove(b".claude".as_slice());
     home.dir(b".claude").state(b".claude", State::Excluded);
     home.dir(b"q/deep").state(b"q/deep", State::OtherFs);
+    home.dir(b"q/alias").state(b"q/alias", State::Excluded);
     let mut claude = Fx::new(b"/Users/u/.claude");
     claude
         .file(b".credentials.json", 1)
@@ -2486,7 +2523,10 @@ fn multi_tree(order: &[usize]) -> ScanResult {
         .file(b"projects/-w/s.jsonl", 3);
     let mut deep = Fx::new(b"/Users/u/q/deep/inner");
     deep.file(b".codex/auth.json", 1);
-    let mut all = [home, claude, deep];
+    // Related to the home only through a recorded alias.
+    let mut aliased = Fx::new(b"/fw/aliased");
+    aliased.file(b".codex/auth.json", 1);
+    let mut all = [home, claude, deep, aliased];
     let mut picked: Vec<&mut Fx> = Vec::new();
     let mut rest: Vec<Option<&mut Fx>> = all.iter_mut().map(Some).collect();
     for &i in order {
@@ -2494,20 +2534,29 @@ fn multi_tree(order: &[usize]) -> ScanResult {
             picked.push(f);
         }
     }
-    build_trees(&mut picked, Vec::new())
+    build_with_roots(
+        &mut picked,
+        &[("/Users/u/q/alias", DUPLICATE, "/fw/aliased")],
+    )
 }
 
 #[test]
 fn assessments_agree_with_a_naive_reference_across_trees() {
-    for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
         let res = multi_tree(&order);
-        let mut locs = locations();
-        locs.targets
-            .push(("ai.codex.home", b"/Users/u/q/deep/inner/.codex".to_vec()));
+        // The Codex home lies in the tree related to the home only
+        // through its alias.
+        let locs = moved("ai.codex.home", b"/Users/u/q/alias/.codex");
         let c = classify(&res, &locs, 1, &cancel_never).unwrap();
         let reg = builtin();
         let protected = reference_protected(&res, &c, &reg);
         assert!(protected.len() >= 3, "{protected:?}");
+        assert!(
+            protected
+                .iter()
+                .any(|p| p.as_slice() == b"/Users/u/q/alias/.codex/auth.json"),
+            "{protected:?}"
+        );
         let tools = ToolContext::unknown();
         let ax = assessor(&res, &c, &reg, &tools);
         for i in 0..res.len() {
@@ -2605,9 +2654,9 @@ fn metamorphic_unrelated_trees_and_root_order_change_nothing() {
     }
     // Root order of nested trees.
     let canon = |o: &[usize]| canon_all(&multi_tree(o));
-    let first = canon(&[0, 1, 2]);
-    assert_eq!(canon(&[2, 0, 1]), first);
-    assert_eq!(canon(&[1, 2, 0]), first);
+    let first = canon(&[0, 1, 2, 3]);
+    assert_eq!(canon(&[2, 0, 3, 1]), first);
+    assert_eq!(canon(&[3, 1, 2, 0]), first);
 }
 
 #[test]
@@ -2631,4 +2680,319 @@ fn a12_a_location_observed_twice_with_content_is_unresolved() {
         );
         assert_eq!(a.capability, Capability::Unsupported);
     }
+}
+
+// ---- alias-aware attachments (B10–B14)
+
+const SCANNED: crate::storage::RootStatus = crate::storage::RootStatus::Scanned;
+const DUPLICATE: crate::storage::RootStatus = crate::storage::RootStatus::Duplicate;
+
+fn descendants(a: &Assessment) -> Option<u32> {
+    a.reasons.iter().find_map(|r| match r {
+        Reason::Descendants { count, .. } => Some(*count),
+        _ => None,
+    })
+}
+
+/// `/Users/u` with an excluded `.claude`; the Claude home is scanned on its
+/// own as `/fw/claude` and related to the home **only** through the
+/// recorded alias `/Users/u/.claude` (the scanner matched that requested
+/// root to `/fw/claude` by identity). `order` permutes trees and records.
+fn alias_only(order: [usize; 2], extra: &[&'static str]) -> ScanResult {
+    let mut home = Fx::new(HOME);
+    home.file(b"p/x", 1)
+        .dir(b".claude")
+        .state(b".claude", State::Excluded);
+    for e in extra {
+        home.dir(e.as_bytes()).state(e.as_bytes(), State::Excluded);
+    }
+    let mut claude = Fx::new(b"/fw/claude");
+    claude.file(b".credentials.json", 1).file(b"debug/a.txt", 2);
+    let mut roots = vec![
+        ("/Users/u", SCANNED, "/Users/u"),
+        ("/fw/claude", SCANNED, "/fw/claude"),
+        ("/Users/u/.claude", DUPLICATE, "/fw/claude"),
+    ];
+    let spelled: Vec<String> = extra.iter().map(|e| format!("/Users/u/{e}")).collect();
+    for s in &spelled {
+        roots.push((s.as_str(), DUPLICATE, "/fw/claude"));
+    }
+    if order[0] == 1 {
+        roots.reverse();
+        build_with_roots(&mut [&mut claude, &mut home], &roots)
+    } else {
+        build_with_roots(&mut [&mut home, &mut claude], &roots)
+    }
+}
+
+#[test]
+fn b10_a_nested_tree_related_only_through_its_alias_dominates_its_ancestors() {
+    // Before Task 4b the home was `unknown` (the protected credentials of
+    // the alias-only tree were dropped).
+    for order in [[0, 1], [1, 0]] {
+        let res = alias_only(order, &[]);
+        let cred = assess(&res, "/fw/claude/.credentials.json");
+        assert_eq!(cred.disposition, Protected, "{cred:?}");
+        let claude = node(&res, "/fw/claude");
+        let home = node(&res, "/Users/u");
+        // The alias spelling resolves to the nested tree; the placeholder
+        // is the home's own child.
+        assert_eq!(node(&res, "/Users/u/.claude"), claude);
+        let placeholder = res.node(home).child(b".claude").unwrap();
+        let reg = builtin();
+        let c = run(&res);
+        let tools = ToolContext::unknown();
+        let ax = assessor(&res, &c, &reg, &tools);
+        for (p, n) in [("/Users/u", home), ("placeholder", placeholder)] {
+            let a = ax.assess(n);
+            check_invariants(&a);
+            assert_eq!(a.disposition, Protected, "{order:?} {p}: {a:?}");
+            assert_eq!(a.capability, Capability::Unsupported);
+            assert!(
+                has(&a, |r| *r == Reason::NestedTree { tree: claude }),
+                "{a:?}"
+            );
+        }
+        // Unrelated entries of the home are untouched.
+        assert_ne!(assess(&res, "/Users/u/p").disposition, Protected);
+    }
+}
+
+#[test]
+fn b11_aliases_on_the_enclosing_side_and_on_both_sides() {
+    // The home itself is stored under another spelling and recorded as
+    // `/Users/u`; the nested tree is attached through the home's alias,
+    // and (second case) through an alias of its own as well.
+    for nested_alias in [false, true] {
+        let mut home = Fx::new(b"/v/Users/u");
+        home.file(b"p/x", 1)
+            .dir(b".claude")
+            .state(b".claude", State::Excluded);
+        let stored: &[u8] = if nested_alias {
+            b"/fw/claude"
+        } else {
+            b"/Users/u/.claude"
+        };
+        let mut claude = Fx::new(stored);
+        claude.file(b".credentials.json", 1);
+        let stored = std::str::from_utf8(stored).unwrap();
+        let mut roots = vec![
+            ("/v/Users/u", SCANNED, "/v/Users/u"),
+            ("/Users/u", DUPLICATE, "/v/Users/u"),
+            (stored, SCANNED, stored),
+        ];
+        if nested_alias {
+            roots.push(("/Users/u/.claude", DUPLICATE, "/fw/claude"));
+        }
+        let res = build_with_roots(&mut [&mut home, &mut claude], &roots);
+        let att = crate::storage::locate::attachments(&res);
+        let t = node(&res, stored);
+        let mine: Vec<_> = att.iter().filter(|a| a.tree == t).collect();
+        assert_eq!(mine.len(), 1, "{mine:?}");
+        assert_eq!(mine[0].alias, nested_alias);
+        assert_eq!(
+            mine[0].anchor,
+            crate::storage::locate::Anchor::At(node(&res, "/v/Users/u"))
+        );
+        let a = assess(&res, "/v/Users/u");
+        check_invariants(&a);
+        assert_eq!(a.disposition, Protected, "{nested_alias}: {a:?}");
+    }
+}
+
+#[test]
+fn b12_several_relationships_count_each_tree_once() {
+    // The same tree recorded under two spellings inside the home (and an
+    // equivalent spelling that resolves to the same relationship): the
+    // home's fold counts the nested content once, as with one relationship.
+    let one = alias_only([0, 1], &[]);
+    let two = alias_only([0, 1], &["alt"]);
+    let claude = node(&two, "/fw/claude");
+    let att = crate::storage::locate::attachments(&two);
+    assert_eq!(
+        att.iter().filter(|a| a.tree == claude).count(),
+        2,
+        "{att:?}"
+    );
+    let (a1, a2) = (assess(&one, "/Users/u"), assess(&two, "/Users/u"));
+    check_invariants(&a2);
+    assert_eq!(a2.disposition, Protected);
+    assert!(descendants(&a1).is_some());
+    assert_eq!(descendants(&a1), descendants(&a2), "{a1:?}\n{a2:?}");
+    // Each placeholder sees the tree and counts it once.
+    let c = run(&two);
+    let reg = builtin();
+    let tools = ToolContext::unknown();
+    let ax = assessor(&two, &c, &reg, &tools);
+    let home = node(&two, "/Users/u");
+    let inner = ax.assess(claude);
+    for p in [b".claude".as_slice(), b"alt"] {
+        let a = ax.assess(two.node(home).child(p).unwrap());
+        assert_eq!(a.disposition, Protected, "{p:?}");
+        assert_eq!(descendants(&a), descendants(&inner).map(|n| n + 1), "{a:?}");
+    }
+}
+
+#[test]
+fn b13_transitive_and_conflicting_relationships() {
+    // home ⊃ A (alias /Users/u/a) ⊃ B (alias /fw/a/b): B's protected
+    // content reaches the home once, through two relationships.
+    let mut home = Fx::new(HOME);
+    home.dir(b"a").state(b"a", State::Excluded);
+    let mut a = Fx::new(b"/fw/a");
+    a.file(b"x", 1).dir(b"b").state(b"b", State::Excluded);
+    let mut b = Fx::new(b"/fw/b");
+    b.file(b".claude/.credentials.json", 1);
+    let roots = [
+        ("/Users/u", SCANNED, "/Users/u"),
+        ("/fw/a", SCANNED, "/fw/a"),
+        ("/fw/b", SCANNED, "/fw/b"),
+        ("/Users/u/a", DUPLICATE, "/fw/a"),
+        ("/fw/a/b", DUPLICATE, "/fw/b"),
+    ];
+    let locs = moved("ai.claude.home", b"/fw/b/.claude");
+    let res = build_with_roots(&mut [&mut home, &mut a, &mut b], &roots);
+    let c = classify(&res, &locs, 1, &cancel_never).unwrap();
+    let reg = builtin();
+    assert_eq!(
+        assess_in(&res, &c, &reg, "/fw/b/.claude/.credentials.json").disposition,
+        Protected
+    );
+    // B's restrictive entries (its Claude home and the credentials).
+    let own = descendants(&assess_in(&res, &c, &reg, "/fw/b"));
+    assert_eq!(own, Some(2));
+    for p in ["/Users/u", "/Users/u/a", "/fw/a", "/fw/a/b"] {
+        let x = assess_in(&res, &c, &reg, p);
+        check_invariants(&x);
+        assert_eq!(x.disposition, Protected, "{p}: {x:?}");
+        assert_eq!(descendants(&x), own, "{p}: {x:?}");
+        assert!(!has(&x, |r| matches!(
+            r,
+            Reason::InconsistentAttachment { .. }
+        )));
+    }
+    // Conflicting: the alias spelling of A names an entry of the home with
+    // content of its own (the same location observed twice).
+    let mut home = Fx::new(HOME);
+    home.file(b"a/other", 1);
+    let mut a = Fx::new(b"/fw/a");
+    a.file(b"x", 1);
+    let res = build_with_roots(
+        &mut [&mut home, &mut a],
+        &[
+            ("/Users/u", SCANNED, "/Users/u"),
+            ("/fw/a", SCANNED, "/fw/a"),
+            ("/Users/u/a", DUPLICATE, "/fw/a"),
+        ],
+    );
+    for p in ["/Users/u", "/Users/u/a", "/fw/a"] {
+        let x = assess(&res, p);
+        check_invariants(&x);
+        assert!(
+            has(&x, |r| matches!(r, Reason::DuplicateObservation { .. })),
+            "{p}: {x:?}"
+        );
+        assert_eq!(x.capability, Capability::Unsupported);
+    }
+}
+
+/// `/x` and `/y`, each recorded (by alias) inside the other: relationships
+/// no consistent scan can produce.
+fn cyclic(order: [usize; 2]) -> ScanResult {
+    let mut x = Fx::new(b"/x");
+    x.file(b"f", 1).dir(b"y").state(b"y", State::Excluded);
+    let mut y = Fx::new(b"/y");
+    y.file(b".claude/.credentials.json", 1)
+        .dir(b"x")
+        .state(b"x", State::Excluded);
+    let roots = [
+        ("/x", SCANNED, "/x"),
+        ("/y", SCANNED, "/y"),
+        ("/x/y", DUPLICATE, "/y"),
+        ("/y/x", DUPLICATE, "/x"),
+    ];
+    if order[0] == 0 {
+        build_with_roots(&mut [&mut x, &mut y], &roots)
+    } else {
+        build_with_roots(&mut [&mut y, &mut x], &roots)
+    }
+}
+
+#[test]
+fn b14_cyclic_relationships_terminate_and_are_reported() {
+    let locs = moved("ai.claude.home", b"/y/.claude");
+    let reg = builtin();
+    let tools = ToolContext::unknown();
+    for order in [[0, 1], [1, 0]] {
+        let res = cyclic(order);
+        let c = classify(&res, &locs, 1, &cancel_never).unwrap();
+        let ax = assessor(&res, &c, &reg, &tools);
+        let first = node(&res, "/x");
+        assert_eq!(
+            ax.assess(node(&res, "/y/.claude/.credentials.json"))
+                .disposition,
+            Protected
+        );
+        let (x, y) = (node(&res, "/x"), node(&res, "/y"));
+        let px = res.node(x).child(b"y").unwrap();
+        let py = res.node(y).child(b"x").unwrap();
+        for (p, n) in [("/x", x), ("/x/y", px), ("/y", y), ("/y/x", py)] {
+            let a = ax.assess(n);
+            check_invariants(&a);
+            assert!(
+                has(&a, |r| *r == Reason::InconsistentAttachment { tree: first }),
+                "{order:?} {p}: {a:?}"
+            );
+            assert_eq!(a.capability, Capability::Unsupported);
+            // Protected content still dominates, counted once.
+            assert_eq!(a.disposition, Protected, "{p}: {a:?}");
+            assert_eq!(descendants(&a), Some(2), "{p}: {a:?}");
+        }
+        // Every entry is assessable (the walks terminate).
+        for i in 0..res.len() {
+            check_invariants(&ax.assess(NodeId::from_index(i)));
+        }
+    }
+}
+
+#[test]
+fn metamorphic_alias_order_and_equivalent_spellings_change_nothing() {
+    let reg = builtin();
+    let tools = claude_release();
+    let canon_all = |res: &ScanResult| {
+        let c = run(res);
+        let ax = assessor(res, &c, &reg, &tools);
+        let mut out: Vec<(Vec<u8>, String)> = (0..res.len())
+            .map(NodeId::from_index)
+            .map(|n| {
+                (
+                    crate::storage::locate::path_of(res, n),
+                    canonical(res, &reg, &ax.assess(n)),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let base = canon_all(&alias_only([0, 1], &[]));
+    assert_eq!(canon_all(&alias_only([1, 0], &[])), base);
+    // An equivalent spelling (the stored path recorded again) adds no
+    // relationship.
+    let mut home = Fx::new(HOME);
+    home.file(b"p/x", 1)
+        .dir(b".claude")
+        .state(b".claude", State::Excluded);
+    let mut claude = Fx::new(b"/fw/claude");
+    claude.file(b".credentials.json", 1).file(b"debug/a.txt", 2);
+    let res = build_with_roots(
+        &mut [&mut home, &mut claude],
+        &[
+            ("/Users/u", SCANNED, "/Users/u"),
+            ("/fw/claude", SCANNED, "/fw/claude"),
+            ("/Users/u/.claude", DUPLICATE, "/fw/claude"),
+            ("/Users/u/.claude", DUPLICATE, "/fw/claude"),
+            ("/fw/claude", DUPLICATE, "/fw/claude"),
+        ],
+    );
+    assert_eq!(canon_all(&res), base);
 }

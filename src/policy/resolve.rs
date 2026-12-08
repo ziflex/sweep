@@ -98,6 +98,9 @@ pub enum Boundary {
     /// The same location is observed twice with content (a nested tree and
     /// a non-placeholder entry of another tree).
     ConflictingRepresentation { other: NodeId },
+    /// The relationships between independently scanned trees below the
+    /// entry contradict each other (a tree lies inside itself).
+    InconsistentAttachment { tree: NodeId },
     /// A companion file is not a regular file.
     IrregularCompanion { entry: NodeId },
     /// The observation needed to establish the unit is incomplete.
@@ -214,6 +217,11 @@ pub enum Reason {
     /// (too weak, or not applicable): membership is not established for
     /// cleanup.
     MembershipUnqualified { policy: PolicyId },
+    /// The scanner-established relationships between trees contradict
+    /// each other: a tree lies (transitively) inside itself (`tree` is the
+    /// first such tree in path order). Each tree's content is still
+    /// counted once.
+    InconsistentAttachment { tree: NodeId },
 }
 
 impl Reason {
@@ -244,6 +252,7 @@ impl Reason {
             Reason::DuplicateObservation { .. } => (21, 0, 0),
             Reason::NoReleaseCorrespondence { policy } => (22, policy.0, 0),
             Reason::MembershipUnqualified { policy } => (23, policy.0, 0),
+            Reason::InconsistentAttachment { .. } => (24, 0, 0),
         }
     }
 }
@@ -358,15 +367,29 @@ pub struct Assessor<'a> {
     /// entries whose `up` is `k - 1` (`k = 0`: no labelled ancestor).
     kids: Vec<u32>,
     kid_start: Vec<u32>,
-    /// Per tree (aligned with `res.trees()`).
+    /// Every attachment, grouped by tree in tree order: tree `t`'s are
+    /// `attach[att_start[t]..att_start[t + 1]]` (`t` is the index in
+    /// `res.trees()`). A tree may have several (aliases).
     attach: Vec<Attachment>,
-    /// Fold of every labelled entry of the tree and of the trees attached
-    /// inside it, transitively.
-    tree_facts: Vec<Facts>,
-    /// The tree's representation in another tree has content of its own.
+    att_start: Vec<u32>,
+    /// Fold of every labelled entry of each tree, itself only: nested
+    /// trees are merged per assessment, each once.
+    tree_own: Vec<Facts>,
+    /// Trees directly inside each tree (an attachment of the inner tree
+    /// anchored or represented in it): `inner[inner_start[t]..
+    /// inner_start[t + 1]]`, sorted, without duplicates.
+    inner: Vec<u32>,
+    inner_start: Vec<u32>,
+    /// Per tree: it lies (transitively) inside itself. Scanner identity
+    /// makes this impossible for consistent relationships, so it is
+    /// reported, never resolved.
+    cyclic: Vec<bool>,
+    /// Per attachment: the representation in another tree has content of
+    /// its own.
     tree_conflict: Vec<bool>,
-    /// The tree holding each attachment's anchor and representation (or
-    /// [`NO`]): an assessment only checks attachments into its own tree.
+    /// Per attachment: the tree roots holding its anchor and
+    /// representation (or [`NO`]): an assessment only checks attachments
+    /// into its own tree.
     tree_anchor_in: Vec<(u32, u32)>,
     /// `(tree root, rank in path order)`, sorted by root id: trees are
     /// ordered by path, so entries of different trees compare by rank.
@@ -413,7 +436,11 @@ impl<'a> Assessor<'a> {
             kids: Vec::new(),
             kid_start: Vec::new(),
             attach: Vec::new(),
-            tree_facts: Vec::new(),
+            att_start: Vec::new(),
+            tree_own: Vec::new(),
+            inner: Vec::new(),
+            inner_start: Vec::new(),
+            cyclic: Vec::new(),
             tree_conflict: Vec::new(),
             tree_anchor_in: Vec::new(),
             tree_rank: Vec::new(),
@@ -500,10 +527,12 @@ impl<'a> Assessor<'a> {
         self.up.capacity() * 4
             + self.cover.capacity() * 2
             + self.cover_at.capacity() * 4
-            + (self.contrib.capacity() + self.below.capacity() + self.tree_facts.capacity())
+            + (self.contrib.capacity() + self.below.capacity() + self.tree_own.capacity())
                 * std::mem::size_of::<Facts>()
             + (self.kids.capacity() + self.kid_start.capacity()) * 4
             + self.attach.capacity() * std::mem::size_of::<Attachment>()
+            + (self.att_start.capacity() + self.inner.capacity() + self.inner_start.capacity()) * 4
+            + self.cyclic.capacity()
             + self.tree_conflict.capacity()
             + (self.tree_anchor_in.capacity() + self.tree_rank.capacity()) * 8
             + self.suffixes.capacity() * std::mem::size_of::<&str>()
@@ -697,11 +726,13 @@ impl<'a> Assessor<'a> {
         };
         let mut nested = NO;
         let mut duplicate = NO;
-        let mine = if self.attach.len() > 1 {
+        let mine = if self.tree_own.len() > 1 {
             locate::tree_of(res, node).0
         } else {
             NO
         };
+        // Trees attached (by any spelling) at or below the entry.
+        let mut direct: Vec<u32> = Vec::new();
         for (k, at) in self.attach.iter().enumerate() {
             let (anchor_in, rep_in) = self.tree_anchor_in[k];
             if anchor_in != mine && rep_in != mine && at.tree != node {
@@ -714,17 +745,44 @@ impl<'a> Assessor<'a> {
                 Anchor::At(x) | Anchor::Below(x) => x == node || self.is_below(x, node),
                 Anchor::Detached => false,
             };
-            if anchored || rep_here {
-                f = self.merge(f, self.tree_facts[k]);
+            if (anchored || rep_here)
+                && let Some(t) = self.tree_index(at.tree).and_then(|t| u32::try_from(t).ok())
+            {
+                direct.push(t);
                 nested = self.path_min(nested, at.tree.0);
             }
             if self.tree_conflict[k] && (rep_here || at.tree == node) {
                 duplicate = self.path_min(duplicate, at.tree.0);
             }
         }
+        // Everything logically inside: each tree once, however many
+        // relationships lead to it.
+        let mut inconsistent = NO;
+        if !direct.is_empty() {
+            let mine = self.tree_index(NodeId(mine)).unwrap_or(usize::MAX);
+            let inside = self.inside(&direct);
+            // Relationships that place the entry's own tree inside itself
+            // put all of it logically below the entry: fold the whole tree
+            // (which holds the entry's subtree) instead, still once.
+            if inside.contains(&mine) {
+                f = Facts::NONE;
+            }
+            for t in inside {
+                if self.cyclic[t] {
+                    inconsistent = self.path_min(inconsistent, res.trees()[t].0);
+                }
+                f = self.merge(f, self.tree_own[t]);
+            }
+        }
         if nested != NO {
             reasons.push(Reason::NestedTree {
                 tree: NodeId(nested),
+            });
+        }
+        if inconsistent != NO {
+            capability = Capability::Unsupported;
+            reasons.push(Reason::InconsistentAttachment {
+                tree: NodeId(inconsistent),
             });
         }
         if duplicate != NO {
@@ -735,6 +793,9 @@ impl<'a> Assessor<'a> {
         }
         let unit = match unit {
             CleanupUnit::Unresolved(_) => unit,
+            _ if inconsistent != NO => CleanupUnit::Unresolved(Boundary::InconsistentAttachment {
+                tree: NodeId(inconsistent),
+            }),
             _ if duplicate != NO
                 && self.attach.iter().any(|a| {
                     a.representation == Some(node) || (a.tree == node && a.representation.is_some())
@@ -1085,31 +1146,56 @@ impl<'a> Assessor<'a> {
             }
             cur = res.node(a).parent();
         }
-        // Across attachments: the logical ancestors in other trees.
-        let mut tree = locate::tree_of(res, node);
-        for _ in 0..self.attach.len() {
-            let Some(k) = self.tree_index(tree) else {
-                break;
-            };
-            let start = match self.attach[k].anchor {
-                Anchor::At(x) | Anchor::Below(x) => x,
-                Anchor::Detached => break,
-            };
-            let mut cur = Some(start);
-            while let Some(a) = cur {
-                if let Some(i) = self.index_of(a)
-                    && let Some(def) = self.unit_defining(i)
-                {
-                    let floor = match def {
-                        Ok((_, p)) if p.disposition.is_restrictive() => p.disposition,
-                        Ok(_) => Disposition::Conditional,
-                        Err(()) => Disposition::Unknown,
-                    };
-                    return Enclosure::CrossTree { anchor: a, floor };
+        // Across attachments: the logical ancestors in other trees, by
+        // every relationship (aliases included), each tree once. The most
+        // restrictive enclosing artifact wins: protected content dominates
+        // every unit that logically contains the entry.
+        let Some(first) = self.tree_index(locate::tree_of(res, node)) else {
+            return Enclosure::None;
+        };
+        let mut seen = vec![false; self.tree_own.len()];
+        seen[first] = true;
+        let mut queue = vec![first];
+        let mut best: Option<(NodeId, Disposition)> = None;
+        while let Some(t) = queue.pop() {
+            let (s, e) = (self.att_start[t] as usize, self.att_start[t + 1] as usize);
+            for at in &self.attach[s..e] {
+                let anchor = match at.anchor {
+                    Anchor::At(x) | Anchor::Below(x) => Some(x),
+                    Anchor::Detached => None,
+                };
+                let rep_parent = at.representation.and_then(|r| res.node(r).parent());
+                for start in [anchor, rep_parent].into_iter().flatten() {
+                    match self.unit_above(start) {
+                        Some((a, floor)) => {
+                            let better = match best {
+                                None => true,
+                                Some((b, g)) => {
+                                    match floor.restrictiveness().cmp(&g.restrictiveness()) {
+                                        Ordering::Greater => true,
+                                        Ordering::Less => false,
+                                        Ordering::Equal => self.path_min(a.0, b.0) == a.0,
+                                    }
+                                }
+                            };
+                            if better {
+                                best = Some((a, floor));
+                            }
+                        }
+                        None => {
+                            if let Some(u) = self.tree_index(locate::tree_of(res, start))
+                                && !seen[u]
+                            {
+                                seen[u] = true;
+                                queue.push(u);
+                            }
+                        }
+                    }
                 }
-                cur = res.node(a).parent();
             }
-            tree = locate::tree_of(res, start);
+        }
+        if let Some((anchor, floor)) = best {
+            return Enclosure::CrossTree { anchor, floor };
         }
         Enclosure::None
     }
@@ -1219,9 +1305,62 @@ impl<'a> Assessor<'a> {
         None
     }
 
+    /// The nearest unit-defining entry at or above `start` in its tree,
+    /// with the floor it sets for what it encloses.
+    fn unit_above(&self, start: NodeId) -> Option<(NodeId, Disposition)> {
+        let mut cur = Some(start);
+        while let Some(a) = cur {
+            if let Some(i) = self.index_of(a)
+                && let Some(def) = self.unit_defining(i)
+            {
+                let floor = match def {
+                    Ok((_, p)) if p.disposition.is_restrictive() => p.disposition,
+                    Ok(_) => Disposition::Conditional,
+                    Err(()) => Disposition::Unknown,
+                };
+                return Some((a, floor));
+            }
+            cur = self.res.node(a).parent();
+        }
+        None
+    }
+
+    /// Index of the tree rooted at `root` in `res.trees()`.
     fn tree_index(&self, root: NodeId) -> Option<usize> {
-        // Few trees: a scan is cheaper than an index.
-        self.attach.iter().position(|a| a.tree == root)
+        let k = self.tree_rank.binary_search_by_key(&root.0, |r| r.0).ok()?;
+        Some(self.tree_rank[k].1 as usize)
+    }
+
+    /// The trees reachable from `from` through "directly inside"
+    /// relationships, `from` included, each once, in ascending index order.
+    /// Terminates on cycles (visited set).
+    fn inside(&self, from: &[u32]) -> Vec<usize> {
+        let mut seen = vec![false; self.tree_own.len()];
+        let mut stack: Vec<usize> = Vec::with_capacity(from.len());
+        for &t in from {
+            let t = t as usize;
+            if !seen[t] {
+                seen[t] = true;
+                stack.push(t);
+            }
+        }
+        while let Some(t) = stack.pop() {
+            let (s, e) = (
+                self.inner_start[t] as usize,
+                self.inner_start[t + 1] as usize,
+            );
+            for &u in &self.inner[s..e] {
+                let u = u as usize;
+                if !seen[u] {
+                    seen[u] = true;
+                    stack.push(u);
+                }
+            }
+        }
+        seen.iter()
+            .enumerate()
+            .filter_map(|(t, s)| s.then_some(t))
+            .collect()
     }
 
     /// Every label stored on a direct entry, both layers and alternatives.
@@ -1363,62 +1502,136 @@ impl<'a> Assessor<'a> {
         }
     }
 
-    /// Attachments and per-tree folds, nested trees included transitively
-    /// (a tree is attached once, so nothing is counted twice).
+    /// Attachments (every relationship of every tree, aliases included),
+    /// each tree's own fold, the "directly inside" graph between trees and
+    /// the trees on a cycle of it. Folds are combined per assessment, each
+    /// tree once, so no relationship counts a tree twice. Cost is linear in
+    /// trees plus attachments.
     fn prepare_trees(&mut self, cancelled: &dyn Fn() -> bool) -> Result<(), AssessError> {
         let res = self.res;
+        let trees = res.trees().len();
         self.attach = locate::attachments(res);
-        let t = self.attach.len();
-        let mut own = Vec::with_capacity(t);
-        let mut conflict = Vec::with_capacity(t);
-        for a in &self.attach {
+        let mut own = Vec::with_capacity(trees);
+        for &t in res.trees() {
             if cancelled() {
                 return Err(AssessError::Cancelled);
             }
-            own.push(self.subtree_facts(a.tree));
+            own.push(self.subtree_facts(t));
+        }
+        let mut start = vec![0u32; trees + 1];
+        let mut conflict = Vec::with_capacity(self.attach.len());
+        let mut anchor_in = Vec::with_capacity(self.attach.len());
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        for a in &self.attach {
+            let Some(j) = self.tree_index(a.tree) else {
+                continue;
+            };
+            start[j + 1] += 1;
             conflict.push(a.representation.is_some_and(|r| {
                 let n = res.node(r);
                 !n.state().skipped() && n.child_count() > 0
             }));
-        }
-        // Children of each tree in the attachment forest.
-        let mut parent = vec![usize::MAX; t];
-        for (k, a) in self.attach.iter().enumerate() {
-            if let Anchor::At(x) | Anchor::Below(x) = a.anchor
-                && let Some(j) = self.tree_index(locate::tree_of(res, x))
-                && j != k
-            {
-                parent[k] = j;
+            let anchor = match a.anchor {
+                Anchor::At(x) | Anchor::Below(x) => locate::tree_of(res, x).0,
+                Anchor::Detached => NO,
+            };
+            let rep = a.representation.map_or(NO, |r| locate::tree_of(res, r).0);
+            anchor_in.push((anchor, rep));
+            for outer in [anchor, rep] {
+                if outer != NO
+                    && let Some(i) = self.tree_index(NodeId(outer))
+                    && i != j
+                {
+                    edges.push((
+                        u32::try_from(i).unwrap_or(NO),
+                        u32::try_from(j).unwrap_or(NO),
+                    ));
+                }
             }
         }
-        // Each tree's fold reaches every ancestor tree once (bounded: an
-        // attachment cycle, which aliases could in principle produce, adds
-        // nothing a second time that changes the fold's dispositions).
-        let mut total = own.clone();
-        for k in 0..t {
-            let mut seen = 0usize;
-            let mut j = parent[k];
-            while j != usize::MAX && j != k && seen < t {
-                total[j] = self.merge(total[j], own[k]);
-                j = parent[j];
-                seen += 1;
-            }
+        for k in 1..start.len() {
+            start[k] += start[k - 1];
         }
-        self.tree_facts = total;
+        edges.sort_unstable();
+        edges.dedup();
+        let mut inner_start = vec![0u32; trees + 1];
+        for &(i, _) in &edges {
+            inner_start[i as usize + 1] += 1;
+        }
+        for k in 1..inner_start.len() {
+            inner_start[k] += inner_start[k - 1];
+        }
+        self.inner = edges.iter().map(|e| e.1).collect();
+        self.inner_start = inner_start;
+        self.att_start = start;
+        self.tree_own = own;
         self.tree_conflict = conflict;
-        self.tree_anchor_in = self
-            .attach
-            .iter()
-            .map(|a| {
-                let anchor = match a.anchor {
-                    Anchor::At(x) | Anchor::Below(x) => locate::tree_of(res, x).0,
-                    Anchor::Detached => NO,
-                };
-                let rep = a.representation.map_or(NO, |r| locate::tree_of(res, r).0);
-                (anchor, rep)
-            })
-            .collect();
+        self.tree_anchor_in = anchor_in;
+        self.cyclic = self.cycles();
         Ok(())
+    }
+
+    /// Trees on a cycle of the "directly inside" graph (a strongly
+    /// connected component with more than one tree; there are no self
+    /// loops). Iterative Tarjan: linear in trees plus edges.
+    fn cycles(&self) -> Vec<bool> {
+        let n = self.tree_own.len();
+        let mut index = vec![NO; n];
+        let mut low = vec![0u32; n];
+        let mut on = vec![false; n];
+        let mut comp: Vec<usize> = Vec::new();
+        let mut cyclic = vec![false; n];
+        let mut next = 0u32;
+        // (tree, next edge position)
+        let mut call: Vec<(usize, usize)> = Vec::new();
+        for root in 0..n {
+            if index[root] != NO {
+                continue;
+            }
+            call.push((root, self.inner_start[root] as usize));
+            index[root] = next;
+            low[root] = next;
+            next += 1;
+            comp.push(root);
+            on[root] = true;
+            while let Some(&mut (v, ref mut pos)) = call.last_mut() {
+                let end = self.inner_start[v + 1] as usize;
+                if *pos < end {
+                    let w = self.inner[*pos] as usize;
+                    *pos += 1;
+                    if index[w] == NO {
+                        index[w] = next;
+                        low[w] = next;
+                        next += 1;
+                        comp.push(w);
+                        on[w] = true;
+                        call.push((w, self.inner_start[w] as usize));
+                    } else if on[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
+                    continue;
+                }
+                call.pop();
+                if let Some(&(u, _)) = call.last() {
+                    low[u] = low[u].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut size = 0usize;
+                    let at = comp.iter().rposition(|x| *x == v).unwrap_or(0);
+                    for &x in &comp[at..] {
+                        on[x] = false;
+                        size += 1;
+                    }
+                    if size > 1 {
+                        for &x in &comp[at..] {
+                            cyclic[x] = true;
+                        }
+                    }
+                    comp.truncate(at);
+                }
+            }
+        }
+        cyclic
     }
 
     /// Fold over the labelled entries below an entry without a direct

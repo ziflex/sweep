@@ -117,6 +117,9 @@ fn render(res: &ScanResult, a: &Assessment) -> String {
             Reason::DuplicateObservation { tree } => {
                 format!("DuplicateObservation {}", path(res, tree))
             }
+            Reason::InconsistentAttachment { tree } => {
+                format!("InconsistentAttachment {}", path(res, tree))
+            }
             other => format!("{other:?}"),
         })
         .collect();
@@ -137,6 +140,9 @@ fn render(res: &ScanResult, a: &Assessment) -> String {
                 format!("conflicting {}", path(res, other))
             }
             Boundary::IrregularCompanion { entry } => format!("irregular {}", path(res, entry)),
+            Boundary::InconsistentAttachment { tree } => {
+                format!("inconsistent {}", path(res, tree))
+            }
             other => format!("{other:?}"),
         },
         u => format!("{u:?}"),
