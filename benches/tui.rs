@@ -29,6 +29,7 @@ use sweep::tui::listing::{Listing, ListingKey};
 use sweep::tui::query::{self, FilesSpec, SearchSpec, SelectionSpec};
 use sweep::tui::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use sweep::tui::{Config, Msg, ScanRequest, Scope, views};
+use sweep::tui::{locate, reconcile};
 
 const BASE_NS: i64 = 1_700_000_000 * 1_000_000_000;
 
@@ -227,8 +228,8 @@ fn trees(c: &mut Criterion) {
     } else {
         &[("100k", 8)]
     };
-    for &(label, files) in sizes {
-        let res = tree(files);
+    for &(label, per_dir) in sizes {
+        let res = tree(per_dir);
         let entries = res.totals().entries();
         if full_run() {
             eprintln!(
@@ -298,8 +299,58 @@ fn trees(c: &mut Criterion) {
         g.bench_function("selection_local_unique_everything", |bch| {
             bch.iter(|| query::selection(&res, &all, &never).unwrap())
         });
+        g.bench_function("details_scroll_and_frame_200x60", |bch| {
+            let mut a = app(&res);
+            key(&mut a, KeyCode::Char('I'));
+            let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
+            bch.iter(|| {
+                key(&mut a, KeyCode::Down);
+                key(&mut a, KeyCode::Up);
+                term.draw(|f| views::render(f, &a)).unwrap();
+            })
+        });
         g.finish();
+
+        // Carrying a selection across a rescan: an identical second result
+        // (every entry kept, the most expensive outcome), against the
+        // path-only lookup the explorer did before identities were checked.
+        if label == "100k" || full_run() {
+            let again = tree(per_dir);
+            let mut g = c.benchmark_group(format!("tui/{label}/rescan"));
+            g.sample_size(10);
+            // 10k selected, then 100k (everything on the ~100k tree).
+            for n in [10_000usize, 100_000.min(res.len())] {
+                let picked = spread(&res, n);
+                let carried = reconcile::capture(&res, picked.iter().copied());
+                assert_eq!(reconcile::reconcile(carried.clone(), &again).kept.len(), n);
+                g.bench_function(
+                    format!("capture_and_reconcile_{}k", n.div_ceil(1000)),
+                    |bch| {
+                        bch.iter(|| {
+                            let c = reconcile::capture(&res, picked.iter().copied());
+                            reconcile::reconcile(c, &again)
+                        })
+                    },
+                );
+                g.bench_function(format!("path_only_carry_{}k", n.div_ceil(1000)), |bch| {
+                    bch.iter(|| {
+                        picked
+                            .iter()
+                            .filter_map(|&id| locate::find(&again, &locate::path_of(&res, id)))
+                            .count()
+                    })
+                });
+            }
+            g.finish();
+        }
     }
+}
+
+/// `n` entries spread evenly over the result (directories and files).
+fn spread(res: &ScanResult, n: usize) -> Vec<NodeId> {
+    let len = res.len();
+    assert!(n <= len);
+    (0..n).map(|i| NodeId::from_index(i * len / n)).collect()
 }
 
 fn wide_dir(c: &mut Criterion) {
