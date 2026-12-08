@@ -121,6 +121,18 @@ merge or delete it from here.
     specific first); context from a location outside the scan carries its
     provenance and is at most `inferred`. Inclusive group figures are computed
     for the selection being reported, never precomputed before filtering.
+18. **Policy states consequences, never permission.** `policy` assesses
+    classified entries (disposition, impacts, preconditions, typed reasons)
+    from a static table bound to classification **rule ids**, never to
+    kinds; a rule without a policy is `unknown`. It is pure (no filesystem,
+    process, Git, thread or environment access) and nothing it returns
+    authorizes anything: unknown or ambiguous evidence is never affirmative,
+    a protected descendant always dominates its ancestors, incomplete
+    observation cannot establish the absence of protected content,
+    contextual labels never qualify an enclosing artifact, and every
+    affirmative result requires live revalidation. `classify` never imports
+    `policy`. Every policy is documented in docs/policy.md and its evidence
+    in docs/research/sources.md, with its status and version range.
 
 No async runtime, plugin framework, daemon, database or speculative abstraction
 layers. New dependencies need a reason recorded in architecture.md and must pass
@@ -129,7 +141,7 @@ layers. New dependencies need a reason recorded in architecture.md and must pass
 ## Layout
 
 See the table in docs/architecture.md. Rule of thumb: logic goes in
-`scanner`/`storage`/`report`/`targets`/`classify`; explorer state and interaction go in
+`scanner`/`storage`/`report`/`targets`/`classify`/`policy`; explorer state and interaction go in
 `tui` (`tui::app` is pure: messages in, effects out); `cli` only wires;
 `main.rs` is thin.
 
@@ -147,7 +159,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
-| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify::` |
+| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify:: policy::` |
 | Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
 | Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
 
@@ -174,6 +186,12 @@ The toolchain is pinned in `rust-toolchain.toml`.
   positive and a negative-control test in `src/classify/tests.rs`, and never
   raise confidence beyond the evidence (name-only evidence is never
   `recognized`). Classification output must stay independent of worker count.
+* Policy changes keep `builtin_registry_is_valid_and_binds_existing_rules`,
+  `policies_are_documented` and `policy_sources_are_inventoried` green, cite
+  evidence with its status (never stronger than the research shows), carry a
+  positive and a negative-control test in `src/policy/tests.rs`, and keep the
+  invariant tests and `tests/policy.rs` (worker-count and root-order
+  determinism) green. Never add a permission field or vocabulary.
 * Anything touching traversal, aggregation or cancellation adds a regression
   test in `tests/scanner.rs` and keeps the worker-count determinism test green.
 * Changes to the JSON output follow the versioning rules in

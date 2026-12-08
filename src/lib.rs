@@ -9,6 +9,7 @@
 pub mod classify;
 pub mod cli;
 pub mod platform;
+pub mod policy;
 pub mod report;
 pub mod scanner;
 pub mod storage;

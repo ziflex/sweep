@@ -12,6 +12,13 @@ never says what may be deleted.
 > and, for a later component, a policy question. See
 > [accounting.md](accounting.md) for why even "reclaimable" cannot be derived
 > from sizes.
+>
+> **Boundary with cleanup policy.** The policy layer ([policy.md](policy.md))
+> consumes these labels by *rule id* and states the consequences and
+> prerequisites of removal; it never feeds back into classification
+> (`classify` does not import `policy`), a label's kind or confidence is never
+> a cleanup claim, and a recognized label without a qualified policy resolves
+> to `unknown`.
 
 ## Contents
 

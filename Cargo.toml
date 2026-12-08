@@ -61,6 +61,10 @@ harness = false
 name = "classify"
 harness = false
 
+[[bench]]
+name = "policy"
+harness = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -22,6 +22,7 @@ src/storage/                arena builder, immutable ScanResult, aggregation, pa
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
 src/targets/                registry of well-known locations, passive resolution, opt-in probes
 src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
+src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code, library only)
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
 src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader
@@ -31,7 +32,8 @@ src/testkit.rs              in-memory Provider with fault injection and gates (t
 
 Dependency direction: `cli → report → storage ← scanner → platform ← darwin`,
 `cli → tui → report/storage/scanner/targets/classify`; `classify → storage/targets`
-(registered locations only: `targets` types, never the filesystem); `targets` stands alone.
+(registered locations only: `targets` types, never the filesystem); `policy → classify/storage`
+(never the reverse: `classify` does not import `policy`); `targets` stands alone.
 `storage`, `report`, `scanner`, `tui` and `platform/mod.rs` contain no
 operating-system calls and are tested against `testkit::MemFs` (the explorer
 through `tui::Harness` on ratatui's `TestBackend`).
@@ -44,6 +46,7 @@ through `tui::Harness` on ratatui's `TestBackend`).
 | `storage` | Hold the tree, aggregate it, answer queries; resolve a path to an entry (`storage::locate`, the only path-to-node contract) | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
 | `classify` | Label what a scan contains from locations, layouts, project markers and names; group the scan's own figures by label | read the filesystem, a file's content or a credential; run tools; say what may be deleted; compute sizes of its own |
+| `policy` | State the consequences (disposition, impacts) and prerequisites (preconditions) of removing a classified entry, with typed reasons | access the filesystem, processes or Git; authorize anything; bind to a kind instead of a rule id; be reached from `classify` |
 | `report` | Turn a `ScanResult` into a view model and render it | scan, or truncate the scan |
 | `tui` | Explore one `ScanResult` at a time: navigation, sorting, filters, search, selection accounting, rescans by generation | compute sizes other than from `stats()`; do I/O while rendering; modify anything |
 | `cli` | Parse flags, run the pipeline, map outcomes to exit codes | contain accounting logic |
@@ -308,6 +311,30 @@ root-oriented ones (inclusive, computed per selector).
 Behaviour, evidence and the rule inventory: [classification.md](classification.md).
 The module has no `unsafe` and no OS code, so it is covered by Miri in CI.
 
+### Cleanup policy (`policy`)
+
+A pure function of the immutable `ScanResult`, its `Classification`, a
+validated `policy::Registry` (a static table bound to classification *rule
+ids*, checked once by `Registry::new`) and a `ToolContext` (tool versions;
+always unknown until version detection exists). `Assessor::new` prepares one
+scan result in memory proportional to the *directly labelled* entries (the
+classification index is already sparse): nearest labelled ancestor, covering
+policy, own contribution and a fold of everything labelled below, built
+bottom-up without allocation per scanned entry; cancellation is checked
+every 4096 labelled entries. `Assessor::assess(entry)` answers on demand
+with an `Assessment` (disposition, impacts, preconditions, mechanism, the
+applied policies and sorted typed reasons). Nothing in it is a permission:
+the most restrictive contribution wins, protected descendants always
+dominate, weak, inherited, contextual or ambiguous evidence only ever makes
+an affirmative policy more conditional, and every affirmative result
+requires live revalidation by a future planner. The assessor borrows its
+inputs immutably and owns only its own arrays; it has no `unsafe`, no OS
+code, no I/O and no interior mutability, and `tests/readonly.rs` rejects
+filesystem, process, thread, environment and lock use in `src/policy`.
+There is no CLI, JSON or explorer surface yet. Contract, invariants and the
+policy inventory: [policy.md](policy.md); research behind each policy:
+[research/](research/README.md).
+
 ### Explorer session (`tui`)
 
 ```
@@ -543,10 +570,17 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
   would consume (after revalidating against the live filesystem).
 * **Classification** is a pure function over node metadata plus the `targets`
   registry; it produces labels and leaves storage unchanged.
-* **Cleanup planning** consumes `unique` vs `allocated` (deleting one hard link
-  frees nothing) and must revalidate against the live filesystem before acting
-  — a `ScanResult` is a snapshot. The clippy read-only guard needs an explicit,
-  reviewed exception for the first module that mutates anything.
+* **Cleanup policy (implemented, library only)** consumes the scan, the
+  classification and its own table, and produces assessments: what removal
+  would cost and what must be established first. It never authorizes.
+* **Cleanup planning (future)** consumes assessments, `unique` vs `allocated`
+  (deleting one hard link frees nothing) and must establish every
+  precondition against the live system, then revalidate identity immediately
+  before acting — a `ScanResult` is a snapshot. Process, lock and Git
+  worktree qualification and version detection are prerequisites
+  ([research/cleanup-qualification.md](research/cleanup-qualification.md)).
+  The clippy read-only guard needs an explicit, reviewed exception for the
+  first module that mutates anything.
 * **History.** `ScanResult` and the JSON report are plain data.
 
 ## Go prototype defects and their resolution

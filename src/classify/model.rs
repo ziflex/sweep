@@ -38,6 +38,9 @@ macro_rules! name_enum {
     };
 }
 
+/// Shared with the policy vocabulary (`crate::policy::model`).
+pub(crate) use name_enum;
+
 name_enum! {
     /// The tool or ecosystem an entry belongs to.
     Ecosystem {

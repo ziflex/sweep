@@ -420,3 +420,47 @@ evidence separate. These are not macOS figures; the macOS comparison belongs
 to the hosted benchmark job.
 
 Reproduce: `cargo bench --bench classify -- classify/locations`.
+
+## Cleanup policy
+
+`benches/policy.rs` builds developer-machine shaped results straight from
+`ScanBuilder`, like the classification bench, extended with an AI tool home
+(`~/.claude` with credentials, transcripts, checkpoints and debug logs;
+`~/.codex` with credentials, instructions, sessions, the state database,
+shell snapshots and agent worktrees) and classifies them with the real
+target registry for `/r/home`. Measured on the **Apple M2 Max** (12 cores),
+release build, criterion medians, 10 samples; assessment is single-threaded.
+
+| Entries | Labelled | Index | Assessor memory | `Assessor::new` | Assess every artifact root | 1 000 spread point assessments |
+|---:|---:|---:|---:|---:|---:|---:|
+| 109k | 1 114 | 17 KiB | 58 KiB | 44 µs | 160 µs | 0.55 ms |
+| 438k | 3 124 | 48 KiB | 164 KiB | 123 µs | 439 µs | 1.42 ms |
+| 844k | 10 144 | 158 KiB | 534 KiB | 449 µs | 1.51 ms | 2.23 ms |
+
+* **Memory is proportional to labelled entries, not to the scan**: about
+  53 bytes per labelled entry (nearest labelled ancestor, cover, own
+  contribution, descendant fold and the forest adjacency), about 0.6% of the
+  synthetic result at 844k entries (around 88 MiB). `size_of::<Assessment>()` is 88 bytes
+  plus its two vectors; `Reason` is 12 bytes; the registry's rule map is
+  362 bytes; validating the built-in table of 31 policies takes 4.2 µs.
+* **Per assessment**: an artifact root costs 0.14–0.15 µs. An unlabelled
+  entry walks to its nearest labelled ancestor and checks that ancestor's
+  labelled children for ones below it, so its cost grows with the number of
+  labelled siblings (2.2 µs per point at 844k, where the top level holds
+  10k labelled packages). A planner assesses artifact roots and selected
+  entries, not every scanned entry; assessing all 844k entries this way
+  would take about 2 s, which is why the assessor answers on demand
+  instead of materializing a column.
+* **Nested agent worktrees** (worktrees six levels deep inside worktrees,
+  513k entries, 1 365 nested worktree and project labels below the top):
+  preparation 6.6 ms; the top worktree's assessment is 0.30 µs, because
+  its descendants are already folded. The top is `retain`: the nested
+  project `.claude` directories (`claude.project-config`) may hold
+  uncommitted local settings, and the worktree policy does not cover them.
+* **Cancellation** is checked every 4096 labelled entries during
+  preparation; there is no other long-running step.
+* Determinism and worker-count independence are tests, not measurements
+  (`policy::tests::p14_resolution_is_deterministic`, `tests/policy.rs`).
+
+Reproduce: `cargo bench --bench policy` (`cargo test --benches` runs each
+case once on the smallest input and prints the same figures).

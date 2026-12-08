@@ -138,3 +138,69 @@ fn directories_are_opened_read_only() {
     assert!(src.contains("O_NOFOLLOW_ANY"));
     assert!(src.contains("DIRECTORY"));
 }
+
+/// The cleanup-policy layer is pure (docs/policy.md, *Layering*): no
+/// filesystem, process, thread, environment or global state, and no path
+/// to the scanner, the target registry or the platform layer.
+#[test]
+fn policy_layer_is_pure() {
+    const IMPURE: &[&str] = &[
+        "std::fs",
+        "std::process",
+        "std::thread",
+        "std::env",
+        "std::net",
+        "process::",
+        "Command::new",
+        "Mutex",
+        "RwLock",
+        "Cell<",
+        "static mut",
+        "LazyLock",
+        "OnceLock",
+        "thread_local",
+        "crate::scanner",
+        "crate::targets",
+        "crate::tui",
+        "crate::cli",
+        "platform::darwin",
+        "Provider",
+        "unsafe",
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src/policy"), &mut files);
+    assert!(files.len() >= 4, "policy sources not found");
+    let mut hits = Vec::new();
+    for f in &files {
+        let rel = f.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+        if rel.ends_with("tests.rs") {
+            continue;
+        }
+        let code = code_only(&std::fs::read_to_string(f).unwrap());
+        for (n, line) in code.lines().enumerate() {
+            for pat in IMPURE {
+                if line.contains(pat) && !line.contains("forbid(unsafe_code)") {
+                    hits.push(format!("{rel}:{}: `{pat}`: {}", n + 1, line.trim()));
+                }
+            }
+        }
+    }
+    assert!(hits.is_empty(), "impure policy code:\n{}", hits.join("\n"));
+}
+
+/// Classification never depends on cleanup policy.
+#[test]
+fn classification_does_not_import_policy() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src/classify"), &mut files);
+    for f in &files {
+        let code = code_only(&std::fs::read_to_string(f).unwrap());
+        assert!(
+            !code.contains("policy::") && !code.contains("crate::policy"),
+            "{} refers to the policy layer",
+            f.display()
+        );
+    }
+}
