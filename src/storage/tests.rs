@@ -200,3 +200,80 @@ fn child_lookup_is_exact_bytewise() {
     assert_eq!(n.child(b"A0"), None, "no case folding");
     assert_eq!(r.node(leaf).child(b"a0"), None, "no children");
 }
+
+#[test]
+fn link_groups_record_every_path_of_a_possibly_shared_identity() {
+    let mut b = ScanBuilder::new();
+    let root = b
+        .add_tree(b"/r", &meta(Kind::Dir, 1, 0), State::Scanned)
+        .unwrap();
+    let one = meta(Kind::File, 10, 4096); // seen once with nlink 1: no group
+    let a1 = meta(Kind::File, 20, 4096); // first sighting: nlink 1
+    let a2 = Meta { nlink: 2, ..a1 }; // second sighting: nlink 2
+    let ext = Meta {
+        nlink: 3,
+        ..meta(Kind::File, 30, 4096)
+    }; // links outside the scan
+    let excl = Meta {
+        nlink: 2,
+        ..meta(Kind::File, 20, 4096)
+    }; // skipped by policy: not an observed path
+    b.add_children(
+        root,
+        [
+            child(b"a1", &a1, State::Scanned),
+            child(b"a2", &a2, State::Scanned),
+            child(b"ext", &ext, State::Scanned),
+            child(b"one", &one, State::Scanned),
+            child(b"x", &excl, State::Excluded),
+        ],
+    )
+    .unwrap();
+    let r = b.finish(Vec::new(), ScanInfo::default());
+    assert_eq!(r.link_groups(), 2);
+    let id = |ino, btime| AllocId { dev: 1, ino, btime };
+    assert_eq!(
+        r.link_group(id(20, 7)),
+        Some(LinkGroup {
+            paths: 2,
+            nlink_min: 1,
+            nlink_max: 2
+        })
+    );
+    assert_eq!(
+        r.link_group(id(30, 7)),
+        Some(LinkGroup {
+            paths: 1,
+            nlink_min: 3,
+            nlink_max: 3
+        })
+    );
+    assert_eq!(r.link_group(id(10, 7)), None);
+    assert_eq!(
+        r.link_group(id(20, 8)),
+        None,
+        "birth time is part of the key"
+    );
+    assert_eq!(
+        r.link_group(AllocId {
+            dev: 9,
+            ino: 20,
+            btime: 7
+        }),
+        None
+    );
+    // Node accessors agree with the result-level lookup.
+    let a1n = r.node(r.node(root).child(b"a1").unwrap());
+    assert_eq!(a1n.alloc_id(), Some(id(20, 7)));
+    assert_eq!(a1n.link_group(), r.link_group(id(20, 7)));
+    let xn = r.node(r.node(root).child(b"x").unwrap());
+    assert_eq!(xn.alloc_id(), None, "skipped entries own no allocation");
+    assert!(xn.object_id().is_some(), "but still name an object");
+    assert_eq!(
+        r.node(root).alloc_id(),
+        None,
+        "directories own no shared allocation"
+    );
+    // Unique attribution is unchanged: one owner per identity.
+    assert_eq!(r.totals().unique, 3 * 4096);
+}

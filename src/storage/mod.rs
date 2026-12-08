@@ -18,7 +18,7 @@ mod builder;
 mod result;
 
 pub use builder::{CapacityError, ChildSpec, ScanBuilder};
-pub use result::{MemoryUsage, Node, ScanInfo, ScanResult};
+pub use result::{AllocId, LinkGroup, MemoryUsage, Node, ScanInfo, ScanResult};
 
 use crate::platform::{ErrClass, FsError};
 use std::path::PathBuf;
