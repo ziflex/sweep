@@ -264,7 +264,7 @@ fn trees(c: &mut Criterion) {
                 },
             ),
             (
-                "500k",
+                "400k",
                 Shape {
                     packages: 8,
                     files: 6,
@@ -275,7 +275,7 @@ fn trees(c: &mut Criterion) {
                 },
             ),
             (
-                "1m",
+                "800k",
                 Shape {
                     packages: 16,
                     files: 6,

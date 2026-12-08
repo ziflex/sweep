@@ -185,6 +185,49 @@ The in-memory engine processes 1–1.75M entries/s and finalization 34M
 entries/s, far above the 0.3–0.56M entries/s the kernel delivers: on a warm
 cache, syscalls remain the bottleneck.
 
+## Artifact classification (task 3)
+
+`benches/classify.rs` builds developer-machine shaped results straight from
+`ScanBuilder` (no filesystem): a Node/Rust monorepo with `node_modules` and
+`target`, an AI tool home, a flat monorepo with a marker in every directory,
+and plain data the project walk must look through. Linux x86-64 container,
+release build, criterion (`--warm-up-time 1 --measurement-time 2`), **not**
+the Apple M2 Max of the tables above: absolute numbers on Apple silicon will
+differ, the shape of the results should not.
+
+| Entries | Result memory | Classify | Group summary | Whole analysis¹ | Index | Peak RSS² |
+|---:|---:|---:|---:|---:|---:|---:|
+| 95k (12.7k dirs examined) | 9 MiB | 2.2 ms | 2.8 ms | 8.3 ms | 15 KiB | 16 MiB |
+| 380k (44k dirs) | 40 MiB | 7.7 ms | 13.3 ms | 34.7 ms | 47 KiB | 56 MiB |
+| 779k (94k dirs) | 82 MiB | 17.1 ms | 29.0 ms | 78.1 ms | 156 KiB | 106 MiB |
+
+¹ classification + grouped accounting + the explorer's artifact and
+unclassified lists. ² Whole process, including the synthetic result.
+
+* **Index size** is the sparse list of direct labels (16 B each, ~10k labels
+  at 779k entries): it is a rounding error next to the result (0.2%).
+* **Lookups**: the label of 1 000 spread nodes costs 80–140 µs (≈ 0.1 µs per
+  node, walking to the nearest labelled ancestors); the grouped report folds
+  in 2–32 µs; the label column of a 100 000-child directory takes 39 µs
+  (`child_tags` resolves inherited labels once).
+* **Cancellation**: from raising the flag to `classify` returning, 64–583 µs
+  (checked every 4096 units of work); an already cancelled call returns in
+  15 µs and never yields a partial index.
+* **Explorer** (200×60, 10k-package directory): a frame of the artifacts view
+  0.16 ms, the explorer with the label column 0.2 ms, regrouping 16 µs,
+  toggling the unclassified list 8 µs; rebuilding a listing with the ecosystem
+  or *unclassified* filter 1.0 / 0.7 ms (0.1 ms without) — all far below the
+  16 ms frame budget, and all on precomputed data.
+* **A finding the first run exposed**: listing a row for every unclassified
+  file made the analysis 4.2 s at 2.4M entries (sorting rows by path).
+  `unclassified_locations` now never lists rows below 1/4096 of the
+  unclassified storage and builds each path once; the same shape is 8–78 ms.
+* Determinism and worker-count independence are tests, not measurements
+  (`classify::tests`, `tests/cli.rs`).
+
+Reproduce: `cargo bench --bench classify` (`cargo test --benches` runs each
+case once on the smallest input).
+
 ## Interactive explorer
 
 `benches/tui.rs` measures the explorer on synthetic results of 100k, 500k and
