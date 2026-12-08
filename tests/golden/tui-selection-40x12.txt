@@ -2,9 +2,9 @@
  Selected entries: candidates only, not…
  1 selected (0 inside a selected direct…
  Unique within the selection 420.0 MB ·…
+
          Size Path
 *    420.0 MB /r/cache/
-
 
 
 

@@ -438,7 +438,7 @@ fn rescan_reconciles_selection_and_position_by_path() {
     assert_eq!(selected, vec!["/r/apps/big.bin".to_string()]);
     let msg = t.app().message.clone().unwrap_or_default();
     assert!(
-        msg.contains("1 selected entry is not in the new result"),
+        msg.contains("1 kept · 1 dropped: path gone"),
         "{msg}"
     );
     assert_eq!(t.app().explorer.dir, Some(node(&t, "/r/apps")));
@@ -581,8 +581,8 @@ fn selection_reports_allocation_shared_outside_it() {
     t.key(KeyCode::Char(' ')); // apps: big.bin is also linked from cache/hl
     assert!(t.settle());
     let local = t.app().selection.local.unwrap();
-    assert_eq!(local.shared_in_scan, 1);
-    assert!(local.shared_in_scan_bytes >= 300_000_000);
+    assert_eq!(local.shared_observed.identities, 1);
+    assert!(local.shared_observed.bytes >= 300_000_000);
 }
 
 // ----------------------------------------------------------- rendering

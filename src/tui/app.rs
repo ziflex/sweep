@@ -11,6 +11,7 @@ use super::query::{
     Answer, FilesSpec, Output, Query, QueryKind, Rows, SearchSpec, SelectionAccounting,
     SelectionSpec, Spec,
 };
+use super::reconcile::{self, Dropped};
 use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use super::text;
 use crate::platform::Volume;
@@ -27,6 +28,52 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default threshold of the largest-files view (as `sweep files`).
 pub const DEFAULT_FILES_MIN: u64 = 100_000_000;
+
+/// Status note after a rescan dropped selected entries: how many were kept
+/// and why the others were not.
+fn selection_note(carried: usize, r: &reconcile::Reconciled) -> String {
+    use reconcile::Reason;
+    let mut parts = vec![format!("{} kept", r.kept.len())];
+    for (n, what) in [
+        (r.count(Reason::Missing), "path gone"),
+        (r.count(Reason::OutsideScope), "outside the new scope"),
+        (r.count(Reason::Replaced), "a different object at the path"),
+        (
+            r.count(Reason::Unverifiable) + r.count(Reason::NotExamined),
+            "identity not established",
+        ),
+    ] {
+        if n > 0 {
+            parts.push(format!("{n} dropped: {what}"));
+        }
+    }
+    format!(
+        "Selection after rescan ({carried} before): {} — D in the selection view lists them",
+        parts.join(" · ")
+    )
+}
+
+/// New offset for a scrolling key (line, page, first, last), or `None`.
+fn scroll_key(k: &KeyEvent, cur: usize, page: usize, max: usize) -> Option<usize> {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let page = page.max(1);
+    let to = match k.code {
+        KeyCode::Up | KeyCode::Char('k') if !ctrl => cur.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') if !ctrl => cur + 1,
+        KeyCode::PageUp => cur.saturating_sub(page),
+        KeyCode::Char('u') if ctrl => cur.saturating_sub(page),
+        KeyCode::PageDown => cur + page,
+        KeyCode::Char('d') if ctrl => cur + page,
+        KeyCode::Home | KeyCode::Char('g') if !ctrl => 0,
+        KeyCode::End | KeyCode::Char('G') if !ctrl => max,
+        _ => return None,
+    };
+    Some(to.min(max))
+}
+
+/// Shown where a whole-result query would appear once the query thread
+/// has stopped.
+const QUERIES_LOST: &str = "background queries stopped unexpectedly; restart sweep to search";
 
 /// Exit status when the session ends because of a signal or a forced quit
 /// during a scan.
@@ -57,6 +104,18 @@ pub enum Msg {
     Answer(Answer),
     /// SIGINT/SIGTERM/SIGHUP delivered to the process.
     Signal,
+    /// A required background component stopped (its channel disconnected).
+    Lost(Component),
+}
+
+/// Background components the explorer depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Component {
+    /// The scan driver thread: no further scans are possible.
+    Driver,
+    /// The query thread: no further searches, file lists or selection
+    /// accounting.
+    Queries,
 }
 
 /// Side effects requested by [`App::update`].
@@ -190,8 +249,13 @@ pub enum Mode {
     Help {
         scroll: usize,
     },
-    /// Details as a modal (narrow terminals).
+    /// Details as a modal (narrow terminals). Scrolls like the focused
+    /// panel ([`App::details_scroll`]).
     Details,
+    /// Entries the last rescan dropped from the selection, with reasons.
+    Dropped {
+        scroll: usize,
+    },
 }
 
 /// Cursor and scroll offset of a list.
@@ -314,6 +378,8 @@ pub struct QueryList {
     pub rows: Option<Rows>,
     /// Id of the query whose answer is awaited.
     pub pending: Option<u64>,
+    /// The last query failed (shown instead of rows).
+    pub error: Option<String>,
     pub cursor: Cursor,
 }
 
@@ -360,6 +426,10 @@ pub struct SelectionState {
     pub totals: SelectionTotals,
     pub local: Option<SelectionAccounting>,
     pub pending: Option<u64>,
+    /// The last accounting query failed.
+    pub error: Option<String>,
+    /// Entries the last rescan did not carry over, and why.
+    pub dropped: Vec<Dropped>,
 }
 
 /// The whole application state.
@@ -392,8 +462,18 @@ pub struct App {
     pub selection: SelectionState,
     /// Details side panel (wide terminals).
     pub details: bool,
+    /// The details panel has the keyboard (scrolling instead of moving).
+    pub details_focus: bool,
+    /// First details line shown (panel and modal).
+    pub details_scroll: usize,
+    /// The entry the details scroll position belongs to.
+    details_entry: Option<NodeId>,
     pub message: Option<String>,
     pub size: (u16, u16),
+    /// The scan driver stopped: no rescans (explicit degraded state).
+    pub scanner_lost: bool,
+    /// The query thread stopped: whole-result queries are unavailable.
+    pub queries_lost: bool,
     next_query: u64,
     effects: Vec<Effect>,
     pub exit: Option<i32>,
@@ -440,8 +520,13 @@ impl App {
             search: SearchState::default(),
             selection: SelectionState::default(),
             details: false,
+            details_focus: false,
+            details_scroll: 0,
+            details_entry: None,
             message: None,
             size: (80, 24),
+            scanner_lost: false,
+            queries_lost: false,
             next_query: 0,
             effects: Vec::new(),
             exit: None,
@@ -496,8 +581,19 @@ impl App {
             Msg::Resize(w, h) => {
                 self.size = (w, h);
                 if matches!(self.mode, Mode::Details) && self.details_as_panel() {
+                    // The modal becomes the (still focused) panel.
                     self.mode = Mode::Normal;
                     self.details = true;
+                    self.details_focus = true;
+                } else if self.details
+                    && self.details_focus
+                    && !self.details_as_panel()
+                    && self.mode == Mode::Normal
+                {
+                    // A focused panel that no longer fits becomes the modal.
+                    self.details = false;
+                    self.details_focus = false;
+                    self.mode = Mode::Details;
                 }
                 self.clamp_all();
             }
@@ -515,6 +611,81 @@ impl App {
             Msg::Signal => {
                 self.effects.push(Effect::Cancel);
                 self.quit(EXIT_INTERRUPTED);
+            }
+            Msg::Lost(c) => self.lost(c),
+        }
+        self.sync_details();
+    }
+
+    /// Keeps the details scroll position tied to the inspected entry
+    /// (reset when it changes) and inside the content (after resizes).
+    fn sync_details(&mut self) {
+        let h = self.highlighted();
+        if h != self.details_entry {
+            self.details_entry = h;
+            self.details_scroll = 0;
+        }
+        let shown = matches!(self.mode, Mode::Details) || (self.details && self.details_as_panel());
+        if !shown {
+            self.details_focus = false;
+        }
+        if let Some(id) = h
+            && let Some((lines, height)) = super::views::details::line_count(self, id)
+        {
+            self.details_scroll = self.details_scroll.min(lines.saturating_sub(height));
+        }
+    }
+
+    /// Scrolls the details (focused panel or modal); `false` if `k` is not
+    /// a scrolling key.
+    fn details_key(&mut self, k: &KeyEvent) -> bool {
+        let Some(id) = self.highlighted() else {
+            return false;
+        };
+        let Some((lines, height)) = super::views::details::line_count(self, id) else {
+            return false;
+        };
+        match scroll_key(k, self.details_scroll, height, lines.saturating_sub(height)) {
+            Some(s) => {
+                self.details_scroll = s;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A background component stopped. The session continues in an
+    /// explicit degraded state; nothing stays pending forever.
+    fn lost(&mut self, c: Component) {
+        match c {
+            Component::Driver => {
+                if self.scanner_lost {
+                    return;
+                }
+                self.scanner_lost = true;
+                let msg = "the scanner stopped unexpectedly; rescans are unavailable".to_string();
+                if self.data.is_some() {
+                    self.phase = Phase::Browsing;
+                    self.message = Some(format!("Error: {msg}"));
+                } else {
+                    self.phase = Phase::Failed(msg);
+                }
+            }
+            Component::Queries => {
+                if self.queries_lost {
+                    return;
+                }
+                self.queries_lost = true;
+                let e = QUERIES_LOST.to_string();
+                for l in [&mut self.files.list, &mut self.search.list] {
+                    if l.pending.take().is_some() || l.rows.is_none() {
+                        l.error = Some(e.clone());
+                    }
+                }
+                if self.selection.pending.take().is_some() {
+                    self.selection.error = Some(e.clone());
+                }
+                self.message = Some(format!("Error: {e}"));
             }
         }
     }
@@ -581,17 +752,13 @@ impl App {
         }
     }
 
-    /// Installs a new result, carrying the selection and position across by
-    /// path (node ids are only valid within one result).
+    /// Installs a new result. Position (directory, highlighted row) is
+    /// carried across by path; the selection only where the new result has
+    /// the same object at the same path ([`super::reconcile`]).
     fn load(&mut self, result: Arc<ScanResult>, labels: Arc<Vec<RootLabel>>) {
         let carried = self.data.as_ref().map(|old| {
             let r = &old.result;
-            let sel: Vec<Vec<u8>> = self
-                .selection
-                .set
-                .iter()
-                .map(|id| locate::path_of(r, *id))
-                .collect();
+            let sel = reconcile::capture(r, self.selection.set.iter().copied());
             let dir = self.explorer.dir.map(|d| locate::path_of(r, d));
             let row = self.explorer_row().map(|d| locate::path_of(r, d));
             (sel, dir, row)
@@ -610,16 +777,14 @@ impl App {
 
         let mut notes = Vec::new();
         if let Some((sel, dir, row)) = carried {
-            let mut lost = 0;
+            let carried = sel.len();
             if let Some(res) = self.result().cloned() {
-                for p in &sel {
-                    match locate::find(&res, p) {
-                        Some(id) => {
-                            self.selection.set.insert(id);
-                        }
-                        None => lost += 1,
-                    }
+                let r = reconcile::reconcile(sel, &res);
+                self.selection.set.extend(r.kept.iter().copied());
+                if !r.dropped.is_empty() {
+                    notes.push(selection_note(carried, &r));
                 }
+                self.selection.dropped = r.dropped;
                 if let Some(d) = dir.and_then(|p| locate::find(&res, &p)) {
                     self.explorer.dir = Some(d);
                     self.refresh_listing();
@@ -629,12 +794,6 @@ impl App {
                 } else if self.view == View::Explorer {
                     self.view = View::Overview;
                 }
-            }
-            if lost > 0 {
-                notes.push(format!(
-                    "{lost} selected entr{} not in the new result",
-                    if lost == 1 { "y is" } else { "ies are" }
-                ));
             }
             self.selection_changed();
             if self.view == View::Files {
@@ -678,19 +837,42 @@ impl App {
         match a.output {
             Output::Search(rows) if self.search.list.pending == Some(a.id) => {
                 self.search.list.pending = None;
+                self.search.list.error = None;
                 let len = rows.rows.len();
                 self.search.list.rows = Some(rows);
                 self.search.list.cursor.clamp(len, h);
             }
             Output::Files(rows) if self.files.list.pending == Some(a.id) => {
                 self.files.list.pending = None;
+                self.files.list.error = None;
                 let len = rows.rows.len();
                 self.files.list.rows = Some(rows);
                 self.files.list.cursor.clamp(len, h);
             }
             Output::Selection(acc) if self.selection.pending == Some(a.id) => {
                 self.selection.pending = None;
+                self.selection.error = None;
                 self.selection.local = Some(acc);
+            }
+            Output::Failed(f) => {
+                let msg = format!("query failed: {}", f.message);
+                match f.kind {
+                    QueryKind::Search if self.search.list.pending == Some(a.id) => {
+                        self.search.list.pending = None;
+                        self.search.list.rows = None;
+                        self.search.list.error = Some(msg);
+                    }
+                    QueryKind::Files if self.files.list.pending == Some(a.id) => {
+                        self.files.list.pending = None;
+                        self.files.list.rows = None;
+                        self.files.list.error = Some(msg);
+                    }
+                    QueryKind::Selection if self.selection.pending == Some(a.id) => {
+                        self.selection.pending = None;
+                        self.selection.error = Some(msg);
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -729,9 +911,28 @@ impl App {
                 _ => {}
             },
             Mode::Details => {
+                if self.details_key(&k) {
+                    return;
+                }
                 if matches!(
                     k.code,
-                    KeyCode::Esc | KeyCode::Char('i') | KeyCode::Char('q') | KeyCode::Enter
+                    KeyCode::Esc
+                        | KeyCode::Char('i')
+                        | KeyCode::Char('I')
+                        | KeyCode::Char('q')
+                        | KeyCode::Enter
+                ) {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Mode::Dropped { scroll } => {
+                let n = self.selection.dropped.len();
+                let page = self.size.1.saturating_sub(4).max(1) as usize;
+                if let Some(s) = scroll_key(&k, scroll, page, n.saturating_sub(1)) {
+                    self.mode = Mode::Dropped { scroll: s };
+                } else if matches!(
+                    k.code,
+                    KeyCode::Esc | KeyCode::Char('D') | KeyCode::Char('q') | KeyCode::Enter
                 ) {
                     self.mode = Mode::Normal;
                 }
@@ -767,6 +968,23 @@ impl App {
     }
 
     fn key_normal(&mut self, k: KeyEvent) {
+        if self.details_focus && self.details && self.details_as_panel() {
+            if self.details_key(&k) {
+                return;
+            }
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('I') => {
+                    self.details_focus = false;
+                    return;
+                }
+                KeyCode::Char('i') => {
+                    self.details_focus = false;
+                    self.details = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl {
             match k.code {
@@ -802,6 +1020,7 @@ impl App {
                 };
             }
             KeyCode::Char('i') => self.toggle_details(),
+            KeyCode::Char('I') => self.focus_details(),
             KeyCode::Up | KeyCode::Char('k') => self.move_cursor(Move::Up),
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(Move::Down),
             KeyCode::PageUp => self.move_cursor(Move::PageUp),
@@ -920,6 +1139,9 @@ impl App {
             View::Selection => match k.code {
                 _ if enter => self.goto_highlighted(),
                 KeyCode::Char('-') => self.toggle_selected(),
+                KeyCode::Char('D') if !self.selection.dropped.is_empty() => {
+                    self.mode = Mode::Dropped { scroll: 0 };
+                }
                 KeyCode::Char('U') if !self.selection.set.is_empty() => {
                     self.mode = Mode::Confirm(Confirm::ClearSelection);
                 }
@@ -1487,6 +1709,20 @@ impl App {
         }
         if self.details_as_panel() {
             self.details = !self.details;
+            self.details_focus = false;
+        } else {
+            self.mode = Mode::Details;
+        }
+    }
+
+    /// Opens the details (if needed) with the keyboard on them, to scroll.
+    fn focus_details(&mut self) {
+        if self.highlighted().is_none() {
+            return;
+        }
+        if self.details_as_panel() {
+            self.details = true;
+            self.details_focus = true;
         } else {
             self.mode = Mode::Details;
         }
@@ -1511,6 +1747,10 @@ impl App {
     // ------------------------------------------------------------ queries
 
     fn query(&mut self, spec: Spec) -> Option<u64> {
+        if self.queries_lost {
+            self.message = Some(format!("Error: {QUERIES_LOST}"));
+            return None;
+        }
         let d = self.data.as_ref()?;
         self.next_query += 1;
         let id = self.next_query;
@@ -1641,7 +1881,7 @@ impl App {
     // ------------------------------------------------------------- rescan
 
     fn request_rescan(&mut self, r: Arc<ScanRequest>) {
-        if self.selection.set.is_empty() {
+        if self.selection.set.is_empty() || self.scanner_lost {
             self.rescan(r);
         } else {
             self.mode = Mode::Confirm(Confirm::Rescan(Arc::new(ScanRequestEq((*r).clone()))));
@@ -1649,6 +1889,11 @@ impl App {
     }
 
     fn rescan(&mut self, r: Arc<ScanRequest>) {
+        if self.scanner_lost {
+            self.message =
+                Some("Error: the scanner stopped unexpectedly; rescans are unavailable".into());
+            return;
+        }
         self.start_scan(r);
     }
 
@@ -1939,8 +2184,20 @@ mod tests {
         a.update(Msg::Resize(140, 40), Instant::now());
         assert_eq!(a.mode, Mode::Normal);
         assert!(a.details, "widening turns the modal into the panel");
+        assert!(a.details_focus, "and keeps the keyboard on it");
+        key(&mut a, KeyCode::Esc);
+        assert!(
+            a.details && !a.details_focus,
+            "Esc returns focus to the list"
+        );
         key(&mut a, KeyCode::Esc);
         assert!(!a.details);
+        // I focuses (opening the panel); narrowing turns it into the modal.
+        key(&mut a, KeyCode::Char('I'));
+        assert!(a.details && a.details_focus);
+        a.update(Msg::Resize(80, 24), Instant::now());
+        assert_eq!(a.mode, Mode::Details);
+        assert!(!a.details_focus);
     }
 
     #[test]

@@ -14,6 +14,61 @@ pub fn path_of(res: &ScanResult, id: NodeId) -> Vec<u8> {
     out
 }
 
+/// Where a path lies in a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    /// The entry at exactly this path.
+    Found(NodeId),
+    /// Not in the result; the deepest recorded ancestor inside a tree.
+    Below(NodeId),
+    /// No tree of the result covers the path.
+    Outside,
+}
+
+/// [`find`], also telling a path missing inside the scanned trees from one
+/// outside them.
+pub fn lookup(res: &ScanResult, path: &[u8]) -> Lookup {
+    let mut best: Option<NodeId> = None;
+    for (len, t) in covering_trees(res, path) {
+        let (at, rest) = descend_partial(res, t, &path[len..]);
+        if rest {
+            if best.is_none() {
+                best = Some(at);
+            }
+        } else {
+            return Lookup::Found(at);
+        }
+    }
+    best.map_or(Lookup::Outside, Lookup::Below)
+}
+
+fn covering_trees(res: &ScanResult, path: &[u8]) -> Vec<(usize, NodeId)> {
+    let mut trees: Vec<(usize, NodeId)> = res
+        .trees()
+        .iter()
+        .filter_map(|&t| {
+            let tp = res.node(t).name_bytes();
+            let inside = path == tp
+                || (path.starts_with(tp)
+                    && (tp.ends_with(b"/") || path.get(tp.len()) == Some(&b'/')));
+            inside.then_some((tp.len(), t))
+        })
+        .collect();
+    trees.sort_by_key(|a| std::cmp::Reverse(a.0));
+    trees
+}
+
+/// Descends as far as the components exist; `true` if some remain.
+fn descend_partial(res: &ScanResult, mut at: NodeId, rest: &[u8]) -> (NodeId, bool) {
+    for comp in rest.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
+        match res.node(at).child(comp) {
+            Some(c) => at = c,
+            None => return (at, true),
+        }
+    }
+    (at, false)
+}
+
 /// The entry at absolute path `path`, if the result contains it. Trees
 /// whose path is a prefix are tried longest first: a nested root that the
 /// covering traversal never entered is its own tree.
@@ -105,6 +160,9 @@ mod tests {
         assert_eq!(find(&res, b"/r/SUB/x"), None);
         assert_eq!(find(&res, b"/r/missing"), None);
         assert_eq!(find(&res, b"/other"), None);
+        assert_eq!(lookup(&res, b"/r/sub/x"), Lookup::Found(x));
+        assert_eq!(lookup(&res, b"/r/sub/gone/deeper"), Lookup::Below(sub));
+        assert_eq!(lookup(&res, b"/elsewhere/x"), Lookup::Outside);
         assert!(is_below(&res, x, r));
         assert!(!is_below(&res, r, x));
         assert!(!is_below(&res, x, x));

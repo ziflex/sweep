@@ -21,7 +21,6 @@ use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Instant, SystemTime};
 
 /// Exit codes.
@@ -76,9 +75,13 @@ pub struct Deps<'a, P: Provider> {
     /// stdin and stdout are an interactive terminal (`TERM` is not `dumb`):
     /// bare `sweep` opens the explorer, and `sweep explore` can run.
     pub interactive: bool,
-    /// Set while the explorer owns the terminal, so that a forced exit on a
-    /// second signal can restore it first.
-    pub tui_active: Arc<AtomicBool>,
+    /// Holds the explorer's terminal session while it runs, so that a
+    /// forced exit on a second signal can restore the terminal first.
+    pub tui: Arc<crate::tui::TuiSlot>,
+    /// A duplicate of the descriptor of the terminal the explorer draws on
+    /// (standard output); used only by `explore`. Restoration writes go
+    /// there, never to a possibly redirected standard error.
+    pub terminal_fd: &'a dyn Fn() -> std::io::Result<std::os::fd::OwnedFd>,
 }
 
 impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
@@ -532,14 +535,24 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         probe: d.probe.clone(),
         volume_of: d.volume_of.clone(),
     };
-    match crate::tui::run(
+    let tty = (d.terminal_fd)()
+        .map_err(|e| Fail::Exit(EXIT_ERROR, format!("cannot use the terminal: {e}")))?;
+    let session = Arc::new(crate::tui::Session::new(tty));
+    let outcome = crate::tui::run(
         engine,
         cfg,
         env,
         &mut *d.stdout,
+        session,
+        d.tui.clone(),
         &d.cancel,
-        d.tui_active.clone(),
-    ) {
+    );
+    // The terminal is restored: background failures recorded during the
+    // session can be reported now.
+    for m in &outcome.diagnostics {
+        let _ = writeln!(d.stderr, "sweep: recovered internal error: {m}");
+    }
+    match outcome.result {
         Ok(0) => Ok(()),
         Ok(code) => Err(Fail::Exit(code, String::new())),
         Err(e) => Err(Fail::Exit(EXIT_ERROR, e.to_string())),

@@ -1,5 +1,5 @@
  sweep  1       allocated · sort size ↓
- /┌ Details · Esc closes ────────────┐
+ /┌ Details · Esc closes ↓12 more ───┐
   │Path           /r/apps            │
 * │Type           dir                │
   │State          scanned            │
@@ -9,4 +9,4 @@
   │Contains       2 files            │
   │Complete       yes                │
  ●└──────────────────────────────────┘
- Esc close
+ ↑↓ scroll · PgUp/PgDn page · g/G top/e…

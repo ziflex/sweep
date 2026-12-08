@@ -1,6 +1,6 @@
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
  /r  INCOMPLETE
-         Size                 % Type  Name                                ┌ Details (i) ───────────────────────────────┐
+         Size                 % Type  Name                                ┌ Details (i · I scroll) ────────────────────┐
 *    420.0 MB █████▉      58.3% dir   cache/                              │Path           /r/apps                      │
      300.0 MB ████▏       41.7% dir   apps/                               │Type           dir                          │
        4.1 KB              0.0% file  .hidden                             │State          scanned                      │
@@ -37,4 +37,4 @@
                                                                           │                                            │
                                                                           └────────────────────────────────────────────┘
  ● 1 selected · 420.0 MB allocated
- ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i details · F search · ? he…
+ ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I details · F search · ? …

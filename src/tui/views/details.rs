@@ -4,13 +4,13 @@
 use super::{Theme, centered};
 use crate::report::{format_bytes, format_ucount, units};
 use crate::storage::NodeId;
-use crate::tui::app::{App, state_label};
+use crate::tui::app::{App, Mode, state_label};
 use crate::tui::state::kind_label;
 use crate::tui::text;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 fn time(ns: i64, now: i64) -> String {
     if ns == 0 {
@@ -39,7 +39,14 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
     }
     v.push(("Type", kind_label(n.kind()).to_string()));
     v.push(("State", state_label(n.state()).to_string()));
-    if n.is_dir() || n.child_count() > 0 {
+    if n.state().skipped() {
+        // Policy-skipped entries contribute nothing: no size is shown as
+        // if it had been measured.
+        v.push((
+            "Size",
+            "not measured (skipped by policy; not counted in any total)".into(),
+        ));
+    } else if n.is_dir() || n.child_count() > 0 {
         v.push(("Allocated", text::size(st.allocated, lb)));
         v.push(("Logical", text::size(st.logical, lb)));
         v.push(("Unique (scan)", text::size(st.unique, lb)));
@@ -156,46 +163,190 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
     v
 }
 
-fn lines(app: &App, t: Theme, id: NodeId) -> Vec<Line<'static>> {
-    fields(app, id)
-        .into_iter()
-        .map(|(k, v)| {
-            let style = if k == "Error" {
-                t.error()
-            } else if k == "Warning" {
-                t.warn()
-            } else {
-                t.plain()
-            };
-            Line::from(vec![
-                Span::styled(format!("{k:<15}"), t.dim()),
-                Span::styled(v, style),
-            ])
-        })
-        .collect()
+/// Width of the label column.
+const LABEL: usize = 15;
+
+/// Breaks `s` into pieces of at most `width` display columns, preferring a
+/// break after `/`, space or `·` in the second half of a piece; a wide
+/// character is never split.
+pub fn wrap(s: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    // (byte index after a break opportunity in `cur`, its column)
+    let mut brk: Option<(usize, usize)> = None;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if cur_w + cw > width && !cur.is_empty() {
+            match brk {
+                Some((i, col)) if col * 2 >= width && i < cur.len() => {
+                    let rest = cur.split_off(i);
+                    out.push(std::mem::replace(&mut cur, rest));
+                    cur_w -= col;
+                }
+                _ => {
+                    out.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                }
+            }
+            brk = None;
+        }
+        cur.push(c);
+        cur_w += cw;
+        if matches!(c, '/' | ' ' | '·') {
+            brk = Some((cur.len(), cur_w));
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// The details of `id` as display lines of at most `width` columns: the
+/// label column, then the value wrapped with a hanging indent (on very
+/// narrow areas, the value goes below its label).
+pub fn wrapped(app: &App, t: Theme, id: NodeId, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for (k, v) in fields(app, id) {
+        let style = if k == "Error" {
+            t.error()
+        } else if k == "Warning" {
+            t.warn()
+        } else {
+            t.plain()
+        };
+        if width >= LABEL + 8 {
+            for (i, piece) in wrap(&v, width - LABEL).into_iter().enumerate() {
+                let label = if i == 0 {
+                    format!("{k:<LABEL$}")
+                } else {
+                    " ".repeat(LABEL)
+                };
+                out.push(Line::from(vec![
+                    Span::styled(label, t.dim()),
+                    Span::styled(piece, style),
+                ]));
+            }
+        } else {
+            out.push(Line::from(Span::styled(k.to_string(), t.dim())));
+            for piece in wrap(&v, width.saturating_sub(2)) {
+                out.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(piece, style),
+                ]));
+            }
+        }
+    }
+    out
+}
+
+/// The details panel's rectangle on a `w`×`h` screen (wide layouts).
+pub fn panel_rect(w: u16, h: u16) -> Rect {
+    let pw = super::PANEL_WIDTH.min(w / 2);
+    Rect::new(w - pw, 2, pw, h.saturating_sub(4))
+}
+
+/// The details modal's rectangle on a `w`×`h` screen.
+pub fn modal_rect(w: u16, h: u16) -> Rect {
+    let area = Rect::new(0, 0, w, h);
+    centered(area, w.saturating_sub(4).max(20), h.saturating_sub(2))
+}
+
+/// Inner text size `(width, height)` of the details view currently shown
+/// (modal or panel), if any.
+pub fn viewport(app: &App) -> Option<(usize, usize)> {
+    let (w, h) = app.size;
+    if w < super::MIN_WIDTH || h < super::MIN_HEIGHT || app.data.is_none() {
+        return None;
+    }
+    let r = if matches!(app.mode, Mode::Details) {
+        modal_rect(w, h)
+    } else if app.details && app.details_as_panel() {
+        panel_rect(w, h)
+    } else {
+        return None;
+    };
+    Some((
+        r.width.saturating_sub(2) as usize,
+        r.height.saturating_sub(2) as usize,
+    ))
+}
+
+/// Number of display lines of the details of `id` in the current viewport.
+pub fn line_count(app: &App, id: NodeId) -> Option<(usize, usize)> {
+    let (w, h) = viewport(app)?;
+    Some((wrapped(app, Theme::new(false), id, w).len(), h))
+}
+
+fn render(f: &mut Frame<'_>, app: &App, t: Theme, r: Rect, id: NodeId, modal: bool) {
+    let (w, h) = (
+        r.width.saturating_sub(2) as usize,
+        r.height.saturating_sub(2) as usize,
+    );
+    let all = wrapped(app, t, id, w);
+    let max = all.len().saturating_sub(h);
+    let top = app.details_scroll.min(max);
+    let below = all.len().saturating_sub(top + h);
+    let focused = modal || app.details_focus;
+    let mut title = if modal {
+        " Details · Esc closes ".to_string()
+    } else if focused {
+        " Details · Esc back ".to_string()
+    } else {
+        " Details (i · I scroll) ".to_string()
+    };
+    if top > 0 {
+        title.push_str(&format!("↑{top} "));
+    }
+    if below > 0 {
+        title.push_str(&format!("↓{below} more "));
+    }
+    let block = Block::bordered().title(title);
+    let block = if focused && !modal {
+        block.border_style(t.mark())
+    } else {
+        block
+    };
+    let lines: Vec<Line<'static>> = all.into_iter().skip(top).take(h).collect();
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(block), r);
 }
 
 pub(super) fn render_panel(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, id: NodeId) {
-    f.render_widget(Clear, area);
-    f.render_widget(
-        Paragraph::new(lines(app, t, id))
-            .wrap(Wrap { trim: false })
-            .block(Block::bordered().title(" Details (i) ")),
-        area,
-    );
+    render(f, app, t, area, id, false);
 }
 
 pub(super) fn render_modal(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, id: NodeId) {
-    let r = centered(
-        area,
-        area.width.saturating_sub(4).max(20),
-        area.height.saturating_sub(2),
-    );
-    f.render_widget(Clear, r);
-    f.render_widget(
-        Paragraph::new(lines(app, t, id))
-            .wrap(Wrap { trim: false })
-            .block(Block::bordered().title(" Details · Esc closes ")),
-        r,
-    );
+    let r = modal_rect(area.width, area.height);
+    let r = Rect::new(area.x + r.x, area.y + r.y, r.width, r.height);
+    render(f, app, t, r, id, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn wrap_respects_width_and_never_splits_wide_characters() {
+        for w in [1usize, 2, 3, 7, 19, 40] {
+            for s in [
+                "/r/very-long-directory-name/深い階層のディレクトリ/ファイル.bin",
+                "open: permission denied (EACCES) · access",
+                "",
+                "é\u{301}e\u{301}",
+            ] {
+                let pieces = wrap(s, w);
+                assert_eq!(pieces.concat(), s, "nothing lost or reordered");
+                for p in &pieces {
+                    assert!(p.width() <= w.max(2), "{p:?} wider than {w}");
+                }
+            }
+        }
+        // Prefers a break after '/' in the second half of the line.
+        assert_eq!(wrap("/abc/defgh/ij", 8), ["/abc/", "defgh/ij"]);
+    }
 }

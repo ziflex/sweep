@@ -105,7 +105,8 @@ impl Env {
                 volume_of,
                 volumes: &volumes,
                 interactive: false,
-                tui_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                tui: sweep::tui::TuiSlot::new(),
+                terminal_fd: &|| Err(std::io::Error::other("no terminal in tests")),
             };
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             cli::run(&mut d, &args)

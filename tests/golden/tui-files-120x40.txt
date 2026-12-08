@@ -37,4 +37,4 @@
 
 
  ● 1 selected · 420.0 MB allocated
- ↑↓ move · Enter go to · Space select · t threshold · / filter · s/S sort · m measure · i details · ? help
+ ↑↓ move · Enter go to · Space select · t threshold · / filter · s/S sort · m measure · i/I details · ? help

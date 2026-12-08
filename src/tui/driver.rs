@@ -22,6 +22,7 @@ use crate::storage::ScanResult;
 use crate::targets;
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select};
 use std::os::unix::ffi::OsStrExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -126,13 +127,16 @@ pub struct ProgressEvent {
     pub progress: Progress,
 }
 
-/// Handle to the driver thread. Dropping it ends the thread after the
-/// current generation (which the owner should have aborted).
+/// Handle to the driver thread. [`Driver::close`] (also run on drop)
+/// releases the command sender and the event receivers: the thread ends as
+/// soon as its current generation (which the owner aborts first) returns or
+/// tries to report, without anybody waiting for it.
 #[derive(Debug)]
 pub struct Driver {
-    cmds: Sender<Start>,
+    cmds: Option<Sender<Start>>,
     events: Receiver<DriverEvent>,
     progress: Receiver<ProgressEvent>,
+    exited: Receiver<()>,
 }
 
 impl Driver {
@@ -140,10 +144,12 @@ impl Driver {
         let (cmds, cmd_rx) = bounded::<Start>(8);
         let (etx, events) = bounded::<DriverEvent>(16);
         let (ptx, progress) = bounded::<ProgressEvent>(1);
+        let (alive, exited) = bounded::<()>(0);
         let stale = progress.clone();
         std::thread::Builder::new()
             .name("sweep-driver".into())
             .spawn(move || {
+                let _alive = alive; // dropped when the thread ends
                 let out = Out {
                     events: etx,
                     progress: ptx,
@@ -153,22 +159,57 @@ impl Driver {
                     if s.abort.is_cancelled() {
                         continue; // superseded before it began
                     }
-                    if !generation(&engine, &env, &s, &out) {
+                    // A bug in a generation must not take the session's
+                    // scanner down silently: it becomes that generation's
+                    // failure and the driver serves the next one.
+                    let ran =
+                        catch_unwind(AssertUnwindSafe(|| generation(&engine, &env, &s, &out)))
+                            .unwrap_or_else(|p| {
+                                out.send(DriverEvent::Failed {
+                                    generation: s.generation,
+                                    message: format!(
+                                        "internal error in the scan driver: {}",
+                                        super::panic_text(&*p)
+                                    ),
+                                    interrupted: false,
+                                })
+                            });
+                    if !ran {
                         return; // the UI is gone
                     }
                 }
             })?;
         Ok(Driver {
-            cmds,
+            cmds: Some(cmds),
             events,
             progress,
+            exited,
         })
     }
 
     /// Queues a generation. Never blocks; `false` if the queue is full or
-    /// the driver has stopped.
+    /// the driver has stopped or been closed.
     pub fn start(&self, s: Start) -> bool {
-        self.cmds.try_send(s).is_ok()
+        self.cmds.as_ref().is_some_and(|c| c.try_send(s).is_ok())
+    }
+
+    /// Disconnects once the driver thread has ended.
+    pub fn exited(&self) -> &Receiver<()> {
+        &self.exited
+    }
+
+    /// Ends the driver thread while this handle keeps its receivers (tests
+    /// of a driver that stops unexpectedly).
+    #[doc(hidden)]
+    pub fn stop_accepting(&mut self) {
+        self.cmds = None;
+    }
+
+    /// Releases this handle's channel ends. Idempotent; never waits.
+    pub fn close(&mut self) {
+        self.cmds = None;
+        self.events = never();
+        self.progress = never();
     }
 
     pub fn events(&self) -> &Receiver<DriverEvent> {
@@ -186,6 +227,12 @@ struct Out {
     /// A receiver of `progress`, used to drop an unread snapshot so the
     /// newest one replaces it.
     stale: Receiver<ProgressEvent>,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl Out {

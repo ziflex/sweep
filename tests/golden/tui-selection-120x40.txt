@@ -2,6 +2,7 @@
  Selected entries: candidates only, nothing on disk is changed
  1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · allocated 420.0 MB (per path)
  Unique within the selection 420.0 MB · 300.0 MB also linked from outside it (1 file)
+
          Size      % Type  Path                                                                         Items Modified
 *    420.0 MB  58.3% dir   /r/cache/                                                                        4 2024-01-02
 
@@ -35,6 +36,5 @@
 
 
 
-
  ● 1 selected · 420.0 MB allocated
- Enter go to · Space/- remove · U clear all · i details · ? help
+ Enter go to · Space/- remove · U clear all · i/I details · ? help

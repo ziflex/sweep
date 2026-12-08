@@ -12,9 +12,10 @@
 use super::listing::sort_keyed;
 use super::state::{Measure, Sort, TypeFilter, contains_folded, fold};
 use crate::platform::Kind;
-use crate::storage::{Node, NodeId, ScanResult};
+use crate::storage::{AllocId, LinkGroup, Node, NodeId, ScanResult};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -95,7 +96,23 @@ pub struct Rows {
     pub elapsed: Duration,
 }
 
-/// Selection-local figures (docs/tui.md, *Selection accounting*).
+/// Identities and their allocation (each identity counted once).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shared {
+    pub identities: u64,
+    pub bytes: u64,
+}
+
+impl Shared {
+    fn add(&mut self, bytes: u64) {
+        self.identities += 1;
+        self.bytes += bytes;
+    }
+}
+
+/// Selection-local figures (docs/accounting.md, *Selection accounting*).
+/// Each figure is independent; none of them says what deleting the
+/// selection would free.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SelectionAccounting {
     /// Entries in the selected subtrees (policy-skipped ones excluded).
@@ -104,15 +121,34 @@ pub struct SelectionAccounting {
     /// the selection (directories and entries without identity count
     /// their own allocation).
     pub unique: u64,
-    /// Identities in the selection that also have paths in the scan outside
-    /// the selection, and their allocation (counted once each).
-    pub shared_in_scan: u64,
-    pub shared_in_scan_bytes: u64,
-    /// Identities whose observed link count exceeds the paths the scan saw:
-    /// other links lie outside the scanned roots (or changed during it).
-    pub outside_scan: u64,
-    pub outside_scan_bytes: u64,
+    /// Entries without metadata: no identity, allocation unknown (the
+    /// figures are lower bounds).
+    pub no_identity: u64,
+    /// Observed: identities in the selection that also have paths in the
+    /// scan outside the selection.
+    pub shared_observed: Shared,
+    /// Inferred: identities whose consistently observed link count exceeds
+    /// the paths the scan saw, so other links exist that this scan did not
+    /// observe (outside the roots, in unread directories, or in skipped
+    /// subtrees). `external_links` sums the unobserved link counts.
+    pub external: Shared,
+    pub external_links: u64,
+    /// Identities whose sharing cannot be stated: the link count changed
+    /// during the scan, more paths were seen than links reported, or the
+    /// filesystem reported no birth time (inode reuse indistinguishable).
+    pub uncertain: Shared,
+    /// The scan has unread or unscanned parts (or was interrupted): links
+    /// "not observed" may lie inside the requested roots.
+    pub scan_incomplete: bool,
     pub elapsed: Duration,
+}
+
+/// A query that could not produce an answer (it panicked). The worker
+/// survives; the application shows the failure instead of waiting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryFailure {
+    pub kind: QueryKind,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +156,7 @@ pub enum Output {
     Search(Rows),
     Files(Rows),
     Selection(SelectionAccounting),
+    Failed(QueryFailure),
 }
 
 /// A finished query.
@@ -137,17 +174,37 @@ struct Mailbox {
     stop: AtomicBool,
 }
 
-/// Handle to the query thread. Dropping it stops the thread after its
-/// current query (which then sees itself cancelled).
-#[derive(Debug)]
+/// What the worker runs for each query (replaceable in tests to inject
+/// failures).
+pub type Exec = Arc<ExecFn>;
+pub type ExecFn = dyn Fn(&Query, &dyn Fn() -> bool) -> Option<Output> + Send + Sync;
+
+/// Handle to the query thread. [`QueryWorker::shutdown`] (also run on
+/// drop) cancels pending and running queries and releases the channels;
+/// the thread then ends after at most one cancellation check.
 pub struct QueryWorker {
     mailbox: Arc<Mailbox>,
-    wake: Sender<()>,
+    wake: Option<Sender<()>>,
     answers: Receiver<Answer>,
+    exited: Receiver<()>,
+}
+
+impl std::fmt::Debug for QueryWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueryWorker")
+            .field("mailbox", &self.mailbox)
+            .finish_non_exhaustive()
+    }
 }
 
 impl QueryWorker {
-    pub fn spawn() -> QueryWorker {
+    pub fn spawn() -> std::io::Result<QueryWorker> {
+        QueryWorker::spawn_with(Arc::new(execute))
+    }
+
+    /// A worker running `exec` instead of [`execute`].
+    #[doc(hidden)]
+    pub fn spawn_with(exec: Exec) -> std::io::Result<QueryWorker> {
         let mailbox = Arc::new(Mailbox {
             slots: Mutex::new([None, None, None]),
             latest: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
@@ -155,30 +212,30 @@ impl QueryWorker {
         });
         let (wake, wake_rx) = bounded::<()>(1);
         let (atx, answers) = bounded::<Answer>(8);
+        let (alive, exited) = bounded::<()>(0);
         let mb = mailbox.clone();
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("sweep-query".into())
-            .spawn(move || worker(&mb, &wake_rx, &atx));
-        if spawned.is_err() {
-            // Without a thread, queries never answer; the UI shows them as
-            // pending. Thread creation failing means the process is out of
-            // resources anyway.
-            mailbox.stop.store(true, Ordering::SeqCst);
-        }
-        QueryWorker {
+            .spawn(move || {
+                let _alive = alive; // dropped when the thread ends
+                worker(&mb, &wake_rx, &atx, &*exec);
+            })?;
+        Ok(QueryWorker {
             mailbox,
-            wake,
+            wake: Some(wake),
             answers,
-        }
+            exited,
+        })
     }
 
     /// Queues `q`, replacing any pending query of its kind, and cancels a
-    /// running one of that kind. Never blocks.
+    /// running one of that kind. Never blocks. Ignored after shutdown.
     pub fn submit(&self, q: Query) {
+        let Some(wake) = &self.wake else { return };
         let k = q.spec.kind() as usize;
         self.mailbox.latest[k].store(q.id, Ordering::SeqCst);
         lock(&self.mailbox.slots)[k] = Some(q);
-        match self.wake.try_send(()) {
+        match wake.try_send(()) {
             Ok(()) | Err(TrySendError::Full(())) | Err(TrySendError::Disconnected(())) => {}
         }
     }
@@ -192,11 +249,38 @@ impl QueryWorker {
     pub fn answers(&self) -> &Receiver<Answer> {
         &self.answers
     }
+
+    /// Disconnects once the worker thread has ended.
+    pub fn exited(&self) -> &Receiver<()> {
+        &self.exited
+    }
+
+    /// Ends the worker thread while this handle keeps the answer receiver
+    /// (tests of a query thread that stops unexpectedly).
+    #[doc(hidden)]
+    pub fn stop_thread(&self) {
+        self.mailbox.stop.store(true, Ordering::SeqCst);
+        if let Some(w) = &self.wake {
+            let _ = w.try_send(());
+        }
+    }
+
+    /// Stops the worker: cancels every query, drops the wake-up sender (the
+    /// idle thread wakes and returns) and the answer receiver (a finished
+    /// answer is discarded). Idempotent; never waits for the thread.
+    pub fn shutdown(&mut self) {
+        self.mailbox.stop.store(true, Ordering::SeqCst);
+        for k in [QueryKind::Search, QueryKind::Files, QueryKind::Selection] {
+            self.cancel(k);
+        }
+        self.wake = None;
+        self.answers = crossbeam_channel::never();
+    }
 }
 
 impl Drop for QueryWorker {
     fn drop(&mut self) {
-        self.mailbox.stop.store(true, Ordering::SeqCst);
+        self.shutdown();
     }
 }
 
@@ -204,8 +288,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn worker(mb: &Mailbox, wake: &Receiver<()>, out: &Sender<Answer>) {
-    let mut links: Option<(u64, LinkIndex)> = None;
+fn worker(mb: &Mailbox, wake: &Receiver<()>, out: &Sender<Answer>, exec: &ExecFn) {
     while wake.recv().is_ok() {
         loop {
             if mb.stop.load(Ordering::SeqCst) {
@@ -216,24 +299,20 @@ fn worker(mb: &Mailbox, wake: &Receiver<()>, out: &Sender<Answer>) {
                 slots.iter_mut().find_map(Option::take)
             };
             let Some(q) = next else { break };
-            let k = q.spec.kind() as usize;
-            let cancelled =
-                || mb.stop.load(Ordering::SeqCst) || mb.latest[k].load(Ordering::SeqCst) != q.id;
-            let output = match &q.spec {
-                Spec::Search(s) => search(&q.result, s, &cancelled).map(Output::Search),
-                Spec::Files(s) => largest_files(&q.result, s, &cancelled).map(Output::Files),
-                Spec::Selection(s) => {
-                    if links.as_ref().map(|(g, _)| *g) != Some(q.generation) {
-                        links = link_index(&q.result, &cancelled).map(|l| (q.generation, l));
-                    }
-                    match &links {
-                        Some((_, l)) => {
-                            selection(&q.result, s, l, &cancelled).map(Output::Selection)
-                        }
-                        None => None,
-                    }
-                }
+            let k = q.spec.kind();
+            let cancelled = || {
+                mb.stop.load(Ordering::SeqCst)
+                    || mb.latest[k as usize].load(Ordering::SeqCst) != q.id
             };
+            // A panicking query must not leave its view waiting forever:
+            // it becomes a failed answer and the worker carries on.
+            let output =
+                catch_unwind(AssertUnwindSafe(|| exec(&q, &cancelled))).unwrap_or_else(|p| {
+                    Some(Output::Failed(QueryFailure {
+                        kind: k,
+                        message: super::panic_text(&*p),
+                    }))
+                });
             if let Some(output) = output
                 && !cancelled()
                 && out
@@ -247,6 +326,15 @@ fn worker(mb: &Mailbox, wake: &Receiver<()>, out: &Sender<Answer>) {
                 return;
             }
         }
+    }
+}
+
+/// Runs one query against its result.
+pub fn execute(q: &Query, cancelled: &dyn Fn() -> bool) -> Option<Output> {
+    match &q.spec {
+        Spec::Search(s) => search(&q.result, s, cancelled).map(Output::Search),
+        Spec::Files(s) => largest_files(&q.result, s, cancelled).map(Output::Files),
+        Spec::Selection(s) => selection(&q.result, s, cancelled).map(Output::Selection),
     }
 }
 
@@ -371,76 +459,60 @@ pub fn largest_files(
     done.then(|| finish_rows(res, keyed, s.sort, s.measure, t0))
 }
 
-type AllocKey = (u64, u64, i64);
-
-fn alloc_key(n: &Node<'_>) -> AllocKey {
-    let id = n.file_id();
-    (id.dev, id.ino, n.btime_ns())
-}
-
-/// Scan-wide paths per allocation identity, for identities observed with
-/// more than one link (the only ones that can be shared).
-#[derive(Debug, Default)]
-pub struct LinkIndex {
-    map: HashMap<AllocKey, (u32, u32)>, // (paths in scan, max observed nlink)
-}
-
-pub fn link_index(res: &ScanResult, cancelled: &dyn Fn() -> bool) -> Option<LinkIndex> {
-    let mut l = LinkIndex::default();
-    let done = walk_paths(res, res.trees(), false, cancelled, |n, _| {
-        if n.state().skipped() {
-            return false;
-        }
-        if n.kind() != Kind::Dir && n.has_meta() && n.nlink() > 1 {
-            let e = l.map.entry(alloc_key(&n)).or_insert((0, 0));
-            e.0 += 1;
-            e.1 = e.1.max(n.nlink());
-        }
-        true
-    });
-    done.then_some(l)
-}
-
 /// Selection-local accounting: the storage attribution rule restricted to
-/// the selected subtrees.
+/// the selected subtrees, plus the sharing of each selected identity as the
+/// scan observed it ([`crate::storage::LinkGroup`]). Identities without a
+/// link group were seen once with one link: nothing to share or track.
 pub fn selection(
     res: &ScanResult,
     s: &SelectionSpec,
-    links: &LinkIndex,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<SelectionAccounting> {
     let t0 = Instant::now();
-    let mut acc = SelectionAccounting::default();
-    let mut seen: HashMap<AllocKey, (u32, u64)> = HashMap::new();
+    let mut acc = SelectionAccounting {
+        scan_incomplete: !res.totals().complete() || res.info().interrupted,
+        ..SelectionAccounting::default()
+    };
+    // Only identities that may be shared: (paths in the selection, bytes, group).
+    let mut seen: HashMap<AllocId, (u32, u64, LinkGroup)> = HashMap::new();
     let done = walk_paths(res, &s.roots, false, cancelled, |n, _| {
         if n.state().skipped() {
             return false;
         }
         acc.entries += 1;
-        if n.kind() == Kind::Dir || !n.has_meta() {
-            acc.unique += n.allocated();
-        } else {
-            let e = seen.entry(alloc_key(&n)).or_insert((0, n.allocated()));
-            if e.0 == 0 {
-                acc.unique += n.allocated();
+        if !n.has_meta() {
+            acc.no_identity += 1;
+        }
+        match (n.alloc_id(), n.link_group()) {
+            (Some(id), Some(g)) => {
+                let e = seen.entry(id).or_insert((0, n.allocated(), g));
+                if e.0 == 0 {
+                    acc.unique += n.allocated();
+                }
+                e.0 += 1;
             }
-            e.0 += 1;
+            _ => acc.unique += n.allocated(),
         }
         true
     });
     if !done {
         return None;
     }
-    for (k, (count, bytes)) in &seen {
-        if let Some(&(paths, nlink)) = links.map.get(k) {
-            if paths > *count {
-                acc.shared_in_scan += 1;
-                acc.shared_in_scan_bytes += bytes;
-            }
-            if nlink > paths {
-                acc.outside_scan += 1;
-                acc.outside_scan_bytes += bytes;
-            }
+    for (id, (in_sel, bytes, g)) in &seen {
+        if id.weak() {
+            // Without a birth time, equal (dev, ino) may be a reused inode:
+            // neither observed nor inferred sharing can be stated.
+            acc.uncertain.add(*bytes);
+            continue;
+        }
+        if g.paths > *in_sel {
+            acc.shared_observed.add(*bytes);
+        }
+        if g.nlink_min != g.nlink_max || g.nlink_max < g.paths {
+            acc.uncertain.add(*bytes);
+        } else if g.nlink_max > g.paths {
+            acc.external.add(*bytes);
+            acc.external_links += u64::from(g.nlink_max - g.paths);
         }
     }
     acc.elapsed = t0.elapsed();
@@ -638,29 +710,312 @@ mod tests {
 
     #[test]
     fn selection_counts_shared_allocation_once() {
-        let (res, [r, a, bb, big, _small, link]) = fixture();
-        let li = link_index(&res, &never).unwrap();
-        // Both links selected via their directories: one allocation.
-        let acc = selection(&res, &SelectionSpec { roots: vec![a, bb] }, &li, &never).unwrap();
+        let (res, [r, a, bb, _big, _small, link]) = fixture();
+        // Both links selected via their directories: one allocation; the
+        // consistent link count (3) exceeds the two observed paths.
+        let acc = selection(&res, &SelectionSpec { roots: vec![a, bb] }, &never).unwrap();
         assert_eq!(acc.unique, 120);
+        assert_eq!(acc.shared_observed, Shared::default());
         assert_eq!(
-            (acc.shared_in_scan, acc.outside_scan, acc.outside_scan_bytes),
-            (0, 1, 100)
+            (acc.external, acc.external_links),
+            (
+                Shared {
+                    identities: 1,
+                    bytes: 100
+                },
+                1
+            )
         );
         // Only the second link: its allocation is attributed to /r/a/big
         // scan-globally (unique 0), but selection-locally it is counted once,
         // and flagged as shared with a path outside the selection.
         assert_eq!(res.node(link).stats().unique, 0);
-        let acc = selection(&res, &SelectionSpec { roots: vec![link] }, &li, &never).unwrap();
+        let acc = selection(&res, &SelectionSpec { roots: vec![link] }, &never).unwrap();
+        assert_eq!(acc.unique, 100);
         assert_eq!(
-            (acc.unique, acc.shared_in_scan, acc.shared_in_scan_bytes),
-            (100, 1, 100)
+            acc.shared_observed,
+            Shared {
+                identities: 1,
+                bytes: 100
+            }
         );
         // Whole tree: excluded subtree contributes nothing.
-        let acc = selection(&res, &SelectionSpec { roots: vec![r] }, &li, &never).unwrap();
+        let acc = selection(&res, &SelectionSpec { roots: vec![r] }, &never).unwrap();
         assert_eq!(acc.unique, res.node(r).stats().unique);
         assert_eq!(acc.entries, 6);
-        let _ = big;
+        assert!(!acc.scan_incomplete);
+    }
+
+    /// A file observation: (directory under /r, name, inode, allocated,
+    /// nlink, btime). Inode 0 means the metadata could not be read.
+    type Obs = (&'static str, &'static str, u64, u64, u32, i64);
+
+    /// /r/{a,b,c}/ with the given files; `unreadable` adds /r/u that could
+    /// not be listed.
+    fn links(files: &[Obs], unreadable: bool) -> ScanResult {
+        let mut b = ScanBuilder::new();
+        let r = b
+            .add_tree(b"/r", &meta(Kind::Dir, 1, 0, 2), State::Scanned)
+            .unwrap();
+        let dm: Vec<Meta> = (0..4).map(|i| meta(Kind::Dir, 2 + i, 0, 2)).collect();
+        let mut dirs = vec![
+            ChildSpec {
+                name: b"a",
+                meta: Some(&dm[0]),
+                kind: Kind::Dir,
+                state: State::Scanned,
+            },
+            ChildSpec {
+                name: b"b",
+                meta: Some(&dm[1]),
+                kind: Kind::Dir,
+                state: State::Scanned,
+            },
+            ChildSpec {
+                name: b"c",
+                meta: Some(&dm[2]),
+                kind: Kind::Dir,
+                state: State::Scanned,
+            },
+        ];
+        if unreadable {
+            dirs.push(ChildSpec {
+                name: b"u",
+                meta: Some(&dm[3]),
+                kind: Kind::Dir,
+                state: State::Unreadable,
+            });
+        }
+        let first = b.add_children(r, dirs).unwrap();
+        for (i, d) in ["a", "b", "c"].iter().enumerate() {
+            let mut fs: Vec<&Obs> = files.iter().filter(|f| f.0 == *d).collect();
+            fs.sort_by_key(|f| f.1);
+            if fs.is_empty() {
+                continue;
+            }
+            let metas: Vec<Option<Meta>> = fs
+                .iter()
+                .map(|f| {
+                    (f.2 != 0).then(|| Meta {
+                        btime: f.5,
+                        ..meta(Kind::File, f.2, f.3, f.4)
+                    })
+                })
+                .collect();
+            let specs: Vec<ChildSpec<'_>> = fs
+                .iter()
+                .zip(&metas)
+                .map(|(f, m)| ChildSpec {
+                    name: f.1.as_bytes(),
+                    meta: m.as_ref(),
+                    kind: Kind::File,
+                    state: if m.is_some() {
+                        State::Scanned
+                    } else {
+                        State::Unreadable
+                    },
+                })
+                .collect();
+            b.add_children(NodeId::from_index(first.index() + i), specs)
+                .unwrap();
+        }
+        b.finish(Vec::new(), ScanInfo::default())
+    }
+
+    fn at(res: &ScanResult, p: &str) -> NodeId {
+        crate::tui::locate::find(res, p.as_bytes()).unwrap()
+    }
+
+    fn sel(res: &ScanResult, paths: &[&str]) -> SelectionAccounting {
+        let roots = paths.iter().map(|p| at(res, p)).collect();
+        selection(res, &SelectionSpec { roots }, &never).unwrap()
+    }
+
+    const ONE: Shared = Shared {
+        identities: 1,
+        bytes: 100,
+    };
+
+    #[test]
+    fn sharing_with_both_links_observed_at_two() {
+        let res = links(&[("a", "x", 5, 100, 2, 7), ("b", "y", 5, 100, 2, 7)], false);
+        let a = sel(&res, &["/r/a"]);
+        assert_eq!((a.unique, a.shared_observed), (100, ONE));
+        assert_eq!(
+            (a.external, a.uncertain),
+            (Shared::default(), Shared::default())
+        );
+        let both = sel(&res, &["/r/a", "/r/b"]);
+        assert_eq!(
+            (both.unique, both.shared_observed),
+            (100, Shared::default())
+        );
+        assert_eq!(both.external, Shared::default());
+        // Overlapping effective roots are the caller's job; the whole tree
+        // gives the same figures as both directories.
+        let whole = sel(&res, &["/r"]);
+        assert_eq!(
+            (whole.unique, whole.shared_observed),
+            (100, Shared::default())
+        );
+    }
+
+    #[test]
+    fn link_count_changing_during_the_scan_is_uncertain_but_still_observed() {
+        // First seen with one link, the second link appears before the
+        // second sighting (and the reverse order).
+        for files in [
+            [("a", "x", 5, 100, 1, 7), ("b", "y", 5, 100, 2, 7)],
+            [("a", "x", 5, 100, 2, 7), ("b", "y", 5, 100, 1, 7)],
+        ] {
+            let res = links(&files, false);
+            for one in ["/r/a/x", "/r/b/y"] {
+                let a = sel(&res, &[one]);
+                assert_eq!(a.unique, 100, "{one}");
+                assert_eq!(a.shared_observed, ONE, "{one}: the other path is observed");
+                assert_eq!(a.uncertain, ONE, "{one}: link count changed");
+                assert_eq!(
+                    a.external,
+                    Shared::default(),
+                    "{one}: no exact external claim"
+                );
+            }
+            let both = sel(&res, &["/r/a", "/r/b"]);
+            assert_eq!(
+                (both.unique, both.shared_observed),
+                (100, Shared::default())
+            );
+            assert_eq!(both.uncertain, ONE);
+        }
+    }
+
+    #[test]
+    fn link_removed_during_the_scan_is_uncertain() {
+        // Two paths observed, but each reported a single link.
+        let res = links(&[("a", "x", 5, 100, 1, 7), ("b", "y", 5, 100, 1, 7)], false);
+        let a = sel(&res, &["/r/a/x"]);
+        assert_eq!((a.shared_observed, a.uncertain), (ONE, ONE));
+        assert_eq!(a.external, Shared::default());
+    }
+
+    #[test]
+    fn links_outside_the_scan_are_inferred_not_observed() {
+        let res = links(&[("a", "x", 5, 100, 3, 7)], false);
+        let a = sel(&res, &["/r/a/x"]);
+        assert_eq!(a.unique, 100);
+        assert_eq!(a.shared_observed, Shared::default());
+        assert_eq!((a.external, a.external_links), (ONE, 2));
+        assert!(!a.scan_incomplete);
+        // Incomplete scan: the unobserved links may be inside the roots.
+        let res = links(&[("a", "x", 5, 100, 3, 7)], true);
+        let a = sel(&res, &["/r/a/x"]);
+        assert_eq!((a.external, a.external_links), (ONE, 2));
+        assert!(a.scan_incomplete);
+        // Observed paths plus unobserved links.
+        let res = links(&[("a", "x", 5, 100, 3, 7), ("c", "z", 5, 100, 3, 7)], false);
+        let a = sel(&res, &["/r/a"]);
+        assert_eq!(
+            (a.shared_observed, a.external, a.external_links),
+            (ONE, ONE, 1)
+        );
+    }
+
+    #[test]
+    fn inconsistent_link_counts_are_uncertain() {
+        let res = links(&[("a", "x", 5, 100, 3, 7), ("b", "y", 5, 100, 2, 7)], false);
+        let a = sel(&res, &["/r/a", "/r/b"]);
+        assert_eq!(a.uncertain, ONE);
+        assert_eq!(a.external, Shared::default());
+    }
+
+    #[test]
+    fn unavailable_metadata_and_inode_reuse() {
+        let res = links(
+            &[
+                ("a", "gone", 0, 0, 0, 0),
+                ("a", "x", 5, 100, 1, 7),
+                ("b", "y", 5, 100, 1, 9), // same inode, different birth: another file
+            ],
+            false,
+        );
+        let a = sel(&res, &["/r/a", "/r/b"]);
+        assert_eq!(a.no_identity, 1);
+        assert_eq!(a.unique, 200, "a reused inode is a different allocation");
+        assert_eq!(a.shared_observed, Shared::default());
+        assert_eq!(a.uncertain, Shared::default());
+        let only = sel(&res, &["/r/a/x"]);
+        assert_eq!(only.shared_observed, Shared::default());
+    }
+
+    #[test]
+    fn missing_birth_time_makes_sharing_uncertain() {
+        let res = links(&[("a", "x", 5, 100, 2, 0), ("b", "y", 5, 100, 2, 0)], false);
+        let a = sel(&res, &["/r/a/x"]);
+        assert_eq!(a.unique, 100);
+        assert_eq!(a.shared_observed, Shared::default());
+        assert_eq!(a.uncertain, ONE);
+    }
+
+    #[test]
+    fn logical_and_allocated_are_independent_of_sharing() {
+        let res = links(&[("a", "x", 5, 100, 2, 7), ("b", "y", 5, 100, 2, 7)], false);
+        // Per-path totals (what the selection header sums) count both paths.
+        let r = res.node(at(&res, "/r"));
+        assert_eq!((r.stats().allocated, r.stats().unique), (200, 100));
+        assert_eq!(sel(&res, &["/r"]).unique, 100);
+    }
+
+    #[test]
+    fn failing_query_becomes_a_failed_answer_and_the_worker_survives() {
+        let (res, _) = fixture();
+        let res = Arc::new(res);
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = calls.clone();
+        let w =
+            QueryWorker::spawn_with(Arc::new(move |q: &Query, cancelled: &dyn Fn() -> bool| {
+                if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("injected query failure");
+                }
+                execute(q, cancelled)
+            }))
+            .unwrap();
+        let spec = Spec::Files(FilesSpec {
+            min_size: 0,
+            measure: Measure::Allocated,
+            sort: Sort::default(),
+            text: String::new(),
+        });
+        w.submit(Query {
+            id: 1,
+            generation: 1,
+            result: res.clone(),
+            spec: spec.clone(),
+        });
+        let a = w.answers().recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            matches!(&a.output, Output::Failed(f) if f.kind == QueryKind::Files && f.message.contains("injected")),
+            "{:?}",
+            a.output
+        );
+        w.submit(Query {
+            id: 2,
+            generation: 1,
+            result: res,
+            spec,
+        });
+        let a = w.answers().recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(a.output, Output::Files(_)));
+    }
+
+    #[test]
+    fn shutdown_ends_the_worker_thread() {
+        let mut w = QueryWorker::spawn().unwrap();
+        w.shutdown();
+        w.shutdown(); // idempotent
+        assert_eq!(
+            w.exited().recv_timeout(Duration::from_secs(10)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]
@@ -680,7 +1035,7 @@ mod tests {
     fn worker_answers_latest_query() {
         let (res, _) = fixture();
         let res = Arc::new(res);
-        let w = QueryWorker::spawn();
+        let w = QueryWorker::spawn().unwrap();
         let spec = FilesSpec {
             min_size: 0,
             measure: Measure::Allocated,

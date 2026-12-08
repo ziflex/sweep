@@ -5,6 +5,7 @@ use super::explorer::{Cols, entry_line};
 use crate::report::{format_bytes, format_ucount};
 use crate::storage::NodeId;
 use crate::tui::app::{App, Cursor, InputKind, Mode};
+use crate::tui::query::SelectionAccounting;
 use crate::tui::text;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -12,7 +13,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 /// Summary lines above the selection list.
-pub(super) const SELECTION_HEADER_LINES: usize = 2;
+pub(super) const SELECTION_HEADER_LINES: usize = 3;
 
 fn path_name(app: &App, id: NodeId) -> String {
     let Some(res) = app.result() else {
@@ -103,6 +104,10 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
                 app.measure.label()
             );
             match (&fs.list.rows, fs.list.pending) {
+                _ if fs.list.error.is_some() => s.push_str(&format!(
+                    " · {}",
+                    fs.list.error.as_deref().unwrap_or_default()
+                )),
                 (_, Some(_)) => s.push_str(" · searching…"),
                 (Some(r), None) => s.push_str(&format!(
                     " · {} files · {} · {:.0?}",
@@ -176,7 +181,11 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
     if s.min_size > 0 {
         ctx.push_str(&format!(" · ≥ {}", format_bytes(s.min_size)));
     }
-    match (&s.list.rows, s.list.pending, &s.error) {
+    match (
+        &s.list.rows,
+        s.list.pending,
+        s.error.as_ref().or(s.list.error.as_ref()),
+    ) {
         (_, _, Some(e)) => ctx.push_str(&format!(" · {e}")),
         (_, Some(_), _) => ctx.push_str(" · searching…"),
         (Some(r), None, _) => ctx.push_str(&format!(
@@ -238,35 +247,37 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
         text::size(tt.logical, lb),
         text::size(tt.allocated, lb),
     );
-    let line2 = match (&sel.local, sel.pending) {
-        _ if tt.selected == 0 => {
-            " Space selects entries in any list; - removes; U clears.".to_string()
-        }
-        (_, Some(_)) => " Unique within the selection: computing…".to_string(),
-        (Some(a), None) => {
-            let mut s = format!(" Unique within the selection {}", text::size(a.unique, lb));
-            if a.shared_in_scan > 0 {
-                s.push_str(&format!(
-                    " · {} also linked from outside it ({})",
-                    format_bytes(a.shared_in_scan_bytes),
-                    files(a.shared_in_scan)
-                ));
-            }
-            if a.outside_scan > 0 {
-                s.push_str(&format!(
-                    " · {} linked from outside the scan ({})",
-                    format_bytes(a.outside_scan_bytes),
-                    files(a.outside_scan)
-                ));
-            }
-            s
-        }
-        (None, None) => String::new(),
+    let (line2, line3) = match (&sel.local, sel.pending) {
+        _ if tt.selected == 0 => (
+            " Space selects entries in any list; - removes; U clears.".to_string(),
+            if sel.dropped.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " {} dropped by the last rescan: D lists them",
+                    format_ucount(sel.dropped.len() as u64)
+                )
+            },
+        ),
+        _ if sel.error.is_some() => (
+            format!(
+                " Unique within the selection: {}",
+                sel.error.as_deref().unwrap_or_default()
+            ),
+            String::new(),
+        ),
+        (_, Some(_)) => (
+            " Unique within the selection: computing…".to_string(),
+            String::new(),
+        ),
+        (Some(a), None) => sharing_lines(a, lb || a.no_identity > 0, sel.dropped.len()),
+        (None, None) => (String::new(), String::new()),
     };
     f.render_widget(
         Paragraph::new(vec![
             Line::from(text::fit(&line1, w).into_owned()),
             Line::from(Span::styled(text::fit(&line2, w).into_owned(), t.dim())),
+            Line::from(Span::styled(text::fit(&line3, w).into_owned(), t.dim())),
         ]),
         Rect::new(body.x, body.y, body.width, SELECTION_HEADER_LINES as u16),
     );
@@ -285,6 +296,68 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
         return;
     }
     draw_rows(f, app, t, area, &sel.rows, sel.cursor, cols);
+}
+
+/// The selection-local accounting in plain words: what the scan observed
+/// (exact) separately from what the link counts suggest (inferred) and
+/// what cannot be stated (uncertain). Never "reclaimable".
+fn sharing_lines(a: &SelectionAccounting, lb: bool, dropped: usize) -> (String, String) {
+    let mut l2 = format!(" Unique within the selection {}", text::size(a.unique, lb));
+    if a.shared_observed.identities > 0 {
+        l2.push_str(&format!(
+            " · {} also linked from outside it ({})",
+            format_bytes(a.shared_observed.bytes),
+            files(a.shared_observed.identities)
+        ));
+    }
+    if a.no_identity > 0 {
+        l2.push_str(&format!(
+            " · {} without metadata (size unknown)",
+            entries(a.no_identity)
+        ));
+    }
+    let mut l3: Vec<String> = Vec::new();
+    if a.external.identities > 0 {
+        l3.push(format!(
+            "{} has {} more link{} not observed by this scan{} ({})",
+            format_bytes(a.external.bytes),
+            format_ucount(a.external_links),
+            if a.external_links == 1 { "" } else { "s" },
+            if a.scan_incomplete {
+                " (perhaps in unread parts)"
+            } else {
+                ""
+            },
+            files(a.external.identities)
+        ));
+    }
+    if a.uncertain.identities > 0 {
+        l3.push(format!(
+            "{} sharing uncertain: link counts changed during the scan or identity is weak ({})",
+            format_bytes(a.uncertain.bytes),
+            files(a.uncertain.identities)
+        ));
+    }
+    if dropped > 0 {
+        l3.push(format!(
+            "{} dropped by the last rescan: D lists them",
+            format_ucount(dropped as u64)
+        ));
+    }
+    let l3 = if l3.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", l3.join(" · "))
+    };
+    (l2, l3)
+}
+
+fn entries(n: u64) -> String {
+    format!(
+        "{} entr{}",
+        format_ucount(n),
+        if n == 1 { "y" } else { "ies" }
+    )
 }
 
 fn files(n: u64) -> String {

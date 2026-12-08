@@ -292,15 +292,11 @@ fn trees(c: &mut Criterion) {
         g.bench_function("largest_files_45mb", |bch| {
             bch.iter(|| query::largest_files(&res, &files, &never).unwrap())
         });
-        let links = query::link_index(&res, &never).unwrap();
-        g.bench_function("link_index", |bch| {
-            bch.iter(|| query::link_index(&res, &never).unwrap())
-        });
         let all = SelectionSpec {
             roots: res.trees().to_vec(),
         };
         g.bench_function("selection_local_unique_everything", |bch| {
-            bch.iter(|| query::selection(&res, &all, &links, &never).unwrap())
+            bch.iter(|| query::selection(&res, &all, &never).unwrap())
         });
         g.finish();
     }

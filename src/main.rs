@@ -19,9 +19,10 @@ fn version() -> sweep::cli::Version {
 #[cfg(target_os = "macos")]
 fn run() -> i32 {
     use std::io::{IsTerminal, Write};
+    use std::os::fd::AsFd;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use sweep::cli::{self, Deps};
     use sweep::platform::darwin::{self, Backend, Darwin};
     use sweep::scanner::CancelToken;
@@ -33,17 +34,18 @@ fn run() -> i32 {
     // mount). In the explorer the terminal is in raw mode, so Ctrl+C arrives
     // as a key, not a signal; signals sent by other processes end the
     // explorer (first) or exit at once after restoring the terminal (second).
+    // `ctrlc` runs this handler on its own thread, not in signal context, so
+    // restoring (a short lock, a write to the terminal descriptor, termios)
+    // is allowed here.
     let cancel = CancelToken::new();
     let token = cancel.clone();
     let probe_cancel = cancel.clone();
     let hits = AtomicUsize::new(0);
-    let tui_active = Arc::new(AtomicBool::new(false));
-    let tui_flag = tui_active.clone();
+    let tui = sweep::tui::TuiSlot::new();
+    let slot = tui.clone();
     let _ = ctrlc::set_handler(move || {
         if hits.fetch_add(1, Ordering::SeqCst) > 0 {
-            if tui_flag.load(Ordering::SeqCst) {
-                sweep::tui::restore_terminal_best_effort();
-            }
+            slot.emergency_restore();
             std::process::exit(cli::EXIT_INTERRUPTED);
         }
         token.cancel();
@@ -85,7 +87,8 @@ fn run() -> i32 {
         volume_of: Arc::new(darwin::volume_of),
         volumes: &darwin::volumes,
         interactive,
-        tui_active,
+        tui,
+        terminal_fd: &|| std::io::stdout().as_fd().try_clone_to_owned(),
     };
     let code = cli::run(&mut d, &args);
     drop(d);

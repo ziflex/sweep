@@ -160,6 +160,7 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             error,
         } => filter_form(f, app, t, area, *field, min_text, error.as_deref()),
         Mode::Confirm(c) => confirm(f, t, area, c),
+        Mode::Dropped { scroll } => dropped(f, app, t, area, *scroll),
         Mode::Normal | Mode::Input { .. } => {}
     }
 }
@@ -291,7 +292,11 @@ fn hints_text(app: &App) -> String {
         }
         Mode::Confirm(_) => " y confirm · n cancel",
         Mode::Help { .. } => " ↑↓ scroll · Esc close",
-        Mode::Details => " Esc close",
+        Mode::Details => " ↑↓ scroll · PgUp/PgDn page · g/G top/end · Esc close",
+        Mode::Dropped { .. } => " ↑↓ scroll · Esc close",
+        Mode::Normal if app.details_focus => {
+            " details: ↑↓ scroll · PgUp/PgDn page · g/G top/end · Esc back to the list · i close"
+        }
         Mode::Normal => {
             if app.data.is_none() {
                 return match app.phase {
@@ -301,24 +306,67 @@ fn hints_text(app: &App) -> String {
             }
             match app.view {
                 View::Overview => {
-                    " ↑↓ move · Enter open · Tab views · m measure · i details · F search · r rescan · ? help · q quit"
+                    " ↑↓ move · Enter open · Tab views · m measure · i/I details · F search · r rescan · ? help · q quit"
                 }
                 View::Explorer => {
-                    " ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i details · F search · ? help · q quit"
+                    " ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I details · F search · ? help · q quit"
                 }
                 View::Files => {
-                    " ↑↓ move · Enter go to · Space select · t threshold · / filter · s/S sort · m measure · i details · ? help"
+                    " ↑↓ move · Enter go to · Space select · t threshold · / filter · s/S sort · m measure · i/I details · ? help"
                 }
                 View::Search => {
-                    " / edit query · Enter go to · Space select · s/S sort · i details · ? help"
+                    " / edit query · Enter go to · Space select · s/S sort · i/I details · ? help"
                 }
                 View::Selection => {
-                    " Enter go to · Space/- remove · U clear all · i details · ? help"
+                    if app.selection.dropped.is_empty() {
+                        " Enter go to · Space/- remove · U clear all · i/I details · ? help"
+                    } else {
+                        " Enter go to · Space/- remove · U clear all · D dropped by rescan · i/I details · ? help"
+                    }
                 }
             }
         }
     };
     h.to_string()
+}
+
+/// The entries the last rescan dropped from the selection, with reasons.
+fn dropped(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) {
+    let r = centered(area, 100, area.height.saturating_sub(2));
+    let inner_w = r.width.saturating_sub(2) as usize;
+    let h = r.height.saturating_sub(2) as usize;
+    let all = &app.selection.dropped;
+    let top = scroll.min(all.len().saturating_sub(1));
+    let lines: Vec<Line<'static>> = all
+        .iter()
+        .skip(top)
+        .take(h)
+        .map(|d| {
+            let path = text::display_path(&d.path, &app.home);
+            Line::from(vec![
+                Span::styled(
+                    text::fit(&format!(" {path}"), inner_w).into_owned(),
+                    t.plain(),
+                ),
+                Span::styled(format!("  {}", d.reason.label()), t.dim()),
+            ])
+        })
+        .collect();
+    let below = all.len().saturating_sub(top + h);
+    let mut title = format!(
+        " Dropped from the selection by the last rescan ({}) · Esc closes ",
+        all.len()
+    );
+    if below > 0 {
+        title.push_str(&format!("↓{below} more "));
+    }
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .block(Block::bordered().title(title)),
+        r,
+    );
 }
 
 /// A centered rectangle of at most `w`×`h` inside `area`.

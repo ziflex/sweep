@@ -45,7 +45,18 @@ pub const KEYS: &[(&str, &str)] = &[
         "select / unselect (any list); - removes in the selection view",
     ),
     ("U", "clear the selection (asks first)"),
-    ("i", "details of the highlighted entry"),
+    (
+        "i",
+        "details of the highlighted entry (panel on wide terminals)",
+    ),
+    (
+        "I",
+        "focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list",
+    ),
+    (
+        "D",
+        "selection view: entries the last rescan dropped, and why",
+    ),
     (
         "r / R",
         "rescan the same locations / rescan only the highlighted directory",

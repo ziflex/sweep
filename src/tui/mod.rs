@@ -21,14 +21,15 @@ pub mod input;
 pub mod listing;
 pub mod locate;
 pub mod query;
+pub mod reconcile;
 pub mod state;
 pub mod terminal;
 pub mod text;
 pub mod views;
 
-pub use app::{App, Config, EXIT_INTERRUPTED, Msg, View};
+pub use app::{App, Component, Config, EXIT_INTERRUPTED, Msg, View};
 pub use driver::{DriverEnv, ScanRequest, Scope};
-pub use terminal::restore_terminal_best_effort;
+pub use terminal::{Session, TuiSlot};
 
 use crate::platform::Provider;
 use crate::scanner::{CancelToken, Engine};
@@ -41,7 +42,6 @@ use ratatui::backend::{Backend, TestBackend};
 use ratatui::crossterm::event::Event;
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// Redraw cadence while a scan runs (elapsed time, progress).
@@ -59,8 +59,23 @@ pub enum TuiError {
     InputClosed,
 }
 
+/// The text of a panic payload.
+pub(crate) fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".into())
+}
+
 /// Everything except the terminal: application state plus the background
 /// threads it talks to. Shared by the real event loop and [`Harness`].
+///
+/// Shutdown contract: [`Runtime::shutdown`] — run by `Drop`, hence on
+/// every exit path including errors and unwinding — cancels and aborts the
+/// running generation, cancels every query, releases all channel ends and
+/// ignores any later message. It never waits for a background thread (one
+/// may be inside a blocked system call); each thread ends on its own as
+/// soon as it next checks cancellation or reports.
 #[derive(Debug)]
 pub struct Runtime {
     pub app: App,
@@ -68,6 +83,7 @@ pub struct Runtime {
     queries: QueryWorker,
     /// Tokens of the running generation: (cancel, abort).
     current: Option<(CancelToken, CancelToken)>,
+    closed: bool,
 }
 
 /// What [`Runtime::next`] produced.
@@ -78,6 +94,12 @@ pub enum Next {
     InputClosed,
 }
 
+/// The outcome of a `select!` before the runtime reacts to it.
+enum Got {
+    Next(Next),
+    Lost(Component),
+}
+
 impl Runtime {
     pub fn new<P: Provider>(
         engine: Engine<P>,
@@ -85,12 +107,25 @@ impl Runtime {
         env: DriverEnv,
         now: Instant,
     ) -> std::io::Result<Runtime> {
+        Runtime::with_queries(engine, cfg, env, now, QueryWorker::spawn()?)
+    }
+
+    /// [`Runtime::new`] with a given query worker (tests inject failures).
+    #[doc(hidden)]
+    pub fn with_queries<P: Provider>(
+        engine: Engine<P>,
+        cfg: Config,
+        env: DriverEnv,
+        now: Instant,
+        queries: QueryWorker,
+    ) -> std::io::Result<Runtime> {
         let driver = Driver::spawn(Arc::new(engine), env)?;
         Ok(Runtime {
             app: App::new(cfg, now),
             driver,
-            queries: QueryWorker::spawn(),
+            queries,
             current: None,
+            closed: false,
         })
     }
 
@@ -103,13 +138,62 @@ impl Runtime {
     }
 
     /// Feeds one message to the application and carries out its effects.
+    /// Ignored after shutdown: a late event never touches the state.
     pub fn handle(&mut self, msg: Msg) {
+        if self.closed {
+            return;
+        }
         self.app.update(msg, Instant::now());
         self.apply_effects();
     }
 
+    /// Whether [`Runtime::shutdown`] ran.
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Disconnects once the driver thread has ended.
+    pub fn driver_exited(&self) -> &Receiver<()> {
+        self.driver.exited()
+    }
+
+    /// Disconnects once the query thread has ended.
+    pub fn queries_exited(&self) -> &Receiver<()> {
+        self.queries.exited()
+    }
+
+    /// Makes the driver thread end as if it had failed (tests).
+    #[doc(hidden)]
+    pub fn stop_driver_for_test(&mut self) {
+        self.driver.stop_accepting();
+    }
+
+    /// Makes the query thread end as if it had failed (tests).
+    #[doc(hidden)]
+    pub fn stop_queries_for_test(&mut self) {
+        self.queries.stop_thread();
+    }
+
+    /// See the shutdown contract on [`Runtime`]. Idempotent.
+    pub fn shutdown(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if let Some((c, a)) = self.current.take() {
+            c.cancel();
+            a.cancel();
+        }
+        self.app.take_effects();
+        self.queries.shutdown();
+        self.driver.close();
+    }
+
     pub fn apply_effects(&mut self) {
         for e in self.app.take_effects() {
+            if self.closed {
+                return;
+            }
             match e {
                 Effect::Start {
                     generation,
@@ -156,9 +240,11 @@ impl Runtime {
     }
 
     /// Waits up to `timeout` (forever with `None`, except that a running
-    /// scan ticks) for the next message.
+    /// scan ticks) for the next message. A background channel that
+    /// disconnects is reported once as [`Msg::Lost`] and then never
+    /// selected again, so a dead component cannot make the loop spin.
     pub fn next(
-        &self,
+        &mut self,
         input: &Receiver<Event>,
         signals: &Receiver<()>,
         timeout: Option<Duration>,
@@ -169,27 +255,43 @@ impl Runtime {
             never()
         };
         let limit = timeout.map_or_else(never, after);
-        select! {
+        let got = select! {
             recv(input) -> e => match e {
-                Ok(e) => event_msg(e).map_or(Next::Timeout, Next::Msg),
-                Err(_) => Next::InputClosed,
+                Ok(e) => Got::Next(event_msg(e).map_or(Next::Timeout, Next::Msg)),
+                Err(_) => Got::Next(Next::InputClosed),
             },
             recv(self.driver.events()) -> e => match e {
-                Ok(e) => Next::Msg(Msg::Driver(e)),
-                Err(_) => Next::Timeout,
+                Ok(e) => Got::Next(Next::Msg(Msg::Driver(e))),
+                Err(_) => Got::Lost(Component::Driver),
             },
             recv(self.driver.progress()) -> p => match p {
-                Ok(p) => Next::Msg(Msg::Progress(p)),
-                Err(_) => Next::Timeout,
+                Ok(p) => Got::Next(Next::Msg(Msg::Progress(p))),
+                Err(_) => Got::Lost(Component::Driver),
             },
             recv(self.queries.answers()) -> a => match a {
-                Ok(a) => Next::Msg(Msg::Answer(a)),
-                Err(_) => Next::Timeout,
+                Ok(a) => Got::Next(Next::Msg(Msg::Answer(a))),
+                Err(_) => Got::Lost(Component::Queries),
             },
-            recv(signals) -> _ => Next::Msg(Msg::Signal),
-            recv(tick) -> _ => Next::Msg(Msg::Tick),
-            recv(limit) -> _ => Next::Timeout,
+            recv(signals) -> _ => Got::Next(Next::Msg(Msg::Signal)),
+            recv(tick) -> _ => Got::Next(Next::Msg(Msg::Tick)),
+            recv(limit) -> _ => Got::Next(Next::Timeout),
+        };
+        match got {
+            Got::Next(n) => n,
+            Got::Lost(c) => {
+                match c {
+                    Component::Driver => self.driver.close(),
+                    Component::Queries => self.queries.shutdown(),
+                }
+                Next::Msg(Msg::Lost(c))
+            }
         }
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -202,32 +304,61 @@ fn event_msg(e: Event) -> Option<Msg> {
     }
 }
 
-/// Runs the explorer on the terminal behind `out` until the user quits.
-/// Returns the exit status (0, or 130 after a signal or a forced quit
-/// during a scan). `signals` is the process-wide token the signal handler
-/// cancels; `active` tells that handler a terminal needs restoring.
+/// The end of an explorer session.
+#[derive(Debug)]
+pub struct Outcome {
+    /// The exit status (0, or 130 after a signal or a forced quit during a
+    /// scan), or why the session failed. Either way the terminal has been
+    /// restored.
+    pub result: Result<i32, TuiError>,
+    /// Panics of background threads recorded during the session (reported
+    /// after restoration instead of being printed into the interface).
+    pub diagnostics: Vec<String>,
+}
+
+/// Runs the explorer until the user quits. `out` draws on the terminal
+/// whose descriptor `session` owns; `slot` exposes the session to the
+/// binary's emergency path; `signals` is the token the signal handler
+/// cancels.
 pub fn run<P: Provider>(
     engine: Engine<P>,
     cfg: Config,
     env: DriverEnv,
     out: &mut dyn Write,
+    session: Arc<terminal::Session>,
+    slot: Arc<terminal::TuiSlot>,
     signals: &CancelToken,
-    active: Arc<AtomicBool>,
+) -> Outcome {
+    let result = run_session(engine, cfg, env, out, session.clone(), slot, signals);
+    Outcome {
+        result,
+        diagnostics: session.take_diagnostics(),
+    }
+}
+
+fn run_session<P: Provider>(
+    engine: Engine<P>,
+    cfg: Config,
+    env: DriverEnv,
+    out: &mut dyn Write,
+    session: Arc<terminal::Session>,
+    slot: Arc<terminal::TuiSlot>,
+    signals: &CancelToken,
 ) -> Result<i32, TuiError> {
-    let mut guard = terminal::TerminalGuard::enter(out, active)?;
+    // Drop order on every path (return, `?`, unwinding) is the reverse of
+    // declaration: runtime (cancels work), input (stops its thread), guard
+    // (restores the terminal).
+    let mut guard = terminal::TerminalGuard::enter(out, session, slot)?;
     let input = input::InputThread::spawn()?;
     let size = guard.terminal.size()?;
     let mut rt = Runtime::new(engine, cfg, env, Instant::now())?;
     rt.begin(size.width, size.height);
-    let code = event_loop(
+    event_loop(
         &mut rt,
         &mut guard.terminal,
         &input.events,
         signals.waiter(),
-    )?;
-    drop(input);
-    drop(guard);
-    Ok(code)
+    )
 }
 
 fn event_loop<B: Backend>(
@@ -284,10 +415,15 @@ impl Harness {
         w: u16,
         h: u16,
     ) -> Harness {
-        let mut rt = match Runtime::new(engine, cfg, env, Instant::now()) {
+        let rt = match Runtime::new(engine, cfg, env, Instant::now()) {
             Ok(rt) => rt,
             Err(e) => panic!("cannot start the explorer runtime: {e}"),
         };
+        Harness::with_runtime(rt, w, h)
+    }
+
+    /// A harness around a prepared runtime (for injected query workers).
+    pub fn with_runtime(mut rt: Runtime, w: u16, h: u16) -> Harness {
         rt.begin(w, h);
         let terminal = match Terminal::new(TestBackend::new(w, h)) {
             Ok(t) => t,
@@ -344,10 +480,8 @@ impl Harness {
             if left.is_zero() {
                 return false;
             }
-            if let Next::Msg(m) = self
-                .rt
-                .next(&self.no_input, self.signals.waiter(), Some(left))
-            {
+            let (no_input, signals) = (&self.no_input, self.signals.waiter());
+            if let Next::Msg(m) = self.rt.next(no_input, signals, Some(left)) {
                 self.rt.handle(m);
             }
         }
@@ -398,4 +532,100 @@ pub fn screen_text(b: &ratatui::buffer::Buffer) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::Exclude;
+    use crate::testkit::MemFs;
+    use crossbeam_channel::{RecvTimeoutError, bounded};
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::layout::Rect;
+    use ratatui::{TerminalOptions, Viewport};
+    use std::path::{Path, PathBuf};
+
+    fn runtime() -> Runtime {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/a", 10, 4096);
+        let cfg = Config {
+            request: ScanRequest {
+                scope: Scope::Paths(vec![PathBuf::from("/r")]),
+                exclude: Exclude::default(),
+                exclude_raw: Vec::new(),
+                cross_devices: false,
+                probe: false,
+            },
+            measure: state::Measure::Allocated,
+            min_size: 0,
+            home: PathBuf::from("/home/u"),
+            now: std::time::SystemTime::UNIX_EPOCH,
+            color: false,
+        };
+        let env = DriverEnv {
+            home: PathBuf::from("/home/u"),
+            getenv: Arc::new(|_: &str| None),
+            read_file: Arc::new(|_: &Path| None),
+            probe: Arc::new(|_: &str, _: &[&str]| None),
+            volume_of: Arc::new(|_: &Path| {
+                Err(crate::platform::FsError::os(
+                    crate::platform::SysOp::Lstat,
+                    libc::ENOENT,
+                ))
+            }),
+        };
+        let mut rt = Runtime::new(Engine::new(fs, 1), cfg, env, Instant::now()).unwrap();
+        rt.begin(80, 24);
+        rt
+    }
+
+    fn ended(r: &Receiver<()>) -> bool {
+        r.recv_timeout(Duration::from_secs(10)) == Err(RecvTimeoutError::Disconnected)
+    }
+
+    #[test]
+    fn closed_input_ends_the_loop_and_shutdown_cancels() {
+        let mut rt = runtime();
+        let (tx, input) = bounded::<Event>(1);
+        drop(tx);
+        let mut term = Terminal::with_options(
+            CrosstermBackend::new(Vec::<u8>::new()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        let r = event_loop(&mut rt, &mut term, &input, &never());
+        assert!(matches!(r, Err(TuiError::InputClosed)));
+        let (d, q) = (rt.driver_exited().clone(), rt.queries_exited().clone());
+        drop(rt); // what `run` does on the error path
+        assert!(ended(&d) && ended(&q));
+    }
+
+    struct Failing;
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("injected render failure"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected render failure"))
+        }
+    }
+
+    #[test]
+    fn rendering_failure_ends_the_loop() {
+        let mut rt = runtime();
+        let mut term = Terminal::with_options(
+            CrosstermBackend::new(Failing),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        let r = event_loop(&mut rt, &mut term, &never(), &never());
+        assert!(matches!(r, Err(TuiError::Terminal(e)) if e.to_string().contains("injected")));
+        let d = rt.driver_exited().clone();
+        drop(rt);
+        assert!(ended(&d));
+    }
 }
