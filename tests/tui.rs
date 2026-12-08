@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sweep::platform::{FsError, SysOp, Volume};
 use sweep::scanner::{self, Engine, Exclude};
-use sweep::storage::{NodeId, ScanResult};
+use sweep::storage::{NodeId, RootStatus, ScanResult};
 use sweep::testkit::{MEMFS_TIME_NS, MemFs};
 use sweep::tui::app::{Mode, Phase};
 use sweep::tui::driver::DriverEvent;
@@ -1294,6 +1294,166 @@ fn partial_and_narrower_rescans_explain_what_was_dropped() {
     assert!(screen.contains("outside the rescanned scope"), "{screen}");
     t.key(KeyCode::Esc);
     assert_eq!(t.app().mode, Mode::Normal);
+}
+
+/// The status line text of the last load.
+fn message(t: &Harness) -> String {
+    t.app().message.clone().unwrap_or_default()
+}
+
+#[test]
+fn a_removed_root_is_missing_not_outside_the_scope() {
+    // The selected root itself and a descendant: the requested root is
+    // gone, so both are missing (not "outside the rescanned scope").
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r", "/r/apps/small.txt"],
+        |fs| fs.remove("/r"),
+        None,
+    );
+    assert!(kept(&t).is_empty());
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r".to_string(), Reason::Missing),
+            ("/r/apps/small.txt".to_string(), Reason::Missing)
+        ]
+    );
+    assert!(
+        message(&t).contains("2 dropped: path gone"),
+        "{}",
+        message(&t)
+    );
+}
+
+#[test]
+fn an_inaccessible_root_is_not_examined() {
+    let fs = fixture();
+    let t = reselect(
+        &fs,
+        &["/r/apps/small.txt", "/r/cache"],
+        |fs| {
+            fs.fail_lstat("/r", libc::EACCES);
+        },
+        None,
+    );
+    assert!(kept(&t).is_empty());
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r/apps/small.txt".to_string(), Reason::NotExamined),
+            ("/r/cache".to_string(), Reason::NotExamined)
+        ]
+    );
+    let msg = message(&t);
+    assert!(
+        msg.contains("2 dropped: not examined by the rescan"),
+        "{msg}"
+    );
+    assert!(!msg.contains("identity not established"), "{msg}");
+}
+
+#[test]
+fn cancelling_a_rescan_before_a_root_is_resolved_leaves_it_not_examined() {
+    // Two roots; the rescan is cancelled while the second one is being
+    // resolved: the first was resolved but never traversed, the second
+    // never resolved. Nothing under either was examined — not "outside
+    // the scope" and not "missing" (one of them really is gone).
+    let fs = fixture();
+    fs.mkdir_all("/s/sub").file("/s/sub/f", 10, 4096);
+    let mut t = ready(&fs, &["/r", "/s"], 100, 30);
+    for p in ["/r/apps/small.txt", "/s/sub/f", "/s"] {
+        let id = node(&t, p);
+        t.rt.app.selection.set.insert(id);
+    }
+    fs.remove("/r/apps/small.txt");
+    let mut gate = fs.gate_resolve("/s");
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    gate.entered
+        .recv_timeout(WAIT)
+        .expect("rescan resolving /s");
+    ctrl(&mut t, 'c');
+    gate.release();
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing
+        && a.result().is_some_and(|r| r.info().interrupted)));
+    let r = res(&t);
+    let statuses: Vec<_> = r
+        .roots()
+        .iter()
+        .map(|x| (x.path.is_some(), x.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            (true, RootStatus::NotScanned),
+            (true, RootStatus::NotScanned)
+        ]
+    );
+    assert!(kept(&t).is_empty(), "{:?}", kept(&t));
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r/apps/small.txt".to_string(), Reason::NotExamined),
+            ("/s".to_string(), Reason::NotExamined),
+            ("/s/sub/f".to_string(), Reason::NotExamined)
+        ]
+    );
+    assert!(message(&t).contains("3 dropped: not examined by the rescan"));
+}
+
+#[test]
+fn a_root_cancelled_mid_traversal_keeps_what_was_listed() {
+    // Cancelled while /r/cache is being read: /r's own listing is complete
+    // (a removed entry there is missing), /r/cache's is not (unknown).
+    let fs = fixture();
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    for p in ["/r/.hidden", "/r/cache/data", "/r/empty"] {
+        let id = node(&t, p);
+        t.rt.app.selection.set.insert(id);
+    }
+    fs.remove("/r/.hidden");
+    let mut gate = fs.gate("/r/cache");
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    gate.entered
+        .recv_timeout(WAIT)
+        .expect("rescan reading /r/cache");
+    ctrl(&mut t, 'c');
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing
+        && a.result().is_some_and(|r| r.info().interrupted)));
+    gate.release();
+    assert_eq!(kept(&t), ["/r/empty"]);
+    assert_eq!(
+        dropped(&t),
+        [
+            ("/r/.hidden".to_string(), Reason::Missing),
+            ("/r/cache/data".to_string(), Reason::NotExamined)
+        ]
+    );
+}
+
+#[test]
+fn dropped_entries_under_an_unavailable_root_are_listed_with_the_right_reason() {
+    let fs = fixture();
+    fs.file_raw(b"/r/bad\xff.bin", 10, 4096);
+    let mut t = ready(&fs, &["/r"], 100, 30);
+    let id = locate::find(&res(&t), b"/r/bad\xff.bin").unwrap();
+    t.rt.app.selection.set.insert(id);
+    fs.remove("/r");
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    let d = &t.app().selection.dropped;
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].path, b"/r/bad\xff.bin");
+    assert_eq!(d[0].reason, Reason::Missing);
+    t.key(KeyCode::Char('4'));
+    t.key(KeyCode::Char('D'));
+    let screen = t.render();
+    assert!(screen.contains("path no longer exists"), "{screen}");
+    assert!(!screen.contains("outside the rescanned scope"), "{screen}");
 }
 
 // --------------------------------------------------------------- details
