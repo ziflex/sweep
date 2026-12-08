@@ -25,8 +25,8 @@ use super::model::LifecycleKind::{
 };
 use super::model::Precondition::*;
 use super::model::{
-    Applicability, EvidenceRef, Lifecycle, Member, Policy, Release, SQLITE_COMPANIONS, UnitModel,
-    Version,
+    Applicability, Correspondence, EvidenceRef, Lifecycle, Member, Policy, Release,
+    SQLITE_COMPANIONS, UnitModel, Version,
 };
 use crate::classify::model::Ecosystem;
 
@@ -39,13 +39,17 @@ const CLAUDE_V: Applicability = Applicability::Exact {
     releases: &[Release::new(Version::new(2, 1, 335))],
 };
 
-/// Codex: source read at a pinned commit; the only release it was compared
-/// with is the bundled `0.174.0-alpha.17` (by the names it creates, in an
-/// uncontrolled experiment). Not the 0.174 line, not 0.174.0.
+/// Codex: source read at a pinned commit of the default branch. No release
+/// is established to have been built from it: the `rust-v0.174.0-alpha.17`
+/// tag points at another commit (`097a2c3…`, which the pinned commit
+/// diverged from), and the code read for shell snapshots differs between
+/// them. Matching file names in an experiment are not a correspondence
+/// (docs/research/sources.md). The research describes the revision, not an
+/// installed binary.
 const CODEX_V: Applicability = Applicability::Pinned {
     tool: "codex",
     revision: "342ed2d7056a53e9788f3badb9be21beb825b0d9",
-    releases: &[Release::pre(Version::new(0, 174, 0), "alpha.17")],
+    correspondence: Correspondence::Unestablished,
 };
 
 /// Cargo's `target` directory and `cargo clean` are long-standing,
@@ -488,7 +492,6 @@ pub(super) static POLICIES: &[Policy] = &[
         &["claude.shell-snapshots", "codex.shell-snapshots"],
         Conditional,
     )
-    .capability(Native)
     .unit(UnitModel::Members(Member::RegularFile))
     .impacts(&[ApplicationInconsistency])
     .requires(&[NoActiveSession, IdentityRevalidated])
@@ -737,7 +740,6 @@ pub(super) static POLICIES: &[Policy] = &[
     .explain("Desktop application logs (diagnostics only, by convention)."),
     // ---- Regenerable: reproducible under established conditions.
     Policy::new("codex.system-skills", &["codex.system-skills"], Regenerable)
-        .capability(Native)
         .impacts(&[TemporaryPerformanceDegradation])
         .requires(&[AppStopped, IdentityRevalidated])
         .evidence(&[CODEX_SRC_REGEN_REMOVAL])
@@ -750,7 +752,9 @@ pub(super) static POLICIES: &[Policy] = &[
         )])
         .explain(
             "Skills embedded in the Codex binary, reinstalled into skills/.system at startup \
-             (the directory is cleared and rewritten by Codex itself).",
+             (the directory is cleared and rewritten by Codex itself, in the source revision \
+             read). No release is established to correspond to that revision, so sweep has no \
+             qualified approach of its own.",
         ),
     Policy::new(
         "codex.caches",

@@ -9,9 +9,9 @@
 //! cover of protected content or outside qualified units, lifecycle
 //! evidence without a source.
 
+use super::evidence::{self, Requirement};
 use super::model::{
-    Applicability, Capability, Claim, Disposition, Effect, Policy, PolicyId, Precondition,
-    UnitModel,
+    Capability, Claim, Disposition, Effect, Policy, PolicyId, Precondition, UnitModel,
 };
 use crate::classify::model::{RuleId, Scope};
 use crate::classify::rules;
@@ -72,6 +72,11 @@ pub enum RegistryError {
     },
     #[error("policy {0} states no effects")]
     NoEffects(&'static str),
+    #[error("policy {policy} rests applicability on {basis}, which is not among its evidence")]
+    UnknownBasis {
+        policy: &'static str,
+        basis: &'static str,
+    },
     #[error("policy {0} cites lifecycle evidence that is not among its own evidence")]
     LifecycleWithoutEvidence(&'static str),
     #[error("policy {policy} cannot cover rule {rule}")]
@@ -210,6 +215,19 @@ fn validate(p: &'static Policy) -> Result<(), RegistryError> {
             return Err(RegistryError::NativeEffectsNotLocal(p.id));
         }
     }
+    // A documented range, a release-independence claim or a release record
+    // rests on an evidence key of the policy itself (and so of the source
+    // inventory).
+    for e in p.evidence {
+        if let Some(b) = evidence::basis(&e.applies)
+            && !p.evidence.iter().any(|x| x.source == b)
+        {
+            return Err(RegistryError::UnknownBasis {
+                policy: p.id,
+                basis: b,
+            });
+        }
+    }
     if p.lifecycle
         .iter()
         .any(|l| !p.evidence.iter().any(|e| e.source == l.source))
@@ -246,10 +264,10 @@ fn validate_rule(p: &'static Policy, r: &'static str, rid: RuleId) -> Result<(),
             rule: r,
         });
     }
+    // Joint qualification (docs/policy.md, *Evidence*): strength and
+    // applicability are judged on the same item.
     if p.disposition == Disposition::Regenerable
-        && !p
-            .evidence_for(rule, Claim::Regeneration)
-            .any(|e| e.status.qualifies())
+        && !evidence::stated(p, rule, Requirement::qualified(Claim::Regeneration))
     {
         return Err(RegistryError::WeakRegenerable {
             policy: p.id,
@@ -257,9 +275,7 @@ fn validate_rule(p: &'static Policy, r: &'static str, rid: RuleId) -> Result<(),
         });
     }
     if p.capability == Capability::Native
-        && !p
-            .evidence_for(rule, Claim::RemovalScope)
-            .any(|e| e.status.qualifies() && !matches!(e.applies, Applicability::Unknown))
+        && !evidence::could_stand(p, rule, Requirement::qualified(Claim::RemovalScope))
     {
         return Err(RegistryError::NativeWithoutRemovalEvidence {
             policy: p.id,

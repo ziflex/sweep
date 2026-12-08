@@ -18,13 +18,14 @@
 //!   nothing in an assessment is a permission (docs/policy.md,
 //!   *Resolution*).
 
+use super::evidence::{Requirement, Standing, standing};
 use super::model::{
-    Applicability, Capability, Claim, Disposition, Effect, Effects, EvidenceStatus, Impact,
-    Impacts, Member, Policy, PolicyId, Precondition, Preconditions, Release, UnitModel, Version,
+    Capability, Claim, Disposition, Effect, Effects, Impact, Impacts, Member, Policy, PolicyId,
+    Precondition, Preconditions, UnitModel,
 };
 use super::registry::Registry;
 use crate::classify::index::Direct;
-use crate::classify::model::{Confidence, Layer, Provenance, Rule, RuleId, Scope};
+use crate::classify::model::{Confidence, Layer, Provenance, RuleId, Scope};
 use crate::classify::{Classification, Evidence, Via};
 use crate::platform::Kind as FsKind;
 use crate::storage::locate::{self, Anchor, Attachment};
@@ -35,75 +36,7 @@ const NO: u32 = u32::MAX;
 const NO_COVER: u16 = u16::MAX;
 const CANCEL_EVERY: usize = 4096;
 
-/// One identified release of a tool as a caller established it (a future
-/// version probe), pre-release tag included.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolRelease {
-    pub version: Version,
-    pub pre: Option<Box<str>>,
-}
-
-impl ToolRelease {
-    pub fn new(version: Version) -> ToolRelease {
-        ToolRelease { version, pre: None }
-    }
-
-    pub fn pre(version: Version, tag: &str) -> ToolRelease {
-        ToolRelease {
-            version,
-            pre: Some(tag.into()),
-        }
-    }
-
-    /// The same release, pre-release identity included.
-    pub fn is(&self, r: &Release) -> bool {
-        self.version == r.version && self.pre.as_deref() == r.pre
-    }
-}
-
-/// Tool releases known to the caller (from a future version probe). Policy
-/// evaluation never determines a version itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ToolContext {
-    releases: Vec<(&'static str, ToolRelease)>,
-}
-
-impl ToolContext {
-    /// Nothing is known: every version-specific policy requires the version
-    /// to be established.
-    pub fn unknown() -> ToolContext {
-        ToolContext::default()
-    }
-
-    /// A final release of `tool`.
-    pub fn with_version(self, tool: &'static str, v: Version) -> ToolContext {
-        self.with_release(tool, ToolRelease::new(v))
-    }
-
-    pub fn with_release(mut self, tool: &'static str, r: ToolRelease) -> ToolContext {
-        self.releases.retain(|(t, _)| *t != tool);
-        self.releases.push((tool, r));
-        self.releases.sort_by_key(|(t, _)| *t);
-        self
-    }
-
-    pub fn release(&self, tool: &str) -> Option<&ToolRelease> {
-        self.releases
-            .iter()
-            .find(|(t, _)| *t == tool)
-            .map(|(_, r)| r)
-    }
-}
-
-/// Whether the evidence for a claim applies to the established release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum VersionState {
-    /// Known, and outside what the evidence applies to.
-    Unqualified,
-    /// Not established (or the evidence states none).
-    Unknown,
-    Qualified,
-}
+pub use super::evidence::{ToolContext, ToolRelease};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AssessError {
@@ -265,6 +198,10 @@ pub enum Reason {
     CompanionOf { unit: NodeId },
     /// A location below (or at) the entry is observed twice with content.
     DuplicateObservation { tree: NodeId },
+    /// The policy's evidence was read in source at a revision that no
+    /// release is established to correspond to: it says what that revision
+    /// does, not what an installed binary does.
+    NoReleaseCorrespondence { policy: PolicyId },
 }
 
 impl Reason {
@@ -293,6 +230,7 @@ impl Reason {
             Reason::NestedTree { .. } => (19, 0, 0),
             Reason::CompanionOf { .. } => (20, 0, 0),
             Reason::DuplicateObservation { .. } => (21, 0, 0),
+            Reason::NoReleaseCorrespondence { policy } => (22, policy.0, 0),
         }
     }
 }
@@ -1561,35 +1499,6 @@ impl<'a> Assessor<'a> {
             .map(|l| l.confidence)
     }
 
-    /// Whether the evidence for `claim` about `rule` applies to the
-    /// established release: the best over that evidence.
-    fn version_state(&self, p: &Policy, rule: &Rule, claim: Claim) -> VersionState {
-        let mut best: Option<VersionState> = None;
-        for e in p.evidence_for(rule, claim) {
-            let s = match e.applies {
-                Applicability::Unknown => VersionState::Unknown,
-                Applicability::Independent { .. } => VersionState::Qualified,
-                Applicability::Exact { tool, releases }
-                | Applicability::Pinned { tool, releases, .. } => match self.tools.release(tool) {
-                    None => VersionState::Unknown,
-                    Some(r) if releases.iter().any(|x| r.is(x)) => VersionState::Qualified,
-                    Some(_) => VersionState::Unqualified,
-                },
-                Applicability::Range {
-                    tool, from, until, ..
-                } => match self.tools.release(tool) {
-                    None => VersionState::Unknown,
-                    Some(r) if r.pre.is_none() && r.version >= from && r.version < until => {
-                        VersionState::Qualified
-                    }
-                    Some(_) => VersionState::Unqualified,
-                },
-            };
-            best = Some(best.map_or(s, |b| b.max(s)));
-        }
-        best.unwrap_or(VersionState::Unknown)
-    }
-
     /// Qualifies one label: the policy's own consequences and capability,
     /// degraded by everything the evidence does not establish. `member`:
     /// the label is inherited from a collection the entry is a qualified
@@ -1673,38 +1582,64 @@ impl<'a> Assessor<'a> {
             q.capability = Capability::Unsupported;
         }
         let r = rule.rule();
-        let claim = p.disposition_claim();
-        if p.strength_for(r, claim) < EvidenceStatus::ExperimentallyObserved.strength() {
-            note(Reason::WeakEvidence { policy: pid });
-            q.disposition = q.disposition.at_least(Disposition::Conditional);
-            q.pre = q.pre.with(Precondition::LayoutVerified);
-            q.capability = Capability::Unsupported;
-        }
-        match self.version_state(p, r, claim) {
-            VersionState::Qualified => {}
-            VersionState::Unknown => {
+        // One item must establish the disposition's claim strongly enough
+        // *and* apply to the established release (docs/policy.md,
+        // *Evidence*): never the strength of one item and the
+        // applicability of another.
+        match standing(
+            p,
+            r,
+            Requirement::qualified(p.disposition_claim()),
+            self.tools,
+        ) {
+            Standing::Qualified => {}
+            Standing::Missing | Standing::Weak => {
+                note(Reason::WeakEvidence { policy: pid });
+                q.disposition = q.disposition.at_least(Disposition::Conditional);
+                q.pre = q.pre.with(Precondition::LayoutVerified);
+                q.capability = Capability::Unsupported;
+            }
+            Standing::VersionUnknown => {
                 note(Reason::UnknownVersion { policy: pid });
                 q.disposition = q.disposition.at_least(Disposition::Conditional);
                 q.pre = q.pre.with(Precondition::ToolVersionEstablished);
                 q.capability = Capability::Unsupported;
             }
-            VersionState::Unqualified => {
+            Standing::NoCorrespondence => {
+                note(Reason::NoReleaseCorrespondence { policy: pid });
+                q.disposition = q.disposition.at_least(Disposition::Conditional);
+                q.capability = Capability::Unsupported;
+            }
+            Standing::VersionUnqualified => {
                 note(Reason::VersionUnqualified { policy: pid });
                 q.disposition = Disposition::Unknown;
                 q.capability = Capability::Unsupported;
             }
         }
         if q.capability == Capability::Native {
-            // A native approach rests on the removal scope, for this
-            // release.
-            match self.version_state(p, r, Claim::RemovalScope) {
-                VersionState::Qualified => {}
-                VersionState::Unknown => {
+            // A native approach rests on the removal scope, established by
+            // one qualified item for this release.
+            match standing(
+                p,
+                r,
+                Requirement::qualified(Claim::RemovalScope),
+                self.tools,
+            ) {
+                Standing::Qualified => {}
+                Standing::Missing | Standing::Weak => {
+                    note(Reason::WeakEvidence { policy: pid });
+                    q.capability = Capability::Unsupported;
+                }
+                Standing::VersionUnknown => {
                     note(Reason::UnknownVersion { policy: pid });
                     q.pre = q.pre.with(Precondition::ToolVersionEstablished);
                     q.capability = Capability::Unsupported;
                 }
-                VersionState::Unqualified => {
+                Standing::NoCorrespondence => {
+                    note(Reason::NoReleaseCorrespondence { policy: pid });
+                    q.capability = Capability::Unsupported;
+                }
+                Standing::VersionUnqualified => {
                     note(Reason::VersionUnqualified { policy: pid });
                     q.capability = Capability::Unsupported;
                 }

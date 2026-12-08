@@ -122,6 +122,7 @@ fn check_invariants(a: &Assessment) {
                 | Reason::WeakEvidence { .. }
                 | Reason::UnknownVersion { .. }
                 | Reason::VersionUnqualified { .. }
+                | Reason::NoReleaseCorrespondence { .. }
                 | Reason::EnclosingUnit { .. }
                 | Reason::DuplicateObservation { .. }
                 | Reason::NoPolicy { .. }
@@ -380,14 +381,29 @@ fn p7_contextual_labels_never_qualify_the_enclosing_artifact() {
     assert_eq!(a.disposition, Retain, "{a:?}");
 }
 
+/// Evidence read for exactly one pre-release of a tool (`cargo
+/// 1.2.0-beta.3`), establishing every claim.
+const BETA: Applicability = Applicability::Exact {
+    tool: "cargo",
+    releases: &[Release::pre(Version::new(1, 2, 0), "beta.3")],
+};
+
 #[test]
 fn p8_unknown_tool_version_requires_establishing_it() {
+    static T: &[Policy] = &[Policy::new("t", &["rust.target"], Regenerable)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[EvidenceRef::new(
+            Documented,
+            "cargo-book",
+            &[Layout, Consequences, Regeneration],
+        )
+        .applies(BETA)])];
+    let reg = Registry::new(T).unwrap();
     let mut fx = Fx::new(HOME);
-    fx.file(b".codex/cache/codex_apps_tools/t.json", 4);
+    rust_target(&mut fx, "p", true);
     let res = fx.build();
     let c = run(&res);
-    let reg = builtin();
-    let n = node(&res, "/Users/u/.codex/cache");
+    let n = node(&res, "/Users/u/p/target");
     let unknown = ToolContext::unknown();
     let a = assessor(&res, &c, &reg, &unknown).assess(n);
     assert_eq!(a.disposition, Conditional, "{a:?}");
@@ -397,10 +413,8 @@ fn p8_unknown_tool_version_requires_establishing_it() {
 
     // Exactly the release the evidence applies to (A14): regenerable, but
     // no native approach, since nothing establishes the removal scope (A1).
-    let inside = ToolContext::unknown().with_release(
-        "codex",
-        ToolRelease::pre(Version::new(0, 174, 0), "alpha.17"),
-    );
+    let inside = ToolContext::unknown()
+        .with_release("cargo", ToolRelease::pre(Version::new(1, 2, 0), "beta.3"));
     let a = assessor(&res, &c, &reg, &inside).assess(n);
     assert_eq!(a.disposition, Regenerable, "{a:?}");
     assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
@@ -409,19 +423,281 @@ fn p8_unknown_tool_version_requires_establishing_it() {
 
     // Neighbouring releases are not the observed one.
     for other in [
-        ToolRelease::new(Version::new(0, 174, 0)),
-        ToolRelease::new(Version::new(0, 174, 1)),
-        ToolRelease::pre(Version::new(0, 174, 0), "alpha.18"),
-        ToolRelease::new(Version::new(0, 175, 0)),
-        ToolRelease::new(Version::new(0, 173, 9)),
+        ToolRelease::new(Version::new(1, 2, 0)),
+        ToolRelease::new(Version::new(1, 2, 1)),
+        ToolRelease::pre(Version::new(1, 2, 0), "beta.4"),
+        ToolRelease::new(Version::new(1, 3, 0)),
+        ToolRelease::new(Version::new(1, 1, 9)),
     ] {
-        let t = ToolContext::unknown().with_release("codex", other.clone());
+        let t = ToolContext::unknown().with_release("cargo", other.clone());
         let a = assessor(&res, &c, &reg, &t).assess(n);
         assert_eq!(a.disposition, Unknown, "{other:?}: {a:?}");
         assert!(has(&a, |r| matches!(r, Reason::VersionUnqualified { .. })));
         assert_eq!(a.capability, Capability::Unsupported);
         check_invariants(&a);
     }
+}
+
+#[test]
+fn b5_source_without_release_correspondence_never_qualifies_a_release() {
+    // The Codex research was read at a revision that no release is
+    // established to correspond to: whatever release is installed, the
+    // regenerable cache policy stays conditional and has no native
+    // approach, and the reason says why (not "unknown version").
+    let mut fx = Fx::new(HOME);
+    fx.file(b".codex/cache/codex_apps_tools/t.json", 4)
+        .file(b".codex/skills/.system/s/SKILL.md", 4);
+    let res = fx.build();
+    let c = run(&res);
+    let reg = builtin();
+    for t in [
+        ToolContext::unknown(),
+        codex_release(),
+        ToolContext::unknown().with_version("codex", Version::new(0, 174, 0)),
+    ] {
+        for path in ["/Users/u/.codex/cache", "/Users/u/.codex/skills/.system"] {
+            let a = assessor(&res, &c, &reg, &t).assess(node(&res, path));
+            assert_eq!(a.disposition, Conditional, "{path} {t:?}: {a:?}");
+            assert_eq!(a.capability, Capability::Unsupported, "{path}: {a:?}");
+            assert!(
+                has(&a, |r| matches!(r, Reason::NoReleaseCorrespondence { .. })),
+                "{path}: {a:?}"
+            );
+            assert!(!has(&a, |r| matches!(r, Reason::UnknownVersion { .. })));
+            check_invariants(&a);
+        }
+    }
+    // The table states the artifact's assessment and keeps it apart from
+    // capability: still regenerable, no approach of sweep's own.
+    let p = reg.policy_for(rule("codex.system-skills")).unwrap().1;
+    assert_eq!(
+        (p.disposition, p.capability),
+        (Regenerable, Capability::Unsupported)
+    );
+}
+
+// ---------------------------------------------------------------------
+// Joint evidence qualification (B1–B4): an individual item must establish
+// the claim, for the rule's family, strongly enough and for the
+// established release, all at once.
+
+const CARGO_A: Applicability = Applicability::Exact {
+    tool: "cargo",
+    releases: &[Release::new(Version::new(1, 0, 0))],
+};
+const CARGO_B: Applicability = Applicability::Exact {
+    tool: "cargo",
+    releases: &[Release::new(Version::new(2, 0, 0))],
+};
+const ALL_CLAIMS: &[super::model::Claim] = &[Layout, Consequences, Regeneration, RemovalScope];
+
+fn cargo_at(v: Version) -> ToolContext {
+    ToolContext::unknown().with_version("cargo", v)
+}
+
+fn target_with(reg: &Registry, tools: &ToolContext) -> Assessment {
+    let mut fx = Fx::new(HOME);
+    rust_target(&mut fx, "p", true);
+    let res = fx.build();
+    let c = run(&res);
+    let a = assessor(&res, &c, reg, tools).assess(node(&res, "/Users/u/p/target"));
+    check_invariants(&a);
+    a
+}
+
+#[test]
+fn b1_strong_evidence_for_the_established_release_qualifies() {
+    static T: &[Policy] = &[Policy::new("t", &["rust.target"], Regenerable)
+        .capability(Capability::Native)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[EvidenceRef::new(Documented, "cargo-book", ALL_CLAIMS).applies(CARGO_A)])];
+    let reg = Registry::new(T).unwrap();
+    let a = target_with(&reg, &cargo_at(Version::new(1, 0, 0)));
+    assert_eq!(
+        (a.disposition, a.capability),
+        (Regenerable, Capability::Native),
+        "{a:?}"
+    );
+    // Negative control: the same item for another release qualifies nothing.
+    let a = target_with(&reg, &cargo_at(Version::new(2, 0, 0)));
+    assert_eq!(a.disposition, Unknown, "{a:?}");
+    assert!(has(&a, |r| matches!(r, Reason::VersionUnqualified { .. })));
+}
+
+#[test]
+fn b2_strong_inapplicable_and_weak_applicable_evidence_do_not_combine() {
+    static T: &[Policy] = &[Policy::new("t", &["rust.target"], Regenerable)
+        .capability(Capability::Native)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[
+            EvidenceRef::new(Documented, "cargo-book", ALL_CLAIMS).applies(CARGO_A),
+            EvidenceRef::new(Conventional, "electron-convention", ALL_CLAIMS).applies(CARGO_B),
+        ])];
+    let reg = Registry::new(T).unwrap();
+    // Release B: the strong item is for A, the item for B is weak. Before
+    // Task 4b this was regenerable and native.
+    let a = target_with(&reg, &cargo_at(Version::new(2, 0, 0)));
+    assert_ne!(a.capability, Capability::Native, "{a:?}");
+    assert_eq!(a.disposition, Unknown, "{a:?}");
+    // Known, but no strong item applies: the diagnosis is the release.
+    assert!(
+        has(&a, |r| matches!(r, Reason::VersionUnqualified { .. })),
+        "{a:?}"
+    );
+    // Release A: the strong item applies on its own.
+    let a = target_with(&reg, &cargo_at(Version::new(1, 0, 0)));
+    assert_eq!(a.capability, Capability::Native, "{a:?}");
+    // Unknown release: the strong item cannot be applied.
+    let a = target_with(&reg, &ToolContext::unknown());
+    assert!(
+        has(&a, |r| matches!(r, Reason::UnknownVersion { .. })),
+        "{a:?}"
+    );
+    assert!(a.preconditions.contains(P::ToolVersionEstablished));
+    assert_eq!(a.capability, Capability::Unsupported);
+}
+
+#[test]
+fn b3_applicable_evidence_for_another_claim_does_not_qualify_removal_scope() {
+    // For release A only layout and consequences are established; the
+    // removal scope is established for release B. Native needs the removal
+    // scope from one item that applies to A.
+    static T: &[Policy] = &[Policy::new("t", &["rust.target"], Conditional)
+        .capability(Capability::Native)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[
+            EvidenceRef::new(Documented, "cargo-book", &[Layout, Consequences]).applies(CARGO_A),
+            EvidenceRef::new(Documented, "cargo-book", &[RemovalScope]).applies(CARGO_B),
+        ])];
+    let reg = Registry::new(T).unwrap();
+    let a = target_with(&reg, &cargo_at(Version::new(1, 0, 0)));
+    assert_eq!(a.disposition, Conditional, "{a:?}");
+    assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
+    assert!(
+        has(&a, |r| matches!(r, Reason::VersionUnqualified { .. })),
+        "{a:?}"
+    );
+    // Release B has the removal scope but not the consequences: the
+    // disposition itself is unqualified.
+    let a = target_with(&reg, &cargo_at(Version::new(2, 0, 0)));
+    assert_eq!(a.disposition, Unknown, "{a:?}");
+    assert_eq!(a.capability, Capability::Unsupported);
+}
+
+#[test]
+fn b4_evidence_of_another_tool_family_does_not_qualify() {
+    // Strong, applicable evidence about Claude Code rules says nothing
+    // about a Rust rule; only the conventional item speaks about it.
+    static T: &[Policy] = &[Policy::new("t", &["rust.target"], Conditional)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[
+            EvidenceRef::new(Documented, "cargo-book", ALL_CLAIMS)
+                .family(crate::classify::model::Ecosystem::Claude)
+                .applies(CARGO_A),
+            EvidenceRef::new(Conventional, "electron-convention", &[Layout, Consequences]),
+        ])];
+    let reg = Registry::new(T).unwrap();
+    let a = target_with(&reg, &cargo_at(Version::new(1, 0, 0)));
+    assert!(
+        has(&a, |r| matches!(r, Reason::WeakEvidence { .. })),
+        "{a:?}"
+    );
+    assert!(a.preconditions.contains(P::LayoutVerified));
+    assert_eq!(a.capability, Capability::Unsupported);
+    // The registry refuses a native capability on that basis.
+    static N: &[Policy] = &[Policy::new("t", &["rust.target"], Conditional)
+        .capability(Capability::Native)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[
+            EvidenceRef::new(Documented, "cargo-book", ALL_CLAIMS)
+                .family(crate::classify::model::Ecosystem::Claude)
+                .applies(CARGO_A),
+            EvidenceRef::new(Conventional, "electron-convention", &[Layout, Consequences]),
+        ])];
+    assert!(matches!(
+        Registry::new(N).unwrap_err(),
+        RegistryError::NativeWithoutRemovalEvidence { .. }
+    ));
+}
+
+#[test]
+fn registry_judges_strength_and_applicability_on_the_same_item() {
+    // Strong removal-scope evidence without stated applicability next to
+    // weak evidence with it: rejected for native.
+    static A: &[Policy] = &[Policy::new("t", &["rust.target"], Conditional)
+        .capability(Capability::Native)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[
+            EvidenceRef::new(Documented, "cargo-book", ALL_CLAIMS),
+            EvidenceRef::new(Conventional, "electron-convention", ALL_CLAIMS).applies(CARGO_B),
+        ])];
+    assert!(matches!(
+        Registry::new(A).unwrap_err(),
+        RegistryError::NativeWithoutRemovalEvidence { .. }
+    ));
+    // A source revision without established correspondence never
+    // qualifies a release, so it cannot carry a native capability.
+    static B: &[Policy] = &[Policy::new("t", &["rust.target"], Conditional)
+        .capability(Capability::Native)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[EvidenceRef::new(
+            super::model::EvidenceStatus::SourceConfirmed,
+            "cargo-book",
+            ALL_CLAIMS,
+        )
+        .applies(Applicability::Pinned {
+            tool: "cargo",
+            revision: "0000000",
+            correspondence: Correspondence::Unestablished,
+        })])];
+    assert!(matches!(
+        Registry::new(B).unwrap_err(),
+        RegistryError::NativeWithoutRemovalEvidence { .. }
+    ));
+    // An established correspondence (a release record among the policy's
+    // own evidence) does.
+    static C: &[Policy] = &[Policy::new("t", &["rust.target"], Conditional)
+        .capability(Capability::Native)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[EvidenceRef::new(
+            super::model::EvidenceStatus::SourceConfirmed,
+            "cargo-book",
+            ALL_CLAIMS,
+        )
+        .applies(Applicability::Pinned {
+            tool: "cargo",
+            revision: "0000000",
+            correspondence: Correspondence::Established {
+                releases: &[Release::new(Version::new(1, 0, 0))],
+                basis: "cargo-book",
+            },
+        })])];
+    let reg = Registry::new(C).unwrap();
+    let a = target_with(&reg, &cargo_at(Version::new(1, 0, 0)));
+    assert_eq!(a.capability, Capability::Native, "{a:?}");
+    let a = target_with(&reg, &cargo_at(Version::new(1, 0, 1)));
+    assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
+    // A basis that is not among the policy's evidence.
+    static D: &[Policy] = &[Policy::new("t", &["rust.target"], Conditional)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[EvidenceRef::new(Documented, "cargo-book", ALL_CLAIMS)
+            .applies(Applicability::Independent { basis: "npm-docs" })])];
+    assert!(matches!(
+        Registry::new(D).unwrap_err(),
+        RegistryError::UnknownBasis { .. }
+    ));
+    // A regenerable disposition needs one strong regeneration item with
+    // stated applicability.
+    static E: &[Policy] = &[Policy::new("t", &["rust.target"], Regenerable)
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[
+            EvidenceRef::new(Documented, "cargo-book", ALL_CLAIMS),
+            EvidenceRef::new(Conventional, "electron-convention", ALL_CLAIMS).applies(CARGO_B),
+        ])];
+    assert!(matches!(
+        Registry::new(E).unwrap_err(),
+        RegistryError::WeakRegenerable { .. }
+    ));
 }
 
 #[test]
@@ -1101,7 +1377,7 @@ fn registry_rejects_tables_that_would_weaken_an_invariant() {
                 &[Consequences, RemovalScope]
             )
             .applies(Applicability::Independent {
-                basis: "cargo-book"
+                basis: "codex-experiment"
             })])]
     );
     rejects!(
@@ -1518,7 +1794,9 @@ fn a9_linked_worktrees_are_the_members_not_their_buckets() {
     let repo = node(&res, "/Users/u/.codex/worktrees/ab12/repo");
     let a = assess_with(&res, &t, "/Users/u/.codex/worktrees/ab12/repo");
     assert_eq!(a.unit, CleanupUnit::Subtree, "{a:?}");
-    assert_eq!(a.capability, Capability::Coordinated);
+    // The Codex research has no established release correspondence: no
+    // approach of sweep's own, even a coordinated one (B5).
+    assert_eq!(a.capability, Capability::Unsupported);
     assert!(a.effects.contains(Effect::RepositoryMetadata));
     let a = assess_with(&res, &t, "/Users/u/.codex/worktrees/ab12");
     assert_eq!(

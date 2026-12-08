@@ -413,12 +413,14 @@ pub enum Applicability {
         tool: &'static str,
         releases: &'static [Release],
     },
-    /// Source read at a pinned revision; `releases` are the releases the
-    /// revision was established to correspond to (possibly none).
+    /// Source read at a pinned revision. What the source says applies to a
+    /// release only through an established [`Correspondence`] between that
+    /// revision and the release; similar file names or layouts never
+    /// establish one.
     Pinned {
         tool: &'static str,
         revision: &'static str,
-        releases: &'static [Release],
+        correspondence: Correspondence,
     },
     /// Documented for the releases `from <= v < until` (final releases
     /// only: a pre-release is never inside a range); `basis` is the
@@ -427,6 +429,23 @@ pub enum Applicability {
         tool: &'static str,
         from: Version,
         until: Version,
+        basis: &'static str,
+    },
+}
+
+/// Whether the source revision behind [`Applicability::Pinned`] evidence is
+/// established to be what a release was built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Correspondence {
+    /// Not established: the evidence describes the revision, not any
+    /// installed binary. It never qualifies a release.
+    Unestablished,
+    /// An authoritative upstream record (a release tag pointing at the
+    /// revision, a release manifest, build provenance) establishes that
+    /// these releases were built from the revision; `basis` is the evidence
+    /// key that documents the record.
+    Established {
+        releases: &'static [Release],
         basis: &'static str,
     },
 }
@@ -706,15 +725,6 @@ impl Policy {
         self.evidence
             .iter()
             .filter(move |e| e.supports.contains(claim) && e.applies_to(rule))
-    }
-
-    /// The strongest status of the evidence for `claim` about `rule` (0
-    /// when there is none).
-    pub fn strength_for(&self, rule: &Rule, claim: Claim) -> u8 {
-        self.evidence_for(rule, claim)
-            .map(|e| e.status.strength())
-            .max()
-            .unwrap_or(0)
     }
 
     /// The claim an affirmative disposition rests on: regeneration for a

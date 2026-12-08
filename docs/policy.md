@@ -219,14 +219,46 @@ Codex qualifies each rule only on its own family's evidence.
 | `Unknown` | Nothing stated. | never (the version is "unknown") |
 | `Independent { basis }` | The behaviour does not depend on the release (a long-standing documented contract named by `basis`). | always |
 | `Exact { tool, releases }` | Read or observed for exactly these releases (pre-release tag included). | the established release is one of them |
-| `Pinned { tool, revision, releases }` | Source read at a pinned revision; `releases` are those the revision was established to correspond to. | the established release is one of them |
+| `Pinned { tool, revision, correspondence }` | Source read at a pinned revision. `Established { releases, basis }`: an authoritative upstream record (a release tag pointing at the revision, a release manifest, build provenance), documented by the evidence key `basis`, establishes that these releases were built from it. `Unestablished`: the research describes the revision only. | established: the release is one of them; unestablished: never (`NoReleaseCorrespondence`) |
 | `Range { tool, from, until, basis }` | Documented for `from ≤ v < until` (final releases only); `basis` documents the range. | a final release in the range |
 
 A pre-release is never inside a range and never equal to its final
 release: `0.174.0-alpha.17` is neither `0.174.0` nor `0.174.0-alpha.18`.
-For a claim, the best state over its evidence counts: *qualified*, then
-*unknown* (no release established, or unknown applicability), then
-*unqualified* (a known release outside every item).
+Matching file names or directory layouts between a source revision and an
+installed binary never establish a correspondence.
+
+**Joint qualification** (`policy::evidence`, the one contract registry
+validation and resolution share). A claim about a rule is *qualified* only
+by an **individual item** that, at the same time:
+
+1. speaks about the rule's tool family,
+2. establishes the claim (layout, consequences, regeneration, removal
+   scope and lifecycle are separate claims),
+3. is at least as strong as required (at least
+   `experimentally-observed` for an affirmative disposition, a native
+   removal scope and a membership format),
+4. comes from the required source, when one is required (a membership
+   format's basis), and
+5. applies to the established release.
+
+Different claims may rest on different items, but one claim is never
+qualified by the strength of one item and the applicability of another:
+documented evidence for release A and conventional evidence for release B
+qualify nothing for B. When no item qualifies, the diagnosis is computed
+over the items that establish the claim: none → *missing*; none strong
+enough → *weak* (`WeakEvidence`); otherwise the best state among the
+strong items: *unknown* (no release established, or unknown
+applicability: `UnknownVersion`), *no correspondence* (a source revision
+no release corresponds to: `NoReleaseCorrespondence`), *unqualified* (a
+known release outside every strong item: `VersionUnqualified`).
+
+Table validation uses the release-agnostic form: a native capability
+needs one strong removal-scope item whose applicability *could* apply to
+some release (independent, a non-empty release list, a non-empty range or
+an established correspondence); a regenerable disposition needs one strong
+regeneration item with stated applicability; and every `basis` (range,
+independence, release record) must be one of the policy's own evidence
+keys.
 
 ## Scan identity
 
@@ -431,7 +463,7 @@ is the model; members are named in the next column.
 | `claude.transcripts` | retain | coordinated | unresolved | — | `claude.sessions` | unit contents, application index, shared history, shared configuration | session history loss, recovery checkpoint loss, permanent loss | no active session, loss acknowledged | `claude-code-docs`, `claude-code-experiment` |
 | `claude.file-history` | conditional | coordinated | members | directories | `claude.file-history` | unit contents, application index | recovery checkpoint loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` |
 | `claude.legacy` | conditional | unsupported | whole | — | `claude.legacy-todos`, `claude.legacy-statsig` | unit contents | permanent loss | loss acknowledged, identity revalidated | `claude-code-docs` |
-| `ai.shell-snapshots` | conditional | native | members | regular files | `claude.shell-snapshots`, `codex.shell-snapshots` | unit contents | application inconsistency | no active session, identity revalidated | `claude-code-docs` (with removal scope), `codex-source` (with removal scope) |
+| `ai.shell-snapshots` | conditional | unsupported | members | regular files | `claude.shell-snapshots`, `codex.shell-snapshots` | unit contents | application inconsistency | no active session, identity revalidated | `claude-code-docs` (with removal scope), `codex-source` (with removal scope) |
 | `codex.logs-db` | conditional | unsupported | with-companions | `-wal`, `-shm`, `-journal` | `codex.logs-db` | unit contents, companion files | permanent loss, application inconsistency | application stopped, loss acknowledged, identity revalidated | `codex-source` |
 | `claude.plugins` | retain | coordinated | whole | — | `claude.plugins` | unit contents, shared configuration, application index | network download, configuration reset, application inconsistency, permanent loss | application stopped, loss acknowledged | `claude-code-docs`, `claude-code-experiment` |
 | `codex.plugins` | conditional | unsupported | whole | — | `codex.plugins` | unit contents, unbounded | network download, application inconsistency | application stopped, identity revalidated | `codex-source` |
@@ -443,7 +475,7 @@ is the model; members are named in the next column.
 | `claude.paste-cache` | conditional | coordinated | unresolved | — | `claude.paste-cache` | unit contents, application index | session history loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` |
 | `claude-desktop.web-caches` | conditional | unsupported | whole | — | `claude-desktop.cache`, `claude-desktop.code-cache`, `claude-desktop.gpu-cache` | unit contents | network download, temporary performance degradation | application stopped, identity revalidated, layout verified | `electron-convention` |
 | `claude-desktop.logs` | conditional | unsupported | whole | — | `claude-desktop.logs`, `claude-desktop.logs-library` | unit contents | permanent loss | application stopped, loss acknowledged, identity revalidated, layout verified | `electron-convention` |
-| `codex.system-skills` | regenerable | native | whole | — | `codex.system-skills` | unit contents | temporary performance degradation | application stopped, identity revalidated | `codex-source` (regeneration, removal scope) |
+| `codex.system-skills` | regenerable | unsupported | whole | — | `codex.system-skills` | unit contents | temporary performance degradation | application stopped, identity revalidated | `codex-source` (regeneration, removal scope) |
 | `codex.caches` | regenerable | unsupported | whole | — | `codex.cache`, `codex.models-cache` | unit contents | network download, temporary performance degradation | application stopped, identity revalidated | `codex-source` (regeneration) |
 | `rust.target` | regenerable | native | whole | — | `rust.target` | unit contents | expensive recomputation | application stopped, identity revalidated | `cargo-book` (regeneration, removal scope) |
 

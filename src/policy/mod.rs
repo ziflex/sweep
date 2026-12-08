@@ -20,15 +20,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod evidence;
 pub mod model;
 pub mod registry;
 pub mod resolve;
 mod table;
 
 pub use model::{
-    Applicability, Capability, Claim, Claims, Disposition, Effect, Effects, EvidenceRef,
-    EvidenceStatus, Impact, Impacts, Lifecycle, LifecycleKind, Member, Policy, PolicyId,
-    Precondition, Preconditions, Release, UnitModel, Version,
+    Applicability, Capability, Claim, Claims, Correspondence, Disposition, Effect, Effects,
+    EvidenceRef, EvidenceStatus, Impact, Impacts, Lifecycle, LifecycleKind, Member, Policy,
+    PolicyId, Precondition, Preconditions, Release, UnitModel, Version,
 };
 pub use registry::{Registry, RegistryError};
 pub use resolve::{
