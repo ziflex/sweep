@@ -19,7 +19,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use sweep::classify::{Analysis, Ecosystem, Locations, Summary, classify};
+use sweep::classify::{
+    Analysis, Confidence, Ecosystem, GroupBy, GroupKey, Kind as Role, Locations, Selector, Summary,
+    classify,
+};
 use sweep::platform::{Kind, Meta};
 use sweep::scanner::Exclude;
 use sweep::storage::{
@@ -50,6 +53,12 @@ enum Dir {
     Mono,
     Pkg,
     Wide,
+    /// A Rust crate with agent worktrees inside, recursively: many nested
+    /// artifact roots of the same groups (workspace in workspace, build
+    /// output in each).
+    Wt(u8),
+    WtCfg(u8),
+    WtList(u8),
 }
 
 struct Shape {
@@ -147,6 +156,21 @@ fn kids(d: Dir, s: &Shape) -> Vec<(Vec<u8>, Option<Dir>)> {
             g("src", Dir::Plain(1)),
             g("test", Dir::Plain(0)),
         ],
+        Dir::Wt(depth) => {
+            let mut v = vec![
+                f("Cargo.toml"),
+                g("src", Dir::Plain(0)),
+                g("target", Dir::Target),
+            ];
+            if depth > 0 {
+                v.push(g(".claude", Dir::WtCfg(depth)));
+            }
+            v
+        }
+        Dir::WtCfg(depth) => vec![g("worktrees", Dir::WtList(depth))],
+        Dir::WtList(depth) => (0..4)
+            .map(|i| (format!("w{i}").into_bytes(), Some(Dir::Wt(depth - 1))))
+            .collect(),
         Dir::Wide => (0..s.wide)
             .map(|i| (format!("entry-{i:06}.bin").into_bytes(), None))
             .collect(),
@@ -349,6 +373,19 @@ fn trees(c: &mut Criterion) {
         });
         g.bench_function("grouped_report", |b| {
             b.iter(|| summary.groups(sweep::classify::GroupBy::Ecosystem))
+        });
+        // Selector-aware inclusive accounting (computed per report).
+        let filtered = Selector {
+            ecosystems: Vec::new(),
+            kinds: vec![Role::Build, Role::Cache, Role::Session],
+        };
+        g.bench_function("grouped_report_filtered", |b| {
+            b.iter(|| summary.groups_where(GroupBy::Ecosystem, &filtered))
+        });
+        // The drill-down of the largest confidence group.
+        let inferred = GroupKey::Confidence(Confidence::Inferred);
+        g.bench_function("contributors_inferred", |b| {
+            b.iter(|| summary.contributors(inferred, &Selector::default()))
         });
         // Point lookups: the label of 1 000 nodes spread over the result.
         let n = res.totals().entries();
@@ -585,5 +622,57 @@ fn explorer_paths(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, trees, wide_dir, explorer_paths);
+/// Many nested artifact roots: 4-way agent worktrees six levels deep
+/// (5 461 crates, each with a build directory), so inclusive accounting
+/// follows long chains of enclosing roots in the same group.
+fn nested_roots(c: &mut Criterion) {
+    let depth = if full_run() { 6 } else { 3 };
+    let shape = Shape {
+        packages: 0,
+        files: 4,
+        depth: 1,
+        misc: 0,
+        mono: 0,
+        wide: 0,
+    };
+    let res = build(Dir::Wt(depth), &shape);
+    let locs = locations();
+    let cls = classify(&res, &locs, 1, &|| false).unwrap();
+    let summary = Summary::compute(&res, &cls, &|| false).unwrap();
+    let roots = summary.artifacts().iter().filter(|r| r.primary).count();
+    assert!(roots > 100, "nested roots: {roots}");
+    if full_run() {
+        eprintln!(
+            "classify/nested: {} entries · {roots} artifact roots · index {} KiB",
+            res.totals().entries(),
+            cls.memory_usage().total() >> 10
+        );
+    }
+    let sel = Selector {
+        ecosystems: vec![Ecosystem::Claude, Ecosystem::Rust],
+        kinds: Vec::new(),
+    };
+    let mut g = c.benchmark_group("classify/nested");
+    g.sample_size(10);
+    g.bench_function("classify", |b| {
+        b.iter(|| classify(&res, &locs, 1, &|| false).unwrap())
+    });
+    g.bench_function("summary", |b| {
+        b.iter(|| Summary::compute(&res, &cls, &|| false).unwrap())
+    });
+    g.bench_function("analysis", |b| {
+        b.iter(|| Analysis::compute(&res, &locs, 1, &|| false).unwrap())
+    });
+    for by in GroupBy::ALL {
+        g.bench_function(format!("grouped_report_filtered_by_{}", by.as_str()), |b| {
+            b.iter(|| summary.groups_where(by, &sel))
+        });
+    }
+    g.bench_function("contributors_inferred", |b| {
+        b.iter(|| summary.contributors(GroupKey::Confidence(Confidence::Inferred), &sel))
+    });
+    g.finish();
+}
+
+criterion_group!(benches, trees, wide_dir, explorer_paths, nested_roots);
 criterion_main!(benches);

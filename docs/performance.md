@@ -228,6 +228,67 @@ unclassified lists. ² Whole process, including the synthetic result.
 Reproduce: `cargo bench --bench classify` (`cargo test --benches` runs each
 case once on the smallest input).
 
+## Classification hardening (task 3a)
+
+Same benches, before (PR head `d63d0e0`) and after typed evidence,
+entry-point location resolution, narrow-scan context, selector-aware
+inclusive figures and confidence contributions. **Apple M2 Max, macOS 26.7
+arm64**, release build, criterion medians (`--warm-up-time 1
+--measurement-time 2`, 10 samples); both builds measured on the same machine
+in the same session.
+
+| Case | Before | After | Change |
+|---|---:|---:|---:|
+| classify, 95k entries | 2.65 ms | 2.96 ms | +11% |
+| classify, 380k | 9.10 ms | 10.18 ms | +11% |
+| classify, 779k | 19.9 ms | 21.8 ms | +10% |
+| group summary, 95k / 380k / 779k | 2.89 / 13.5 / 30.6 ms | 2.88 / 13.8 / 30.9 ms | ±2% |
+| whole analysis, 95k / 380k / 779k | 8.8 / 36.3 / 79.1 ms | 9.0 / 35.4 / 80.6 ms | ±2% |
+| grouped report (unfiltered), 95k / 380k / 779k | 2.97 / 7.18 / 20.3 µs | 2.16 / 5.77 / 18.3 µs | −10–27% |
+| grouped report, `--kind build,cache,session`, 95k / 380k / 779k | — | 2.83 / 7.95 / 25.9 µs | new |
+| confidence drill-down (`contributors`, inferred), 95k / 380k / 779k | — | 8.5 / 20.2 / 64.8 µs | new |
+| label column, 100 000-child directory | 40.5 µs | 40.0 µs | ±1% |
+| wide directory classify | 86.7 µs | 87.6 µs | +1% |
+| explorer: artifacts frame 200×60 | 162 µs | 155 µs | −4% |
+| explorer: regroup / unclassified toggle | 22.8 / 11.1 µs | 19.8 / 9.9 µs | −11–13% |
+| explorer: listing with ecosystem / unclassified filter | 687 / 722 µs | 671 / 661 µs | −2–8% |
+| index size, 95k / 380k / 779k | 15 / 47 / 156 KiB | 15 / 47 / 156 KiB | unchanged (16-byte direct labels, provenance in the padding byte) |
+
+New shape, **nested roots** (`classify/nested`): a Rust crate with agent
+worktrees four wide and six deep, 188k entries and 19 113 artifact roots,
+most of them nested in a root of the same group:
+
+| Case | After |
+|---|---:|
+| classify | 5.5 ms |
+| group summary | 18.6 ms |
+| whole analysis | 38.5 ms |
+| grouped report with a selector, by ecosystem / kind / location / confidence | 204 / 198 / 205 / 191 µs |
+| confidence drill-down (`contributors`) | 134 µs |
+
+* **Investigated: the grouped report.** The first implementation of
+  selector-aware inclusive figures was 8–12× slower than before (24 µs at
+  95k, 243 µs at 779k): it hashed every artifact root twice and read full
+  rows (10× larger than what grouping needs). Grouping now uses dense slots
+  per dimension, a compact per-root table (inclusive bytes, enclosing root,
+  rule, confidence, primary) and contributor counts folded once per scan;
+  it is faster than before although it now recomputes inclusive totals per
+  selector.
+* **Investigated: classify +10–11%.** Phase timing: location resolution over
+  entry points takes 20–30 µs, the rest is the project walk. Disabling the
+  typed checks in the walk (the per-directory kind check, the per-marker
+  kind and state check) for a measurement did not change the time (10.14 /
+  10.43 ms against 10.18 ms at 380k), so the predicates are not the cost; the
+  walk's logic is otherwise unchanged and the difference is not explained
+  further. It is ≈ 0.3 ms per 100k entries and does not show in the whole
+  analysis (±2%), which is what a scan waits for.
+* **Cancellation** (single-shot, flag raised from another thread): 0.1–0.9 ms
+  on both builds; noisy, as the first run already showed. An already
+  cancelled call returns in 13 µs (12–13 µs before).
+* Peak RSS is not reported on macOS by the bench harness.
+
+Reproduce: `cargo bench --bench classify` on each commit.
+
 ## Interactive explorer
 
 `benches/tui.rs` measures the explorer on synthetic results of 100k, 500k and

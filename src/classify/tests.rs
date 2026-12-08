@@ -2162,3 +2162,139 @@ fn confidence_contributions_of_inferred_ambiguous_and_nested_roots() {
         &Summary::compute(&busy_fixture(), &run(&busy_fixture()), &cancel_never).unwrap(),
     );
 }
+
+// ---------------------------------------------------------------------
+// Consistency: every consumer resolves labels through one precedence
+// (`Classification::effective`); these checks recompute what each
+// consumer shows independently, on a fixture with typed evidence,
+// context from outside the scan and overlapping trees.
+
+fn rich(order: &[usize]) -> ScanResult {
+    let mut h = Fx::new(HOME);
+    h.dir(b"Library")
+        .state(b"Library", State::Excluded)
+        .file(b".claude/projects/a/s.jsonl", 10)
+        .file(b".claude/settings.json/inner", 1)
+        .file(b".claude/mystery/x", 1)
+        .file(b"mono/package.json", 1)
+        .dir(b"mono/Cargo.toml")
+        .file(b"mono/node_modules/d/index.js", 8)
+        .file(b"mono/crates/c/Cargo.toml", 1)
+        .dir(b"mono/crates/c/target/CACHEDIR.TAG")
+        .file(b"mono/crates/c/target/debug/x", 8)
+        .file(b"app/.claude/worktrees/w1/Cargo.toml", 1)
+        .file(b"app/.claude/worktrees/w1/target/x", 1)
+        .file(b"app/Cargo.toml", 1)
+        .file(b"wt/.git", 1)
+        .symlink(b"ln/Cargo.toml")
+        .file(b"random/a/b/c", 5)
+        .link(b"random/hl", 99, 40);
+    let mut l = Fx::new(b"/Users/u/Library");
+    l.file(b"Caches/app/blob", 20)
+        .file(b"Caches/com.apple.dt.Xcode/i", 30)
+        .link(b"Caches/hl", 99, 40);
+    let mut r = Fx::new(b"/Users/u/.cargo/registry/src/idx");
+    r.file(b"serde/Cargo.toml", 1).file(b"serde/src/lib.rs", 7);
+    let mut n = Fx::new(b"/Users/u/p/node_modules/dep");
+    n.file(b"package.json", 1).file(b"lib/i.js", 3);
+    let mut all = [Some(h), Some(l), Some(r), Some(n)];
+    let mut fxs: Vec<Fx> = order.iter().map(|i| all[*i].take().unwrap()).collect();
+    let mut refs: Vec<&mut Fx> = fxs.iter_mut().collect();
+    build_trees(&mut refs, Vec::new())
+}
+
+#[test]
+fn every_consumer_agrees_with_effective_on_every_entry() {
+    let res = rich(&[0, 1, 2, 3]);
+    let c = run(&res);
+    assert!(c.build_stats().rejected > 0);
+    // 1. The accounting walk.
+    let mut seen = 0;
+    summary::walk(&res, &c, &cancel_never, |v, _| {
+        seen += 1;
+        assert_eq!(c.effective(&res, v.node).primary, v.primary);
+        true
+    })
+    .unwrap();
+    assert_eq!(seen, res.len());
+    // 2. Listing tags, per directory and per entry.
+    for i in 0..res.len() {
+        let dir = NodeId::from_index(i);
+        c.child_tags(&res, dir, |child, tag| {
+            assert_eq!(tag, c.tag(&res, child));
+            assert_eq!(
+                tag.map(|t| (t.rule, t.confidence)),
+                c.primary(&res, child).map(|e| (e.rule, e.confidence))
+            );
+        });
+    }
+    // 3. Artifact roots (report rows, drill-downs) carry what `effective`
+    //    says about their entry.
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    for r in s.artifacts().iter().filter(|r| r.primary) {
+        let p = c.primary(&res, r.node).unwrap();
+        assert!(p.is_direct());
+        assert_eq!(
+            (p.rule, p.confidence, p.provenance),
+            (r.rule, r.confidence, r.provenance)
+        );
+    }
+    // 4. Grouped figures, recomputed entry by entry from `effective`, for
+    //    every partition and several selectors; contributions reconcile.
+    let sels = [
+        Selector::default(),
+        sel(&[Ecosystem::Claude, Ecosystem::Macos], &[]),
+        sel(&[], &[Kind::Cache, Kind::Session, Kind::Project]),
+        sel(&[Ecosystem::Rust], &[Kind::Build, Kind::Cache]),
+    ];
+    for sl in &sels {
+        for by in GroupBy::ALL {
+            let mut want: std::collections::HashMap<GroupKey, (u64, u64)> = Default::default();
+            for i in 0..res.len() {
+                let id = NodeId::from_index(i);
+                let n = res.node(id);
+                if res
+                    .node(id)
+                    .parent()
+                    .is_some_and(|p| res.node(p).state().skipped())
+                {
+                    continue; // inside a skipped subtree (never entered)
+                }
+                let Some(e) = c.primary(&res, id) else {
+                    continue;
+                };
+                if !sl.accepts(e.rule()) {
+                    continue;
+                }
+                let w = want
+                    .entry(GroupKey::of(by, e.rule, e.confidence))
+                    .or_default();
+                if !n.state().skipped() {
+                    w.0 += n.allocated();
+                }
+                w.1 += 1;
+            }
+            let got: std::collections::HashMap<GroupKey, (u64, u64)> = s
+                .groups_where(by, sl)
+                .iter()
+                .map(|g| (g.id, (g.exclusive.allocated, g.exclusive.entries)))
+                .collect();
+            assert_eq!(got, want, "{by:?} {sl:?}");
+        }
+    }
+    assert_contributions_reconcile(&s);
+}
+
+#[test]
+fn classification_is_independent_of_tree_order() {
+    let base = {
+        let res = rich(&[0, 1, 2, 3]);
+        let c = run(&res);
+        (label_set(&res, &c), c.direct_len())
+    };
+    for order in [[3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
+        let res = rich(&order);
+        let c = run(&res);
+        assert_eq!((label_set(&res, &c), c.direct_len()), base, "{order:?}");
+    }
+}

@@ -113,6 +113,14 @@ merge or delete it from here.
     scan's per-entry accounting: the groups plus the unclassified storage equal
     the scan totals. Every rule is documented in docs/classification.md with its
     source; verification status is stated (`codex-unverified`, observed, ...).
+    Evidence is **typed**: a rule's described entry and every marker,
+    signature or corroborating child must have scanned metadata of the
+    documented kind (never a symbolic link, never an entry without
+    metadata); names alone never suffice. Paths resolve to entries only
+    through `storage::locate` (every tree and matched requested root, most
+    specific first); context from a location outside the scan carries its
+    provenance and is at most `inferred`. Inclusive group figures are computed
+    for the selection being reported, never precomputed before filtering.
 
 No async runtime, plugin framework, daemon, database or speculative abstraction
 layers. New dependencies need a reason recorded in architecture.md and must pass

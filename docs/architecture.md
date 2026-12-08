@@ -18,7 +18,7 @@ src/main.rs                 signals, real dependencies, exit status (no logic)
 src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer
 src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
-src/storage/                arena builder, immutable ScanResult, aggregation  (no OS code)
+src/storage/                arena builder, immutable ScanResult, aggregation, path location (no OS code)
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
 src/targets/                registry of well-known locations, passive resolution, opt-in probes
 src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
@@ -41,7 +41,7 @@ through `tui::Harness` on ratatui's `TestBackend`).
 | `platform` | Define how the scanner reads a filesystem: `resolve_root`, `lstat`, `open_dir(path, expected identity)` → `DirReader::read_batch` | contain OS code; expose any mutating operation |
 | `platform::darwin` | Implement it with read-only system calls | do anything but read |
 | `scanner` | Build the tree concurrently under fixed bounds; honour cancellation | decide what is "junk"; print anything |
-| `storage` | Hold the tree, aggregate it, answer queries | touch the filesystem |
+| `storage` | Hold the tree, aggregate it, answer queries; resolve a path to an entry (`storage::locate`, the only path-to-node contract) | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
 | `classify` | Label what a scan contains from locations, layouts, project markers and names; group the scan's own figures by label | read the filesystem, a file's content or a credential; run tools; say what may be deleted; compute sizes of its own |
 | `report` | Turn a `ScanResult` into a view model and render it | scan, or truncate the scan |
@@ -288,6 +288,17 @@ immutably (`Arc`), never mutated, dropped with its result. The CLI runs it
 after the scan; the explorer runs it on the query thread (`Spec::Classify`,
 latest-wins, generation-checked) so the UI thread only ever reads the finished
 index. Cancellation is a predicate checked every 4096 units of work.
+Evidence is typed (`classify::Expect`: the described entry and every marker,
+signature and corroborating child must have scanned metadata of the
+documented kind; symbolic links never qualify). Registered locations resolve
+through `storage::locate::EntryPoints`, the same contract the explorer's
+navigation and rescan reconciliation use (`tui::locate` re-exports it): every
+tree and every matched requested root, most specific first, continuing after
+a failed descent. A location outside the scan that contains a tree root gives
+that root context with an explicit provenance and at most `inferred`; no
+entry is invented for it. Grouped accounting keeps entry-oriented figures
+(exclusive, by effective confidence, with their contributors) apart from
+root-oriented ones (inclusive, computed per selector).
 Behaviour, evidence and the rule inventory: [classification.md](classification.md).
 The module has no `unsafe` and no OS code, so it is covered by Miri in CI.
 

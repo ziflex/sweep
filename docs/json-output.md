@@ -125,7 +125,8 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
 * `scan`, `presentation`, `totals`, `issues`: as in `scan`.
 * `classification`: `{ruleset_version, rules, group_by, classify_ms}`.
   `ruleset_version` changes when a rule's meaning changes; new rules do not
-  change it.
+  change it. It is **2** since typed evidence (classification.md, *Typed
+  evidence*): existing rules no longer match entries of the wrong kind.
 * `accounting`: `{attribution: "exclusive", reconciles, partition_complete,
   scan_allocated_bytes, attributed_allocated_bytes, unclassified?, groups}`.
   Each entry's own bytes are in exactly one group, so `groups` plus
@@ -133,18 +134,33 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
   `--ecosystem`/`--kind` selection shows part of the partition).
   `groups[]`: `{key, label, ecosystem?, kind?, confidence?, allocated_bytes,
   logical_bytes, unique_bytes, entries, incomplete?, skipped?, lower_bound,
-  inclusive_allocated_bytes, artifacts}`. `inclusive_allocated_bytes` sums the
-  subtrees of the group's outermost artifact roots and overlaps other groups: do
-  not add it across groups. `lower_bound: true` means unread parts (never zero).
+  inclusive_allocated_bytes, artifacts, contributors}`.
+  `inclusive_allocated_bytes` sums the subtrees of the group's roots that are
+  in this report (selected by `--ecosystem`/`--kind`) and have no such
+  ancestor root in the same group; it overlaps other groups: do not add it
+  across groups. `artifacts` counts those roots; `contributors` *(added)*
+  counts the labelled entries the group's exclusive bytes come from (with
+  `--group-by confidence`, by the confidence each entry is attributed at, so
+  a group can have contributors and no artifact of its own confidence).
+  `lower_bound: true` means unread parts (never zero).
 * `matched`: `{count, omitted}` (before and after `--top`).
 * `artifacts[]` (never `null`): `{path, path_b64?, rule, label, ecosystem, kind,
   confidence, basis, source, scope, layer, allocated_bytes, logical_bytes,
-  unique_bytes, exclusive_allocated_bytes, entries, complete, also?}`.
+  unique_bytes, exclusive_allocated_bytes, attributed_by_confidence?,
+  provenance, entries, complete, also?}`.
   `confidence` ∈ `recognized|inferred|ambiguous`; `basis` ∈
   `registered-location|layout|project-marker|naming-convention` (evidence kind); `source` is a key
   of the source inventory in classification.md; `scope` ∈ `entry|subtree`;
   `layer` ∈ `location|project`; `also[]`: `{rule, label, ecosystem, kind,
-  confidence, layer, via: direct|inherited, from?, from_b64?}`.
+  confidence, layer, via: direct|inherited, provenance, from?, from_b64?}`.
+  `provenance` *(added)* ∈ `observed|anchor-outside-scan|location-outside-scan`:
+  whether the registered location behind the label was itself in the scan
+  (classification.md, *Registered locations and narrow scans*).
+  `attributed_by_confidence` *(added)*: `{recognized?, inferred?,
+  ambiguous?}`, the root's `exclusive_allocated_bytes` split by the
+  confidence each entry is attributed at (the root's own entry at the root's
+  confidence, inheriting entries at most `inferred`); zero values are
+  omitted, the values add up to `exclusive_allocated_bytes`.
 * With `--unclassified`, `unclassified_locations[]`: `{path, path_b64?,
   unclassified_allocated_bytes, allocated_bytes, complete}` replaces `artifacts`
   rows.

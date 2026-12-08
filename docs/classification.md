@@ -18,19 +18,21 @@ never says what may be deleted.
 1. [Design in one page](#design-in-one-page)
 2. [Dimensions](#dimensions)
 3. [Evidence and confidence](#evidence-and-confidence)
-4. [Precedence, layers and inheritance](#precedence-layers-and-inheritance)
-5. [Project recognition](#project-recognition)
-6. [Grouped storage accounting](#grouped-storage-accounting)
-7. [Unclassified storage](#unclassified-storage)
-8. [Uncertainty: what stays unknown](#uncertainty-what-stays-unknown)
-9. [Command line: `sweep artifacts`](#command-line-sweep-artifacts)
-10. [Explorer](#explorer)
-11. [JSON](#json)
-12. [Safety contract](#safety-contract)
-13. [Adding or changing a rule](#adding-or-changing-a-rule)
-14. [Rule inventory](#rule-inventory)
-15. [Source and evidence inventory](#source-and-evidence-inventory)
-16. [Known limitations](#known-limitations)
+4. [Typed evidence](#typed-evidence)
+5. [Registered locations and narrow scans](#registered-locations-and-narrow-scans)
+6. [Precedence, layers and inheritance](#precedence-layers-and-inheritance)
+7. [Project recognition](#project-recognition)
+8. [Grouped storage accounting](#grouped-storage-accounting)
+9. [Unclassified storage](#unclassified-storage)
+10. [Uncertainty: what stays unknown](#uncertainty-what-stays-unknown)
+11. [Command line: `sweep artifacts`](#command-line-sweep-artifacts)
+12. [Explorer](#explorer)
+13. [JSON](#json)
+14. [Safety contract](#safety-contract)
+15. [Adding or changing a rule](#adding-or-changing-a-rule)
+16. [Rule inventory](#rule-inventory)
+17. [Source and evidence inventory](#source-and-evidence-inventory)
+18. [Known limitations](#known-limitations)
 
 ## Design in one page
 
@@ -41,6 +43,13 @@ never says what may be deleted.
   filesystem in any way. Project structure is found by exact child-name
   lookups in the in-memory tree (binary search over the name-sorted
   children), so "is there a `Cargo.toml` beside this `target`?" costs no I/O.
+  Evidence is **typed**: a `Cargo.toml` must be a regular file whose metadata
+  the scan read, a `CMakeFiles` a directory ([Typed evidence](#typed-evidence)).
+* **Locations** resolve through the storage layer's one path contract
+  (`storage::locate`): every tree and every requested root the scanner
+  matched, most specific first, so overlapping and nested roots, recorded
+  aliases and narrow scans rooted inside a registered location all resolve
+  the same way ([Registered locations and narrow scans](#registered-locations-and-narrow-scans)).
 * **Output.** A `classify::Classification`: a sparse, sorted list of the
   entries that carry a *direct* label (16 bytes each), valid for exactly one
   scan result (it records the generation it was built for). Every other entry
@@ -67,9 +76,9 @@ Module map (`src/classify/`):
 |---|---|
 | `model` | The vocabulary: `Ecosystem`, `Kind`, `Confidence`, `Basis`, `Scope`, `Layer`, `Marker`, `Place`, `Rule`. Pure data. |
 | `rules` | The rule tables (`ai`, `dev`, `macos`, `project`). Pure data plus the tests that keep this document complete. |
-| `engine` | `classify()`: registered-location anchoring, one preorder walk over the scan's directories for project structure, conflict resolution. |
+| `engine` | `classify()`: registered-location resolution over the result's entry points, one preorder walk over the scan's directories for project structure, conflict resolution. |
 | `index` | `Classification`: the sparse index, `effective()` (labels and evidence of any entry), `primary()`. |
-| `summary` | `Summary::compute()`: grouped accounting; `unclassified_locations()`. |
+| `summary` | `Summary::compute()`: grouped accounting (`groups_where`, selector-aware inclusive figures, `contributors`); `unclassified_locations()`. |
 
 ## Dimensions
 
@@ -82,7 +91,8 @@ A label is not one string. Each rule states, separately:
 | **Basis** (evidence) | `registered-location`, `layout`, `project-marker`, `naming-convention` | Which kind of evidence matched. |
 | **Confidence** | `recognized`, `inferred`, `ambiguous` | How strongly the evidence supports the label (below). |
 | **Scope** | `entry`, `subtree` | Whether the label describes only the matched entry (a file such as `settings.json`) or everything below it (a directory such as `projects/`). |
-| **Provenance** | `direct`, `inherited` (from which ancestor, how many levels up) | Whether a rule matched this very entry. |
+| **Via** | `direct`, `inherited` (from which ancestor, how many levels up) | Whether a rule matched this very entry. |
+| **Provenance** | `observed`, `anchor-outside-scan`, `location-outside-scan` | Whether the registered location behind a label was itself in the scan ([narrow scans](#registered-locations-and-narrow-scans)). |
 
 `unclassified` is a first-class outcome, not an error: an entry no rule
 describes has no label and is reported as such.
@@ -98,9 +108,10 @@ Evidence sources, strongest first (the `Basis` order):
    keeps its data, not about the entry's contents.
 2. **Layout within a registered location** (`layout`): a documented child of a
    registered location (`~/.cargo/registry`, `~/.claude/projects`), or a
-   directory carrying the tool's own signature files (`pyvenv.cfg`;
-   `CMakeCache.txt` and `CMakeFiles`). Existence of the signature files is
-   checked by name only.
+   directory carrying the tool's own signature entries (the file
+   `pyvenv.cfg`; the file `CMakeCache.txt` and the directory `CMakeFiles`),
+   each of the documented kind ([Typed evidence](#typed-evidence)). Their
+   contents are never read.
 3. **Project marker** (`project-marker`): a conventional entry beside a
    project marker file (`target` beside `Cargo.toml`).
 4. **Naming convention** (`naming-convention`): a name defined by a tool or a
@@ -111,8 +122,8 @@ Confidence is derived from the evidence, never from the name alone:
 
 | Confidence | When |
 |---|---|
-| `recognized` | The location is registered, or the layout is documented by the tool (verified against its documentation or source; see the [source inventory](#source-and-evidence-inventory)), or the tool's own signature files are present (`CACHEDIR.TAG` in a `target` beside `Cargo.toml`). |
-| `inferred` | A project marker or a naming convention supports it (`target` beside `Cargo.toml`), or the label is **inherited** from an ancestor. An inherited label is never stronger than `inferred`: it says nothing about the entry itself. Layouts whose evidence was not verified (`codex-unverified`, `electron-convention`) are capped at `inferred`. |
+| `recognized` | The location is registered and was observed with its anchor, or the layout is documented by the tool (verified against its documentation or source; see the [source inventory](#source-and-evidence-inventory)), or the tool's own signature entries are present with the documented kinds (a `CACHEDIR.TAG` *file* in a `target` beside a `Cargo.toml` *file*). |
+| `inferred` | A project marker or a naming convention supports it (`target` beside `Cargo.toml`), or the label is **inherited** from an ancestor, or the registered anchor or location lies outside the scan ([narrow scans](#registered-locations-and-narrow-scans)). An inherited label is never stronger than `inferred`: it says nothing about the entry itself. Layouts whose evidence was not verified (`codex-unverified`, `electron-convention`) are capped at `inferred`. Missing or wrongly typed corroboration never raises a label to `recognized`. |
 | `ambiguous` | The evidence is weak or conflicting: a name that is specific to one tool but has no project marker (`node_modules` without `package.json`), or two equally specific rules of different ecosystems or kinds match (`target` beside both `Cargo.toml` and `pom.xml`). All conflicting rules are kept as alternatives, reported next to the primary one; the primary is the first in rule order, deterministically. |
 
 What is **never** evidence, alone or in combination:
@@ -124,6 +135,114 @@ What is **never** evidence, alone or in combination:
 * the content of any file. Names are compared as bytes, exactly: no UTF-8
   conversion, no Unicode normalisation, no case folding. Names that merely
   contain a marker (`Cargo.toml.bak`, `cargo.toml`) are not markers.
+
+## Typed evidence
+
+A name is not evidence on its own: the scan must also have established what
+kind of entry it is. Every rule says which kind of entry it **describes**
+(`Rule::entry`), and every marker, signature entry and corroborating child
+says which kind it must be (`Expect`). Two predicates apply them:
+
+| Predicate | Used for | Holds when |
+|---|---|---|
+| `Expect::describes` | the entry a rule labels (a registered location, a `target` beside a marker, a named or signature directory, a project root) | the entry's metadata was read (`lstat` succeeded) and its kind is one of the expected kinds; **any scan state** (an unreadable build directory is still a directory) |
+| `Expect::evidences` | markers, signature entries, corroborating children | as `describes`, and the entry is not **excluded** by policy (an excluded entry is outside the requested scope); unreadable and not-scanned *directories* qualify (their own kind was observed, their contents are not needed) |
+
+* Kinds are `file` (a regular file), `directory`, or `file or directory`.
+  A **symbolic link** never satisfies either predicate and is never followed
+  to its destination; neither do sockets, devices and entries of unknown
+  kind.
+* An entry whose metadata could not be read has only the kind its directory
+  listing reported. That is not enough: it never satisfies a predicate.
+* The engine never reads a file to check a signature. A `CACHEDIR.TAG` *file*
+  corroborates; its contents are not compared with the standard header.
+
+Expected kinds of every marker and evidence entry:
+
+| Evidence | Expected kind | Used by |
+|---|---|---|
+| `Cargo.toml`, `go.mod`, `package.json`, `pnpm-workspace.yaml`, `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle`, `settings.gradle.kts`, `pyproject.toml`, `CMakeLists.txt`, `Package.swift` | file | project markers |
+| `.git` | file or directory | project marker (a directory in a clone, a file in a linked worktree) |
+| `pyvenv.cfg`, `CMakeCache.txt` | file | signatures (`python.venv`, `cpp.cmake-build`) |
+| `CMakeFiles` | directory | signature (`cpp.cmake-build`) |
+| `CACHEDIR.TAG`, `.rustc_info.json`, `.package-lock.json`, `.yarn-integrity`, `lcov.info`, `coverage-final.json`, `index.html`, `status.json` | file | corroboration (`rust.target`, `node.node-modules`, `node.coverage`, `python.htmlcov`) |
+| `classes`, `maven-status`, `maven-archiver`, `libs`, `tmp`, `.bin`, `.pnpm`, `lcov-report` | directory | corroboration (`jvm.maven-target`, `jvm.gradle-build`, `node.node-modules`, `node.coverage`) |
+
+Expected kinds of the described entries (enforced for every rule by the unit
+test `described_entry_kinds_are_audited`):
+
+* registered locations and layouts with `entry` scope are **files**
+  (`history.jsonl`, `settings.json`, `CLAUDE.md`, `.credentials.json`,
+  `.claude.json`, `claude_desktop_config.json`, `config.toml`, `auth.json`,
+  `credentials.toml`, `settings.toml`, `gradle.properties`, `settings.xml`,
+  `settings-security.xml`);
+* every other rule describes a **directory**, except `git.repository`
+  (`.git`), which describes a file or a directory.
+
+A documented path occupied by an entry of another kind (a file where
+`~/.claude/projects` is documented, a directory named `settings.json`, a
+symbolic link) gets no label from that rule; it keeps what it inherits from
+its ancestors, and the rejection is counted in `BuildStats::rejected`.
+
+Typed evidence changes what existing rules match, so it is **ruleset
+version 2**.
+
+Classification confidence and measurement completeness are separate: a
+`target` directory that could not be read, beside a `Cargo.toml` file, is
+`rust.target` (`inferred`: nothing inside could corroborate it), and its
+figures are lower bounds.
+
+## Registered locations and narrow scans
+
+A registered location is a pattern: the resolved path of its anchor
+(`classify::Locations`, from target discovery: environment, configuration
+files, defaults) followed by the documented layout (`projects`,
+`*/*/C`, ...). The classifier compares it, component by component and byte
+for byte, with every **entry point** of the scan result
+(`storage::locate::EntryPoints`: every tree at its root path, and every
+requested root the scanner matched to an entry, at its resolved path),
+most specific first:
+
+* **An entry point at or above the location** descends the rest of the
+  pattern (`*` fans out over the children). A failed descent does not stop
+  the search: the next entry point is tried, so
+  `sweep artifacts ~ ~/Library --exclude Library` resolves
+  `~/Library/Caches` through the independently scanned `~/Library` tree, not
+  through the excluded placeholder in the `~` tree. When the same location
+  is reached from several entry points, the most specific one is used.
+* **A tree root strictly inside the location** (`sweep artifacts
+  ~/.claude/projects/p1`): the location is not in the scan, but the scan is
+  rooted inside it. The tree root gets the deepest such location's label as
+  context (subtree rules only), and its contents inherit it. No entry is
+  invented for the unobserved location.
+
+Provenance of the result:
+
+| Provenance | Meaning | Confidence |
+|---|---|---|
+| `observed` | The anchor was reached in the scan and the layout below it observed. | the rule's |
+| `anchor-outside-scan` | The labelled entry is in the scan, but its anchor is not (`sweep artifacts ~/.claude/projects`). | at most `inferred` |
+| `location-outside-scan` | The scan is rooted inside the location; the label is context for the tree root. | at most `inferred` |
+
+What this never does: expand the scan, look at the filesystem, read a
+configuration file, follow a symbolic link, invent a project marker, or treat
+two spellings as the same location. A different spelling (case, Unicode
+normalization) is the same location only when the scanner recorded it as an
+alias of a scanned entry (a duplicate or covered requested root, matched by
+identity); then it resolves through that record.
+
+**Opaque context.** A narrow scan inside an opaque location (a Cargo
+registry, a Go module cache, DerivedData) carries that location's opaque
+label, so project discovery does not start there: packaged manifests are
+not the user's projects. The same holds for an opaque tool-defined *name* in
+the scan root's resolved path (`.../node_modules/dep`, `.../__pycache__/x`):
+the ancestors of a resolved root path are directories whose names the
+scanner resolved, so the name is observed context (the label keeps the
+naming rule's confidence, at most `inferred`).
+
+**Project structure is not inferred from outside.** Project rules need their
+marker in the scan. A scan of `proj/target` whose `Cargo.toml` lies outside
+gets no project or build-output label.
 
 ## Precedence, layers and inheritance
 
@@ -209,13 +328,32 @@ Definitions:
   rule, confidence) the groups plus the unclassified storage **add up to the
   scan totals** (allocated, logical and unique). Nothing is counted twice,
   however artifacts nest.
-* **Inclusive** is the subtree figure of an artifact root. A group's inclusive
-  total sums only its **outermost** roots (those with no ancestor root in the
-  same group), so a nested root of the same group is not counted twice; an
-  inclusive figure can contain bytes attributed to other groups, and the
-  inclusive figures of different groups overlap. They are never summed.
-* **Artifact count** is the number of *direct* labels in the group that have
-  attributed storage; an inherited label is not an artifact.
+* **Inclusive** is the subtree figure of an artifact root (root-oriented). A
+  group's inclusive total is computed for the report being made: it sums the
+  roots that **participate** in it (primary on their entry, accepted by the
+  `--ecosystem`/`--kind` selector, and structural ones only when their kind
+  is asked for) and have **no participating ancestor root in the same
+  group**. A nested root of the same group is not counted twice, and a root
+  whose ancestor was filtered out is still counted (with `--kind session`,
+  `~/.claude/projects` counts although `~/.claude` (state) is not in the
+  report). An inclusive figure can contain bytes attributed to other groups,
+  and the inclusive figures of different groups overlap. They are never
+  summed.
+* **Artifact count** is the number of participating roots of the group (by
+  the root's own label and confidence); an inherited label is not an
+  artifact.
+* **Contributors** (entry-oriented): the labelled entries an exclusive figure
+  comes from. Each provider's attributed bytes are split by the *effective*
+  confidence of the entries it labels: its own entry at its own confidence,
+  the entries inheriting its label at most `inferred`. So a `recognized`
+  `~/.claude/projects` contributes its own directory entry to the
+  `recognized` group and its transcripts to the `inferred` group: one
+  provider, two groups, no byte in both. `Summary::contributors` lists the
+  providers of any group, structural ones included, and their figures add up
+  to the group's exclusive figure exactly (a test checks every partition and
+  several selectors). The confidence group's *artifact count* can be zero
+  while it has contributors: that is the difference between the
+  root-oriented and the entry-oriented view, not a contradiction.
 * **Unique** is the scan's attribution (docs/accounting.md): the first path
   in scan order owns an allocation identity. A hard link with paths in two
   groups counts its *allocated* bytes in both (per path, as `du` does) and
@@ -242,9 +380,11 @@ deeper). Rows nest, so they are a discovery aid and not a partition.
 
 ## Uncertainty: what stays unknown
 
-* A registered location absent from the scan labels nothing: absence from the
-  scan is not evidence about the disk (it may be excluded, outside the scanned
-  roots, or on another filesystem).
+* A registered location that neither is in the scan nor contains a scan root
+  labels nothing: absence from the scan is not evidence about the disk (it
+  may be excluded, outside the scanned roots, or on another filesystem).
+  Context from a location outside the scan is labelled as such
+  (`anchor-outside-scan`, `location-outside-scan`) and capped at `inferred`.
 * An unreadable, excluded or not-scanned directory can carry a label from what
   *is* known (its name beside a marker), but its contents are unknown: the
   label stays and the figures are lower bounds.
@@ -348,7 +488,13 @@ the Artifacts view says why.
 * **Filters** (`f`): Ecosystem, Role and *Unclassified only* join the existing
   filters. They change only what the listing shows, never totals.
 * **Artifacts view** (`6`): groups by ecosystem (`g` cycles ecosystem, kind,
-  location, confidence); `Enter` on a group lists its artifact roots, `Enter`
+  location, confidence), with the number of *sources* (contributors) per
+  group; `Enter` on a group lists the providers of its storage
+  ([contributors](#grouped-storage-accounting)) with the bytes each
+  contributes to the group, its subtree size and its own confidence (in a
+  confidence group the latter can differ from the group's: a recognized
+  directory's contents are inferred); structural providers (tool homes,
+  project roots) are marked `*`. `Enter`
   on a root jumps to its location in the explorer, `Space` selects it through
   the existing selection model, `u` shows where unclassified storage sits,
   `Esc` goes back. Rows are precomputed when the analysis arrives or a choice
@@ -364,9 +510,11 @@ Details of the keys: [tui.md](tui.md).
 ([json-output.md](json-output.md)): `scan`, `presentation`, `classification`
 (`ruleset_version`, `rules`, `group_by`, `classify_ms`), `totals` (as in `scan`),
 `accounting` (`attribution: "exclusive"`, `reconciles`, `partition_complete`,
-`scan_allocated_bytes`, `attributed_allocated_bytes`, `unclassified`, `groups`),
+`scan_allocated_bytes`, `attributed_allocated_bytes`, `unclassified`, `groups`
+with `inclusive_allocated_bytes`, `artifacts` and `contributors`),
 `matched`, `artifacts` (path, rule, label, ecosystem, kind, confidence, basis,
-source, scope, layer, subtree and exclusive figures, `complete`, `also`) or, with
+source, scope, layer, `provenance`, subtree and exclusive figures,
+`attributed_by_confidence`, `complete`, `also` with `provenance`) or, with
 `--unclassified`, `unclassified_locations`, and `issues`. Evidence and
 provenance (`basis`, `source`, `rule`, `layer`, `also[].via`) are part of every
 artifact.
@@ -713,8 +861,17 @@ unclassified or fall back to the generic state label of the tool's home.
   beside the same marker; the engine reports that as `ambiguous` only when
   both rules exist.
 * **Markers must be in the scan.** A project whose marker is outside the
-  scanned roots (or excluded, or unreadable) is invisible to project rules.
-  Scan the project root, or a parent of it.
+  scanned roots (or excluded, or without metadata) is invisible to project
+  rules. Scan the project root, or a parent of it. Registered locations do
+  not have this limitation ([narrow scans](#registered-locations-and-narrow-scans)),
+  but their labels are then at most `inferred`.
+* **Opaque context from outside the scan** covers registered locations and
+  tool-defined names (`node_modules`, `__pycache__`, ...) in the scan root's
+  path. A narrow scan inside a project-relative build directory (`target`
+  beside a `Cargo.toml` outside the scan) is not recognized as build output,
+  so project discovery can run inside it (packaged manifests there are rare).
+* **No signature contents.** Typed evidence checks kinds, never contents: a
+  regular file named `CACHEDIR.TAG` with arbitrary contents corroborates.
 * **Moved locations.** A tool configured to keep data elsewhere is recognized
   only if the target registry resolves that path (environment variable or
   configuration file; `--probe` for tools that must be asked). A moved,

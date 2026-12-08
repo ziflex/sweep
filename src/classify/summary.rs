@@ -91,10 +91,13 @@ impl Selector {
     /// a structural label (project, tool home, source) only when its kind
     /// was asked for explicitly.
     pub fn participates(&self, r: &ArtifactRoot) -> bool {
-        let rule = r.rule.rule();
-        r.primary
-            && self.accepts(rule)
-            && (!rule.kind.is_structural() || self.kinds.contains(&rule.kind))
+        r.primary && self.participates_rule(r.rule)
+    }
+
+    /// The rule part of [`Selector::participates`].
+    fn participates_rule(&self, rule: RuleId) -> bool {
+        let rule = rule.rule();
+        self.accepts(rule) && (!rule.kind.is_structural() || self.kinds.contains(&rule.kind))
     }
 }
 
@@ -117,6 +120,26 @@ impl GroupKey {
             GroupBy::Kind => GroupKey::Kind(r.kind),
             GroupBy::Location => GroupKey::Rule(rule),
             GroupBy::Confidence => GroupKey::Confidence(conf),
+        }
+    }
+
+    /// Dense index of the key within its dimension (`< slots(by)`).
+    fn slot(self) -> usize {
+        match self {
+            GroupKey::Ecosystem(e) => e as usize,
+            GroupKey::Kind(k) => k as usize,
+            GroupKey::Rule(r) => usize::from(r.0),
+            GroupKey::Confidence(c) => c as usize,
+        }
+    }
+
+    /// Number of distinct keys of dimension `by`.
+    fn slots(by: GroupBy) -> usize {
+        match by {
+            GroupBy::Ecosystem => Ecosystem::ALL.len(),
+            GroupBy::Kind => Kind::ALL.len(),
+            GroupBy::Location => super::rules::all().len(),
+            GroupBy::Confidence => Confidence::ALL.len(),
         }
     }
 
@@ -259,9 +282,27 @@ pub struct Summary {
     excl: HashMap<(u16, Confidence), Acc>,
     unclassified: Acc,
     artifacts: Vec<ArtifactRoot>,
+    /// What [`Summary::groups_where`] reads of each artifact root, compact
+    /// (index-aligned with `artifacts`): grouping runs per report and per
+    /// explorer regroup, and the full rows are ten times larger.
+    roots: Vec<RootFig>,
+    /// Per rule: providers with attributed entries; and per rule and
+    /// effective confidence: providers with entries attributed at it.
+    contrib: Vec<(u64, [u64; 3])>,
     totals: Stats,
     /// The scan was interrupted or has unread parts.
     incomplete: bool,
+}
+
+/// The grouping-relevant part of an [`ArtifactRoot`].
+#[derive(Debug, Clone, Copy)]
+struct RootFig {
+    inclusive: u64,
+    /// Index of the enclosing primary root, `u32::MAX` for none.
+    enclosing: u32,
+    rule: RuleId,
+    confidence: Confidence,
+    primary: bool,
 }
 
 /// An inherited or direct label provider while walking.
@@ -532,10 +573,30 @@ impl Summary {
                 enclosing: a.enclosing.and_then(|e| index[e as usize]),
             });
         }
+        let mut contrib = vec![(0u64, [0u64; 3]); super::rules::all().len()];
+        let roots = artifacts
+            .iter()
+            .map(|r| {
+                let c = &mut contrib[usize::from(r.rule.0)];
+                c.0 += 1;
+                for (n, a) in c.1.iter_mut().zip(&r.by_confidence) {
+                    *n += u64::from(a.entries > 0);
+                }
+                RootFig {
+                    inclusive: r.inclusive.allocated,
+                    enclosing: r.enclosing.unwrap_or(u32::MAX),
+                    rule: r.rule,
+                    confidence: r.confidence,
+                    primary: r.primary,
+                }
+            })
+            .collect();
         Some(Summary {
             excl,
             unclassified,
             artifacts,
+            roots,
+            contrib,
             totals: *res.totals(),
             incomplete: !res.totals().complete() || res.info().interrupted,
         })
@@ -586,7 +647,9 @@ impl Summary {
     /// the same group was filtered out is counted, one whose participating
     /// ancestor in the same group already includes it is not.
     pub fn groups_where(&self, by: GroupBy, sel: &Selector) -> Vec<Group> {
-        let mut m: HashMap<GroupKey, Group> = HashMap::new();
+        // Dense slots instead of a hash map: this runs per report and per
+        // explorer regroup, over every artifact root.
+        let mut m: Vec<Option<Group>> = vec![None; GroupKey::slots(by)];
         let new_group = |id: GroupKey, rule: RuleId| -> Group {
             let r = rule.rule();
             Group {
@@ -612,52 +675,62 @@ impl Summary {
                 continue;
             }
             let id = GroupKey::of(by, rule, conf);
-            m.entry(id)
-                .or_insert_with(|| new_group(id, rule))
+            m[id.slot()]
+                .get_or_insert_with(|| new_group(id, rule))
                 .exclusive
                 .add(a);
         }
-        let part: Vec<bool> = self.artifacts.iter().map(|r| sel.participates(r)).collect();
-        let key_of = |r: &ArtifactRoot| GroupKey::of(by, r.rule, r.confidence);
-        for (i, r) in self.artifacts.iter().enumerate() {
-            if sel.accepts(r.rule.rule()) {
-                let ids: &[GroupKey] = match by {
-                    GroupBy::Confidence => &[
-                        GroupKey::Confidence(Confidence::Recognized),
-                        GroupKey::Confidence(Confidence::Inferred),
-                        GroupKey::Confidence(Confidence::Ambiguous),
-                    ],
-                    _ => &[key_of(r)],
-                };
-                for id in ids {
-                    if r.attributed_to(*id).entries > 0 {
-                        m.entry(*id)
-                            .or_insert_with(|| new_group(*id, r.rule))
-                            .contributors += 1;
+        // Contributors: every artifact row has attributed entries; with
+        // confidence grouping, count the rows per confidence they provide.
+        for (rule, &(n, by_conf)) in self.contrib.iter().enumerate() {
+            let rule = RuleId(rule as u16);
+            if n == 0 || !sel.accepts(rule.rule()) {
+                continue;
+            }
+            if by == GroupBy::Confidence {
+                for (&c, &n) in Confidence::ALL.iter().zip(&by_conf) {
+                    if n > 0 {
+                        let id = GroupKey::Confidence(c);
+                        m[id.slot()]
+                            .get_or_insert_with(|| new_group(id, rule))
+                            .contributors += n;
                     }
                 }
+            } else {
+                let id = GroupKey::of(by, rule, Confidence::Recognized);
+                m[id.slot()]
+                    .get_or_insert_with(|| new_group(id, rule))
+                    .contributors += n;
             }
+        }
+        // Inclusive figures and artifact counts, for this selector.
+        let part: Vec<bool> = self
+            .roots
+            .iter()
+            .map(|r| r.primary && sel.participates_rule(r.rule))
+            .collect();
+        let key_of = |r: &RootFig| GroupKey::of(by, r.rule, r.confidence);
+        for (i, r) in self.roots.iter().enumerate() {
             if !part[i] {
                 continue;
             }
             let k = key_of(r);
             let mut covered = false;
             let mut up = r.enclosing;
-            while let Some(j) = up {
-                let a = &self.artifacts[j as usize];
-                if part[j as usize] && key_of(a) == k {
+            while let Some(a) = self.roots.get(up as usize) {
+                if part[up as usize] && key_of(a) == k {
                     covered = true;
                     break;
                 }
                 up = a.enclosing;
             }
-            let g = m.entry(k).or_insert_with(|| new_group(k, r.rule));
+            let g = m[k.slot()].get_or_insert_with(|| new_group(k, r.rule));
             g.artifacts += 1;
             if !covered {
-                g.inclusive_allocated += r.inclusive.allocated;
+                g.inclusive_allocated += r.inclusive;
             }
         }
-        let mut v: Vec<Group> = m.into_values().collect();
+        let mut v: Vec<Group> = m.into_iter().flatten().collect();
         v.sort_by(|a, b| {
             b.exclusive
                 .allocated

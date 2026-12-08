@@ -133,9 +133,16 @@ source) and provenance. The filter form filters by ecosystem, role and
 unclassified storage; filters never change totals.
 
 View `6`, **Artifacts**: storage by ecosystem (exclusive attribution; the rows
-plus *unclassified* add up to the scan total), `g` cycles the grouping, Enter
-on a group lists its artifact roots (subtree sizes, nested ones overlap), Enter
-on a root opens its location in the explorer, Space selects it (the ordinary
+plus *unclassified* add up to the scan total) with the number of **sources**
+(labelled entries the group's bytes come from), `g` cycles the grouping, Enter
+on a group lists its sources: **Attributed** is what the source contributes
+to this group (the column adds up to the group's size), **Subtree** its
+inclusive size (nested ones overlap), **Root conf.** the confidence of its own
+label. In a confidence group the two can differ: a recognized
+`~/.claude/projects` provides the *inferred* group with its transcripts
+(inherited labels are at most inferred). Structural sources (tool homes,
+projects, source trees) are marked `*`: they provide their otherwise
+unlabelled contents. Enter on a source opens its location in the explorer, Space selects it (the ordinary
 selection: totals never double count), `u` lists the directories where
 unclassified storage sits, Esc goes back. While the analysis is pending the view
 says so and every other view keeps working; a failed analysis is stated and
@@ -145,17 +152,19 @@ result.
 ```text
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
  Storage by ecosystem · allocated · each entry's own bytes in exactly one group · g changes grouping
-         Size      % Artifacts Group
-       2.0 MB  57.1%         1 Rust
-     500.0 KB  14.2%         1 Node.js
+         Size      %   Sources Group
+       2.0 MB  57.1%         3 Rust
+     500.0 KB  14.2%         2 Node.js
        1.0 MB  28.7%           unclassified: no label describes it (Enter: where it sits)
 ```
 
 ```text
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
- Rust · 1 artifact roots · subtree sizes (nested ones overlap) · Esc back
-         Size Confidence Ecosystem/kind     Path
-       2.0 MB recognized rust/build         /r/app/target
+ Rust · 3 sources · allocated attributed · subtree sizes overlap · * tool home or project (other contents) · Esc back
+   Attributed     Subtree Root conf. Ecosystem/kind     Path
+       2.0 MB      2.0 MB recognized rust/build         /r/app/target
+       4.1 KB      4.1 KB inferred   rust/source*       /r/app/src
+          0 B      2.0 MB inferred   rust/project*      /r/app
 ```
 
 ## Keymap
