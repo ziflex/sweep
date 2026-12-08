@@ -83,6 +83,13 @@ pub enum Boundary {
     /// log files, a bucket directory, a `.git` directory where a linked
     /// worktree has a `.git` file).
     NotAMember { collection: NodeId },
+    /// The entry has the kind and position of a member of `collection`,
+    /// but its name is not of the format the research states: structure
+    /// does not establish that the tool wrote it.
+    UnrecognizedMember { collection: NodeId },
+    /// The research does not state what the members of `collection` are
+    /// named, so no entry is established to be the tool's artifact.
+    MembershipUnestablished { collection: NodeId },
     /// Policies with different unit models apply.
     ConflictingModels,
     /// A unit-defining artifact of another tree encloses the entry
@@ -202,6 +209,11 @@ pub enum Reason {
     /// release is established to correspond to: it says what that revision
     /// does, not what an installed binary does.
     NoReleaseCorrespondence { policy: PolicyId },
+    /// The entry is a member of a collection by name, but the evidence that
+    /// states the name format is not qualified for the established release
+    /// (too weak, or not applicable): membership is not established for
+    /// cleanup.
+    MembershipUnqualified { policy: PolicyId },
 }
 
 impl Reason {
@@ -231,6 +243,7 @@ impl Reason {
             Reason::CompanionOf { .. } => (20, 0, 0),
             Reason::DuplicateObservation { .. } => (21, 0, 0),
             Reason::NoReleaseCorrespondence { policy } => (22, policy.0, 0),
+            Reason::MembershipUnqualified { policy } => (23, policy.0, 0),
         }
     }
 }
@@ -314,6 +327,7 @@ enum Enclosure {
     },
     NotAMember {
         coll: NodeId,
+        why: Boundary,
     },
     Unresolved(Boundary),
     CrossTree {
@@ -557,7 +571,7 @@ impl<'a> Assessor<'a> {
                 let outer = match enclosure {
                     Enclosure::None | Enclosure::Member { .. } => None,
                     Enclosure::Within { unit } => Some(unit),
-                    Enclosure::NotAMember { coll } => Some(coll),
+                    Enclosure::NotAMember { coll, .. } => Some(coll),
                     Enclosure::Unresolved(_) => self.nearest_unit_ancestor(node),
                     Enclosure::CrossTree { anchor, .. } => Some(anchor),
                 };
@@ -576,16 +590,14 @@ impl<'a> Assessor<'a> {
                 Enclosure::Member { coll, kind } => {
                     member_of = Some(coll);
                     match kind {
-                        Member::RegularFile => CleanupUnit::File,
-                        Member::Directory | Member::LinkedWorktree => CleanupUnit::Subtree,
+                        Member::File(_) => CleanupUnit::File,
+                        Member::Directory(_) | Member::LinkedWorktree => CleanupUnit::Subtree,
                     }
                 }
                 Enclosure::Within { unit } => {
                     CleanupUnit::Unresolved(Boundary::WithinUnit { unit })
                 }
-                Enclosure::NotAMember { coll } => {
-                    CleanupUnit::Unresolved(Boundary::NotAMember { collection: coll })
-                }
+                Enclosure::NotAMember { why, .. } => CleanupUnit::Unresolved(why),
                 Enclosure::Unresolved(b) => CleanupUnit::Unresolved(b),
                 Enclosure::CrossTree { anchor, .. } => {
                     CleanupUnit::Unresolved(Boundary::CrossTree { anchor })
@@ -904,18 +916,23 @@ impl<'a> Assessor<'a> {
         let n = self.res.node(node);
         let mut members = 0u32;
         for c in n.children() {
-            let ok = match m {
-                Member::RegularFile | Member::Directory => self.is_member_kind(c, m),
+            // Every entry must be a member: the collection never takes in
+            // an entry nothing establishes to be the tool's artifact.
+            match m {
+                Member::File(_) | Member::Directory(_) => {
+                    if let Err(b) = self.membership(node, c, m) {
+                        return CleanupUnit::Unresolved(b);
+                    }
+                }
                 Member::LinkedWorktree => match self.worktrees_in(c) {
                     Some(k) => {
                         members = members.saturating_add(k);
                         continue;
                     }
-                    None => false,
+                    None => {
+                        return CleanupUnit::Unresolved(Boundary::NotAMember { collection: node });
+                    }
                 },
-            };
-            if !ok {
-                return CleanupUnit::Unresolved(Boundary::NotAMember { collection: node });
             }
             members = members.saturating_add(1);
         }
@@ -1060,9 +1077,9 @@ impl<'a> Assessor<'a> {
                         Enclosure::Unresolved(Boundary::ModelUnresolved { policy: pid })
                     }
                     UnitModel::Members(m) => match self.member_for(a, m, node) {
-                        Some(x) if x == node => Enclosure::Member { coll: a, kind: m },
-                        Some(x) => Enclosure::Within { unit: x },
-                        None => Enclosure::NotAMember { coll: a },
+                        Ok(x) if x == node => Enclosure::Member { coll: a, kind: m },
+                        Ok(x) => Enclosure::Within { unit: x },
+                        Err(why) => Enclosure::NotAMember { coll: a, why },
                     },
                 };
             }
@@ -1098,20 +1115,21 @@ impl<'a> Assessor<'a> {
     }
 
     /// The member of collection `coll` (with members `m`) that is `x` or
-    /// contains it, if any.
-    fn member_for(&self, coll: NodeId, m: Member, x: NodeId) -> Option<NodeId> {
+    /// contains it, or why there is none.
+    fn member_for(&self, coll: NodeId, m: Member, x: NodeId) -> Result<NodeId, Boundary> {
         let res = self.res;
+        let not = Boundary::NotAMember { collection: coll };
         match m {
-            Member::RegularFile | Member::Directory => {
+            Member::File(_) | Member::Directory(_) => {
                 let mut c = x;
                 loop {
-                    let p = res.node(c).parent()?;
+                    let p = res.node(c).parent().ok_or(not)?;
                     if p == coll {
                         break;
                     }
                     c = p;
                 }
-                self.is_member_kind(c, m).then_some(c)
+                self.membership(coll, c, m).map(|()| c)
             }
             Member::LinkedWorktree => {
                 // The outermost linked worktree between `x` and `coll`.
@@ -1121,21 +1139,33 @@ impl<'a> Assessor<'a> {
                     if self.is_worktree(c) {
                         best = Some(c);
                     }
-                    c = res.node(c).parent()?;
+                    c = res.node(c).parent().ok_or(not)?;
                 }
-                best
+                best.ok_or(not)
             }
         }
     }
 
-    fn is_member_kind(&self, c: NodeId, m: Member) -> bool {
+    /// Whether `c`, directly inside `coll`, is a member: structurally (kind,
+    /// metadata) and as the tool's artifact (a name of the researched
+    /// format). Qualification of the format's evidence is checked when the
+    /// member's label is qualified.
+    fn membership(&self, coll: NodeId, c: NodeId, m: Member) -> Result<(), Boundary> {
         let n = self.res.node(c);
-        n.has_meta()
+        let structural = n.has_meta()
             && match m {
-                Member::RegularFile => n.kind() == FsKind::File,
-                Member::Directory => n.kind() == FsKind::Dir,
+                Member::File(_) => n.kind() == FsKind::File,
+                Member::Directory(_) => n.kind() == FsKind::Dir,
                 Member::LinkedWorktree => self.is_worktree(c),
-            }
+            };
+        if !structural {
+            return Err(Boundary::NotAMember { collection: coll });
+        }
+        match m.names().map(|names| names.matches(n.name_bytes())) {
+            None | Some(Some(true)) => Ok(()),
+            Some(Some(false)) => Err(Boundary::UnrecognizedMember { collection: coll }),
+            Some(None) => Err(Boundary::MembershipUnestablished { collection: coll }),
+        }
     }
 
     /// A directory whose `.git` is a regular file carrying an observed,
@@ -1239,7 +1269,7 @@ impl<'a> Assessor<'a> {
             })
         };
         let qualified = |p: &Policy, coll: NodeId| match p.unit {
-            UnitModel::Members(m) => self.member_for(coll, m, node),
+            UnitModel::Members(m) => self.member_for(coll, m, node).ok(),
             _ => None,
         };
         let parent = &self.cls.directs()[u];
@@ -1613,6 +1643,22 @@ impl<'a> Assessor<'a> {
             Standing::VersionUnqualified => {
                 note(Reason::VersionUnqualified { policy: pid });
                 q.disposition = Disposition::Unknown;
+                q.capability = Capability::Unsupported;
+            }
+        }
+        if member
+            && q.capability != Capability::Unsupported
+            && let UnitModel::Members(m) = p.unit
+            && let Some(basis) = m.names().and_then(|n| n.basis())
+        {
+            // The member's name format is the tool's only when the evidence
+            // stating it is qualified for this release, on its own.
+            let req = Requirement {
+                source: Some(basis),
+                ..Requirement::qualified(Claim::Layout)
+            };
+            if standing(p, r, req, self.tools) != Standing::Qualified {
+                note(Reason::MembershipUnqualified { policy: pid });
                 q.capability = Capability::Unsupported;
             }
         }

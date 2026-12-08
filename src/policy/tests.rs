@@ -914,11 +914,48 @@ fn p13_lifecycle_is_evidence_never_an_operation() {
     assert!(a.impacts.contains(Impact::RecoveryCheckpointLoss));
     assert_eq!(a.capability, Capability::Unsupported, "version unknown");
     check_invariants(&a);
-    // With the release established, a checkpoint directory is a member,
-    // and still only coordinated: transcripts refer to it.
+    // With the release established, the documentation still does not name
+    // the checkpoint directories, so none is established as a member.
     let t = ToolContext::unknown().with_version("claude-code", Version::new(2, 1, 335));
     let ax = assessor(&res, &c, &reg, &t);
     let a = ax.assess(node(&res, "/Users/u/.claude/file-history/s"));
+    assert!(
+        matches!(
+            a.unit,
+            CleanupUnit::Unresolved(Boundary::MembershipUnestablished { .. })
+        ),
+        "{a:?}"
+    );
+    assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
+    check_invariants(&a);
+    // Where research names them (a test table), a checkpoint directory is a
+    // member, and still only coordinated: transcripts refer to it.
+    static FH: &[Policy] = &[Policy::new("t.fh", &["claude.file-history"], Conditional)
+        .capability(Capability::Coordinated)
+        .unit(UnitModel::Members(Member::Directory(Names::Format {
+            patterns: &[&[Token::Uuid]],
+            basis: "claude-code-docs",
+        })))
+        .effects(&[Effect::UnitContents, Effect::ApplicationIndex])
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[
+            EvidenceRef::new(Documented, "claude-code-docs", &[Layout, Consequences])
+                .family(crate::classify::model::Ecosystem::Claude)
+                .applies(CLAUDE_EXACT),
+        ])];
+    let session = "2d7e9f30-4b5c-4d6e-8f01-2b3c4d5e6f70";
+    let mut fx2 = Fx::new(HOME);
+    fx2.file(
+        format!(".claude/file-history/{session}/a@v1").as_bytes(),
+        10,
+    );
+    let res2 = fx2.build();
+    let c2 = run(&res2);
+    let fh_reg = Registry::new(FH).unwrap();
+    let a = assessor(&res2, &c2, &fh_reg, &t).assess(node(
+        &res2,
+        &format!("/Users/u/.claude/file-history/{session}"),
+    ));
     assert_eq!(a.unit, CleanupUnit::Subtree, "{a:?}");
     assert_eq!(a.capability, Capability::Coordinated, "{a:?}");
     assert!(a.effects.contains(Effect::ApplicationIndex));
@@ -993,6 +1030,12 @@ fn canonical(res: &ScanResult, reg: &Registry, a: &Assessment) -> String {
         CleanupUnit::Unresolved(b) => match b {
             Boundary::WithinUnit { unit } => format!("within {}", path(unit)),
             Boundary::NotAMember { collection } => format!("not-a-member {}", path(collection)),
+            Boundary::UnrecognizedMember { collection } => {
+                format!("unrecognized-member {}", path(collection))
+            }
+            Boundary::MembershipUnestablished { collection } => {
+                format!("membership-unestablished {}", path(collection))
+            }
             Boundary::CrossTree { anchor } => format!("cross-tree {}", path(anchor)),
             Boundary::ConflictingRepresentation { other } => {
                 format!("conflicting {}", path(other))
@@ -1383,7 +1426,7 @@ fn registry_rejects_tables_that_would_weaken_an_invariant() {
     rejects!(
         RegistryError::UnitModelMismatch { .. },
         [Policy::new("x", &["codex.state-db"], Retain)
-            .unit(UnitModel::Members(Member::RegularFile))
+            .unit(UnitModel::Members(Member::File(Names::Unestablished)))
             .evidence(&[DOC])]
     );
     rejects!(
@@ -1655,10 +1698,17 @@ fn a3_tool_lifecycle_effects_beyond_the_unit_are_never_native() {
         assert_ne!(a.capability, Capability::Native, "{path}");
         assert!(!a.effects.is_local(), "{path}: {a:?}");
     }
-    // Negative control: per-session debug logs, whose removal Claude Code
-    // documents as file removal, are native for the documented release.
-    let a = assess_with(&res, &claude_release(), "/Users/u/.claude/debug/a.txt");
+    // Negative control: a collection member whose name format and per-file
+    // removal are established for the release is native (test table).
+    let mut fx = Fx::new(HOME);
+    fx.file(format!(".claude/debug/{LOG}").as_bytes(), 3);
+    let res = fx.build();
+    let c = run(&res);
+    let reg = Registry::new(DEBUG_TABLE).unwrap();
+    let a = assessor(&res, &c, &reg, &claude_release())
+        .assess(node(&res, &format!("/Users/u/.claude/debug/{LOG}")));
     assert_eq!(a.capability, Capability::Native, "{a:?}");
+    check_invariants(&a);
 }
 
 #[test]
@@ -1733,53 +1783,375 @@ fn a5_a6_the_assessor_is_bound_to_exactly_one_scan_result() {
     assert!(Assessor::new(&timed, &ct, &reg, &tools, &cancel_never).is_ok());
 }
 
+// ---------------------------------------------------------------------
+// Evidence-backed collection membership (A8, B6–B9). A member must be one
+// structurally (kind, position, metadata), belong to the tool's artifact
+// family (a name of the researched format) and have that membership
+// qualified (the format's evidence, for the release).
+
+/// A per-session log name of the test format `<uuid>.txt`.
+const LOG: &str = "0b5c7d1e-2f3a-4b5c-8d9e-0f1a2b3c4d5e.txt";
+const LOG2: &str = "1c6d8e2f-3a4b-4c5d-9e0f-1a2b3c4d5e6f.txt";
+
+const CLAUDE_EXACT: Applicability = Applicability::Exact {
+    tool: "claude-code",
+    releases: &[Release::new(Version::new(2, 1, 335))],
+};
+
+/// A hypothetical table in which research states the names (`<uuid>.txt`)
+/// and the per-file removal of Claude Code's debug logs for 2.1.335. The
+/// built-in table does not: the documentation names no format.
+static DEBUG_TABLE: &[Policy] = &[Policy::new("t.debug", &["claude.debug"], Conditional)
+    .capability(Capability::Native)
+    .unit(UnitModel::Members(Member::File(Names::Format {
+        patterns: &[&[Token::Uuid, Token::Lit(".txt")]],
+        basis: "claude-code-docs",
+    })))
+    .impacts(&[Impact::PermanentInformationLoss])
+    .requires(&[
+        P::NoActiveSession,
+        P::LossAcknowledged,
+        P::IdentityRevalidated,
+    ])
+    .evidence(&[EvidenceRef::new(
+        Documented,
+        "claude-code-docs",
+        &[Layout, Consequences, RemovalScope],
+    )
+    .family(crate::classify::model::Ecosystem::Claude)
+    .applies(CLAUDE_EXACT)])];
+
+fn debug_assess(res: &ScanResult, tools: &ToolContext, rel: &str) -> Assessment {
+    let c = run(res);
+    let reg = Registry::new(DEBUG_TABLE).unwrap();
+    let a =
+        assessor(res, &c, &reg, tools).assess(node(res, &format!("/Users/u/.claude/debug/{rel}")));
+    check_invariants(&a);
+    a
+}
+
 #[test]
-fn a8_collection_members_and_non_members() {
+fn b6_a_qualified_member_is_individually_removable() {
     let mut fx = Fx::new(HOME);
-    fx.file(b".claude/debug/a.txt", 3)
-        .file(b".claude/debug/b.txt", 3)
+    fx.file(format!(".claude/debug/{LOG}").as_bytes(), 3)
+        .file(format!(".claude/debug/{LOG2}").as_bytes(), 3);
+    let res = fx.build();
+    let t = claude_release();
+    let a = debug_assess(&res, &t, LOG);
+    assert_eq!(a.unit, CleanupUnit::File, "{a:?}");
+    assert_eq!(a.capability, Capability::Native);
+    assert_eq!(a.disposition, Conditional);
+    // Every entry a member: the collection itself is resolved.
+    let a = debug_assess(&res, &t, "");
+    assert_eq!(a.unit, CleanupUnit::Collection { members: 2 }, "{a:?}");
+    // Unknown release: never native (A15).
+    let a = debug_assess(&res, &ToolContext::unknown(), LOG);
+    assert_eq!(a.capability, Capability::Unsupported);
+    assert!(a.preconditions.contains(P::ToolVersionEstablished));
+    // The built-in table: Claude Code's documentation does not name the
+    // files, so membership is not established and nothing is native.
+    let a = assess_with(&res, &t, &format!("/Users/u/.claude/debug/{LOG}"));
+    assert_eq!(
+        a.unit,
+        CleanupUnit::Unresolved(Boundary::MembershipUnestablished {
+            collection: node(&res, "/Users/u/.claude/debug")
+        }),
+        "{a:?}"
+    );
+    assert_eq!(a.capability, Capability::Unsupported);
+    assert_eq!(
+        a.disposition, Conditional,
+        "the artifact's assessment stays"
+    );
+}
+
+#[test]
+fn b7_an_arbitrary_regular_file_in_a_collection_is_not_a_member() {
+    // Before Task 4b `notes.db` was a native `File` member.
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/debug/notes.db", 3);
+    let res = fx.build();
+    let debug = node(&res, "/Users/u/.claude/debug");
+    for reg in [Registry::new(DEBUG_TABLE).unwrap(), builtin()] {
+        let c = run(&res);
+        let a = assessor(&res, &c, &reg, &claude_release())
+            .assess(node(&res, "/Users/u/.claude/debug/notes.db"));
+        check_invariants(&a);
+        assert_ne!(a.capability, Capability::Native, "{a:?}");
+        assert!(
+            matches!(
+                a.unit,
+                CleanupUnit::Unresolved(
+                    Boundary::UnrecognizedMember { collection } | Boundary::MembershipUnestablished { collection }
+                ) if collection == debug
+            ),
+            "{a:?}"
+        );
+    }
+}
+
+#[test]
+fn b8_misleading_names_and_kinds_are_not_members() {
+    let upper = LOG.to_uppercase().replace(".TXT", ".txt");
+    let names = [
+        format!("{LOG}.bak"),
+        LOG.replace(".txt", ".TXT"),
+        upper,
+        LOG.replace(".txt", ".log"),
+        format!("x{LOG}"),
+        LOG[1..].to_owned(),
+        LOG.replace('-', ""),
+        "latest.txt".to_owned(),
+        "0b5c7d1e-2f3a-4b5c-8d9e-0f1a2b3c4d5g.txt".to_owned(),
+    ];
+    let t = claude_release();
+    for n in &names {
+        let mut fx = Fx::new(HOME);
+        fx.file(format!(".claude/debug/{n}").as_bytes(), 3);
+        let res = fx.build();
+        let a = debug_assess(&res, &t, n);
+        assert!(
+            matches!(
+                a.unit,
+                CleanupUnit::Unresolved(Boundary::UnrecognizedMember { .. })
+            ),
+            "{n}: {a:?}"
+        );
+        assert_eq!(a.capability, Capability::Unsupported, "{n}");
+    }
+    // A member name on the wrong kind of entry, or without metadata.
+    let mut fx = Fx::new(HOME);
+    fx.symlink(format!(".claude/debug/{LOG}").as_bytes())
+        .dir(format!(".claude/debug/{LOG2}").as_bytes());
+    let res = fx.build();
+    for n in [LOG, LOG2] {
+        let a = debug_assess(&res, &t, n);
+        assert!(
+            matches!(a.unit, CleanupUnit::Unresolved(Boundary::NotAMember { .. })),
+            "{n}: {a:?}"
+        );
+        assert_ne!(a.capability, Capability::Native);
+    }
+    let mut fx = Fx::new(HOME);
+    fx.nometa(
+        format!(".claude/debug/{LOG}").as_bytes(),
+        crate::platform::Kind::File,
+    );
+    let res = fx.build();
+    let a = debug_assess(&res, &t, LOG);
+    assert!(!a.unit.is_resolved(), "{a:?}");
+    assert_ne!(a.capability, Capability::Native);
+    // A member name nested deeper is inside no member.
+    let mut fx = Fx::new(HOME);
+    fx.file(format!(".claude/debug/sub/{LOG}").as_bytes(), 3);
+    let res = fx.build();
+    let a = debug_assess(&res, &t, &format!("sub/{LOG}"));
+    assert!(!a.unit.is_resolved(), "{a:?}");
+    assert_ne!(a.capability, Capability::Native);
+}
+
+#[test]
+fn b9_known_members_stay_assessable_but_the_collection_takes_in_nothing_unknown() {
+    let mut fx = Fx::new(HOME);
+    fx.file(format!(".claude/debug/{LOG}").as_bytes(), 3)
+        .file(b".claude/debug/backup.zip", 3)
         .symlink(b".claude/debug/latest");
     let res = fx.build();
     let t = claude_release();
     let debug = node(&res, "/Users/u/.claude/debug");
-    let a = assess_with(&res, &t, "/Users/u/.claude/debug/a.txt");
-    assert_eq!(a.unit, CleanupUnit::File, "{a:?}");
-    assert_eq!(a.capability, Capability::Native);
-    assert_eq!(a.disposition, Conditional);
-    // The symbolic link is not a member, and so the directory is not a
-    // collection of members.
-    let a = assess_with(&res, &t, "/Users/u/.claude/debug/latest");
+    let a = debug_assess(&res, &t, LOG);
+    assert_eq!(
+        (a.unit, a.capability),
+        (CleanupUnit::File, Capability::Native),
+        "{a:?}"
+    );
+    let a = debug_assess(&res, &t, "backup.zip");
+    assert_eq!(
+        a.unit,
+        CleanupUnit::Unresolved(Boundary::UnrecognizedMember { collection: debug })
+    );
+    let a = debug_assess(&res, &t, "latest");
     assert_eq!(
         a.unit,
         CleanupUnit::Unresolved(Boundary::NotAMember { collection: debug })
     );
-    let a = assess_with(&res, &t, "/Users/u/.claude/debug");
+    // The collection is not a unit of qualified members.
+    let a = debug_assess(&res, &t, "");
+    assert!(!a.unit.is_resolved(), "{a:?}");
+    assert_eq!(a.capability, Capability::Unsupported);
+    // An incomplete collection is unresolved; its known member is still
+    // judged on its own observation.
+    let mut fx = Fx::new(HOME);
+    fx.file(format!(".claude/debug/{LOG}").as_bytes(), 3)
+        .nometa(b".claude/debug/gone", crate::platform::Kind::File);
+    let res = fx.build();
+    let a = debug_assess(&res, &t, "");
     assert_eq!(
         a.unit,
-        CleanupUnit::Unresolved(Boundary::NotAMember { collection: debug })
+        CleanupUnit::Unresolved(Boundary::Incomplete),
+        "{a:?}"
     );
     assert_eq!(a.capability, Capability::Unsupported);
-    // Unknown release: never native (A15).
+    let a = debug_assess(&res, &t, LOG);
+    assert_eq!(a.capability, Capability::Native, "{a:?}");
+}
+
+#[test]
+fn membership_needs_its_format_evidence_qualified_for_the_release() {
+    // Level three: the format is stated by evidence for 2.1.335 only, the
+    // consequences and removal scope are release-independent. Another
+    // release keeps the member's structure and name but not its
+    // qualification.
+    static T: &[Policy] = &[Policy::new("t.debug", &["claude.debug"], Conditional)
+        .capability(Capability::Native)
+        .unit(UnitModel::Members(Member::File(Names::Format {
+            patterns: &[&[Token::Uuid, Token::Lit(".txt")]],
+            basis: "claude-code-docs",
+        })))
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[
+            EvidenceRef::new(Documented, "claude-code-docs", &[Layout]).applies(CLAUDE_EXACT),
+            EvidenceRef::new(Documented, "cargo-book", &[Consequences, RemovalScope]).applies(
+                Applicability::Independent {
+                    basis: "cargo-book",
+                },
+            ),
+        ])];
+    let reg = Registry::new(T).unwrap();
+    let mut fx = Fx::new(HOME);
+    fx.file(format!(".claude/debug/{LOG}").as_bytes(), 3);
+    let res = fx.build();
+    let c = run(&res);
+    let n = node(&res, &format!("/Users/u/.claude/debug/{LOG}"));
+    let a = assessor(&res, &c, &reg, &claude_release()).assess(n);
+    assert_eq!(a.capability, Capability::Native, "{a:?}");
+    let other = ToolContext::unknown().with_version("claude-code", Version::new(2, 1, 336));
+    let a = assessor(&res, &c, &reg, &other).assess(n);
+    check_invariants(&a);
+    assert_eq!(a.unit, CleanupUnit::File);
+    assert_eq!(a.capability, Capability::Unsupported, "{a:?}");
+    assert!(
+        has(&a, |r| matches!(r, Reason::MembershipUnqualified { .. })),
+        "{a:?}"
+    );
+    // A format resting on an uncontrolled observation (the built-in
+    // `.claude.json` backups) never qualifies; the registry refuses it for
+    // a native capability, and one that states no format at all.
+    static U: &[Policy] = &[Policy::new("t", &["claude.backups"], Conditional)
+        .capability(Capability::Native)
+        .unit(UnitModel::Members(Member::File(Names::Format {
+            patterns: &[&[Token::Lit(".claude.json.backup."), Token::Digits]],
+            basis: "claude-code-experiment",
+        })))
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[
+            DOC,
+            EvidenceRef::new(
+                super::model::EvidenceStatus::UncontrolledObservation,
+                "claude-code-experiment",
+                &[Layout],
+            )
+            .applies(CLAUDE_EXACT),
+        ])];
+    assert!(matches!(
+        Registry::new(U).unwrap_err(),
+        RegistryError::NativeUnqualifiedMembership { .. }
+    ));
+    static V: &[Policy] = &[Policy::new("t", &["claude.debug"], Conditional)
+        .capability(Capability::Native)
+        .unit(UnitModel::Members(Member::File(Names::Unestablished)))
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[DOC])];
+    assert!(matches!(
+        Registry::new(V).unwrap_err(),
+        RegistryError::NativeUnestablishedMembership(_)
+    ));
+    static W: &[Policy] = &[Policy::new("t", &["claude.debug"], Conditional)
+        .unit(UnitModel::Members(Member::File(Names::Format {
+            patterns: &[&[Token::Uuid]],
+            basis: "npm-docs",
+        })))
+        .requires(&[P::IdentityRevalidated])
+        .evidence(&[DOC])];
+    assert!(matches!(
+        Registry::new(W).unwrap_err(),
+        RegistryError::MembershipBasisMissing { .. }
+    ));
+}
+
+#[test]
+fn every_collection_policy_states_its_member_qualification() {
+    // The inventory audit: no built-in collection of files or directories
+    // is native unless its names rest on evidence that can qualify, and
+    // the families keep their own requirements.
+    let reg = builtin();
+    for p in reg.all() {
+        let UnitModel::Members(m) = p.unit else {
+            continue;
+        };
+        if p.capability == Capability::Native {
+            assert!(
+                m.names().is_none_or(|n| n != Names::Unestablished),
+                "{}",
+                p.id
+            );
+        }
+    }
+    let unit = |id: &str| reg.policy_for(rule(id)).unwrap().1.unit;
+    for id in [
+        "claude.debug",
+        "claude.shell-snapshots",
+        "claude.file-history",
+    ] {
+        let UnitModel::Members(m) = unit(id) else {
+            panic!("{id}")
+        };
+        assert_eq!(m.names(), Some(Names::Unestablished), "{id}");
+    }
+    assert!(matches!(
+        unit("codex.shell-snapshots"),
+        UnitModel::Members(Member::File(Names::Format {
+            basis: "codex-source",
+            ..
+        }))
+    ));
+    assert!(matches!(
+        unit("claude.backups"),
+        UnitModel::Members(Member::File(Names::Format {
+            basis: "claude-code-experiment",
+            ..
+        }))
+    ));
+    assert_eq!(
+        unit("codex.worktrees"),
+        UnitModel::Members(Member::LinkedWorktree)
+    );
+    // Codex snapshots of the documented format are members by name, but the
+    // revision's format has no release correspondence: never native.
+    let u = "019b0c4e-1a2b-7c3d-8e4f-0123456789ab";
+    let mut fx = Fx::new(HOME);
+    fx.file(format!(".codex/shell_snapshots/{u}.1765.sh").as_bytes(), 1)
+        .file(b".codex/shell_snapshots/notes.sh", 1);
+    let res = fx.build();
     let a = assess_with(
         &res,
-        &ToolContext::unknown(),
-        "/Users/u/.claude/debug/a.txt",
+        &codex_release(),
+        &format!("/Users/u/.codex/shell_snapshots/{u}.1765.sh"),
     );
+    assert_eq!(a.unit, CleanupUnit::File, "{a:?}");
     assert_eq!(a.capability, Capability::Unsupported);
-    assert!(a.preconditions.contains(P::ToolVersionEstablished));
-    // Negative control: only regular files.
-    let mut fx = Fx::new(HOME);
-    fx.file(b".claude/debug/a.txt", 3)
-        .file(b".claude/debug/b.txt", 3);
-    let res = fx.build();
-    let a = assess_with(&res, &t, "/Users/u/.claude/debug");
-    assert_eq!(a.unit, CleanupUnit::Collection { members: 2 }, "{a:?}");
-    // A file nested deeper is inside no member.
-    let mut fx = Fx::new(HOME);
-    fx.file(b".claude/debug/sub/c.txt", 3);
-    let res = fx.build();
-    let a = assess_with(&res, &t, "/Users/u/.claude/debug/sub/c.txt");
-    assert!(!a.unit.is_resolved(), "{a:?}");
+    let a = assess_with(
+        &res,
+        &codex_release(),
+        "/Users/u/.codex/shell_snapshots/notes.sh",
+    );
+    assert!(
+        matches!(
+            a.unit,
+            CleanupUnit::Unresolved(Boundary::UnrecognizedMember { .. })
+        ),
+        "{a:?}"
+    );
 }
 
 #[test]

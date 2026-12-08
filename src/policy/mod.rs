@@ -28,8 +28,8 @@ mod table;
 
 pub use model::{
     Applicability, Capability, Claim, Claims, Correspondence, Disposition, Effect, Effects,
-    EvidenceRef, EvidenceStatus, Impact, Impacts, Lifecycle, LifecycleKind, Member, Policy,
-    PolicyId, Precondition, Preconditions, Release, UnitModel, Version,
+    EvidenceRef, EvidenceStatus, Impact, Impacts, Lifecycle, LifecycleKind, Member, Names, Policy,
+    PolicyId, Precondition, Preconditions, Release, Token, UnitModel, Version,
 };
 pub use registry::{Registry, RegistryError};
 pub use resolve::{

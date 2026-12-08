@@ -11,7 +11,7 @@
 
 use super::evidence::{self, Requirement};
 use super::model::{
-    Capability, Claim, Disposition, Effect, Policy, PolicyId, Precondition, UnitModel,
+    Capability, Claim, Disposition, Effect, Names, Policy, PolicyId, Precondition, UnitModel,
 };
 use crate::classify::model::{RuleId, Scope};
 use crate::classify::rules;
@@ -64,6 +64,23 @@ pub enum RegistryError {
     NativeWithoutRemovalEvidence {
         policy: &'static str,
         rule: &'static str,
+    },
+    #[error("policy {0} is native but no research states what its members are named")]
+    NativeUnestablishedMembership(&'static str),
+    #[error(
+        "policy {policy} is native but the member name format of rule {rule} rests on evidence that cannot qualify"
+    )]
+    NativeUnqualifiedMembership {
+        policy: &'static str,
+        rule: &'static str,
+    },
+    #[error(
+        "policy {policy}: the member name format of rule {rule} cites {basis}, which states no layout for it"
+    )]
+    MembershipBasisMissing {
+        policy: &'static str,
+        rule: &'static str,
+        basis: &'static str,
     },
     #[error("policy {policy}: the unit model does not fit rule {rule}")]
     UnitModelMismatch {
@@ -214,6 +231,11 @@ fn validate(p: &'static Policy) -> Result<(), RegistryError> {
         if !p.effects.is_local() {
             return Err(RegistryError::NativeEffectsNotLocal(p.id));
         }
+        if let UnitModel::Members(m) = p.unit
+            && m.names() == Some(Names::Unestablished)
+        {
+            return Err(RegistryError::NativeUnestablishedMembership(p.id));
+        }
     }
     // A documented range, a release-independence claim or a release record
     // rests on an evidence key of the policy itself (and so of the source
@@ -281,6 +303,32 @@ fn validate_rule(p: &'static Policy, r: &'static str, rid: RuleId) -> Result<(),
             policy: p.id,
             rule: r,
         });
+    }
+    if let UnitModel::Members(m) = p.unit
+        && let Some(basis) = m.names().and_then(|n| n.basis())
+    {
+        // The format is stated by one of the policy's own items, as a
+        // layout of this rule's family.
+        if !p
+            .evidence_for(rule, Claim::Layout)
+            .any(|e| e.source == basis)
+        {
+            return Err(RegistryError::MembershipBasisMissing {
+                policy: p.id,
+                rule: r,
+                basis,
+            });
+        }
+        let req = Requirement {
+            source: Some(basis),
+            ..Requirement::qualified(Claim::Layout)
+        };
+        if p.capability == Capability::Native && !evidence::could_stand(p, rule, req) {
+            return Err(RegistryError::NativeUnqualifiedMembership {
+                policy: p.id,
+                rule: r,
+            });
+        }
     }
     let fits = match p.unit {
         UnitModel::Whole | UnitModel::Unresolved => true,

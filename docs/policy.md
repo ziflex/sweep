@@ -132,11 +132,31 @@ database). Combination only ever lowers capability.
 | Model | Unit | Example |
 |---|---|---|
 | `whole` | The described entry; nothing inside it is removable on its own. | `rust.target` |
-| `members` (`regular-file`) | Each regular file directly inside the collection. Anything else directly inside (a symbolic link, a directory) is not a member. | Claude Code debug logs, shell snapshots |
-| `members` (`directory`) | Each directory directly inside. | Claude Code checkpoints (`file-history/<session>`) |
+| `members` (`regular-file`) | Each regular file directly inside the collection whose name has the researched format (`Names`). Anything else directly inside (a symbolic link, a directory, a file of another name) is not a member. | Codex shell snapshots (`<uuid>.<ns>.sh`) |
+| `members` (`directory`) | Each directory directly inside whose name has the researched format. | Claude Code checkpoints (`file-history/<session>`; names not established) |
 | `members` (`linked-worktree`) | Each directory inside the collection whose `.git` is a *regular file* carrying an observed, unambiguous `git.repository` label (the outermost one). Hash buckets are not members. | Codex `worktrees/<bucket>/<repo>`, Claude `.claude/worktrees/<name>` |
 | `with-companions` | The described file and its siblings named by appending the suffixes. | SQLite `X`, `X-wal`, `X-shm`, `X-journal` |
 | `unresolved` | The research does not establish the boundaries. | transcripts, session runtime |
+
+**Membership has three levels**, and a member of a collection satisfies
+all three:
+
+| Level | Meaning | Established by | Failure |
+|---|---|---|---|
+| Structural | The entry has the expected kind, metadata and position (a regular file or directory directly inside; for worktrees, the outermost directory with a typed gitfile). | The scan's typed metadata. | `NotAMember` |
+| Artifact | The entry belongs to the tool's artifact family. | `Names::Format`: declarative tokens (`Lit`, `Uuid`, `Digits`, `OneOf`) matched on the stored name bytes, stated by the evidence key `basis` (a `layout` claim of the policy's own evidence for the rule's family); for linked worktrees, the observed, unambiguous `git.repository` label of the gitfile. `Names::Unestablished` when the research names nothing. | `UnrecognizedMember` (a name of another format), `MembershipUnestablished` (no format researched) |
+| Qualified cleanup | The membership holds for the established release. | The format's `basis` item qualifies jointly (*Evidence*), in addition to the removal scope. | `MembershipUnqualified` (reason; capability `unsupported`) |
+
+An extension, a position in a directory or a naming convention alone never
+establishes membership unless research states that format. Matching never
+reads file contents or touches the filesystem. A collection resolves
+(`collection`) only when every entry passes the first two levels, so it
+never takes in an entry that nothing establishes to be the tool's; a known
+member next to unknown entries stays individually assessable. The
+registry rejects a native collection whose names are `Unestablished`
+(`NativeUnestablishedMembership`) or rest on evidence that can never
+qualify (`NativeUnqualifiedMembership`), and a `basis` that is not one of
+the policy's own layout items (`MembershipBasisMissing`).
 
 An assessment resolves the unit of one entry (`CleanupUnit`): `file`,
 `subtree` (a member), `artifact` (a whole), `with-companions` (with the
@@ -150,7 +170,9 @@ or `unresolved` with a typed `Boundary`:
 | `NoPolicy` | No policy states a unit. |
 | `ModelUnresolved` | The policy's model is `unresolved`. |
 | `WithinUnit { unit }` | The entry lies inside a unit (an artifact, a member, or the database of a companion file). **Selecting a descendant never selects its enclosing unit.** |
-| `NotAMember { collection }` | The entry is, or lies in, something inside a collection that is not a member (a symbolic link among log files, a hash bucket, a repository with a `.git` directory). |
+| `NotAMember { collection }` | The entry is, or lies in, something inside a collection that is not a member structurally (a symbolic link among log files, a hash bucket, a repository with a `.git` directory, an entry without metadata). |
+| `UnrecognizedMember { collection }` | The entry has a member's kind and position, but its name is not of the researched format (`notes.db` among session logs). |
+| `MembershipUnestablished { collection }` | The research does not state what the collection's members are named. |
 | `ConflictingModels` | Policies with different models apply. |
 | `CrossTree { anchor }` | A unit-defining artifact of another tree encloses the entry (independently scanned nested root). |
 | `ConflictingRepresentation { other }` | The same location is observed twice with content. |
@@ -455,21 +477,22 @@ is the model; members are named in the next column.
 | `ai.transcripts` | retain | coordinated | unresolved | — | `codex.sessions`, `codex.archived-sessions` | unit contents, application index | session history loss, permanent loss, application inconsistency | application stopped, loss acknowledged | `codex-source` |
 | `ai.prompt-history` | retain | unsupported | whole | — | `claude.history`, `codex.history` | unit contents | session history loss | loss acknowledged | `claude-code-docs`, `codex-source` |
 | `claude.user-work` | retain | unsupported | unresolved | — | `claude.plans`, `claude.tasks`, `claude.uploads` | unit contents, application index | permanent loss | loss acknowledged, no active session | `claude-code-docs` |
-| `ai.config-backups` | retain | unsupported | members | regular files | `claude.backups` | unit contents | recovery checkpoint loss | loss acknowledged | `claude-code-docs`, `claude-code-experiment` |
+| `ai.config-backups` | retain | unsupported | members | regular files `.claude.json.backup.<digits>` (basis `claude-code-experiment`, never qualifies) | `claude.backups` | unit contents | recovery checkpoint loss | loss acknowledged | `claude-code-docs`, `claude-code-experiment` |
 | `codex.state-db` | retain | coordinated | with-companions | `-wal`, `-shm`, `-journal` | `codex.state-db` | unit contents, companion files, application index | session history loss, permanent loss, application inconsistency | application stopped, loss acknowledged | `codex-source` |
 | `claude-desktop.web-storage` | retain | unsupported | whole | — | `claude-desktop.local-storage`, `claude-desktop.indexeddb` | unit contents | authentication reset, configuration reset, permanent loss | application stopped, loss acknowledged | `electron-convention` |
 | `claude.project-config` | retain | unsupported | whole | — | `claude.project-config` | unit contents | configuration reset | — | `claude-code-docs` |
 | `git.repository` | retain | unsupported | whole | — | `git.repository` | unit contents | uncommitted changes loss, permanent loss | loss acknowledged | `git-docs` |
 | `claude.transcripts` | retain | coordinated | unresolved | — | `claude.sessions` | unit contents, application index, shared history, shared configuration | session history loss, recovery checkpoint loss, permanent loss | no active session, loss acknowledged | `claude-code-docs`, `claude-code-experiment` |
-| `claude.file-history` | conditional | coordinated | members | directories | `claude.file-history` | unit contents, application index | recovery checkpoint loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` |
+| `claude.file-history` | conditional | coordinated | members | directories, names not established | `claude.file-history` | unit contents, application index | recovery checkpoint loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` |
 | `claude.legacy` | conditional | unsupported | whole | — | `claude.legacy-todos`, `claude.legacy-statsig` | unit contents | permanent loss | loss acknowledged, identity revalidated | `claude-code-docs` |
-| `ai.shell-snapshots` | conditional | unsupported | members | regular files | `claude.shell-snapshots`, `codex.shell-snapshots` | unit contents | application inconsistency | no active session, identity revalidated | `claude-code-docs` (with removal scope), `codex-source` (with removal scope) |
+| `claude.shell-snapshots` | conditional | unsupported | members | regular files, names not established | `claude.shell-snapshots` | unit contents | application inconsistency | no active session, identity revalidated | `claude-code-docs` (with removal scope) |
+| `codex.shell-snapshots` | conditional | unsupported | members | regular files `<uuid>.<digits>.(sh\|ps1)`, `<uuid>.(sh\|ps1)` (basis `codex-source`, no release correspondence) | `codex.shell-snapshots` | unit contents | application inconsistency | no active session, identity revalidated | `codex-source` (with removal scope) |
 | `codex.logs-db` | conditional | unsupported | with-companions | `-wal`, `-shm`, `-journal` | `codex.logs-db` | unit contents, companion files | permanent loss, application inconsistency | application stopped, loss acknowledged, identity revalidated | `codex-source` |
 | `claude.plugins` | retain | coordinated | whole | — | `claude.plugins` | unit contents, shared configuration, application index | network download, configuration reset, application inconsistency, permanent loss | application stopped, loss acknowledged | `claude-code-docs`, `claude-code-experiment` |
 | `codex.plugins` | conditional | unsupported | whole | — | `codex.plugins` | unit contents, unbounded | network download, application inconsistency | application stopped, identity revalidated | `codex-source` |
 | `node.npm-cache` | conditional | unsupported | whole | — | `node.npm-cache` | unit contents, unbounded | network download, temporary performance degradation | application stopped, identity revalidated | `npm-docs` |
 | `ai.worktrees` | conditional | coordinated | members | linked worktrees | `claude.project-worktrees`, `codex.worktrees` | unit contents, repository metadata | uncommitted changes loss, permanent loss, application inconsistency | worktree clean, ownership established, no active session, loss acknowledged, identity revalidated | `claude-code-docs`, `codex-source`, `git-docs` |
-| `claude.debug-logs` | conditional | native | members | regular files | `claude.debug` | unit contents | permanent loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` (with removal scope) |
+| `claude.debug-logs` | conditional | unsupported | members | regular files, names not established | `claude.debug` | unit contents | permanent loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` (with removal scope) |
 | `codex.logs` | conditional | unsupported | whole | — | `codex.logs` | unit contents | permanent loss | application stopped, loss acknowledged, identity revalidated | `codex-source` |
 | `ai.session-runtime` | conditional | coordinated | unresolved | — | `claude.session-env`, `claude.running-sessions`, `codex.tmp` | unit contents, application index | application inconsistency | application stopped, no active session, identity revalidated | `claude-code-docs`, `codex-source`, `codex-experiment` |
 | `claude.paste-cache` | conditional | coordinated | unresolved | — | `claude.paste-cache` | unit contents, application index | session history loss | no active session, loss acknowledged, identity revalidated | `claude-code-docs` |

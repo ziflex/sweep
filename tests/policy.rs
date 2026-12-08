@@ -126,6 +126,12 @@ fn render(res: &ScanResult, a: &Assessment) -> String {
             Boundary::NotAMember { collection } => {
                 format!("not a member of {}", path(res, collection))
             }
+            Boundary::UnrecognizedMember { collection } => {
+                format!("unrecognized member of {}", path(res, collection))
+            }
+            Boundary::MembershipUnestablished { collection } => {
+                format!("membership unestablished in {}", path(res, collection))
+            }
             Boundary::CrossTree { anchor } => format!("cross-tree {}", path(res, anchor)),
             Boundary::ConflictingRepresentation { other } => {
                 format!("conflicting {}", path(res, other))

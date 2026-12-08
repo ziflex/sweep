@@ -25,8 +25,8 @@ use super::model::LifecycleKind::{
 };
 use super::model::Precondition::*;
 use super::model::{
-    Applicability, Correspondence, EvidenceRef, Lifecycle, Member, Policy, Release,
-    SQLITE_COMPANIONS, UnitModel, Version,
+    Applicability, Correspondence, EvidenceRef, Lifecycle, Member, Names, Policy, Release,
+    SQLITE_COMPANIONS, Token, UnitModel, Version,
 };
 use crate::classify::model::Ecosystem;
 
@@ -156,6 +156,36 @@ const WORKTREE_CONTENTS: &[&str] = &[
     "rust.examples",
     "jvm.src",
 ];
+
+// ---- Member names (docs/policy.md, *Units*). A collection's members are
+// the tool's artifacts only where research states their names.
+
+/// Claude Code's `.claude.json` backups, `backups/.claude.json.backup.<ms>`:
+/// observed in an experiment whose isolation was not established, so the
+/// format never qualifies membership.
+const CLAUDE_BACKUP_NAMES: Names = Names::Format {
+    patterns: &[&[Token::Lit(".claude.json.backup."), Token::Digits]],
+    basis: "claude-code-experiment",
+};
+
+/// Codex shell snapshots, `shell_snapshots/<thread id>.<nanoseconds>.<sh|ps1>`
+/// (and the older `<thread id>.<sh|ps1>` its cleanup still parses), as
+/// written by `core/src/shell_snapshot.rs` at the pinned revision. Thread
+/// ids are UUIDs. The revision has no release correspondence, so this
+/// never qualifies membership for an installed release.
+const CODEX_SNAPSHOT_NAMES: Names = Names::Format {
+    patterns: &[
+        &[
+            Token::Uuid,
+            Token::Lit("."),
+            Token::Digits,
+            Token::Lit("."),
+            Token::OneOf(&["sh", "ps1"]),
+        ],
+        &[Token::Uuid, Token::Lit("."), Token::OneOf(&["sh", "ps1"])],
+    ],
+    basis: "codex-source",
+};
 
 const CLEANUP_PERIOD: Lifecycle = Lifecycle::new(
     Setting,
@@ -360,7 +390,7 @@ pub(super) static POLICIES: &[Policy] = &[
          anticipate it.",
     ),
     Policy::new("ai.config-backups", &["claude.backups"], Retain)
-        .unit(UnitModel::Members(Member::RegularFile))
+        .unit(UnitModel::Members(Member::File(CLAUDE_BACKUP_NAMES)))
         .impacts(&[RecoveryCheckpointLoss])
         .requires(&[LossAcknowledged])
         .evidence(&[CLAUDE_DOCS, CLAUDE_EXP])
@@ -459,7 +489,7 @@ pub(super) static POLICIES: &[Policy] = &[
     // ---- Conditional: removal depends on additional qualification.
     Policy::new("claude.file-history", &["claude.file-history"], Conditional)
         .capability(Coordinated)
-        .unit(UnitModel::Members(Member::Directory))
+        .unit(UnitModel::Members(Member::Directory(Names::Unestablished)))
         .effects(&[UnitContents, ApplicationIndex])
         .impacts(&[RecoveryCheckpointLoss])
         .requires(&[NoActiveSession, LossAcknowledged, IdentityRevalidated])
@@ -488,33 +518,45 @@ pub(super) static POLICIES: &[Policy] = &[
          scope is not established.",
     ),
     Policy::new(
-        "ai.shell-snapshots",
-        &["claude.shell-snapshots", "codex.shell-snapshots"],
+        "claude.shell-snapshots",
+        &["claude.shell-snapshots"],
         Conditional,
     )
-    .unit(UnitModel::Members(Member::RegularFile))
+    .unit(UnitModel::Members(Member::File(Names::Unestablished)))
     .impacts(&[ApplicationInconsistency])
     .requires(&[NoActiveSession, IdentityRevalidated])
-    .evidence(&[CLAUDE_DOCS_REMOVAL, CODEX_SRC_REMOVAL])
-    .lifecycle(&[
-        Lifecycle::new(
-            AutomaticRetention,
-            "Claude Code removes a session's snapshot on clean exit; the retention sweep \
-             clears leftovers",
-            &[UnitContents],
-            "claude-code-docs",
-        ),
-        Lifecycle::new(
-            AutomaticRetention,
-            "Codex removes snapshots older than three days",
-            &[UnitContents],
-            "codex-source",
-        ),
-    ])
+    .evidence(&[CLAUDE_DOCS_REMOVAL])
+    .lifecycle(&[Lifecycle::new(
+        AutomaticRetention,
+        "Claude Code removes a session's snapshot on clean exit; the retention sweep clears \
+         leftovers",
+        &[UnitContents],
+        "claude-code-docs",
+    )])
     .explain(
-        "Snapshots of the user's shell environment, one file per session, applied to commands \
-         of a running session. Both tools remove the files themselves; a running session \
-         depends on its snapshot.",
+        "Snapshots of the user's shell environment, applied to commands of a running session. \
+         Claude Code removes them itself, but the documentation does not say what the files are \
+         named, so nothing establishes which entries of the directory are its snapshots.",
+    ),
+    Policy::new(
+        "codex.shell-snapshots",
+        &["codex.shell-snapshots"],
+        Conditional,
+    )
+    .unit(UnitModel::Members(Member::File(CODEX_SNAPSHOT_NAMES)))
+    .impacts(&[ApplicationInconsistency])
+    .requires(&[NoActiveSession, IdentityRevalidated])
+    .evidence(&[CODEX_SRC_REMOVAL])
+    .lifecycle(&[Lifecycle::new(
+        AutomaticRetention,
+        "Codex removes snapshots whose thread is gone or older than three days",
+        &[UnitContents],
+        "codex-source",
+    )])
+    .explain(
+        "Snapshots of the user's shell environment, one file per thread, applied to commands of \
+         a running thread. The source revision read names and removes them itself; no release \
+         is established to correspond to it.",
     ),
     Policy::new("codex.logs-db", &["codex.logs-db"], Conditional)
         .unit(UnitModel::WithCompanions(SQLITE_COMPANIONS))
@@ -649,15 +691,16 @@ pub(super) static POLICIES: &[Policy] = &[
          that repository.",
     ),
     Policy::new("claude.debug-logs", &["claude.debug"], Conditional)
-        .capability(Native)
-        .unit(UnitModel::Members(Member::RegularFile))
+        .unit(UnitModel::Members(Member::File(Names::Unestablished)))
         .impacts(&[PermanentInformationLoss])
         .requires(&[NoActiveSession, LossAcknowledged, IdentityRevalidated])
         .evidence(&[CLAUDE_DOCS_REMOVAL])
         .lifecycle(&[CLEANUP_PERIOD])
         .explain(
             "Diagnostic logs, one file per session, useful only for troubleshooting and \
-             written by running sessions. Claude Code's sweep removes the files itself.",
+             written by running sessions. Claude Code's sweep removes the files itself, but the \
+             documentation does not say what they are named, so nothing establishes which \
+             entries of the directory are its logs.",
         ),
     Policy::new("codex.logs", &["codex.logs"], Conditional)
         .impacts(&[PermanentInformationLoss])

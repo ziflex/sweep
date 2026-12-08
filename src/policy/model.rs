@@ -559,14 +559,98 @@ impl Lifecycle {
     }
 }
 
-/// What one independently removable member of a collection is.
+/// One token of a declarative member-name format. Matching works on the
+/// stored name bytes only (never file contents), left to right, without
+/// case folding or normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Token {
+    /// Exactly these bytes.
+    Lit(&'static str),
+    /// A hyphenated UUID in lowercase hexadecimal (8-4-4-4-12).
+    Uuid,
+    /// One or more ASCII digits (greedy).
+    Digits,
+    /// Exactly one of these literals.
+    OneOf(&'static [&'static str]),
+}
+
+/// Which entries of a collection belong to the tool's artifact family, by
+/// name. A file kind or a position in a directory is *structure*; what the
+/// tool writes there is established only by research that states the
+/// names (docs/policy.md, *Units*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Names {
+    /// The research does not state the members' names: no entry is
+    /// established to be the tool's artifact, whatever its kind.
+    Unestablished,
+    /// Names of one of these formats. `basis` is the evidence key that
+    /// states the format (a `layout` claim of the policy's own evidence);
+    /// membership is qualified only when that evidence is.
+    Format {
+        patterns: &'static [&'static [Token]],
+        basis: &'static str,
+    },
+}
+
+impl Names {
+    /// Whether `name` has one of the formats (`None`: not established).
+    pub fn matches(&self, name: &[u8]) -> Option<bool> {
+        match *self {
+            Names::Unestablished => None,
+            Names::Format { patterns, .. } => Some(patterns.iter().any(|p| match_tokens(p, name))),
+        }
+    }
+
+    /// The evidence key stating the format, if any.
+    pub fn basis(&self) -> Option<&'static str> {
+        match *self {
+            Names::Unestablished => None,
+            Names::Format { basis, .. } => Some(basis),
+        }
+    }
+}
+
+fn match_tokens(tokens: &[Token], name: &[u8]) -> bool {
+    let Some((first, rest)) = tokens.split_first() else {
+        return name.is_empty();
+    };
+    match *first {
+        Token::Lit(l) => name
+            .strip_prefix(l.as_bytes())
+            .is_some_and(|tail| match_tokens(rest, tail)),
+        Token::Uuid => name.len() >= 36 && is_uuid(&name[..36]) && match_tokens(rest, &name[36..]),
+        Token::Digits => {
+            let n = name.iter().take_while(|b| b.is_ascii_digit()).count();
+            n > 0 && match_tokens(rest, &name[n..])
+        }
+        Token::OneOf(alts) => alts.iter().any(|a| {
+            name.strip_prefix(a.as_bytes())
+                .is_some_and(|tail| match_tokens(rest, tail))
+        }),
+    }
+}
+
+fn is_uuid(b: &[u8]) -> bool {
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        })
+}
+
+/// What one independently removable member of a collection is. A member
+/// must be one *structurally* (kind, position, metadata), belong to the
+/// tool's *artifact family* (its name has a researched format, or for
+/// worktrees the typed gitfile evidence), and its membership must be
+/// *qualified* (the format's evidence is, for the release).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Member {
-    /// Each regular file directly inside the collection (a symbolic link,
-    /// a directory or anything else directly inside is *not* a member).
-    RegularFile,
-    /// Each directory directly inside the collection.
-    Directory,
+    /// A regular file directly inside the collection with a name of
+    /// `Names` (a symbolic link, a directory or anything else directly
+    /// inside is *not* a member).
+    File(Names),
+    /// A directory directly inside the collection with a name of `Names`.
+    Directory(Names),
     /// Each linked Git worktree anywhere inside the collection: a directory
     /// whose `.git` is a regular file carrying the `git.repository` label.
     /// Intermediate directories (Codex's hash buckets) are not members.
@@ -576,9 +660,17 @@ pub enum Member {
 impl Member {
     pub fn as_str(self) -> &'static str {
         match self {
-            Member::RegularFile => "regular-file",
-            Member::Directory => "directory",
+            Member::File(_) => "regular-file",
+            Member::Directory(_) => "directory",
             Member::LinkedWorktree => "linked-worktree",
+        }
+    }
+
+    /// The name format, for file and directory members.
+    pub fn names(self) -> Option<Names> {
+        match self {
+            Member::File(n) | Member::Directory(n) => Some(n),
+            Member::LinkedWorktree => None,
         }
     }
 }
@@ -809,6 +901,48 @@ mod tests {
         assert!(Effects::of(&[Effect::UnitContents, Effect::CompanionFiles]).is_local());
         assert!(!Effects::of(&[Effect::UnitContents, Effect::SharedHistory]).is_local());
         assert!(!Effects::of(&[Effect::Unbounded]).is_local());
+    }
+
+    #[test]
+    fn member_name_formats_match_bytes_exactly() {
+        const SNAP: Names = Names::Format {
+            patterns: &[
+                &[
+                    Token::Uuid,
+                    Token::Lit("."),
+                    Token::Digits,
+                    Token::Lit("."),
+                    Token::OneOf(&["sh", "ps1"]),
+                ],
+                &[Token::Uuid, Token::Lit("."), Token::OneOf(&["sh", "ps1"])],
+            ],
+            basis: "x",
+        };
+        let u = "019b0c4e-1a2b-7c3d-8e4f-0123456789ab";
+        for ok in [
+            format!("{u}.1765000000000000000.sh"),
+            format!("{u}.7.ps1"),
+            format!("{u}.sh"),
+        ] {
+            assert_eq!(SNAP.matches(ok.as_bytes()), Some(true), "{ok}");
+        }
+        for bad in [
+            format!("{u}.sh.bak"),
+            format!("{u}.tmp-17"),
+            format!("{u}..sh"),
+            format!("{u}.x.sh"),
+            format!("{}.sh", u.to_uppercase()),
+            format!("{}.sh", &u[1..]),
+            format!("{}.sh", u.replace('-', "_")),
+            "notes.sh".to_owned(),
+            ".sh".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(SNAP.matches(bad.as_bytes()), Some(false), "{bad}");
+        }
+        assert_eq!(SNAP.matches(&[0xff, b'.', b's', b'h']), Some(false));
+        assert_eq!(Names::Unestablished.matches(b"anything"), None);
+        assert_eq!(SNAP.basis(), Some("x"));
     }
 
     #[test]
