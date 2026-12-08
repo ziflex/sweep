@@ -557,6 +557,11 @@ pub struct UnclassifiedDir {
 /// is at least `min_size`, except those where a single child holds 90% or
 /// more of it (the row is that child, or deeper). Largest first, ties by
 /// path. `None` if cancelled.
+///
+/// Rows holding less than 1/4096 of all unclassified storage are never
+/// listed, whatever `min_size` is: on a machine with millions of entries a
+/// row per file would be a list nobody reads and the dominant cost of the
+/// analysis. The unclassified total is reported separately and in full.
 pub fn unclassified_locations(
     res: &ScanResult,
     cls: &Classification,
@@ -579,6 +584,12 @@ pub fn unclassified_locations(
             sub[p.index()] += v;
         }
     }
+    // Tree tops are the entries without a parent; their sums cover all.
+    let total: u64 = (0..res.len())
+        .filter(|&i| res.node(NodeId::from_index(i)).parent().is_none())
+        .map(|i| sub[i])
+        .sum();
+    let min_size = min_size.max(total / 4096);
     let mut rows = Vec::new();
     for i in 0..res.len() {
         if sub[i] == 0 || sub[i] < min_size {
@@ -600,15 +611,11 @@ pub fn unclassified_locations(
             return None;
         }
     }
-    rows.sort_by(|a, b| {
-        b.unclassified_allocated
-            .cmp(&a.unclassified_allocated)
-            .then_with(|| {
-                let (mut pa, mut pb) = (Vec::new(), Vec::new());
-                res.node(a.node).path_bytes(&mut pa);
-                res.node(b.node).path_bytes(&mut pb);
-                pa.cmp(&pb)
-            })
+    // The path is the tie-break: build it once per row, not per comparison.
+    rows.sort_by_cached_key(|r| {
+        let mut p = Vec::new();
+        res.node(r.node).path_bytes(&mut p);
+        (std::cmp::Reverse(r.unclassified_allocated), p)
     });
     Some(rows)
 }

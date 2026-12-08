@@ -255,33 +255,33 @@ fn trees(c: &mut Criterion) {
             (
                 "100k",
                 Shape {
-                    packages: 16,
+                    packages: 4,
                     files: 6,
                     depth: 3,
                     misc: 6,
-                    mono: 1_000,
+                    mono: 1000,
                     wide: 0,
                 },
             ),
             (
                 "500k",
                 Shape {
-                    packages: 60,
+                    packages: 8,
                     files: 6,
                     depth: 4,
                     misc: 7,
-                    mono: 5_000,
+                    mono: 3000,
                     wide: 0,
                 },
             ),
             (
                 "1m",
                 Shape {
-                    packages: 120,
+                    packages: 16,
                     files: 6,
                     depth: 4,
-                    misc: 8,
-                    mono: 10_000,
+                    misc: 7,
+                    mono: 10000,
                     wide: 0,
                 },
             ),
@@ -290,11 +290,11 @@ fn trees(c: &mut Criterion) {
         &[(
             "100k",
             Shape {
-                packages: 16,
+                packages: 4,
                 files: 6,
                 depth: 3,
                 misc: 6,
-                mono: 1_000,
+                mono: 1000,
                 wide: 0,
             },
         )]
@@ -508,20 +508,20 @@ fn key(a: &mut App, c: KeyCode) {
 fn explorer_paths(c: &mut Criterion) {
     let shape = if full_run() {
         Shape {
-            packages: 120,
+            packages: 16,
             files: 6,
             depth: 4,
-            misc: 8,
-            mono: 10_000,
+            misc: 7,
+            mono: 10000,
             wide: 0,
         }
     } else {
         Shape {
-            packages: 16,
+            packages: 4,
             files: 6,
             depth: 3,
             misc: 6,
-            mono: 1_000,
+            mono: 1000,
             wide: 0,
         }
     };

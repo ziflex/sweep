@@ -987,6 +987,28 @@ fn skipped_entries_are_counted_as_skipped_not_as_empty() {
 }
 
 #[test]
+fn unclassified_discovery_omits_rows_that_are_a_rounding_error() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"big/huge.bin", 100_000_000);
+    for i in 0..50 {
+        fx.file(format!("small/f{i}").as_bytes(), 4096);
+    }
+    let res = fx.build();
+    let c = run(&res);
+    let rows = unclassified_locations(&res, &c, 0, &cancel_never).unwrap();
+    // Each small file is far below 1/4096 of the unclassified bytes.
+    assert!(
+        rows.iter().all(|r| r.unclassified_allocated >= 24_000),
+        "{}",
+        rows.len()
+    );
+    assert_eq!(
+        res.node(rows[0].node).path(),
+        std::path::Path::new("/Users/u/big/huge.bin")
+    );
+}
+
+#[test]
 fn unclassified_discovery_points_at_the_dominant_directory() {
     let mut fx = Fx::new(HOME);
     fx.file(b"w/Cargo.toml", 1)
