@@ -181,7 +181,10 @@ impl ScanResult {
         //    file (hard links share their birth time). The same sorted pass
         //    records, compactly, every identity that may be shared: seen at
         //    more than one path or with a link count above one.
-        let mut ids: Vec<(AllocKey, u32, u32)> = Vec::new();
+        // Flat 24-byte tuples (a nested key tuple would pad to 32 and slow
+        // the sort); the link count is read from the node, which the first
+        // sighting touches anyway.
+        let mut ids: Vec<(u16, u64, i64, u32)> = Vec::new();
         for (pos, &n) in order.iter().enumerate() {
             let r = &mut nodes[n as usize];
             r.flags &= !F_COUNTED;
@@ -190,20 +193,23 @@ impl ScanResult {
             }
             match alloc_key(r) {
                 None => r.flags |= F_COUNTED,
-                Some(k) => ids.push((k, pos as u32, r.nlink)),
+                Some((dev, ino, bt)) => ids.push((dev, ino, bt, pos as u32)),
             }
         }
         ids.sort_unstable();
         let mut links: Vec<LinkRecord> = Vec::new();
         let mut i = 0;
         while i < ids.len() {
-            let key = ids[i].0;
-            nodes[order[ids[i].1 as usize] as usize].flags |= F_COUNTED;
-            let mut j = i;
-            let (mut lo, mut hi) = (u32::MAX, 0u32);
-            while j < ids.len() && ids[j].0 == key {
-                lo = lo.min(ids[j].2);
-                hi = hi.max(ids[j].2);
+            let (dev, ino, bt, first) = ids[i];
+            let key = (dev, ino, bt);
+            let owner = &mut nodes[order[first as usize] as usize];
+            owner.flags |= F_COUNTED;
+            let (mut lo, mut hi) = (owner.nlink, owner.nlink);
+            let mut j = i + 1;
+            while j < ids.len() && (ids[j].0, ids[j].1, ids[j].2) == key {
+                let nl = nodes[order[ids[j].3 as usize] as usize].nlink;
+                lo = lo.min(nl);
+                hi = hi.max(nl);
                 j += 1;
             }
             let paths = (j - i) as u32;
