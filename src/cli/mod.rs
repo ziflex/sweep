@@ -944,7 +944,10 @@ fn run_artifacts<P: Provider>(
     let t0 = Instant::now();
     let interrupted = || Fail::Exit(EXIT_INTERRUPTED, "interrupted during classification".into());
     let cls = classify::classify(&res, &locs, 0, &stop).ok_or_else(interrupted)?;
-    let sum = Summary::compute(&res, &cls, &stop).ok_or_else(interrupted)?;
+    let sum = Summary::compute(&res, &cls, &stop).map_err(|e| match e {
+        classify::ComputeError::Cancelled => interrupted(),
+        e => Fail::Exit(EXIT_ERROR, e.to_string()),
+    })?;
     let mut meta = d.meta();
     meta.params = report::ScanParams {
         cross_devices: t.cross_devices,
@@ -966,7 +969,8 @@ fn run_artifacts<P: Provider>(
         &opts,
         &meta,
         u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-    );
+    )
+    .map_err(|e| Fail::Exit(EXIT_ERROR, e.to_string()))?;
     d.emit(&rep, t.json, |r, w, o| {
         report::write_artifacts_text(r, w, o)
     })?;

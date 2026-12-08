@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// Scan-level facts recorded alongside the tree.
@@ -57,11 +58,58 @@ impl MemoryUsage {
     }
 }
 
+/// The identity of one scan result, established when the result is
+/// created ([`ScanBuilder::finish`]) and never derived from its contents,
+/// its size, the addresses of its arena or a caller's generation number.
+///
+/// Everything computed from a result (a classification, a summary, a policy
+/// assessor, a future cleanup plan) records the identity of the result it
+/// was computed from and is valid for exactly that result
+/// (docs/architecture.md, *Scan identity*). Two identities are equal only
+/// if they are the same token: clones share it (a result shared through an
+/// `Arc`, a cloned classification), independently created results never
+/// do, even when they describe the same filesystem with the same entries
+/// and the same node ids. Every holder keeps the token alive, so its
+/// address cannot be reused by another result while anything that could
+/// be compared with it exists. The identity is local to the process; it is
+/// not serialized.
+#[derive(Clone)]
+pub struct ScanIdentity(Arc<Stamp>);
+
+/// The token behind a [`ScanIdentity`]. It carries no data: the identity
+/// is the allocation itself (the `Arc` holds its reference counts next to
+/// it, so every token is a live, distinct allocation). No clock, counter
+/// or global state is involved.
+struct Stamp;
+
+impl ScanIdentity {
+    fn new() -> ScanIdentity {
+        ScanIdentity(Arc::new(Stamp))
+    }
+}
+
+impl PartialEq for ScanIdentity {
+    fn eq(&self, other: &ScanIdentity) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ScanIdentity {}
+
+impl std::fmt::Debug for ScanIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Opaque: the token's address is not an observable property.
+        f.write_str("ScanIdentity")
+    }
+}
+
 /// The outcome of one scan. Immutable: every method takes `&self`, so a
 /// result can be shared between threads (`Send + Sync`) and explored any
 /// number of times without touching the filesystem.
 #[derive(Debug)]
 pub struct ScanResult {
+    /// Established once, here; see [`ScanIdentity`].
+    identity: ScanIdentity,
     nodes: Vec<NodeRecord>,
     names: Vec<u8>,
     devs: Vec<u64>,
@@ -136,6 +184,7 @@ struct LinkRecord {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ScanResult>();
+    assert_send_sync::<ScanIdentity>();
 };
 
 impl ScanResult {
@@ -303,6 +352,7 @@ impl ScanResult {
         let (issue_nodes, issues): (Vec<NodeId>, Vec<Issue>) = issues.into_iter().unzip();
         info.finalize = t0.elapsed();
         ScanResult {
+            identity: ScanIdentity::new(),
             nodes,
             names,
             devs,
@@ -315,6 +365,11 @@ impl ScanResult {
             totals,
             info,
         }
+    }
+
+    /// The identity of this result ([`ScanIdentity`]).
+    pub fn identity(&self) -> &ScanIdentity {
+        &self.identity
     }
 
     /// Number of entries (all trees).

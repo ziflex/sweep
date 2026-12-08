@@ -11,8 +11,8 @@ use super::{
     is_zero, issues_of, json_string, presentation, scan_section, system_ns, tool, totals_of, units,
 };
 use crate::classify::{
-    Acc, Classification, Confidence, Evidence, Group, GroupBy, Selector, Summary, Via,
-    unclassified_locations,
+    Acc, Classification, ComputeError, Confidence, Evidence, Group, GroupBy, Selector, Summary,
+    Via, unclassified_locations,
 };
 use crate::storage::{NodeId, ScanResult};
 use serde::Serialize;
@@ -273,6 +273,8 @@ fn also_item(res: &ScanResult, e: &Evidence) -> AlsoItem {
 }
 
 /// Builds the artifacts report. `elapsed_ms` is the time spent classifying.
+/// The classification and the summary must both belong to `res`
+/// ([`ComputeError::Mismatch`] otherwise).
 pub fn build_artifacts(
     res: &ScanResult,
     cls: &Classification,
@@ -280,7 +282,10 @@ pub fn build_artifacts(
     o: &ArtifactOptions,
     m: &Meta,
     elapsed_ms: u64,
-) -> ArtifactsReport {
+) -> Result<ArtifactsReport, ComputeError> {
+    if !cls.belongs_to(res) || !sum.belongs_to(res) {
+        return Err(ComputeError::Mismatch);
+    }
     let filtered = !o.selector.is_empty();
     let groups: Vec<GroupRow> = sum
         .groups_where(o.group_by, &o.selector)
@@ -377,7 +382,7 @@ pub fn build_artifacts(
     let mut unclassified_rows = Vec::new();
     let mut unclassified_matched = 0;
     if o.unclassified
-        && let Some(rows) = unclassified_locations(res, cls, o.min_size, &|| false)
+        && let Ok(rows) = unclassified_locations(res, cls, o.min_size, &|| false)
     {
         unclassified_matched = rows.len();
         for r in rows
@@ -407,7 +412,7 @@ pub fn build_artifacts(
         matched
     };
 
-    ArtifactsReport {
+    Ok(ArtifactsReport {
         schema_version: super::SCHEMA_VERSION,
         kind: "artifacts",
         tool: tool(m),
@@ -449,7 +454,7 @@ pub fn build_artifacts(
         artifacts,
         unclassified_locations: unclassified_rows,
         issues: issues_of(res, m),
-    }
+    })
 }
 
 // ---------------------------------------------------------------- text

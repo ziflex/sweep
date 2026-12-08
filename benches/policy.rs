@@ -426,7 +426,6 @@ fn nested_worktrees(c: &mut Criterion) {
     g.finish();
 }
 
-
 /// A synthetic entry: a file (`kids: None`) or a directory.
 struct N {
     name: String,
@@ -523,10 +522,7 @@ fn rust_crate(name: &str, n: usize) -> N {
         vec![
             file("Cargo.toml"),
             dir("src", files(n)),
-            dir(
-                "target",
-                vec![file("CACHEDIR.TAG"), dir("debug", files(n))],
-            ),
+            dir("target", vec![file("CACHEDIR.TAG"), dir("debug", files(n))]),
         ],
     )
 }
@@ -608,9 +604,12 @@ fn deep_nesting(c: &mut Criterion) {
     }
     let points = [
         ("top", at(&res, "/r")),
-        ("middle", at(&res, &format!("/r/d000/d001"))),
+        ("middle", at(&res, "/r/d000/d001")),
         ("target", at(&res, &format!("{deep}/crate/target"))),
-        ("leaf", at(&res, &format!("{deep}/crate/target/debug/f0000.dat"))),
+        (
+            "leaf",
+            at(&res, &format!("{deep}/crate/target/debug/f0000.dat")),
+        ),
     ];
     prepared(c, "policy/deep_nesting", &res, &locations(), &points, 1);
 }

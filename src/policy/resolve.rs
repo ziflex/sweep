@@ -249,7 +249,7 @@ impl<'a> Assessor<'a> {
         tools: &'a ToolContext,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Assessor<'a>, AssessError> {
-        if !cls.fits(res) {
+        if !cls.belongs_to(res) {
             return Err(AssessError::Mismatch);
         }
         let directs = cls.directs();

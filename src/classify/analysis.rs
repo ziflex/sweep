@@ -3,12 +3,13 @@
 
 use super::engine::{Locations, classify};
 use super::index::Classification;
-use super::summary::{Summary, UnclassifiedDir, unclassified_locations};
+use super::summary::{ComputeError, Summary, UnclassifiedDir, unclassified_locations};
 use crate::storage::ScanResult;
 use std::time::{Duration, Instant};
 
 /// The classification of one scan result and the grouped accounting derived
-/// from it. Immutable; valid only for the result it was computed from.
+/// from it. Immutable; valid only for the result it was computed from
+/// ([`Analysis::belongs_to`]).
 #[derive(Debug)]
 pub struct Analysis {
     pub classification: Classification,
@@ -24,15 +25,16 @@ pub struct Analysis {
 
 impl Analysis {
     /// Classifies `res`, groups the accounting and prepares the lists the
-    /// explorer shows. `None` if `cancelled` fires.
+    /// explorer shows.
     pub fn compute(
         res: &ScanResult,
         locs: &Locations,
         generation: u64,
         cancelled: &dyn Fn() -> bool,
-    ) -> Option<Analysis> {
+    ) -> Result<Analysis, ComputeError> {
         let t0 = Instant::now();
-        let classification = classify(res, locs, generation, cancelled)?;
+        let classification =
+            classify(res, locs, generation, cancelled).ok_or(ComputeError::Cancelled)?;
         let summary = Summary::compute(res, &classification, cancelled)?;
         let mut roots: Vec<u32> = summary
             .artifacts()
@@ -46,12 +48,18 @@ impl Analysis {
             std::cmp::Reverse(summary.artifacts()[*i as usize].inclusive.allocated)
         });
         let unclassified = unclassified_locations(res, &classification, 0, cancelled)?;
-        Some(Analysis {
+        Ok(Analysis {
             classification,
             summary,
             roots,
             unclassified,
             elapsed: t0.elapsed(),
         })
+    }
+
+    /// Whether the classification and the summary were both computed from
+    /// exactly `res`.
+    pub fn belongs_to(&self, res: &ScanResult) -> bool {
+        self.classification.belongs_to(res) && self.summary.belongs_to(res)
     }
 }

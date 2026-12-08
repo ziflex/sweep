@@ -32,8 +32,19 @@
 
 use super::index::{Classification, Direct, Evidence, Label, Via};
 use super::model::{Confidence, Ecosystem, Kind, Layer, Provenance, RuleId, Scope};
-use crate::storage::{NodeId, ScanResult, Stats};
+use crate::storage::{NodeId, ScanIdentity, ScanResult, Stats};
 use std::collections::HashMap;
+
+/// Why a computation over a classified scan produced nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ComputeError {
+    #[error("cancelled")]
+    Cancelled,
+    /// The classification (or summary) was built from another scan result
+    /// (docs/architecture.md, *Scan identity*).
+    #[error("the classification belongs to another scan result")]
+    Mismatch,
+}
 
 /// Entries visited between cancellation checks.
 const CHECK_EVERY: u32 = 4096;
@@ -276,9 +287,11 @@ impl ArtifactRoot {
     }
 }
 
-/// Grouped accounting of one classified scan.
+/// Grouped accounting of one classified scan, bound to that scan result.
 #[derive(Debug, Clone)]
 pub struct Summary {
+    /// The result it was computed from ([`Summary::belongs_to`]).
+    scan: ScanIdentity,
     excl: HashMap<(u16, Confidence), Acc>,
     unclassified: Acc,
     artifacts: Vec<ArtifactRoot>,
@@ -346,13 +359,17 @@ pub(crate) struct ArtSlot {
 /// Preorder walk over every tree that resolves each entry's primary label
 /// exactly like [`Classification::effective`] (a test checks the equality
 /// on every entry of a fixture). Policy-skipped entries are visited but
-/// not entered. Returns the direct-label slots, or `None` if cancelled.
+/// not entered. Returns the direct-label slots; refuses a classification
+/// of another result and stops when cancelled.
 pub(crate) fn walk(
     res: &ScanResult,
     cls: &Classification,
     cancelled: &dyn Fn() -> bool,
     mut f: impl FnMut(&Visit, &[ArtSlot]) -> bool,
-) -> Option<Vec<ArtSlot>> {
+) -> Result<Vec<ArtSlot>, ComputeError> {
+    if !cls.belongs_to(res) {
+        return Err(ComputeError::Mismatch);
+    }
     let mut arts: Vec<ArtSlot> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
     for t in res.trees().iter().rev() {
@@ -433,7 +450,7 @@ pub(crate) fn walk(
         let (loc, proj, enter) = process(fr, &mut arts, &mut f);
         tick = tick.wrapping_add(1);
         if tick.is_multiple_of(CHECK_EVERY) && cancelled() {
-            return None;
+            return Err(ComputeError::Cancelled);
         }
         if !enter {
             continue;
@@ -472,10 +489,10 @@ pub(crate) fn walk(
         }
         stack.extend(pending.into_iter().rev());
         if tick.is_multiple_of(CHECK_EVERY) && cancelled() {
-            return None;
+            return Err(ComputeError::Cancelled);
         }
     }
-    Some(arts)
+    Ok(arts)
 }
 
 /// Per-artifact accumulation while walking.
@@ -508,12 +525,13 @@ fn node_acc(n: crate::storage::Node<'_>) -> Acc {
 }
 
 impl Summary {
-    /// Walks the classified scan once. `None` if cancelled.
+    /// Walks the classified scan once. Refuses a classification of another
+    /// result ([`ComputeError::Mismatch`]).
     pub fn compute(
         res: &ScanResult,
         cls: &Classification,
         cancelled: &dyn Fn() -> bool,
-    ) -> Option<Summary> {
+    ) -> Result<Summary, ComputeError> {
         let mut excl: HashMap<(u16, Confidence), Acc> = HashMap::new();
         let mut unclassified = Acc::default();
         let mut acc: Vec<ArtAcc> = Vec::new();
@@ -591,7 +609,8 @@ impl Summary {
                 }
             })
             .collect();
-        Some(Summary {
+        Ok(Summary {
+            scan: res.identity().clone(),
             excl,
             unclassified,
             artifacts,
@@ -600,6 +619,11 @@ impl Summary {
             totals: *res.totals(),
             incomplete: !res.totals().complete() || res.info().interrupted,
         })
+    }
+
+    /// Whether this summary was computed from exactly `res`.
+    pub fn belongs_to(&self, res: &ScanResult) -> bool {
+        self.scan == *res.identity()
     }
 
     /// Storage no label describes (never forced into a category).
@@ -775,7 +799,7 @@ pub struct UnclassifiedDir {
 /// Where the unclassified storage sits: entries whose unclassified subtree
 /// is at least `min_size`, except those where a single child holds 90% or
 /// more of it (the row is that child, or deeper). Largest first, ties by
-/// path. `None` if cancelled.
+/// path. Refuses a classification of another result.
 ///
 /// Rows holding less than 1/4096 of all unclassified storage are never
 /// listed, whatever `min_size` is: on a machine with millions of entries a
@@ -786,7 +810,7 @@ pub fn unclassified_locations(
     cls: &Classification,
     min_size: u64,
     cancelled: &dyn Fn() -> bool,
-) -> Option<Vec<UnclassifiedDir>> {
+) -> Result<Vec<UnclassifiedDir>, ComputeError> {
     let mut sub: Vec<u64> = vec![0; res.len()];
     walk(res, cls, cancelled, |v, _| {
         let n = res.node(v.node);
@@ -827,7 +851,7 @@ pub fn unclassified_locations(
             });
         }
         if i % CHECK_EVERY as usize == 0 && cancelled() {
-            return None;
+            return Err(ComputeError::Cancelled);
         }
     }
     // The path is the tie-break: build it once per row, not per comparison.
@@ -836,5 +860,5 @@ pub fn unclassified_locations(
         res.node(r.node).path_bytes(&mut p);
         (std::cmp::Reverse(r.unclassified_allocated), p)
     });
-    Some(rows)
+    Ok(rows)
 }

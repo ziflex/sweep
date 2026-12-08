@@ -735,7 +735,7 @@ fn effective_agrees_with_the_summary_walk_on_every_entry() {
         );
         true
     });
-    assert!(slots.is_some());
+    assert!(slots.is_ok());
     assert_eq!(seen, res.len());
 }
 
@@ -749,10 +749,87 @@ fn index_is_sparse_and_sorted() {
     let res = fx.build();
     let c = run(&res);
     assert!(c.direct_len() <= 3, "only labelled entries are stored");
-    assert!(c.fits(&res));
+    assert!(c.belongs_to(&res));
     assert_eq!(c.generation(), 1);
     assert!(c.directs().windows(2).all(|w| w[0].node < w[1].node));
     assert!(c.memory_usage().total() <= 16 * 4 + 64);
+}
+
+/// A classification, a summary and an analysis belong to exactly the scan
+/// result they were computed from (docs/architecture.md, *Scan identity*):
+/// not to another result with the same number of entries, the same root
+/// paths, the same caller generation or the same contents built in another
+/// order (Task 4a, A5).
+#[test]
+fn derived_data_is_bound_to_one_scan_result() {
+    let build = |extra: bool| {
+        let mut fx = Fx::new(HOME);
+        fx.file(b"p/Cargo.toml", 1)
+            .file(b"p/target/CACHEDIR.TAG", 1)
+            .file(b"p/target/x", if extra { 2 } else { 1 });
+        fx
+    };
+    let a = build(false).build();
+    // Same paths and count, a different observation (another size).
+    let b = build(true).build();
+    // Same everything, built again: still another result.
+    let a2 = build(false).build();
+    // Same contents, other node assignment.
+    let a3 = build(false).build_depth_first();
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), a2.len());
+    let ca = classify(&a, &locations(), 7, &cancel_never).unwrap();
+    for other in [&b, &a2, &a3] {
+        assert!(!ca.belongs_to(other));
+        // A classification of the other result with the same (reused)
+        // generation number is still not this result's.
+        let co = classify(other, &locations(), 7, &cancel_never).unwrap();
+        assert_eq!(co.generation(), ca.generation());
+        assert!(!co.belongs_to(&a));
+        assert_eq!(
+            Summary::compute(&a, &co, &cancel_never).err(),
+            Some(ComputeError::Mismatch)
+        );
+        assert_eq!(
+            unclassified_locations(&a, &co, 0, &cancel_never).err(),
+            Some(ComputeError::Mismatch)
+        );
+        let sum_o = Summary::compute(other, &co, &cancel_never).unwrap();
+        assert!(!sum_o.belongs_to(&a));
+    }
+    // Negative control: the result's own derived data.
+    assert!(ca.belongs_to(&a));
+    let sa = Summary::compute(&a, &ca, &cancel_never).unwrap();
+    assert!(sa.belongs_to(&a));
+    let an = Analysis::compute(&a, &locations(), 7, &cancel_never).unwrap();
+    assert!(an.belongs_to(&a));
+    assert!(!an.belongs_to(&a2));
+}
+
+/// Valid sharing keeps the binding: a result shared through an `Arc`, a
+/// cloned classification or summary, and the result after `with_timing`
+/// (Task 4a, A6).
+#[test]
+fn shared_and_cloned_representations_keep_their_binding() {
+    use std::sync::Arc;
+    let mut fx = Fx::new(HOME);
+    fx.file(b"p/Cargo.toml", 1).file(b"p/target/x", 1);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let (c2, s2) = (c.clone(), s.clone());
+    let id = res.identity().clone();
+    let res = res.with_timing(std::time::SystemTime::UNIX_EPOCH, std::time::Duration::ZERO);
+    assert_eq!(res.identity(), &id);
+    let shared = Arc::new(res);
+    let other_handle = Arc::clone(&shared);
+    for r in [&*shared, &*other_handle] {
+        assert!(c.belongs_to(r) && c2.belongs_to(r));
+        assert!(s.belongs_to(r) && s2.belongs_to(r));
+    }
+    assert_eq!(c2.scan(), shared.identity());
+    // The identity says nothing observable about the result.
+    assert_eq!(format!("{:?}", shared.identity()), "ScanIdentity");
 }
 
 #[test]
@@ -800,8 +877,14 @@ fn cancellation_returns_nothing() {
     let res = fx.build();
     assert!(classify(&res, &locations(), 1, &|| true).is_none());
     let c = classify(&res, &locations(), 1, &|| false).unwrap();
-    assert!(Summary::compute(&res, &c, &|| true).is_none());
-    assert!(unclassified_locations(&res, &c, 0, &|| true).is_none());
+    assert_eq!(
+        Summary::compute(&res, &c, &|| true).err(),
+        Some(ComputeError::Cancelled)
+    );
+    assert_eq!(
+        unclassified_locations(&res, &c, 0, &|| true).err(),
+        Some(ComputeError::Cancelled)
+    );
 }
 
 #[test]
@@ -1193,7 +1276,10 @@ fn analysis_orders_roots_by_size_then_path_and_is_cancellable() {
     let b = Analysis::compute(&res, &locations(), 3, &cancel_never).unwrap();
     assert_eq!(a.roots, b.roots);
     assert_eq!(a.unclassified, b.unclassified);
-    assert!(Analysis::compute(&res, &locations(), 3, &|| true).is_none());
+    assert_eq!(
+        Analysis::compute(&res, &locations(), 3, &|| true).err(),
+        Some(ComputeError::Cancelled)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -2663,9 +2749,8 @@ fn confidence_contributions_of_inferred_ambiguous_and_nested_roots() {
         cs.iter()
             .all(|x| s.artifacts()[x.root as usize].rule.rule().ecosystem == Ecosystem::Rust)
     );
-    assert_contributions_reconcile(
-        &Summary::compute(&busy_fixture(), &run(&busy_fixture()), &cancel_never).unwrap(),
-    );
+    let busy = busy_fixture();
+    assert_contributions_reconcile(&Summary::compute(&busy, &run(&busy), &cancel_never).unwrap());
 }
 
 // ---------------------------------------------------------------------
