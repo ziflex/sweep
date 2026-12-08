@@ -1,0 +1,304 @@
+//! In-memory scan-result fixtures shared by the classification and policy
+//! tests. Built with `ScanBuilder`: no filesystem access, no processes.
+
+#![allow(dead_code)]
+
+use super::*;
+use crate::platform::{Kind as FsKind, Meta};
+use crate::storage::{ChildSpec, NodeId, ScanBuilder, ScanInfo, ScanResult, State};
+use std::collections::BTreeMap;
+
+pub(crate) const HOME: &[u8] = b"/Users/u";
+
+#[derive(Default)]
+pub(crate) struct Tn {
+    pub(crate) kind: Option<FsKind>,
+    pub(crate) alloc: u64,
+    pub(crate) ino: Option<u64>,
+    pub(crate) state: Option<State>,
+    /// The entry's metadata could not be read (`lstat` failed): only the
+    /// kind reported by the directory listing is known.
+    pub(crate) nometa: bool,
+    pub(crate) kids: BTreeMap<Vec<u8>, Tn>,
+}
+
+/// Fixture builder: paths relative to the single tree root.
+pub(crate) struct Fx {
+    pub(crate) root: Vec<u8>,
+    pub(crate) top: Tn,
+    next_ino: u64,
+}
+
+impl Fx {
+    pub(crate) fn new(root: &[u8]) -> Fx {
+        Fx {
+            root: root.to_vec(),
+            top: Tn {
+                kind: Some(FsKind::Dir),
+                ..Tn::default()
+            },
+            next_ino: 10,
+        }
+    }
+
+    pub(crate) fn at(&mut self, rel: &[u8]) -> &mut Tn {
+        let mut cur = &mut self.top;
+        for c in rel.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
+            cur = cur.kids.entry(c.to_vec()).or_insert_with(|| Tn {
+                kind: Some(FsKind::Dir),
+                alloc: 64,
+                ..Tn::default()
+            });
+        }
+        cur
+    }
+
+    pub(crate) fn ino(&mut self) -> u64 {
+        self.next_ino += 1;
+        self.next_ino
+    }
+
+    pub(crate) fn dir(&mut self, rel: &[u8]) -> &mut Self {
+        self.at(rel);
+        self
+    }
+
+    pub(crate) fn file(&mut self, rel: &[u8], alloc: u64) -> &mut Self {
+        let ino = self.ino();
+        let n = self.at(rel);
+        n.kind = Some(FsKind::File);
+        n.alloc = alloc;
+        n.ino = Some(ino);
+        self
+    }
+
+    /// Several names of one allocation identity.
+    pub(crate) fn link(&mut self, rel: &[u8], ino: u64, alloc: u64) -> &mut Self {
+        let n = self.at(rel);
+        n.kind = Some(FsKind::File);
+        n.alloc = alloc;
+        n.ino = Some(ino);
+        self
+    }
+
+    pub(crate) fn symlink(&mut self, rel: &[u8]) -> &mut Self {
+        let ino = self.ino();
+        let n = self.at(rel);
+        n.kind = Some(FsKind::Symlink);
+        n.alloc = 0;
+        n.ino = Some(ino);
+        self
+    }
+
+    pub(crate) fn state(&mut self, rel: &[u8], s: State) -> &mut Self {
+        self.at(rel).state = Some(s);
+        self
+    }
+
+    /// A file whose metadata could not be read (unreadable, kind from the
+    /// listing only).
+    pub(crate) fn nometa(&mut self, rel: &[u8], kind: FsKind) -> &mut Self {
+        let n = self.at(rel);
+        n.kind = Some(kind);
+        n.alloc = 0;
+        n.nometa = true;
+        n.state = Some(State::Unreadable);
+        self
+    }
+
+    pub(crate) fn build(&mut self) -> ScanResult {
+        build_trees(&mut [self], Vec::new())
+    }
+
+    /// Like [`Fx::build`], but children are added depth-first (a directory's
+    /// subtree before its next sibling's children), so node ids differ from
+    /// the breadth-first layout while names, kinds and paths are the same.
+    pub(crate) fn build_depth_first(&mut self) -> ScanResult {
+        let mut b = ScanBuilder::new();
+        let mut ino = 1_000_000;
+        let meta = |t: &Tn, ino: &mut u64| {
+            *ino += 1;
+            Meta {
+                kind: t.kind.unwrap_or(FsKind::Dir),
+                dev: 1,
+                ino: t.ino.unwrap_or(*ino),
+                nlink: if t.ino.is_some() { 2 } else { 1 },
+                size: t.alloc,
+                allocated: t.alloc,
+                btime: 7,
+                ..Meta::default()
+            }
+        };
+        fn rec(
+            b: &mut ScanBuilder,
+            id: NodeId,
+            t: &Tn,
+            ino: &mut u64,
+            meta: &dyn Fn(&Tn, &mut u64) -> Meta,
+        ) {
+            if t.kids.is_empty() {
+                return;
+            }
+            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, ino)).collect();
+            let first = b
+                .add_children(
+                    id,
+                    t.kids.iter().zip(&metas).map(|((n, k), m)| ChildSpec {
+                        name: n,
+                        meta: (!k.nometa).then_some(m),
+                        kind: m.kind,
+                        state: k.state.unwrap_or(State::Scanned),
+                    }),
+                )
+                .unwrap();
+            for (j, k) in t.kids.values().enumerate().rev() {
+                rec(b, NodeId::from_index(first.index() + j), k, ino, meta);
+            }
+        }
+        let root = b
+            .add_tree(
+                &self.root,
+                &meta(&self.top, &mut ino),
+                self.top.state.unwrap_or(State::Scanned),
+            )
+            .unwrap();
+        rec(&mut b, root, &self.top, &mut ino, &meta);
+        b.finish(Vec::new(), ScanInfo::default())
+    }
+
+    /// Adds this tree to `b`; inode numbers continue from `ino`.
+    pub(crate) fn add_to(&self, b: &mut ScanBuilder, ino: &mut u64) -> NodeId {
+        let meta = |t: &Tn, ino: &mut u64| {
+            *ino += 1;
+            Meta {
+                kind: t.kind.unwrap_or(FsKind::Dir),
+                dev: 1,
+                ino: t.ino.unwrap_or(*ino),
+                nlink: if t.ino.is_some() { 2 } else { 1 },
+                size: t.alloc,
+                allocated: t.alloc,
+                btime: 7,
+                ..Meta::default()
+            }
+        };
+        let root = b
+            .add_tree(
+                &self.root,
+                &meta(&self.top, ino),
+                self.top.state.unwrap_or(State::Scanned),
+            )
+            .unwrap();
+        let mut queue: Vec<(NodeId, &Tn)> = vec![(root, &self.top)];
+        let mut i = 0;
+        while i < queue.len() {
+            let (id, t) = queue[i];
+            i += 1;
+            if t.kids.is_empty() {
+                continue;
+            }
+            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, ino)).collect();
+            let first = b
+                .add_children(
+                    id,
+                    t.kids.iter().zip(&metas).map(|((n, k), m)| ChildSpec {
+                        name: n,
+                        meta: (!k.nometa).then_some(m),
+                        kind: m.kind,
+                        state: k.state.unwrap_or(State::Scanned),
+                    }),
+                )
+                .unwrap();
+            for (j, k) in t.kids.values().enumerate() {
+                queue.push((NodeId::from_index(first.index() + j), k));
+            }
+        }
+        root
+    }
+}
+
+/// Builds several trees (in the given order) into one result, with the
+/// given requested-root records.
+pub(crate) fn build_trees(
+    fxs: &mut [&mut Fx],
+    roots: Vec<crate::storage::RootRecord>,
+) -> ScanResult {
+    let mut b = ScanBuilder::new();
+    for (i, fx) in fxs.iter().enumerate() {
+        let mut ino = 1_000_000 + 100_000 * i as u64;
+        fx.add_to(&mut b, &mut ino);
+    }
+    b.finish(roots, ScanInfo::default())
+}
+
+/// [`build_trees`] with requested roots `(resolved path, status, entry
+/// path)`: the scanner matched each root to the entry at `entry path` (by
+/// identity), which may be spelled differently (an alias).
+pub(crate) fn build_with_roots(
+    fxs: &mut [&mut Fx],
+    roots: &[(&str, crate::storage::RootStatus, &str)],
+) -> ScanResult {
+    // Node ids depend only on the build order, so a first build tells where
+    // the entries are.
+    let probe = build_trees(fxs, Vec::new());
+    let recs = roots
+        .iter()
+        .map(|(p, st, at)| crate::storage::RootRecord {
+            requested: std::path::PathBuf::from(p),
+            path: Some(std::path::PathBuf::from(p)),
+            status: *st,
+            node: find_node(&probe, at.as_bytes()),
+            issue: None,
+        })
+        .collect();
+    build_trees(fxs, recs)
+}
+
+pub(crate) fn locations() -> Locations {
+    let p = |s: &str| format!("/Users/u/{s}").into_bytes();
+    Locations {
+        home: HOME.to_vec(),
+        targets: vec![
+            ("ai.claude.home", p(".claude")),
+            ("ai.codex.home", p(".codex")),
+            ("rust.cargo", p(".cargo")),
+            ("rust.rustup", p(".rustup")),
+            ("pkg.npm", p(".npm")),
+            ("macos.caches.user", p("Library/Caches")),
+            (
+                "apple.xcode.derived-data",
+                p("Library/Developer/Xcode/DerivedData"),
+            ),
+        ],
+    }
+}
+
+pub(crate) fn run(res: &ScanResult) -> Classification {
+    classify(res, &locations(), 1, &|| false).unwrap()
+}
+
+pub(crate) fn node(res: &ScanResult, path: &str) -> NodeId {
+    find_node(res, path.as_bytes()).unwrap_or_else(|| panic!("no such entry: {path}"))
+}
+
+/// `(rule id, confidence, direct)` of the primary label.
+pub(crate) fn primary(
+    res: &ScanResult,
+    c: &Classification,
+    path: &str,
+) -> Option<(&'static str, Confidence, bool)> {
+    c.primary(res, node(res, path))
+        .map(|e| (e.rule().id, e.confidence, e.is_direct()))
+}
+
+pub(crate) fn ids(res: &ScanResult, c: &Classification, path: &str) -> Vec<&'static str> {
+    let e = c.effective(res, node(res, path));
+    e.primary
+        .iter()
+        .chain(e.also.iter())
+        .map(|e| e.rule().id)
+        .collect()
+}
+
+pub(crate) fn cancel_never() -> bool {
+    false
+}

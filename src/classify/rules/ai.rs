@@ -2,7 +2,8 @@
 //!
 //! Only names, never contents. Evidence levels (docs/classification.md):
 //! `claude-code-docs` and `codex-source` were checked against the primary
-//! source while writing the rules; `electron-convention` and
+//! source (the documentation, and the pinned revision of the Codex source
+//! in docs/research/sources.md); `electron-convention` and
 //! `codex-unverified` were not and are therefore `Inferred` at best.
 
 use super::{HOME, target, under};
@@ -257,6 +258,41 @@ pub(super) static RULES: &[Rule] = &[
         ".claude.json",
         CC
     ),
+    // With CLAUDE_CONFIG_DIR set, `.claude.json` lives inside the
+    // configuration directory (documented; reproduced experimentally).
+    under!(
+        "claude.config-dir-global-config",
+        "Claude Code global configuration and state (in the configuration directory)",
+        Claude,
+        Config,
+        Entry,
+        Recognized,
+        "ai.claude.home",
+        ".claude.json",
+        CC
+    ),
+    under!(
+        "claude.auto-memory",
+        "Claude Code auto memory",
+        Claude,
+        Memory,
+        Subtree,
+        Recognized,
+        "ai.claude.home",
+        "projects/*/memory",
+        CC
+    ),
+    under!(
+        "claude.running-sessions",
+        "Claude Code running-session records",
+        Claude,
+        Temp,
+        Subtree,
+        Recognized,
+        "ai.claude.home",
+        "sessions",
+        CC
+    ),
     // ---- Claude Desktop: ~/Library/Application Support/Claude
     target!(
         "claude-desktop.home",
@@ -394,10 +430,10 @@ pub(super) static RULES: &[Rule] = &[
         Codex,
         Config,
         Entry,
-        Inferred,
+        Recognized,
         "ai.codex.home",
         "config.toml",
-        CXU
+        CXS
     ),
     under!(
         "codex.auth",
@@ -405,10 +441,10 @@ pub(super) static RULES: &[Rule] = &[
         Codex,
         Credentials,
         Entry,
-        Inferred,
+        Recognized,
         "ai.codex.home",
         "auth.json",
-        CXU
+        CXS
     ),
     under!(
         "codex.sessions",
@@ -416,10 +452,10 @@ pub(super) static RULES: &[Rule] = &[
         Codex,
         Session,
         Subtree,
-        Inferred,
+        Recognized,
         "ai.codex.home",
         "sessions",
-        CXU
+        CXS
     ),
     under!(
         "codex.archived-sessions",
@@ -427,10 +463,10 @@ pub(super) static RULES: &[Rule] = &[
         Codex,
         Session,
         Subtree,
-        Inferred,
+        Recognized,
         "ai.codex.home",
         "archived_sessions",
-        CXU
+        CXS
     ),
     under!(
         "codex.logs",
@@ -438,10 +474,10 @@ pub(super) static RULES: &[Rule] = &[
         Codex,
         Log,
         Subtree,
-        Inferred,
+        Recognized,
         "ai.codex.home",
         "log",
-        CXU
+        CXS
     ),
     under!(
         "codex.memories",
@@ -449,10 +485,10 @@ pub(super) static RULES: &[Rule] = &[
         Codex,
         Memory,
         Subtree,
-        Inferred,
+        Recognized,
         "ai.codex.home",
         "memories",
-        CXU
+        CXS
     ),
     under!(
         "codex.skills",
@@ -460,10 +496,10 @@ pub(super) static RULES: &[Rule] = &[
         Codex,
         Plugin,
         Subtree,
-        Inferred,
+        Recognized,
         "ai.codex.home",
         "skills",
-        CXU
+        CXS
     ),
     under!(
         "codex.prompts",
@@ -482,10 +518,109 @@ pub(super) static RULES: &[Rule] = &[
         Codex,
         Workspace,
         Subtree,
-        Inferred,
+        Recognized,
         "ai.codex.home",
         "worktrees",
-        CXU
+        CXS
+    ),
+    under!(
+        "codex.system-skills",
+        "Codex bundled system skills",
+        Codex,
+        Plugin,
+        Subtree,
+        Recognized,
+        "ai.codex.home",
+        "skills/.system",
+        CXS
+    ),
+    under!(
+        "codex.shell-snapshots",
+        "Codex shell snapshots",
+        Codex,
+        Temp,
+        Subtree,
+        Recognized,
+        "ai.codex.home",
+        "shell_snapshots",
+        CXS
+    ),
+    under!(
+        "codex.tmp",
+        "Codex per-process helper files",
+        Codex,
+        Temp,
+        Subtree,
+        Recognized,
+        "ai.codex.home",
+        "tmp",
+        CXS
+    ),
+    under!(
+        "codex.cache",
+        "Codex connector and plugin catalog cache",
+        Codex,
+        Cache,
+        Subtree,
+        Recognized,
+        "ai.codex.home",
+        "cache",
+        CXS
+    ),
+    under!(
+        "codex.models-cache",
+        "Codex model catalog cache",
+        Codex,
+        Cache,
+        Entry,
+        Recognized,
+        "ai.codex.home",
+        "models_cache.json",
+        CXS
+    ),
+    under!(
+        "codex.plugins",
+        "Codex installed plugins",
+        Codex,
+        Plugin,
+        Subtree,
+        Recognized,
+        "ai.codex.home",
+        "plugins",
+        CXS
+    ),
+    under!(
+        "codex.state-db",
+        "Codex state database",
+        Codex,
+        State,
+        Entry,
+        Recognized,
+        "ai.codex.home",
+        "state_5.sqlite",
+        CXS
+    ),
+    under!(
+        "codex.logs-db",
+        "Codex log database",
+        Codex,
+        Log,
+        Entry,
+        Recognized,
+        "ai.codex.home",
+        "logs_2.sqlite",
+        CXS
+    ),
+    under!(
+        "codex.instructions",
+        "Codex user instructions",
+        Codex,
+        Memory,
+        Entry,
+        Recognized,
+        "ai.codex.home",
+        "AGENTS.md",
+        CXS
     ),
     target!(
         "codex.app-support",

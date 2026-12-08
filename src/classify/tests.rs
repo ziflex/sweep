@@ -4,247 +4,11 @@
 //! process execution): the engine's contract is that it reads only the
 //! immutable result.
 
+use super::fixture::*;
 use super::*;
-use crate::platform::{Kind as FsKind, Meta};
-use crate::storage::{ChildSpec, NodeId, RootStatus, ScanBuilder, ScanInfo, ScanResult, State};
+use crate::platform::Kind as FsKind;
+use crate::storage::{NodeId, RootStatus, ScanResult, State};
 use Confidence::{Ambiguous, Inferred, Recognized};
-use std::collections::BTreeMap;
-
-const HOME: &[u8] = b"/Users/u";
-
-#[derive(Default)]
-struct Tn {
-    kind: Option<FsKind>,
-    alloc: u64,
-    ino: Option<u64>,
-    state: Option<State>,
-    /// The entry's metadata could not be read (`lstat` failed): only the
-    /// kind reported by the directory listing is known.
-    nometa: bool,
-    kids: BTreeMap<Vec<u8>, Tn>,
-}
-
-/// Fixture builder: paths relative to the single tree root.
-struct Fx {
-    root: Vec<u8>,
-    top: Tn,
-    next_ino: u64,
-}
-
-impl Fx {
-    fn new(root: &[u8]) -> Fx {
-        Fx {
-            root: root.to_vec(),
-            top: Tn {
-                kind: Some(FsKind::Dir),
-                ..Tn::default()
-            },
-            next_ino: 10,
-        }
-    }
-
-    fn at(&mut self, rel: &[u8]) -> &mut Tn {
-        let mut cur = &mut self.top;
-        for c in rel.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
-            cur = cur.kids.entry(c.to_vec()).or_insert_with(|| Tn {
-                kind: Some(FsKind::Dir),
-                alloc: 64,
-                ..Tn::default()
-            });
-        }
-        cur
-    }
-
-    fn ino(&mut self) -> u64 {
-        self.next_ino += 1;
-        self.next_ino
-    }
-
-    fn dir(&mut self, rel: &[u8]) -> &mut Self {
-        self.at(rel);
-        self
-    }
-
-    fn file(&mut self, rel: &[u8], alloc: u64) -> &mut Self {
-        let ino = self.ino();
-        let n = self.at(rel);
-        n.kind = Some(FsKind::File);
-        n.alloc = alloc;
-        n.ino = Some(ino);
-        self
-    }
-
-    /// Several names of one allocation identity.
-    fn link(&mut self, rel: &[u8], ino: u64, alloc: u64) -> &mut Self {
-        let n = self.at(rel);
-        n.kind = Some(FsKind::File);
-        n.alloc = alloc;
-        n.ino = Some(ino);
-        self
-    }
-
-    fn symlink(&mut self, rel: &[u8]) -> &mut Self {
-        let ino = self.ino();
-        let n = self.at(rel);
-        n.kind = Some(FsKind::Symlink);
-        n.alloc = 0;
-        n.ino = Some(ino);
-        self
-    }
-
-    fn state(&mut self, rel: &[u8], s: State) -> &mut Self {
-        self.at(rel).state = Some(s);
-        self
-    }
-
-    /// A file whose metadata could not be read (unreadable, kind from the
-    /// listing only).
-    fn nometa(&mut self, rel: &[u8], kind: FsKind) -> &mut Self {
-        let n = self.at(rel);
-        n.kind = Some(kind);
-        n.alloc = 0;
-        n.nometa = true;
-        n.state = Some(State::Unreadable);
-        self
-    }
-
-    fn build(&mut self) -> ScanResult {
-        build_trees(&mut [self], Vec::new())
-    }
-
-    /// Adds this tree to `b`; inode numbers continue from `ino`.
-    fn add_to(&self, b: &mut ScanBuilder, ino: &mut u64) -> NodeId {
-        let meta = |t: &Tn, ino: &mut u64| {
-            *ino += 1;
-            Meta {
-                kind: t.kind.unwrap_or(FsKind::Dir),
-                dev: 1,
-                ino: t.ino.unwrap_or(*ino),
-                nlink: if t.ino.is_some() { 2 } else { 1 },
-                size: t.alloc,
-                allocated: t.alloc,
-                btime: 7,
-                ..Meta::default()
-            }
-        };
-        let root = b
-            .add_tree(
-                &self.root,
-                &meta(&self.top, ino),
-                self.top.state.unwrap_or(State::Scanned),
-            )
-            .unwrap();
-        let mut queue: Vec<(NodeId, &Tn)> = vec![(root, &self.top)];
-        let mut i = 0;
-        while i < queue.len() {
-            let (id, t) = queue[i];
-            i += 1;
-            if t.kids.is_empty() {
-                continue;
-            }
-            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, ino)).collect();
-            let first = b
-                .add_children(
-                    id,
-                    t.kids.iter().zip(&metas).map(|((n, k), m)| ChildSpec {
-                        name: n,
-                        meta: (!k.nometa).then_some(m),
-                        kind: m.kind,
-                        state: k.state.unwrap_or(State::Scanned),
-                    }),
-                )
-                .unwrap();
-            for (j, k) in t.kids.values().enumerate() {
-                queue.push((NodeId::from_index(first.index() + j), k));
-            }
-        }
-        root
-    }
-}
-
-/// Builds several trees (in the given order) into one result, with the
-/// given requested-root records.
-fn build_trees(fxs: &mut [&mut Fx], roots: Vec<crate::storage::RootRecord>) -> ScanResult {
-    let mut b = ScanBuilder::new();
-    for (i, fx) in fxs.iter().enumerate() {
-        let mut ino = 1_000_000 + 100_000 * i as u64;
-        fx.add_to(&mut b, &mut ino);
-    }
-    b.finish(roots, ScanInfo::default())
-}
-
-/// [`build_trees`] with requested roots `(resolved path, status, entry
-/// path)`: the scanner matched each root to the entry at `entry path` (by
-/// identity), which may be spelled differently (an alias).
-fn build_with_roots(
-    fxs: &mut [&mut Fx],
-    roots: &[(&str, crate::storage::RootStatus, &str)],
-) -> ScanResult {
-    // Node ids depend only on the build order, so a first build tells where
-    // the entries are.
-    let probe = build_trees(fxs, Vec::new());
-    let recs = roots
-        .iter()
-        .map(|(p, st, at)| crate::storage::RootRecord {
-            requested: std::path::PathBuf::from(p),
-            path: Some(std::path::PathBuf::from(p)),
-            status: *st,
-            node: find_node(&probe, at.as_bytes()),
-            issue: None,
-        })
-        .collect();
-    build_trees(fxs, recs)
-}
-
-fn locations() -> Locations {
-    let p = |s: &str| format!("/Users/u/{s}").into_bytes();
-    Locations {
-        home: HOME.to_vec(),
-        targets: vec![
-            ("ai.claude.home", p(".claude")),
-            ("ai.codex.home", p(".codex")),
-            ("rust.cargo", p(".cargo")),
-            ("rust.rustup", p(".rustup")),
-            ("pkg.npm", p(".npm")),
-            ("macos.caches.user", p("Library/Caches")),
-            (
-                "apple.xcode.derived-data",
-                p("Library/Developer/Xcode/DerivedData"),
-            ),
-        ],
-    }
-}
-
-fn run(res: &ScanResult) -> Classification {
-    classify(res, &locations(), 1, &|| false).unwrap()
-}
-
-fn node(res: &ScanResult, path: &str) -> NodeId {
-    find_node(res, path.as_bytes()).unwrap_or_else(|| panic!("no such entry: {path}"))
-}
-
-/// `(rule id, confidence, direct)` of the primary label.
-fn primary(
-    res: &ScanResult,
-    c: &Classification,
-    path: &str,
-) -> Option<(&'static str, Confidence, bool)> {
-    c.primary(res, node(res, path))
-        .map(|e| (e.rule().id, e.confidence, e.is_direct()))
-}
-
-fn ids(res: &ScanResult, c: &Classification, path: &str) -> Vec<&'static str> {
-    let e = c.effective(res, node(res, path));
-    e.primary
-        .iter()
-        .chain(e.also.iter())
-        .map(|e| e.rule().id)
-        .collect()
-}
-
-fn cancel_never() -> bool {
-    false
-}
 
 // ---------------------------------------------------------------------
 // Rule matching
@@ -342,6 +106,192 @@ fn codex_only_documented_names_are_labelled() {
     {
         assert_ne!(r.confidence, Confidence::Recognized, "{}", r.id);
     }
+}
+
+#[test]
+fn codex_layouts_confirmed_against_the_source() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".codex/config.toml", 1)
+        .file(b".codex/auth.json", 1)
+        .file(b".codex/AGENTS.md", 1)
+        .file(b".codex/models_cache.json", 1)
+        .file(b".codex/state_5.sqlite", 1)
+        .file(b".codex/state_5.sqlite-wal", 1)
+        .file(b".codex/logs_2.sqlite", 1)
+        .file(b".codex/skills/mine/SKILL.md", 1)
+        .file(b".codex/skills/.system/x/SKILL.md", 1)
+        .file(b".codex/shell_snapshots/s.sh", 1)
+        .file(b".codex/tmp/arg0-macos/h/.lock", 1)
+        .file(b".codex/cache/codex_apps_tools/t", 1)
+        .file(b".codex/plugins/cache/p/x", 1)
+        .file(b".codex/worktrees/ab12/repo/.git", 1)
+        .file(b".codex/memories/MEMORY.md", 1)
+        .file(b".codex/log/codex-tui.log", 1);
+    let res = fx.build();
+    let c = run(&res);
+    for (path, rule) in [
+        ("config.toml", "codex.config"),
+        ("auth.json", "codex.auth"),
+        ("AGENTS.md", "codex.instructions"),
+        ("models_cache.json", "codex.models-cache"),
+        ("state_5.sqlite", "codex.state-db"),
+        ("logs_2.sqlite", "codex.logs-db"),
+        ("skills", "codex.skills"),
+        ("skills/.system", "codex.system-skills"),
+        ("shell_snapshots", "codex.shell-snapshots"),
+        ("tmp", "codex.tmp"),
+        ("cache", "codex.cache"),
+        ("plugins", "codex.plugins"),
+        ("worktrees", "codex.worktrees"),
+        ("memories", "codex.memories"),
+        ("log", "codex.logs"),
+    ] {
+        assert_eq!(
+            primary(&res, &c, &format!("/Users/u/.codex/{path}")),
+            Some((rule, Recognized, true)),
+            "{path}"
+        );
+    }
+    // A user skill is the user's skills directory, not the bundled one.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.codex/skills/mine").map(|p| p.0),
+        Some("codex.skills")
+    );
+    // SQLite auxiliary files are not the database: they keep the generic
+    // home label (unknown role), never the database's.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.codex/state_5.sqlite-wal").map(|p| p.0),
+        Some("codex.home")
+    );
+}
+
+#[test]
+fn codex_layouts_need_the_documented_kind_and_anchor() {
+    // Negative controls: a directory where a file is documented, a file
+    // where a directory is documented, a symbolic link, and the same names
+    // outside any registered location.
+    let mut fx = Fx::new(HOME);
+    fx.file(b".codex/state_5.sqlite/x", 1)
+        .file(b".codex/cache", 1)
+        .symlink(b".codex/tmp")
+        .file(b"elsewhere/shell_snapshots/s.sh", 1)
+        .file(b"elsewhere/models_cache.json", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.codex/state_5.sqlite").map(|p| p.0),
+        Some("codex.home")
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.codex/cache").map(|p| p.0),
+        Some("codex.home")
+    );
+    assert_ne!(
+        primary(&res, &c, "/Users/u/.codex/tmp").map(|p| p.0),
+        Some("codex.tmp")
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/elsewhere/shell_snapshots"),
+        None
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/elsewhere/models_cache.json"),
+        None
+    );
+}
+
+#[test]
+fn claude_code_config_dir_memory_and_running_sessions() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/.claude.json", 1)
+        .file(b".claude/projects/-w-app/s.jsonl", 10)
+        .file(b".claude/projects/-w-app/memory/MEMORY.md", 1)
+        .file(b".claude/sessions/123.json", 1)
+        .file(b".claude.json", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/.claude.json"),
+        Some(("claude.config-dir-global-config", Recognized, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude.json"),
+        Some(("claude.global-config", Recognized, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/projects/-w-app/memory"),
+        Some(("claude.auto-memory", Recognized, true))
+    );
+    assert_eq!(
+        primary(
+            &res,
+            &c,
+            "/Users/u/.claude/projects/-w-app/memory/MEMORY.md"
+        ),
+        Some(("claude.auto-memory", Inferred, false))
+    );
+    // The transcript beside it stays a session transcript.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/projects/-w-app/s.jsonl").map(|p| p.0),
+        Some("claude.sessions")
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/sessions"),
+        Some(("claude.running-sessions", Recognized, true))
+    );
+}
+
+#[test]
+fn claude_code_new_layouts_negative_controls() {
+    let mut fx = Fx::new(HOME);
+    // `memory` as a file, one level too deep, and a symlinked `sessions`.
+    fx.file(b".claude/projects/-w-app/memory", 1)
+        .file(b".claude/projects/-w-app/sub/memory/M.md", 1)
+        .symlink(b".claude/sessions")
+        .file(b"proj/memory/M.md", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/projects/-w-app/memory").map(|p| p.0),
+        Some("claude.sessions")
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/projects/-w-app/sub/memory").map(|p| p.0),
+        Some("claude.sessions")
+    );
+    assert_ne!(
+        primary(&res, &c, "/Users/u/.claude/sessions").map(|p| p.0),
+        Some("claude.running-sessions")
+    );
+    assert_eq!(primary(&res, &c, "/Users/u/proj/memory"), None);
+}
+
+#[test]
+fn depth_first_ids_give_the_same_labels() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/projects/p/memory/M.md", 1)
+        .file(b".codex/skills/.system/s/SKILL.md", 1)
+        .file(b"a/Cargo.toml", 1)
+        .file(b"a/target/CACHEDIR.TAG", 1)
+        .file(b"a/target/debug/x", 9)
+        .file(b"b/package.json", 1)
+        .file(b"b/node_modules/.bin/y", 2);
+    let (r1, r2) = (fx.build(), fx.build_depth_first());
+    let (c1, c2) = (run(&r1), run(&r2));
+    let mut moved = 0;
+    for i in 0..r1.len() {
+        let id = NodeId::from_index(i);
+        let p = r1.node(id).path();
+        let id2 = find_node(&r2, p.as_os_str().as_encoded_bytes()).unwrap();
+        moved += usize::from(id2 != id);
+        let a = c1.primary(&r1, id).map(|e| (e.rule().id, e.confidence));
+        let b = c2.primary(&r2, id2).map(|e| (e.rule().id, e.confidence));
+        assert_eq!(a, b, "{}", p.display());
+    }
+    assert!(
+        moved > 0,
+        "the depth-first layout must assign different ids"
+    );
 }
 
 #[test]
@@ -1590,7 +1540,8 @@ fn unknown_children_of_a_tool_home_get_the_home_as_context() {
 fn a_directly_scanned_registered_location_is_observed() {
     let mut fx = Fx::new(b"/Users/u/.codex");
     fx.file(b"history.jsonl", 1)
-        .file(b"sessions/2026/a.jsonl", 5);
+        .file(b"sessions/2026/a.jsonl", 5)
+        .file(b"prompts/a.md", 5);
     let res = fx.build();
     let c = run(&res);
     assert_eq!(
@@ -1603,7 +1554,12 @@ fn a_directly_scanned_registered_location_is_observed() {
     );
     assert_eq!(
         evidence(&res, &c, "/Users/u/.codex/sessions"),
-        Some(("codex.sessions", Inferred, true, Observed)),
+        Some(("codex.sessions", Recognized, true, Observed)),
+        "source-confirmed since ruleset 3"
+    );
+    assert_eq!(
+        evidence(&res, &c, "/Users/u/.codex/prompts"),
+        Some(("codex.prompts", Inferred, true, Observed)),
         "unverified rules keep their own confidence"
     );
 }
@@ -2652,7 +2608,7 @@ fn a_recognized_root_contributes_its_inherited_entries_to_the_inferred_group() {
 #[test]
 fn confidence_contributions_of_inferred_ambiguous_and_nested_roots() {
     let mut fx = Fx::new(HOME);
-    fx.file(b".codex/sessions/2026/a.jsonl", 100)
+    fx.file(b".codex/prompts/a.md", 100)
         .file(b"web/node_modules/x/index.js", 300)
         .file(b"rs/Cargo.toml", 1)
         .file(b"rs/target/CACHEDIR.TAG", 1)
@@ -2670,7 +2626,7 @@ fn confidence_contributions_of_inferred_ambiguous_and_nested_roots() {
             .unwrap_or_else(|| panic!("{p}"))
     };
     // A directly inferred root: everything at inferred.
-    let r = root("/Users/u/.codex/sessions");
+    let r = root("/Users/u/.codex/prompts");
     assert_eq!(r.confidence, Inferred);
     assert_eq!(r.by_confidence[Inferred as usize], r.exclusive);
     // An ambiguous root: its inheritors stay ambiguous (never upgraded).
