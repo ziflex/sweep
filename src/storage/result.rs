@@ -171,14 +171,18 @@ pub struct LinkGroup {
 /// mount of the same device keeps it), and neither is the mount flag alone
 /// (not every kernel path reports it): either suffices.
 fn is_fs_boundary(nodes: &[NodeRecord], r: &NodeRecord) -> bool {
+    let parent = (r.parent != NONE).then(|| &nodes[r.parent as usize]);
+    is_boundary_below(parent, r)
+}
+
+/// [`is_fs_boundary`] with the parent's record at hand (`None` for a tree
+/// root): the aggregation pass already holds it.
+#[inline]
+fn is_boundary_below(parent: Option<&NodeRecord>, r: &NodeRecord) -> bool {
     if r.flags & F_MOUNT_POINT != 0 || r.state() == State::OtherFs {
         return true;
     }
-    if r.parent == NONE || r.flags & F_HAS_META == 0 {
-        return false;
-    }
-    let p = &nodes[r.parent as usize];
-    p.flags & F_HAS_META != 0 && p.dev != r.dev
+    parent.is_some_and(|p| r.flags & F_HAS_META != 0 && p.flags & F_HAS_META != 0 && p.dev != r.dev)
 }
 
 /// Internal form of the allocation key (device as an index into `devs`).
@@ -221,8 +225,12 @@ impl ScanResult {
             mut devs,
             mut issues,
             mut trees,
+            boundary_hint,
             ..
         } = b;
+        // Boundaries need a mount flag, an `other_filesystem` entry or a
+        // second device.
+        let check_bounds = boundary_hint || devs.len() > 1;
         trees.sort_by(|a, b| name_of(&nodes, &names, *a).cmp(name_of(&nodes, &names, *b)));
         issues.sort_by_key(|(id, _)| *id);
 
@@ -328,12 +336,9 @@ impl ScanResult {
 
         // 5. Post-order aggregation: reverse preorder visits children first.
         //    Filesystem boundaries are counted in the same pass, into a side
-        //    table allocated only if the scan observed one.
-        let mut fs_bounds: Vec<u32> = if nodes.iter().any(|r| is_fs_boundary(&nodes, r)) {
-            vec![0; ndirs]
-        } else {
-            Vec::new()
-        };
+        //    table allocated at the first boundary (every count before it is
+        //    zero, so allocating late loses nothing).
+        let mut fs_bounds: Vec<u32> = Vec::new();
         for &n in order.iter().rev() {
             let r = nodes[n as usize];
             let mut s = self_stats(&r, issue_counts.get(&n).copied().unwrap_or_default());
@@ -348,15 +353,21 @@ impl ScanResult {
                     self_stats(cr, issue_counts.get(&c).copied().unwrap_or_default())
                 };
                 s.add(&cs);
-                if !fs_bounds.is_empty() && r.stats != NONE {
-                    let below = if cr.stats != NONE {
-                        fs_bounds[cr.stats as usize]
-                    } else {
-                        0
-                    };
-                    let b = below.saturating_add(u32::from(is_fs_boundary(&nodes, cr)));
-                    let slot = &mut fs_bounds[r.stats as usize];
-                    *slot = slot.saturating_add(b);
+                if check_bounds && r.stats != NONE {
+                    let here = is_boundary_below(Some(&r), cr);
+                    if here && fs_bounds.is_empty() {
+                        fs_bounds = vec![0; ndirs];
+                    }
+                    if !fs_bounds.is_empty() {
+                        let below = if cr.stats != NONE {
+                            fs_bounds[cr.stats as usize]
+                        } else {
+                            0
+                        };
+                        let b = below.saturating_add(u32::from(here));
+                        let slot = &mut fs_bounds[r.stats as usize];
+                        *slot = slot.saturating_add(b);
+                    }
                 }
                 if !cr.state().skipped() {
                     match cr.kind() {

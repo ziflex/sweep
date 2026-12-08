@@ -1175,9 +1175,23 @@ impl<'a> Assessor<'a> {
         // every relationship (aliases included), each tree once. The most
         // restrictive enclosing artifact wins: protected content dominates
         // every unit that logically contains the entry.
+        if self.tree_own.len() < 2 {
+            return Enclosure::None;
+        }
         let Some(first) = self.tree_index(locate::tree_of(res, node)) else {
             return Enclosure::None;
         };
+        // Most trees are attached nowhere: no walk, no allocation.
+        let (s, e) = (
+            self.att_start[first] as usize,
+            self.att_start[first + 1] as usize,
+        );
+        if self.attach[s..e]
+            .iter()
+            .all(|a| a.anchor == Anchor::Detached && a.representation.is_none())
+        {
+            return Enclosure::None;
+        }
         let mut seen = vec![false; self.tree_own.len()];
         seen[first] = true;
         let mut queue = vec![first];
