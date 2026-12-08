@@ -8,12 +8,15 @@ use super::driver::{DriverEvent, ProgressEvent, ScanRequest, Scope};
 use super::listing::{Listing, ListingKey};
 use super::locate;
 use super::query::{
-    Answer, FilesSpec, Output, Query, QueryKind, Rows, SearchSpec, SelectionAccounting,
-    SelectionSpec, Spec,
+    Answer, ClassifySpec, FilesSpec, Output, Query, QueryKind, Rows, SearchSpec,
+    SelectionAccounting, SelectionSpec, Spec,
 };
 use super::reconcile::{self, Dropped};
 use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use super::text;
+use crate::classify::{
+    Analysis, Confidence, Ecosystem, Group, GroupBy, Kind as Role, Locations, RuleId, rules,
+};
 use crate::platform::Volume;
 use crate::report::{RootLabel, parse_size};
 use crate::scanner::{self, Progress};
@@ -179,15 +182,18 @@ pub enum View {
     Files,
     Selection,
     Search,
+    /// Classified storage: groups, artifact roots, unclassified locations.
+    Artifacts,
 }
 
 impl View {
-    pub const ALL: [View; 5] = [
+    pub const ALL: [View; 6] = [
         View::Overview,
         View::Explorer,
         View::Files,
         View::Selection,
         View::Search,
+        View::Artifacts,
     ];
 
     pub fn title(self) -> &'static str {
@@ -197,6 +203,7 @@ impl View {
             View::Files => "Largest files",
             View::Selection => "Selection",
             View::Search => "Search",
+            View::Artifacts => "Artifacts",
         }
     }
 }
@@ -323,6 +330,32 @@ pub struct OverviewRow {
     pub via: Option<usize>,
 }
 
+/// Where the classification of the current result stands. It belongs to
+/// one [`Loaded`]: a rescan builds a new `Loaded` and with it a new state,
+/// so an analysis of an older result can never be shown for a newer one.
+#[derive(Debug, Clone)]
+pub enum AnalysisState {
+    /// Requested from the query thread (query id), or not requested.
+    Pending(Option<u64>),
+    Ready(Arc<Analysis>),
+    /// The classification could not be produced; the explorer works
+    /// without labels and says so.
+    Failed(String),
+}
+
+impl AnalysisState {
+    pub fn ready(&self) -> Option<&Arc<Analysis>> {
+        match self {
+            AnalysisState::Ready(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        matches!(self, AnalysisState::Pending(_))
+    }
+}
+
 /// The current scan result and everything derived from it once.
 #[derive(Debug, Clone)]
 pub struct Loaded {
@@ -334,6 +367,9 @@ pub struct Loaded {
     pub rows: Vec<OverviewRow>,
     /// Default targets that do not exist on this machine (label ids).
     pub not_present: Vec<String>,
+    /// Registered locations resolved for this generation.
+    pub locations: Arc<Locations>,
+    pub analysis: AnalysisState,
 }
 
 impl Loaded {
@@ -404,6 +440,82 @@ pub struct SearchState {
     pub error: Option<String>,
 }
 
+/// What the artifacts view lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtMode {
+    /// Storage grouped by ecosystem, kind, location rule or confidence.
+    #[default]
+    Groups,
+    /// The artifact roots of one group (or all).
+    Roots,
+    /// Where storage that no label describes sits.
+    Unclassified,
+}
+
+/// Narrows the artifact roots to one group of the partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Ecosystem(Ecosystem),
+    Role(Role),
+    Rule(RuleId),
+    Confidence(Confidence),
+}
+
+impl Focus {
+    fn of(by: GroupBy, g: &Group) -> Option<Focus> {
+        match by {
+            GroupBy::Ecosystem => g.ecosystem.map(Focus::Ecosystem),
+            GroupBy::Kind => g.kind.map(Focus::Role),
+            GroupBy::Location => rules::by_id(&g.key).map(Focus::Rule),
+            GroupBy::Confidence => g.confidence.map(Focus::Confidence),
+        }
+    }
+
+    fn accepts(self, rule: RuleId, conf: Confidence) -> bool {
+        let r = rule.rule();
+        match self {
+            Focus::Ecosystem(e) => r.ecosystem == e,
+            Focus::Role(k) => r.kind == k,
+            Focus::Rule(x) => x == rule,
+            Focus::Confidence(c) => c == conf,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Focus::Ecosystem(e) => e.label().to_string(),
+            Focus::Role(k) => k.label().to_string(),
+            Focus::Rule(r) => r.rule().label.to_string(),
+            Focus::Confidence(c) => c.as_str().to_string(),
+        }
+    }
+}
+
+/// One row of the artifacts view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtRow {
+    /// Index into [`ArtifactsState::groups`].
+    Group(usize),
+    /// The storage no label describes.
+    Unclassified,
+    /// Index into `Summary::artifacts()`.
+    Root(u32),
+    /// Index into `Analysis::unclassified`.
+    Dir(u32),
+}
+
+/// Precomputed rows of the artifacts view (rebuilt on change, never while
+/// rendering).
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactsState {
+    pub mode: ArtMode,
+    pub group_by: GroupBy,
+    pub focus: Option<Focus>,
+    pub groups: Vec<Group>,
+    pub rows: Vec<ArtRow>,
+    pub cursor: Cursor,
+}
+
 /// Synchronous selection totals (effective roots only).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SelectionTotals {
@@ -458,6 +570,7 @@ pub struct App {
     pub files: FilesState,
     pub search: SearchState,
     pub selection: SelectionState,
+    pub artifacts: ArtifactsState,
     /// Details side panel (wide terminals).
     pub details: bool,
     /// The details panel has the keyboard (scrolling instead of moving).
@@ -517,6 +630,7 @@ impl App {
             },
             search: SearchState::default(),
             selection: SelectionState::default(),
+            artifacts: ArtifactsState::default(),
             details: false,
             details_focus: false,
             details_scroll: 0,
@@ -683,6 +797,12 @@ impl App {
                 if self.selection.pending.take().is_some() {
                     self.selection.error = Some(e.clone());
                 }
+                if let Some(d) = self.data.as_mut()
+                    && d.analysis.pending()
+                {
+                    d.analysis = AnalysisState::Failed(e.clone());
+                }
+                self.analysis_changed();
                 self.message = Some(format!("Error: {e}"));
             }
         }
@@ -722,7 +842,12 @@ impl App {
                     self.phase = Phase::Scanning(scanner::Phase::Resolving);
                 }
             }
-            DriverEvent::Finished { result, labels, .. } => self.load(result, labels),
+            DriverEvent::Finished {
+                result,
+                labels,
+                locations,
+                ..
+            } => self.load(result, labels, locations),
             DriverEvent::Failed {
                 message,
                 interrupted,
@@ -753,7 +878,12 @@ impl App {
     /// Installs a new result. Position (directory, highlighted row) is
     /// carried across by path; the selection only where the new result has
     /// the same object at the same path ([`super::reconcile`]).
-    fn load(&mut self, result: Arc<ScanResult>, labels: Arc<Vec<RootLabel>>) {
+    fn load(
+        &mut self,
+        result: Arc<ScanResult>,
+        labels: Arc<Vec<RootLabel>>,
+        locations: Arc<Locations>,
+    ) {
         let carried = self.data.as_ref().map(|old| {
             let r = &old.result;
             let sel = reconcile::capture(r, self.selection.set.iter().copied());
@@ -762,14 +892,18 @@ impl App {
             (r.clone(), sel, dir, row)
         });
         let request = self.request.clone();
-        let loaded = build_loaded(self.generation, result, labels, request);
+        let loaded = build_loaded(self.generation, result, labels, request, locations);
         let first = self.data.is_none();
         self.data = Some(loaded);
+        self.start_analysis();
         self.phase = Phase::Browsing;
         self.explorer = Explorer::default();
         self.selection = SelectionState::default();
         self.files.list = QueryList::default();
         self.search.list = QueryList::default();
+        self.artifacts.rows.clear();
+        self.artifacts.groups.clear();
+        self.artifacts.cursor = Cursor::default();
         self.overview = Cursor::default();
         let interrupted = self.result().is_some_and(|r| r.info().interrupted);
 
@@ -852,6 +986,12 @@ impl App {
                 self.selection.error = None;
                 self.selection.local = Some(acc);
             }
+            Output::Classified(h) if self.analysis_pending() == Some(a.id) => {
+                if let Some(d) = self.data.as_mut() {
+                    d.analysis = AnalysisState::Ready(h.0);
+                }
+                self.analysis_changed();
+            }
             Output::Failed(f) => {
                 let msg = format!("query failed: {}", f.message);
                 match f.kind {
@@ -868,6 +1008,12 @@ impl App {
                     QueryKind::Selection if self.selection.pending == Some(a.id) => {
                         self.selection.pending = None;
                         self.selection.error = Some(msg);
+                    }
+                    QueryKind::Classify if self.analysis_pending() == Some(a.id) => {
+                        if let Some(d) = self.data.as_mut() {
+                            d.analysis = AnalysisState::Failed(msg);
+                        }
+                        self.analysis_changed();
                     }
                     _ => {}
                 }
@@ -997,7 +1143,7 @@ impl App {
             KeyCode::Char('?') => self.mode = Mode::Help { scroll: 0 },
             KeyCode::Tab => self.cycle_view(true),
             KeyCode::BackTab => self.cycle_view(false),
-            KeyCode::Char(c @ '1'..='5') => {
+            KeyCode::Char(c @ '1'..='6') => {
                 let i = (c as usize) - ('1' as usize);
                 self.switch_view(View::ALL[i]);
             }
@@ -1023,6 +1169,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(Move::Down),
             KeyCode::PageUp => self.move_cursor(Move::PageUp),
             KeyCode::PageDown => self.move_cursor(Move::PageDown),
+            KeyCode::Char('g') if self.view == View::Artifacts => self.key_view(k),
             KeyCode::Home | KeyCode::Char('g') => self.move_cursor(Move::First),
             KeyCode::End | KeyCode::Char('G') => self.move_cursor(Move::Last),
             KeyCode::Char(' ') => self.toggle_selected(),
@@ -1035,6 +1182,8 @@ impl App {
                 } else if self.view == View::Files && !self.files.text.is_empty() {
                     self.files.text.clear();
                     self.run_files();
+                } else if self.view == View::Artifacts {
+                    self.artifacts_back();
                 }
             }
             _ => self.key_view(k),
@@ -1131,6 +1280,33 @@ impl App {
                 KeyCode::Char('S') => {
                     self.search.sort = self.search.sort.reversed();
                     self.run_search();
+                }
+                _ => {}
+            },
+            View::Artifacts => match k.code {
+                _ if enter => self.artifacts_enter(),
+                KeyCode::Left | KeyCode::Backspace | KeyCode::Char('h') => {
+                    self.artifacts_back();
+                }
+                KeyCode::Char('g') if self.artifacts.mode == ArtMode::Groups => {
+                    let all = GroupBy::ALL;
+                    let i = all
+                        .iter()
+                        .position(|x| *x == self.artifacts.group_by)
+                        .unwrap_or(0);
+                    self.artifacts.group_by = all[(i + 1) % all.len()];
+                    self.artifacts.cursor = Cursor::default();
+                    self.rebuild_artifacts();
+                }
+                KeyCode::Char('u') => {
+                    if self.artifacts.mode == ArtMode::Unclassified {
+                        self.artifacts_back();
+                    } else {
+                        self.artifacts.mode = ArtMode::Unclassified;
+                        self.artifacts.focus = None;
+                        self.artifacts.cursor = Cursor::default();
+                        self.rebuild_artifacts();
+                    }
                 }
                 _ => {}
             },
@@ -1292,7 +1468,7 @@ impl App {
 
     fn key_filter(&mut self, field: usize, min_text: String, _err: Option<String>, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        const FIELDS: usize = 4;
+        const FIELDS: usize = 7;
         let set_field = |app: &mut App, f: usize| {
             if let Mode::Filter { field, .. } = &mut app.mode {
                 *field = f;
@@ -1329,7 +1505,13 @@ impl App {
                 match field {
                     1 => self.filter.kind = self.filter.kind.next(),
                     2 => self.filter.hide_hidden = !self.filter.hide_hidden,
-                    _ => self.filter.incomplete_only = !self.filter.incomplete_only,
+                    3 => self.filter.incomplete_only = !self.filter.incomplete_only,
+                    4 => {
+                        self.filter.ecosystem =
+                            super::state::cycle_option(self.filter.ecosystem, Ecosystem::ALL)
+                    }
+                    5 => self.filter.role = super::state::cycle_option(self.filter.role, Role::ALL),
+                    _ => self.filter.unclassified = !self.filter.unclassified,
                 }
                 self.refresh_listing();
             }
@@ -1410,6 +1592,7 @@ impl App {
             View::Files if self.files.list.rows.is_none() && self.files.list.pending.is_none() => {
                 self.run_files()
             }
+            View::Artifacts if self.artifacts.rows.is_empty() => self.rebuild_artifacts(),
             _ => {}
         }
         self.clamp_all();
@@ -1424,6 +1607,7 @@ impl App {
             View::Files => &mut self.files.list.cursor,
             View::Search => &mut self.search.list.cursor,
             View::Selection => &mut self.selection.cursor,
+            View::Artifacts => &mut self.artifacts.cursor,
         };
         c.apply(mv, len, h);
     }
@@ -1436,6 +1620,7 @@ impl App {
             View::Files => self.files.list.rows.as_ref().map_or(0, |r| r.rows.len()),
             View::Search => self.search.list.rows.as_ref().map_or(0, |r| r.rows.len()),
             View::Selection => self.selection.rows.len(),
+            View::Artifacts => self.artifacts.rows.len(),
         }
     }
 
@@ -1451,6 +1636,8 @@ impl App {
         self.search.list.cursor.clamp(n, h);
         let n = self.selection.rows.len();
         self.selection.cursor.clamp(n, h);
+        let n = self.artifacts.rows.len();
+        self.artifacts.cursor.clamp(n, h);
     }
 
     /// The entry under the cursor in the current view.
@@ -1479,6 +1666,14 @@ impl App {
                 .rows
                 .get(self.selection.cursor.index)
                 .copied(),
+            View::Artifacts => {
+                let an = self.analysis()?;
+                match self.artifacts.rows.get(self.artifacts.cursor.index)? {
+                    ArtRow::Root(i) => Some(an.summary.artifacts()[*i as usize].node),
+                    ArtRow::Dir(i) => Some(an.unclassified[*i as usize].node),
+                    ArtRow::Group(_) | ArtRow::Unclassified => None,
+                }
+            }
         }
     }
 
@@ -1628,6 +1823,7 @@ impl App {
             sort: self.sort,
             filter: self.filter.clone(),
             query: self.query.clone(),
+            classified: d.analysis.ready().is_some(),
         };
         if self.explorer.listing.as_ref().is_some_and(|l| l.key == key) {
             return;
@@ -1638,7 +1834,11 @@ impl App {
                 .as_ref()
                 .is_some_and(|l| l.key.dir == dir)
         });
-        let listing = Listing::build(&d.result, key);
+        let listing = Listing::build(
+            &d.result,
+            key,
+            d.analysis.ready().map(|a| &a.classification),
+        );
         self.explorer.listing = Some(listing);
         let h = self.list_height();
         let len = self.list_len_explorer();
@@ -1728,6 +1928,7 @@ impl App {
 
     fn measure_changed(&mut self) {
         self.refresh_listing();
+        self.rebuild_artifacts();
         if let Some(d) = self.data.as_ref() {
             let rows = sort_rows(&d.result, d.rows.clone(), self.measure);
             if let Some(d) = self.data.as_mut() {
@@ -1749,6 +1950,135 @@ impl App {
             self.message = Some(format!("Error: {QUERIES_LOST}"));
             return None;
         }
+        self.submit(spec)
+    }
+
+    /// Asks the query thread to classify the current result. Quiet when the
+    /// thread is gone: the explorer then simply has no labels.
+    fn start_analysis(&mut self) {
+        let Some(d) = self.data.as_ref() else { return };
+        let spec = Spec::Classify(ClassifySpec {
+            locations: d.locations.clone(),
+        });
+        let id = if self.queries_lost {
+            None
+        } else {
+            self.submit(spec)
+        };
+        if let Some(d) = self.data.as_mut() {
+            d.analysis = match id {
+                Some(id) => AnalysisState::Pending(Some(id)),
+                None => AnalysisState::Failed(QUERIES_LOST.to_string()),
+            };
+        }
+    }
+
+    fn analysis_pending(&self) -> Option<u64> {
+        match self.data.as_ref().map(|d| &d.analysis) {
+            Some(AnalysisState::Pending(id)) => *id,
+            _ => None,
+        }
+    }
+
+    /// Labels appeared (or will never appear): rebuild what shows them.
+    fn analysis_changed(&mut self) {
+        self.refresh_listing();
+        self.rebuild_artifacts();
+        self.clamp_all();
+    }
+
+    /// Rebuilds the rows of the artifacts view from the analysis.
+    pub fn rebuild_artifacts(&mut self) {
+        let Some(an) = self.data.as_ref().and_then(|d| d.analysis.ready().cloned()) else {
+            self.artifacts.rows.clear();
+            self.artifacts.groups.clear();
+            return;
+        };
+        let m = self.measure;
+        let a = &mut self.artifacts;
+        let sum = &an.summary;
+        match a.mode {
+            ArtMode::Groups => {
+                a.groups = sum.groups(a.group_by);
+                a.rows = (0..a.groups.len()).map(ArtRow::Group).collect();
+                if sum.unclassified().entries > 0 {
+                    a.rows.push(ArtRow::Unclassified);
+                }
+            }
+            ArtMode::Roots => {
+                let focus = a.focus;
+                let keep = |i: u32| {
+                    let r = &sum.artifacts()[i as usize];
+                    let k = r.rule.rule().kind;
+                    let wanted = match focus {
+                        Some(Focus::Role(x)) => x == k,
+                        Some(Focus::Rule(x)) => x == r.rule,
+                        _ => false,
+                    };
+                    focus.is_none_or(|f| f.accepts(r.rule, r.confidence))
+                        && (!k.is_structural() || wanted)
+                };
+                let mut rows: Vec<u32> = an.roots.iter().copied().filter(|i| keep(*i)).collect();
+                if m != Measure::Allocated {
+                    rows.sort_by_key(|i| {
+                        std::cmp::Reverse(m.of(&sum.artifacts()[*i as usize].inclusive))
+                    });
+                }
+                a.rows = rows.into_iter().map(ArtRow::Root).collect();
+            }
+            ArtMode::Unclassified => {
+                a.rows = (0..an.unclassified.len())
+                    .map(|i| ArtRow::Dir(u32::try_from(i).unwrap_or(u32::MAX)))
+                    .collect();
+            }
+        }
+        let (h, n) = (self.list_height(), self.artifacts.rows.len());
+        self.artifacts.cursor.clamp(n, h);
+    }
+
+    fn artifacts_enter(&mut self) {
+        let row = self
+            .artifacts
+            .rows
+            .get(self.artifacts.cursor.index)
+            .copied();
+        match row {
+            Some(ArtRow::Group(i)) => {
+                let by = self.artifacts.group_by;
+                if let Some(f) = self.artifacts.groups.get(i).and_then(|g| Focus::of(by, g)) {
+                    self.artifacts.focus = Some(f);
+                    self.artifacts.mode = ArtMode::Roots;
+                    self.artifacts.cursor = Cursor::default();
+                    self.rebuild_artifacts();
+                }
+            }
+            Some(ArtRow::Unclassified) => {
+                self.artifacts.mode = ArtMode::Unclassified;
+                self.artifacts.cursor = Cursor::default();
+                self.rebuild_artifacts();
+            }
+            Some(ArtRow::Root(_) | ArtRow::Dir(_)) => self.goto_highlighted(),
+            None => {}
+        }
+    }
+
+    fn artifacts_back(&mut self) -> bool {
+        if self.artifacts.mode == ArtMode::Groups {
+            return false;
+        }
+        self.artifacts.mode = ArtMode::Groups;
+        self.artifacts.focus = None;
+        self.artifacts.cursor = Cursor::default();
+        self.rebuild_artifacts();
+        true
+    }
+
+    /// The analysis of the current result, once it exists.
+    pub fn analysis(&self) -> Option<&Arc<Analysis>> {
+        self.data.as_ref().and_then(|d| d.analysis.ready())
+    }
+
+    fn submit(&mut self, spec: Spec) -> Option<u64> {
         let d = self.data.as_ref()?;
         self.next_query += 1;
         let id = self.next_query;
@@ -1964,6 +2294,7 @@ fn build_loaded(
     result: Arc<ScanResult>,
     labels: Arc<Vec<RootLabel>>,
     request: Arc<ScanRequest>,
+    locations: Arc<Locations>,
 ) -> Loaded {
     let defaults = request.scope == Scope::Defaults;
     let roots = result.roots();
@@ -2008,6 +2339,8 @@ fn build_loaded(
         volumes: None,
         rows,
         not_present,
+        locations,
+        analysis: AnalysisState::Pending(None),
     }
 }
 
@@ -2093,6 +2426,7 @@ mod tests {
                 generation: 1,
                 result: result(),
                 labels: Arc::new(Vec::new()),
+                locations: Default::default(),
             }),
             Instant::now(),
         );

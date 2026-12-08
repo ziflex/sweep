@@ -22,8 +22,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("[ ]", "previous / next requested location"),
     (
-        "Tab Shift+Tab 1-5",
-        "views: overview, explorer, largest files, selection, search",
+        "Tab Shift+Tab 1-6",
+        "views: overview, explorer, largest files, selection, search, artifacts",
     ),
     ("m", "measure: allocated → logical → unique"),
     (
@@ -33,13 +33,17 @@ pub const KEYS: &[(&str, &str)] = &[
     ("/", "filter the current list by name (live)"),
     (
         "f / c",
-        "filter form (min size, type, dotfiles, incomplete) / clear filters",
+        "filter form (min size, type, dotfiles, incomplete, ecosystem, role, unclassified) / clear filters",
     ),
     (
         "F",
         "search the whole scan (^T type, ^N name/path, >100MB minimum size)",
     ),
     ("t", "largest files: size threshold"),
+    (
+        "g / u",
+        "artifacts view: change the grouping / where unclassified storage sits (Enter opens a group, Esc goes back)",
+    ),
     (
         "Space",
         "select / unselect (any list); - removes in the selection view",
@@ -76,6 +80,7 @@ const NOTES: &[&str] = &[
     "None of these is 'reclaimable' space: APFS clones, snapshots and links outside the scan are invisible to a file walk.",
     "≥ marks a lower bound: something below could not be read (or the scan was interrupted). Unreadable is never shown as empty.",
     "Selection marks candidates only. Totals never double count: entries inside a selected directory (+) are included once, and 'unique within the selection' counts each shared allocation once.",
+    "Labels (Label column, details, artifacts view) say what an entry appears to be and why; ~ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything may be deleted.",
     "sweep never modifies, moves or deletes anything. Navigation never rescans; r does.",
 ];
 

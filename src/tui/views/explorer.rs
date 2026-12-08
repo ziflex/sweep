@@ -17,6 +17,8 @@ pub(super) struct Cols {
     pub pct: bool,
     pub kind: bool,
     pub extra: bool,
+    /// Width of the label column (0 = none).
+    pub label: usize,
 }
 
 pub(super) const SIZE_W: usize = 11;
@@ -36,7 +38,22 @@ impl Cols {
             pct: w >= 60,
             kind: w >= 52,
             extra: w >= 100,
+            label: 0,
         }
+    }
+
+    /// [`Cols::for_width`] plus the label column when the explorer has (or
+    /// is about to have) labels and the terminal is wide enough.
+    pub fn for_app(app: &App, w: usize, bars: bool) -> Cols {
+        let mut c = Cols::for_width(w, bars);
+        let labels = app
+            .data
+            .as_ref()
+            .is_some_and(|d| !matches!(d.analysis, crate::tui::app::AnalysisState::Failed(_)));
+        if labels && w >= 80 {
+            c.label = if w >= 120 { 22 } else { 16 };
+        }
+        c
     }
 
     pub fn name_width(self, w: usize) -> usize {
@@ -49,6 +66,9 @@ impl Cols {
         }
         if self.kind {
             used += 6;
+        }
+        if self.label > 0 {
+            used += self.label + 1;
         }
         if self.extra {
             used += 21;
@@ -68,6 +88,9 @@ impl Cols {
         if self.kind {
             s.push_str("Type  ");
         }
+        if self.label > 0 {
+            s.push_str(&text::pad("Label", self.label + 1));
+        }
         s.push_str(&text::pad(name, self.name_width(w)));
         if self.extra {
             s.push_str(&format!(
@@ -78,6 +101,32 @@ impl Cols {
         }
         s
     }
+}
+
+/// The primary label of an entry as a short cell, and whether a rule
+/// matched the entry itself (an inherited label is shown dim, with `↳`).
+/// `~` marks an inferred label, `?` an ambiguous one, `+` further labels.
+/// Reads the precomputed index only.
+pub(super) fn tag_cell(app: &App, id: NodeId) -> Option<(String, bool)> {
+    let an = app.analysis()?;
+    let res = app.result()?;
+    let t = an.classification.tag(res, id)?;
+    let r = t.rule();
+    let mark = match t.confidence {
+        crate::classify::Confidence::Recognized => "",
+        crate::classify::Confidence::Inferred => "~",
+        crate::classify::Confidence::Ambiguous => "?",
+    };
+    let more = if t.also > 0 { "+" } else { "" };
+    Some((
+        format!(
+            "{}{}/{}{mark}{more}",
+            if t.direct { "" } else { "↳ " },
+            r.ecosystem.as_str(),
+            r.kind.as_str()
+        ),
+        t.direct,
+    ))
 }
 
 /// Selection mark of an entry: `*` selected, `+` inside a selected
@@ -156,6 +205,13 @@ pub(super) fn entry_line(
             t.dim(),
         ));
     }
+    if cols.label > 0 {
+        let (cell, direct) = tag_cell(app, id).unwrap_or_default();
+        spans.push(Span::styled(
+            format!("{} ", text::pad(&text::fit(&cell, cols.label), cols.label)),
+            if direct { t.plain() } else { t.dim() },
+        ));
+    }
     let nw = cols.name_width(w);
     let name_style = if n.is_dir() { t.bold() } else { t.plain() };
     spans.push(Span::styled(
@@ -215,7 +271,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         context,
     );
 
-    let cols = Cols::for_width(w, true);
+    let cols = Cols::for_app(app, w, true);
     let header = Rect::new(body.x, body.y, body.width, 1);
     f.render_widget(
         Paragraph::new(Span::styled(

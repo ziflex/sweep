@@ -1,13 +1,13 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort name ↑
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort name ↑
  /r
-         Size                       % Type  Name                                                        Items Modified
-       4.1 KB ██▎               14.3% file  "\x1b[2Jclear"                                                    2024-01-02
-       4.1 KB ██▎               14.3% file  é                                                                 2024-01-02
-       4.1 KB ██▎               14.3% file  "tab\there"                                                       2024-01-02
-       4.1 KB ██▎               14.3% file  é                                                                 2024-01-02
-       4.1 KB ██▎               14.3% file  "\u202eevil.txt"                                                  2024-01-02
-       4.1 KB ██▎               14.3% file  日本語のファイル名.txt                                            2024-01-02
-       4.1 KB ██▎               14.3% file  "\xff\xferaw"                                                     2024-01-02
+         Size                       % Type  Label                  Name                                 Items Modified
+       4.1 KB ██▎               14.3% file                         "\x1b[2Jclear"                             2024-01-02
+       4.1 KB ██▎               14.3% file                         é                                          2024-01-02
+       4.1 KB ██▎               14.3% file                         "tab\there"                                2024-01-02
+       4.1 KB ██▎               14.3% file                         é                                          2024-01-02
+       4.1 KB ██▎               14.3% file                         "\u202eevil.txt"                           2024-01-02
+       4.1 KB ██▎               14.3% file                         日本語のファイル名.txt                     2024-01-02
+       4.1 KB ██▎               14.3% file                         "\xff\xferaw"                              2024-01-02
 
 
 

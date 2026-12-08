@@ -382,6 +382,7 @@ fn a_replaced_generation_never_overwrites_the_new_one() {
         generation: 1,
         result: first.clone(),
         labels: Arc::new(Vec::new()),
+        locations: Default::default(),
     }));
     t.send(Msg::Driver(DriverEvent::Failed {
         generation: 2,
@@ -1044,7 +1045,9 @@ fn a_failing_query_is_shown_and_the_next_one_works() {
     let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let f = first.clone();
     let exec: sweep::tui::query::Exec = Arc::new(move |q, cancelled| {
-        if f.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if matches!(q.spec, sweep::tui::query::Spec::Files(_))
+            && f.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
             panic!("injected query failure");
         }
         sweep::tui::query::execute(q, cancelled)
@@ -1065,6 +1068,45 @@ fn a_failing_query_is_shown_and_the_next_one_works() {
     t.key(KeyCode::Char('s')); // another query
     assert!(t.pump_until(WAIT, |a| a.files.list.rows.is_some()));
     assert!(t.app().files.list.error.is_none());
+}
+
+#[test]
+fn a_failing_classification_leaves_an_explorer_without_labels() {
+    use sweep::tui::app::AnalysisState;
+    let fs = fixture();
+    let exec: sweep::tui::query::Exec = Arc::new(move |q, cancelled| {
+        if matches!(q.spec, sweep::tui::query::Spec::Classify(_)) {
+            panic!("injected classification failure");
+        }
+        sweep::tui::query::execute(q, cancelled)
+    });
+    let rt = sweep::tui::Runtime::with_queries(
+        Engine::new(fs.clone(), 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        sweep::tui::query::QueryWorker::spawn_with(exec).unwrap(),
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 100, 30);
+    assert!(t.pump_until(WAIT, |a| {
+        a.data
+            .as_ref()
+            .is_some_and(|d| matches!(d.analysis, AnalysisState::Failed(_)))
+    }));
+    // Everything else keeps working; the failure is stated, not hidden.
+    t.key(KeyCode::Char('2'));
+    let screen = t.render();
+    assert!(
+        screen.contains("big.bin") || screen.contains("cache"),
+        "{screen}"
+    );
+    t.key(KeyCode::Char('6'));
+    assert!(
+        t.render().contains("classification failed"),
+        "{}",
+        t.render()
+    );
 }
 
 #[test]
@@ -1577,4 +1619,328 @@ fn skipped_entries_are_not_shown_as_measured() {
         "{f:?}"
     );
     assert!(!f.iter().any(|(k, _)| *k == "Allocated"), "{f:?}");
+}
+
+// ------------------------------------------------------- classification
+
+/// A Rust project with its build output, a Node project with `node_modules`,
+/// a lone `target` (no project marker) and unrelated data.
+fn dev() -> Arc<MemFs> {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/app/Cargo.toml", 100, 4096)
+        .file("/r/app/src/main.rs", 100, 4096)
+        .file("/r/app/target/CACHEDIR.TAG", 10, 4096)
+        .file("/r/app/target/debug/app", 2_000_000, 2_000_000)
+        .file("/r/web/package.json", 100, 4096)
+        .file("/r/web/node_modules/dep/index.js", 500_000, 500_000)
+        .file("/r/lone/target/x", 300_000, 300_000)
+        .file("/r/notes/readme.txt", 700_000, 700_000);
+    fs
+}
+
+fn classified(fs: &Arc<MemFs>, w: u16, h: u16) -> Harness {
+    let t = ready(fs, &["/r"], w, h);
+    assert!(t.app().analysis().is_some(), "classification is ready");
+    t
+}
+
+/// Rows currently listed in the explorer, as paths.
+fn listed(t: &Harness) -> Vec<String> {
+    let r = res(t);
+    t.app()
+        .explorer
+        .listing
+        .as_ref()
+        .map(|l| {
+            l.rows
+                .iter()
+                .map(|id| String::from_utf8(locate::path_of(&r, *id)).unwrap())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn open_filter_field(t: &mut Harness, field: usize) {
+    t.key(KeyCode::Char('f'));
+    for _ in 0..field {
+        t.key(KeyCode::Down);
+    }
+}
+
+#[test]
+fn labels_and_details_show_their_evidence() {
+    use sweep::classify::{Confidence, Ecosystem};
+    let fs = dev();
+    let mut t = classified(&fs, 120, 30);
+    let an = t.app().analysis().unwrap().clone();
+    let target = node(&t, "/r/app/target");
+    let r = res(&t);
+    let tag = an.classification.tag(&r, target).expect("a label");
+    assert_eq!(tag.rule().ecosystem, Ecosystem::Rust);
+    assert_ne!(tag.confidence, Confidence::Ambiguous);
+    let f = sweep::tui::views::details::fields(t.app(), target);
+    let label = f.iter().find(|(k, _)| *k == "Label").expect("label field");
+    assert!(label.1.to_lowercase().contains("rust"), "{f:?}");
+    // The lone `target` has no project marker: it is not labelled Rust as
+    // recognized; whatever it gets is weaker, never silently "Recognized".
+    let lone = node(&t, "/r/lone/target");
+    if let Some(tag) = an.classification.tag(&r, lone) {
+        assert_ne!(tag.confidence, Confidence::Recognized);
+    }
+    // Plain data stays unlabelled and says so.
+    let notes = node(&t, "/r/notes/readme.txt");
+    assert!(an.classification.tag(&r, notes).is_none());
+    let f = sweep::tui::views::details::fields(t.app(), notes);
+    let label = f.iter().find(|(k, _)| *k == "Label").expect("label field");
+    assert!(label.1.starts_with("none"), "{f:?}");
+
+    // The listing of /r/app shows the label column.
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app().explorer.dir, Some(node(&t, "/r/app")));
+    let screen = t.render();
+    assert!(screen.contains("Label"), "{screen}");
+    assert!(screen.to_lowercase().contains("rust"), "{screen}");
+}
+
+#[test]
+fn label_filters_narrow_the_listing_without_touching_totals() {
+    use sweep::classify::Ecosystem;
+    let fs = dev();
+    let mut t = classified(&fs, 120, 30); // a single root opens in the explorer
+    let all = listed(&t);
+    assert!(all.len() >= 3, "{all:?}");
+    let total = res(&t).totals().allocated;
+
+    // Ecosystem: Rust only.
+    open_filter_field(&mut t, 4);
+    for _ in 0..Ecosystem::ALL.len() {
+        if t.app().filter.ecosystem == Some(Ecosystem::Rust) {
+            break;
+        }
+        t.key(KeyCode::Char(' '));
+    }
+    assert_eq!(t.app().filter.ecosystem, Some(Ecosystem::Rust));
+    t.key(KeyCode::Esc);
+    assert!(t.settle());
+    assert_eq!(listed(&t), vec!["/r/app".to_string()]);
+    assert_eq!(res(&t).totals().allocated, total, "totals never change");
+
+    // Unclassified only: the lone target and notes, never the labelled app.
+    t.key(KeyCode::Char('c'));
+    open_filter_field(&mut t, 6);
+    t.key(KeyCode::Char(' '));
+    t.key(KeyCode::Esc);
+    assert!(t.settle());
+    let rows = listed(&t);
+    assert!(rows.contains(&"/r/notes".to_string()), "{rows:?}");
+    assert!(!rows.contains(&"/r/app".to_string()), "{rows:?}");
+    t.key(KeyCode::Char('c'));
+    assert_eq!(listed(&t), all);
+}
+
+#[test]
+fn artifacts_view_groups_roots_goto_and_selection() {
+    use sweep::tui::app::{ArtMode, ArtRow};
+    let fs = dev();
+    let mut t = classified(&fs, 120, 30);
+    t.key(KeyCode::Char('6'));
+    assert_eq!(t.app().view, View::Artifacts);
+    assert_eq!(t.app().artifacts.mode, ArtMode::Groups);
+    let screen = t.render();
+    assert!(screen.contains("Storage by ecosystem"), "{screen}");
+    assert!(screen.contains("unclassified"), "{screen}");
+    golden("artifacts-groups-120x30", &screen);
+
+    // Group rows plus the unclassified row sum to the scan total.
+    let an = t.app().analysis().unwrap().clone();
+    let sum: u64 = an
+        .summary
+        .groups(sweep::classify::GroupBy::Ecosystem)
+        .iter()
+        .map(|g| g.exclusive.allocated)
+        .sum::<u64>()
+        + an.summary.unclassified().allocated;
+    assert_eq!(sum, res(&t).totals().allocated);
+
+    // Enter on the Rust group lists its roots; Enter on a root goes there.
+    let rust = t
+        .app()
+        .artifacts
+        .rows
+        .iter()
+        .position(|r| matches!(r, ArtRow::Group(i) if t.app().artifacts.groups[*i].label == "Rust"))
+        .expect("a Rust group");
+    for _ in 0..rust {
+        t.key(KeyCode::Down);
+    }
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app().artifacts.mode, ArtMode::Roots);
+    let screen = t.render();
+    assert!(screen.contains("/r/app/target"), "{screen}");
+    golden("artifacts-roots-120x30", &screen);
+    t.key(KeyCode::Char(' ')); // select the root
+    assert_eq!(t.app().selection.set.len(), 1);
+    assert!(t.app().selection.set.contains(&node(&t, "/r/app/target")));
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Enter); // go to the original location
+    assert_eq!(t.app().view, View::Explorer);
+    assert_eq!(highlighted_path(&t), "/r/app/target");
+
+    // Esc in roots goes back to the groups.
+    t.key(KeyCode::Char('6'));
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().artifacts.mode, ArtMode::Groups);
+}
+
+#[test]
+fn artifacts_view_unclassified_mode_names_where_storage_sits() {
+    use sweep::tui::app::ArtMode;
+    let fs = dev();
+    let mut t = classified(&fs, 100, 24);
+    t.key(KeyCode::Char('6'));
+    t.key(KeyCode::Char('u'));
+    assert_eq!(t.app().artifacts.mode, ArtMode::Unclassified);
+    let screen = t.render();
+    assert!(
+        screen.contains("Where unclassified storage sits"),
+        "{screen}"
+    );
+    assert!(screen.contains("/r/notes"), "{screen}");
+    golden("artifacts-unclassified-100x24", &screen);
+    t.key(KeyCode::Char('u'));
+    assert_eq!(t.app().artifacts.mode, ArtMode::Groups);
+    // Grouping can be cycled.
+    let by = t.app().artifacts.group_by;
+    t.key(KeyCode::Char('g'));
+    assert_ne!(t.app().artifacts.group_by, by);
+    t.render();
+}
+
+#[test]
+fn a_rescan_invalidates_the_classification_and_stale_results_are_ignored() {
+    use sweep::tui::app::AnalysisState;
+    let fs = dev();
+    let mut t = classified(&fs, 100, 30);
+    let old = t.app().analysis().unwrap().clone();
+    fs.remove("/r/web");
+    t.key(KeyCode::Char('r'));
+    assert!(
+        t.app().data.as_ref().is_some_and(|d| d.analysis.pending()) || t.app().phase.scanning(),
+        "the analysis never outlives its scan"
+    );
+    assert!(t.settle());
+    let new = t.app().analysis().expect("classified again").clone();
+    assert!(!Arc::ptr_eq(&old, &new));
+    let r = res(&t);
+    assert!(locate::find(&r, b"/r/web").is_none());
+    assert!(
+        new.classification
+            .tag(&r, node(&t, "/r/app/target"))
+            .is_some()
+    );
+    assert!(matches!(
+        t.app().data.as_ref().unwrap().analysis,
+        AnalysisState::Ready(_)
+    ));
+    t.key(KeyCode::Char('6'));
+    let screen = t.render();
+    assert!(!screen.contains("node_modules"), "{screen}");
+}
+
+#[test]
+fn dropping_the_runtime_during_a_blocked_classification_cancels_it() {
+    let fs = dev();
+    let (entered_tx, entered) = crossbeam_channel::bounded::<()>(16);
+    let exec: sweep::tui::query::Exec = Arc::new(move |q, cancelled| {
+        if matches!(q.spec, sweep::tui::query::Spec::Classify(_)) {
+            let _ = entered_tx.try_send(());
+            while !cancelled() {
+                std::thread::yield_now();
+            }
+            return None;
+        }
+        sweep::tui::query::execute(q, cancelled)
+    });
+    let rt = sweep::tui::Runtime::with_queries(
+        Engine::new(fs.clone(), 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        sweep::tui::query::QueryWorker::spawn_with(exec).unwrap(),
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 100, 30);
+    // The explorer works while the classification is pending.
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    entered.recv_timeout(WAIT).expect("classification running");
+    t.key(KeyCode::Char('6'));
+    assert!(t.render().contains("classifying"), "{}", t.render());
+    t.key(KeyCode::Char('2'));
+    t.render();
+    let [_, queries] = exits(&t);
+    drop(t);
+    assert!(ended(&queries));
+}
+
+#[test]
+fn artifacts_and_labels_do_no_filesystem_io_and_render_in_small_terminals() {
+    let fs = dev();
+    let mut t = classified(&fs, 120, 40);
+    let opened = fs.opened().len();
+    for (w, h) in [(120u16, 40u16), (80, 24), (40, 12), (20, 6)] {
+        t.resize(w, h);
+        for k in [
+            KeyCode::Char('6'),
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+            KeyCode::Esc,
+            KeyCode::Char('u'),
+            KeyCode::Char('u'),
+            KeyCode::Char('g'),
+            KeyCode::Char('2'),
+            KeyCode::Char('f'),
+            KeyCode::Esc,
+            KeyCode::Char('i'),
+            KeyCode::Esc,
+        ] {
+            t.key(k);
+            let screen = t.render();
+            for line in screen.lines() {
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(line) <= w as usize,
+                    "{w}x{h}: {line:?}"
+                );
+            }
+            assert!(screen.lines().count() <= h as usize);
+        }
+    }
+    assert_eq!(fs.opened().len(), opened, "navigation reads nothing");
+}
+
+#[test]
+fn hostile_names_are_safe_in_the_artifacts_view() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/app/Cargo.toml", 100, 4096)
+        .file("/r/app/target/CACHEDIR.TAG", 10, 4096)
+        .file("/r/\u{202e}evil/Cargo.toml", 1, 4096)
+        .file("/r/\u{202e}evil/target/f", 7_000, 7_000)
+        .file("/r/\u{1b}[2Jdir/Cargo.toml", 1, 4096)
+        .file("/r/\u{1b}[2Jdir/target/f", 6_000, 6_000)
+        .mkdir_all("/r/app/target/debug");
+    fs.file_raw(b"/r/app/target/debug/\xff\xfe\x1b[2Jraw", 5_000, 5_000);
+    for (w, h) in [(120, 30), (60, 14), (40, 12)] {
+        let mut t = classified(&fs, w, h);
+        t.key(KeyCode::Char('6'));
+        for _ in 0..3 {
+            t.key(KeyCode::Enter);
+            let screen = t.render();
+            assert!(!screen.contains('\x1b'), "{screen}");
+            assert!(!screen.contains('\u{202e}'), "{screen}");
+            t.key(KeyCode::Esc);
+        }
+        t.key(KeyCode::Char('u'));
+        let screen = t.render();
+        assert!(!screen.contains('\x1b') && !screen.contains('\u{202e}'));
+    }
 }

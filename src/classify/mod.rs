@@ -15,14 +15,16 @@
 //! process, never reads file contents and has no side effects, so it can
 //! run on any thread and be cancelled. See docs/classification.md.
 
+pub mod analysis;
 pub mod engine;
 pub mod index;
 pub mod model;
 pub mod rules;
 pub mod summary;
 
+pub use analysis::Analysis;
 pub use engine::{Locations, classify, find_node};
-pub use index::{BuildStats, Classification, Effective, Evidence, IndexMemory, Label, Via};
+pub use index::{BuildStats, Classification, Effective, Evidence, IndexMemory, Label, Tag, Via};
 pub use model::{Basis, Confidence, Ecosystem, Kind, Layer, Marker, Place, Rule, RuleId, Scope};
 pub use summary::{
     Acc, ArtifactRoot, Group, GroupBy, Selector, Summary, UnclassifiedDir, unclassified_locations,

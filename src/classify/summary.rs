@@ -79,8 +79,9 @@ impl Selector {
 }
 
 /// Partitions a summary can be folded into.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GroupBy {
+    #[default]
     Ecosystem,
     Kind,
     /// The recognized artifact location (rule).

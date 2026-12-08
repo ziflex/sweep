@@ -1,4 +1,4 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort path ↑
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort path ↑
  Selected ┌ Help · Esc closes · ↑↓ scroll ───────────────────────────────────────────────────────────────────┐
  1 selecte│ ↑/k ↓/j            move                                                                          │
  Unique wi│ PgUp PgDn ^U ^D    page                                                                          │
@@ -6,13 +6,16 @@
          S│ Enter → l          open directory · go to an entry's location · details of a file                │Modified
 *    420.0│ ← h Backspace      parent directory (from a top-level location: overview)                        │2024-01-02
           │ [ ]                previous / next requested location                                            │
-          │ Tab Shift+Tab 1-5  views: overview, explorer, largest files, selection, search                   │
+          │ Tab Shift+Tab 1-6  views: overview, explorer, largest files, selection, search, artifacts        │
           │ m                  measure: allocated → logical → unique                                         │
           │ s / S              sort key (size, name, modified, entries, type) / reverse                      │
           │ /                  filter the current list by name (live)                                        │
-          │ f / c              filter form (min size, type, dotfiles, incomplete) / clear filters            │
+          │ f / c              filter form (min size, type, dotfiles, incomplete, ecosystem, role,           │
+          │unclassified) / clear filters                                                                     │
           │ F                  search the whole scan (^T type, ^N name/path, >100MB minimum size)            │
           │ t                  largest files: size threshold                                                 │
+          │ g / u              artifacts view: change the grouping / where unclassified storage sits (Enter  │
+          │opens a group, Esc goes back)                                                                     │
           │ Space              select / unselect (any list); - removes in the selection view                 │
           │ U                  clear the selection (asks first)                                              │
           │ i                  details of the highlighted entry (panel on wide terminals)                    │
@@ -33,8 +36,5 @@
           │invisible to a file walk.                                                                         │
           │ ≥ marks a lower bound: something below could not be read (or the scan was interrupted).          │
           │Unreadable is never shown as empty.                                                               │
-          │ Selection marks candidates only. Totals never double count: entries inside a selected directory  │
-          │(+) are included once, and 'unique within the selection' counts each shared allocation once.      │
-          │ sweep never modifies, moves or deletes anything. Navigation never rescans; r does.               │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close

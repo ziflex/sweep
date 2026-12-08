@@ -199,6 +199,7 @@ fn app(res: &Arc<ScanResult>) -> App {
             generation: 1,
             result: res.clone(),
             labels: Arc::new(Vec::new()),
+            locations: Default::default(),
         }),
         Instant::now(),
     );
@@ -382,11 +383,12 @@ fn wide_dir(c: &mut Criterion) {
                 },
                 filter: Filter::default(),
                 query: String::new(),
+                classified: false,
             };
             g.bench_function(format!("listing_{key_:?}_{m:?}").to_lowercase(), |bch| {
                 bch.iter_batched(
                     || k.clone(),
-                    |k| Listing::build(&res, k),
+                    |k| Listing::build(&res, k, None),
                     BatchSize::SmallInput,
                 )
             });
@@ -402,7 +404,9 @@ fn wide_dir(c: &mut Criterion) {
                 sort: Sort::default(),
                 filter: Filter::default(),
                 query: String::new(),
+                classified: false,
             },
+            None,
         );
         eprintln!(
             "tui/wide100k: listing rows {} KiB (result {} MiB)",

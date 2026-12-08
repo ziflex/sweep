@@ -2,6 +2,7 @@
 //! state, the queries and the views. Nothing here changes a scan result:
 //! measures, sorting and filters only decide what is shown and in which order.
 
+use crate::classify::{Ecosystem, Kind as Role, Tag};
 use crate::platform::Kind;
 use crate::storage::{Node, Stats};
 
@@ -171,11 +172,35 @@ pub struct Filter {
     pub hide_hidden: bool,
     /// Only entries whose subtree could not be read completely.
     pub incomplete_only: bool,
+    /// Only entries whose primary label names this ecosystem. Applied once
+    /// the classification exists; until then every entry passes.
+    pub ecosystem: Option<Ecosystem>,
+    /// Only entries whose primary label has this role.
+    pub role: Option<Role>,
+    /// Only entries no label describes.
+    pub unclassified: bool,
 }
 
 impl Filter {
     pub fn is_active(&self) -> bool {
         *self != Filter::default()
+    }
+
+    /// Some filter needs the classification.
+    pub fn needs_labels(&self) -> bool {
+        self.ecosystem.is_some() || self.role.is_some() || self.unclassified
+    }
+
+    /// Whether an entry with primary label `tag` passes the label filters.
+    pub fn accepts_label(&self, tag: Option<Tag>) -> bool {
+        match tag {
+            None => self.ecosystem.is_none() && self.role.is_none(),
+            Some(t) => {
+                !self.unclassified
+                    && self.ecosystem.is_none_or(|e| t.rule().ecosystem == e)
+                    && self.role.is_none_or(|k| t.rule().kind == k)
+            }
+        }
     }
 
     /// Whether `n` passes (the name query is applied separately).
@@ -193,6 +218,19 @@ impl Filter {
             return false;
         }
         true
+    }
+}
+
+/// The next value of an optional selection over `all`: none → first → … →
+/// last → none.
+pub fn cycle_option<T: Copy + PartialEq>(cur: Option<T>, all: &[T]) -> Option<T> {
+    match cur {
+        None => all.first().copied(),
+        Some(c) => all
+            .iter()
+            .position(|x| *x == c)
+            .and_then(|i| all.get(i + 1))
+            .copied(),
     }
 }
 

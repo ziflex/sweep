@@ -1,0 +1,30 @@
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ Storage by ecosystem · allocated · each entry's own bytes in exactly one group · g changes grouping
+         Size      % Artifacts Group
+       2.0 MB  57.1%         1 Rust
+     500.0 KB  14.2%         1 Node.js
+       1.0 MB  28.7%           unclassified: no label describes it (Enter: where it sits)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ↑↓ move · Enter artifacts of the group · g grouping · u unclassified · m measure · i/I details · ? help

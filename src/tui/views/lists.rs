@@ -144,7 +144,7 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
     let cols = Cols {
         bar: 0,
         kind: false,
-        ..Cols::for_width(body.width as usize, false)
+        ..Cols::for_app(app, body.width as usize, false)
     };
     header(f, t, body, cols, "Path");
     let area = list_area(body, 1);
@@ -204,7 +204,7 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
     );
     let cols = Cols {
         bar: 0,
-        ..Cols::for_width(body.width as usize, false)
+        ..Cols::for_app(app, body.width as usize, false)
     };
     header(f, t, body, cols, "Path");
     let area = list_area(body, 1);
@@ -284,7 +284,7 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
     let rest = list_area(body, SELECTION_HEADER_LINES as u16);
     let cols = Cols {
         bar: 0,
-        ..Cols::for_width(w, false)
+        ..Cols::for_app(app, w, false)
     };
     header(f, t, rest, cols, "Path");
     let area = list_area(rest, 1);

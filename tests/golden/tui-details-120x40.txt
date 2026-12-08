@@ -1,11 +1,13 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
  /r  INCOMPLETE
          Size                 % Type  Name                                ┌ Details (i · I scroll) ────────────────────┐
 *    420.0 MB █████▉      58.3% dir   cache/                              │Path           /r/apps                      │
      300.0 MB ████▏       41.7% dir   apps/                               │Type           dir                          │
        4.1 KB              0.0% file  .hidden                             │State          scanned                      │
-       4.1 KB              0.0% file  名前.txt                            │Allocated      300.0 MB                     │
-          0 B              0.0% dir   empty/                              │Logical        300.0 MB                     │
+       4.1 KB              0.0% file  名前.txt                            │Label          none: no rule describes this │
+          0 B              0.0% dir   empty/                              │               entry                        │
+                                                                          │Allocated      300.0 MB                     │
+                                                                          │Logical        300.0 MB                     │
                                                                           │Unique (scan)  300.0 MB                     │
                                                                           │Contains       2 files                      │
                                                                           │Complete       yes                          │
@@ -17,8 +19,6 @@
                                                                           │Accessed       2024-01-02T03:04:05Z (3d ago)│
                                                                           │Changed        2024-01-02T03:04:05Z (3d ago)│
                                                                           │Created        2024-01-02T03:04:05Z (3d ago)│
-                                                                          │                                            │
-                                                                          │                                            │
                                                                           │                                            │
                                                                           │                                            │
                                                                           │                                            │

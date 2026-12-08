@@ -1,9 +1,9 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
  Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB · <t>
-         Size      % Path                                                                               Items Modified
-     300.0 MB  41.7% /r/apps/big.bin                                                                          2024-01-02
-+    300.0 MB  41.7% /r/cache/hl (link)                                                                       2024-01-02
-+    120.0 MB  16.7% /r/cache/data                                                                            2024-01-02
+         Size      % Label                  Path                                                        Items Modified
+     300.0 MB  41.7%                        /r/apps/big.bin                                                   2024-01-02
++    300.0 MB  41.7%                        /r/cache/hl (link)                                                2024-01-02
++    120.0 MB  16.7%                        /r/cache/data                                                     2024-01-02
 
 
 

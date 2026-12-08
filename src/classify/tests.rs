@@ -1075,3 +1075,69 @@ fn engine_reads_only_the_result() {
     assert_eq!(c.generation(), 9);
     assert!(c.direct_len() >= 2);
 }
+
+// ---------------------------------------------------------------------
+// Compact tags and the explorer's analysis
+
+#[test]
+fn child_tags_equal_per_entry_tags() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/projects/a/s.jsonl", 10)
+        .file(b".claude/settings.json/inner", 1)
+        .file(b".claude/mystery/x", 1)
+        .file(b"mono/package.json", 1)
+        .file(b"mono/node_modules/d/index.js", 8)
+        .file(b"mono/crates/c/Cargo.toml", 1)
+        .file(b"mono/crates/c/target/CACHEDIR.TAG", 1)
+        .file(b"mono/crates/c/target/debug/x", 8)
+        .file(b"app/.claude/worktrees/w1/Cargo.toml", 1)
+        .file(b"app/.claude/worktrees/w1/target/x", 1)
+        .file(b"app/Cargo.toml", 1)
+        .file(b"mix/Cargo.toml", 1)
+        .file(b"mix/pom.xml", 1)
+        .file(b"mix/target/z", 3)
+        .file(b"random/a/b/c", 5);
+    let res = fx.build();
+    let c = run(&res);
+    let mut visited = 0;
+    for i in 0..res.len() {
+        let dir = NodeId::from_index(i);
+        if res.node(dir).child_count() == 0 {
+            continue;
+        }
+        c.child_tags(&res, dir, |child, tag| {
+            visited += 1;
+            assert_eq!(
+                tag,
+                c.tag(&res, child),
+                "{}",
+                res.node(child).path().display()
+            );
+            assert_eq!(tag.map(|t| t.rule), c.primary(&res, child).map(|e| e.rule));
+        });
+    }
+    assert_eq!(visited, res.len() - 1);
+}
+
+#[test]
+fn analysis_orders_roots_by_size_then_path_and_is_cancellable() {
+    let res = busy_fixture();
+    let a = Analysis::compute(&res, &locations(), 3, &cancel_never).unwrap();
+    assert_eq!(a.classification.generation(), 3);
+    let sizes: Vec<u64> = a
+        .roots
+        .iter()
+        .map(|i| a.summary.artifacts()[*i as usize].inclusive.allocated)
+        .collect();
+    assert!(sizes.windows(2).all(|w| w[0] >= w[1]));
+    assert!(
+        a.roots
+            .iter()
+            .all(|i| a.summary.artifacts()[*i as usize].primary)
+    );
+    // Same analysis again: same order.
+    let b = Analysis::compute(&res, &locations(), 3, &cancel_never).unwrap();
+    assert_eq!(a.roots, b.roots);
+    assert_eq!(a.unclassified, b.unclassified);
+    assert!(Analysis::compute(&res, &locations(), 3, &|| true).is_none());
+}

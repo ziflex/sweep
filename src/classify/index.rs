@@ -161,6 +161,32 @@ impl Effective {
     }
 }
 
+/// The primary label of an entry in a compact form (for lists).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tag {
+    pub rule: RuleId,
+    pub confidence: Confidence,
+    /// A rule matched this very entry (not inherited).
+    pub direct: bool,
+    /// Number of further labels (complementary or conflicting).
+    pub also: u8,
+}
+
+impl Tag {
+    pub(crate) fn of(e: &Effective) -> Option<Tag> {
+        e.primary.map(|p| Tag {
+            rule: p.rule,
+            confidence: p.confidence,
+            direct: p.is_direct(),
+            also: u8::try_from(e.also.len()).unwrap_or(u8::MAX),
+        })
+    }
+
+    pub fn rule(&self) -> &'static Rule {
+        self.rule.rule()
+    }
+}
+
 /// Memory held by an index, by component.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexMemory {
@@ -281,47 +307,109 @@ impl Classification {
             .filter(move |l| l.rule_id().is_some_and(|r| r.rule().layer() == layer))
     }
 
-    /// Labels of `node`, direct or inherited from the nearest ancestors,
-    /// and the complementary ones. Reads only the index and the tree.
-    pub fn effective(&self, res: &ScanResult, node: NodeId) -> Effective {
-        let mut cands: Vec<Evidence> = Vec::new();
-        let (mut need_loc, mut need_proj) = (true, true);
-        let (mut cur, mut steps) = (Some(node), 0u32);
-        while let Some(n) = cur {
-            if let Some(d) = self.find(n.0) {
-                for (layer, need) in [
-                    (Layer::Location, &mut need_loc),
-                    (Layer::Project, &mut need_proj),
-                ] {
-                    let l = d.label(layer);
-                    if !*need || l.is_none() {
-                        continue;
-                    }
-                    let Some(rid) = l.rule_id() else { continue };
-                    // An entry-scope label describes only its own entry.
-                    if steps > 0 && rid.rule().scope == Scope::Entry {
-                        continue;
-                    }
-                    let via = if steps == 0 {
-                        Via::Direct
-                    } else {
-                        Via::Inherited {
-                            from: n,
-                            distance: steps,
-                        }
-                    };
-                    cands.push(Evidence::make(l, via));
-                    cands.extend(self.alternatives(d, layer).map(|a| Evidence::make(a, via)));
-                    *need = false;
-                }
+    /// Applies the direct labels of `d` (the entry at `node`, `steps` levels
+    /// below the start of the walk) for the layers still needed.
+    fn apply(
+        &self,
+        d: &Direct,
+        node: NodeId,
+        steps: u32,
+        need: &mut [bool; 2],
+        cands: &mut Vec<Evidence>,
+    ) {
+        for (i, layer) in [Layer::Location, Layer::Project].into_iter().enumerate() {
+            let l = d.label(layer);
+            if !need[i] || l.is_none() {
+                continue;
             }
-            if !need_loc && !need_proj {
+            let Some(rid) = l.rule_id() else { continue };
+            // An entry-scope label describes only its own entry.
+            if steps > 0 && rid.rule().scope == Scope::Entry {
+                continue;
+            }
+            let via = if steps == 0 {
+                Via::Direct
+            } else {
+                Via::Inherited {
+                    from: node,
+                    distance: steps,
+                }
+            };
+            cands.push(Evidence::make(l, via));
+            cands.extend(self.alternatives(d, layer).map(|a| Evidence::make(a, via)));
+            need[i] = false;
+        }
+    }
+
+    /// Walks from `start` upwards (`steps` is the distance of `start` from
+    /// the entry being described) collecting the nearest label of every
+    /// layer still needed.
+    fn collect(
+        &self,
+        res: &ScanResult,
+        start: Option<NodeId>,
+        mut steps: u32,
+        mut need: [bool; 2],
+        cands: &mut Vec<Evidence>,
+    ) {
+        let mut cur = start;
+        while let Some(n) = cur {
+            if !need[0] && !need[1] {
                 break;
+            }
+            if let Some(d) = self.find(n.0) {
+                self.apply(d, n, steps, &mut need, cands);
             }
             cur = res.node(n).parent();
             steps += 1;
         }
+    }
+
+    /// Labels of `node`, direct or inherited from the nearest ancestors,
+    /// and the complementary ones. Reads only the index and the tree.
+    pub fn effective(&self, res: &ScanResult, node: NodeId) -> Effective {
+        let mut cands = Vec::new();
+        self.collect(res, Some(node), 0, [true, true], &mut cands);
         Effective::from_candidates(cands)
+    }
+
+    /// The compact form of [`Classification::effective`] for list rows.
+    pub fn tag(&self, res: &ScanResult, node: NodeId) -> Option<Tag> {
+        Tag::of(&self.effective(res, node))
+    }
+
+    /// Tags of every child of `dir` in id order. Children without a direct
+    /// label share what they inherit, which is resolved once, so a
+    /// directory of a million entries costs one lookup per labelled child.
+    pub fn child_tags(
+        &self,
+        res: &ScanResult,
+        dir: NodeId,
+        mut f: impl FnMut(NodeId, Option<Tag>),
+    ) {
+        let node = res.node(dir);
+        let (Some(first), Some(last)) = (node.children().next(), node.children().next_back())
+        else {
+            return;
+        };
+        let mut base = Vec::new();
+        self.collect(res, Some(dir), 1, [true, true], &mut base);
+        let inherited = Tag::of(&Effective::from_candidates(base));
+        let direct = self.range(first.0, last.0 + 1);
+        let mut p = 0;
+        for c in node.children() {
+            if p < direct.len() && direct[p].node == c.0 {
+                let d = &direct[p];
+                p += 1;
+                let mut need = [true, true];
+                let mut cands = Vec::new();
+                self.apply(d, c, 0, &mut need, &mut cands);
+                self.collect(res, Some(dir), 1, need, &mut cands);
+                f(c, Tag::of(&Effective::from_candidates(cands)));
+            } else {
+                f(c, inherited);
+            }
+        }
     }
 
     /// The primary label of `node`, if any.

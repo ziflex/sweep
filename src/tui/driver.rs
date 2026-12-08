@@ -1,7 +1,7 @@
 //! Scanner integration for the explorer: one driver thread per session runs
 //! scan *generations* on the session's long-lived [`Engine`].
 //!
-//! A generation is: target discovery (default targets only, on the engine's
+//! A generation is: target discovery (on the engine's
 //! pool via [`Engine::run_blocking`]) → [`Engine::spawn_scan`] (the scanner's
 //! own [`crate::scanner::ScanHandle`]) → volume lookups (pool again). Every
 //! event carries its generation number; the application ignores events of a
@@ -15,6 +15,7 @@
 //! bounded(1) latest-wins (a slow UI sees the newest snapshot, never a
 //! backlog).
 
+use crate::classify::Locations;
 use crate::platform::{FsError, Provider, Volume};
 use crate::report::RootLabel;
 use crate::scanner::{CancelToken, Engine, Exclude, Progress, ScanError, ScanOptions};
@@ -95,6 +96,9 @@ pub enum DriverEvent {
         result: Arc<ScanResult>,
         /// Parallel to `result.roots()` for default targets; empty otherwise.
         labels: Arc<Vec<RootLabel>>,
+        /// Registered locations resolved for this generation (classification
+        /// input); empty when discovery failed for an explicit scan.
+        locations: Arc<Locations>,
     },
     /// No result: discovery was interrupted or the scan could not run.
     Failed {
@@ -261,15 +265,20 @@ fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start, 
         message,
         interrupted,
     };
-    let (roots, labels) = match &s.request.scope {
-        Scope::Paths(p) => (p.clone(), Vec::new()),
-        Scope::Defaults => match discover(engine, env, s) {
-            Ok(ts) => ts,
-            Err(ScanError::Interrupted) => {
-                return out.send(failed("interrupted during target discovery".into(), true));
-            }
-            Err(e) => return out.send(failed(e.to_string(), false)),
-        },
+    // Registered locations are needed for classification whatever is
+    // scanned, so discovery runs for explicit paths too (on the pool,
+    // cancellable). It only decides the roots for the default targets: a
+    // failure of the pool itself leaves an explicit scan without
+    // locations instead of preventing it.
+    let discovered = discover(engine, env, s);
+    let (roots, labels, locations) = match (&s.request.scope, discovered) {
+        (_, Err(ScanError::Interrupted)) => {
+            return out.send(failed("interrupted during target discovery".into(), true));
+        }
+        (Scope::Paths(p), Ok((_, _, locs))) => (p.clone(), Vec::new(), locs),
+        (Scope::Paths(p), Err(_)) => (p.clone(), Vec::new(), Locations::default()),
+        (Scope::Defaults, Ok((roots, labels, locs))) => (roots, labels, locs),
+        (Scope::Defaults, Err(e)) => return out.send(failed(e.to_string(), false)),
     };
     if s.cancel.is_cancelled() {
         return out.send(failed("cancelled before the scan started".into(), true));
@@ -317,6 +326,7 @@ fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start, 
         generation: g,
         result,
         labels: Arc::new(labels),
+        locations: Arc::new(locations),
     }) {
         return false;
     }
@@ -347,7 +357,7 @@ fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start, 
     }
 }
 
-type Discovered = (Vec<PathBuf>, Vec<RootLabel>);
+type Discovered = (Vec<PathBuf>, Vec<RootLabel>, Locations);
 
 fn discover<P: Provider>(
     engine: &Engine<P>,
@@ -366,7 +376,8 @@ fn discover<P: Provider>(
             probe: probe.as_deref(),
         })
     })?;
-    Ok(ts
+    let locations = Locations::from_targets(&env.home, &ts);
+    let (roots, labels) = ts
         .into_iter()
         .map(|t| {
             (
@@ -379,5 +390,6 @@ fn discover<P: Provider>(
                 },
             )
         })
-        .unzip())
+        .unzip();
+    Ok((roots, labels, locations))
 }

@@ -1,5 +1,5 @@
  sweep  1       allocated · sort size ↓
- …┌ Details · Esc closes ↓27 more ───┐前
+ …┌ Details · Esc closes ↓30 more ───┐前
   │Path           /r/very-long-direct│
   │               ory-name-that-will-│…
   │               not-fit/深い階層の │

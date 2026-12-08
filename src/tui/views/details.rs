@@ -20,6 +20,76 @@ fn time(ns: i64, now: i64) -> String {
     }
 }
 
+/// What the classification says about `id` and why. Reads only the
+/// precomputed index; nothing here says what may be removed.
+fn classification_fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
+    use crate::classify::Via;
+    use crate::tui::app::AnalysisState;
+    let Some(d) = app.data.as_ref() else {
+        return Vec::new();
+    };
+    let an = match &d.analysis {
+        AnalysisState::Ready(a) => a,
+        AnalysisState::Pending(_) => return vec![("Label", "classifying…".into())],
+        AnalysisState::Failed(e) => return vec![("Label", format!("unavailable: {e}"))],
+    };
+    let res = &d.result;
+    let eff = an.classification.effective(res, id);
+    let Some(p) = eff.primary else {
+        return vec![("Label", "none: no rule describes this entry".into())];
+    };
+    let describe = |e: &crate::classify::Evidence| -> String {
+        match e.via {
+            Via::Direct => "matched this entry".to_string(),
+            Via::Inherited { from, distance } => {
+                let mut b = Vec::new();
+                res.node(from).path_bytes(&mut b);
+                format!(
+                    "inherited from {} ({} level{} up)",
+                    text::display_path(&b, &app.home),
+                    distance,
+                    if distance == 1 { "" } else { "s" }
+                )
+            }
+        }
+    };
+    let r = p.rule();
+    let mut v = vec![
+        ("Label", r.label.to_string()),
+        (
+            "Role",
+            format!("{} · {}", r.ecosystem.label(), r.kind.label()),
+        ),
+        ("Confidence", p.confidence.as_str().to_string()),
+        (
+            "Evidence",
+            format!(
+                "{} · rule {} · source {}",
+                p.basis().as_str(),
+                r.id,
+                r.source
+            ),
+        ),
+        ("Provenance", describe(&p)),
+    ];
+    for e in &eff.also {
+        let x = e.rule();
+        v.push((
+            "Also",
+            format!(
+                "{} · {}/{} · {} · {} · rule {}",
+                x.label,
+                x.ecosystem.as_str(),
+                x.kind.as_str(),
+                e.confidence.as_str(),
+                describe(e),
+                x.id
+            ),
+        ));
+    }
+    v
+}
+
 /// `(label, value)` pairs for `id`.
 pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
     let Some(res) = app.result() else {
@@ -39,6 +109,7 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
     }
     v.push(("Type", kind_label(n.kind()).to_string()));
     v.push(("State", state_label(n.state()).to_string()));
+    v.extend(classification_fields(app, id));
     if n.state().skipped() {
         // Policy-skipped entries contribute nothing: no size is shown as
         // if it had been measured.

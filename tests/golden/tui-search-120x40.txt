@@ -1,10 +1,10 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
  Search names: a▏  · type all · ^N match name · 4 matches · <t>
-         Size      % Type  Path                                                                         Items Modified
-*    420.0 MB  58.3% dir   /r/cache/                                                                        4 2024-01-02
-     300.0 MB  41.7% dir   /r/apps/                                                                         2 2024-01-02
-+    120.0 MB  16.7% file  /r/cache/data                                                                      2024-01-02
-      12.3 KB   0.0% file  /r/apps/small.txt                                                                  2024-01-02
+         Size      % Type  Label                  Path                                                  Items Modified
+*    420.0 MB  58.3% dir                          /r/cache/                                                 4 2024-01-02
+     300.0 MB  41.7% dir                          /r/apps/                                                  2 2024-01-02
++    120.0 MB  16.7% file                         /r/cache/data                                               2024-01-02
+      12.3 KB   0.0% file                         /r/apps/small.txt                                           2024-01-02
 
 
 
