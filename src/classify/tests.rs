@@ -1,0 +1,1077 @@
+//! Behavioural tests of the classification engine on synthetic scan results.
+//!
+//! Fixtures are built in memory with `ScanBuilder` (no filesystem access, no
+//! process execution): the engine's contract is that it reads only the
+//! immutable result.
+
+use super::*;
+use crate::platform::{Kind as FsKind, Meta};
+use crate::storage::{ChildSpec, NodeId, ScanBuilder, ScanInfo, ScanResult, State};
+use std::collections::BTreeMap;
+
+const HOME: &[u8] = b"/Users/u";
+
+#[derive(Default)]
+struct Tn {
+    kind: Option<FsKind>,
+    alloc: u64,
+    ino: Option<u64>,
+    state: Option<State>,
+    kids: BTreeMap<Vec<u8>, Tn>,
+}
+
+/// Fixture builder: paths relative to the single tree root.
+struct Fx {
+    root: Vec<u8>,
+    top: Tn,
+    next_ino: u64,
+}
+
+impl Fx {
+    fn new(root: &[u8]) -> Fx {
+        Fx {
+            root: root.to_vec(),
+            top: Tn {
+                kind: Some(FsKind::Dir),
+                ..Tn::default()
+            },
+            next_ino: 10,
+        }
+    }
+
+    fn at(&mut self, rel: &[u8]) -> &mut Tn {
+        let mut cur = &mut self.top;
+        for c in rel.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
+            cur = cur.kids.entry(c.to_vec()).or_insert_with(|| Tn {
+                kind: Some(FsKind::Dir),
+                alloc: 64,
+                ..Tn::default()
+            });
+        }
+        cur
+    }
+
+    fn ino(&mut self) -> u64 {
+        self.next_ino += 1;
+        self.next_ino
+    }
+
+    fn dir(&mut self, rel: &[u8]) -> &mut Self {
+        self.at(rel);
+        self
+    }
+
+    fn file(&mut self, rel: &[u8], alloc: u64) -> &mut Self {
+        let ino = self.ino();
+        let n = self.at(rel);
+        n.kind = Some(FsKind::File);
+        n.alloc = alloc;
+        n.ino = Some(ino);
+        self
+    }
+
+    /// Several names of one allocation identity.
+    fn link(&mut self, rel: &[u8], ino: u64, alloc: u64) -> &mut Self {
+        let n = self.at(rel);
+        n.kind = Some(FsKind::File);
+        n.alloc = alloc;
+        n.ino = Some(ino);
+        self
+    }
+
+    fn symlink(&mut self, rel: &[u8]) -> &mut Self {
+        let ino = self.ino();
+        let n = self.at(rel);
+        n.kind = Some(FsKind::Symlink);
+        n.alloc = 0;
+        n.ino = Some(ino);
+        self
+    }
+
+    fn state(&mut self, rel: &[u8], s: State) -> &mut Self {
+        self.at(rel).state = Some(s);
+        self
+    }
+
+    fn build(&mut self) -> ScanResult {
+        let mut b = ScanBuilder::new();
+        let mut ino = 1_000_000u64;
+        let meta = |t: &Tn, ino: &mut u64| {
+            *ino += 1;
+            Meta {
+                kind: t.kind.unwrap_or(FsKind::Dir),
+                dev: 1,
+                ino: t.ino.unwrap_or(*ino),
+                nlink: if t.ino.is_some() { 2 } else { 1 },
+                size: t.alloc,
+                allocated: t.alloc,
+                btime: 7,
+                ..Meta::default()
+            }
+        };
+        let root = b
+            .add_tree(
+                &self.root,
+                &meta(&self.top, &mut ino),
+                self.top.state.unwrap_or(State::Scanned),
+            )
+            .unwrap();
+        let mut queue: Vec<(NodeId, &Tn)> = vec![(root, &self.top)];
+        let mut i = 0;
+        while i < queue.len() {
+            let (id, t) = queue[i];
+            i += 1;
+            if t.kids.is_empty() {
+                continue;
+            }
+            let metas: Vec<Meta> = t.kids.values().map(|k| meta(k, &mut ino)).collect();
+            let first = b
+                .add_children(
+                    id,
+                    t.kids.iter().zip(&metas).map(|((n, k), m)| ChildSpec {
+                        name: n,
+                        meta: Some(m),
+                        kind: m.kind,
+                        state: k.state.unwrap_or(State::Scanned),
+                    }),
+                )
+                .unwrap();
+            for (j, k) in t.kids.values().enumerate() {
+                queue.push((NodeId::from_index(first.index() + j), k));
+            }
+        }
+        b.finish(Vec::new(), ScanInfo::default())
+    }
+}
+
+fn locations() -> Locations {
+    let p = |s: &str| format!("/Users/u/{s}").into_bytes();
+    Locations {
+        home: HOME.to_vec(),
+        targets: vec![
+            ("ai.claude.home", p(".claude")),
+            ("ai.codex.home", p(".codex")),
+            ("rust.cargo", p(".cargo")),
+            ("rust.rustup", p(".rustup")),
+            ("pkg.npm", p(".npm")),
+            ("macos.caches.user", p("Library/Caches")),
+            (
+                "apple.xcode.derived-data",
+                p("Library/Developer/Xcode/DerivedData"),
+            ),
+        ],
+    }
+}
+
+fn run(res: &ScanResult) -> Classification {
+    classify(res, &locations(), 1, &|| false).unwrap()
+}
+
+fn node(res: &ScanResult, path: &str) -> NodeId {
+    find_node(res, path.as_bytes()).unwrap_or_else(|| panic!("no such entry: {path}"))
+}
+
+/// `(rule id, confidence, direct)` of the primary label.
+fn primary(
+    res: &ScanResult,
+    c: &Classification,
+    path: &str,
+) -> Option<(&'static str, Confidence, bool)> {
+    c.primary(res, node(res, path))
+        .map(|e| (e.rule().id, e.confidence, e.is_direct()))
+}
+
+fn ids(res: &ScanResult, c: &Classification, path: &str) -> Vec<&'static str> {
+    let e = c.effective(res, node(res, path));
+    e.primary
+        .iter()
+        .chain(e.also.iter())
+        .map(|e| e.rule().id)
+        .collect()
+}
+
+fn cancel_never() -> bool {
+    false
+}
+
+// ---------------------------------------------------------------------
+// Rule matching
+
+#[test]
+fn claude_code_layout_is_recognized_and_unknown_state_stays_generic() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/projects/-work-app/s1.jsonl", 100)
+        .file(b".claude/history.jsonl", 10)
+        .file(b".claude/settings.json", 1)
+        .file(b".claude/.credentials.json", 1)
+        .file(b".claude/plugins/marketplaces/m/x.json", 5)
+        .file(b".claude/mystery-dir/blob.bin", 7);
+    let res = fx.build();
+    let c = run(&res);
+    use Confidence::*;
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/projects"),
+        Some(("claude.sessions", Recognized, true))
+    );
+    // Below the directory the label is inherited, never promoted to direct.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/projects/-work-app/s1.jsonl"),
+        Some(("claude.sessions", Inferred, false))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/history.jsonl"),
+        Some(("claude.history", Recognized, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/.credentials.json"),
+        Some(("claude.credentials", Recognized, true))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/plugins/marketplaces/m/x.json"),
+        Some(("claude.plugins", Inferred, false))
+    );
+    // Unknown layout: the generic home label, inherited, never a guess.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/mystery-dir/blob.bin"),
+        Some(("claude.home", Inferred, false))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude"),
+        Some(("claude.home", Recognized, true))
+    );
+}
+
+#[test]
+fn entry_scope_labels_do_not_leak_to_children() {
+    let mut fx = Fx::new(HOME);
+    // A directory that happens to have the name of an entry-scope file.
+    fx.file(b".claude/settings.json/inner", 3);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/settings.json").map(|p| p.0),
+        Some("claude.settings")
+    );
+    // The child falls back to the surrounding location, not the entry rule.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.claude/settings.json/inner").map(|p| p.0),
+        Some("claude.home")
+    );
+}
+
+#[test]
+fn codex_only_documented_names_are_labelled() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".codex/history.jsonl", 4)
+        .file(b".codex/sessions/2025/a.jsonl", 9)
+        .file(b".codex/whatever/x", 2);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.codex/history.jsonl").map(|p| p.0),
+        Some("codex.history")
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.codex/whatever/x").map(|p| p.0),
+        Some("codex.home")
+    );
+    // Rules that rest on unverified evidence are never "recognized".
+    for r in rules::all()
+        .iter()
+        .filter(|r| r.source == "codex-unverified" || r.source == "electron-convention")
+    {
+        assert_ne!(r.confidence, Confidence::Recognized, "{}", r.id);
+    }
+}
+
+#[test]
+fn rust_target_needs_cargo_toml_beside_it() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"work/a/Cargo.toml", 1)
+        .file(b"work/a/src/main.rs", 2)
+        .file(b"work/a/target/debug/app", 500)
+        // A directory called `target` with nothing that explains it.
+        .file(b"work/b/target/x", 400)
+        .file(b"work/b/notes.txt", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/work/a/target").map(|p| (p.0, p.1)),
+        Some(("rust.target", Confidence::Inferred))
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/work/a/target/debug/app").map(|p| (p.0, p.2)),
+        Some(("rust.target", false))
+    );
+    assert_eq!(primary(&res, &c, "/Users/u/work/b/target"), None);
+    assert_eq!(primary(&res, &c, "/Users/u/work/b/target/x"), None);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/work/a").map(|p| p.0),
+        Some("project.rust")
+    );
+}
+
+#[test]
+fn rust_target_with_cargo_signature_files_is_recognized() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .file(b"w/target/CACHEDIR.TAG", 1)
+        .file(b"w/target/debug/x", 5);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/w/target"),
+        Some(("rust.target", Confidence::Recognized, true))
+    );
+}
+
+#[test]
+fn conflicting_markers_make_the_artifact_ambiguous() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"mix/Cargo.toml", 1)
+        .file(b"mix/pom.xml", 1)
+        .file(b"mix/target/blob", 100);
+    let res = fx.build();
+    let c = run(&res);
+    let e = c.effective(&res, node(&res, "/Users/u/mix/target"));
+    let p = e.primary.unwrap();
+    assert_eq!(p.confidence, Confidence::Ambiguous);
+    let mut all: Vec<_> = std::iter::once(p)
+        .chain(e.also.iter().copied())
+        .map(|e| e.rule().id)
+        .collect();
+    all.sort_unstable();
+    assert_eq!(all, ["jvm.maven-target", "rust.target"]);
+    // The conflict is deterministic: same primary on a rebuild.
+    let again = run(&res)
+        .primary(&res, node(&res, "/Users/u/mix/target"))
+        .unwrap();
+    assert_eq!(again.rule, p.rule);
+}
+
+#[test]
+fn node_modules_by_evidence() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"p/package.json", 1)
+        .file(b"p/node_modules/.package-lock.json", 1)
+        .file(b"p/node_modules/dep/index.js", 30)
+        .file(b"q/node_modules/dep/index.js", 30);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/p/node_modules"),
+        Some(("node.node-modules", Confidence::Recognized, true))
+    );
+    // Name alone is a hint, flagged as such.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/q/node_modules"),
+        Some(("node.node-modules-unanchored", Confidence::Ambiguous, true))
+    );
+}
+
+#[test]
+fn generic_names_are_never_classified_alone() {
+    let mut fx = Fx::new(HOME);
+    for n in [
+        "target", "build", "dist", "cache", "out", "tmp", "bin", "logs", "coverage", ".cache",
+    ] {
+        fx.file(format!("lone/{n}/f").as_bytes(), 10);
+    }
+    let res = fx.build();
+    let c = run(&res);
+    for n in [
+        "target", "build", "dist", "cache", "out", "tmp", "bin", "logs", "coverage", ".cache",
+    ] {
+        assert_eq!(
+            primary(&res, &c, &format!("/Users/u/lone/{n}")),
+            None,
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn gradle_build_needs_gradle_markers() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"g/build.gradle.kts", 1)
+        .file(b"g/build/classes/x.class", 10)
+        .file(b"h/build/out", 10);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/g/build").map(|p| p.0),
+        Some("jvm.gradle-build")
+    );
+    assert_eq!(primary(&res, &c, "/Users/u/h/build"), None);
+}
+
+#[test]
+fn signature_rules_recognize_by_the_tools_own_files() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"e/venv/pyvenv.cfg", 1)
+        .file(b"e/venv/lib/x.py", 9)
+        .file(b"e/other/lib/x.py", 9)
+        .file(b"b/out/CMakeCache.txt", 2)
+        .dir(b"b/out/CMakeFiles")
+        .file(b"b/only-cache/CMakeCache.txt", 2);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/e/venv"),
+        Some(("python.venv", Confidence::Recognized, true))
+    );
+    assert_eq!(primary(&res, &c, "/Users/u/e/other"), None);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/b/out").map(|p| p.0),
+        Some("cpp.cmake-build")
+    );
+    // One of two signature files is not enough.
+    assert_eq!(primary(&res, &c, "/Users/u/b/only-cache"), None);
+}
+
+#[test]
+fn registered_locations_and_layouts() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".cargo/registry/cache/x/y.crate", 20)
+        .file(b".cargo/bin/tool", 10)
+        .file(b".cargo/credentials.toml", 1)
+        .file(b".rustup/toolchains/stable/bin/rustc", 50)
+        .file(b".npm/_cacache/content", 30)
+        .file(b"Library/Caches/com.example/data", 5)
+        .file(b"Library/Developer/Xcode/DerivedData/App-x/Build/a.o", 60);
+    let res = fx.build();
+    let c = run(&res);
+    let get = |p: &str| primary(&res, &c, p).map(|p| p.0);
+    assert_eq!(get("/Users/u/.cargo/registry"), Some("rust.registry"));
+    assert_eq!(
+        get("/Users/u/.cargo/registry/cache/x/y.crate"),
+        Some("rust.registry")
+    );
+    assert_eq!(get("/Users/u/.cargo/bin"), Some("rust.bin"));
+    assert_eq!(
+        get("/Users/u/.cargo/credentials.toml"),
+        Some("rust.cargo-credentials")
+    );
+    assert_eq!(
+        get("/Users/u/.rustup/toolchains/stable/bin/rustc"),
+        Some("rust.toolchains")
+    );
+    assert_eq!(get("/Users/u/.npm"), Some("node.npm-cache"));
+    assert_eq!(
+        get("/Users/u/Library/Caches/com.example/data"),
+        Some("macos.app-caches")
+    );
+    assert_eq!(
+        get("/Users/u/Library/Developer/Xcode/DerivedData/App-x/Build/a.o"),
+        Some("apple.derived-data")
+    );
+}
+
+#[test]
+fn locations_without_a_scanned_anchor_label_nothing() {
+    // The registry says where `.cargo` is, but this scan does not contain it:
+    // absence from the scan is not evidence about the disk.
+    let mut fx = Fx::new(b"/Users/u/work");
+    fx.file(b"a.txt", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(c.direct_len(), 0);
+}
+
+#[test]
+fn project_markers_inside_opaque_stores_do_not_create_projects() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".cargo/registry/src/idx/serde-1/Cargo.toml", 1)
+        .file(b".cargo/registry/src/idx/serde-1/target/x", 9)
+        .file(b"p/package.json", 1)
+        .file(b"p/node_modules/dep/package.json", 1)
+        .file(b"p/node_modules/dep/node_modules/z/index.js", 3);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.cargo/registry/src/idx/serde-1").map(|p| p.0),
+        Some("rust.registry")
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/.cargo/registry/src/idx/serde-1/target").map(|p| p.0),
+        Some("rust.registry")
+    );
+    assert_eq!(
+        primary(&res, &c, "/Users/u/p/node_modules/dep/node_modules").map(|p| p.0),
+        Some("node.node-modules")
+    );
+}
+
+#[test]
+fn nested_projects_and_monorepos() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"mono/package.json", 1)
+        .file(b"mono/pnpm-workspace.yaml", 1)
+        .file(b"mono/node_modules/.pnpm/x/y", 40)
+        .file(b"mono/crates/core/Cargo.toml", 1)
+        .file(b"mono/crates/core/target/debug/z", 90)
+        .file(b"mono/packages/web/package.json", 1)
+        .file(b"mono/packages/web/node_modules/.bin/vite", 11);
+    let res = fx.build();
+    let c = run(&res);
+    let get = |p: &str| primary(&res, &c, p).map(|p| p.0);
+    assert_eq!(get("/Users/u/mono/node_modules"), Some("node.node-modules"));
+    assert_eq!(get("/Users/u/mono/crates/core/target"), Some("rust.target"));
+    assert_eq!(
+        get("/Users/u/mono/packages/web/node_modules"),
+        Some("node.node-modules")
+    );
+    assert_eq!(get("/Users/u/mono/crates/core"), Some("project.rust"));
+    // `mono` has two markers: the first in table order decides, deterministically.
+    assert_eq!(get("/Users/u/mono"), Some("project.node"));
+}
+
+#[test]
+fn complementary_labels_from_independent_layers() {
+    // A Rust project inside Claude Code's agent worktree directory: the
+    // worktree location and the build output both hold, as separate
+    // layers, and neither erases the other.
+    let mut fx = Fx::new(HOME);
+    fx.file(b"app/.claude/worktrees/w1/Cargo.toml", 1)
+        .file(b"app/.claude/worktrees/w1/target/debug/b", 70)
+        .file(b"app/Cargo.toml", 1);
+    let res = fx.build();
+    let c = run(&res);
+    let t = ids(&res, &c, "/Users/u/app/.claude/worktrees/w1/target");
+    assert_eq!(t[0], "rust.target", "{t:?}");
+    assert!(t.contains(&"claude.project-worktrees"), "{t:?}");
+    let p = c
+        .effective(&res, node(&res, "/Users/u/app/.claude/worktrees/w1/target"))
+        .primary
+        .unwrap();
+    // Direct evidence wins over inherited evidence.
+    assert!(p.is_direct());
+}
+
+#[test]
+fn direct_versus_inherited_provenance() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .file(b"w/target/debug/deps/x.rlib", 9);
+    let res = fx.build();
+    let c = run(&res);
+    let leaf = node(&res, "/Users/u/w/target/debug/deps/x.rlib");
+    let e = c.primary(&res, leaf).unwrap();
+    match e.via {
+        Via::Inherited { from, distance } => {
+            assert_eq!(from, node(&res, "/Users/u/w/target"));
+            assert_eq!(distance, 3);
+        }
+        Via::Direct => panic!("expected inherited"),
+    }
+    assert_eq!(e.provider(leaf), node(&res, "/Users/u/w/target"));
+    assert!(
+        c.primary(&res, node(&res, "/Users/u/w/target"))
+            .unwrap()
+            .is_direct()
+    );
+    // Inherited never reads as stronger than inferred.
+    assert!(e.confidence >= Confidence::Inferred);
+}
+
+#[test]
+fn non_utf8_names_are_matched_by_bytes() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .file(b"w/target/\xff\xfe/blob", 9)
+        .file(b"\xc3\x28/Cargo.toml", 1)
+        .file(b"\xc3\x28/target/x", 1)
+        // Precomposed vs decomposed spellings are different names.
+        .file("w2/caf\u{e9}/package.json".as_bytes(), 1);
+    let res = fx.build();
+    let c = run(&res);
+    let id = res
+        .node(node(&res, "/Users/u/w/target"))
+        .child(b"\xff\xfe")
+        .unwrap();
+    assert_eq!(
+        c.primary(&res, id).map(|e| e.rule().id),
+        Some("rust.target")
+    );
+    let weird = res.node(node(&res, "/Users/u")).child(b"\xc3\x28").unwrap();
+    let t = res.node(weird).child(b"target").unwrap();
+    assert_eq!(c.primary(&res, t).map(|e| e.rule().id), Some("rust.target"));
+}
+
+#[test]
+fn symbolic_links_are_not_followed_or_labelled_as_directories() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .symlink(b"w/target")
+        .file(b"v/Cargo.toml", 1)
+        .dir(b"v/real")
+        .symlink(b"v/real/Cargo.toml");
+    let res = fx.build();
+    let c = run(&res);
+    // A symlink named `target` is not a build directory (and nothing below
+    // it exists in the scan to inherit).
+    let t = node(&res, "/Users/u/w/target");
+    let direct = c.primary(&res, t);
+    assert!(
+        direct.is_none()
+            || direct.unwrap().rule().id != "rust.target"
+            || res.node(t).kind() == FsKind::Dir
+    );
+    // A symlink called Cargo.toml still marks the directory by name only if
+    // it exists: the engine does not resolve it, and creates no project
+    // from content it never reads. It is a name in the scan, as any other.
+    assert!(c.direct_len() >= 1);
+}
+
+#[test]
+fn partial_and_skipped_subtrees_keep_their_uncertainty() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        // Listing of `target` failed: it exists but its contents are unknown.
+        .dir(b"w/target")
+        .state(b"w/target", State::Unreadable)
+        // Excluded by policy: present, not measured.
+        .dir(b"w/vendor")
+        .state(b"w/vendor", State::Excluded);
+    let res = fx.build();
+    let c = run(&res);
+    // The marker beside `target` is enough evidence for the directory,
+    // whatever its contents.
+    assert_eq!(
+        primary(&res, &c, "/Users/u/w/target").map(|p| p.0),
+        Some("rust.target")
+    );
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    assert!(s.incomplete());
+    let g = s.groups(GroupBy::Ecosystem);
+    let rust = g.iter().find(|g| g.key == "rust").unwrap();
+    assert!(
+        rust.exclusive.lower_bound(),
+        "an unreadable artifact is a lower bound"
+    );
+    assert_eq!(rust.exclusive.incomplete, 1);
+}
+
+#[test]
+fn a_marker_in_an_unlisted_directory_proves_nothing() {
+    // `w` was not listed (unreadable): `target` is in the scan only if it
+    // was listed at some other point; here nothing below `w` exists.
+    let mut fx = Fx::new(HOME);
+    fx.dir(b"w").state(b"w", State::Unreadable);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(primary(&res, &c, "/Users/u/w"), None);
+}
+
+#[test]
+fn hostile_names_do_not_confuse_matching() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .file(b"w/target/\x1b[2J\n\rline/x", 3)
+        .file(b"w/Cargo.toml\x00/x", 1)
+        .file(b"w/Cargo.toml.bak", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(
+        primary(&res, &c, "/Users/u/w/target").map(|p| p.0),
+        Some("rust.target")
+    );
+    // Names that merely contain a marker are not markers.
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml.bak", 1).file(b"w/target/x", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(primary(&res, &c, "/Users/u/w/target"), None);
+}
+
+#[test]
+fn case_is_not_folded() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/cargo.toml", 1).file(b"w/target/x", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert_eq!(primary(&res, &c, "/Users/u/w/target"), None);
+}
+
+// ---------------------------------------------------------------------
+// Index
+
+#[test]
+fn effective_agrees_with_the_summary_walk_on_every_entry() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/projects/a/s.jsonl", 10)
+        .file(b".claude/mystery/x", 1)
+        .file(b".cargo/registry/src/i/c-1/Cargo.toml", 4)
+        .file(b"mono/package.json", 1)
+        .file(b"mono/node_modules/d/index.js", 8)
+        .file(b"mono/crates/c/Cargo.toml", 1)
+        .file(b"mono/crates/c/target/CACHEDIR.TAG", 1)
+        .file(b"mono/crates/c/target/debug/x", 8)
+        .file(b"mix/Cargo.toml", 1)
+        .file(b"mix/pom.xml", 1)
+        .file(b"mix/target/z", 3)
+        .file(b"random/a/b/c", 5);
+    let res = fx.build();
+    let c = run(&res);
+    let mut seen = 0;
+    let slots = summary::walk(&res, &c, &cancel_never, |v, _| {
+        seen += 1;
+        let e = c.effective(&res, v.node);
+        assert_eq!(
+            e.primary,
+            v.primary,
+            "{}",
+            res.node(v.node).path().display()
+        );
+        true
+    });
+    assert!(slots.is_some());
+    assert_eq!(seen, res.len());
+}
+
+#[test]
+fn index_is_sparse_and_sorted() {
+    let mut fx = Fx::new(HOME);
+    for i in 0..200 {
+        fx.file(format!("bulk/d{i}/f").as_bytes(), 1);
+    }
+    fx.file(b"p/Cargo.toml", 1).file(b"p/target/x", 1);
+    let res = fx.build();
+    let c = run(&res);
+    assert!(c.direct_len() <= 3, "only labelled entries are stored");
+    assert!(c.fits(&res));
+    assert_eq!(c.generation(), 1);
+    assert!(c.directs().windows(2).all(|w| w[0].node < w[1].node));
+    assert!(c.memory_usage().total() <= 16 * 4 + 64);
+}
+
+#[test]
+fn classification_is_independent_of_insertion_order() {
+    // Same tree built from files listed in different orders.
+    let files: Vec<(&[u8], u64)> = vec![
+        (b"a/Cargo.toml", 1),
+        (b"a/target/CACHEDIR.TAG", 1),
+        (b"a/target/debug/x", 9),
+        (b"b/package.json", 1),
+        (b"b/node_modules/.bin/y", 2),
+        (b".claude/projects/p/s", 3),
+    ];
+    let mut forward = Fx::new(HOME);
+    for (p, s) in &files {
+        forward.file(p, *s);
+    }
+    let mut backward = Fx::new(HOME);
+    for (p, s) in files.iter().rev() {
+        backward.file(p, *s);
+    }
+    let (r1, r2) = (forward.build(), backward.build());
+    let (c1, c2) = (run(&r1), run(&r2));
+    assert_eq!(c1.direct_len(), c2.direct_len());
+    for i in 0..r1.len() {
+        let id = NodeId::from_index(i);
+        let p1 = r1.node(id).path();
+        let a = c1
+            .primary(&r1, id)
+            .map(|e| (e.rule().id, e.confidence, e.is_direct()));
+        let id2 = find_node(&r2, p1.as_os_str().as_encoded_bytes()).unwrap();
+        let b = c2
+            .primary(&r2, id2)
+            .map(|e| (e.rule().id, e.confidence, e.is_direct()));
+        assert_eq!(a, b, "{}", p1.display());
+    }
+}
+
+#[test]
+fn cancellation_returns_nothing() {
+    let mut fx = Fx::new(HOME);
+    for i in 0..10_000 {
+        fx.file(format!("d{i}/f").as_bytes(), 1);
+    }
+    let res = fx.build();
+    assert!(classify(&res, &locations(), 1, &|| true).is_none());
+    let c = classify(&res, &locations(), 1, &|| false).unwrap();
+    assert!(Summary::compute(&res, &c, &|| true).is_none());
+    assert!(unclassified_locations(&res, &c, 0, &|| true).is_none());
+}
+
+#[test]
+fn find_node_is_exact() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"a/b", 1);
+    let res = fx.build();
+    assert!(find_node(&res, b"/Users/u/a/b").is_some());
+    assert!(find_node(&res, b"/Users/u/a//b/").is_some());
+    assert!(find_node(&res, b"/Users/U/a/b").is_none());
+    assert!(find_node(&res, b"/Users/u/a/b/c").is_none());
+    assert!(find_node(&res, b"/Users").is_none());
+    assert!(find_node(&res, b"relative").is_none());
+}
+
+// ---------------------------------------------------------------------
+// Accounting
+
+fn busy_fixture() -> ScanResult {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude/projects/a/s.jsonl", 1000)
+        .file(b".claude/mystery/x", 11)
+        .file(b".cargo/registry/cache/c.crate", 5000)
+        .file(b"mono/package.json", 3)
+        .file(b"mono/node_modules/d/index.js", 800)
+        .file(b"mono/crates/c/Cargo.toml", 2)
+        .file(b"mono/crates/c/target/CACHEDIR.TAG", 1)
+        .file(b"mono/crates/c/target/debug/x", 9000)
+        .file(b"mono/crates/c/src/lib.rs", 40)
+        .file(b"mix/Cargo.toml", 1)
+        .file(b"mix/pom.xml", 1)
+        .file(b"mix/target/z", 30)
+        .file(b"random/a/b/c", 55)
+        .file(b"Library/Caches/com.x/d", 77);
+    fx.build()
+}
+
+#[test]
+fn groups_partition_the_scan_totals() {
+    let res = busy_fixture();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let t = res.totals();
+    let a = s.attributed();
+    assert_eq!(
+        (a.allocated, a.logical, a.unique),
+        (t.allocated, t.logical, t.unique)
+    );
+    for by in GroupBy::ALL {
+        let groups = s.groups(by);
+        let mut alloc = s.unclassified().allocated;
+        let mut unique = s.unclassified().unique;
+        let mut entries = s.unclassified().entries;
+        for g in &groups {
+            alloc += g.exclusive.allocated;
+            unique += g.exclusive.unique;
+            entries += g.exclusive.entries;
+        }
+        assert_eq!(alloc, t.allocated, "{by:?}");
+        assert_eq!(unique, t.unique, "{by:?}");
+        assert_eq!(entries, a.entries, "{by:?}");
+    }
+    assert!(!s.incomplete());
+}
+
+#[test]
+fn nested_artifacts_are_not_counted_twice() {
+    let res = busy_fixture();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    // `mono/crates/c/target` (Rust build) sits inside the `mono` project
+    // (Node) and the `c` project (Rust): its bytes belong to one group.
+    let kind = s.groups(GroupBy::Kind);
+    let build = kind.iter().find(|g| g.key == "build").unwrap();
+    // 64 (dir) + 1 + 64 (debug dir) + 9000 + the ambiguous `mix/target` build
+    // is attributed by its own, ambiguous, label.
+    assert!(build.exclusive.allocated > 9000);
+    // Inclusive figures of a group never exceed the scan total.
+    for by in GroupBy::ALL {
+        for g in s.groups(by) {
+            assert!(g.inclusive_allocated <= s.totals().allocated);
+        }
+    }
+    // Every artifact root's exclusive bytes are within its inclusive bytes.
+    for r in s.artifacts() {
+        assert!(
+            r.exclusive.allocated <= r.inclusive.allocated,
+            "{:?}",
+            r.node
+        );
+    }
+}
+
+#[test]
+fn inclusive_sums_only_outermost_roots_of_a_group() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/package.json", 1)
+        .file(b"w/node_modules/a/package.json", 10)
+        .file(b"w/node_modules/a/node_modules/b/index.js", 100);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let eco = s.groups(GroupBy::Location);
+    let nm = eco.iter().find(|g| g.key == "node.node-modules").unwrap();
+    let root = node(&res, "/Users/u/w/node_modules");
+    assert_eq!(nm.inclusive_allocated, res.node(root).stats().allocated);
+    assert_eq!(nm.exclusive.allocated, res.node(root).stats().allocated);
+}
+
+#[test]
+fn hard_links_across_groups_follow_scan_attribution() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .link(b"w/target/blob", 777, 4096)
+        .link(b"other/blob", 777, 4096);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    let t = res.totals();
+    // Allocated counts both paths (as du), unique only one of them.
+    let a = s.attributed();
+    assert_eq!(a.allocated, t.allocated);
+    assert_eq!(a.unique, t.unique);
+    assert!(t.unique < t.allocated);
+    // The unique bytes are in the group of the first path in scan order.
+    let rust = s
+        .groups(GroupBy::Ecosystem)
+        .into_iter()
+        .find(|g| g.key == "rust")
+        .unwrap();
+    let first_is_rust = res.node(node(&res, "/Users/u/other/blob")).counted();
+    assert_eq!(rust.exclusive.unique >= 4096, !first_is_rust);
+    assert_eq!(a.unique, t.unique);
+}
+
+#[test]
+fn incomplete_scans_stay_lower_bounds() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .file(b"w/target/a", 10)
+        .dir(b"w/target/locked")
+        .state(b"w/target/locked", State::Unreadable)
+        .dir(b"u/deep")
+        .state(b"u", State::Unreadable);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    assert!(s.incomplete());
+    assert!(
+        s.groups(GroupBy::Kind)
+            .iter()
+            .any(|g| g.exclusive.lower_bound())
+    );
+    assert!(s.unclassified().entries > 0);
+    let a = s.attributed();
+    assert_eq!(a.incomplete, res.totals().unreadable);
+}
+
+#[test]
+fn skipped_entries_are_counted_as_skipped_not_as_empty() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .dir(b"w/target")
+        .state(b"w/target", State::Excluded)
+        .file(b"v/x", 4);
+    let res = fx.build();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    assert_eq!(s.attributed().skipped, res.totals().skipped);
+    assert!(res.totals().skipped >= 1);
+}
+
+#[test]
+fn unclassified_discovery_points_at_the_dominant_directory() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b"w/Cargo.toml", 1)
+        .file(b"w/target/x", 10)
+        .file(b"mystery/a/huge.bin", 100_000)
+        .file(b"mystery/b/small", 100)
+        .file(b"tiny/x", 5);
+    let res = fx.build();
+    let c = run(&res);
+    let rows = unclassified_locations(&res, &c, 1000, &cancel_never).unwrap();
+    assert!(!rows.is_empty());
+    let top = &rows[0];
+    // `mystery` and `mystery/a` are dominated by their child holding >= 90%
+    // of the unclassified bytes: the row is the entry itself.
+    assert_eq!(
+        res.node(top.node).path(),
+        std::path::Path::new("/Users/u/mystery/a/huge.bin")
+    );
+    for dominated in ["/Users/u/mystery", "/Users/u/mystery/a"] {
+        let id = node(&res, dominated);
+        assert!(rows.iter().all(|r| r.node != id), "{dominated}");
+    }
+    assert!(rows.iter().all(|r| r.unclassified_allocated >= 1000));
+    // Deterministic order.
+    let again = unclassified_locations(&res, &c, 1000, &cancel_never).unwrap();
+    assert_eq!(rows, again);
+}
+
+#[test]
+fn grouping_orders_largest_first_with_stable_ties() {
+    let res = busy_fixture();
+    let c = run(&res);
+    let s = Summary::compute(&res, &c, &cancel_never).unwrap();
+    for by in GroupBy::ALL {
+        let g = s.groups(by);
+        assert!(g.windows(2).all(|w| {
+            w[0].exclusive.allocated > w[1].exclusive.allocated
+                || (w[0].exclusive.allocated == w[1].exclusive.allocated && w[0].key < w[1].key)
+        }));
+    }
+    let again = Summary::compute(&res, &c, &cancel_never).unwrap();
+    assert_eq!(
+        s.groups(GroupBy::Location)
+            .iter()
+            .map(|g| (g.key.clone(), g.exclusive))
+            .collect::<Vec<_>>(),
+        again
+            .groups(GroupBy::Location)
+            .iter()
+            .map(|g| (g.key.clone(), g.exclusive))
+            .collect::<Vec<_>>()
+    );
+}
+
+// ---------------------------------------------------------------------
+// Safety of the vocabulary
+
+#[test]
+fn nothing_in_the_vocabulary_makes_a_policy_claim() {
+    const FORBIDDEN: &[&str] = &[
+        "safe",
+        "disposable",
+        "delete",
+        "remove",
+        "reclaim",
+        "stale",
+        "unused",
+        "junk",
+        "clean",
+        "trash",
+    ];
+    let mut words: Vec<String> = Vec::new();
+    for e in Ecosystem::ALL {
+        words.push(e.as_str().to_owned());
+        words.push(e.label().to_owned());
+    }
+    for k in model::Kind::ALL {
+        words.push(k.as_str().to_owned());
+        words.push(k.label().to_owned());
+    }
+    for c in [
+        Confidence::Recognized,
+        Confidence::Inferred,
+        Confidence::Ambiguous,
+    ] {
+        words.push(c.as_str().to_owned());
+    }
+    for w in words {
+        let l = w.to_ascii_lowercase();
+        for f in FORBIDDEN {
+            assert!(!l.contains(f), "{w}");
+        }
+    }
+}
+
+#[test]
+fn engine_reads_only_the_result() {
+    // The engine has no filesystem or process access of its own: this test
+    // pins it by classifying a result whose paths do not exist anywhere.
+    let mut fx = Fx::new(b"/nonexistent/sweep-test-root");
+    fx.file(b"p/Cargo.toml", 1).file(b"p/target/x", 1);
+    let res = fx.build();
+    let locs = Locations {
+        home: b"/nonexistent/sweep-test-root".to_vec(),
+        targets: Vec::new(),
+    };
+    let c = classify(&res, &locs, 9, &cancel_never).unwrap();
+    assert_eq!(c.generation(), 9);
+    assert!(c.direct_len() >= 2);
+}

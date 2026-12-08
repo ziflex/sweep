@@ -1,0 +1,343 @@
+//! The classification index: a sparse, sorted list of the entries that
+//! carry a *direct* label, plus the rules for turning it into the label of
+//! any entry (direct, inherited, or none).
+//!
+//! * Sparse: only entries with a direct match are stored (16 bytes each);
+//!   everything else is resolved by walking to the nearest labelled
+//!   ancestors. Absolute paths and names are never copied.
+//! * Independent of the storage model: it refers to entries by [`NodeId`]
+//!   and is valid for exactly the scan result it was built from
+//!   ([`Classification::generation`], [`Classification::entries`]).
+//! * Two layers (location and project) can each give an entry one label;
+//!   they complement each other. The primary label is chosen by one total
+//!   order ([`Ordering key`](Cand::key)) used everywhere.
+
+use super::model::{Basis, Confidence, Layer, Rule, RuleId, Scope};
+use crate::storage::{NodeId, ScanResult};
+
+const NO_RULE: u16 = u16::MAX;
+pub(crate) const NO_ALT: u32 = u32::MAX;
+
+/// A rule match on one entry, with the confidence the evidence supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Label {
+    rule: u16,
+    pub confidence: Confidence,
+}
+
+impl Label {
+    pub(crate) const NONE: Label = Label {
+        rule: NO_RULE,
+        confidence: Confidence::Ambiguous,
+    };
+
+    pub(crate) fn new(rule: RuleId, confidence: Confidence) -> Label {
+        Label {
+            rule: rule.0,
+            confidence,
+        }
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        self.rule == NO_RULE
+    }
+
+    pub fn rule_id(self) -> Option<RuleId> {
+        (!self.is_none()).then_some(RuleId(self.rule))
+    }
+}
+
+/// An entry that carries at least one direct label.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Direct {
+    pub node: u32,
+    pub loc: Label,
+    pub proj: Label,
+    /// Start of this entry's conflicting alternatives in `alts` (terminated
+    /// by a `NONE` label), or [`NO_ALT`].
+    pub alt: u32,
+}
+
+// The persistent index costs 16 bytes per labelled entry.
+const _: () = assert!(std::mem::size_of::<Direct>() == 16);
+
+impl Direct {
+    pub(crate) fn label(&self, l: Layer) -> Label {
+        match l {
+            Layer::Location => self.loc,
+            Layer::Project => self.proj,
+        }
+    }
+}
+
+/// How an entry came by a label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// A rule matched this entry itself.
+    Direct,
+    /// The nearest labelled ancestor with subtree scope; `distance` levels
+    /// above. An inherited label is never stronger than `Inferred`.
+    Inherited { from: NodeId, distance: u32 },
+}
+
+/// Why an entry is described the way it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Evidence {
+    pub rule: RuleId,
+    pub confidence: Confidence,
+    pub via: Via,
+}
+
+impl Evidence {
+    pub fn rule(&self) -> &'static Rule {
+        self.rule.rule()
+    }
+
+    pub fn basis(&self) -> Basis {
+        self.rule().basis()
+    }
+
+    pub fn layer(&self) -> Layer {
+        self.rule().layer()
+    }
+
+    /// The entry whose rule produced this evidence.
+    pub fn provider(&self, entry: NodeId) -> NodeId {
+        match self.via {
+            Via::Direct => entry,
+            Via::Inherited { from, .. } => from,
+        }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.via == Via::Direct
+    }
+
+    /// Total order used for choosing the primary label: nearer evidence
+    /// first (direct before inherited, then fewer levels), then the more
+    /// specific basis, then rule order.
+    pub(crate) fn key(&self) -> (u32, u8, u16) {
+        let steps = match self.via {
+            Via::Direct => 0,
+            Via::Inherited { distance, .. } => distance,
+        };
+        (steps, self.rule().basis() as u8, self.rule.0)
+    }
+
+    pub(crate) fn make(label: Label, via: Via) -> Evidence {
+        let confidence = match via {
+            Via::Direct => label.confidence,
+            // Inheritance is not evidence about this entry itself.
+            Via::Inherited { .. } => label.confidence.max(Confidence::Inferred),
+        };
+        Evidence {
+            rule: RuleId(label.rule),
+            confidence,
+            via,
+        }
+    }
+}
+
+/// The labels of one entry: the deterministic primary one used for grouped
+/// reporting, and every complementary or conflicting one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Effective {
+    pub primary: Option<Evidence>,
+    pub also: Vec<Evidence>,
+}
+
+impl Effective {
+    pub(crate) fn from_candidates(mut c: Vec<Evidence>) -> Effective {
+        c.sort_by_key(Evidence::key);
+        let mut it = c.into_iter();
+        Effective {
+            primary: it.next(),
+            also: it.collect(),
+        }
+    }
+
+    pub fn is_unclassified(&self) -> bool {
+        self.primary.is_none()
+    }
+}
+
+/// Memory held by an index, by component.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexMemory {
+    pub direct: usize,
+    pub alternatives: usize,
+}
+
+impl IndexMemory {
+    pub fn total(&self) -> usize {
+        self.direct + self.alternatives
+    }
+}
+
+/// What classification did (for diagnostics and benchmarks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildStats {
+    /// Directories examined for project structure.
+    pub directories: u64,
+    /// Rule matches before conflict resolution.
+    pub matches: u64,
+    pub elapsed: std::time::Duration,
+}
+
+/// The classification of one scan result.
+#[derive(Debug, Clone)]
+pub struct Classification {
+    generation: u64,
+    entries: usize,
+    /// Sorted by node.
+    direct: Vec<Direct>,
+    alts: Vec<Label>,
+    stats: BuildStats,
+}
+
+impl Classification {
+    pub(crate) fn new(
+        generation: u64,
+        entries: usize,
+        direct: Vec<Direct>,
+        alts: Vec<Label>,
+        stats: BuildStats,
+    ) -> Classification {
+        debug_assert!(direct.windows(2).all(|w| w[0].node < w[1].node));
+        Classification {
+            generation,
+            entries,
+            direct,
+            alts,
+            stats,
+        }
+    }
+
+    /// The scan generation this index was built for (as given to
+    /// [`super::classify`]). Applying it to another result is a bug.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Entries of the result it was built from.
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+
+    /// Whether this index belongs to `res` (same number of entries); a
+    /// cheap guard, the generation is the real identity.
+    pub fn fits(&self, res: &ScanResult) -> bool {
+        res.len() == self.entries
+    }
+
+    /// Entries with a direct label.
+    pub fn direct_len(&self) -> usize {
+        self.direct.len()
+    }
+
+    pub fn build_stats(&self) -> BuildStats {
+        self.stats
+    }
+
+    pub fn memory_usage(&self) -> IndexMemory {
+        IndexMemory {
+            direct: self.direct.capacity() * std::mem::size_of::<Direct>(),
+            alternatives: self.alts.capacity() * std::mem::size_of::<Label>(),
+        }
+    }
+
+    pub(crate) fn directs(&self) -> &[Direct] {
+        &self.direct
+    }
+
+    pub(crate) fn find(&self, node: u32) -> Option<&Direct> {
+        self.direct
+            .binary_search_by_key(&node, |d| d.node)
+            .ok()
+            .map(|i| &self.direct[i])
+    }
+
+    /// Direct entries among the ids `lo..hi` (a directory's children).
+    pub(crate) fn range(&self, lo: u32, hi: u32) -> &[Direct] {
+        let a = self.direct.partition_point(|d| d.node < lo);
+        let b = self.direct.partition_point(|d| d.node < hi);
+        &self.direct[a..b]
+    }
+
+    /// Conflicting alternatives of `d` in `layer`.
+    pub(crate) fn alternatives(
+        &self,
+        d: &Direct,
+        layer: Layer,
+    ) -> impl Iterator<Item = Label> + '_ {
+        let start = if d.alt == NO_ALT {
+            None
+        } else {
+            Some(d.alt as usize)
+        };
+        start
+            .into_iter()
+            .flat_map(move |s| self.alts[s..].iter().copied().take_while(|l| !l.is_none()))
+            .filter(move |l| l.rule_id().is_some_and(|r| r.rule().layer() == layer))
+    }
+
+    /// Labels of `node`, direct or inherited from the nearest ancestors,
+    /// and the complementary ones. Reads only the index and the tree.
+    pub fn effective(&self, res: &ScanResult, node: NodeId) -> Effective {
+        let mut cands: Vec<Evidence> = Vec::new();
+        let (mut need_loc, mut need_proj) = (true, true);
+        let (mut cur, mut steps) = (Some(node), 0u32);
+        while let Some(n) = cur {
+            if let Some(d) = self.find(n.0) {
+                for (layer, need) in [
+                    (Layer::Location, &mut need_loc),
+                    (Layer::Project, &mut need_proj),
+                ] {
+                    let l = d.label(layer);
+                    if !*need || l.is_none() {
+                        continue;
+                    }
+                    let Some(rid) = l.rule_id() else { continue };
+                    // An entry-scope label describes only its own entry.
+                    if steps > 0 && rid.rule().scope == Scope::Entry {
+                        continue;
+                    }
+                    let via = if steps == 0 {
+                        Via::Direct
+                    } else {
+                        Via::Inherited {
+                            from: n,
+                            distance: steps,
+                        }
+                    };
+                    cands.push(Evidence::make(l, via));
+                    cands.extend(self.alternatives(d, layer).map(|a| Evidence::make(a, via)));
+                    *need = false;
+                }
+            }
+            if !need_loc && !need_proj {
+                break;
+            }
+            cur = res.node(n).parent();
+            steps += 1;
+        }
+        Effective::from_candidates(cands)
+    }
+
+    /// The primary label of `node`, if any.
+    pub fn primary(&self, res: &ScanResult, node: NodeId) -> Option<Evidence> {
+        self.effective(res, node).primary
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_none_is_not_a_rule() {
+        assert!(Label::NONE.is_none());
+        assert_eq!(Label::NONE.rule_id(), None);
+        assert_eq!(std::mem::size_of::<Label>(), 4);
+    }
+}

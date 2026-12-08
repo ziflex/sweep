@@ -360,6 +360,11 @@ fn run_probes(
     out
 }
 
+/// Ids of every registered target, in registry order (no path resolution).
+pub fn registry_ids() -> Vec<&'static str> {
+    registry::DEFS.iter().map(|d| d.id).collect()
+}
+
 /// Status of a target location, determined by `lstat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
