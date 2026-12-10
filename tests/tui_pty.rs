@@ -1087,12 +1087,41 @@ fn cleanup_review_restores_the_terminal_without_mutation() {
         .spawn()
         .unwrap();
     pty.wait_for(b"big.bin");
+    pty.send(b"I");
+    pty.wait_for("Details · Esc back".as_bytes());
     pty.send(b"7");
     pty.wait_for(b"READ-ONLY");
+    let resize = |pty: &mut Pty, cols, rows| {
+        tcsetwinsize(
+            &pty.slave,
+            Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            Command::new("kill")
+                .args(["-WINCH", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    resize(&mut pty, 39, 9);
+    pty.wait_for(b"Terminal"); // cursor moves can split words at blank cells
+    pty.seen.clear();
+    resize(&mut pty, 80, 16);
+    pty.wait_for(b"priority");
+    pty.send(b"D");
+    pty.wait_for(b"overlap;");
+    pty.seen.clear();
     // Native temporary fixtures may also carry the registered macOS temp
     // label; inspect the blocked view rather than assuming eligibility.
     pty.send(b"vv");
-    pty.wait_for(b"cargo-build-output");
+    pty.wait_for(b"/target");
     pty.send(b"x");
     pty.send(b"q");
     assert_eq!(wait_exit(child).code(), Some(0));

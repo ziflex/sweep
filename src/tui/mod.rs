@@ -512,7 +512,7 @@ impl Harness {
                 && a.search.list.pending.is_none()
                 && a.selection.pending.is_none()
                 && !matches!(a.review.preparation, review::Preparation::Preparing(_))
-                && a.review.rows_pending.is_none()
+                && a.review.rows_pending().is_none()
                 && a.review.accounting_pending.is_none()
         })
     }

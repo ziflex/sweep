@@ -795,9 +795,13 @@ storage selection, classification, plan preparation, review rows and review
 accounting. There are no additional worker threads. Requests own immutable Arc
 handles and selection snapshots. Results carry query IDs and scan binding;
 review rows/accounting also carry plan identity and selection revision. Row
-options are associated with the published rows, so a changed filter does not
-make obsolete rows actionable. Selection changes immediately remove the old
-aggregate. Panic/error paths resolve pending state explicitly.
+state is shared by candidate rendering, inspection and selection. A refresh
+can retain rows for the current plan, options and membership. Selected-only
+membership also depends on the selection revision. A row failure discards the
+presentation and leaves the prepared plan and current selection accounting
+available. The row query can be retried against that plan. A hidden count
+requires a current row revision. Selection changes immediately remove the
+previous aggregate.
 
 Presentation caches contain candidate handles and escaped/wrapped strings, not
 copied trees. Only the inspected observation's details are prepared, and renders
@@ -805,11 +809,17 @@ read cached rows. CLI ordering and typed diagnostic explanations are shared with
 review. Diagnostic category membership and counts use the same planner accessor;
 a consolidated-only capability restriction contributes no individual views.
 
-A rescan request cancels pending preparation. A completed replacement invalidates
-all old review work and drops the plan, selection and caches. Cancellation of a
-rescan retains `Loaded`, including its original requested scope, and never
-installs a late completed replacement after cancellation intent was recorded.
-An initial cancelled scan still exposes its partial observation. Storage-selection
-reconciliation is never used for review candidates. Shutdown closes the same
-worker mailbox and channels before terminal restoration; no new terminal owner,
-filesystem operation, external command or dependency is introduced.
+Review owns its page, focused details and scroll offsets. Ordinary details
+adapt to the terminal only while the ordinary workspace owns the interaction.
+The Review layout supplies the visible candidate and diagnostic row rectangles
+and the inner details and summary viewports to both rendering and navigation.
+
+A replacement request asks for confirmation when either selection is nonempty
+and cancels pending preparation when it starts. Review can browse the original
+snapshot during progress and cancellation. A completed replacement drops the
+old plan, Review selection, estimates and caches. A failed or cancelled rescan
+retains `Loaded` and its request. The application rejects obsolete driver
+results and respects cancellation intent when finalization races with
+completion. An initial cancelled scan can still expose its partial result.
+Storage-selection reconciliation applies to ordinary entries. Shutdown
+closes the query mailbox and channels before terminal restoration.

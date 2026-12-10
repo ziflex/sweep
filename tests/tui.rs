@@ -14,7 +14,7 @@ use sweep::platform::{FsError, SysOp, Volume};
 use sweep::scanner::{self, Engine, Exclude};
 use sweep::storage::{NodeId, ScanResult};
 use sweep::testkit::{MEMFS_TIME_NS, MemFs};
-use sweep::tui::app::{Mode, Phase};
+use sweep::tui::app::{Confirm, Mode, Phase};
 use sweep::tui::driver::DriverEvent;
 use sweep::tui::state::Measure;
 use sweep::tui::{Config, DriverEnv, Harness, Msg, ScanRequest, Scope, View, locate};
@@ -2164,7 +2164,7 @@ fn t6_07_to_15_authoritative_selection_filters_bulk_and_hard_links() {
     t.chars("/b/");
     t.key(KeyCode::Enter);
     assert!(t.settle());
-    assert_eq!(t.app().review.rows.as_ref().unwrap().hidden_selected, 1);
+    assert_eq!(t.app().review.presented_rows().unwrap().hidden_selected, 1);
     t.key(KeyCode::Char('A'));
     assert!(t.settle());
     let r = &t.app().review;
@@ -2215,6 +2215,10 @@ fn t6_18_19_rescans_clear_review_only_when_a_new_result_is_installed() {
     let plan = t.app().review.plan.as_ref().unwrap().0.identity();
     let mut gate = fs.gate("/r/a");
     t.key(KeyCode::Char('r'));
+    assert!(t.app().selection.set.is_empty());
+    assert!(matches!(t.app().mode, Mode::Confirm(Confirm::Rescan(_))));
+    assert_eq!(t.app().generation, 1);
+    t.key(KeyCode::Char('y'));
     gate.entered.recv_timeout(WAIT).unwrap();
     ctrl(&mut t, 'c');
     assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
@@ -2224,6 +2228,7 @@ fn t6_18_19_rescans_clear_review_only_when_a_new_result_is_installed() {
     assert_eq!(t.app().review.selected(), 2);
     assert_eq!(t.app().review.plan.as_ref().unwrap().0.identity(), plan);
     t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
     assert!(t.settle());
     assert_ne!(res(&t).identity(), original.identity());
     assert_eq!(t.app().review.preparation, Preparation::Stale);
@@ -2419,6 +2424,7 @@ fn t6_16_17_20_rapid_changes_reject_obsolete_accounting_and_handles() {
         "initial, cancelled, latest only; pending calculations coalesce"
     );
     t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
     assert!(t.settle());
     t.key(KeyCode::Char('p'));
     assert!(t.settle());
@@ -2444,6 +2450,7 @@ fn t6_19_failed_rescan_and_completion_racing_with_cancel_preserve_review() {
     let identity = t.app().review.plan.as_ref().unwrap().0.identity();
     let mut gate = fs.gate("/r/a");
     t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
     gate.entered.recv_timeout(WAIT).unwrap();
     let generation = t.app().generation;
     t.send(Msg::Progress(ProgressEvent {
@@ -2475,6 +2482,7 @@ fn t6_19_failed_rescan_and_completion_racing_with_cancel_preserve_review() {
     assert_eq!(t.app().review.plan.as_ref().unwrap().0.identity(), identity);
     assert!(Arc::ptr_eq(&res(&t), &original));
     t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
     let generation = t.app().generation;
     t.send(Msg::Driver(DriverEvent::Failed {
         generation,
@@ -2482,6 +2490,11 @@ fn t6_19_failed_rescan_and_completion_racing_with_cancel_preserve_review() {
         interrupted: false,
     }));
     assert!(Arc::ptr_eq(&res(&t), &original));
+    assert!(t.render().contains("Rescan failed"));
+    assert_eq!(
+        t.app().request.scope,
+        t.app().data.as_ref().unwrap().request.scope
+    );
     assert_eq!(t.app().review.selected(), 2);
 }
 #[test]
@@ -2594,4 +2607,436 @@ fn t6_29_shutdown_cancels_review_work_and_releases_the_scan() {
         Err(crossbeam_channel::RecvTimeoutError::Disconnected)
     );
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn t6a_failed_list_cannot_change_selection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sweep::tui::{
+        Runtime,
+        query::{self, Output, QueryFailure, QueryKind, QueryWorker},
+    };
+    let requests = AtomicUsize::new(0);
+    let worker = QueryWorker::spawn_with(Arc::new(move |q, stop| {
+        if q.spec.kind() == QueryKind::ReviewRows && requests.fetch_add(1, Ordering::SeqCst) == 2 {
+            return Some(Output::Failed(QueryFailure {
+                kind: QueryKind::ReviewRows,
+                message: "injected list failure".into(),
+            }));
+        }
+        query::execute(q, stop)
+    }))
+    .unwrap();
+    let fs = review_fixture();
+    let rt = Runtime::with_queries(
+        Engine::new(fs, 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        worker,
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 120, 30);
+    assert!(t.settle());
+    open_review(&mut t);
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    let accounting = t.app().review.accounting.clone().unwrap();
+    t.key(KeyCode::Char('c')); // refresh the same specification
+    assert!(t.settle());
+    let screen = t.render();
+    assert!(screen.contains("List failed: injected list failure"));
+    assert!(!screen.contains("/r/a/target"));
+    for key in ['-', ' ', 'A', 'i', 'o'] {
+        t.key(KeyCode::Char(key));
+        assert_eq!(t.app().review.selected(), 1, "key {key:?} used hidden rows");
+        assert_eq!(t.app().review.accounting.as_ref(), Some(&accounting));
+        assert_eq!(t.app().view, View::Review);
+        assert!(!t.app().review.inspect);
+    }
+    assert!(t.render().contains("visibility unavailable"));
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    assert!(t.render().contains("/r/a/target"));
+    assert_eq!(t.app().review.accounting.as_ref(), Some(&accounting));
+    t.key(KeyCode::Char('-'));
+    assert_eq!(t.app().review.selected(), 0);
+    golden("review-list-failed-120x30", &screen);
+}
+
+#[test]
+fn t6a_review_resize_keeps_review_key_routing() {
+    use sweep::tui::review::Page;
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 120, 14);
+    let path = highlighted_path(&t);
+    t.key(KeyCode::Char('I'));
+    assert!(t.app().details_focus);
+    t.key(KeyCode::Char('j'));
+    let initial_scroll = t.app().details_scroll;
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    t.resize(80, 12);
+    t.key(KeyCode::Char('D'));
+    assert_eq!(t.app().review.page, Page::Diagnostics);
+    assert_eq!(t.app().mode, Mode::Normal);
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().view, View::Explorer);
+    assert_eq!(highlighted_path(&t), path);
+    assert_eq!(t.app().mode, Mode::Details);
+    assert!(t.app().details_scroll <= initial_scroll);
+    t.key(KeyCode::Char('j'));
+    assert_eq!(highlighted_path(&t), path);
+}
+
+fn review_diagnostics_fixture() -> Arc<MemFs> {
+    let fs = review_fixture();
+    fs.file(
+        "/home/u/.claude/projects/fixture/memory/MEMORY.md",
+        1024,
+        4096,
+    );
+    fs
+}
+
+#[test]
+fn t6a_diagnostic_enter_uses_the_visible_highlight() {
+    use sweep::tui::review::Page;
+    let mut t = ready(
+        &review_diagnostics_fixture(),
+        &["/r", "/home/u/.claude"],
+        40,
+        10,
+    );
+    open_review(&mut t);
+    t.key(KeyCode::Char('D'));
+    assert_eq!(t.app().review.page, Page::Diagnostics);
+    assert!(t.app().review.len() > 4, "{:?}", t.app().review.plan);
+    for _ in 0..4 {
+        t.key(KeyCode::Down);
+    }
+    let cursor = t.app().review.cursor;
+    assert_eq!(cursor.index, 4);
+    assert!(
+        cursor.index < cursor.offset + 4,
+        "diagnostic is outside the four displayed rows"
+    );
+    let d = t
+        .app()
+        .review
+        .plan
+        .as_ref()
+        .unwrap()
+        .0
+        .diagnostic_summaries()[cursor.index];
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app().review.spec.diagnostic, Some(d));
+}
+
+#[test]
+fn t6a_refresh_only_retains_compatible_rows_and_rejects_obsolete_failures() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use sweep::tui::{
+        Runtime,
+        query::{self, Answer, Output, QueryFailure, QueryKind, QueryWorker},
+    };
+    let hold = Arc::new(AtomicBool::new(false));
+    let pause = hold.clone();
+    let (entered, notice) = crossbeam_channel::bounded(1);
+    let (release, wait) = crossbeam_channel::bounded(0);
+    let worker = QueryWorker::spawn_with(Arc::new(move |q, stop| {
+        if q.spec.kind() == QueryKind::ReviewRows && pause.swap(false, Ordering::SeqCst) {
+            entered.send((q.id, q.generation)).unwrap();
+            wait.recv().unwrap();
+        }
+        query::execute(q, stop)
+    }))
+    .unwrap();
+    let rt = Runtime::with_queries(
+        Engine::new(review_fixture(), 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        worker,
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 120, 30);
+    assert!(t.settle());
+    open_review(&mut t);
+    let original = t.app().review.presented_rows().unwrap().clone();
+
+    hold.store(true, Ordering::SeqCst);
+    t.key(KeyCode::Char('c'));
+    let (obsolete, generation) = notice.recv_timeout(WAIT).unwrap();
+    assert_eq!(t.app().review.presented_rows(), Some(&original));
+    assert!(t.render().contains("visibility updating"));
+    t.key(KeyCode::Char('A'));
+    assert_eq!(t.app().review.selected(), 0, "bulk waits for publication");
+    t.key(KeyCode::Char(' '));
+    assert_eq!(t.app().review.selected(), 1);
+    assert!(t.app().review.presented_rows().is_some());
+    assert!(t.render().contains("visibility updating"));
+    t.send(Msg::Answer(Answer {
+        id: obsolete,
+        generation,
+        output: Output::Failed(QueryFailure {
+            kind: QueryKind::ReviewRows,
+            message: "obsolete failure".into(),
+        }),
+    }));
+    assert!(!t.render().contains("obsolete failure"));
+    let current_id = t.app().review.rows_pending().unwrap();
+    let mut incompatible = original.clone();
+    incompatible.revision = t.app().review.revision;
+    incompatible.spec.text = "a different filter".into();
+    t.send(Msg::Answer(Answer {
+        id: current_id,
+        generation,
+        output: Output::ReviewRows(Box::new(incompatible)),
+    }));
+    assert_eq!(t.app().review.rows_pending(), Some(current_id));
+    assert_eq!(t.app().review.presented_rows(), Some(&original));
+    release.send(()).unwrap();
+    assert!(t.settle());
+    assert_eq!(t.app().review.presented_rows().unwrap().rows, original.rows);
+    assert!(t.render().contains("0 hidden"));
+
+    t.key(KeyCode::Char('v')); // Selected
+    assert!(t.settle());
+    assert_eq!(t.app().review.len(), 1);
+    hold.store(true, Ordering::SeqCst);
+    t.key(KeyCode::Char('-'));
+    notice.recv_timeout(WAIT).unwrap();
+    assert!(t.app().review.presented_rows().is_none());
+    for key in [' ', '-', 'A', 'i'] {
+        t.key(KeyCode::Char(key));
+        assert_eq!(t.app().review.selected(), 0);
+        assert!(!t.app().review.inspect);
+    }
+    release.send(()).unwrap();
+    assert!(t.settle());
+    assert!(t.app().review.presented_rows().unwrap().rows.is_empty());
+    assert!(t.render().contains("No matching candidates"));
+}
+
+#[test]
+fn t6a_review_modals_and_view_switches_preserve_workspace_state() {
+    use sweep::tui::review::{Input, Page};
+    let mut t = ready(&review_fixture(), &["/r"], 80, 14);
+    let position = highlighted_path(&t);
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.app().mode, Mode::Details);
+    open_review(&mut t); // Direct entry from the ordinary modal.
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    t.key(KeyCode::Char('f'));
+    t.resize(120, 30);
+    t.resize(40, 10);
+    t.send(Msg::Paste("q7".into()));
+    assert!(matches!(t.app().review.input, Some(Input::Minimum(_))));
+    assert_eq!(t.app().view, View::Review);
+    t.key(KeyCode::Esc);
+
+    t.key(KeyCode::Char('V'));
+    assert_eq!(t.app().review.page, Page::Summary);
+    t.key(KeyCode::Char('U'));
+    t.resize(120, 14);
+    assert!(t.render().contains("Clear the entire review selection?"));
+    t.key(KeyCode::Char('7'));
+    assert!(t.app().review.clear_confirm);
+    t.key(KeyCode::Char('n'));
+    t.key(KeyCode::Char('?'));
+    t.resize(80, 14);
+    assert!(matches!(t.app().mode, Mode::Help { .. }));
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().review.page, Page::Summary);
+    t.key(KeyCode::Esc);
+    t.resize(120, 30);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().view, View::Explorer);
+    assert_eq!(highlighted_path(&t), position);
+    assert!(t.app().details && t.app().details_focus);
+
+    t.key(KeyCode::Char('i')); // Close focused ordinary details.
+    t.key(KeyCode::Char('i')); // Open an unfocused ordinary panel.
+    assert!(t.app().details && !t.app().details_focus);
+    t.key(KeyCode::Char('7'));
+    t.resize(40, 10);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Normal, "passive panel stays passive");
+    assert_eq!(highlighted_path(&t), position);
+    t.key(KeyCode::Char('6'));
+    t.key(KeyCode::Tab);
+    assert_eq!(t.app().view, View::Review);
+    t.key(KeyCode::BackTab);
+    assert_eq!(t.app().view, View::Artifacts);
+    t.key(KeyCode::Tab);
+    t.key(KeyCode::Tab);
+    assert_eq!(t.app().view, View::Overview);
+    t.key(KeyCode::BackTab);
+    assert_eq!(t.app().view, View::Review);
+    t.key(KeyCode::Char('2'));
+    assert_eq!(t.app().view, View::Explorer);
+    assert_eq!(t.app().mode, Mode::Normal);
+    assert_eq!(highlighted_path(&t), position);
+    assert_eq!(t.app().review.selected(), 1);
+    assert!(t.app().selection.set.is_empty());
+}
+
+#[test]
+fn t6a_diagnostic_paging_clamps_the_highlight_and_reaches_the_end() {
+    use ratatui::style::Modifier;
+    let mut t = ready(
+        &review_diagnostics_fixture(),
+        &["/r", "/home/u/.claude"],
+        80,
+        20,
+    );
+    open_review(&mut t);
+    t.key(KeyCode::Char('D'));
+    assert!(t.render().contains("visibility unavailable"));
+    let len = t.app().review.len();
+    t.resize(80, len as u16 + 6); // exactly fits
+    t.key(KeyCode::End);
+    assert_eq!(t.app().review.cursor.offset, 0);
+    t.resize(40, len as u16 + 5); // now one row above the viewport
+    assert_eq!(t.app().review.cursor.offset, 1);
+    t.key(KeyCode::Home);
+    t.key(KeyCode::PageDown);
+    assert_eq!(t.app().review.cursor.index, len - 1);
+    t.resize(40, 10);
+    let cursor = t.app().review.cursor;
+    assert_eq!(cursor.offset, len - 4);
+    t.render();
+    let displayed = t.terminal.backend().buffer().cell((0, 6)).unwrap();
+    assert!(displayed.modifier.contains(Modifier::REVERSED));
+    t.key(KeyCode::PageUp);
+    assert_eq!(t.app().review.cursor.index, len.saturating_sub(5));
+    t.key(KeyCode::End);
+    let final_reason = t
+        .app()
+        .review
+        .plan
+        .as_ref()
+        .unwrap()
+        .0
+        .diagnostic_summaries()[len - 1];
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app().review.spec.diagnostic, Some(final_reason));
+
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/plain", 1, 4096);
+    let mut t = ready(&fs, &["/r"], 40, 10);
+    open_review(&mut t);
+    t.key(KeyCode::Char('D'));
+    t.key(KeyCode::End);
+    t.key(KeyCode::Enter);
+    assert_eq!(t.app().review.page, sweep::tui::review::Page::Diagnostics);
+    assert!(t.app().review.is_empty());
+}
+
+#[test]
+fn t6a_details_and_summary_scroll_by_their_visible_height() {
+    let mut t = ready(&review_fixture(), &["/r"], 40, 10);
+    open_review(&mut t);
+    t.key(KeyCode::Enter);
+    t.key(KeyCode::PageDown);
+    assert_eq!(t.app().review.scroll, 4); // 6 body rows minus the details border
+    t.key(KeyCode::Char(' '));
+    assert_eq!(t.app().review.selected(), 0, "the modal covers the row");
+    t.key(KeyCode::End);
+    assert_eq!(t.app().review.scroll, t.app().review.detail_cache.len() - 4);
+    t.resize(120, 30);
+    assert!(t.app().review.focused);
+    assert_eq!(
+        t.app().review.scroll,
+        t.app().review.detail_cache.len().saturating_sub(24)
+    );
+    t.key(KeyCode::Esc); // unfocus the wide details
+    t.key(KeyCode::Esc); // close the details
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    t.key(KeyCode::Char('V'));
+    t.resize(40, 10);
+    t.key(KeyCode::PageDown);
+    assert_eq!(t.app().review.summary_scroll, 6);
+    t.key(KeyCode::End);
+    assert_eq!(
+        t.app().review.summary_scroll,
+        t.app().review.summary_cache.len() - 6
+    );
+    t.key(KeyCode::Down);
+    assert_eq!(
+        t.app().review.summary_scroll,
+        t.app().review.summary_cache.len() - 6
+    );
+    t.resize(120, 50);
+    assert_eq!(t.app().review.summary_scroll, 0);
+    assert!(t.render().contains("READ-ONLY REVIEW SUMMARY"));
+}
+
+#[test]
+fn t6a_rescan_confirmation_and_review_progress_preserve_the_original() {
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 40, 10);
+    let original = res(&t);
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    let ordinary = t.app().selection.set.clone();
+    open_review(&mut t);
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    let plan = t.app().review.plan.as_ref().unwrap().0.identity();
+    let accounting = t.app().review.accounting.clone();
+    t.key(KeyCode::Char('r'));
+    assert!(matches!(t.app().mode, Mode::Confirm(Confirm::Rescan(_))));
+    let screen = t.render();
+    golden("review-rescan-confirm-40x10", &screen);
+    let confirmation = screen
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for text in [
+        "same object at the same path",
+        "plan and estimates",
+        "Cancellation or failure",
+        "y yes",
+    ] {
+        assert!(confirmation.contains(text), "{confirmation}");
+    }
+    t.key(KeyCode::Char('n'));
+    assert_eq!(t.app().generation, 1);
+    assert_eq!(t.app().review.accounting, accounting);
+    assert_eq!(t.app().review.selected(), 1);
+    assert_eq!(t.app().selection.set, ordinary);
+    assert_eq!(t.app().review.plan.as_ref().unwrap().0.identity(), plan);
+
+    let mut gate = fs.gate("/r/a");
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    gate.entered.recv_timeout(WAIT).unwrap();
+    t.key(KeyCode::Char('/'));
+    let screen = t.render();
+    assert!(screen.contains("Rescan in progress"), "{screen}");
+    assert!(screen.contains("Path filter"), "{screen}");
+    t.send(Msg::Progress(sweep::tui::driver::ProgressEvent {
+        generation: t.app().generation,
+        progress: sweep::scanner::Progress {
+            phase: sweep::scanner::Phase::Complete,
+            ..Default::default()
+        },
+    }));
+    assert!(t.render().contains("installing scan"));
+    assert!(Arc::ptr_eq(&res(&t), &original));
+    ctrl(&mut t, 'c');
+    assert!(t.render().contains("Cancelling rescan"));
+    gate.release();
+    assert!(t.settle());
+    assert!(t.render().contains("Rescan cancelled"));
+    assert_eq!(t.app().review.selected(), 1);
+    assert_eq!(t.app().selection.set, ordinary);
+    assert_eq!(t.app().review.accounting, accounting);
+    assert!(Arc::ptr_eq(&res(&t), &original));
 }

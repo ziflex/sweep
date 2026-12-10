@@ -778,3 +778,42 @@ Reproduce with `cargo bench --bench tui -- tui/review --warm-up-time 1
 --measurement-time 1 --sample-size 10`. Benchmark smoke includes a smaller
 fixture. Rendering snapshots and the T6 regression tests document narrow
 terminals, uncertainty, diagnostic counts and selection visibility.
+
+### Task 6a targeted review comparison
+
+The comparisons use the same Apple silicon host, Rust 1.100.1 release profile,
+and synthetic 48,386-entry fixture as Task 6, with 320 potential units.
+Both revisions ran the same benchmark harness. Criterion used ten samples
+and one second of warm-up. The refresh rerun, resize, and rescan measurements
+used two seconds of measurement. Other cases used one second.
+
+| Review operation | Reviewed revision | Task 6a |
+|---|---:|---:|
+| Return from ordinary browsing to cached Review | 55.6 ns | 60.4 ns |
+| Candidate movement and 200×60 frame | 317.9 µs | 321.7 µs |
+| Repeated individual selection, input only | 112.1 ns | 144.7 ns |
+| Add 320 matching units, input only | 17.40 µs | 17.95 µs |
+| Refresh the same list, including publication | 9.31 µs | 8.99 µs |
+| Inject a row failure and publish the retry | 9.52 µs | 9.71 µs |
+| Diagnostic Page Down and Page Up | 46.8 ns | 73.7 ns |
+| Resize open details down to 40×10 and back to 200×60 | 27.02 µs | 28.50 µs |
+| Install a replacement and invalidate Review | 3.63 µs | 1.83 µs |
+
+The selection and diagnostics key paths now check the presented row state
+and viewport. The measured differences are about 33 ns and 27 ns per
+sampled input, respectively. The frame difference fell within Criterion's
+noise threshold. The refresh rerun removed a noisy first estimate, and the
+failure/retry comparison detected no change. The rescan measurement
+includes state invalidation and replacement publication with a shared old
+plan retained by the fixture. It excludes scanning and freeing the last plan
+reference.
+
+The plan retained 4,382,182 capacity-accounted bytes in both runs. The
+default Review presentation retained 8,866 bytes on the reviewed revision
+and 5,120 bytes with Task 6a. Details are prepared when shown. The gated
+200-change test still observed only the initial, cancelled, and latest
+accounting jobs. The existing mailbox and worker resource bounds apply.
+
+Run the `tui/review` group in `cargo bench --bench tui` to compare releases.
+The refresh and failure cases apply query answers synchronously to measure
+query and publication cost without worker scheduling variability.

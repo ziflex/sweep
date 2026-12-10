@@ -1,0 +1,10 @@
+┌ Rescan? ─────────────────────────────┐
+│ Storage selections follow the same   │
+│ object at the same path.             │
+│ Success clears the Review selection, │
+│ plan and estimates.                  │
+│ Cancellation or failure keeps the    │
+│ original scan and selections.        │
+│ y yes · n no                         │
+└──────────────────────────────────────┘
+ y confirm · n cancel

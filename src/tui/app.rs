@@ -678,21 +678,6 @@ impl App {
             Msg::Paste(s) => self.paste(&s),
             Msg::Resize(w, h) => {
                 self.size = (w, h);
-                if matches!(self.mode, Mode::Details) && self.details_as_panel() {
-                    // The modal becomes the (still focused) panel.
-                    self.mode = Mode::Normal;
-                    self.details = true;
-                    self.details_focus = true;
-                } else if self.details
-                    && self.details_focus
-                    && !self.details_as_panel()
-                    && self.mode == Mode::Normal
-                {
-                    // A focused panel that no longer fits becomes the modal.
-                    self.details = false;
-                    self.details_focus = false;
-                    self.mode = Mode::Details;
-                }
                 self.clamp_all();
             }
             Msg::Tick => {}
@@ -722,13 +707,28 @@ impl App {
             self.sync_review_details();
             return;
         }
+        // Shared overlays postpone adapting an ordinary details panel until
+        // it owns the interaction again. Review never enters this path.
+        match self.mode {
+            Mode::Details if self.details_as_panel() => {
+                self.mode = Mode::Normal;
+                self.details = true;
+                self.details_focus = true;
+            }
+            Mode::Normal if self.details && self.details_focus && !self.details_as_panel() => {
+                self.details = false;
+                self.details_focus = false;
+                self.mode = Mode::Details;
+            }
+            _ => {}
+        }
         let h = self.highlighted();
         if h != self.details_entry {
             self.details_entry = h;
             self.details_scroll = 0;
         }
         let shown = matches!(self.mode, Mode::Details) || (self.details && self.details_as_panel());
-        if !shown {
+        if !shown && self.mode == Mode::Normal {
             self.details_focus = false;
         }
         if let Some(id) = h
@@ -767,8 +767,11 @@ impl App {
                 self.scanner_lost = true;
                 let msg = "the scanner stopped unexpectedly; rescans are unavailable".to_string();
                 if self.data.is_some() {
-                    self.phase = Phase::Browsing;
-                    self.message = Some(format!("Error: {msg}"));
+                    if self.phase.scanning() {
+                        self.retain_rescan((!self.cancelled_rescan).then_some(msg.as_str()));
+                    } else {
+                        self.message = Some(format!("Error: {msg}"));
+                    }
                 } else {
                     self.phase = Phase::Failed(msg);
                 }
@@ -840,16 +843,9 @@ impl App {
                 labels,
                 locations,
                 ..
-            } => {
+            } if self.phase.scanning() => {
                 if self.data.is_some() && (self.cancelled_rescan || result.info().interrupted) {
-                    self.phase = Phase::Browsing;
-                    if let Some(d) = &self.data {
-                        self.request = d.request.clone();
-                    }
-                    self.message = Some(
-                        "Rescan cancelled: retained the original scan and review selection".into(),
-                    );
-                    self.cancelled_rescan = true;
+                    self.retain_rescan(None);
                 } else {
                     self.load(result, labels, locations);
                 }
@@ -858,28 +854,18 @@ impl App {
                 message,
                 interrupted,
                 ..
-            } => {
-                let msg = if interrupted {
-                    format!("{message}; press r to scan again")
-                } else {
-                    message
-                };
+            } if self.phase.scanning() => {
                 if self.data.is_some() {
-                    self.phase = Phase::Browsing;
-                    if self.cancelled_rescan || interrupted {
-                        if let Some(d) = &self.data {
-                            self.request = d.request.clone();
-                        }
-                        self.cancelled_rescan = true;
-                        self.message = Some(
-                            "Rescan cancelled: retained the original scan and review selection"
-                                .into(),
-                        );
-                    } else {
-                        self.message = Some(format!("Rescan failed: {msg}"));
-                    }
+                    self.retain_rescan(
+                        (!self.cancelled_rescan && !interrupted).then_some(message.as_str()),
+                    );
                 } else {
-                    self.phase = Phase::Failed(msg);
+                    let message = if interrupted {
+                        format!("{message}; press r to scan again")
+                    } else {
+                        message
+                    };
+                    self.phase = Phase::Failed(message);
                 }
             }
             DriverEvent::Volumes { volumes, .. } => {
@@ -889,7 +875,21 @@ impl App {
                     d.volumes = Some(volumes);
                 }
             }
+            _ => {}
         }
+    }
+
+    fn retain_rescan(&mut self, failure: Option<&str>) {
+        if let Some(data) = &self.data {
+            self.request = data.request.clone();
+        }
+        self.phase = Phase::Browsing;
+        self.message = Some(match failure {
+            Some(error) => {
+                format!("Rescan failed · original scan and selections retained · {error}")
+            }
+            None => "Rescan cancelled · original scan and selections retained".into(),
+        });
     }
 
     /// Installs a new result. Position (directory, highlighted row) is
@@ -927,8 +927,11 @@ impl App {
         let interrupted = self.result().is_some_and(|r| r.info().interrupted);
 
         let mut notes = Vec::new();
+        if !first && self.view == View::Review {
+            notes.push("Rescan complete · new scan installed".into());
+        }
         if had_review {
-            notes.push("New scan: cleanup review selection cleared; enter Review or press p there to prepare a new plan".into());
+            notes.push("Review cleared · p in Review prepares a new plan".into());
         }
         if let Some((old, sel, dir, row)) = carried {
             let carried = sel.len();
@@ -988,21 +991,26 @@ impl App {
             return;
         }
         self.review_answer(a.id, &a.output);
-        let h = self.list_height();
         match a.output {
             Output::Search(rows) if self.search.list.pending == Some(a.id) => {
                 self.search.list.pending = None;
                 self.search.list.error = None;
                 let len = rows.rows.len();
                 self.search.list.rows = Some(rows);
-                self.search.list.cursor.clamp(len, h);
+                self.search
+                    .list
+                    .cursor
+                    .clamp(len, super::views::list_rows_for(self, View::Search));
             }
             Output::Files(rows) if self.files.list.pending == Some(a.id) => {
                 self.files.list.pending = None;
                 self.files.list.error = None;
                 let len = rows.rows.len();
                 self.files.list.rows = Some(rows);
-                self.files.list.cursor.clamp(len, h);
+                self.files
+                    .list
+                    .cursor
+                    .clamp(len, super::views::list_rows_for(self, View::Files));
             }
             Output::Selection(acc) if self.selection.pending == Some(a.id) => {
                 self.selection.pending = None;
@@ -1093,6 +1101,17 @@ impl App {
                     self.enter_review(true);
                     return;
                 }
+                match k.code {
+                    KeyCode::Char('7') => {
+                        self.enter_review(false);
+                        return;
+                    }
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        self.cycle_view(k.code == KeyCode::Tab);
+                        return;
+                    }
+                    _ => {}
+                }
                 if self.details_key(&k) {
                     return;
                 }
@@ -1157,7 +1176,11 @@ impl App {
     }
 
     fn key_normal(&mut self, k: KeyEvent) {
-        if self.details_focus && self.details && self.details_as_panel() {
+        if self.view != View::Review
+            && self.details_focus
+            && self.details
+            && self.details_as_panel()
+        {
             if self.details_key(&k) {
                 return;
             }
@@ -1634,6 +1657,20 @@ impl App {
             self.enter_review(false);
             return;
         }
+        if self.view == View::Review {
+            let origin = self.review.origin.take();
+            self.review.contextual = None;
+            self.mode = if origin == Some((v, true)) {
+                Mode::Details
+            } else {
+                Mode::Normal
+            };
+            if origin.is_none_or(|(origin, _)| origin != v) {
+                self.details_focus = false;
+            }
+        } else if v != self.view && self.mode == Mode::Details {
+            self.mode = Mode::Normal;
+        }
         self.view = v;
         match v {
             View::Explorer if self.explorer.dir.is_none() => {
@@ -1659,6 +1696,9 @@ impl App {
 
     fn move_cursor(&mut self, mv: Move) {
         let h = self.list_height();
+        if h == 0 {
+            return;
+        }
         let len = self.list_len();
         let c = match self.view {
             View::Overview => &mut self.overview,
@@ -1669,8 +1709,10 @@ impl App {
             View::Artifacts => &mut self.artifacts.cursor,
             View::Review => &mut self.review.cursor,
         };
+        let previous = c.index;
         c.apply(mv, len, h);
-        if self.view == View::Review {
+        if self.view == View::Review && previous != c.index {
+            self.review.contextual = None;
             self.review.observation = 0;
             self.review.scroll = 0;
         }
@@ -1690,20 +1732,32 @@ impl App {
     }
 
     fn clamp_all(&mut self) {
-        let h = self.list_height();
+        use super::views::list_rows_for;
+
         let n = self.data.as_ref().map_or(0, |d| d.rows.len());
-        self.overview.clamp(n, h);
+        self.overview.clamp(n, list_rows_for(self, View::Overview));
         let n = self.explorer.listing.as_ref().map_or(0, |l| l.rows.len());
-        self.explorer.cursor.clamp(n, h);
+        self.explorer
+            .cursor
+            .clamp(n, list_rows_for(self, View::Explorer));
         let n = self.files.list.rows.as_ref().map_or(0, |r| r.rows.len());
-        self.files.list.cursor.clamp(n, h);
+        self.files
+            .list
+            .cursor
+            .clamp(n, list_rows_for(self, View::Files));
         let n = self.search.list.rows.as_ref().map_or(0, |r| r.rows.len());
-        self.search.list.cursor.clamp(n, h);
+        self.search
+            .list
+            .cursor
+            .clamp(n, list_rows_for(self, View::Search));
         let n = self.selection.rows.len();
-        self.selection.cursor.clamp(n, h);
+        self.selection
+            .cursor
+            .clamp(n, list_rows_for(self, View::Selection));
         let n = self.artifacts.rows.len();
-        self.artifacts.cursor.clamp(n, h);
-        self.review.cursor.clamp(self.review.len(), h);
+        self.artifacts
+            .cursor
+            .clamp(n, list_rows_for(self, View::Artifacts));
     }
 
     /// The entry under the cursor in the current view.
@@ -1861,14 +1915,14 @@ impl App {
         self.open_dir(n);
         let (len, h) = (
             self.data.as_ref().map_or(0, |d| d.rows.len()),
-            self.list_height(),
+            super::views::list_rows_for(self, View::Overview),
         );
         self.overview.set(i, len, h);
     }
 
     /// Puts the explorer cursor on `id` if it is listed.
     pub(super) fn highlight(&mut self, id: NodeId) {
-        let h = self.list_height();
+        let h = super::views::list_rows_for(self, View::Explorer);
         if let Some(l) = self.explorer.listing.as_ref()
             && let Some(i) = l.position(id)
         {
@@ -1907,7 +1961,7 @@ impl App {
             d.analysis.ready().map(|a| &a.classification),
         );
         self.explorer.listing = Some(listing);
-        let h = self.list_height();
+        let h = super::views::list_rows_for(self, View::Explorer);
         let len = self.list_len_explorer();
         match keep.and_then(|id| self.explorer.listing.as_ref().and_then(|l| l.position(id))) {
             Some(i) => self.explorer.cursor.set(i, len, h),
@@ -2093,7 +2147,10 @@ impl App {
                     .collect();
             }
         }
-        let (h, n) = (self.list_height(), self.artifacts.rows.len());
+        let (h, n) = (
+            super::views::list_rows_for(self, View::Artifacts),
+            self.artifacts.rows.len(),
+        );
         self.artifacts.cursor.clamp(n, h);
     }
 
@@ -2264,14 +2321,17 @@ impl App {
             self.selection.pending =
                 self.query(Spec::Selection(SelectionSpec { roots: effective }));
         }
-        let (len, h) = (self.selection.rows.len(), self.list_height());
+        let (len, h) = (
+            self.selection.rows.len(),
+            super::views::list_rows_for(self, View::Selection),
+        );
         self.selection.cursor.clamp(len, h);
     }
 
     // ------------------------------------------------------------- rescan
 
     fn request_rescan(&mut self, r: Arc<ScanRequest>) {
-        if self.selection.set.is_empty() || self.scanner_lost {
+        if self.scanner_lost || (self.selection.set.is_empty() && self.review.selected() == 0) {
             self.rescan(r);
         } else {
             self.mode = Mode::Confirm(Confirm::Rescan(Arc::new(ScanRequestEq((*r).clone()))));

@@ -621,19 +621,113 @@ fn review(c: &mut Criterion) {
             ));
         })
     });
+    let send_key = |a: &mut App, code| {
+        a.update(
+            Msg::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+            Instant::now(),
+        );
+    };
+    let prepared = || {
+        let mut a = make_app();
+        send_key(&mut a, KeyCode::Char('7'));
+        flush(&mut a);
+        assert_eq!(a.review.len(), units);
+        a
+    };
+    let mut bulk = prepared();
+    key(&mut bulk, KeyCode::Char('A'));
+    assert_eq!(bulk.review.selected(), units);
     g.bench_function("add_matching_input", |b| {
+        b.iter_batched_ref(
+            prepared,
+            |a| key(a, KeyCode::Char('A')),
+            BatchSize::LargeInput,
+        )
+    });
+    let mut refresh = prepared();
+    g.bench_function("same_list_refresh", |b| {
+        b.iter(|| {
+            send_key(&mut refresh, KeyCode::Char('c'));
+            flush(&mut refresh);
+        })
+    });
+    g.bench_function("list_failure_and_recovery", |b| {
+        b.iter(|| {
+            send_key(&mut refresh, KeyCode::Char('c'));
+            let effects = refresh.take_effects();
+            let Some(sweep::tui::app::Effect::Query(q)) = effects.first() else {
+                panic!("expected a rows request");
+            };
+            refresh.update(
+                Msg::Answer(Answer {
+                    id: q.id,
+                    generation: q.generation,
+                    output: Output::Failed(query::QueryFailure {
+                        kind: query::QueryKind::ReviewRows,
+                        message: "injected list failure".into(),
+                    }),
+                }),
+                Instant::now(),
+            );
+            send_key(&mut refresh, KeyCode::Char('c'));
+            flush(&mut refresh);
+        })
+    });
+    let mut diagnostics = prepared();
+    key(&mut diagnostics, KeyCode::Char('D'));
+    diagnostics.update(Msg::Resize(80, 10), Instant::now());
+    assert!(diagnostics.review.len() > 1);
+    g.bench_function("diagnostic_page_keys", |b| {
+        b.iter(|| {
+            key(&mut diagnostics, KeyCode::PageDown);
+            key(&mut diagnostics, KeyCode::PageUp);
+        })
+    });
+    let mut detail = prepared();
+    key(&mut detail, KeyCode::Enter);
+    g.bench_function("resize_open_details", |b| {
+        b.iter(|| {
+            detail.update(Msg::Resize(40, 10), Instant::now());
+            detail.update(Msg::Resize(200, 60), Instant::now());
+        })
+    });
+    let replacement = wide(4);
+    g.bench_function("rescan_invalidation", |b| {
         b.iter_batched(
             || {
                 let mut a = make_app();
-                a.review.plan = Some(plan.clone());
-                a.review.selection = Some(plan.0.selection());
-                a.review.preparation = sweep::tui::review::Preparation::Available;
-                a.review.rows = a_rows(&rowq);
-                a.view = View::Review;
+                send_key(&mut a, KeyCode::Char('7'));
+                let effects = a.take_effects();
+                let Some(sweep::tui::app::Effect::Query(q)) = effects.first() else {
+                    panic!("expected a preparation request");
+                };
+                // Hold the same old plan across samples to measure replacement
+                // publication and UI invalidation without allocator noise.
+                a.update(
+                    Msg::Answer(Answer {
+                        id: q.id,
+                        generation: q.generation,
+                        output: Output::Prepared(plan.clone()),
+                    }),
+                    Instant::now(),
+                );
+                flush(&mut a);
+                key(&mut a, KeyCode::Char('r'));
                 a
             },
-            |mut a| key(&mut a, KeyCode::Char('A')),
-            BatchSize::SmallInput,
+            |mut a| {
+                a.update(
+                    Msg::Driver(DriverEvent::Finished {
+                        generation: a.generation,
+                        result: replacement.clone(),
+                        labels: Default::default(),
+                        locations: Default::default(),
+                    }),
+                    Instant::now(),
+                );
+                assert!(a.review.plan.is_none());
+            },
+            BatchSize::LargeInput,
         )
     });
     // Includes mailbox, worker scheduling, answer application and list/accounting
@@ -684,10 +778,4 @@ fn review(c: &mut Criterion) {
         })
     });
     g.finish();
-}
-fn a_rows(q: &query::Query) -> Option<sweep::tui::review::ReviewRows> {
-    match query::execute(q, &never) {
-        Some(query::Output::ReviewRows(r)) => Some(*r),
-        _ => None,
-    }
 }

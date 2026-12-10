@@ -82,14 +82,27 @@ impl Theme {
     }
 }
 
-/// List rows the current view shows (also the page size).
+pub(super) fn body_rect(area: Rect) -> Rect {
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        return Rect::default();
+    }
+    Rect::new(area.x, area.y + 2, area.width, area.height - 4)
+}
+
+/// List rows for a view (also its page size).
 pub fn list_rows(app: &App) -> usize {
-    let h = app.size.1 as usize;
-    let body = h.saturating_sub(4);
-    let extra = match app.view {
+    list_rows_for(app, app.view)
+}
+
+pub(super) fn list_rows_for(app: &App, view: View) -> usize {
+    if view == View::Review {
+        return review::layout_for_app(app).rows.height as usize;
+    }
+    let body = app.size.1.saturating_sub(4) as usize;
+    let extra = match view {
         View::Overview => overview::HEADER_LINES + 1,
-        View::Explorer | View::Files | View::Search | View::Artifacts | View::Review => 1,
         View::Selection => lists::SELECTION_HEADER_LINES + 1,
+        _ => 1,
     };
     body.saturating_sub(extra).max(1)
 }
@@ -117,7 +130,7 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
     let w = area.width;
     let header = Rect::new(area.x, area.y, w, 1);
     let context = Rect::new(area.x, area.y + 1, w, 1);
-    let body = Rect::new(area.x, area.y + 2, w, area.height - 4);
+    let body = body_rect(area);
     let status = Rect::new(area.x, area.y + area.height - 2, w, 1);
     let hints = Rect::new(area.x, area.y + area.height - 1, w, 1);
 
@@ -236,24 +249,39 @@ pub fn completeness(app: &App) -> Option<(&'static str, bool)> {
     }
 }
 
-fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
-    if app.view == View::Review {
-        let message = app
-            .message
-            .as_ref()
-            .map_or_else(|| review::status(app), Clone::clone);
-        return Line::from(Span::styled(text::fit(&message, w).into_owned(), t.mark()));
+fn rescan_status(app: &App) -> Option<String> {
+    if app.data.is_none() || !app.phase.scanning() {
+        return None;
     }
-    if let Some(m) = &app.message {
+    Some(if app.phase == Phase::Cancelling {
+        "Cancelling rescan · Ctrl+C again quits".into()
+    } else if app.view == View::Review {
+        let phase = match app.phase {
+            Phase::Scanning(crate::scanner::Phase::Complete) => "installing scan",
+            _ => app.phase.label(),
+        };
+        format!(
+            "Rescan in progress · {phase} · {:.0}s",
+            app.elapsed().as_secs_f64()
+        )
+    } else {
+        format!("⟳ rescan: {}", progress::summary(app))
+    })
+}
+
+fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
+    if (app.view != View::Review || app.review.input.is_none())
+        && let Some(message) = rescan_status(app).or_else(|| app.message.clone())
+    {
         return Line::from(Span::styled(
-            text::fit(&format!(" {m}"), w).into_owned(),
+            text::fit(&format!(" {message}"), w).into_owned(),
             t.warn(),
         ));
     }
-    if app.data.is_some() && app.phase.scanning() {
+    if app.view == View::Review {
         return Line::from(Span::styled(
-            text::fit(&format!(" ⟳ rescan: {}", progress::summary(app)), w).into_owned(),
-            t.warn(),
+            text::fit(&review::status(app), w).into_owned(),
+            t.mark(),
         ));
     }
     let mut parts: Vec<String> = Vec::new();
@@ -340,7 +368,7 @@ fn hints_text(app: &App) -> String {
         Mode::Help { .. } => " ↑↓ scroll · Esc close",
         Mode::Details => " ↑↓ scroll · PgUp/PgDn page · g/G top/end · Esc close",
         Mode::Dropped { .. } => " ↑↓ scroll · Esc close",
-        Mode::Normal if app.details_focus => {
+        Mode::Normal if app.view != View::Review && app.details_focus => {
             " details: ↑↓ scroll · PgUp/PgDn page · g/G top/end · Esc back to the list · i close"
         }
         Mode::Normal => {
@@ -508,26 +536,27 @@ fn filter_form(
 }
 
 fn confirm(f: &mut Frame<'_>, t: Theme, area: Rect, c: &Confirm) {
-    let msg = match c {
-        Confirm::ClearSelection => "Clear the whole selection? (nothing on disk changes)",
-        Confirm::Rescan(_) => {
-            "Rescan? Storage selections follow the same object at the same path. A new scan clears cleanup review selections. Cancellation keeps the original scan."
-        }
+    let (title, messages): (&str, &[&str]) = match c {
+        Confirm::ClearSelection => (
+            "Confirm",
+            &["Clear the whole selection? (nothing on disk changes)"],
+        ),
+        Confirm::Rescan(_) => (
+            "Rescan?",
+            &[
+                "Storage selections follow the same object at the same path.",
+                "Success clears the Review selection, plan and estimates.",
+                "Cancellation or failure keeps the original scan and selections.",
+            ],
+        ),
     };
-    let r = centered(area, 60, 6);
-    let inner = r.width.saturating_sub(2) as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let words: Vec<&str> = msg.split(' ').collect();
-    let mut cur = String::from(" ");
-    for w in words {
-        if text::width(&cur) + text::width(w) + 1 > inner {
-            lines.push(Line::from(cur.clone()));
-            cur = String::from(" ");
-        }
-        cur.push_str(w);
-        cur.push(' ');
-    }
-    lines.push(Line::from(cur));
+    let width = area.width.min(60);
+    let mut lines: Vec<Line<'static>> = messages
+        .iter()
+        .flat_map(|message| details::wrap(message, width.saturating_sub(3) as usize))
+        .map(|line| Line::from(format!(" {line}")))
+        .collect();
     lines.push(Line::from(Span::styled(" y yes · n no", t.dim())));
-    modal(f, r, "Confirm", lines);
+    let rect = centered(area, width, lines.len() as u16 + 2);
+    modal(f, rect, title, lines);
 }

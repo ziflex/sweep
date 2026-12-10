@@ -593,14 +593,30 @@ and an interrupted initial scan requires a new scan before planning.
 | `U` | Clear the entire review selection (asks first) |
 | `D` | Full-plan diagnostics; Enter opens the corresponding observations |
 | `V` | Scrollable summary of every selected unit, including hidden units |
-| `x` / `p` | Cancel preparation / prepare or retry |
+| `x` / `p` | Cancel preparation / prepare or retry preparation or a failed candidate list |
 | Esc | Leave input/details/summary, then return to the originating workspace |
 
-Blocked, unsupported and excluded rows cannot be selected. The bulk operation
-adds to the selection; it excludes filtered units and is disabled while the
-matching list is updating. Hidden selected units remain counted. The status line
-reports selected and hidden counts; visibility says "updating" until the current
-list arrives. Text and paste in filter inputs never trigger commands.
+Blocked, unsupported and excluded rows cannot be selected. Space and `-` act
+on the visible highlighted row. A refresh can keep its previous rows visible and
+interactive when the filters and row membership still match. In the **Selected**
+category, changing the selection requires a new list. `A` waits for the
+current list, then adds all matching potential units, including offscreen rows.
+
+A failed list refresh leaves the Review selection and its current accounting in
+place. The failure replaces the candidate rows. Press `p` to retry the list
+against the prepared plan. The hidden count refers to the current selection
+and presented list. It shows “updating” during a refresh and “unavailable”
+when there is no current count or the candidate list is hidden. Text and paste
+in filter inputs never trigger
+commands.
+
+Ordinary details and Review details keep separate focus and scroll positions.
+Esc returns to the originating view and adapts its details to the current
+terminal width. Tab, Shift+Tab, and the numbered view keys keep their usual
+destinations outside text entry and confirmations. The diagnostic footer
+uses one row, so diagnostic pages hold one fewer item than candidate pages.
+Details scroll within their border, and the selected-unit summary scrolls
+through the full Review body.
 
 The default list focuses on potential Cargo whole-artifact units. Full-plan
 counts remain visible. The All list shares the CLI's priority: potential,
@@ -625,19 +641,21 @@ metadata), and live requirements remain outstanding.
 
 ### Rescan behavior
 
-During a rescan the previous result stays authoritative and browsable. Cancelling
-a rescan now **keeps that original result**, including both selections, instead
-of installing the partial replacement. This also applies to cancellation racing
-with completion or occurring during finalization. Initial scans still return a
-browsable partial result when cancelled. A failed rescan retains the original.
+Either a storage selection or a Review selection prompts for confirmation
+before a replacement scan. Review reports progress, cancellation in progress,
+and whether the replacement completed, was cancelled, or failed. While the
+rescan runs, Review continues to show observations from the original scan.
 
-Installing a newly completed scan clears the prepared review, candidate handles,
-review selection, estimates and pending jobs. Review says that a new plan is
-required. No path or identity matching restores cleanup selections. Ordinary
-storage selections still use the existing identity-at-the-same-path contract.
+A successful rescan clears the prepared Review plan, candidate handles, Review
+selection, estimates, and pending jobs. Ordinary storage selections are
+reconciled by object identity at the same path. Cancellation or failure keeps
+the original scan, both selections, and valid Review accounting. The same rule
+holds when cancellation races with finalization or completion. A cancelled
+initial scan can still yield a browsable partial result.
 
 Representative synthetic renders: `tests/golden/tui-review-120x30.txt`,
-`tui-review-diagnostics-120x30.txt` and `tui-review-details-40x10.txt`.
+`tui-review-diagnostics-120x30.txt`, `tui-review-details-40x10.txt`,
+`tui-review-list-failed-120x30.txt`, and `tui-review-rescan-confirm-40x10.txt`.
 
 ```text
  sweep READ-ONLY  1  2  3  4  5  6  Review

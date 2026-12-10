@@ -172,7 +172,11 @@ fn competing_views_keep_their_measurements_in_review_and_cannot_be_selected() {
             spec: app.review.spec.clone(),
         }),
     };
-    app.review.rows_pending = Some(78);
+    app.review.rows = RowState::Refreshing {
+        request: 78,
+        cached: None,
+    };
+    app.review.inspect = true;
     app.review_answer(78, &query::execute(&q, &|| false).unwrap());
     app.sync_review_details();
     let first = app.review.detail_cache.join("\n");

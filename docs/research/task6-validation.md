@@ -81,3 +81,44 @@ Clones, snapshots, unobserved links and filesystem metadata limit estimates.
 Live qualification must bind new evidence to the exact reviewed unit. Native
 execution requires a separate explicitly reviewed implementation and authorization.
 No cleanup operation or external cleanup delegation exists here.
+
+## Task 6a interactive correctness
+
+The three focused regressions failed on the reviewed PR head
+`d4f5d1adf87c3be3006b444b931982ad8ac5aed7` and passed with Task 6a.
+
+| Finding | Reviewed behavior | Task 6a behavior |
+|---|---|---|
+| F1 | A failed same-filter refresh hid the rows, and `-` still removed the hidden highlighted unit. | Rendering and candidate actions share one row state. Failure leaves selection and accounting intact. `p` restores the rows using the same plan. |
+| F2 | A narrow resize installed ordinary details mode while Review remained active. The ordinary modal intercepted `D`. | Only the active workspace handles its details. Esc adapts ordinary details to the terminal when returning. |
+| F3 | The 40×10 diagnostic viewport showed four rows. Enter opened the invisible fifth row. | Navigation and rendering share the same rectangle. The fifth row scrolls into view before Enter opens it. |
+
+| Task scenarios | Coverage |
+|---|---|
+| T6A-01–09, 28 | Harness refresh, injected failure and retry, hidden-count states, responsive cached rows, Selected membership, mismatched specification and obsolete failure rejection. |
+| T6A-10–15 | Focused and passive ordinary details, direct and contextual entry, Review details, Page Summary and Diagnostics, text and clear modals, help, repeated resize, Tab and numeric navigation. |
+| T6A-16–21 | Exact fit and one-row overflow, empty diagnostics, highlighted styling, paging, Enter and final row, details and summary viewport endpoints. |
+| T6A-22–27 | Running and cancelling Review status, confirmation with Review alone or both selections, decline, failure, cancellation and late completion, replacement and invalidation. |
+| T6A-29–30 | Native PTY resize and navigation with termios restoration and intact fixture bytes. Existing read-only lint, policy, and synthetic no-I/O checks remain in place. |
+
+The gated 200-change test continues to check that accounting executes only the
+initial, cancelled and newest requests. Representative snapshots cover
+[failed refresh](../../tests/golden/tui-review-list-failed-120x30.txt),
+[narrow details](../../tests/golden/tui-review-details-40x10.txt),
+[diagnostics](../../tests/golden/tui-review-diagnostics-120x30.txt), and
+[rescan confirmation](../../tests/golden/tui-review-rescan-confirm-40x10.txt).
+See [the targeted comparison](../performance.md#task-6a-targeted-review-comparison)
+for the Task 6a measurements. The earlier Task 6 results above apply to the
+reviewed revision.
+
+### Task 6a local verification
+
+On macOS arm64, formatting, Clippy with warnings denied, all 596
+unit and integration tests, CLI/report and TUI goldens, native Darwin
+qualification, all 22 PTY cases, benchmark smoke, and the release build
+passed. Cargo Deny passed with the existing duplicate `syn` warning.
+The AddressSanitizer library, Darwin, scanner, CLI and TUI gate passed.
+
+The six focused Review and details tests passed under Miri. The full
+portable suite was still running at publication. Hosted checks for the
+Task 6a commit are tracked in [PR #7](https://github.com/ziflex/sweep/pull/7).

@@ -26,5 +26,5 @@ cargo-build-output [blocked] Unsupported capability — 1 candidates / 1 observa
 
 
  Reasons overlap; counts include filtered rows. Enter opens observations.
-0 selected · 0 hidden · release: up to 0 B
- ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare · x cance…
+0 selected · visibility unavailable · release: up to 0 B
+ ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare/retry · x…

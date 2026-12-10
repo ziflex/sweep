@@ -21,7 +21,7 @@
           │ i                  details of the highlighted entry (panel on wide terminals)                    │
           │ I                  focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list  │
           │ D                  selection view: entries the last rescan dropped, and why                      │
-          │ r / R              rescan the same locations / rescan only the highlighted directory             │
+          │ r / R              rescan the same locations / highlighted directory · either selection prompts  │
           │ Ctrl+C             stop a scan (initial: partial result; rescan: keep original); again, or idle: │
           │quit                                                                                              │
           │ 7 / p              cleanup review / review the highlighted artifact (also in details); never     │
@@ -29,7 +29,7 @@
           │ v / D / V          review: category / full-plan diagnostics / complete selected-unit summary     │
           │ A / U              review: atomically add all matching potential units (including offscreen) /   │
           │clear review selection                                                                            │
-          │ x / p              review: cancel background preparation / retry; Esc returns to exploration     │
+          │ x / p              cancel Review preparation / prepare or retry a failed list · Esc returns      │
           │ o / [ ]            review: original observation location / switch observations in focused details│
           │ f / c              review: minimum measured size / clear path, size and diagnostic filters; /    │
           │filters paths                                                                                     │

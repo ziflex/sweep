@@ -116,6 +116,42 @@ pub struct ReviewRows {
     pub spec: ListSpec,
     pub hidden_selected: usize,
 }
+/// The only candidate list readers use. A refresh owns its compatible
+/// cached rows, and failure drops them with the request.
+#[derive(Debug, Default)]
+enum RowState {
+    #[default]
+    Unavailable,
+    Refreshing {
+        request: u64,
+        cached: Option<ReviewRows>,
+    },
+    Available(ReviewRows),
+    Failed(String),
+}
+
+impl RowState {
+    fn presented(&self) -> Option<&ReviewRows> {
+        match self {
+            Self::Available(rows)
+            | Self::Refreshing {
+                cached: Some(rows), ..
+            } => Some(rows),
+            _ => None,
+        }
+    }
+
+    fn into_presented(self) -> Option<ReviewRows> {
+        match self {
+            Self::Available(rows)
+            | Self::Refreshing {
+                cached: Some(rows), ..
+            } => Some(rows),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewAccounting {
     pub plan: PlanIdentity,
@@ -146,9 +182,7 @@ pub struct Review {
     pub selection: Option<Selection>,
     pub revision: u64,
     pub spec: ListSpec,
-    pub rows: Option<ReviewRows>,
-    pub rows_pending: Option<u64>,
-    pub rows_error: Option<String>,
+    rows: RowState,
     pub accounting: Option<ReviewAccounting>,
     pub accounting_pending: Option<u64>,
     pub accounting_error: Option<String>,
@@ -157,6 +191,7 @@ pub struct Review {
     pub inspect: bool,
     pub focused: bool,
     pub scroll: usize,
+    pub summary_scroll: usize,
     pub observation: usize,
     pub input: Option<Input>,
     pub clear_confirm: bool,
@@ -164,7 +199,8 @@ pub struct Review {
     pub detail_key: Option<(CandidateId, usize, u16)>,
     pub summary_cache: Vec<String>,
     pub summary_key: Option<(u64, u16)>,
-    pub origin: Option<(View, Mode)>,
+    /// Originating view and whether its narrow details modal was open.
+    pub(super) origin: Option<(View, bool)>,
     pub contextual: Option<NodeId>,
 }
 impl Review {
@@ -178,35 +214,55 @@ impl Review {
         strings(&self.detail_cache)
             + strings(&self.summary_cache)
             + self.spec.text.capacity()
-            + self.rows.as_ref().map_or(0, |r| {
+            + self.presented_rows().map_or(0, |r| {
                 r.rows.capacity() * std::mem::size_of::<CandidateId>() + r.spec.text.capacity()
             })
     }
     pub fn selected(&self) -> usize {
         self.selection.as_ref().map_or(0, Selection::len)
     }
+    pub fn presented_rows(&self) -> Option<&ReviewRows> {
+        self.rows.presented()
+    }
+
+    pub fn rows_pending(&self) -> Option<u64> {
+        match self.rows {
+            RowState::Refreshing { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    pub(super) fn rows_failure(&self) -> Option<&str> {
+        match &self.rows {
+            RowState::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    pub(super) fn hidden_selected(&self) -> Option<usize> {
+        self.presented_rows()
+            .filter(|rows| rows.revision == self.revision)
+            .map(|rows| rows.hidden_selected)
+    }
+
     pub fn candidate(&self) -> Option<&crate::plan::Candidate> {
         if self.page != Page::Candidates {
             return None;
         }
-        let p = &self.plan.as_ref()?.0;
-        let id = match self.page {
-            Page::Summary => self.accounting.as_ref()?.units.get(self.cursor.index),
-            _ => self.rows.as_ref()?.rows.get(self.cursor.index),
-        }?;
-        p.candidate(id).ok()
+        let id = self.presented_rows()?.rows.get(self.cursor.index)?;
+        self.plan.as_ref()?.0.candidate(id).ok()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
     pub fn len(&self) -> usize {
         match self.page {
-            Page::Candidates => self.rows.as_ref().map_or(0, |r| r.rows.len()),
+            Page::Candidates => self.presented_rows().map_or(0, |r| r.rows.len()),
             Page::Diagnostics => self
                 .plan
                 .as_ref()
                 .map_or(0, |p| p.0.diagnostic_summaries().len()),
-            Page::Summary => self.summary_cache.len(),
+            Page::Summary => 0,
         }
     }
     pub fn invalidate(&mut self) {
@@ -359,40 +415,74 @@ pub fn execute(q: &Query, stop: &dyn Fn() -> bool) -> Option<Output> {
 
 impl App {
     pub(super) fn sync_review_details(&mut self) {
-        let width = if self.details_as_panel() {
-            46
-        } else {
-            self.size.0.saturating_sub(4)
-        };
-        let current = self.review.candidate().map(|c| c.id().clone());
-        if self.review.detail_key.as_ref().map(|k| &k.0) != current.as_ref() {
+        use super::views::review::{build_details, build_summary, layout_for_app};
+
+        let layout = layout_for_app(self);
+        self.review
+            .cursor
+            .clamp(self.review.len(), layout.rows.height as usize);
+        if self.review.candidate().is_none() {
+            self.review.inspect = false;
+            self.review.focused = false;
+            self.review.detail_key = None;
+            self.review.detail_cache.clear();
             self.review.observation = 0;
             self.review.scroll = 0;
         }
-        let key = current.map(|id| (id, self.review.observation, width));
-        if key != self.review.detail_key {
-            self.review.detail_cache = super::views::review::build_details(self, width as usize);
-            self.review.detail_key = key;
+        if let Some(detail) = layout.details
+            && let Some(candidate) = self.review.candidate()
+        {
+            let id = candidate.id().clone();
+            if self.review.detail_key.as_ref().map(|k| &k.0) != Some(&id) {
+                self.review.observation = 0;
+                self.review.scroll = 0;
+            }
+            let key = Some((id, self.review.observation, detail.inner.width));
+            if key != self.review.detail_key {
+                self.review.detail_cache = build_details(self, detail.inner.width as usize);
+                self.review.detail_key = key;
+            }
+            self.review.scroll = self.review.scroll.min(
+                self.review
+                    .detail_cache
+                    .len()
+                    .saturating_sub(detail.inner.height as usize),
+            );
         }
-        let key = self
-            .review
-            .accounting
-            .as_ref()
-            .map(|a| (a.revision, self.size.0));
-        if self.review.page == Page::Summary && self.review.summary_key != key {
-            self.review.summary_cache = super::views::review::build_summary(self);
-            self.review.summary_key = key;
+        if self.review.page == Page::Summary && !layout.rows.is_empty() {
+            let key = self
+                .review
+                .accounting
+                .as_ref()
+                .map(|a| (a.revision, layout.rows.width));
+            if self.review.summary_key != key {
+                self.review.summary_cache = build_summary(self, layout.rows.width as usize);
+                self.review.summary_key = key;
+            }
+            self.review.summary_scroll = self.review.summary_scroll.min(
+                self.review
+                    .summary_cache
+                    .len()
+                    .saturating_sub(layout.rows.height as usize),
+            );
         }
-        self.review
-            .cursor
-            .clamp(self.review.len(), self.list_height());
     }
+
+    fn review_highlight_visible(&self) -> bool {
+        let rows = super::views::review::layout_for_app(self).rows;
+        let cursor = self.review.cursor;
+        !rows.is_empty()
+            && cursor.index < self.review.len()
+            && cursor.index.saturating_sub(cursor.offset) < rows.height as usize
+            && cursor.index >= cursor.offset
+    }
+
     pub(super) fn enter_review(&mut self, contextual: bool) {
         if self.data.is_none() {
             return;
         }
         if self.view != View::Review {
-            self.review.origin = Some((self.view, self.mode.clone()));
+            self.review.origin = Some((self.view, self.mode == Mode::Details));
             if contextual {
                 self.review.contextual = self.highlighted();
                 self.review.page = Page::Candidates;
@@ -446,6 +536,9 @@ impl App {
         }
     }
     fn focus_review_context(&mut self) {
+        if self.view != View::Review || self.review.page != Page::Candidates {
+            return;
+        }
         let (Some(node), Some(plan)) = (self.review.contextual, self.review.plan.as_ref()) else {
             return;
         };
@@ -456,12 +549,11 @@ impl App {
             .find(|c| c.observations().any(|o| o.assessment.node == node))
             .map(|c| c.id().clone());
         if let Some(id) = id {
-            if let Some(rows) = &self.review.rows
+            if let Some(rows) = self.review.presented_rows()
                 && let Some(i) = rows.rows.iter().position(|row| row == &id)
             {
-                self.review
-                    .cursor
-                    .set(i, rows.rows.len(), self.list_height());
+                let (len, height) = (rows.rows.len(), self.list_height());
+                self.review.cursor.set(i, len, height);
                 self.review.contextual = None;
                 self.review.inspect = true;
                 self.review.focused = true;
@@ -491,24 +583,24 @@ impl App {
         else {
             return;
         };
-        if self.review.rows.as_ref().is_some_and(|rows| {
-            rows.spec != self.review.spec
-                || (self.review.spec.category == Category::Selected
-                    && rows.revision != self.review.revision)
-        }) {
-            self.review.rows = None;
-        }
-        self.review.rows_error = None;
-        self.review.rows_pending = self.query(Spec::ReviewRows(RowsRequest {
+        let cached = std::mem::take(&mut self.review.rows).into_presented().filter(|rows| {
+            rows.plan == plan.0.identity()
+                && &rows.scan == plan.0.scan_identity()
+                && rows.spec == self.review.spec
+                // Only this category's membership changes with the selection.
+                && (rows.spec.category != Category::Selected || rows.revision == self.review.revision)
+        });
+        self.review.rows = match self.query(Spec::ReviewRows(RowsRequest {
             plan,
             selection,
             revision: self.review.revision,
             spec: self.review.spec.clone(),
-        }));
-        if self.review.rows_pending.is_none() {
-            self.review.rows_error = Some("Background queries unavailable".into());
-        }
+        })) {
+            Some(request) => RowState::Refreshing { request, cached },
+            None => RowState::Failed("Background queries unavailable".into()),
+        };
     }
+
     fn review_selection_changed(&mut self) {
         self.review.revision += 1;
         self.review.summary_cache.clear();
@@ -547,14 +639,11 @@ impl App {
                 self.review_selection_changed();
             }
             Output::ReviewRows(rows)
-                if self.review.rows_pending == Some(id)
-                    && self.review_matches(&rows.plan, &rows.scan, rows.revision) =>
+                if self.review.rows_pending() == Some(id)
+                    && self.review_matches(&rows.plan, &rows.scan, rows.revision)
+                    && rows.spec == self.review.spec =>
             {
-                self.review.rows_pending = None;
-                self.review.rows = Some((**rows).clone());
-                self.review
-                    .cursor
-                    .clamp(self.review.len(), self.list_height());
+                self.review.rows = RowState::Available((**rows).clone());
                 self.focus_review_context();
             }
             Output::ReviewAccounting(a)
@@ -563,9 +652,6 @@ impl App {
             {
                 self.review.accounting_pending = None;
                 self.review.accounting = Some((**a).clone());
-                self.review
-                    .cursor
-                    .clamp(self.review.len(), self.list_height());
             }
             Output::Failed(f) => match f.kind {
                 QueryKind::PreparePlan
@@ -573,9 +659,8 @@ impl App {
                 {
                     self.review.preparation = Preparation::Failed(f.message.clone())
                 }
-                QueryKind::ReviewRows if self.review.rows_pending == Some(id) => {
-                    self.review.rows_pending = None;
-                    self.review.rows_error = Some(f.message.clone());
+                QueryKind::ReviewRows if self.review.rows_pending() == Some(id) => {
+                    self.review.rows = RowState::Failed(f.message.clone());
                 }
                 QueryKind::ReviewAccounting if self.review.accounting_pending == Some(id) => {
                     self.review.accounting_pending = None;
@@ -605,6 +690,7 @@ impl App {
     }
     pub(super) fn invalidate_review(&mut self) {
         if self.review.preparation == Preparation::NotPrepared {
+            self.review.contextual = None;
             return;
         }
         for kind in [
@@ -614,16 +700,14 @@ impl App {
         ] {
             self.effects.push(super::app::Effect::CancelQuery(kind));
         }
-        if self.review.preparation != Preparation::NotPrepared {
-            self.review.invalidate();
-        }
+        self.review.invalidate();
     }
     pub(super) fn review_lost(&mut self, message: &str) {
         if matches!(self.review.preparation, Preparation::Preparing(_)) {
             self.review.preparation = Preparation::Failed(message.into());
         }
-        if self.review.rows_pending.take().is_some() {
-            self.review.rows_error = Some(message.into());
+        if self.review.rows_pending().is_some() {
+            self.review.rows = RowState::Failed(message.into());
         }
         if self.review.accounting_pending.take().is_some() {
             self.review.accounting = None;
@@ -700,21 +784,34 @@ impl App {
             }
             return true;
         }
-        if self.review.inspect && (self.review.focused || !self.details_as_panel()) {
-            let max = super::views::review::detail_lines(self)
-                .len()
-                .saturating_sub(self.size.1.saturating_sub(6) as usize);
-            if let Some(scroll) =
-                super::app::scroll_key(&k, self.review.scroll, self.list_height(), max)
-            {
+        let layout = super::views::review::layout_for_app(self);
+        if self.review.page == Page::Summary
+            && let Some(offset) = super::app::scroll_key(
+                &k,
+                self.review.summary_scroll,
+                layout.rows.height as usize,
+                self.review
+                    .summary_cache
+                    .len()
+                    .saturating_sub(layout.rows.height as usize),
+            )
+        {
+            self.review.summary_scroll = offset;
+            return true;
+        }
+        if let Some(detail) = &layout.details
+            && (detail.modal || self.review.focused)
+        {
+            let height = detail.inner.height as usize;
+            let max = self.review.detail_cache.len().saturating_sub(height);
+            if let Some(scroll) = super::app::scroll_key(&k, self.review.scroll, height, max) {
                 self.review.scroll = scroll;
                 return true;
             }
             match k.code {
                 KeyCode::Esc => {
-                    if self.details_as_panel() {
-                        self.review.focused = false;
-                    } else {
+                    self.review.focused = false;
+                    if detail.modal {
                         self.review.inspect = false;
                     }
                     return true;
@@ -737,10 +834,27 @@ impl App {
                 _ => {}
             }
         }
+        if layout.details.is_some_and(|detail| detail.modal)
+            && matches!(k.code, KeyCode::Char(' ' | '-' | 'A'))
+        {
+            return true;
+        }
         match k.code {
-            KeyCode::Char('p') => self.prepare_review(),
+            KeyCode::Char('p') => {
+                if self.review.preparation == Preparation::Available {
+                    if matches!(
+                        self.review.rows,
+                        RowState::Failed(_) | RowState::Unavailable
+                    ) {
+                        self.run_review_rows();
+                    }
+                } else {
+                    self.prepare_review();
+                }
+            }
             KeyCode::Char('x') => self.cancel_review_preparation(),
             KeyCode::Char('v') => {
+                self.review.contextual = None;
                 self.review.page = Page::Candidates;
                 self.review.spec.category = self.review.spec.category.next();
                 self.review.spec.diagnostic = None;
@@ -748,22 +862,26 @@ impl App {
                 self.run_review_rows();
             }
             KeyCode::Char('D') => {
+                self.review.contextual = None;
                 self.review.page = Page::Diagnostics;
                 self.review.inspect = false;
                 self.review.cursor = Cursor::default();
             }
             KeyCode::Char('V') => {
+                self.review.contextual = None;
                 self.review.page = Page::Summary;
                 self.review.inspect = false;
+                self.review.summary_scroll = 0;
                 self.review.cursor = Cursor::default();
             }
             KeyCode::Enter if self.review.page == Page::Diagnostics => {
-                if let Some(d) = self
-                    .review
-                    .plan
-                    .as_ref()
-                    .and_then(|p| p.0.diagnostic_summaries().get(self.review.cursor.index))
-                    .copied()
+                if self.review_highlight_visible()
+                    && let Some(d) = self
+                        .review
+                        .plan
+                        .as_ref()
+                        .and_then(|p| p.0.diagnostic_summaries().get(self.review.cursor.index))
+                        .copied()
                 {
                     self.review.page = Page::Candidates;
                     self.review.spec = ListSpec {
@@ -776,31 +894,29 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Char('i' | 'I') => {
-                if self.review.candidate().is_some() {
+                if self.review_highlight_visible() && self.review.candidate().is_some() {
                     self.review.inspect = if k.code == KeyCode::Char('i') {
                         !self.review.inspect
                     } else {
                         true
                     };
-                    self.review.focused = k.code != KeyCode::Char('i');
+                    self.review.focused = self.review.inspect
+                        && (k.code != KeyCode::Char('i') || !self.details_as_panel());
                     self.review.scroll = 0;
                 }
             }
             KeyCode::Char('o') => {
-                if let Some(id) = self
-                    .review
-                    .candidate()
-                    .and_then(|c| c.observations().nth(self.review.observation))
-                    .map(|o| o.assessment.node)
+                if self.review_highlight_visible()
+                    && let Some(id) = self
+                        .review
+                        .candidate()
+                        .and_then(|c| c.observations().nth(self.review.observation))
+                        .map(|o| o.assessment.node)
                 {
-                    self.view = View::Explorer;
+                    self.switch_view(View::Explorer);
                     self.mode = Mode::Normal;
-                    let parent = self
-                        .result()
-                        .and_then(|r| r.node(id).parent())
-                        .unwrap_or(id);
-                    self.open_dir(parent);
-                    self.highlight(id);
+                    self.details_focus = false;
+                    self.goto(id);
                 }
             }
             KeyCode::Char(' ' | '-' | 'A') => self.review_select(k.code),
@@ -809,25 +925,33 @@ impl App {
                     self.review.clear_confirm = true;
                 }
             }
-            KeyCode::Char('/') => self.review.input = Some(Input::Path),
+            KeyCode::Char('/') => {
+                self.review.contextual = None;
+                self.review.input = Some(Input::Path);
+            }
             KeyCode::Char('f') => {
+                self.review.contextual = None;
                 self.review.input = Some(Input::Minimum(self.review.spec.min_size.to_string()))
             }
             KeyCode::Char('c') => {
+                self.review.contextual = None;
                 self.review.spec.text.clear();
                 self.review.spec.min_size = 0;
                 self.review.spec.diagnostic = None;
                 self.run_review_rows();
             }
             KeyCode::Char('m') => {
+                self.review.contextual = None;
                 self.review.spec.measure = self.review.spec.measure.next();
                 self.run_review_rows();
             }
             KeyCode::Char('s') => {
+                self.review.contextual = None;
                 self.review.spec.sort = self.review.spec.sort.next();
                 self.run_review_rows();
             }
             KeyCode::Char('S') => {
+                self.review.contextual = None;
                 self.review.spec.reverse = !self.review.spec.reverse;
                 self.run_review_rows();
             }
@@ -837,9 +961,8 @@ impl App {
                 } else if self.review.page != Page::Candidates {
                     self.review.page = Page::Candidates;
                     self.review.cursor = Cursor::default();
-                } else if let Some((v, mode)) = self.review.origin.clone() {
-                    self.view = v;
-                    self.mode = mode;
+                } else if let Some((view, _)) = self.review.origin {
+                    self.switch_view(view);
                 }
             }
             _ => return false,
@@ -847,12 +970,16 @@ impl App {
         true
     }
     fn review_select(&mut self, key: KeyCode) {
-        if self.review.page != Page::Candidates {
+        if self.review.page != Page::Candidates || self.review.presented_rows().is_none() {
             return;
         }
-        if self.review.rows_pending.is_some() && key == KeyCode::Char('A') {
+        let bulk = key == KeyCode::Char('A');
+        if bulk && self.review.rows_pending().is_some() {
             self.message =
                 Some("Wait for the current filtered list before adding all matching units".into());
+            return;
+        }
+        if !self.review_highlight_visible() {
             return;
         }
         let id = self.review.candidate().map(|c| c.id().clone());
@@ -862,11 +989,11 @@ impl App {
             return;
         };
         let before = selection.len();
-        let result = if key == KeyCode::Char('A') {
+        let result = if bulk {
             let ids = self
                 .review
                 .rows
-                .as_ref()
+                .presented()
                 .into_iter()
                 .flat_map(|r| &r.rows)
                 .filter(|id| {

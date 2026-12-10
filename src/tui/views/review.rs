@@ -8,10 +8,69 @@ use crate::tui::review::{Input, Page, Preparation};
 use crate::tui::text;
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Margin, Rect},
     text::Line,
     widgets::{Block, Clear, Paragraph},
 };
+
+pub(in crate::tui) struct Layout {
+    pub heading: Rect,
+    pub rows: Rect,
+    pub footer: Rect,
+    pub details: Option<DetailsLayout>,
+}
+
+pub(in crate::tui) struct DetailsLayout {
+    pub outer: Rect,
+    pub inner: Rect,
+    pub modal: bool,
+}
+
+pub(in crate::tui) fn layout_for_app(app: &App) -> Layout {
+    layout(
+        app,
+        super::body_rect(Rect::new(0, 0, app.size.0, app.size.1)),
+    )
+}
+
+fn layout(app: &App, body: Rect) -> Layout {
+    let mut main = body;
+    let details = if !body.is_empty() && app.review.inspect && app.review.candidate().is_some() {
+        let modal = !app.details_as_panel();
+        let outer = if modal {
+            centered(body, body.width.saturating_sub(2), body.height)
+        } else {
+            let width = super::PANEL_WIDTH.min(body.width / 2);
+            main.width -= width;
+            Rect::new(main.right(), main.y, width, main.height)
+        };
+        Some(DetailsLayout {
+            outer,
+            inner: outer.inner(Margin::new(1, 1)),
+            modal,
+        })
+    } else {
+        None
+    };
+    let (heading, footer) = match app.review.page {
+        Page::Candidates => (1, 0),
+        Page::Diagnostics => (1, 1),
+        Page::Summary => (0, 0),
+    };
+    let heading = heading.min(main.height);
+    let footer = footer.min(main.height - heading);
+    Layout {
+        heading: Rect::new(main.x, main.y, main.width, heading),
+        rows: Rect::new(
+            main.x,
+            main.y + heading,
+            main.width,
+            main.height - heading - footer,
+        ),
+        footer: Rect::new(main.x, main.bottom() - footer, main.width, footer),
+        details,
+    }
+}
 
 pub fn estimate(e: Option<Estimate>) -> String {
     match e {
@@ -202,7 +261,7 @@ pub fn build_details(app: &App, width: usize) -> Vec<String> {
     }
     lines.push(shared::LIMITATION.into());
     lines.push("Live requirements remain outstanding. Review changes nothing on disk.".into());
-    wrap(lines, width.saturating_sub(2))
+    wrap(lines, width)
 }
 fn sharing(e: Estimate) -> Vec<String> {
     vec![
@@ -220,10 +279,7 @@ fn sharing(e: Estimate) -> Vec<String> {
         ),
     ]
 }
-pub fn detail_lines(app: &App) -> &[String] {
-    &app.review.detail_cache
-}
-pub fn build_summary(app: &App) -> Vec<String> {
+pub fn build_summary(app: &App, width: usize) -> Vec<String> {
     let (Some(handle), Some(a)) = (app.review.plan.as_ref(), app.review.accounting.as_ref()) else {
         return Vec::new();
     };
@@ -285,7 +341,7 @@ pub fn build_summary(app: &App) -> Vec<String> {
             ));
         }
     }
-    wrap(lines, app.size.0.saturating_sub(2) as usize)
+    wrap(lines, width)
 }
 pub fn hints(app: &App) -> &'static str {
     if app.review.input.is_some() {
@@ -297,7 +353,7 @@ pub fn hints(app: &App) -> &'static str {
     if app.review.inspect && (app.review.focused || !app.details_as_panel()) {
         return " ↑↓ scroll · PgUp/PgDn page · [/] observation · Esc back · o location";
     }
-    " ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare · x cancel · Esc back · ? help"
+    " ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare/retry · x cancel · Esc back · ? help"
 }
 pub fn status(app: &App) -> String {
     let r = &app.review;
@@ -311,13 +367,13 @@ pub fn status(app: &App) -> String {
     if matches!(r.input, Some(Input::Path)) {
         return format!("Path filter: {}▏", text::display(r.spec.text.as_bytes()));
     }
-    let visibility = if r.rows_pending.is_some() {
+    let shows_candidate_list = r.page == Page::Candidates && (!r.inspect || app.details_as_panel());
+    let visibility = if shows_candidate_list && r.rows_pending().is_some() {
         "visibility updating".into()
+    } else if let Some(hidden) = r.hidden_selected().filter(|_| shows_candidate_list) {
+        format!("{hidden} hidden")
     } else {
-        format!(
-            "{} hidden",
-            r.rows.as_ref().map_or(0, |r| r.hidden_selected)
-        )
+        "visibility unavailable".into()
     };
     let estimate = if r.accounting_pending.is_some() {
         "Calculating".into()
@@ -335,12 +391,20 @@ pub fn status(app: &App) -> String {
 }
 pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
     let r = &app.review;
-    let heading = format!(
-        " READ-ONLY REVIEW · {} · {} · {}",
-        r.spec.category.label(),
-        r.spec.measure.label(),
-        r.spec.sort.label()
-    );
+    let notice = r
+        .input
+        .as_ref()
+        .and_then(|_| super::rescan_status(app).or_else(|| app.message.clone()));
+    let heading = if let Some(notice) = notice {
+        format!(" {notice}")
+    } else {
+        format!(
+            " READ-ONLY REVIEW · {} · {} · {}",
+            r.spec.category.label(),
+            r.spec.measure.label(),
+            r.spec.sort.label()
+        )
+    };
     f.render_widget(
         Paragraph::new(text::fit(&heading, context.width as usize).into_owned()),
         context,
@@ -369,6 +433,7 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
         );
         return;
     }
+    let layout = layout(app, body);
     if r.page == Page::Summary {
         let lines = if r.accounting_pending.is_some() {
             vec!["Calculating current selection…".into()]
@@ -380,34 +445,27 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
         } else {
             r.summary_cache
                 .iter()
-                .skip(r.cursor.index)
-                .take(body.height as usize)
+                .skip(r.summary_scroll)
+                .take(layout.rows.height as usize)
                 .cloned()
                 .collect()
         };
         f.render_widget(
             Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
-            body,
+            layout.rows,
         );
+        render_clear_confirmation(f, app, body);
         return;
     }
-    let (main, panel) = if r.inspect && app.details_as_panel() {
-        let w = 46.min(body.width / 2);
-        (
-            Rect::new(body.x, body.y, body.width - w, body.height),
-            Some(Rect::new(body.x + body.width - w, body.y, w, body.height)),
-        )
-    } else {
-        (body, None)
-    };
+    let width = layout.rows.width as usize;
     let count = r.plan.as_ref().map(|p| p.0.counts()).unwrap_or_default();
     let counts = format!(
         " Potential {} · blocked {} · excluded {} · unsupported {} (D reasons)",
         count.potential, count.blocked, count.excluded, count.unsupported
     );
     f.render_widget(
-        Paragraph::new(text::fit(&counts, main.width as usize).into_owned()),
-        Rect::new(main.x, main.y, main.width, 1),
+        Paragraph::new(text::fit(&counts, width).into_owned()),
+        layout.heading,
     );
     if r.page == Page::Diagnostics {
         if let Some(p) = &r.plan {
@@ -416,7 +474,7 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                     .iter()
                     .enumerate()
                     .skip(r.cursor.offset)
-                    .take(main.height.saturating_sub(2) as usize)
+                    .take(layout.rows.height as usize)
                     .map(|(i, d)| {
                         Line::styled(
                             text::fit(
@@ -428,7 +486,7 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                                     d.candidate_count,
                                     d.observation_count
                                 ),
-                                main.width as usize,
+                                width,
                             )
                             .into_owned(),
                             if i == r.cursor.index {
@@ -439,45 +497,32 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                         )
                     })
                     .collect::<Vec<_>>();
-            f.render_widget(
-                Paragraph::new(lines),
-                Rect::new(
-                    main.x,
-                    main.y + 1,
-                    main.width,
-                    main.height.saturating_sub(2),
-                ),
-            );
+            f.render_widget(Paragraph::new(lines), layout.rows);
             f.render_widget(
                 Paragraph::new(
                     text::fit(
                         " Reasons overlap; counts include filtered rows. Enter opens observations.",
-                        main.width as usize,
+                        width,
                     )
                     .into_owned(),
                 ),
-                Rect::new(
-                    main.x,
-                    main.y + main.height.saturating_sub(1),
-                    main.width,
-                    1,
-                ),
+                layout.footer,
             );
         }
     } else {
         let mut lines = Vec::new();
-        if let Some(error) = &r.rows_error {
+        if let Some(error) = r.rows_failure() {
             lines.push(Line::from(format!(
-                "List failed: {}",
+                "List failed: {} · p retries",
                 text::display(error.as_bytes())
             )));
-        } else if let (Some(rows), Some(p)) = (&r.rows, &r.plan) {
+        } else if let (Some(rows), Some(p)) = (r.presented_rows(), &r.plan) {
             for (i, id) in rows
                 .rows
                 .iter()
                 .enumerate()
                 .skip(r.cursor.offset)
-                .take(main.height.saturating_sub(1) as usize)
+                .take(layout.rows.height as usize)
             {
                 if let Ok(c) = p.0.candidate(id) {
                     let selected = r.selection.as_ref().is_some_and(|s| s.contains(id));
@@ -485,7 +530,7 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                         text::size(r.spec.measure.of(&o.measured), !o.complete)
                     });
                     let path = text::display_path(c.path.as_os_str().as_encoded_bytes(), &app.home);
-                    let row = if main.width >= 95 {
+                    let row = if width >= 95 {
                         format!(
                             "{} {:11} {:>12} {:20} {} {}",
                             if selected { "*" } else { " " },
@@ -505,7 +550,7 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                         )
                     };
                     lines.push(Line::styled(
-                        text::fit(&row, main.width as usize).into_owned(),
+                        text::fit(&row, width).into_owned(),
                         if i == r.cursor.index {
                             t.cursor()
                         } else if selected {
@@ -521,23 +566,20 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                     "No matching candidates · v categories · D diagnostics",
                 ));
             }
-        } else {
+        } else if r.rows_pending().is_some() {
             lines.push(Line::from("Preparing candidate list…"));
+        } else {
+            lines.push(Line::from("Candidate list unavailable · p retries"));
         }
-        f.render_widget(
-            Paragraph::new(lines),
-            Rect::new(
-                main.x,
-                main.y + 1,
-                main.width,
-                main.height.saturating_sub(1),
-            ),
-        );
+        let mut paragraph = Paragraph::new(lines);
+        if r.rows_failure().is_some() {
+            paragraph = paragraph.wrap(ratatui::widgets::Wrap { trim: false });
+        }
+        f.render_widget(paragraph, layout.rows);
     }
-    if r.inspect {
-        let area =
-            panel.unwrap_or_else(|| centered(body, body.width.saturating_sub(2), body.height));
-        let height = area.height.saturating_sub(2) as usize;
+    if let Some(detail) = layout.details {
+        let area = detail.outer;
+        let height = detail.inner.height as usize;
         let lines = r
             .detail_cache
             .iter()
@@ -556,7 +598,11 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
             area,
         );
     }
-    if r.clear_confirm {
+    render_clear_confirmation(f, app, body);
+}
+
+fn render_clear_confirmation(f: &mut Frame<'_>, app: &App, body: Rect) {
+    if app.review.clear_confirm {
         let area = centered(body, 60, 5);
         f.render_widget(Clear, area);
         f.render_widget(
