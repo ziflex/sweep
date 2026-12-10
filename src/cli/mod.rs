@@ -207,6 +207,23 @@ cloud, documents, project, source, repository, platform, home."
         common: Traversal,
         paths: Vec<PathBuf>,
     },
+    /// Assess potential whole-artifact cleanup units (read-only)
+    #[command(
+        after_help = "With no paths, scans your home directory. Only recognized Cargo build output
+can be a potential cleanup unit. Review still requires live qualification."
+    )]
+    Plan {
+        /// Hide rows with allocated size below this (lower bounds stay visible)
+        #[arg(long)]
+        min_size: Option<String>,
+        /// Maximum rows listed (0 = unlimited)
+        #[arg(long, default_value_t = 20, allow_negative_numbers = true)]
+        top: i64,
+        #[command(flatten)]
+        input: ScanInput,
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
+    },
     /// List the recognized scan targets and whether they exist
     Targets {
         /// Machine-readable JSON on stdout
@@ -250,6 +267,17 @@ struct Traversal {
     /// Sort by allocated or logical size
     #[arg(long, default_value = "allocated")]
     sort: String,
+    #[command(flatten)]
+    input: ScanInput,
+    #[command(flatten)]
+    probe: ProbeArgs,
+    /// Print timing and memory figures to stderr
+    #[arg(long, hide = true)]
+    timings: bool,
+}
+
+#[derive(Debug, Args)]
+struct ScanInput {
     /// Machine-readable JSON on stdout (schema: docs/json-output.md)
     #[arg(long)]
     json: bool,
@@ -268,14 +296,9 @@ struct Traversal {
     /// Disable the progress line on stderr
     #[arg(long)]
     no_progress: bool,
-    #[command(flatten)]
-    probe: ProbeArgs,
     /// Metadata backend: fstatat or bulk (getattrlistbulk)
     #[arg(long, hide = true)]
     metadata_backend: Option<String>,
-    /// Print timing and memory figures to stderr
-    #[arg(long, hide = true)]
-    timings: bool,
 }
 
 #[derive(Debug, Args)]
@@ -375,12 +398,12 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
                 &Launch {
                     sort: &a.common.sort,
                     min_size: a.min_size.as_deref(),
-                    exclude: &a.common.exclude,
-                    cross_devices: a.common.cross_devices,
-                    follow_symlinks: a.common.follow_symlinks,
-                    workers: a.common.workers,
+                    exclude: &a.common.input.exclude,
+                    cross_devices: a.common.input.cross_devices,
+                    follow_symlinks: a.common.input.follow_symlinks,
+                    workers: a.common.input.workers,
                     probe: a.common.probe.enabled(),
-                    metadata_backend: a.common.metadata_backend.as_deref(),
+                    metadata_backend: a.common.input.metadata_backend.as_deref(),
                 },
                 &[],
             )
@@ -429,6 +452,12 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
             &common,
             &paths,
         ),
+        Some(Cmd::Plan {
+            min_size,
+            top,
+            input,
+            paths,
+        }) => run_plan(d, &input, &paths, min_size.as_deref(), top),
         Some(Cmd::Targets { json, probe }) => run_targets(d, json, &probe),
         Some(Cmd::Disk { json, paths }) => run_disk(d, json, &paths),
         Some(Cmd::Version) => run_version(d),
@@ -539,9 +568,9 @@ impl<P: Provider> Deps<'_, P> {
 /// Bare `sweep` prints the report instead of opening the explorer when an
 /// option that only makes sense for the report was given.
 fn report_requested(a: &ScanArgs, m: &clap::ArgMatches) -> bool {
-    a.common.json
+    a.common.input.json
         || a.depth.is_some()
-        || a.common.no_progress
+        || a.common.input.no_progress
         || a.common.timings
         || m.value_source("top") == Some(ValueSource::CommandLine)
 }
@@ -635,7 +664,7 @@ struct Plan {
     exclude: Exclude,
 }
 
-fn validate(t: &Traversal, top: i64) -> Result<Plan, Fail> {
+fn validate(t: &ScanInput, sort: &str, top: i64) -> Result<Plan, Fail> {
     if t.follow_symlinks {
         return Err(usage(
             "--follow-symlinks is not available in this release: symbolic links are never followed",
@@ -647,7 +676,7 @@ fn validate(t: &Traversal, top: i64) -> Result<Plan, Fail> {
     if top < 0 {
         return Err(usage("--top must not be negative"));
     }
-    let sort: SortKey = t.sort.parse().map_err(Fail::Usage)?;
+    let sort: SortKey = sort.parse().map_err(Fail::Usage)?;
     Ok(Plan {
         sort,
         workers: if t.workers == 0 {
@@ -661,7 +690,7 @@ fn validate(t: &Traversal, top: i64) -> Result<Plan, Fail> {
 }
 
 fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -> Res {
-    let mut plan = validate(&a.common, a.top)?;
+    let mut plan = validate(&a.common.input, &a.common.sort, a.top)?;
     let min_size = match &a.min_size {
         Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
         None => 0,
@@ -672,8 +701,8 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
         _ if explicit => 1,
         _ => 0,
     };
-    plan.exclude = compile_exclude(d, &a.common.exclude)?;
-    let provider = (d.provider)(a.common.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    plan.exclude = compile_exclude(d, &a.common.input.exclude)?;
+    let provider = (d.provider)(a.common.input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
     let engine = Engine::new(provider, plan.workers);
 
     let mut roots = Vec::new();
@@ -694,7 +723,7 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
             });
         }
     }
-    let res = scan(d, &engine, roots, &plan, &a.common)?;
+    let res = scan(d, &engine, roots, &plan, &a.common.input)?;
     if !explicit
         && !res.info().interrupted
         && res.roots().iter().all(|r| r.status == RootStatus::Missing)
@@ -706,7 +735,7 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
     }
     let mut meta = d.meta();
     meta.params = report::ScanParams {
-        cross_devices: a.common.cross_devices,
+        cross_devices: a.common.input.cross_devices,
         exclude: plan.exclude_raw.clone(),
         workers: plan.workers,
     };
@@ -720,13 +749,13 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
     };
     let t0 = Instant::now();
     let rep = report::build_scan(&res, opts, &meta);
-    d.emit(&rep, a.common.json, |r, w, o| {
+    d.emit(&rep, a.common.input.json, |r, w, o| {
         report::write_scan_text(r, w, o)
     })?;
     if a.common.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, a.common.json, explicit, meta.default_targets)
+    finish(d, &res, a.common.input.json, explicit, meta.default_targets)
 }
 
 fn compile_exclude<P: Provider>(d: &Deps<'_, P>, raw: &[String]) -> Result<Exclude, Fail> {
@@ -747,7 +776,7 @@ fn scan<P: Provider>(
     engine: &Engine<P>,
     roots: Vec<PathBuf>,
     plan: &Plan,
-    t: &Traversal,
+    t: &ScanInput,
 ) -> Result<ScanResult, Fail> {
     let mut opts = ScanOptions::new(roots);
     opts.exclude = plan.exclude.clone();
@@ -839,20 +868,20 @@ fn run_files<P: Provider>(
     t: &Traversal,
     paths: &[PathBuf],
 ) -> Res {
-    let mut plan = validate(t, top)?;
+    let mut plan = validate(&t.input, &t.sort, top)?;
     let min = report::parse_size(min_size).map_err(Fail::Usage)?;
-    plan.exclude = compile_exclude(d, &t.exclude)?;
-    let provider = (d.provider)(t.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    plan.exclude = compile_exclude(d, &t.input.exclude)?;
+    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
     let roots = if paths.is_empty() {
         vec![d.home.clone()]
     } else {
         paths.iter().map(|p| d.expand(p)).collect()
     };
     let engine = Engine::new(provider, plan.workers);
-    let res = scan(d, &engine, roots, &plan, t)?;
+    let res = scan(d, &engine, roots, &plan, &t.input)?;
     let mut meta = d.meta();
     meta.params = report::ScanParams {
-        cross_devices: t.cross_devices,
+        cross_devices: t.input.cross_devices,
         exclude: plan.exclude_raw.clone(),
         workers: plan.workers,
     };
@@ -867,11 +896,13 @@ fn run_files<P: Provider>(
         },
         &meta,
     );
-    d.emit(&rep, t.json, |r, w, o| report::write_files_text(r, w, o))?;
+    d.emit(&rep, t.input.json, |r, w, o| {
+        report::write_files_text(r, w, o)
+    })?;
     if t.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, t.json, true, false)
+    finish(d, &res, t.input.json, true, false)
 }
 
 struct ArtifactArgs<'x> {
@@ -910,7 +941,7 @@ fn run_artifacts<P: Provider>(
     paths: &[PathBuf],
 ) -> Res {
     use crate::classify::{self, Ecosystem, GroupBy, Locations, Selector, Summary};
-    let mut plan = validate(t, a.top)?;
+    let mut plan = validate(&t.input, &t.sort, a.top)?;
     let min_size = match a.min_size {
         Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
         None => 0,
@@ -925,8 +956,8 @@ fn run_artifacts<P: Provider>(
             report::units::quote(a.group_by.as_bytes())
         ))
     })?;
-    plan.exclude = compile_exclude(d, &t.exclude)?;
-    let provider = (d.provider)(t.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    plan.exclude = compile_exclude(d, &t.input.exclude)?;
+    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
     let roots = if paths.is_empty() {
         vec![d.home.clone()]
     } else {
@@ -937,7 +968,7 @@ fn run_artifacts<P: Provider>(
     // explicit paths: they decide which scanned directories are recognized
     // as a tool's home.
     let targets = d.resolve_targets(&engine, t.probe.enabled())?;
-    let res = scan(d, &engine, roots, &plan, t)?;
+    let res = scan(d, &engine, roots, &plan, &t.input)?;
     let locs = Locations::from_targets(&d.home, &targets);
     let cancel = d.cancel.clone();
     let stop = || cancel.is_cancelled();
@@ -950,7 +981,7 @@ fn run_artifacts<P: Provider>(
     })?;
     let mut meta = d.meta();
     meta.params = report::ScanParams {
-        cross_devices: t.cross_devices,
+        cross_devices: t.input.cross_devices,
         exclude: plan.exclude_raw.clone(),
         workers: plan.workers,
     };
@@ -971,13 +1002,71 @@ fn run_artifacts<P: Provider>(
         u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
     )
     .map_err(|e| Fail::Exit(EXIT_ERROR, e.to_string()))?;
-    d.emit(&rep, t.json, |r, w, o| {
+    d.emit(&rep, t.input.json, |r, w, o| {
         report::write_artifacts_text(r, w, o)
     })?;
     if t.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, t.json, true, false)
+    finish(d, &res, t.input.json, true, false)
+}
+
+fn run_plan<P: Provider>(
+    d: &mut Deps<'_, P>,
+    input: &ScanInput,
+    paths: &[PathBuf],
+    min_size: Option<&str>,
+    top: i64,
+) -> Res {
+    use crate::classify::{Locations, classify};
+    use crate::plan::{Error, Plan};
+
+    let mut traversal = validate(input, "allocated", top)?;
+    let min_size = min_size
+        .map(report::parse_size)
+        .transpose()
+        .map_err(Fail::Usage)?
+        .unwrap_or(0);
+    traversal.exclude = compile_exclude(d, &input.exclude)?;
+    let provider = (d.provider)(input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let mut roots = if paths.is_empty() {
+        vec![d.home.clone()]
+    } else {
+        paths.iter().map(|p| d.expand(p)).collect()
+    };
+    // The scanner takes the first spelling of a duplicate root. Order only
+    // this command's inputs so the representative is stable across permutations.
+    roots.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
+    let engine = Engine::new(provider, traversal.workers);
+    let resolved = d.resolve_targets(&engine, false)?;
+    let res = scan(d, &engine, roots, &traversal, input)?;
+    if res.info().interrupted {
+        return Err(Fail::Exit(
+            EXIT_INTERRUPTED,
+            "interrupted during scanning".into(),
+        ));
+    }
+    let cancel = d.cancel.clone();
+    let stop = || cancel.is_cancelled();
+    let interrupted = || Fail::Exit(EXIT_INTERRUPTED, "interrupted during planning".into());
+    let plan_error = |e: Error| match e {
+        Error::Cancelled | Error::InterruptedScan => interrupted(),
+        other => Fail::Exit(EXIT_ERROR, other.to_string()),
+    };
+    let locs = Locations::from_targets(&d.home, &resolved);
+    let classification = classify(&res, &locs, 0, &stop).ok_or_else(interrupted)?;
+    let plan = Plan::build(&res, &classification, &stop).map_err(plan_error)?;
+    let opts = report::PlanOptions {
+        top: top as usize,
+        min_size,
+    };
+    let rep =
+        report::build_plan(&plan, &plan.selection(), opts, &d.meta(), &stop).map_err(plan_error)?;
+    if stop() {
+        return Err(interrupted());
+    }
+    d.emit(&rep, input.json, |r, w, o| report::write_plan_text(r, w, o))?;
+    finish(d, &res, input.json, true, false)
 }
 
 fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) -> Res {

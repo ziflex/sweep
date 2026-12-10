@@ -6,9 +6,11 @@
 //! and field order (docs/json-output.md); additions are new enum values only.
 
 mod artifacts;
+mod plan;
 mod text;
 pub mod units;
 
+pub use plan::{PlanOptions, PlanReport, build_plan, write_plan_text};
 pub use units::{format_bytes, format_count, format_size, format_ucount, parse_size, safe};
 
 use crate::platform::Volume;
@@ -535,14 +537,30 @@ fn class_label(is: &Issue) -> &'static str {
 }
 
 fn issues_of(res: &ScanResult, m: &Meta) -> Issues {
+    match issues_from(res, m, res.issues_in_order(), &|| {
+        Ok::<_, std::convert::Infallible>(())
+    }) {
+        Ok(issues) => issues,
+        Err(never) => match never {},
+    }
+}
+
+fn issues_from<E>(
+    res: &ScanResult,
+    m: &Meta,
+    records: impl IntoIterator<Item = (NodeId, Issue)>,
+    check: &impl Fn() -> Result<(), E>,
+) -> Result<Issues, E> {
     let mut all: Vec<(Vec<u8>, Issue)> = Vec::new();
     let mut buf = Vec::new();
-    for (id, is) in res.issues_in_order() {
+    for (id, is) in records {
+        check()?;
         buf.clear();
         res.node(id).path_bytes(&mut buf);
         all.push((buf.clone(), is));
     }
     for r in res.roots().iter().filter(|r| m.shows(r)) {
+        check()?;
         if let Some(is) = r.issue {
             let p = r
                 .path
@@ -559,7 +577,7 @@ fn issues_of(res: &ScanResult, m: &Meta) -> Issues {
         ..Issues::default()
     };
     if all.is_empty() {
-        return out;
+        return Ok(out);
     }
     for (_, is) in &all {
         *out.by_class.entry(class_label(is)).or_default() += 1;
@@ -571,7 +589,8 @@ fn issues_of(res: &ScanResult, m: &Meta) -> Issues {
         out.truncated = true;
     }
     out.items = all.iter().map(|(p, is)| issue_item(p, is)).collect();
-    out
+    check()?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- builders

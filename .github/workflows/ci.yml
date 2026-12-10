@@ -61,6 +61,7 @@ jobs:
           $B scan . --depth 1 --no-progress
           $B scan . --json --no-progress | jq -e '.schema_version == 1 and .kind == "scan" and .scan.follow_symlinks == false'
           $B files . --min-size 0 --top 5 --json | jq -e '(.files | length) == 5'
+          $B plan . --json --no-progress | jq -e '.schema_version == 1 and .kind == "plan" and .read_only and .selection.units == 0'
           $B disk --json | jq -e '(.volumes | length) > 0'
           $B scan . --json --metadata-backend fstatat | jq -e '.totals.files > 0'
           expect() { want=$1; shift; set +e; "$@" >/dev/null 2>&1; got=$?; set -e; echo "$* -> $got"; test "$got" -eq "$want"; }
@@ -118,12 +119,12 @@ jobs:
         # explorer's listing, path resolution, selection reconciliation and
         # width-aware text fitting and wrapping, and the artifact
         # classification engine, index and grouped accounting, and the
-        # cleanup policy registry and resolution.
+        # cleanup policy registry and resolution, and cleanup planning.
         run: >
           cargo +nightly miri test --lib --
           storage:: platform::attrbuf:: report::units:: scanner::exclude:: platform::tests::
           tui::listing:: tui::locate:: tui::reconcile:: tui::text:: tui::state::
-          tui::views::details:: classify:: policy::
+          tui::views::details:: classify:: policy:: plan::
 
   asan:
     name: AddressSanitizer (macOS, platform + scanner)

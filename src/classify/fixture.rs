@@ -15,6 +15,8 @@ pub(crate) struct Tn {
     pub(crate) kind: Option<FsKind>,
     pub(crate) alloc: u64,
     pub(crate) ino: Option<u64>,
+    pub(crate) nlink: Option<u32>,
+    pub(crate) btime: Option<i64>,
     pub(crate) state: Option<State>,
     /// The entry's metadata could not be read (`lstat` failed): only the
     /// kind reported by the directory listing is known.
@@ -137,10 +139,10 @@ impl Fx {
                 kind: t.kind.unwrap_or(FsKind::Dir),
                 dev: t.dev.unwrap_or(dev),
                 ino: t.ino.unwrap_or(*ino),
-                nlink: if t.ino.is_some() { 2 } else { 1 },
+                nlink: t.nlink.unwrap_or(if t.ino.is_some() { 2 } else { 1 }),
                 size: t.alloc,
                 allocated: t.alloc,
-                btime: 7,
+                btime: t.btime.unwrap_or(7),
                 mount_point: t.mount_point,
                 ..Meta::default()
             }
@@ -192,10 +194,10 @@ impl Fx {
                 kind: t.kind.unwrap_or(FsKind::Dir),
                 dev: t.dev.unwrap_or(dev),
                 ino: t.ino.unwrap_or(*ino),
-                nlink: if t.ino.is_some() { 2 } else { 1 },
+                nlink: t.nlink.unwrap_or(if t.ino.is_some() { 2 } else { 1 }),
                 size: t.alloc,
                 allocated: t.alloc,
-                btime: 7,
+                btime: t.btime.unwrap_or(7),
                 mount_point: t.mount_point,
                 ..Meta::default()
             }

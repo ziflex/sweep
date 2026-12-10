@@ -16,7 +16,7 @@ It never says that anything may be removed.
   [research/claude-storage.md](research/claude-storage.md),
   [research/cleanup-qualification.md](research/cleanup-qualification.md),
   sources in [research/sources.md](research/sources.md).
-* **Future proposals** (not implemented): [Task 5 prerequisites](#task-5-prerequisites).
+* **Planning and future qualification**: [Planning boundary](#planning-boundary).
 
 ## Layering
 
@@ -25,7 +25,8 @@ It never says that anything may be removed.
 | Measurement | What exists, and how much storage does it occupy? | `scanner`, `storage` | implemented |
 | Classification | What is it, and what evidence supports the label? | `classify` | implemented |
 | **Cleanup policy** | What are the consequences, units, effects and prerequisites of removal, and does sweep have an approach of its own? | `policy` | **this layer** |
-| Planning | Which concrete units should be considered? | — | future (Task 5) |
+| Planning | Which concrete units could be reviewed? | `plan` | implemented for Cargo build output |
+| Qualification | Do live observations establish the requirements for this unit? | — | future |
 | Execution | Revalidate, authorize, execute, report. | — | future (Tasks 6–7) |
 
 Each layer consumes the previous one and never reaches back:
@@ -39,8 +40,8 @@ Each layer consumes the previous one and never reaches back:
   and `tests/readonly.rs` rejects `std::fs`, `std::process`, `std::os`,
   `std::thread`, `std::env`, process spawning, locks and lazily initialized
   globals in `src/policy`.
-* There is no `sweep plan` or `sweep clean` command, and no CLI, JSON or
-  explorer output of policy in this version. The layer is a library.
+* `sweep plan` uses the library to describe cleanup units, their effects and
+  outstanding requirements in text and JSON.
 * Execution must not infer authorization from classification or policy.
   Nothing in an assessment is a permission.
 
@@ -297,8 +298,8 @@ they were derived from: `belongs_to(result)` compares identities, not entry
 counts, root paths or generation numbers. Clones and shared ownership
 (`Arc`, `Clone`, `with_timing`) keep the identity. `Assessor::new` rejects a
 classification of another result (`AssessError::Mismatch`), and
-`Assessor::scan()` exposes the identity a future plan must bind to. The
-identity is process-local; persisting it is a Task 5 prerequisite.
+`Assessor::scan()` exposes the process-local identity the planner binds to.
+The planning report is descriptive and carries no serialized scan identity.
 
 ## Resolution
 
@@ -714,34 +715,20 @@ Each scenario has a negative control.
 Measured with `benches/policy.rs`; figures and method in
 [performance.md](performance.md#cleanup-policy).
 
-## Task 5 prerequisites
+## Planning boundary
 
-Future proposals, not contracts (see
-[research/cleanup-qualification.md](research/cleanup-qualification.md)):
+The snapshot planner uses the existing policy table and records its version
+(`POLICY_VERSION`). It reports potential units for the `rust.target` policy
+and keeps the assessments of other policy-backed artifacts as diagnostics.
+Planning independently estimates possible release from selected names and
+allocation observations. Its review selections belong to one plan instance.
+See [Planning](planning.md).
 
-* **Bind every plan to a scan identity.** A plan is derived from one
-  `Assessor` and carries `Assessor::scan()`; persisting a plan across
-  processes needs a persistent identity (a content-independent nonce
-  recorded with the result), which does not exist yet.
-* **Enumerate units, not entries.** A plan item is a resolved
-  `CleanupUnit` (a member, an artifact, a database with its companions);
-  an `unresolved` unit is never planned, and selecting an entry inside a
-  unit never selects the unit.
-* **Native operations only.** Sweep's own operations for `native` units
-  (and, later, the coordination `coordinated` units need, implemented by
-  sweep itself) are new, explicitly reviewed features with their own
-  exception to the read-only guard. No tool command is ever run.
-* **Establish each precondition** against the live system at planning
-  time and again immediately before execution (identity
-  `(dev, ino, birth time)`, no symbolic-link substitution, no running owner
-  process, clean worktree, ownership).
-* **A version probe** filling `ToolContext` with exact releases, pre-release
-  tags included (only with `--probe`, AGENTS.md principle 10). Until then
-  only release-independent evidence is native.
-* **Re-qualify evidence** for every release a plan should cover, with
-  isolated experiments ([research/README.md](research/README.md#experiment-isolation)).
-* **Sizing** from `unique` bytes, never `allocated` (hard links, APFS
-  clones and snapshots free nothing).
+Any eventual native operation requires reviewed live qualification and a
+separate execution feature. Descriptor-relative identity and contents
+checks, process and writer evidence, and established evidence for any
+release-specific rule are future work. See
+[cleanup qualification research](research/cleanup-qualification.md).
 
 ## Limitations
 

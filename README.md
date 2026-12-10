@@ -5,9 +5,9 @@ disk space goes — caches, build artifacts, package-manager stores, Xcode data,
 AI-tool state, large files — with honest accounting and explicit statements
 about what it could not see.
 
-> **Status: foundation release (Rust).** `sweep` only *measures* and lets you
-> explore the measurements. It never modifies, moves or deletes anything, and it
-> has no cleanup, classification or recommendation features yet. Primary platform: **macOS on Apple silicon**;
+> **Status: read-only Rust release.** `sweep` measures, classifies and reports
+> potential Cargo cleanup units for review. It never modifies, moves or deletes
+> anything. Primary platform: **macOS on Apple silicon**;
 > other Unix systems build and run the tests, but scanning is macOS-only for now.
 
 ## Install
@@ -41,6 +41,8 @@ sweep files ~ --min-size 500MB     # largest files
 sweep artifacts ~/Developer        # what the storage is: Rust/Node/JVM/… build output, AI tool state, caches
 sweep artifacts --ecosystem rust,node --min-size 100MB --group-by kind
 sweep artifacts --unclassified     # where storage that no rule describes sits
+sweep plan ~/Developer             # review whole Cargo build directories
+sweep plan ~/Developer --json      # measurements, estimates and outstanding requirements
 sweep targets                      # list recognized targets and whether they exist
 sweep targets --probe              # also ask go/npm/brew for their locations (runs those tools)
 sweep disk                         # volume capacity and free space
@@ -110,6 +112,16 @@ total, so nothing is counted twice.
 acts on a label. Rules, evidence, sources and limits:
 [docs/classification.md](docs/classification.md).
 
+### Cleanup planning
+
+`sweep plan [PATH...]` scans the given paths or your home directory. It
+reports recognized Cargo build directories as potential whole-artifact units,
+alongside blocked and unsupported policy assessments. Scan the project
+directory to include its manifest. Estimates account for observed hard
+links and leave unresolved cases explicit. Build and writer activity,
+live identity, and live contents still require qualification. See
+[docs/planning.md](docs/planning.md).
+
 ### What the numbers mean
 
 * **Allocated** — what the filesystem reports as allocated (`st_blocks`), the
@@ -138,8 +150,9 @@ be read. An unreadable directory is never presented as empty.
   ([docs/targets.md](docs/targets.md)).
 * No elevated privileges are requested. Entries that cannot be read are
   reported and the scan continues.
-* Ctrl+C stops the scan and prints what was found (exit status 130). A second
-  Ctrl+C terminates immediately.
+* Ctrl+C stops a scan with exit status 130. Scan reports can show the partial
+  result. The planning command publishes a plan only after it finishes.
+  A second Ctrl+C terminates immediately.
 * Diagnostics and progress go to stderr; `--json` output on stdout is always a
   single clean document ([schema](docs/json-output.md)).
 

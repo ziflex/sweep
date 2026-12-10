@@ -25,7 +25,7 @@ use super::model::{
 };
 use super::registry::Registry;
 use crate::classify::index::{BoundClassification, Direct};
-use crate::classify::model::{Confidence, Layer, Provenance, RuleId, Scope};
+use crate::classify::model::{Confidence, Provenance, RuleId, Scope};
 use crate::classify::{Classification, Evidence, Via};
 use crate::platform::Kind as FsKind;
 use crate::storage::locate::{self, Anchor, Attachment};
@@ -267,7 +267,7 @@ impl Reason {
 /// The policy assessment of one entry. An assessment, not an
 /// authorization: there is no field that permits anything, nothing names
 /// a tool's command, and every affirmative disposition carries
-/// preconditions that only a future planner can establish against the
+/// preconditions that only live qualification can establish against the
 /// live system.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assessment {
@@ -596,6 +596,32 @@ impl<'a> Assessor<'a> {
     /// Assesses `node`. Reads only the in-memory result, index and
     /// registry.
     pub fn assess(&self, node: NodeId) -> Assessment {
+        match self.assess_with(node, &|| Ok::<_, std::convert::Infallible>(())) {
+            Ok(assessment) => assessment,
+            Err(never) => match never {},
+        }
+    }
+
+    pub(crate) fn assess_stoppable(
+        &self,
+        node: NodeId,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Assessment, AssessError> {
+        self.assess_with(node, &|| {
+            if stop() {
+                Err(AssessError::Cancelled)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn assess_with<E>(
+        &self,
+        node: NodeId,
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<Assessment, E> {
+        check()?;
         let res = self.res;
         let n = res.node(node);
         let eff = self.cls.effective(node);
@@ -647,7 +673,8 @@ impl<'a> Assessor<'a> {
                 .iter()
                 .copied()
                 .filter(|e| e.is_direct() && !covered(e)),
-        );
+            check,
+        )?;
         let enclosure = self.enclosure(node);
         let mut member_of = None;
         let unit = match (own, companion) {
@@ -789,6 +816,7 @@ impl<'a> Assessor<'a> {
         // Trees attached (by any spelling) at or below the entry.
         let mut direct: Vec<u32> = Vec::new();
         for (k, at) in self.attach.iter().enumerate() {
+            check()?;
             let (anchor_in, rep_in) = self.tree_anchor_in[k];
             if anchor_in != mine && rep_in != mine {
                 continue;
@@ -808,7 +836,7 @@ impl<'a> Assessor<'a> {
         let mut bounds = n.fs_boundaries_below();
         if !direct.is_empty() {
             let mine = self.tree_index(NodeId(mine)).unwrap_or(usize::MAX);
-            let inside = self.inside(&direct);
+            let inside = self.inside(&direct, check)?;
             // Relationships that place the entry's own tree inside itself
             // put all of it logically below the entry: fold the whole tree
             // (which holds the entry's subtree) instead, still once.
@@ -828,7 +856,7 @@ impl<'a> Assessor<'a> {
         let duplicate = if self.conflict_regions.is_empty() {
             NO
         } else {
-            self.fold_competing_views(node, &mut f, &mut nested_incomplete)
+            self.fold_competing_views(node, &mut f, &mut nested_incomplete, check)?
         };
         if bounds > 0 {
             // A cleanup unit never spans filesystems: what the entry *is*
@@ -962,7 +990,8 @@ impl<'a> Assessor<'a> {
         }
         reasons.sort_by_key(Reason::key);
         reasons.dedup_by_key(|r| r.key());
-        Assessment {
+        check()?;
+        Ok(Assessment {
             node,
             disposition,
             capability,
@@ -972,7 +1001,7 @@ impl<'a> Assessor<'a> {
             preconditions: pre,
             applied,
             reasons,
-        }
+        })
     }
 
     fn fold(
@@ -998,11 +1027,12 @@ impl<'a> Assessor<'a> {
     }
 
     /// The unit the entry's own (direct, uncovered, bound) labels define.
-    fn own_unit<'e>(
+    fn own_unit<'e, E>(
         &self,
         node: NodeId,
         labels: impl Iterator<Item = &'e Evidence>,
-    ) -> Option<CleanupUnit> {
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<Option<CleanupUnit>, E> {
         let mut model: Option<(PolicyId, UnitModel)> = None;
         for e in labels {
             let Some((pid, p)) = self.reg.policy_for(e.rule) else {
@@ -1011,26 +1041,34 @@ impl<'a> Assessor<'a> {
             match model {
                 None => model = Some((pid, p.unit)),
                 Some((_, m)) if m != p.unit => {
-                    return Some(CleanupUnit::Unresolved(Boundary::ConflictingModels));
+                    return Ok(Some(CleanupUnit::Unresolved(Boundary::ConflictingModels)));
                 }
                 Some(_) => {}
             }
         }
-        let (pid, model) = model?;
-        Some(match model {
+        let Some((pid, model)) = model else {
+            return Ok(None);
+        };
+        Ok(Some(match model {
             UnitModel::Whole => CleanupUnit::Artifact,
             UnitModel::Unresolved => {
                 CleanupUnit::Unresolved(Boundary::ModelUnresolved { policy: pid })
             }
-            UnitModel::Members(m) => self.collection(node, m, pid),
+            UnitModel::Members(m) => self.collection(node, m, pid, check)?,
             UnitModel::WithCompanions(sfx) => self.with_companions(node, sfx),
-        })
+        }))
     }
 
     /// Fully observed, with every entry inside one qualified member.
-    fn collection(&self, node: NodeId, m: Member, pid: PolicyId) -> CleanupUnit {
+    fn collection<E>(
+        &self,
+        node: NodeId,
+        m: Member,
+        pid: PolicyId,
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<CleanupUnit, E> {
         if !self.complete(node) {
-            return CleanupUnit::Unresolved(Boundary::Incomplete);
+            return Ok(CleanupUnit::Unresolved(Boundary::Incomplete));
         }
         let n = self.res.node(node);
         let mut members = 0u32;
@@ -1039,21 +1077,24 @@ impl<'a> Assessor<'a> {
             directs.partition_point(|d| d.node < first.0)
         })..];
         for c in n.children() {
+            check()?;
             // Every entry must be a member: the collection never takes in
             // an entry nothing establishes to be the tool's artifact.
             match m {
                 Member::File(_) | Member::Directory(_) => {
                     if let Err(b) = self.membership(node, c, m) {
-                        return CleanupUnit::Unresolved(b);
+                        return Ok(CleanupUnit::Unresolved(b));
                     }
                 }
-                Member::LinkedWorktree => match self.worktrees_in(c) {
+                Member::LinkedWorktree => match self.worktrees_in(c, check)? {
                     Some(k) => {
                         members = members.saturating_add(k);
                         continue;
                     }
                     None => {
-                        return CleanupUnit::Unresolved(Boundary::NotAMember { collection: node });
+                        return Ok(CleanupUnit::Unresolved(Boundary::NotAMember {
+                            collection: node,
+                        }));
                     }
                 },
             }
@@ -1070,28 +1111,36 @@ impl<'a> Assessor<'a> {
                         })
                 })
             {
-                return CleanupUnit::Unresolved(Boundary::ConflictingModels);
+                return Ok(CleanupUnit::Unresolved(Boundary::ConflictingModels));
             }
             members = members.saturating_add(1);
         }
-        CleanupUnit::Collection { members }
+        Ok(CleanupUnit::Collection { members })
     }
 
     /// Linked worktrees covering every entry of `d` (a worktree, or a
     /// directory of directories that are), or `None`.
-    fn worktrees_in(&self, d: NodeId) -> Option<u32> {
+    fn worktrees_in<E>(
+        &self,
+        d: NodeId,
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<Option<u32>, E> {
+        check()?;
         if self.is_worktree(d) {
-            return Some(1);
+            return Ok(Some(1));
         }
         let n = self.res.node(d);
         if n.kind() != FsKind::Dir || !n.has_meta() || n.child_count() == 0 {
-            return None;
+            return Ok(None);
         }
         let mut k = 0u32;
         for c in n.children() {
-            k = k.saturating_add(self.worktrees_in(c)?);
+            let Some(count) = self.worktrees_in(c, check)? else {
+                return Ok(None);
+            };
+            k = k.saturating_add(count);
         }
-        Some(k)
+        Ok(Some(k))
     }
 
     fn with_companions(&self, node: NodeId, sfx: &[&str]) -> CleanupUnit {
@@ -1426,7 +1475,7 @@ impl<'a> Assessor<'a> {
     /// The trees reachable from `from` through "directly inside"
     /// relationships, `from` included, each once, in ascending index order.
     /// Terminates on cycles (visited set).
-    fn inside(&self, from: &[u32]) -> Vec<usize> {
+    fn inside<E>(&self, from: &[u32], check: &impl Fn() -> Result<(), E>) -> Result<Vec<usize>, E> {
         let mut seen = vec![false; self.tree_own.len()];
         let mut stack: Vec<usize> = Vec::with_capacity(from.len());
         for &t in from {
@@ -1437,6 +1486,7 @@ impl<'a> Assessor<'a> {
             }
         }
         while let Some(t) = stack.pop() {
+            check()?;
             let (s, e) = (
                 self.inner_start[t] as usize,
                 self.inner_start[t + 1] as usize,
@@ -1449,24 +1499,16 @@ impl<'a> Assessor<'a> {
                 }
             }
         }
-        seen.iter()
+        Ok(seen
+            .iter()
             .enumerate()
             .filter_map(|(t, s)| s.then_some(t))
-            .collect()
+            .collect())
     }
 
     /// Every label stored on a direct entry, both layers and alternatives.
     fn direct_labels(&self, d: &'a Direct) -> impl Iterator<Item = crate::classify::Label> + 'a {
-        let cls = self.cls.index;
-        [Layer::Location, Layer::Project]
-            .into_iter()
-            .flat_map(move |layer| {
-                let own = d.label(layer);
-                own.rule_id()
-                    .map(|_| own)
-                    .into_iter()
-                    .chain(cls.alternatives(d, layer))
-            })
+        self.cls.index.direct_labels(d)
     }
 
     /// The policy covering every label of direct entry `i` and the
@@ -1602,7 +1644,14 @@ impl<'a> Assessor<'a> {
     fn prepare_trees(&mut self, cancelled: &dyn Fn() -> bool) -> Result<(), AssessError> {
         let res = self.res;
         let trees = res.trees().len();
-        self.attach = locate::attachments(res);
+        let check = || {
+            if cancelled() {
+                Err(AssessError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        self.attach = locate::attachments_with(res, &check)?;
         let mut own = Vec::with_capacity(trees);
         for &t in res.trees() {
             if cancelled() {
@@ -1615,6 +1664,7 @@ impl<'a> Assessor<'a> {
         let mut anchor_in = Vec::with_capacity(self.attach.len());
         let mut edges: Vec<(u32, u32)> = Vec::new();
         for a in &self.attach {
+            check()?;
             let Some(j) = self.tree_index(a.tree) else {
                 continue;
             };
@@ -1740,16 +1790,24 @@ impl<'a> Assessor<'a> {
     /// Include evidence from either materialization when assessing its root
     /// or an enclosing unit. A proper descendant inherits the conflict but
     /// never the contents of a sibling from the other view.
-    fn fold_competing_views(&self, node: NodeId, facts: &mut Facts, incomplete: &mut bool) -> u32 {
+    fn fold_competing_views<E>(
+        &self,
+        node: NodeId,
+        facts: &mut Facts,
+        incomplete: &mut bool,
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<u32, E> {
         let mut scopes = BTreeSet::new();
         let mut pending = vec![node];
         while let Some(root) = pending.pop() {
+            check()?;
             if scopes.insert(root) {
                 self.observations_below(root, &mut pending);
             }
         }
         let mut witness = NO;
         for &(region, tree) in &self.conflict_regions {
+            check()?;
             if scopes
                 .iter()
                 .any(|&s| self.contains(s, region) || self.contains(region, s))
@@ -1758,7 +1816,7 @@ impl<'a> Assessor<'a> {
             }
         }
         if witness == NO {
-            return NO;
+            return Ok(NO);
         }
 
         // A root reached through several aliases is present once. Within
@@ -1766,6 +1824,7 @@ impl<'a> Assessor<'a> {
         // covering representation already included by one of its ancestors.
         *facts = Facts::NONE;
         for &root in &scopes {
+            check()?;
             if scopes.iter().any(|&s| self.is_below(root, s)) {
                 continue;
             }
@@ -1778,7 +1837,7 @@ impl<'a> Assessor<'a> {
             };
             *facts = self.merge(*facts, contribution);
         }
-        witness
+        Ok(witness)
     }
 
     /// The attachment places its tree on another filesystem than the

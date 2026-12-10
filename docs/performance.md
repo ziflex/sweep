@@ -646,3 +646,40 @@ The medians across the eight measured batches per revision, after discarding
 each process's first batch, were 1.36 → 1.53 µs for preparation and
 0.78 → 1.33 µs for all three queries. The target changed from `Native` to
 `Unsupported`. Miri ran concurrently with this separate timing.
+
+## Cleanup planning
+
+`cargo bench --locked --bench plan -- --warm-up-time 1 --measurement-time 1 --sample-size 10`
+on macOS arm64 (26.7.3, pinned Rust 1.100.1). Fixtures use `MemFs`. Scanning
+and classification happen before timing. Build is Criterion's central
+estimate from ten samples. Enumeration and initial accounting are medians
+of seven internally timed builds. Heap figures count retained planner
+capacity and prepared assessor capacity separately. They omit the input
+scan, classification, allocator overhead and transient working memory.
+A baseline Miri run was active during the measurement.
+
+| Fixture | Entries | Assessments | Potential units | Build | Enumeration / initial accounting | Plan / assessor heap |
+|---|---:|---:|---:|---:|---:|---:|
+| Plain data | 101,001 | 0 | 0 | 5.5 µs | 5 / <1 µs | 362 B / 0 B |
+| Cargo workspace | 83,521 | 320 | 320 | 687 µs | 311 / 364 µs | 207 / 36 KiB |
+| Nested units | 529 | 24 | 0 | 55 µs | 47 / <1 µs | 22 / 5 KiB |
+| Overlapping roots and aliases | 2,689 | 128 | 128 | 152 µs | 119 / 21 µs | 83 / 15 KiB |
+| Hard links crossing units | 20,609 | 32 | 32 | 4.90 ms | 41 / 4,805 µs | 1,302 / 4 KiB |
+
+| Operation | Cargo workspace | Hard links |
+|---|---:|---:|
+| Select all and clear | 2.27 µs | 0.72 µs |
+| Recompute all selected totals | 2.43 µs | 2.58 ms |
+| Build report with all rows and selected units | 201 µs | 2.54 ms |
+| Render text to a byte buffer | 304 µs | 64 µs |
+| Render JSON to a byte buffer | 946 µs | 186 µs |
+| Return after cancellation is first observed, median | 13 µs | 5.6 µs |
+
+The empty plan performs zero policy assessments despite the scan size.
+The workspace contributes scalar totals for most files. The hard-link
+fixture contains 10,240 allocations shared across candidates and 20,480
+cached per-candidate link contributions. Re-estimating this selection
+folds the cached contributions. It performs no scan walk or policy
+assessment. Cancellation timings exclude the work before the predicate
+first reports interruption. They exercise stopping in an in-memory build
+and do not measure filesystem or stdout latency.

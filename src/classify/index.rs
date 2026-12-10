@@ -330,6 +330,19 @@ impl Classification {
         &self.direct
     }
 
+    /// Every label stored at the entry, including conflicting alternatives.
+    pub(crate) fn direct_labels<'a>(&'a self, d: &'a Direct) -> impl Iterator<Item = Label> + 'a {
+        [Layer::Location, Layer::Project]
+            .into_iter()
+            .flat_map(move |layer| {
+                let own = d.label(layer);
+                own.rule_id()
+                    .map(|_| own)
+                    .into_iter()
+                    .chain(self.alternatives(d, layer))
+            })
+    }
+
     pub(crate) fn find(&self, node: u32) -> Option<&Direct> {
         self.direct
             .binary_search_by_key(&node, |d| d.node)

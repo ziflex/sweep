@@ -610,7 +610,9 @@ fn binary_runs_no_tools_without_probe() {
     let bin_dir = d.path().join("bin");
     let log = d.path().join("calls.log");
     std::fs::create_dir(&bin_dir).unwrap();
-    for tool in ["go", "npm", "brew", "pnpm", "yarn"] {
+    for tool in [
+        "go", "npm", "brew", "pnpm", "yarn", "cargo", "git", "codex", "claude",
+    ] {
         let p = bin_dir.join(tool);
         std::fs::write(
             &p,
@@ -650,6 +652,9 @@ fn binary_runs_no_tools_without_probe() {
             .iter()
             .all(|t| t["source"] != "tool")
     );
+    let plan = run(&["plan", "--json"]);
+    assert_eq!(plan.status.code(), Some(0));
+    assert!(!log.exists(), "planning executed an external tool");
 
     let out = run(&["targets", "--json", "--probe"]);
     assert_eq!(out.status.code(), Some(0));
@@ -985,4 +990,180 @@ fn artifacts_hostile_names_are_escaped_in_text() {
     assert!(!e.out.contains('\u{1b}'), "{:?}", e.out);
     assert_eq!(e.run(&["artifacts", "/home/u", "--json", "--top", "0"]), 0);
     let _ = e.json();
+}
+
+fn plan_fixture() -> MemFs {
+    let fs = MemFs::new().case_insensitive();
+    for (p, size) in [("p", 4096), ("q", 8192), ("mounted", 16_384)] {
+        let proj = format!("/home/u/{p}");
+        fs.file(&format!("{proj}/Cargo.toml"), 7, 1024)
+            .file(&format!("{proj}/target/CACHEDIR.TAG"), 3, 0)
+            .file(&format!("{proj}/target/debug/app"), size, size);
+    }
+    fs.mount("/home/u/mounted/target/debug", 2)
+        .file("/home/u/.codex/auth.json", 9, 32);
+    fs
+}
+
+#[test]
+fn pl25_plan_is_deterministic_across_worker_counts_and_root_permutations() {
+    let mut env = Env::with(plan_fixture());
+    let mut run = |workers, roots: &[&str]| {
+        let mut args = vec![
+            "plan",
+            "--json",
+            "--top",
+            "0",
+            "--cross-devices",
+            "--workers",
+            workers,
+        ];
+        args.extend_from_slice(roots);
+        assert_eq!(env.run(&args), 0, "{}", env.err);
+        let mut j = env.json();
+        for field in ["started_at", "duration_ms", "workers"] {
+            j["scan"].as_object_mut().unwrap().remove(field);
+        }
+        j
+    };
+    let a = run(
+        "1",
+        &[
+            "/home/u/q",
+            "/home/u/Q",
+            "/home/u/p/target",
+            "/home/u",
+            "/home/u/mounted",
+        ],
+    );
+    let b = run(
+        "8",
+        &[
+            "/home/u",
+            "/home/u/Q",
+            "/home/u/mounted",
+            "/home/u/p/target",
+            "/home/u/q",
+        ],
+    );
+    assert_eq!(a, b);
+    assert_eq!(a["counts"]["potential"], 2);
+    assert_eq!(a["counts"]["blocked"], 2);
+    assert!(a["candidates"].as_array().unwrap().iter().any(|c| {
+        c["path"] == "/home/u/mounted/target"
+            && c["status"] == "blocked"
+            && c["assessment_reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["code"] == "filesystem-boundary")
+    }));
+}
+
+#[test]
+fn plan_default_filters_and_errors_keep_measurement_independent() {
+    let mut e = Env::with(plan_fixture());
+    assert_eq!(e.run(&["plan", "--json", "--top", "0"]), 0);
+    let full = e.json();
+    assert_eq!(full["kind"], "plan");
+    assert_eq!(full["schema_version"], 1);
+    assert_eq!(full["roots"][0]["requested"]["path"], "/home/u");
+    assert_eq!(full["selection"]["units"], 0);
+    assert_eq!(full["counts"]["potential"], 2);
+    assert_eq!(
+        e.run(&["plan", "--json", "--top", "1", "--min-size", "5KiB"]),
+        0
+    );
+    let limited = e.json();
+    assert_eq!(limited["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["candidates"][0]["path"], "/home/u/q/target");
+    assert_eq!(limited["counts"], full["counts"]);
+    assert_eq!(limited["all_potential"], full["all_potential"]);
+    assert_eq!(e.run(&["plan", "--json", "--exclude", "app"]), 0);
+    let excluded = e.json();
+    assert_eq!(excluded["counts"]["potential"], 0);
+    assert_eq!(excluded["scan"]["complete"], false);
+    assert_eq!(excluded["scan_totals"]["skipped"], 3);
+    assert_eq!(e.run(&["plan", "--json", "/missing"]), 1);
+    assert_eq!(e.json()["roots"][0]["status"], "missing");
+    for flags in [
+        &["--probe"][..],
+        &["--workers", "-1"],
+        &["--top", "-1"],
+        &["--min-size", "lots"],
+        &["--follow-symlinks"],
+        &["--execute"],
+    ] {
+        let mut args = vec!["plan", "--json"];
+        args.extend_from_slice(flags);
+        assert_eq!(e.run(&args), 2, "{flags:?}");
+        assert!(e.out.is_empty());
+    }
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert_eq!(e.run_with(cancel, &["plan", "--json"]), 130);
+    assert!(e.out.is_empty());
+}
+
+#[test]
+fn plan_blocks_a_cargo_unit_when_a_name_disappears_during_the_scan() {
+    let fs = MemFs::new();
+    fs.file("/home/u/p/Cargo.toml", 1, 1)
+        .file("/home/u/p/target/CACHEDIR.TAG", 1, 1)
+        .file("/home/u/p/target/vanished", 400, 400)
+        .vanish_on_lstat("/home/u/p/target/vanished");
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["plan", "--json"]), 0);
+    let doc = e.json();
+    assert_eq!(doc["counts"]["potential"], 0);
+    assert_eq!(doc["candidates"][0]["status"], "blocked");
+    assert_eq!(
+        doc["candidates"][0]["diagnostics"][0]["code"],
+        "changed-during-scan"
+    );
+    assert_eq!(doc["candidates"][0]["savings"], Value::Null);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn pl28_binary_plan_does_not_modify_a_cargo_build_tree() {
+    // Darwin's per-user temporary root has opaque classification rules.
+    let d = tempfile::tempdir_in("/tmp").unwrap();
+    let root = std::fs::canonicalize(d.path()).unwrap();
+    let target = root.join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(root.join("Cargo.toml"), b"fixture").unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), b"fixture").unwrap();
+    std::fs::write(target.join("data"), b"build bytes").unwrap();
+    let snapshot = |path: &Path| {
+        let mut records: Vec<_> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name(),
+                    std::fs::read(entry.path()).unwrap(),
+                    entry.metadata().unwrap().modified().unwrap(),
+                )
+            })
+            .collect();
+        records.sort();
+        records
+    };
+    let before = snapshot(&target);
+    let output = bin()
+        .args(["plan", "--json", "--no-progress"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["counts"]["potential"], 1);
+    assert_eq!(doc["read_only"], true);
+    assert_eq!(snapshot(&target), before);
 }

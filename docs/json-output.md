@@ -39,7 +39,7 @@ newline.
 | Field | Type | |
 |---|---|---|
 | `schema_version` | int | `1` |
-| `kind` | string | `scan`, `files`, `artifacts` *(added)*, `targets` or `disk` |
+| `kind` | string | `scan`, `files`, `artifacts`, `plan` *(added)*, `targets` or `disk` |
 | `tool` | `{name, version}` | |
 | `generated_at` | time | |
 
@@ -175,6 +175,45 @@ Ecosystem, kind, confidence and basis are enumerations that may gain values;
 tolerate unknown ones. No field says that anything may be deleted, is stale or
 is reclaimable. Ordering is deterministic (size descending, then path bytes) for
 any worker count.
+
+## `kind: "plan"` (`sweep plan`)
+
+The read-only planning report has schema version 1. The
+`planning_version`, `policy_version`, and `classification_ruleset_version`
+fields identify the interpretation used. See [Planning](planning.md).
+
+* `scan` records scope parameters and completeness. `scan_totals` uses the
+  scan's ordinary measurements. `roots` records each requested and resolved
+  path with the scanner's root status. Each path object uses
+  `{path, path_b64?}`. A skipped entry makes the planning scope incomplete.
+  `issues` follows the scan issue format.
+* `candidates` contains potential, blocked, unsupported, and excluded rows.
+  Each row includes a report-local numeric `id`, a lossless path, a snapshot
+  `identity` when available, classification evidence, policy IDs with
+  evidence claims and release applicability, disposition, capability, unit
+  and effects, impacts, and typed assessment reasons. Diagnostic witnesses use
+  the same path encoding. A row that combines conflicting directory
+  observations carries `competing_observations`, with measurements attached
+  to each view.
+* `measured` contains `logical_bytes`, `allocated_bytes`,
+  `scan_unique_bytes`, and `lower_bound`. A potential row includes
+  `savings` for the whole unit in isolation. Other rows carry `null` for
+  savings. `all_potential` and `selection` contain `units`, `measured`,
+  and `savings` for the full respective sets. The CLI starts with an empty
+  review selection.
+* Savings records `eligible_observed_bytes`, a nullable
+  `observed_file_allocation_upper_bound_bytes`, and counts of observed
+  surviving allocations, inferred unobserved allocations, indeterminate
+  allocations and indeterminate entries. The bound is about observed file
+  allocations. Physical release remains unknown.
+* Row `qualification` records each requirement and snapshot status.
+  `outstanding_requirements` lists the requirements across all potential
+  units. `counts` counts statuses across the complete plan and
+  `presentation` records limits and omission counts.
+
+The JSON is a descriptive snapshot. Report IDs and object identity fields
+convey no authority over live paths. Interrupted discovery, scanning or
+planning exits 130 with no planning document.
 
 ## `kind: "targets"` (`sweep targets`)
 

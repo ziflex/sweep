@@ -8,6 +8,7 @@
 
 pub mod classify;
 pub mod cli;
+pub mod plan;
 pub mod platform;
 pub mod policy;
 pub mod report;

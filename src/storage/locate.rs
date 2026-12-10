@@ -289,14 +289,27 @@ fn attach_at(
 /// a tree no spelling places anywhere has one `Detached` attachment. Cost
 /// is proportional to (trees + requested roots) × path depth.
 pub fn attachments(res: &ScanResult) -> Vec<Attachment> {
+    match attachments_with(res, &|| Ok::<_, std::convert::Infallible>(())) {
+        Ok(attachments) => attachments,
+        Err(never) => match never {},
+    }
+}
+
+pub(crate) fn attachments_with<E>(
+    res: &ScanResult,
+    check: &impl Fn() -> Result<(), E>,
+) -> Result<Vec<Attachment>, E> {
+    check()?;
     let ep = res.entry_points();
     let mut out = Vec::with_capacity(res.trees().len());
     let mut spellings: Vec<(&[u8], bool)> = Vec::new();
     for &t in res.trees() {
+        check()?;
         let stored = res.node(t).name_bytes();
         spellings.clear();
         spellings.push((stored, false));
         for r in res.roots() {
+            check()?;
             if r.node == Some(t)
                 && let Some(p) = r.path.as_deref()
             {
@@ -310,6 +323,7 @@ pub fn attachments(res: &ScanResult) -> Vec<Attachment> {
         spellings.dedup();
         let first = out.len();
         for &(path, alias) in &spellings {
+            check()?;
             let (anchor, representation) = attach_at(res, &ep, t, path);
             if anchor == Anchor::Detached && representation.is_none() {
                 continue;
@@ -336,7 +350,7 @@ pub fn attachments(res: &ScanResult) -> Vec<Attachment> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 /// The entry at absolute path `path` ([`EntryPoints::find`]).

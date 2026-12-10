@@ -186,6 +186,33 @@ both orders; a link removed during the scan; external links; inconsistent
 counts; no metadata; inode reuse with a different birth time; birth time 0;
 a whole-scan selection) and `storage::tests::link_groups_record_every_path_of_a_possibly_shared_identity`.
 
+## Cleanup planning estimates
+
+The planning layer reports the scan's logical, allocated and attributed
+unique sizes. Its separate estimate starts from the union of the selected
+whole units and uses the same allocation identity as `LinkGroup`. An
+allocation contributes its allocated bytes once when the selection includes
+all observed names and their link counts and allocation observations agree.
+A surviving scanned link prevents a contribution. A consistent link count
+above the number of observed paths is evidence of unobserved links, with
+their locations unknown.
+
+A weak identity, a mix of sightings with and without a birth time for one
+inode, link-count disagreement, or discrepancy in selected observations of
+one allocation prevents a precise estimate. The report distinguishes
+observed surviving links, inferred unobserved links, and indeterminate
+allocations or entries. It publishes a supported subtotal in all cases and
+an optional bound on observed file allocations when those facts support one.
+Changing the selected units can change an allocation's eligibility even if
+the scan assigned its unique bytes to another unit.
+
+The estimate excludes directory allocations and does not include
+unobservable filesystem metadata. `st_blocks` measures allocated bytes for
+compressed and sparse files as reported by the filesystem. APFS clones and
+snapshots can keep blocks referenced, and a non-atomic scan cannot establish
+the current link set. The estimate describes a snapshot, with physical
+savings unknown. See [Planning](planning.md#measurements-and-qualification).
+
 ## Concurrent change
 
 A scan is not a snapshot. **(Rust)** guarantees while the tree changes:

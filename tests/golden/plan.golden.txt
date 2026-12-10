@@ -1,0 +1,46 @@
+Cleanup candidates — read-only assessment
+
+Scan scope (complete)
+  ~ [scanned]
+
+Potential candidates: 1   Blocked: 1   Unsupported: 0   Excluded: 0
+
+#1 [potential] "~/build\xff\n\x1b[31m/target"
+  Rust build output (rust.target, recognized, cargo-book)
+  regenerable / native / artifact
+  Measured: 804 B logical, 4.1 KB allocated, 4.1 KB scan-unique
+  Potential file allocation release: up to 4.1 KB in observed file allocations
+  Effects: unit-contents
+  Impacts: expensive-recomputation
+  rust.target — Cargo build output, rebuilt by the next build.
+  Requirement: application-stopped [not-evaluated]
+  Requirement: no-protected-descendants [observed]
+  Requirement: live-identity-revalidated [not-evaluated]
+  Requirement: complete-observation [observed]
+  Requirement: no-active-writer [not-evaluated]
+  Requirement: no-filesystem-boundary [observed]
+
+#2 [blocked] ~/inferred/target
+  Rust build output (rust.target, inferred, cargo-book)
+  conditional / unsupported / artifact
+  Measured: 0 B logical, 0 B allocated, 0 B scan-unique
+  Effects: unit-contents
+  Impacts: expensive-recomputation
+  rust.target — Cargo build output, rebuilt by the next build.
+  Cargo build output needs directly observed, recognized evidence.
+  Classification evidence is inferred. [rust.target]
+  Requirement: application-stopped [not-evaluated]
+  Requirement: no-protected-descendants [indeterminate]
+  Requirement: live-identity-revalidated [not-evaluated]
+  Requirement: complete-observation [observed]
+  Requirement: classification-confirmed [indeterminate]
+  Requirement: no-active-writer [not-evaluated]
+  Requirement: no-filesystem-boundary [observed]
+
+All potential units: up to 4.1 KB in observed file allocations
+Outstanding requirements: application-stopped, complete-observation, live-identity-revalidated, no-active-writer, no-filesystem-boundary, no-protected-descendants
+Selected for review: 1
+Selected units: up to 4.1 KB in observed file allocations
+
+Snapshot estimates use observed non-directory allocations. Clones, snapshots and filesystem metadata can change how much physical space becomes available.
+No files have been modified.
