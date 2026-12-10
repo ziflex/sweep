@@ -351,6 +351,41 @@ enum Enclosure {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ObservationConflict {
+    DifferentObject,
+    UnresolvedAuthority,
+}
+
+/// Compare a covering entry with a separately materialized tree at its
+/// location. Only scanner placeholders defer to the independent scan.
+fn observation_conflict(res: &ScanResult, a: &Attachment) -> Option<ObservationConflict> {
+    let n = res.node(a.representation?);
+    if n.state().skipped() {
+        return None;
+    }
+    let root = res.node(a.tree);
+    if n.state() != State::Scanned
+        || root.state() != State::Scanned
+        || !n.has_meta()
+        || !root.has_meta()
+    {
+        return Some(ObservationConflict::UnresolvedAuthority);
+    }
+    let (Some(left), Some(right)) = (n.object_id(), root.object_id()) else {
+        return Some(ObservationConflict::UnresolvedAuthority);
+    };
+    if n.kind() != root.kind() || left.dev != right.dev || left.ino != right.ino {
+        return Some(ObservationConflict::DifferentObject);
+    }
+    if !left.weak() && !right.weak() && left.btime != right.btime {
+        return Some(ObservationConflict::DifferentObject);
+    }
+    // Even matching identities do not prove that either materialized view
+    // was unchanged between observations, including empty directories.
+    Some(ObservationConflict::UnresolvedAuthority)
+}
+
 /// Assesses entries of one scan result against one registry.
 #[derive(Debug)]
 pub struct Assessor<'a> {
@@ -395,9 +430,8 @@ pub struct Assessor<'a> {
     /// makes this impossible for consistent relationships, so it is
     /// reported, never resolved.
     cyclic: Vec<bool>,
-    /// Per attachment: the representation in another tree has content of
-    /// its own.
-    tree_conflict: Vec<bool>,
+    /// Per attachment: independent observation at the same location.
+    tree_conflict: Vec<Option<ObservationConflict>>,
     /// Per attachment: the tree roots holding its anchor and
     /// representation (or [`NO`]): an assessment only checks attachments
     /// into its own tree.
@@ -748,7 +782,7 @@ impl<'a> Assessor<'a> {
         let mut direct: Vec<u32> = Vec::new();
         for (k, at) in self.attach.iter().enumerate() {
             let (anchor_in, rep_in) = self.tree_anchor_in[k];
-            if anchor_in != mine && rep_in != mine && at.tree != node {
+            if anchor_in != mine && rep_in != mine && at.tree.0 != mine {
                 continue;
             }
             let rep_here = at
@@ -764,8 +798,13 @@ impl<'a> Assessor<'a> {
                 direct.push(t);
                 nested = self.path_min(nested, at.tree.0);
             }
-            if self.tree_conflict[k] && (rep_here || at.tree == node) {
-                duplicate = self.path_min(duplicate, at.tree.0);
+            if self.tree_conflict[k].is_some() {
+                let within_competing_view =
+                    at.representation.is_some_and(|r| self.is_below(node, r))
+                        || self.is_below(node, at.tree);
+                if rep_here || at.tree == node || within_competing_view {
+                    duplicate = self.path_min(duplicate, at.tree.0);
+                }
             }
         }
         // Everything logically inside: each tree once, however many
@@ -787,6 +826,11 @@ impl<'a> Assessor<'a> {
             for t in inside {
                 if self.cyclic[t] {
                     inconsistent = self.path_min(inconsistent, res.trees()[t].0);
+                }
+                for k in self.att_start[t] as usize..self.att_start[t + 1] as usize {
+                    if self.tree_conflict[k].is_some() {
+                        duplicate = self.path_min(duplicate, self.attach[k].tree.0);
+                    }
                 }
                 f = self.merge(f, self.tree_own[t]);
                 bounds = bounds.saturating_add(self.tree_bounds[t]);
@@ -821,11 +865,7 @@ impl<'a> Assessor<'a> {
             _ if inconsistent != NO => CleanupUnit::Unresolved(Boundary::InconsistentAttachment {
                 tree: NodeId(inconsistent),
             }),
-            _ if duplicate != NO
-                && self.attach.iter().any(|a| {
-                    a.representation == Some(node) || (a.tree == node && a.representation.is_some())
-                }) =>
-            {
+            _ if duplicate != NO => {
                 let other = self
                     .attach
                     .iter()
@@ -838,7 +878,7 @@ impl<'a> Assessor<'a> {
                             None
                         }
                     })
-                    .unwrap_or(node);
+                    .unwrap_or(NodeId(duplicate));
                 CleanupUnit::Unresolved(Boundary::ConflictingRepresentation { other })
             }
             u => u,
@@ -989,18 +1029,22 @@ impl<'a> Assessor<'a> {
             UnitModel::Unresolved => {
                 CleanupUnit::Unresolved(Boundary::ModelUnresolved { policy: pid })
             }
-            UnitModel::Members(m) => self.collection(node, m),
+            UnitModel::Members(m) => self.collection(node, m, pid),
             UnitModel::WithCompanions(sfx) => self.with_companions(node, sfx),
         })
     }
 
     /// Fully observed, with every entry inside one qualified member.
-    fn collection(&self, node: NodeId, m: Member) -> CleanupUnit {
+    fn collection(&self, node: NodeId, m: Member, pid: PolicyId) -> CleanupUnit {
         if !self.complete(node) {
             return CleanupUnit::Unresolved(Boundary::Incomplete);
         }
         let n = self.res.node(node);
         let mut members = 0u32;
+        let directs = self.cls.directs();
+        let mut direct = &directs[n.children().next().map_or(directs.len(), |first| {
+            directs.partition_point(|d| d.node < first.0)
+        })..];
         for c in n.children() {
             // Every entry must be a member: the collection never takes in
             // an entry nothing establishes to be the tool's artifact.
@@ -1019,6 +1063,21 @@ impl<'a> Assessor<'a> {
                         return CleanupUnit::Unresolved(Boundary::NotAMember { collection: node });
                     }
                 },
+            }
+            while direct.first().is_some_and(|d| d.node < c.0) {
+                direct = &direct[1..];
+            }
+            if let Some(d) = direct.first().filter(|d| d.node == c.0)
+                && self.direct_labels(d).any(|l| {
+                    l.confidence == Confidence::Ambiguous
+                        || l.provenance != Provenance::Observed
+                        || l.rule_id().is_some_and(|r| {
+                            !self.reg.get(pid).covers.contains(&r.rule().id)
+                                && self.reg.policy_for(r).is_none_or(|(other, _)| other != pid)
+                        })
+                })
+            {
+                return CleanupUnit::Unresolved(Boundary::ConflictingModels);
             }
             members = members.saturating_add(1);
         }
@@ -1566,10 +1625,7 @@ impl<'a> Assessor<'a> {
                 continue;
             };
             start[j + 1] += 1;
-            conflict.push(a.representation.is_some_and(|r| {
-                let n = res.node(r);
-                !n.state().skipped() && n.child_count() > 0
-            }));
+            conflict.push(observation_conflict(res, a));
             let anchor = match a.anchor {
                 Anchor::At(x) | Anchor::Below(x) => locate::tree_of(res, x).0,
                 Anchor::Detached => NO,
@@ -1938,7 +1994,7 @@ impl<'a> Assessor<'a> {
                 q.capability = Capability::Unsupported;
             }
         }
-        if member
+        if (member || (inherited_from.is_none() && matches!(p.unit, UnitModel::Members(_))))
             && q.capability != Capability::Unsupported
             && let UnitModel::Members(m) = p.unit
             && let Some(basis) = m.names().and_then(|n| n.basis())

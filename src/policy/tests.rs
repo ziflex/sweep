@@ -2038,9 +2038,22 @@ fn membership_needs_its_format_evidence_qualified_for_the_release() {
     let res = fx.build();
     let c = run(&res);
     let n = node(&res, &format!("/Users/u/.claude/debug/{LOG}"));
+    let collection_node = node(&res, "/Users/u/.claude/debug");
+    let good_collection = assessor(&res, &c, &reg, &claude_release()).assess(collection_node);
+    assert_eq!(
+        good_collection.capability,
+        Capability::Native,
+        "{good_collection:?}"
+    );
     let a = assessor(&res, &c, &reg, &claude_release()).assess(n);
     assert_eq!(a.capability, Capability::Native, "{a:?}");
     let other = ToolContext::unknown().with_version("claude-code", Version::new(2, 1, 336));
+    let collection = assessor(&res, &c, &reg, &other).assess(node(&res, "/Users/u/.claude/debug"));
+    assert_eq!(
+        collection.capability,
+        Capability::Unsupported,
+        "{collection:?}"
+    );
     let a = assessor(&res, &c, &reg, &other).assess(n);
     check_invariants(&a);
     assert_eq!(a.unit, CleanupUnit::File);
@@ -2048,6 +2061,13 @@ fn membership_needs_its_format_evidence_qualified_for_the_release() {
     assert!(
         has(&a, |r| matches!(r, Reason::MembershipUnqualified { .. })),
         "{a:?}"
+    );
+    let unknown = ToolContext::unknown();
+    let collection = assessor(&res, &c, &reg, &unknown).assess(collection_node);
+    assert_eq!(
+        collection.capability,
+        Capability::Unsupported,
+        "{collection:?}"
     );
     // A format resting on an uncontrolled observation (the built-in
     // `.claude.json` backups) never qualifies; the registry refuses it for
@@ -2906,6 +2926,212 @@ fn b13_transitive_and_conflicting_relationships() {
         );
         assert_eq!(x.capability, Capability::Unsupported);
     }
+}
+
+#[test]
+fn c8_empty_directory_competing_with_independent_tree_is_a_conflict() {
+    let mut home = Fx::new(HOME);
+    home.dir(b".claude/debug");
+    let mut independent = Fx::new(b"/fw/debug");
+    let res = build_with_roots(
+        &mut [&mut home, &mut independent],
+        &[
+            ("/Users/u", SCANNED, "/Users/u"),
+            ("/fw/debug", SCANNED, "/fw/debug"),
+            ("/Users/u/.claude/debug", DUPLICATE, "/fw/debug"),
+        ],
+    );
+    let a = assess(&res, "/Users/u/.claude/debug");
+    assert!(
+        has(&a, |r| matches!(r, Reason::DuplicateObservation { .. })),
+        "{a:?}"
+    );
+    assert_eq!(a.capability, Capability::Unsupported);
+}
+
+#[test]
+fn c17_conflict_is_deterministic_across_requested_root_order() {
+    let make = |reverse: bool| {
+        let mut home = Fx::new(HOME);
+        home.dir(b".claude/debug");
+        let mut independent = Fx::new(b"/fw/debug");
+        let mut roots = vec![
+            ("/Users/u", SCANNED, "/Users/u"),
+            ("/fw/debug", SCANNED, "/fw/debug"),
+            ("/Users/u/.claude/debug", DUPLICATE, "/fw/debug"),
+        ];
+        if reverse {
+            roots.reverse();
+        }
+        build_with_roots(&mut [&mut home, &mut independent], &roots)
+    };
+    let a = make(false);
+    let b = make(true);
+    let x = assess(&a, "/Users/u/.claude/debug");
+    let y = assess(&b, "/Users/u/.claude/debug");
+    assert_eq!(x.disposition, y.disposition);
+    assert_eq!(x.capability, y.capability);
+    assert_eq!(x.unit, y.unit);
+    assert_eq!(x.reasons, y.reasons);
+}
+
+#[test]
+fn c7_c13_materialized_observations_and_placeholders() {
+    for case in 0..6 {
+        let mut home = Fx::new(HOME);
+        let mut independent = Fx::new(b"/fw/debug");
+        home.dir(b".claude/debug");
+        match case {
+            0 => {
+                home.file(b".claude/debug/other", 1);
+            }
+            1 => {
+                home.file(b".claude/debug", 1);
+                independent.top.kind = Some(crate::platform::Kind::File);
+            }
+            2 => {
+                home.at(b".claude/debug").ino = Some(77);
+                independent.top.ino = Some(77);
+            }
+            3 => {
+                home.nometa(b".claude/debug", crate::platform::Kind::Dir);
+            }
+            4 => {
+                home.state(b".claude/debug", State::Excluded);
+            }
+            5 => {
+                home.file(b".claude/debug/other", 1);
+                independent.file(b"different", 1);
+            }
+            _ => unreachable!(),
+        }
+        let res = build_with_roots(
+            &mut [&mut home, &mut independent],
+            &[
+                ("/Users/u", SCANNED, "/Users/u"),
+                ("/fw/debug", SCANNED, "/fw/debug"),
+                ("/Users/u/.claude/debug", DUPLICATE, "/fw/debug"),
+            ],
+        );
+        let outer = assess(&res, "/Users/u/.claude/debug");
+        let inner = assess(&res, "/fw/debug");
+        let conflict =
+            |a: &Assessment| has(a, |r| matches!(r, Reason::DuplicateObservation { .. }));
+        assert_eq!(conflict(&outer), case != 4, "case {case}: {outer:?}");
+        assert_eq!(conflict(&inner), case != 4, "case {case}: {inner:?}");
+        if case != 4 {
+            assert_eq!(outer.capability, Capability::Unsupported);
+            assert_eq!(inner.capability, Capability::Unsupported);
+        }
+    }
+}
+
+#[test]
+fn c15_c18_nested_conflict_stays_local_and_preserves_protection() {
+    let mut home = Fx::new(HOME);
+    rust_target(&mut home, "p", true);
+    rust_target(&mut home, "q", true);
+    home.state(b"p/target/debug", State::Excluded);
+    let mut middle = Fx::new(b"/fw/debug");
+    middle.dir(b"x");
+    let mut inner = Fx::new(b"/fw/inner");
+    inner.file(b".claude/.credentials.json", 1);
+    let res = build_with_roots(
+        &mut [&mut home, &mut middle, &mut inner],
+        &[
+            ("/Users/u", SCANNED, "/Users/u"),
+            ("/fw/debug", SCANNED, "/fw/debug"),
+            ("/fw/inner", SCANNED, "/fw/inner"),
+            ("/Users/u/p/target/debug", DUPLICATE, "/fw/debug"),
+            ("/fw/debug/x", DUPLICATE, "/fw/inner"),
+        ],
+    );
+    let c = classify(
+        &res,
+        &moved("ai.claude.home", b"/fw/inner/.claude"),
+        1,
+        &cancel_never,
+    )
+    .unwrap();
+    let reg = builtin();
+    let p = assess_in(&res, &c, &reg, "/Users/u/p/target");
+    assert_eq!(p.capability, Capability::Unsupported, "{p:?}");
+    assert!(
+        has(&p, |r| matches!(r, Reason::DuplicateObservation { .. })),
+        "{p:?}"
+    );
+    assert_eq!(p.disposition, Protected, "{p:?}");
+    let inner = assess_in(&res, &c, &reg, "/fw/inner/.claude/.credentials.json");
+    assert_eq!(inner.disposition, Protected);
+    assert!(
+        has(&inner, |r| matches!(r, Reason::DuplicateObservation { .. })),
+        "{inner:?}"
+    );
+    let q = assess_in(&res, &c, &reg, "/Users/u/q/target");
+    assert_eq!(q.capability, Capability::Native, "{q:?}");
+    assert!(!has(&q, |r| matches!(
+        r,
+        Reason::DuplicateObservation { .. }
+    )));
+}
+
+#[test]
+fn c6_collection_does_not_absorb_a_conflicting_member_label() {
+    use crate::classify::index::{Direct, Label, NO_ALT};
+    use crate::classify::model::Confidence;
+
+    let mut fx = Fx::new(HOME);
+    fx.file(format!(".claude/debug/{LOG}").as_bytes(), 3);
+    let res = fx.build();
+    let c = run(&res);
+    let member = node(&res, &format!("/Users/u/.claude/debug/{LOG}"));
+    let mut direct = c.directs().to_vec();
+    direct.push(Direct {
+        node: member.0,
+        loc: Label::new(
+            rule("claude.credentials"),
+            Confidence::Recognized,
+            Provenance::Observed,
+        ),
+        proj: Label::NONE,
+        alt: NO_ALT,
+    });
+    direct.sort_by_key(|d| d.node);
+    let c = Classification::new(
+        res.identity().clone(),
+        1,
+        res.len(),
+        direct,
+        Vec::new(),
+        Default::default(),
+    );
+    static T: &[Policy] = &[
+        Policy::new("t.debug", &["claude.debug"], Conditional)
+            .capability(Capability::Native)
+            .unit(UnitModel::Members(Member::File(Names::Format {
+                patterns: &[&[Token::Uuid, Token::Lit(".txt")]],
+                basis: "claude-code-docs",
+            })))
+            .requires(&[P::IdentityRevalidated])
+            .evidence(&[
+                EvidenceRef::new(Documented, "claude-code-docs", &[Layout]).applies(CLAUDE_EXACT),
+                EvidenceRef::new(Documented, "cargo-book", &[Consequences, RemovalScope]).applies(
+                    Applicability::Independent {
+                        basis: "cargo-book",
+                    },
+                ),
+            ]),
+        Policy::new("t.protected", &["claude.credentials"], Protected).evidence(&[DOC]),
+    ];
+    let reg = Registry::new(T).unwrap();
+    let tools = claude_release();
+    let a = assessor(&res, &c, &reg, &tools).assess(node(&res, "/Users/u/.claude/debug"));
+    assert!(
+        matches!(a.unit, CleanupUnit::Unresolved(Boundary::ConflictingModels)),
+        "{a:?}"
+    );
+    assert_eq!(a.capability, Capability::Unsupported);
+    assert_eq!(a.disposition, Protected);
 }
 
 /// `/x` and `/y`, each recorded (by alias) inside the other: relationships

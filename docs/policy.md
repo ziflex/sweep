@@ -153,7 +153,12 @@ reads file contents or touches the filesystem. A collection resolves
 (`collection`) only when every entry passes the first two levels, so it
 never takes in an entry that nothing establishes to be the tool's; a known
 member next to unknown entries stays individually assessable. The
-registry rejects a native collection whose names are `Unestablished`
+collection's native capability uses the same joint membership-format
+qualification as each member for the established release. Unknown, weak or
+release-mismatched evidence leaves it `unsupported`, and conflicting direct
+member classification leaves its unit unresolved. Known members remain
+independently assessable; selecting the collection selects none of them.
+The registry rejects a native collection whose names are `Unestablished`
 (`NativeUnestablishedMembership`) or rest on evidence that can never
 qualify (`NativeUnqualifiedMembership`), and a `basis` that is not one of
 the policy's own layout items (`MembershipBasisMissing`).
@@ -382,9 +387,14 @@ For one entry:
    relationships never count a tree twice; `NestedTree` names the first
    directly attached tree). If the strictest is `unknown`, `retain` or
    `protected`, the entry is at least that (`Descendants`, with a count
-   and the first such entry in path order). A location observed twice
-   with content (`DuplicateObservation`) makes the unit unresolved and the
-   capability `unsupported`. Relationships no consistent scan produces (a
+   and the first such entry in path order). A location independently
+   materialized twice (`DuplicateObservation`) makes affected units
+   unresolved and capability `unsupported`, whether the covering object is
+   a populated directory, an empty directory or a regular file. Skipped
+   placeholders defer to the independent scan. Missing metadata or matching
+   object identity cannot establish authority across observations; their
+   content may have changed. Restrictive evidence from both views remains.
+   Relationships no consistent scan produces (a
    tree that lies, transitively, inside itself) are reported, never
    resolved: `InconsistentAttachment` (unit unresolved, `unsupported`);
    if the entry's own tree is among them, the whole tree is logically
@@ -437,6 +447,12 @@ For one entry:
 | 11 | Every native result is fully qualified. | Affirmative, resolved unit, local effects, direct or member labels only, each claim qualified by one item that is strong, of the family and applicable to the established release (joint), qualified membership, complete observation, no filesystem boundary and no inconsistent attachment. `check_invariants`, A3, A8, A14, A15, B1–B9, B15–B19. |
 | 13 | A cleanup unit never spans filesystems. | `FilesystemBoundary` from the scan's boundary counts (mount flag, device change, `other-fs` placeholder) and from nested trees attached across one; disposition unchanged, capability `unsupported`. B15–B20. |
 | 12 | Derived data is bound to exactly one scan result, by identity. | `ScanIdentity`; `belongs_to` everywhere; `AssessError::Mismatch`. A5, A6. |
+
+Task 4c regression coverage: C1–C6 exercise collection and member evidence,
+unknown releases, unrelated entries and conflicting classifications. C7–C13
+exercise populated, empty, file, identity, partial and placeholder observations.
+C14–C18 exercise alias and transitive propagation, unrelated units, root order
+and protected evidence. These extend the P, A and B cases above.
 
 Conflicts are resolved conservatively without blocking legitimate future
 cleanup: the affirmative policy stays visible in `applied` with its own

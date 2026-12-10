@@ -238,8 +238,13 @@ directory reached under two recorded spellings), transitive ones compose
 lies, transitively, inside itself) are impossible for one consistent
 observation and are reported, never resolved. Duplicate and covered roots
 are not trees, so following attachments never counts an entry twice. A
-representation with content of its own (the same location observed twice)
-is reported, never merged silently. The cleanup policy keeps each tree's
+independently materialized representation at the same location, including
+an empty directory or a regular file, is reported and never merged silently.
+An excluded, other-filesystem or already-visited placeholder is not a
+second complete observation. Typed kind and device/inode/birth-time identity
+can establish disagreement, but matching identity does not prove that two
+independent observations are equivalent over time; incomplete metadata
+leaves authority unresolved. The cleanup policy keeps each tree's
 own fold and the "directly inside" relation between trees (sorted,
 deduplicated edges; cycles found once with an iterative Tarjan pass) and
 folds every reachable tree into an assessment once (a visited set);
@@ -392,7 +397,13 @@ assessment. Nothing in it is a permission:
 the most restrictive contribution wins, protected descendants always
 dominate, weak, inherited, contextual or ambiguous evidence only ever makes
 an affirmative policy more conditional, and every affirmative result
-requires live revalidation by a future planner. The assessor borrows its
+requires live revalidation by a future planner. Collection membership-format
+qualification uses the same evidence contract
+used for individual members. It checks common evidence once per collection
+assessment and checks each member's structure and direct classification
+without recursively assessing every member. Conflicts follow attachments
+through affected enclosing units while restrictive evidence from all views
+continues to aggregate. The assessor borrows its
 inputs immutably and owns only its own arrays; it has no `unsafe`, no OS
 code, no I/O and no interior mutability, and `tests/readonly.rs` rejects
 filesystem, process, thread, environment and lock use in `src/policy`.

@@ -587,3 +587,25 @@ Where the time goes, and why it is accepted:
   boundaries.
 * **Joint evidence qualification and name matching** are not measurable
   on the artifact workloads: both evaluate a few static items per label.
+
+### Task 4c targeted comparison
+
+On the Linux Cloud runner (pinned Rust 1.100.1, Criterion release profile),
+the reviewed `4662738` worktree and the corrected branch were measured on the
+same machine. These are Criterion point estimates; individual runs varied, so
+the collection and alias cases were repeated back to back after the final
+change. No unrelated optimization work was repeated.
+
+| Workload | Reviewed | Corrected | Change |
+|---|---:|---:|---:|
+| Collection members: assessor preparation | 1.01 µs | 0.96 µs | −5% |
+| Collection, member and unrelated entry: 100 rounds | 73.3 µs | 80.1 µs | +9% (7 µs total) |
+| Alias roots: assessor preparation | 117 µs | 106 µs | −9% |
+| Alias roots: three assessments | 5.36 µs | 5.46 µs | +2% |
+| Multi-attachment: preparation / four assessments | 373 / 25 µs | 329 / 24 µs | within run variation |
+
+The collection fixture has 20,000 named files and 1,000 unrelated files.
+Common format evidence is qualified once per collection assessment; a single
+ordered walk of the sparse classification index checks direct member labels.
+No per-entry assessor state was added. Observation conflicts add one compact
+state per attachment, and ancestry checks run only for conflicting ones.
