@@ -1,8 +1,9 @@
 # Architecture
 
 `sweep` measures where storage goes. This release is **strictly read-only**: it
-scans, accounts, reports and lets the user explore the result interactively. Deciding what may be removed, and removing it, are
-separate future components that will consume the data described here.
+scans, accounts, classifies, reports and lets the user explore the result
+interactively. It also reports potential cleanup units for review. Live
+qualification and execution are future components that will consume this data.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
 the Go prototype (ziflex/sweep#1, commit `2d31372`), whose design this document
@@ -23,6 +24,7 @@ src/scanner/                engine (worker pool), coordinator, roots, exclusions
 src/targets/                registry of well-known locations, passive resolution, opt-in probes
 src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
 src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code, library only)
+src/plan/                   snapshot cleanup candidates, review selection and allocation estimates
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
 src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader
@@ -33,7 +35,8 @@ src/testkit.rs              in-memory Provider with fault injection and gates (t
 Dependency direction: `cli → report → storage ← scanner → platform ← darwin`,
 `cli → tui → report/storage/scanner/targets/classify`; `classify → storage/targets`
 (registered locations only: `targets` types, never the filesystem); `policy → classify/storage`
-(never the reverse: `classify` does not import `policy`); `targets` stands alone.
+(never the reverse: `classify` does not import `policy`); `cli/report → plan →
+policy/classify/storage`; `targets` stands alone.
 `storage`, `report`, `scanner`, `tui` and `platform/mod.rs` contain no
 operating-system calls and are tested against `testkit::MemFs` (the explorer
 through `tui::Harness` on ratatui's `TestBackend`).
@@ -47,6 +50,7 @@ through `tui::Harness` on ratatui's `TestBackend`).
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
 | `classify` | Label what a scan contains from locations, layouts, project markers and names; group the scan's own figures by label | read the filesystem, a file's content or a credential; run tools; say what may be deleted; compute sizes of its own |
 | `policy` | State the consequences (disposition, impacts) and prerequisites (preconditions) of removing a classified entry, with typed reasons | access the filesystem, processes or Git; authorize anything; bind to a kind instead of a rule id; be reached from `classify` |
+| `plan` | Use sparse policy assessments to report whole units, handle review selections and estimate observed allocations | probe, qualify live requirements, start processes, mutate inspected storage or provide an execution surface |
 | `report` | Turn a `ScanResult` into a view model and render it | scan, or truncate the scan |
 | `tui` | Explore one `ScanResult` at a time: navigation, sorting, filters, search, selection accounting, rescans by generation | compute sizes other than from `stats()`; do I/O while rendering; modify anything |
 | `cli` | Parse flags, run the pipeline, map outcomes to exit codes | contain accounting logic |
@@ -408,9 +412,24 @@ continues to aggregate. The assessor borrows its
 inputs immutably and owns only its own arrays; it has no `unsafe`, no OS
 code, no I/O and no interior mutability, and `tests/readonly.rs` rejects
 filesystem, process, thread, environment and lock use in `src/policy`.
-There is no CLI, JSON or explorer surface yet. Contract, invariants and the
-policy inventory: [policy.md](policy.md); research behind each policy:
-[research/](research/README.md).
+The planning report consumes these assessments. See the [policy
+inventory](policy.md) and [research behind each policy](research/README.md).
+
+### Cleanup planning (`plan`)
+
+The planner binds its candidates and selection to one immutable scan. It
+enumerates policy-backed direct labels through a single assessor. Each
+entry-level assessment remains with its materialized observation. For
+competing views of a directory traversal identity, the planner folds
+disposition and requirement sets into a separate assessment with an
+unresolved boundary. Policy preserves positive filesystem-boundary
+evidence even when other attachments remain unresolved.
+
+Only potential units enter the cached allocation accounting. The plan
+also builds typed diagnostic counts across candidates and observations,
+independently of report filters. The report ranks rows by profile and
+status, then measurement and lossless path, and builds detail only for
+displayed rows. See [Planning](planning.md).
 
 ### Explorer session (`tui`)
 
@@ -669,21 +688,20 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
   `Engine::spawn_scan` per generation; navigates the immutable `ScanResult`
   with `node`, `children`, `child`, `stats`, `path_bytes`; sorting and
   filtering live in `tui::listing`, exactly as `report::build_scan` keeps
-  them out of storage. Its selection is the input a future cleanup planner
-  would consume (after revalidating against the live filesystem).
+  them out of storage. Future interactive review can use plan-bound IDs and
+  selections.
 * **Classification** is a pure function over node metadata plus the `targets`
   registry; it produces labels and leaves storage unchanged.
 * **Cleanup policy (implemented, library only)** consumes the scan, the
   classification and its own table, and produces assessments: what removal
   would cost and what must be established first. It never authorizes.
-* **Cleanup planning (future)** consumes assessments, `unique` vs `allocated`
-  (deleting one hard link frees nothing) and must establish every
-  precondition against the live system, then revalidate identity immediately
-  before acting — a `ScanResult` is a snapshot. Process, lock and Git
-  worktree qualification and version detection are prerequisites
-  ([research/cleanup-qualification.md](research/cleanup-qualification.md)).
-  The clippy read-only guard needs an explicit, reviewed exception for the
-  first module that mutates anything.
+* **Cleanup planning** binds one plan and its review selection to the
+  immutable result. It reuses policy and location decisions and caches
+  selection-local contributions for observed allocations.
+  See [planning.md](planning.md).
+* **Future qualification and execution** require live checks and an explicit,
+  reviewed exception to the read-only guard for mutation. See
+  [research/cleanup-qualification.md](research/cleanup-qualification.md).
 * **History.** `ScanResult` and the JSON report are plain data.
 
 ## Go prototype defects and their resolution

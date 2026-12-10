@@ -646,3 +646,78 @@ The medians across the eight measured batches per revision, after discarding
 each process's first batch, were 1.36 → 1.53 µs for preparation and
 0.78 → 1.33 µs for all three queries. The target changed from `Native` to
 `Unsupported`. Miri ran concurrently with this separate timing.
+
+## Cleanup planning
+
+`cargo bench --locked --bench plan -- --warm-up-time 1 --measurement-time 1 --sample-size 10`
+on macOS arm64 (26.7.3, pinned Rust 1.100.1). Fixtures use `MemFs`. Scanning
+and classification happen before timing. Build is Criterion's central
+estimate from ten samples. Enumeration and initial accounting are medians
+of seven internally timed builds. Heap figures count retained planner
+capacity and prepared assessor capacity separately. They omit the input
+scan, classification, allocator overhead and transient working memory.
+A baseline Miri run was active during the measurement.
+
+| Fixture | Entries | Assessments | Potential units | Build | Enumeration / initial accounting | Plan / assessor heap |
+|---|---:|---:|---:|---:|---:|---:|
+| Plain data | 101,001 | 0 | 0 | 5.5 µs | 5 / <1 µs | 362 B / 0 B |
+| Cargo workspace | 83,521 | 320 | 320 | 687 µs | 311 / 364 µs | 207 / 36 KiB |
+| Nested units | 529 | 24 | 0 | 55 µs | 47 / <1 µs | 22 / 5 KiB |
+| Overlapping roots and aliases | 2,689 | 128 | 128 | 152 µs | 119 / 21 µs | 83 / 15 KiB |
+| Hard links crossing units | 20,609 | 32 | 32 | 4.90 ms | 41 / 4,805 µs | 1,302 / 4 KiB |
+
+| Operation | Cargo workspace | Hard links |
+|---|---:|---:|
+| Select all and clear | 2.27 µs | 0.72 µs |
+| Recompute all selected totals | 2.43 µs | 2.58 ms |
+| Build report with all rows and selected units | 201 µs | 2.54 ms |
+| Render text to a byte buffer | 304 µs | 64 µs |
+| Render JSON to a byte buffer | 946 µs | 186 µs |
+| Return after cancellation is first observed, median | 13 µs | 5.6 µs |
+
+The empty plan performs zero policy assessments despite the scan size.
+The workspace contributes scalar totals for most files. The hard-link
+fixture contains 10,240 allocations shared across candidates and 20,480
+cached per-candidate link contributions. Re-estimating this selection
+folds the cached contributions. It performs no scan walk or policy
+assessment. Cancellation timings exclude the work before the predicate
+first reports interruption. They exercise stopping in an in-memory build
+and do not measure filesystem or stdout latency.
+
+### Competing observations and diagnostic reports (Task 5a)
+
+Compared the reviewed revision `1129b14` with Task 5a on macOS arm64
+(26.7.3, Rust 1.100.1). Both runs used matching synthetic fixtures, one
+second each of warm-up and measurement, and ten Criterion samples.
+The competing fixture has 512 pairs of materialized Cargo observations
+in 4,096 entries. The home-style fixture has 2,113 policy assessments in
+6,724 entries, including 32 potential units. Scanning and classification
+are outside the timings. The limited report has 20 rows. JSON timings
+serialize the prepared report to a buffer. Build times use Criterion's
+central estimate. Diagnostic aggregation uses the median of seven
+internally timed builds.
+
+| Measurement | Reviewed revision | Task 5a |
+|---|---:|---:|
+| Competing fixture plan build | 4.26 ms | 4.41 ms |
+| Competing fixture enumeration | 4.42 ms | 4.38 ms |
+| Competing fixture diagnostic aggregation | — | 5 µs |
+| Competing fixture retained plan | 817,514 B | 547,274 B |
+| Home-style plan build | 2.05 ms | 2.05 ms |
+| Home-style diagnostic aggregation | — | 21 µs |
+| Home-style retained plan | 1,540,934 B | 1,574,934 B |
+| Limited report build | 32.4 µs | 34.0 µs |
+| Limited text render | 18.4 µs | 19.3 µs |
+| Limited JSON render | 54.5 µs | 57.6 µs |
+| Limited JSON size | 57,440 B | 60,247 B |
+| Unfiltered report build | 1.76 ms | 1.82 ms |
+| Unfiltered JSON render | 6.65 ms | 6.26 ms |
+| Unfiltered JSON size | 5,387,258 B | 5,524,721 B |
+
+Retained heap excludes the scan, classification, assessor and transient
+allocations. Shorter retained storage for merged candidates and their
+observation lists reduced competing-plan memory by 33%. The home-style
+plan uses 2.2% more retained heap for observation and diagnostic fields.
+The limited JSON takes 3.1 µs more to render and carries 4.9% more bytes
+with the summary and additional fields. Aggregation visits the retained
+candidates and their evidence without a filesystem walk.

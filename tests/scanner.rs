@@ -1367,3 +1367,25 @@ fn filesystem_boundaries_are_counted_independently_of_workers() {
         }
     }
 }
+
+#[test]
+fn birth_time_gaps_are_explicit_without_merging_allocations() {
+    let fs = MemFs::new();
+    fs.file("/r/weak", 50, 4096)
+        .link("/r/weak", "/r/strong")
+        .set_btime("/r/weak", 0)
+        .file("/r/other", 60, 8192);
+    fs.reuse_inode("/r/strong", 4096);
+    fs.set_nlink("/r/weak", 1);
+    let scan = run(fs, &["/r"], 4);
+    let weak = scan.node(find(&scan, "/r/weak"));
+    let strong = scan.node(find(&scan, "/r/strong"));
+    let other = scan.node(find(&scan, "/r/other"));
+    assert_ne!(weak.alloc_id(), strong.alloc_id());
+    assert!(weak.has_weak_allocation_peer());
+    assert!(strong.has_weak_allocation_peer());
+    assert!(!other.has_weak_allocation_peer());
+    assert_eq!(weak.link_group(), None);
+    assert_eq!(strong.link_group(), None);
+    assert_eq!(scan.totals().unique, scan.totals().allocated);
+}

@@ -315,17 +315,21 @@ impl MemFs {
 
     /// Creates every missing directory of `path`.
     pub fn mkdir_all(&self, path: &str) -> &MemFs {
-        let mut built = String::new();
-        for c in path.split('/').filter(|c| !c.is_empty()) {
-            built.push('/');
-            built.push_str(c);
+        self.mkdir_all_raw(path.as_bytes())
+    }
+
+    /// Creates directories whose names may be arbitrary bytes.
+    pub fn mkdir_all_raw(&self, path: &[u8]) -> &MemFs {
+        let mut built = Vec::new();
+        for c in split(path) {
+            built.push(b'/');
+            built.extend_from_slice(c);
             let exists = {
                 let nodes = self.nodes();
-                self.walk(&nodes, built.as_bytes(), false, SysOp::Lstat)
-                    .is_ok()
+                self.walk(&nodes, &built, false, SysOp::Lstat).is_ok()
             };
             if !exists {
-                self.insert(&built, dir_meta(0, 0), b"");
+                self.insert_raw(&built, dir_meta(0, 0), b"");
             }
         }
         self

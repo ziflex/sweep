@@ -5,7 +5,8 @@ Guidance for people and coding agents working on `sweep`.
 ## What this project is
 
 A read-only storage analyzer for developer machines (macOS arm64 first),
-written in Rust. It **measures**; later components will classify and clean.
+written in Rust. It measures, classifies and reports potential cleanup units
+for review. Live qualification and cleanup execution are future features.
 Read [docs/architecture.md](docs/architecture.md) before changing the scanner,
 the storage model or the platform layer.
 
@@ -139,7 +140,7 @@ merge or delete it from here.
     releases it applies to (never generalized from one observed release);
     experiments without established isolation are
     `uncontrolled-observation`. Everything derived from a scan
-    (`Classification`, `Summary`, `Analysis`, `Assessor`, future plans) is
+    (`Classification`, `Summary`, `Analysis`, `Assessor`, `Plan`) is
     bound to exactly one `ScanResult` by `ScanIdentity`, never by counts,
     paths or generation numbers. `classify` never imports `policy`. Every
     policy is documented in docs/policy.md and its evidence in
@@ -153,6 +154,16 @@ merge or delete it from here.
     never part of an assessment, never recommended in place of sweep's own
     operation.
 
+20. **Planning is snapshot review.** `plan` consumes one immutable scan and
+    its classification through the policy assessor. Candidate handles and
+    selections belong to one plan instance. The initial profile admits
+    complete, directly observed, recognized Cargo whole-artifact units only,
+    with no filesystem boundary or competing observation. No live requirement
+    is satisfied by scanning. Estimate release using all links to the
+    selected allocations, independently of scan-wide unique attribution.
+    Report uncertainty, keep filters outside accounting, and publish only a
+    finished plan. The output is descriptive and has no execution surface.
+
 No async runtime, plugin framework, daemon, database or speculative abstraction
 layers. New dependencies need a reason recorded in architecture.md and must pass
 `cargo deny check`.
@@ -160,7 +171,7 @@ layers. New dependencies need a reason recorded in architecture.md and must pass
 ## Layout
 
 See the table in docs/architecture.md. Rule of thumb: logic goes in
-`scanner`/`storage`/`report`/`targets`/`classify`/`policy`; explorer state and interaction go in
+`scanner`/`storage`/`report`/`targets`/`classify`/`policy`/`plan`; explorer state and interaction go in
 `tui` (`tui::app` is pure: messages in, effects out); `cli` only wires;
 `main.rs` is thin.
 
@@ -178,7 +189,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
-| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify:: policy::` |
+| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify:: policy:: plan::` |
 | Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
 | Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
 

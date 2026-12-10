@@ -146,8 +146,8 @@ impl Impact {
 }
 
 name_enum! {
-    /// Something a future planner must establish, against the live system,
-    /// before it may even propose an operation. Distinct from evidence
+    /// Something qualification must establish against the live system
+    /// before an operation can proceed. Distinct from evidence
     /// (what the classification rests on) and from the disposition.
     Precondition {
         AppStopped => "application-stopped",

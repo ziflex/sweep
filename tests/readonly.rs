@@ -144,6 +144,15 @@ fn directories_are_opened_read_only() {
 /// to the scanner, the target registry or the platform layer.
 #[test]
 fn policy_layer_is_pure() {
+    assert_pure_layer("policy");
+}
+
+#[test]
+fn planning_layer_is_pure() {
+    assert_pure_layer("plan");
+}
+
+fn assert_pure_layer(module: &str) {
     const IMPURE: &[&str] = &[
         "std::fs",
         "std::process",
@@ -179,8 +188,8 @@ fn policy_layer_is_pure() {
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    rust_files(&root.join("src/policy"), &mut files);
-    assert!(files.len() >= 4, "policy sources not found");
+    rust_files(&root.join("src").join(module), &mut files);
+    assert!(files.len() >= 2, "{module} sources not found");
     let mut hits = Vec::new();
     for f in &files {
         let rel = f.strip_prefix(root).unwrap().to_string_lossy().into_owned();
@@ -196,7 +205,11 @@ fn policy_layer_is_pure() {
             }
         }
     }
-    assert!(hits.is_empty(), "impure policy code:\n{}", hits.join("\n"));
+    assert!(
+        hits.is_empty(),
+        "impure {module} code:\n{}",
+        hits.join("\n")
+    );
 }
 
 /// Classification never depends on cleanup policy.

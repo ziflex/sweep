@@ -39,7 +39,7 @@ newline.
 | Field | Type | |
 |---|---|---|
 | `schema_version` | int | `1` |
-| `kind` | string | `scan`, `files`, `artifacts` *(added)*, `targets` or `disk` |
+| `kind` | string | `scan`, `files`, `artifacts`, `plan` *(added)*, `targets` or `disk` |
 | `tool` | `{name, version}` | |
 | `generated_at` | time | |
 
@@ -175,6 +175,69 @@ Ecosystem, kind, confidence and basis are enumerations that may gain values;
 tolerate unknown ones. No field says that anything may be deleted, is stale or
 is reclaimable. Ordering is deterministic (size descending, then path bytes) for
 any worker count.
+
+## `kind: "plan"` (`sweep plan`)
+
+The read-only planning report has schema version 1. The
+`planning_version`, `policy_version`, and `classification_ruleset_version`
+fields identify the interpretation used. See [Planning](planning.md).
+
+* `scan` records scope parameters and completeness. `scan_totals` uses the
+  scan's ordinary measurements. `roots` records each requested and resolved
+  path with the scanner's root status. Each path object uses
+  `{path, path_b64?}`. A skipped entry makes the planning scope incomplete.
+  `issues` follows the scan issue format.
+* `candidates` contains potential, blocked, unsupported, and excluded rows.
+  Each row includes a report-local numeric `id`, a lossless path, status,
+  selection state, disposition, capability, unit, effects, impacts and
+  typed planning findings. `profile` is `"cargo-build-output"` for a
+  candidate in that profile and `null` for other policy-backed artifacts.
+* A row with `authority: "single-observation"` includes the snapshot
+  `identity` when available, `classification`, `policies` with evidence
+  claims and release applicability, `measured` and `assessment_reasons`.
+  The authority field describes the source of the snapshot assessment.
+  Diagnostic witnesses use the same lossless path encoding.
+* A row with `authority: "unestablished"` has an unresolved unit with
+  boundary code `competing-observation`. Its path is a display label.
+  The entry-specific fields appear in `observations`, with one object per
+  view including the display path's view. Each view also gives its own
+  disposition, capability, unit, effects, impacts, preconditions and
+  findings. The row's effective assessment combines these views and has
+  unsupported capability. Each measurement and its bound apply to its own
+  view. There is no consolidated measurement.
+* `measured` contains `logical_bytes`, `allocated_bytes`,
+  `scan_unique_bytes`, and `lower_bound`. A potential row includes
+  `savings` for the whole unit in isolation. Other rows carry `null` for
+  savings. `all_potential` and `selection` contain `units`, `measured`,
+  and `savings` for the full respective sets. The CLI starts with an empty
+  review selection.
+* Savings records `eligible_observed_bytes`, a nullable
+  `observed_file_allocation_upper_bound_bytes`, and counts of observed
+  surviving allocations, inferred unobserved allocations, indeterminate
+  allocations and indeterminate entries. The bound is about observed file
+  allocations. Physical release remains unknown.
+* Row `qualification` records each requirement and snapshot status.
+  `outstanding_requirements` lists the requirements across all potential
+  units. `counts` counts statuses across the complete plan.
+* Each `diagnostic_summaries` object has `profile`, `status`, a stable
+  `reason` identifier, `candidate_count` and `observation_count`. The
+  summaries use the full plan. Equivalent findings for one reason count
+  once per candidate and once per contributing view. For example,
+  `filesystem-boundary` combines equivalent planner and policy notices.
+  `unsupported-capability` comes from an observation's policy assessment,
+  and `unsupported-profile` describes the planner's supported scope.
+  The `competing-observation` summary counts the consolidated candidate
+  once and each competing view once. Plan-only findings have zero
+  contributing views. Reasons can overlap, so their counts cannot be
+  added for a candidate or observation total.
+* `presentation` records `top`, `min_size_bytes`,
+  `omitted_by_min_size` and `omitted_by_top`. Size filtering precedes the
+  row limit. Both filters leave diagnostics, totals, selection and
+  outstanding requirements based on the full plan.
+
+The JSON is a descriptive snapshot. Report IDs and object identity fields
+convey no authority over live paths. Interrupted discovery, scanning or
+planning exits 130 with no planning document.
 
 ## `kind: "targets"` (`sweep targets`)
 

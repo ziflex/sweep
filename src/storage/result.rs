@@ -128,6 +128,9 @@ pub struct ScanResult {
     /// [`LinkGroup`]). Identities seen once with a link count of one are
     /// not listed: their only observed path owns them.
     links: Vec<LinkRecord>,
+    /// Inodes seen both with and without a reported birth time. A weak
+    /// sighting cannot establish that it is distinct from a strong one.
+    weak_peers: Vec<(u16, u64)>,
     totals: Stats,
     info: ScanInfo,
 }
@@ -276,6 +279,7 @@ impl ScanResult {
         }
         ids.sort_unstable();
         let mut links: Vec<LinkRecord> = Vec::new();
+        let mut weak_peers = Vec::new();
         let mut i = 0;
         while i < ids.len() {
             let (dev, ino, bt, first) = ids[i];
@@ -291,6 +295,16 @@ impl ScanResult {
                 j += 1;
             }
             let paths = (j - i) as u32;
+            if bt == 0
+                && (i
+                    .checked_sub(1)
+                    .is_some_and(|p| (ids[p].0, ids[p].1) == (dev, ino))
+                    || ids
+                        .get(j)
+                        .is_some_and(|next| (next.0, next.1) == (dev, ino)))
+            {
+                weak_peers.push((dev, ino));
+            }
             if paths > 1 || hi > 1 {
                 links.push(LinkRecord {
                     key,
@@ -412,6 +426,7 @@ impl ScanResult {
             trees,
             roots,
             links,
+            weak_peers,
             totals,
             info,
         }
@@ -519,6 +534,15 @@ impl ScanResult {
         self.issues.len()
     }
 
+    /// Sparse issue records in arena order. Presentation supplies its own
+    /// ordering when it does not need to walk the arena.
+    pub(crate) fn issue_records(&self) -> impl Iterator<Item = (NodeId, Issue)> + '_ {
+        self.issue_nodes
+            .iter()
+            .copied()
+            .zip(self.issues.iter().copied())
+    }
+
     /// Heap bytes held, by component.
     pub fn memory_usage(&self) -> MemoryUsage {
         use std::mem::size_of;
@@ -529,6 +553,7 @@ impl ScanResult {
             issues: self.issues.capacity() * size_of::<Issue>() + self.issue_nodes.capacity() * 4,
             other: self.devs.capacity() * 8
                 + self.links.capacity() * size_of::<LinkRecord>()
+                + self.weak_peers.capacity() * size_of::<(u16, u64)>()
                 + self.trees.capacity() * 4
                 + self.roots.capacity() * size_of::<RootRecord>(),
         }
@@ -698,6 +723,14 @@ impl<'a> Node<'a> {
         l.binary_search_by(|x| x.key.cmp(&key))
             .ok()
             .map(|i| l[i].group)
+    }
+
+    /// A sighting of this inode without a birth time might be another
+    /// observation of this allocation. Existing unique attribution keeps
+    /// the distinct allocation keys unchanged.
+    pub fn has_weak_allocation_peer(&self) -> bool {
+        alloc_key(self.rec())
+            .is_some_and(|(dev, ino, _)| self.r.weak_peers.binary_search(&(dev, ino)).is_ok())
     }
 
     /// Metadata was read (false for entries whose `lstat` failed).

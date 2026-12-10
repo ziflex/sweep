@@ -116,7 +116,10 @@ Preconditions: `live-identity-revalidated`, `no-protected-descendants`,
 | Partial removal | A recursive removal can fail halfway (permissions, `EBUSY`, new entries). The result must report what was removed and what remains, never success. | — |
 | Moving to Trash | Keeps data recoverable but does not free space until emptied, and Trash on another volume differs. | — |
 
-## Prerequisites for Task 5 (planning) and Tasks 6–7 (execution)
+## Prerequisites for future qualification and execution
+
+[Task 5](../planning.md) implements snapshot planning. The live checks
+below apply to future qualification and execution.
 
 1. **Live revalidation**: a descriptor-based walk that re-establishes the
    scanned identity of every entry a plan names, and of every ancestor,
@@ -133,10 +136,10 @@ Preconditions: `live-identity-revalidated`, `no-protected-descendants`,
    unknown) with exact releases, pre-release tags included, only with
    `--probe`; until then every version-specific affirmative policy is at
    least `conditional` and `unsupported`.
-5. **Planner output that carries the assessment**: disposition, capability,
-   unit, effects, impacts, preconditions and reasons per *unit* (never an
-   entry inside a unit), bound to the scan identity, the sizing from
-   `unique` bytes, and which preconditions were established, with how.
+5. **Live qualification tied to the plan and unit**: evidence of which
+   outstanding conditions have been established and how. Snapshot sizing
+   stays based on selected allocation observations as documented in
+   [accounting.md](../accounting.md#cleanup-planning-estimates).
 6. **A reviewed exception to the read-only guard** (AGENTS.md principle 3,
    `clippy.toml`) for exactly one mutating module, with descriptor-relative
    operations only, dry-run by default and explicit confirmation.
