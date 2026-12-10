@@ -1270,3 +1270,55 @@ fn interrupted_result_is_finalized_and_consistent() {
     let st = r.node(find(&r, "/r/stuck")).state();
     assert_ne!(st, State::Scanned, "unfinished work is never complete");
 }
+
+/// Filesystem boundaries (mount flag, device change, `other-fs`
+/// placeholder) are counted per directory when the result is built, the
+/// same with any worker count, with and without `--cross-devices`.
+#[test]
+fn filesystem_boundaries_are_counted_independently_of_workers() {
+    let make = || {
+        let fs = MemFs::new();
+        fs.file("/r/a/f", 1, 4096);
+        fs.mount("/r/a/m", 9);
+        fs.file("/r/a/m/g", 1, 4096);
+        fs.mount_same_device("/r/b/bind");
+        fs.file("/r/b/bind/h", 1, 4096);
+        fs.file("/r/c/plain", 1, 4096);
+        fs
+    };
+    let counts = |r: &ScanResult| {
+        ["/r", "/r/a", "/r/b", "/r/c", "/r/a/m", "/r/b/bind"]
+            .map(|p| {
+                let n = r.node(find(r, p));
+                (n.fs_boundaries_below(), n.is_fs_boundary())
+            })
+            .to_vec()
+    };
+    for cross in [false, true] {
+        let mut seen = None;
+        for workers in [1, 2, 8] {
+            let mut o = ScanOptions::new(vec![PathBuf::from("/r")]);
+            o.cross_devices = cross;
+            let r = Engine::new(Arc::new(make()), workers)
+                .scan(&o, &CancelToken::new(), None)
+                .unwrap();
+            let c = counts(&r);
+            assert_eq!(
+                c,
+                vec![
+                    (2, false),
+                    (1, false),
+                    (1, false),
+                    (0, false),
+                    (0, true),
+                    (0, true)
+                ],
+                "cross {cross}, workers {workers}"
+            );
+            match &seen {
+                None => seen = Some(c),
+                Some(s) => assert_eq!(s, &c),
+            }
+        }
+    }
+}

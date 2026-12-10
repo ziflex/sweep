@@ -589,6 +589,41 @@ fn artifacts_report_of(
         &meta(),
         0,
     )
+    .unwrap()
+}
+
+/// The report refuses a classification or summary of another scan result,
+/// even one of the same filesystem with the same number of entries.
+#[test]
+fn artifacts_report_refuses_derived_data_of_another_scan() {
+    use sweep::classify::{ComputeError, GroupBy, Locations, Selector, Summary, classify};
+    let a = scan_fs(artifacts_fixture(), &["/h"]);
+    let b = scan_fs(artifacts_fixture(), &["/h"]);
+    assert_eq!(a.len(), b.len());
+    let locs = Locations::from_targets(std::path::Path::new("/h"), &[]);
+    let (ca, cb) = (
+        classify(&a, &locs, 1, &|| false).unwrap(),
+        classify(&b, &locs, 1, &|| false).unwrap(),
+    );
+    let (sa, sb) = (
+        Summary::compute(&a, &ca, &|| false).unwrap(),
+        Summary::compute(&b, &cb, &|| false).unwrap(),
+    );
+    let o = report::ArtifactOptions {
+        top: 0,
+        min_size: 0,
+        sort: SortKey::Allocated,
+        group_by: GroupBy::Ecosystem,
+        selector: Selector::default(),
+        unclassified: true,
+    };
+    for (c, s) in [(&cb, &sa), (&ca, &sb), (&cb, &sb)] {
+        assert_eq!(
+            report::build_artifacts(&a, c, s, &o, &meta(), 0).err(),
+            Some(ComputeError::Mismatch)
+        );
+    }
+    assert!(report::build_artifacts(&a, &ca, &sa, &o, &meta(), 0).is_ok());
 }
 
 #[test]

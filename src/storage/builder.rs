@@ -104,6 +104,11 @@ pub struct ScanBuilder {
     dev_index: HashMap<u64, u16>,
     pub(crate) issues: Vec<(NodeId, Issue)>,
     pub(crate) trees: Vec<NodeId>,
+    /// An entry with the mount flag or in state `other_filesystem` was
+    /// added: `finish` must look for filesystem boundaries (so must it when
+    /// more than one device was interned). Lets a scan without any skip
+    /// that work.
+    pub(crate) boundary_hint: bool,
 }
 
 impl ScanBuilder {
@@ -153,6 +158,10 @@ impl ScanBuilder {
         }
         if m.mount_point {
             flags |= F_MOUNT_POINT;
+            self.boundary_hint = true;
+        }
+        if state == State::OtherFs {
+            self.boundary_hint = true;
         }
         self.names.extend_from_slice(name);
         self.nodes.push(NodeRecord {
@@ -231,6 +240,9 @@ impl ScanBuilder {
     }
 
     pub fn set_state(&mut self, id: NodeId, state: State) {
+        if state == State::OtherFs {
+            self.boundary_hint = true;
+        }
         self.nodes[id.index()].set_state(state);
     }
 

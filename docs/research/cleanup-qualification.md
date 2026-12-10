@@ -1,0 +1,151 @@
+# Cleanup qualification (research)
+
+What a future cleanup planner (Task 5) and executor (Tasks 6–7) would have
+to establish **against the live system** before proposing or performing
+any removal. This is research for those tasks: nothing here is implemented,
+and `sweep` stays read-only. The policy layer ([../policy.md](../policy.md))
+names these requirements as *preconditions*; this document says how each
+could be established and how far the answer can be trusted.
+
+Every technique is classed:
+
+* **reliable**: the answer is authoritative at the moment it is obtained;
+* **advisory**: useful evidence that can be wrong (false negatives or
+  positives) and must never be the only guard;
+* **racy**: correct when obtained, but the state can change before an
+  action uses it; it needs revalidation immediately before acting and a
+  design that tolerates the change.
+
+Nothing observed by a scan is reliable at execution time. The scan is a
+snapshot, so every precondition is at best racy and has to be checked
+again, on the same object, right before acting.
+
+## Processes and open resources (macOS)
+
+Preconditions: `application-stopped`, `no-active-session`.
+
+| Technique | What it tells | Class | Notes |
+|---|---|---|---|
+| `proc_listpids` + `proc_pidpath` (libproc) | Running processes and their executable paths. | racy | Processes start and exit at any time; pids are reused. Only the current user's processes are fully visible without privileges. |
+| `proc_pidinfo(PROC_PIDTBSDINFO)` start time | Distinguishes a reused pid from the process seen earlier: compare `(pid, start time)`. | reliable for identity | The pair, not the pid, identifies a process. Audit tokens (`audit_token_t`, with a pid version) are the kernel's own identity for this. |
+| `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO)` | Open files of a process, with paths and vnode identity. | racy, partial | Misses memory-mapped files without an open descriptor, files opened after the check, and other users' processes. Paths may be stale after renames; compare `(dev, ino)` instead. |
+| `proc_pidinfo(PROC_PIDREGIONPATHINFO)` | Memory-mapped files (SQLite WAL index `-shm`, mapped databases). | racy, partial | Needed in addition to descriptors for databases. |
+| `lsof` | The same information, by running a process. | advisory | Slow, needs process execution (AGENTS.md principle 10), output format is not a contract, and it can miss mapped files depending on flags. |
+| `flock`/`fcntl` lock probing (`F_GETLK`, non-blocking `flock`) | Whether a tool holds an advisory lock (Codex `thread-writer-locks/*`, `tmp/arg0-*/.lock`, `.tmp/*.lock`). | advisory | Requires opening the lock file (read-only is enough for `F_GETLK`), and only covers tools that lock. An unlocked file says nothing about tools that do not. Probing with `flock` *takes* the lock briefly and can disturb the owner, so prefer `F_GETLK`. |
+| Tool records of live sessions (Claude Code `sessions/<pid>.json`, Codex writer locks) | Which sessions the tool believes are running. | advisory | Stale after a crash. Combine with process identity: a record naming `(pid, start time)` of a live process is strong evidence; a dead pid is not proof of absence. |
+| `NSRunningApplication` / LaunchServices | Whether an application bundle (Claude Desktop, Codex desktop) is running. | racy | Requires AppKit; only for GUI applications. The helper processes of Electron apps (renderer, GPU, utility) belong to the same application. |
+| `launchctl print` / launchd job lists | Agents that will restart a tool (login items, background services). | advisory | A stopped application may be relaunched by an agent or the user at any time. |
+| TCC (privacy) limits | Some directories (Mail, Messages, other apps' containers) are not readable without Full Disk Access. | — | A permission failure is "not examined", never "absent" (AGENTS.md principle 4). |
+
+Conclusion: "no process uses this" cannot be *established*. It can only be
+made unlikely. A planner should combine the tool's own session records,
+process identity `(pid, start time)`, open descriptors and mapped regions,
+and lock probes, and treat any positive signal as blocking. The tools' own
+mechanisms (`claude purge`, Codex thread delete, `codex plugin uninstall`)
+take the tools' own locks; that is evidence of what coordination removal
+needs (lifecycle evidence), not something sweep would run: sweep never
+delegates cleanup (AGENTS.md principle 19), so a unit whose removal needs a
+tool's locks or index updates is `coordinated` until sweep itself can
+perform that coordination.
+
+## Git worktrees
+
+Preconditions: `git-worktree-clean`, `repository-ownership-established`,
+`no-active-session`, `information-loss-acknowledged`.
+
+Experiment (key `git-docs` for the documented behaviour; observations made
+with Git 2.56.1 in a disposable repository created for the purpose):
+
+| Observation | Consequence |
+|---|---|
+| A linked worktree has a `.git` **file** (`gitdir: <repo>/.git/worktrees/<id>`); the main repository keeps `HEAD`, `index`, `logs`, `refs`, `gitdir`, `commondir` under `.git/worktrees/<id>/`. | The worktree directory is not self-contained: removing it outside Git leaves administrative entries behind (`git worktree list` marks them `prunable`; `git worktree prune` removes them). |
+| `git worktree list --porcelain` reports `worktree`, `HEAD`, `branch` or `detached`, `locked <reason>`, `prunable <reason>`. | The machine-readable source for ownership, branch and lock state. |
+| `git worktree remove` refuses modified or untracked files. | Necessary, not sufficient. |
+| `git worktree remove` **succeeds when the only extra content is ignored files**, and deletes them. | Ignored files (local configuration, `.env`, generated data) are lost silently. Codex's own removal refuses in that case ([codex-storage.md](codex-storage.md#worktrees)); Claude Code documents that ignored files do not count as work. |
+| A **clean detached** worktree with a local commit is removed without complaint; afterwards no branch contains the commit, no reflog entry is left, and `git fsck --unreachable` lists it (it disappears at the next garbage collection). | "Clean" is not "nothing to lose". Commits must be reachable from a branch that survives, or pushed. |
+| A branch with unpushed commits survives the removal of its worktree. | Removal does not lose those commits, but the branch remains, and its commits are not backed up anywhere else. |
+| A locked worktree cannot be removed (`cannot remove a locked working tree`). | The lock is the owner's explicit intent and must be honoured. |
+
+What a planner must establish, all of it racy:
+
+1. **Identity**: the directory is a *linked* worktree of a repository the
+   planner can identify. The `.git` file points into
+   `<repo>/.git/worktrees/<id>`, whose `gitdir` points back (both
+   directions must match). The repository is identified by its common
+   directory's `(dev, ino)`, not its path.
+2. **Ownership**: the tool that created it (Codex `codex-thread.json` in the
+   worktree's Git metadata; Claude Code's `.claude/worktrees/<name>` and
+   branch `worktree-<name>`; Claude Desktop's `git-worktrees.json`,
+   unverified) and whether its owning thread or session still exists.
+3. **State**: no modified, staged, untracked *or ignored* files
+   (`git status --porcelain --ignored`); no stash entries referring to it;
+   HEAD reachable from a branch that is not removed with it; not `locked`.
+4. **No active session** using it as its working directory (process
+   current directories via `proc_pidinfo(PROC_PIDVNODEPATHINFO)`; tool
+   session records).
+5. **Coordination with the repository**: removing the worktree directory
+   leaves `<repo>/.git/worktrees/<id>` behind, so a linked worktree is a
+   `coordinated` unit (effect `repository-metadata`). `git worktree remove`
+   and `prune` are lifecycle evidence of what that coordination involves;
+   sweep never runs them. A future native approach would have to update the
+   repository's administrative entry itself, after revalidating 1–4.
+
+Running `git` is process execution, and cleanup through it would be
+delegation: both are outside `sweep` (AGENTS.md principles 10 and 19).
+Reading the Git metadata files directly (for 1–3) is possible but must
+then handle every format Git supports (packed refs, reftable, alternate
+object stores).
+
+## Filesystem
+
+Preconditions: `live-identity-revalidated`, `no-protected-descendants`,
+`complete-observation`.
+
+| Concern | Technique | Class |
+|---|---|---|
+| The entry is still the scanned object | Compare `(dev, ino, birth time)` (the scan's allocation identity, AGENTS.md principle 8) and kind, from `fstat` on a descriptor opened without following links. | reliable at that instant, then racy |
+| Rename or replacement between check and action | Act through descriptors: open the parent with `O_DIRECTORY \| O_NOFOLLOW`, verify it, then `openat`/`unlinkat` relative to that descriptor; never re-resolve a path. | **reduces, does not eliminate** the race: the parent descriptor stays bound to the verified directory, but `unlinkat(parent, name)` still resolves `name` at the moment of the call, so the entry can be replaced between its identity check and the removal (and a directory's contents can change while it is being emptied). Live revalidation immediately before each step remains required, and a mismatch must stop the operation. |
+| Symbolic-link substitution | `O_NOFOLLOW` on every component (or `openat` walking one component at a time with `O_NOFOLLOW`); a link where a directory was scanned is a changed object. | reliable with descriptor walks |
+| New content since the scan | A recursive action must walk again and revalidate each entry; anything new is unclassified and therefore `unknown`. | racy, needs a policy decision |
+| Hard links | Removing one name frees nothing while other links exist (`nlink`), and the other names keep the data. The scan's `unique` bytes and `LinkGroup` say what is shared within the scope; sharing outside the scope is invisible. | advisory for sizing |
+| APFS clones | Cloned files share blocks; removing one frees only its unshared blocks. Not observable through `stat`. | advisory |
+| APFS snapshots and Time Machine local snapshots | Blocks referenced by a snapshot are not freed until the snapshot is deleted. | advisory |
+| Mount points and other filesystems | A removal must not cross into another filesystem. Comparing `dev` with the parent is **not sufficient**: a mount of the same device (bind or nullfs-style mounts, a volume mounted twice) keeps the device id, and APFS volume-group members can share it. Combine the mount status the kernel reports for each directory (`ATTR_DIR_MOUNTSTATUS`, or the mount table for the `fstatat` backend) with the device comparison, and treat either as a boundary. The scan records both (`Node::is_fs_boundary`, `Node::fs_boundaries_below`); the policy never assigns `native` to a unit with a boundary inside (`FilesystemBoundary`). | reliable for what the kernel reports at that instant; a mount made after the check is a live-revalidation concern |
+| Active writers | A file being written can be recreated or extended during removal (logs, WAL files). | racy; see processes above |
+| SQLite databases | `X`, `X-wal`, `X-shm` (and `X-journal`) are one unit and must never be split. With the database open, removal is unsafe. A database whose rows other data refers to is `coordinated` (effect `application-index`); sweep never uses the tool's mechanism instead. | reliable as a rule |
+| Partial removal | A recursive removal can fail halfway (permissions, `EBUSY`, new entries). The result must report what was removed and what remains, never success. | — |
+| Moving to Trash | Keeps data recoverable but does not free space until emptied, and Trash on another volume differs. | — |
+
+## Prerequisites for Task 5 (planning) and Tasks 6–7 (execution)
+
+1. **Live revalidation**: a descriptor-based walk that re-establishes the
+   scanned identity of every entry a plan names, and of every ancestor,
+   immediately before acting.
+2. **Process and lock inspection**: a supervised, read-only module
+   (`platform::darwin`) for process identity, open descriptors, mapped
+   regions, current directories and lock probes, returning advisory
+   evidence with explicit uncertainty.
+3. **Git worktree qualification**: linked-worktree identity, ownership
+   records per tool, and state including ignored files and unreachable
+   commits, from a complete, read-only metadata reader (never `git`
+   execution for cleanup).
+4. **Version detection**: filling `policy::ToolContext` (today always
+   unknown) with exact releases, pre-release tags included, only with
+   `--probe`; until then every version-specific affirmative policy is at
+   least `conditional` and `unsupported`.
+5. **Planner output that carries the assessment**: disposition, capability,
+   unit, effects, impacts, preconditions and reasons per *unit* (never an
+   entry inside a unit), bound to the scan identity, the sizing from
+   `unique` bytes, and which preconditions were established, with how.
+6. **A reviewed exception to the read-only guard** (AGENTS.md principle 3,
+   `clippy.toml`) for exactly one mutating module, with descriptor-relative
+   operations only, dry-run by default and explicit confirmation.
+   Descriptor-relative operations narrow the window for path
+   substitution but do not close it (the final component is still
+   resolved by `unlinkat`), so every step revalidates identity and stops
+   on a mismatch, and no unit crosses a filesystem boundary.
+7. **Native-only**: sweep performs every operation itself, on `native`
+   units first; `coordinated` units need sweep's own implementation of the
+   coordination (index, configuration or repository metadata updates)
+   before they can be planned. Tool mechanisms are lifecycle evidence and
+   are never run or recommended in place of sweep's own operation.

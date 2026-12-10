@@ -117,12 +117,13 @@ jobs:
         # units/quoting, glob matching, error classification, and the
         # explorer's listing, path resolution, selection reconciliation and
         # width-aware text fitting and wrapping, and the artifact
-        # classification engine, index and grouped accounting.
+        # classification engine, index and grouped accounting, and the
+        # cleanup policy registry and resolution.
         run: >
           cargo +nightly miri test --lib --
           storage:: platform::attrbuf:: report::units:: scanner::exclude:: platform::tests::
           tui::listing:: tui::locate:: tui::reconcile:: tui::text:: tui::state::
-          tui::views::details:: classify::
+          tui::views::details:: classify:: policy::
 
   asan:
     name: AddressSanitizer (macOS, platform + scanner)

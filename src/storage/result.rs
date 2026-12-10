@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// Scan-level facts recorded alongside the tree.
@@ -57,15 +58,66 @@ impl MemoryUsage {
     }
 }
 
+/// The identity of one scan result, established when the result is
+/// created ([`ScanBuilder::finish`]) and never derived from its contents,
+/// its size, the addresses of its arena or a caller's generation number.
+///
+/// Everything computed from a result (a classification, a summary, a policy
+/// assessor, a future cleanup plan) records the identity of the result it
+/// was computed from and is valid for exactly that result
+/// (docs/architecture.md, *Scan identity*). Two identities are equal only
+/// if they are the same token: clones share it (a result shared through an
+/// `Arc`, a cloned classification), independently created results never
+/// do, even when they describe the same filesystem with the same entries
+/// and the same node ids. Every holder keeps the token alive, so its
+/// address cannot be reused by another result while anything that could
+/// be compared with it exists. The identity is local to the process; it is
+/// not serialized.
+#[derive(Clone)]
+pub struct ScanIdentity(Arc<Stamp>);
+
+/// The token behind a [`ScanIdentity`]. It carries no data: the identity
+/// is the allocation itself (the `Arc` holds its reference counts next to
+/// it, so every token is a live, distinct allocation). No clock, counter
+/// or global state is involved.
+struct Stamp;
+
+impl ScanIdentity {
+    fn new() -> ScanIdentity {
+        ScanIdentity(Arc::new(Stamp))
+    }
+}
+
+impl PartialEq for ScanIdentity {
+    fn eq(&self, other: &ScanIdentity) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ScanIdentity {}
+
+impl std::fmt::Debug for ScanIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Opaque: the token's address is not an observable property.
+        f.write_str("ScanIdentity")
+    }
+}
+
 /// The outcome of one scan. Immutable: every method takes `&self`, so a
 /// result can be shared between threads (`Send + Sync`) and explored any
 /// number of times without touching the filesystem.
 #[derive(Debug)]
 pub struct ScanResult {
+    /// Established once, here; see [`ScanIdentity`].
+    identity: ScanIdentity,
     nodes: Vec<NodeRecord>,
     names: Vec<u8>,
     devs: Vec<u64>,
     stats: Vec<Stats>,
+    /// Filesystem boundaries strictly below each directory, aligned with
+    /// `stats` slots; empty when the scan observed none (see
+    /// [`Node::fs_boundaries_below`]).
+    fs_bounds: Vec<u32>,
     /// Issue owners, sorted; `issues[i]` belongs to `issue_nodes[i]`.
     issue_nodes: Vec<NodeId>,
     issues: Vec<Issue>,
@@ -112,6 +164,27 @@ pub struct LinkGroup {
     pub nlink_max: u32,
 }
 
+/// The entry starts another filesystem than its parent's: a directory the
+/// kernel reported as a mount point, an entry whose device differs from
+/// its parent's (both examined), or a placeholder the scan did not enter
+/// because it is on another filesystem. The device alone is not enough (a
+/// mount of the same device keeps it), and neither is the mount flag alone
+/// (not every kernel path reports it): either suffices.
+fn is_fs_boundary(nodes: &[NodeRecord], r: &NodeRecord) -> bool {
+    let parent = (r.parent != NONE).then(|| &nodes[r.parent as usize]);
+    is_boundary_below(parent, r)
+}
+
+/// [`is_fs_boundary`] with the parent's record at hand (`None` for a tree
+/// root): the aggregation pass already holds it.
+#[inline]
+fn is_boundary_below(parent: Option<&NodeRecord>, r: &NodeRecord) -> bool {
+    if r.flags & F_MOUNT_POINT != 0 || r.state() == State::OtherFs {
+        return true;
+    }
+    parent.is_some_and(|p| r.flags & F_HAS_META != 0 && p.flags & F_HAS_META != 0 && p.dev != r.dev)
+}
+
 /// Internal form of the allocation key (device as an index into `devs`).
 type AllocKey = (u16, u64, i64);
 
@@ -136,6 +209,7 @@ struct LinkRecord {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ScanResult>();
+    assert_send_sync::<ScanIdentity>();
 };
 
 impl ScanResult {
@@ -151,8 +225,12 @@ impl ScanResult {
             mut devs,
             mut issues,
             mut trees,
+            boundary_hint,
             ..
         } = b;
+        // Boundaries need a mount flag, an `other_filesystem` entry or a
+        // second device.
+        let check_bounds = boundary_hint || devs.len() > 1;
         trees.sort_by(|a, b| name_of(&nodes, &names, *a).cmp(name_of(&nodes, &names, *b)));
         issues.sort_by_key(|(id, _)| *id);
 
@@ -257,6 +335,10 @@ impl ScanResult {
         }
 
         // 5. Post-order aggregation: reverse preorder visits children first.
+        //    Filesystem boundaries are counted in the same pass, into a side
+        //    table allocated at the first boundary (every count before it is
+        //    zero, so allocating late loses nothing).
+        let mut fs_bounds: Vec<u32> = Vec::new();
         for &n in order.iter().rev() {
             let r = nodes[n as usize];
             let mut s = self_stats(&r, issue_counts.get(&n).copied().unwrap_or_default());
@@ -271,6 +353,22 @@ impl ScanResult {
                     self_stats(cr, issue_counts.get(&c).copied().unwrap_or_default())
                 };
                 s.add(&cs);
+                if check_bounds && r.stats != NONE {
+                    let here = is_boundary_below(Some(&r), cr);
+                    if here && fs_bounds.is_empty() {
+                        fs_bounds = vec![0; ndirs];
+                    }
+                    if !fs_bounds.is_empty() {
+                        let below = if cr.stats != NONE {
+                            fs_bounds[cr.stats as usize]
+                        } else {
+                            0
+                        };
+                        let b = below.saturating_add(u32::from(here));
+                        let slot = &mut fs_bounds[r.stats as usize];
+                        *slot = slot.saturating_add(b);
+                    }
+                }
                 if !cr.state().skipped() {
                     match cr.kind() {
                         Kind::File => s.files += 1,
@@ -303,10 +401,12 @@ impl ScanResult {
         let (issue_nodes, issues): (Vec<NodeId>, Vec<Issue>) = issues.into_iter().unzip();
         info.finalize = t0.elapsed();
         ScanResult {
+            identity: ScanIdentity::new(),
             nodes,
             names,
             devs,
             stats,
+            fs_bounds,
             issue_nodes,
             issues,
             trees,
@@ -315,6 +415,11 @@ impl ScanResult {
             totals,
             info,
         }
+    }
+
+    /// The identity of this result ([`ScanIdentity`]).
+    pub fn identity(&self) -> &ScanIdentity {
+        &self.identity
     }
 
     /// Number of entries (all trees).
@@ -420,7 +525,7 @@ impl ScanResult {
         MemoryUsage {
             nodes: self.nodes.capacity() * size_of::<NodeRecord>(),
             names: self.names.capacity(),
-            dir_stats: self.stats.capacity() * size_of::<Stats>(),
+            dir_stats: self.stats.capacity() * size_of::<Stats>() + self.fs_bounds.capacity() * 4,
             issues: self.issues.capacity() * size_of::<Issue>() + self.issue_nodes.capacity() * 4,
             other: self.devs.capacity() * 8
                 + self.links.capacity() * size_of::<LinkRecord>()
@@ -602,6 +707,24 @@ impl<'a> Node<'a> {
 
     pub fn mount_point(&self) -> bool {
         self.rec().flags & F_MOUNT_POINT != 0
+    }
+
+    /// The entry starts another filesystem than its parent's (mount flag,
+    /// device change between examined entries, or an `other-fs`
+    /// placeholder). A tree root is one only by its mount flag or state.
+    pub fn is_fs_boundary(&self) -> bool {
+        is_fs_boundary(&self.r.nodes, self.rec())
+    }
+
+    /// Filesystem boundaries strictly below this entry (saturating). O(1):
+    /// computed once when the result is built, never by a walk.
+    pub fn fs_boundaries_below(&self) -> u32 {
+        let r = self.rec();
+        if r.stats == NONE || self.r.fs_bounds.is_empty() {
+            0
+        } else {
+            self.r.fs_bounds[r.stats as usize]
+        }
     }
 
     /// The entry's allocated bytes count towards `unique` (false for the

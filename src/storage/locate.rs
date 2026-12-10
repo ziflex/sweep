@@ -188,6 +188,157 @@ impl ScanResult {
     }
 }
 
+/// The root of the materialized tree that contains `id`.
+pub fn tree_of(res: &ScanResult, mut id: NodeId) -> NodeId {
+    while let Some(p) = res.node(id).parent() {
+        id = p;
+    }
+    id
+}
+
+/// Where a tree's root lies in the rest of the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    /// Another tree holds the tree root's parent directory at this entry.
+    At(NodeId),
+    /// Another tree covers the parent path, but its deepest recorded entry
+    /// on the way is this one (intermediate directories were not
+    /// recorded).
+    Below(NodeId),
+    /// No other tree covers the tree root's location.
+    Detached,
+}
+
+/// How one materialized tree is attached to the others. Nested roots
+/// (`sweep ~ ~/Library --exclude Library`, a nested root on another
+/// filesystem) are separate trees: arena parents never cross between
+/// trees, so a consumer that aggregates *logical* descendants must follow
+/// attachments. Duplicate and covered roots are not trees (the scanner
+/// matched them to an existing entry by identity), so following
+/// attachments never counts an entry twice.
+///
+/// A tree can have **several** attachments: one per scanner-established
+/// spelling of its root (its stored path and the resolved path of every
+/// requested root matched to it) that places it inside another tree. All
+/// of them are legitimate logical relationships; a consumer must follow
+/// every one (and count each tree once per aggregate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attachment {
+    pub tree: NodeId,
+    pub anchor: Anchor,
+    /// The entry of another tree at exactly this spelling of the tree
+    /// root's path: normally a placeholder (excluded, another filesystem,
+    /// already visited).
+    pub representation: Option<NodeId>,
+    /// Established through a recorded alias of the tree root (a requested
+    /// root the scanner matched to it by identity), not its stored path.
+    pub alias: bool,
+}
+
+/// Where the tree root `t` lies, spelled `path`, among the entry points of
+/// the *other* trees.
+fn attach_at(
+    res: &ScanResult,
+    ep: &EntryPoints<'_>,
+    t: NodeId,
+    path: &[u8],
+) -> (Anchor, Option<NodeId>) {
+    let other = |e: &EntryPoint<'_>| tree_of(res, e.node) != t;
+    let representation = ep
+        .covering(path)
+        .filter(|(e, _)| other(e))
+        .find_map(|(e, rest)| descend_from(res, e.node, rest).ok())
+        .filter(|n| *n != t);
+    let parent = match path.iter().rposition(|b| *b == b'/') {
+        Some(0) if path.len() > 1 => Some(&path[..1]),
+        Some(0) | None => None,
+        Some(i) => Some(&path[..i]),
+    };
+    let mut anchor = Anchor::Detached;
+    if let Some(parent) = parent {
+        let mut best: Option<(usize, NodeId)> = None;
+        for (e, rest) in ep.covering(parent).filter(|(e, _)| other(e)) {
+            match descend_from(res, e.node, rest) {
+                Ok(at) => {
+                    anchor = Anchor::At(at);
+                    best = None;
+                    break;
+                }
+                Err((at, matched)) => {
+                    let depth = e.depth + matched;
+                    if best.is_none_or(|b| depth > b.0) {
+                        best = Some((depth, at));
+                    }
+                }
+            }
+        }
+        if let Some((_, at)) = best {
+            anchor = Anchor::Below(at);
+        }
+    }
+    (anchor, representation)
+}
+
+/// Every attachment of every tree, grouped by tree in tree order. A tree's
+/// spellings are its stored root path and the resolved path of each
+/// requested root the scanner matched to the tree root (aliases established
+/// by identity; never a path derived from text, never the requested
+/// spelling). Each spelling resolves through [`EntryPoints`], skipping
+/// entry points inside the tree itself; equal relationships are reported
+/// once (the stored path's first), spellings are tried in byte order, and
+/// a tree no spelling places anywhere has one `Detached` attachment. Cost
+/// is proportional to (trees + requested roots) × path depth.
+pub fn attachments(res: &ScanResult) -> Vec<Attachment> {
+    let ep = res.entry_points();
+    let mut out = Vec::with_capacity(res.trees().len());
+    let mut spellings: Vec<(&[u8], bool)> = Vec::new();
+    for &t in res.trees() {
+        let stored = res.node(t).name_bytes();
+        spellings.clear();
+        spellings.push((stored, false));
+        for r in res.roots() {
+            if r.node == Some(t)
+                && let Some(p) = r.path.as_deref()
+            {
+                let p = p.as_os_str().as_encoded_bytes();
+                if p.first() == Some(&b'/') && p != stored {
+                    spellings.push((p, true));
+                }
+            }
+        }
+        spellings[1..].sort_unstable();
+        spellings.dedup();
+        let first = out.len();
+        for &(path, alias) in &spellings {
+            let (anchor, representation) = attach_at(res, &ep, t, path);
+            if anchor == Anchor::Detached && representation.is_none() {
+                continue;
+            }
+            if out[first..]
+                .iter()
+                .any(|a: &Attachment| a.anchor == anchor && a.representation == representation)
+            {
+                continue;
+            }
+            out.push(Attachment {
+                tree: t,
+                anchor,
+                representation,
+                alias,
+            });
+        }
+        if out.len() == first {
+            out.push(Attachment {
+                tree: t,
+                anchor: Anchor::Detached,
+                representation: None,
+                alias: false,
+            });
+        }
+    }
+    out
+}
+
 /// The entry at absolute path `path` ([`EntryPoints::find`]).
 pub fn find(res: &ScanResult, path: &[u8]) -> Option<NodeId> {
     EntryPoints::new(res).find(path)
@@ -391,5 +542,228 @@ mod tests {
             depths.windows(2).all(|w| w[0] >= w[1]),
             "most specific first"
         );
+    }
+
+    #[test]
+    fn nested_trees_attach_to_their_placeholder_whatever_the_order() {
+        for dev in [1, 2] {
+            for order in [[0, 1], [1, 0]] {
+                let (res, home, lib) = excluded_nested(order, dev);
+                let att = attachments(&res);
+                assert_eq!(att.len(), 2);
+                let placeholder = res.node(home).child(b"Library").unwrap();
+                let a = att.iter().find(|a| a.tree == lib).unwrap();
+                assert_eq!(a.anchor, Anchor::At(home), "{order:?}");
+                assert_eq!(a.representation, Some(placeholder));
+                let h = att.iter().find(|a| a.tree == home).unwrap();
+                assert_eq!(h.anchor, Anchor::Detached);
+                assert_eq!(h.representation, None);
+                assert_eq!(tree_of(&res, placeholder), home);
+            }
+        }
+    }
+
+    #[test]
+    fn attachments_cross_unrecorded_directories_and_chain() {
+        // /h holds an excluded `x`; /h/x/y/z is scanned on its own (its
+        // parent `y` was never recorded), and /h/x/y/z/n is nested again
+        // under an excluded placeholder of the middle tree.
+        let mut b = ScanBuilder::new();
+        let h = b
+            .add_tree(b"/h", &m(Kind::Dir, 1, 1), State::Scanned)
+            .unwrap();
+        let x = m(Kind::Dir, 1, 2);
+        b.add_children(h, [spec(b"x", &x, State::Excluded)])
+            .unwrap();
+        let z = b
+            .add_tree(b"/h/x/y/z", &m(Kind::Dir, 1, 3), State::Scanned)
+            .unwrap();
+        let nm = m(Kind::Dir, 1, 4);
+        b.add_children(z, [spec(b"n", &nm, State::Excluded)])
+            .unwrap();
+        b.add_tree(b"/h/x/y/z/n", &m(Kind::Dir, 1, 4), State::Scanned)
+            .unwrap();
+        let res = b.finish(Vec::new(), ScanInfo::default());
+        // Ids are reassigned by `finish`: look entries up by path (the
+        // most specific entry point wins, so `/h/x/y/z/n` is the tree).
+        let ids = |t: &[u8]| find(&res, t).unwrap();
+        let (h, px, z, n) = (
+            ids(b"/h"),
+            ids(b"/h/x"),
+            ids(b"/h/x/y/z"),
+            ids(b"/h/x/y/z/n"),
+        );
+        assert!(res.node(n).parent().is_none());
+        let att = attachments(&res);
+        let of = |t: NodeId| *att.iter().find(|a| a.tree == t).unwrap();
+        assert_eq!(of(z).anchor, Anchor::Below(px), "deepest recorded entry");
+        assert_eq!(of(z).representation, None);
+        assert_eq!(of(n).anchor, Anchor::At(z));
+        assert_eq!(of(n).representation, Some(res.node(z).child(b"n").unwrap()));
+        assert_eq!(of(h).anchor, Anchor::Detached);
+    }
+
+    #[test]
+    fn duplicate_covered_and_alias_roots_are_not_trees() {
+        // A covered root and a duplicate spelling are matched to existing
+        // entries: one tree, no attachment to count twice. A nested tree
+        // below an alias resolves through the alias's entry point.
+        let mut b = ScanBuilder::new();
+        let t = b
+            .add_tree(b"/v/Data", &m(Kind::Dir, 1, 1), State::Scanned)
+            .unwrap();
+        let d = m(Kind::Dir, 1, 2);
+        let proj = b
+            .add_children(t, [spec(b"proj", &d, State::Scanned)])
+            .unwrap();
+        let o = m(Kind::Dir, 1, 3);
+        let out = b
+            .add_children(proj, [spec(b"out", &o, State::OtherFs)])
+            .unwrap();
+        let nested = b
+            .add_tree(b"/fw/proj/out", &m(Kind::Dir, 2, 1), State::Scanned)
+            .unwrap();
+        let roots = vec![
+            root("/v/Data", "/v/Data", RootStatus::Scanned, Some(t)),
+            root("/link", "/fw/proj", RootStatus::Covered, Some(proj)),
+            root("/v/DATA", "/v/DATA", RootStatus::Duplicate, Some(t)),
+            root(
+                "/fw/proj/out",
+                "/fw/proj/out",
+                RootStatus::Scanned,
+                Some(nested),
+            ),
+        ];
+        let res = b.finish(roots, ScanInfo::default());
+        let att = attachments(&res);
+        assert_eq!(att.len(), 2, "duplicate and covered roots add no tree");
+        let a = att.iter().find(|a| a.tree == nested).unwrap();
+        assert_eq!(a.anchor, Anchor::At(proj), "through the alias");
+        assert_eq!(a.representation, Some(out));
+        let top = att.iter().find(|a| a.tree == t).unwrap();
+        assert_eq!(top.anchor, Anchor::Detached);
+    }
+
+    /// `/h` (stored as `/v/h`, recorded as `/h`) with excluded `c` and `d`;
+    /// `/fw/c` scanned on its own and recorded as `/h/c`, `/h/d` and again
+    /// as `/fw/c`. `order` permutes trees and records.
+    fn aliased(order: [usize; 2]) -> ScanResult {
+        let mut b = ScanBuilder::new();
+        let (mut h, mut c) = (None, None);
+        for i in order {
+            if i == 0 {
+                let t = b
+                    .add_tree(b"/v/h", &m(Kind::Dir, 1, 1), State::Scanned)
+                    .unwrap();
+                let (cm, dm) = (m(Kind::Dir, 1, 2), m(Kind::Dir, 1, 3));
+                b.add_children(
+                    t,
+                    [
+                        spec(b"c", &cm, State::Excluded),
+                        spec(b"d", &dm, State::Excluded),
+                    ],
+                )
+                .unwrap();
+                h = Some(t);
+            } else {
+                let t = b
+                    .add_tree(b"/fw/c", &m(Kind::Dir, 1, 9), State::Scanned)
+                    .unwrap();
+                let f = m(Kind::File, 1, 10);
+                b.add_children(t, [spec(b"f", &f, State::Scanned)]).unwrap();
+                c = Some(t);
+            }
+        }
+        let mut roots = vec![
+            root("/v/h", "/v/h", RootStatus::Scanned, h),
+            root("/h", "/h", RootStatus::Duplicate, h),
+            root("/fw/c", "/fw/c", RootStatus::Scanned, c),
+            root("/h/d", "/h/d", RootStatus::Duplicate, c),
+            root("/h/c", "/h/c", RootStatus::Duplicate, c),
+            root("/fw/c", "/fw/c", RootStatus::Duplicate, c),
+        ];
+        if order[0] == 1 {
+            roots.reverse();
+        }
+        b.finish(roots, ScanInfo::default())
+    }
+
+    /// An attachment by paths: tree, anchor, representation, alias.
+    type Canon = (Vec<u8>, String, Option<Vec<u8>>, bool);
+
+    #[test]
+    fn aliases_on_both_sides_give_every_relationship_once() {
+        let mut seen: Option<Vec<Canon>> = None;
+        for order in [[0, 1], [1, 0]] {
+            let res = aliased(order);
+            let (h, c) = (find(&res, b"/v/h").unwrap(), find(&res, b"/fw/c").unwrap());
+            assert_eq!(find(&res, b"/h/c"), Some(c), "the alias names the tree");
+            let att = attachments(&res);
+            let of_c: Vec<&Attachment> = att.iter().filter(|a| a.tree == c).collect();
+            // `/h/c` and `/h/d`: two relationships, both through the
+            // enclosing tree's alias `/h`; the repeated stored spelling
+            // and the duplicate record add nothing.
+            assert_eq!(of_c.len(), 2, "{of_c:?}");
+            for a in &of_c {
+                assert_eq!(a.anchor, Anchor::At(h));
+                assert!(a.alias);
+                let r = a.representation.unwrap();
+                assert_eq!(tree_of(&res, r), h);
+                assert_eq!(res.node(r).state(), State::Excluded);
+            }
+            assert_ne!(of_c[0].representation, of_c[1].representation);
+            let of_h: Vec<&Attachment> = att.iter().filter(|a| a.tree == h).collect();
+            assert_eq!(of_h.len(), 1);
+            assert_eq!(of_h[0].anchor, Anchor::Detached);
+            // Grouped by tree, in tree order.
+            let order_of: Vec<NodeId> = att.iter().map(|a| a.tree).collect();
+            let mut grouped = order_of.clone();
+            grouped.dedup();
+            assert_eq!(grouped, res.trees());
+            // Independent of tree and record order (compared by path).
+            let canon: Vec<Canon> = att
+                .iter()
+                .map(|a| {
+                    let anchor = match a.anchor {
+                        Anchor::At(x) => format!("at {:?}", path_of(&res, x)),
+                        Anchor::Below(x) => format!("below {:?}", path_of(&res, x)),
+                        Anchor::Detached => "detached".into(),
+                    };
+                    (
+                        path_of(&res, a.tree),
+                        anchor,
+                        a.representation.map(|r| path_of(&res, r)),
+                        a.alias,
+                    )
+                })
+                .collect();
+            match &seen {
+                None => seen = Some(canon),
+                Some(s) => assert_eq!(s, &canon),
+            }
+        }
+    }
+
+    #[test]
+    fn an_alias_inside_its_own_tree_is_not_a_relationship() {
+        // A tree recorded under a spelling inside itself (`/t/self` is an
+        // alias of `/t`): entry points of the tree itself are skipped, so
+        // it is not attached to itself.
+        let mut b = ScanBuilder::new();
+        let t = b
+            .add_tree(b"/t", &m(Kind::Dir, 1, 1), State::Scanned)
+            .unwrap();
+        let s = m(Kind::Dir, 1, 2);
+        b.add_children(t, [spec(b"self", &s, State::Excluded)])
+            .unwrap();
+        let roots = vec![
+            root("/t", "/t", RootStatus::Scanned, Some(t)),
+            root("/t/self", "/t/self", RootStatus::Duplicate, Some(t)),
+        ];
+        let res = b.finish(roots, ScanInfo::default());
+        let att = attachments(&res);
+        assert_eq!(att.len(), 1);
+        assert_eq!(att[0].anchor, Anchor::Detached);
+        assert_eq!(att[0].representation, None);
     }
 }

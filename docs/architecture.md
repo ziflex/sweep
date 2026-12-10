@@ -22,6 +22,7 @@ src/storage/                arena builder, immutable ScanResult, aggregation, pa
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
 src/targets/                registry of well-known locations, passive resolution, opt-in probes
 src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
+src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code, library only)
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
 src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader
@@ -31,7 +32,8 @@ src/testkit.rs              in-memory Provider with fault injection and gates (t
 
 Dependency direction: `cli → report → storage ← scanner → platform ← darwin`,
 `cli → tui → report/storage/scanner/targets/classify`; `classify → storage/targets`
-(registered locations only: `targets` types, never the filesystem); `targets` stands alone.
+(registered locations only: `targets` types, never the filesystem); `policy → classify/storage`
+(never the reverse: `classify` does not import `policy`); `targets` stands alone.
 `storage`, `report`, `scanner`, `tui` and `platform/mod.rs` contain no
 operating-system calls and are tested against `testkit::MemFs` (the explorer
 through `tui::Harness` on ratatui's `TestBackend`).
@@ -44,6 +46,7 @@ through `tui::Harness` on ratatui's `TestBackend`).
 | `storage` | Hold the tree, aggregate it, answer queries; resolve a path to an entry (`storage::locate`, the only path-to-node contract) | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
 | `classify` | Label what a scan contains from locations, layouts, project markers and names; group the scan's own figures by label | read the filesystem, a file's content or a credential; run tools; say what may be deleted; compute sizes of its own |
+| `policy` | State the consequences (disposition, impacts) and prerequisites (preconditions) of removing a classified entry, with typed reasons | access the filesystem, processes or Git; authorize anything; bind to a kind instead of a rule id; be reached from `classify` |
 | `report` | Turn a `ScanResult` into a view model and render it | scan, or truncate the scan |
 | `tui` | Explore one `ScanResult` at a time: navigation, sorting, filters, search, selection accounting, rescans by generation | compute sizes other than from `stats()`; do I/O while rendering; modify anything |
 | `cli` | Parse flags, run the pipeline, map outcomes to exit codes | contain accounting logic |
@@ -203,6 +206,68 @@ requested name is used.
 5. A directory seen twice during traversal (concurrent rename, HFS+ directory
    hard links) becomes `already_visited` with a `changed` warning.
 
+### Nested roots and attachments
+
+Arena parents never cross between trees, so a consumer that aggregates
+*logical* descendants follows `storage::locate::attachments(result)`.
+
+**Contract.** A tree has one attachment per scanner-established spelling
+of its root that places it inside another tree: its stored path and the
+resolved path of every requested root the scanner matched to the tree
+root by identity (`RootRecord::node`: duplicate spellings, firmlink-style
+aliases). Nothing else is a spelling: no path is derived from text, no
+name is folded, a requested (unresolved) spelling is never used. Each
+attachment states its `Anchor` (`At` the entry of another tree that holds
+the spelling's parent directory, `Below` the deepest recorded entry on the
+way when intermediate directories were not recorded, or `Detached`), its
+`representation` (the entry of another tree at exactly that spelling,
+normally an excluded, other-filesystem or already-visited placeholder) and
+whether it came from an `alias`. Resolution uses the same `EntryPoints` as
+every other lookup (aliases of the *enclosing* tree and covered roots
+included), skips entry points inside the tree itself (an alias inside its
+own tree is no relationship), and costs (trees + requested roots) × path
+depth. Equal relationships (same anchor and representation) are reported
+once; a tree no spelling places anywhere has one `Detached` attachment;
+output is grouped by tree in tree order, spellings in byte order, so it is
+independent of root order and worker count.
+
+**Consumers** must follow every attachment and count each tree once per
+aggregate: several relationships of one tree are legitimate (the same
+directory reached under two recorded spellings), transitive ones compose
+(a tree inside a tree inside a tree), and inconsistent ones (a tree that
+lies, transitively, inside itself) are impossible for one consistent
+observation and are reported, never resolved. Duplicate and covered roots
+are not trees, so following attachments never counts an entry twice. A
+independently materialized representation at the same location, including
+an empty directory or a regular file, is reported and never merged silently.
+An excluded, other-filesystem or already-visited placeholder is not a
+second complete observation. Typed kind and device/inode/birth-time identity
+can establish disagreement, but matching identity does not prove that two
+independent observations are equivalent over time; incomplete metadata
+leaves authority unresolved. The cleanup policy keeps each tree's
+own fold and the "directly inside" relation between trees (sorted,
+deduplicated edges; cycles found once with an iterative Tarjan pass) and
+folds every reachable tree into an assessment once (a visited set);
+protected content in a nested root dominates every logical ancestor, and
+units resolve across trees (`CrossTree`, the most restrictive enclosing
+unit over every relationship).
+
+### Scan identity
+
+A `ScanResult` carries a `ScanIdentity`, created once by
+`ScanResult::from_builder`: a data-free `Arc` allocation compared by
+address (`Arc::ptr_eq`). Every holder keeps the allocation alive, so its
+address cannot be reused while anything refers to it; no global counter,
+clock or filesystem access is involved (it runs under Miri). `with_timing`
+and cloning preserve it. Everything derived from a result
+(`Classification`, `Summary`, `Analysis`, `policy::Assessor`, and future
+plans) records the identity and is accepted only by `belongs_to(result)`:
+entry counts, root paths and generation numbers are never treated as
+identity (two scans of the same filesystem have equal counts and paths).
+The explorer installs a classification only if it belongs to the result it
+displays; the CLI report and the summary refuse a mismatch
+(`ComputeError::Mismatch`). The identity is process-local.
+
 ### Identity-verified reads (`platform::darwin`)
 
 * `open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)`. Root
@@ -281,7 +346,8 @@ A pure function of two inputs: the immutable `ScanResult` and the resolved
 registry (`classify::Locations`: home and each target's path). It reads no
 file, runs no process and starts no thread; it works on the in-memory arena by
 exact child-name lookups. Output is a `Classification`, a sparse sorted index of
-16-byte direct labels for exactly one scan generation, plus `Summary`
+16-byte direct labels bound to exactly one scan result by its
+[identity](#scan-identity), plus `Summary`
 (grouped accounting folded from the scan's own per-entry figures) and, bundled
 for the explorer, `Analysis`. Ownership follows the scan's: built once, shared
 immutably (`Arc`), never mutated, dropped with its result. The CLI runs it
@@ -307,6 +373,43 @@ it. Grouped accounting keeps entry-oriented figures
 root-oriented ones (inclusive, computed per selector).
 Behaviour, evidence and the rule inventory: [classification.md](classification.md).
 The module has no `unsafe` and no OS code, so it is covered by Miri in CI.
+
+### Cleanup policy (`policy`)
+
+A pure function of the immutable `ScanResult`, its `Classification`, a
+validated `policy::Registry` (a static table bound to classification *rule
+ids*, checked once by `Registry::new`) and a `ToolContext` (exact tool
+releases; always unknown until version detection exists). `Assessor::new` prepares one
+scan result in memory proportional to the *directly labelled* entries (the
+classification index is already sparse): nearest labelled ancestor, covering
+policy, own contribution and a fold of everything labelled below, built
+bottom-up without allocation per scanned entry; cancellation is checked
+every 4096 labelled entries, and per tree its own fold, its attachments,
+the trees directly inside it, a cycle flag and its filesystem-boundary
+count follow the [attachments](#nested-roots-and-attachments) (linear in
+trees plus attachments; an assessment that reaches nested trees walks
+them once each). `Assessor::assess(entry)`
+answers on demand with an `Assessment` (disposition, capability, cleanup
+unit, effects, impacts, preconditions, the applied policies and sorted typed
+reasons). Sweep never delegates cleanup to a tool: tool mechanisms are
+research-only lifecycle evidence on the policies and never reach an
+assessment. Nothing in it is a permission:
+the most restrictive contribution wins, protected descendants always
+dominate, weak, inherited, contextual or ambiguous evidence only ever makes
+an affirmative policy more conditional, and every affirmative result
+requires live revalidation by a future planner. Collection membership-format
+qualification uses the same evidence contract
+used for individual members. It checks common evidence once per collection
+assessment and checks each member's structure and direct classification
+without recursively assessing every member. Conflicts follow attachments
+through affected enclosing units while restrictive evidence from all views
+continues to aggregate. The assessor borrows its
+inputs immutably and owns only its own arrays; it has no `unsafe`, no OS
+code, no I/O and no interior mutability, and `tests/readonly.rs` rejects
+filesystem, process, thread, environment and lock use in `src/policy`.
+There is no CLI, JSON or explorer surface yet. Contract, invariants and the
+policy inventory: [policy.md](policy.md); research behind each policy:
+[research/](research/README.md).
 
 ### Explorer session (`tui`)
 
@@ -443,6 +546,11 @@ pointer nodes):
   name is its absolute path; paths are rebuilt by walking parents.
 * `Stats` only for directories (and nodes with children); issues in parallel
   arrays sorted by node; messages rendered from `errno` at report time.
+* Filesystem boundaries: a `Vec<u32>` aligned with the `Stats` slots, the
+  number of boundaries strictly below each directory (saturating),
+  allocated only when the scan observed at least one boundary (0 bytes
+  otherwise, 4 bytes per directory slot then; reported under `dir_stats`).
+  See [Filesystem boundaries](#filesystem-boundaries).
 * `NodeId` is a `u32`: more than 4 Gi entries is an explicit `CapacityError`.
 * Link groups: `Vec<(AllocKey, LinkGroup)>` sorted by key, built in the same
   identity sort that attributes `unique_bytes`, only for identities seen
@@ -475,8 +583,29 @@ lower bounds (`≥`, `lower_bound: true`).
 then an identity sort of all non-directory entries by `(dev, ino, birthtime,
 preorder position)` — the first sighting in preorder owns the bytes
 (`unique_bytes`), independent of the `nlink` observed at scan time — then a
-reverse-preorder accumulation of `Stats`. Details and limitations:
+reverse-preorder accumulation of `Stats` (and, in the same loop, of
+filesystem-boundary counts). Details and limitations:
 [accounting.md](accounting.md).
+
+### Filesystem boundaries
+
+An entry is a *filesystem boundary* (`Node::is_fs_boundary`) when it is a
+directory the kernel reported as a mount point, an entry whose device
+differs from its parent's (both examined; an entry without metadata has no
+device to compare), or an `other_filesystem` placeholder. Either signal
+suffices: the device id alone misses a mount of the same device (a bind or
+nullfs-style mount), and the mount flag alone is not reported by every
+kernel path. A tree root is a boundary only by its flag or state.
+`Node::fs_boundaries_below` is the precomputed count strictly below a
+directory, O(1); it is the same with any worker count and with or without
+`--cross-devices` (without it, the boundary is the placeholder; with it,
+the mounted directory). The result is immutable, so the table is never
+invalidated within a result; a rescan builds a new result (and a new
+`ScanIdentity`) with its own table. Consumers that need a boundary
+*between* trees (a nested root on another filesystem) derive it from the
+attachment: the cleanup policy counts one when the nested root is a mount
+point, is on another device than its anchor, or is attached `Below`,
+unless the representation already stands for the boundary.
 
 ## Partial scans and errors
 
@@ -543,10 +672,17 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
   would consume (after revalidating against the live filesystem).
 * **Classification** is a pure function over node metadata plus the `targets`
   registry; it produces labels and leaves storage unchanged.
-* **Cleanup planning** consumes `unique` vs `allocated` (deleting one hard link
-  frees nothing) and must revalidate against the live filesystem before acting
-  — a `ScanResult` is a snapshot. The clippy read-only guard needs an explicit,
-  reviewed exception for the first module that mutates anything.
+* **Cleanup policy (implemented, library only)** consumes the scan, the
+  classification and its own table, and produces assessments: what removal
+  would cost and what must be established first. It never authorizes.
+* **Cleanup planning (future)** consumes assessments, `unique` vs `allocated`
+  (deleting one hard link frees nothing) and must establish every
+  precondition against the live system, then revalidate identity immediately
+  before acting — a `ScanResult` is a snapshot. Process, lock and Git
+  worktree qualification and version detection are prerequisites
+  ([research/cleanup-qualification.md](research/cleanup-qualification.md)).
+  The clippy read-only guard needs an explicit, reviewed exception for the
+  first module that mutates anything.
 * **History.** `ScanResult` and the JSON report are plain data.
 
 ## Go prototype defects and their resolution
@@ -616,3 +752,6 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
   are not revalidated between scans and are dropped on filesystems without
   birth times (tui.md, *Known limitations*).
 * `--follow-symlinks` is deferred (usage error).
+* Filesystem boundaries are as complete as the metadata: with the `fstatat`
+  backend a volume mounted after the provider was created *and* sharing its
+  parent's device id carries no mount flag and is not a boundary.

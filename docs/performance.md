@@ -420,3 +420,192 @@ evidence separate. These are not macOS figures; the macOS comparison belongs
 to the hosted benchmark job.
 
 Reproduce: `cargo bench --bench classify -- classify/locations`.
+
+## Cleanup policy
+
+`benches/policy.rs` builds developer-machine shaped results straight from
+`ScanBuilder`, like the classification bench, extended with an AI tool home
+(`~/.claude` with credentials, transcripts, checkpoints and debug logs;
+`~/.codex` with credentials, instructions, sessions, the state database,
+shell snapshots and agent worktrees) and classifies them with the real
+target registry for `/r/home`. Measured on the **Apple M2 Max** (12 cores),
+release build, criterion medians, 10 samples; assessment is single-threaded.
+
+| Entries | Labelled | Index | Assessor memory | `Assessor::new` | Assess every artifact root | 1 000 spread point assessments |
+|---:|---:|---:|---:|---:|---:|---:|
+| 109k | 1 114 | 17 KiB | 58 KiB | 44 µs | 160 µs | 0.55 ms |
+| 438k | 3 124 | 48 KiB | 164 KiB | 123 µs | 439 µs | 1.42 ms |
+| 844k | 10 144 | 158 KiB | 534 KiB | 449 µs | 1.51 ms | 2.23 ms |
+
+* **Memory is proportional to labelled entries, not to the scan**: about
+  53 bytes per labelled entry (nearest labelled ancestor, cover, own
+  contribution, descendant fold and the forest adjacency), about 0.6% of the
+  synthetic result at 844k entries (around 88 MiB). `size_of::<Assessment>()` is 88 bytes
+  plus its two vectors; `Reason` is 12 bytes; the registry's rule map is
+  362 bytes; validating the built-in table of 31 policies takes 4.2 µs.
+* **Per assessment**: an artifact root costs 0.14–0.15 µs. An unlabelled
+  entry walks to its nearest labelled ancestor and checks that ancestor's
+  labelled children for ones below it, so its cost grows with the number of
+  labelled siblings (2.2 µs per point at 844k, where the top level holds
+  10k labelled packages). A planner assesses artifact roots and selected
+  entries, not every scanned entry; assessing all 844k entries this way
+  would take about 2 s, which is why the assessor answers on demand
+  instead of materializing a column.
+* **Nested agent worktrees** (worktrees six levels deep inside worktrees,
+  513k entries, 1 365 nested worktree and project labels below the top):
+  preparation 6.6 ms; the top worktree's assessment is 0.30 µs, because
+  its descendants are already folded. The top is `retain`: the nested
+  project `.claude` directories (`claude.project-config`) may hold
+  uncommitted local settings, and the worktree policy does not cover them.
+* **Cancellation** is checked every 4096 labelled entries during
+  preparation; there is no other long-running step.
+* Determinism and worker-count independence are tests, not measurements
+  (`policy::tests::p14_resolution_is_deterministic`, `tests/policy.rs`).
+
+Reproduce: `cargo bench --bench policy` (`cargo test --benches` runs each
+case once on the smallest input and prints the same figures).
+
+### Re-run after native-only cleanup, units and cross-tree resolution (task 4a)
+
+Same machine, method and inputs; criterion medians against the saved
+Task 4 baseline (`cargo bench --bench policy -- --save-baseline task4` at
+`fa7fa4f`, then `-- --baseline task4`). The bench gained four shapes before
+any code change, so every row has a before figure: deep nesting (an
+artifact 200 levels down), nested roots (64 excluded placeholders plus
+independently scanned `~/.claude` and project trees), many labels (25k
+crates, 62 500 labelled entries) and interactive browsing (1 000 points,
+ten times over one assessor).
+
+| Case | Before (Task 4) | After (Task 4a) | Change |
+|---|---:|---:|---:|
+| registry validation (32 policies) | 4.18 µs | 4.51 µs | +7% |
+| 100k: `Assessor::new` | 44.9 µs | 55.5 µs | +24% |
+| 100k: assess every artifact root | 164 µs | 225 µs | +39% |
+| 100k: 1 000 spread points | 558 µs | 650 µs | +14% |
+| 400k: `Assessor::new` | 126 µs | 149 µs | +16% |
+| 400k: assess every artifact root | 448 µs | 595 µs | +32% |
+| 400k: 1 000 spread points | 1.42 ms | 1.54 ms | +7% |
+| 800k: `Assessor::new` | 441 µs | 506 µs | +13% |
+| 800k: assess every artifact root | 1.55 ms | 2.09 ms | +34% |
+| 800k: 1 000 spread points | 2.27 ms | 2.43 ms | +5% |
+| nested worktrees: `Assessor::new` | 6.98 ms | 12.6 ms | +78% |
+| nested worktrees: assess top | 322 ns | 456 ns | +41% |
+| deep nesting: `Assessor::new` | 23.7 µs | 24.2 µs | +2% |
+| deep nesting: four points | 2.08 µs | 3.96 µs | +91% |
+| nested roots: `Assessor::new` | 7.92 µs | 35.4 µs | +357% |
+| nested roots: four points | 0.54 µs | 2.07 µs | +297% |
+| many labels: `Assessor::new` | 3.57 ms | 3.91 ms | +8% |
+| many labels: two points | 746 µs | 693 µs | −7% |
+| interactive: 1 000 points × 10 | 1.31 ms | 1.76 ms | +35% |
+
+Memory: 58 / 164 / 534 KiB before, 63 / 177 / 574 KiB after at
+100k / 400k / 844k entries (about 57 bytes per labelled entry: the covering
+collection is now recorded too, and the fold carries capability and
+effects); per tree, one attachment, fold, conflict bit and rank.
+`size_of::<Assessment>()` went from 88 to 72 bytes (no mechanism),
+`Reason` stays 12 bytes, `Policy` went from 160 to 128 bytes.
+
+Where the time goes, and why it is accepted:
+
+* **Every assessment resolves a unit** (own labels, a walk to the nearest
+  unit-defining ancestor, the companion check for unlabelled files): about
+  +0.05 µs per artifact root, +0.1–0.2 µs per point, proportional to the
+  path depth. Deep nesting shows it most (200 levels: 1 µs per point).
+* **Nested roots** were cheap before because they were ignored: the
+  baseline assessed the home as `unknown` although `~/.claude` was
+  protected (the F4 defect). Preparing now folds each of the 65 trees
+  (35 µs) and an assessment checks only the attachments into its own tree;
+  entries of different trees are ordered by the tree's rank in path order
+  instead of by allocating their root paths (that alone took the points
+  from 8.5 µs to 2.1 µs during this work).
+* **Hardened coverage** checks that every covered entry lies in a
+  qualified linked worktree (a walk to the collection with a gitfile
+  lookup per level): +5.6 ms over 1 365 nested worktree and project labels
+  in 513k entries.
+
+The architecture stays sparse: nothing is allocated per scanned entry, and
+preparation remains proportional to labelled entries and trees.
+
+### Re-run after evidence, membership, alias and boundary correctness (task 4b)
+
+Criterion medians, `cargo bench --bench policy --bench finalize`, baseline
+`bea100a` (the four new workloads added *before* any fix, so every row has
+a before figure) saved with `--save-baseline base4b` and the head compared
+with `--baseline base4b`, run back to back on an idle machine (Apple
+silicon, release profile). Between separate sessions the same binary
+drifted by up to ±8% (`files_top50`, which no change touches, moved
+3.46 → 4.06 ms between runs), so the first comparison was redone this way
+and only differences beyond that are discussed.
+
+| Case | Before (`bea100a`) | After | Change |
+|---|---:|---:|---:|
+| registry validation (32 → 33 policies) | 4.3 µs | 4.4 µs | +2% |
+| 100k: `Assessor::new` / every artifact root / 1 000 points | 52.9 µs / 208 µs / 612 µs | 53.1 µs / 210 µs / 615 µs | 0 / +1% / +1% |
+| 400k: same | 142 µs / 571 µs / 1.46 ms | 142 µs / 571 µs / 1.47 ms | 0 / 0 / 0 |
+| 800k: same | 483 µs / 1.96 ms / 2.23 ms | 485 µs / 2.01 ms / 2.23 ms | 0 / +2% / 0 |
+| nested worktrees: `Assessor::new` / top | 12.0 ms / 438 ns | 12.1 ms / 441 ns | +1% / +1% |
+| deep nesting: `Assessor::new` / four points | 21.8 µs / 3.8 µs | 21.9 µs / 3.2 µs | 0 / −15% |
+| many labels: `Assessor::new` / two points | 3.66 ms / 676 µs | 3.68 ms / 674 µs | +1% / 0 |
+| interactive: 1 000 points × 10 | 1.67 ms | 1.68 ms | +1% |
+| nested roots (65 trees): `Assessor::new` / four points | 33.7 µs / 2.0 µs | 38.6 µs / 3.4 µs | +15% / +72% |
+| **alias roots** (64 trees related only by alias): `Assessor::new` / three points | 46.2 µs / 570 ns | 76.4 µs / 3.4 µs | +65% / +496% |
+| **multi-attachment** (4 trees, 3 alias relationships into one): `Assessor::new` / four points | 182 µs / 13.8 µs | 186 µs / 14.0 µs | +2% / +1% |
+| **boundaries** (70k entries, every 50th target mounted): `Assessor::new` / 100 rounds | 831 µs / 6.78 ms | 842 µs / 6.77 ms | +1% / 0 |
+| **collection members** (21k files in `debug/`): `Assessor::new` / 100 rounds | 696 ns / 1.70 ms | 920 ns / 56 µs | +32% / −97% |
+| `finish` (≈ 51k entries, no boundary) | 1.48 ms | 1.50 ms | +2% |
+| `finish` with mounts (every 64th directory) | 1.48 ms | 1.57 ms | +6% |
+| report depth 2 (JSON) / files top 50 | 89.6 µs / 3.51 ms | 89.8 µs / 3.54 ms | 0 / +1% |
+
+Memory: the assessor holds 63 / 177 / 574 KiB at 100k / 400k / 844k
+entries, as before (nothing per scanned entry, nothing new per labelled
+entry). Per tree it now keeps its attachments (one per relationship), its
+own fold, its "directly inside" edges, a cycle flag and a boundary count
+instead of one attachment, a transitive fold, a conflict bit and a rank.
+The scan result gains the boundary table only when a boundary exists:
+4 bytes per directory slot (under 0.5 % of the result in the fixtures above), 0 bytes
+otherwise.
+
+Where the time goes, and why it is accepted:
+
+* **Alias and nested roots** do more work because they are now correct.
+  The baseline assessed the alias-only home as `unknown` (the F3 defect:
+  64 aliased trees were ignored). An assessment now walks the trees
+  logically below the entry once each (a visited set over 64–65 trees,
+  about 0.4–1 µs per point); preparation computes the "directly inside"
+  edges and the cycle pass once.
+* **Collection members** got faster: the debug collection now stops at
+  the first entry that nothing establishes to be a member instead of
+  counting 21k structural "members" (the F2 defect).
+* **Boundaries** are counted in the existing aggregation loop. While
+  measuring, two avoidable costs showed up and were removed before this
+  table: `finish` re-read each child's parent record (+7%; the loop
+  already holds it, and the builder now records whether any mount flag,
+  `other-fs` entry or second device was seen, so a scan without one skips
+  the check), and every cross-tree enclosure lookup allocated a visited
+  set even with one tree or no attachment (+27% on `assess_artifacts`;
+  now a fast path). What remains (+6%) is paid only by scans that contain
+  boundaries.
+* **Joint evidence qualification and name matching** are not measurable
+  on the artifact workloads: both evaluate a few static items per label.
+
+### Task 4c targeted comparison
+
+On the Linux Cloud runner (pinned Rust 1.100.1, Criterion release profile),
+the reviewed `4662738` worktree and the corrected branch were measured on the
+same machine. These are Criterion point estimates; individual runs varied, so
+the collection and alias cases were repeated back to back after the final
+change. No unrelated optimization work was repeated.
+
+| Workload | Reviewed | Corrected | Change |
+|---|---:|---:|---:|
+| Collection members: assessor preparation | 1.01 µs | 0.96 µs | −5% |
+| Collection, member and unrelated entry: 100 rounds | 73.3 µs | 80.1 µs | +9% (7 µs total) |
+| Alias roots: assessor preparation | 117 µs | 106 µs | −9% |
+| Alias roots: three assessments | 5.36 µs | 5.46 µs | +2% |
+| Multi-attachment: preparation / four assessments | 373 / 25 µs | 329 / 24 µs | within run variation |
+
+The collection fixture has 20,000 named files and 1,000 unrelated files.
+Common format evidence is qualified once per collection assessment; a single
+ordered walk of the sparse classification index checks direct member labels.
+No per-entry assessor state was added. Observation conflicts add one compact
+state per attachment, and ancestry checks run only for conflicting ones.

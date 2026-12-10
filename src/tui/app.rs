@@ -967,7 +967,15 @@ impl App {
             }
             Output::Classified(h) if self.analysis_pending() == Some(a.id) => {
                 if let Some(d) = self.data.as_mut() {
-                    d.analysis = AnalysisState::Ready(h.0);
+                    // Bound by identity, not by generation number: an
+                    // analysis of any other result is never installed.
+                    d.analysis = if h.0.belongs_to(&d.result) {
+                        AnalysisState::Ready(h.0)
+                    } else {
+                        AnalysisState::Failed(
+                            "the classification belongs to another scan result".to_string(),
+                        )
+                    };
                 }
                 self.analysis_changed();
             }
@@ -2424,6 +2432,40 @@ mod tests {
             .iter()
             .map(|id| r.node(*id).name().to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// An analysis is installed only for the result it was computed from,
+    /// whatever generation number the answer carries (Task 4a, F2).
+    #[test]
+    fn an_analysis_of_another_result_is_never_installed() {
+        use crate::tui::query::{AnalysisHandle, Answer, Output};
+        for own in [false, true] {
+            let mut a = app();
+            let id = a.analysis_pending().expect("classification requested");
+            let res = if own {
+                a.result().unwrap().clone()
+            } else {
+                // The same filesystem scanned again: same entries, same
+                // paths, same generation, another result.
+                result()
+            };
+            let an = crate::classify::Analysis::compute(&res, &Default::default(), 1, &|| false)
+                .unwrap();
+            a.update(
+                Msg::Answer(Answer {
+                    id,
+                    generation: 1,
+                    output: Output::Classified(AnalysisHandle(Arc::new(an))),
+                }),
+                Instant::now(),
+            );
+            let state = &a.data.as_ref().unwrap().analysis;
+            if own {
+                assert!(state.ready().is_some(), "{state:?}");
+            } else {
+                assert!(matches!(state, AnalysisState::Failed(_)), "{state:?}");
+            }
+        }
     }
 
     #[test]

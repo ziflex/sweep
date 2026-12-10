@@ -1,4 +1,4 @@
-Scanned 40 entries in 1.5s (INCOMPLETE - some locations could not be read); classified with 169 rules
+Scanned 40 entries in 1.5s (INCOMPLETE - some locations could not be read); classified with 181 rules
 
 Storage by ecosystem (each entry's own bytes are counted in exactly one group)
   ALLOCATED     LOGICAL ARTIFACTS  GROUP

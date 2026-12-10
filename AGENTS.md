@@ -121,6 +121,37 @@ merge or delete it from here.
     specific first); context from a location outside the scan carries its
     provenance and is at most `inferred`. Inclusive group figures are computed
     for the selection being reported, never precomputed before filtering.
+18. **Policy states consequences, never permission.** `policy` assesses
+    classified entries (disposition, impacts, preconditions, typed reasons)
+    from a static table bound to classification **rule ids**, never to
+    kinds; a rule without a policy is `unknown`. It is pure (no filesystem,
+    process, Git, thread or environment access) and nothing it returns
+    authorizes anything: unknown or ambiguous evidence is never affirmative,
+    a protected descendant always dominates its ancestors (in its tree and
+    across nested roots, through `storage::locate::attachments`),
+    incomplete observation cannot establish the absence of protected
+    content, contextual labels never qualify an enclosing artifact, and
+    every affirmative result requires live revalidation. Disposition,
+    capability (`native`/`coordinated`/`unsupported`), cleanup unit and
+    effects are separate, and none of them is authorization; selecting a
+    descendant never selects its enclosing unit, and an unresolved unit is
+    never `native`. Evidence states its claims, tool family and the exact
+    releases it applies to (never generalized from one observed release);
+    experiments without established isolation are
+    `uncontrolled-observation`. Everything derived from a scan
+    (`Classification`, `Summary`, `Analysis`, `Assessor`, future plans) is
+    bound to exactly one `ScanResult` by `ScanIdentity`, never by counts,
+    paths or generation numbers. `classify` never imports `policy`. Every
+    policy is documented in docs/policy.md and its evidence in
+    docs/research/sources.md, with its status and applicability.
+19. **Native-only cleanup.** Sweep owns every cleanup operation it may ever
+    perform. It never delegates cleanup to an external tool, command or
+    application, directly or indirectly (`claude purge`, `codex plugin
+    uninstall`, `git worktree remove`/`prune`, `cargo clean`, `npm cache
+    clean`, an application's delete action). What tools do themselves is
+    research-only `Lifecycle` evidence: no method, no execution surface,
+    never part of an assessment, never recommended in place of sweep's own
+    operation.
 
 No async runtime, plugin framework, daemon, database or speculative abstraction
 layers. New dependencies need a reason recorded in architecture.md and must pass
@@ -129,7 +160,7 @@ layers. New dependencies need a reason recorded in architecture.md and must pass
 ## Layout
 
 See the table in docs/architecture.md. Rule of thumb: logic goes in
-`scanner`/`storage`/`report`/`targets`/`classify`; explorer state and interaction go in
+`scanner`/`storage`/`report`/`targets`/`classify`/`policy`; explorer state and interaction go in
 `tui` (`tui::app` is pure: messages in, effects out); `cli` only wires;
 `main.rs` is thin.
 
@@ -147,7 +178,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
-| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify::` |
+| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify:: policy::` |
 | Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
 | Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
 
@@ -174,6 +205,18 @@ The toolchain is pinned in `rust-toolchain.toml`.
   positive and a negative-control test in `src/classify/tests.rs`, and never
   raise confidence beyond the evidence (name-only evidence is never
   `recognized`). Classification output must stay independent of worker count.
+* Policy changes keep `builtin_registry_is_valid_and_binds_existing_rules`,
+  `policies_are_documented` and `policy_sources_are_inventoried` green, cite
+  evidence with its status (never stronger than the research shows), carry a
+  positive and a negative-control test in `src/policy/tests.rs`, and keep the
+  invariant tests and `tests/policy.rs` (worker-count and root-order
+  determinism) green. Never add a permission field or vocabulary. Keep the
+  A-tests of docs/policy.md (*Test matrix*), `check_invariants` (every
+  `native` result is affirmative, with a resolved unit, local effects and
+  fully qualified evidence), the naive cross-tree reference and the
+  metamorphic tests green. A `native` capability needs removal-scope
+  evidence of at least `experimentally-observed` with stated applicability;
+  never add an execution surface to `src/policy`.
 * Anything touching traversal, aggregation or cancellation adds a regression
   test in `tests/scanner.rs` and keeps the worker-count determinism test green.
 * Changes to the JSON output follow the versioning rules in

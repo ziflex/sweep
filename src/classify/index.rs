@@ -6,14 +6,14 @@
 //!   everything else is resolved by walking to the nearest labelled
 //!   ancestors. Absolute paths and names are never copied.
 //! * Independent of the storage model: it refers to entries by [`NodeId`]
-//!   and is valid for exactly the scan result it was built from
-//!   ([`Classification::generation`], [`Classification::entries`]).
+//!   and is valid for exactly the scan result it was built from: it records
+//!   that result's [`ScanIdentity`] ([`Classification::belongs_to`]).
 //! * Two layers (location and project) can each give an entry one label;
 //!   they complement each other. The primary label is chosen by one total
 //!   order ([`Ordering key`](Cand::key)) used everywhere.
 
 use super::model::{Basis, Confidence, Layer, Provenance, Rule, RuleId, Scope};
-use crate::storage::{NodeId, ScanResult};
+use crate::storage::{NodeId, ScanIdentity, ScanResult};
 
 const NO_RULE: u16 = u16::MAX;
 pub(crate) const NO_ALT: u32 = u32::MAX;
@@ -223,9 +223,12 @@ pub struct BuildStats {
     pub elapsed: std::time::Duration,
 }
 
-/// The classification of one scan result.
+/// The classification of one scan result. Cloning it keeps it bound to the
+/// same result.
 #[derive(Debug, Clone)]
 pub struct Classification {
+    /// The result it was built from (the only identity that counts).
+    scan: ScanIdentity,
     generation: u64,
     entries: usize,
     /// Sorted by node.
@@ -236,6 +239,7 @@ pub struct Classification {
 
 impl Classification {
     pub(crate) fn new(
+        scan: ScanIdentity,
         generation: u64,
         entries: usize,
         direct: Vec<Direct>,
@@ -244,6 +248,7 @@ impl Classification {
     ) -> Classification {
         debug_assert!(direct.windows(2).all(|w| w[0].node < w[1].node));
         Classification {
+            scan,
             generation,
             entries,
             direct,
@@ -252,21 +257,28 @@ impl Classification {
         }
     }
 
-    /// The scan generation this index was built for (as given to
-    /// [`super::classify`]). Applying it to another result is a bug.
+    /// The caller's generation tag (as given to [`super::classify`]).
+    /// Recorded only: it is not an identity (callers can reuse numbers).
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Entries of the result it was built from.
+    /// Entries of the result it was built from (informational; not an
+    /// identity: unrelated results can have the same number of entries).
     pub fn entries(&self) -> usize {
         self.entries
     }
 
-    /// Whether this index belongs to `res` (same number of entries); a
-    /// cheap guard, the generation is the real identity.
-    pub fn fits(&self, res: &ScanResult) -> bool {
-        res.len() == self.entries
+    /// The identity of the result this index was built from.
+    pub fn scan(&self) -> &ScanIdentity {
+        &self.scan
+    }
+
+    /// Whether this index was built from exactly `res` (the same
+    /// [`ScanIdentity`]). Applying it to any other result is refused by
+    /// every consumer that takes both.
+    pub fn belongs_to(&self, res: &ScanResult) -> bool {
+        self.scan == *res.identity()
     }
 
     /// Entries with a direct label.

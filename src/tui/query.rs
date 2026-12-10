@@ -369,7 +369,9 @@ pub fn execute(q: &Query, cancelled: &dyn Fn() -> bool) -> Option<Output> {
         Spec::Search(s) => search(&q.result, s, cancelled).map(Output::Search),
         Spec::Files(s) => largest_files(&q.result, s, cancelled).map(Output::Files),
         Spec::Selection(s) => selection(&q.result, s, cancelled).map(Output::Selection),
+        // Built from `q.result` itself, so the only failure is cancellation.
         Spec::Classify(s) => Analysis::compute(&q.result, &s.locations, q.generation, cancelled)
+            .ok()
             .map(|a| Output::Classified(AnalysisHandle(Arc::new(a)))),
     }
 }

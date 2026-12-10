@@ -146,7 +146,10 @@ pub fn by_id(id: &str) -> Option<crate::classify::model::RuleId> {
 ///   entries must be of the rule's kind, and registered locations resolve
 ///   across overlapping trees and from scans rooted inside them (with
 ///   their provenance).
-pub const RULESET_VERSION: u32 = 2;
+/// * 3: Codex names confirmed against the pinned source
+///   (docs/research/codex-storage.md) are `recognized` (`codex-source`);
+///   new Codex and Claude Code layouts qualified by Task 4 research.
+pub const RULESET_VERSION: u32 = 3;
 
 /// Pseudo-location: the user's home directory.
 pub const HOME: &str = "home";

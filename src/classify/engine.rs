@@ -464,8 +464,9 @@ fn locations(
     Some(())
 }
 
-/// Classifies `res`. `generation` is the caller's identity of the result
-/// (the explorer's scan generation); it is only recorded. Returns `None`
+/// Classifies `res`. The classification is bound to `res`'s
+/// [`crate::storage::ScanIdentity`]; `generation` is the caller's tag (the
+/// explorer's scan generation) and is only recorded. Returns `None`
 /// when `cancelled` fires.
 pub fn classify(
     res: &ScanResult,
@@ -606,6 +607,7 @@ pub fn classify(
     let (direct, alts) = resolve(raw);
     stats.elapsed = t0.elapsed();
     Some(Classification::new(
+        res.identity().clone(),
         generation,
         res.len(),
         direct,

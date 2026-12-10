@@ -10,7 +10,9 @@
 //!
 //! Measurement ([`crate::storage`]) says how much storage an entry
 //! occupies; classification says what it appears to be; cleanup policy
-//! (not implemented) will decide what may be removed. This module reads the
+//! ([`crate::policy`], which depends on this module and never the reverse)
+//! states what removal would cost and what must be established first, and
+//! never authorizes anything. This module reads the
 //! in-memory result only: it performs no filesystem access, starts no
 //! process, never reads file contents and has no side effects, so it can
 //! run on any thread and be cancelled. See docs/classification.md.
@@ -30,9 +32,11 @@ pub use model::{
     RuleId, Scope,
 };
 pub use summary::{
-    Acc, ArtifactRoot, Contribution, Group, GroupBy, GroupKey, Selector, Summary, UnclassifiedDir,
-    unclassified_locations,
+    Acc, ArtifactRoot, ComputeError, Contribution, Group, GroupBy, GroupKey, Selector, Summary,
+    UnclassifiedDir, unclassified_locations,
 };
 
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;

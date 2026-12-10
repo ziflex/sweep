@@ -277,3 +277,72 @@ fn link_groups_record_every_path_of_a_possibly_shared_identity() {
     // Unique attribution is unchanged: one owner per identity.
     assert_eq!(r.totals().unique, 3 * 4096);
 }
+
+#[test]
+fn filesystem_boundaries_need_examined_entries_and_cost_nothing_when_absent() {
+    // /r (dev 1) ├ m (dev 2, no flag) └ g  ├ n (no metadata) ├ s (dev 1, flag)
+    let mut b = ScanBuilder::new();
+    let root = b
+        .add_tree(b"/r", &meta(Kind::Dir, 1, 0), State::Scanned)
+        .unwrap();
+    let mut m = meta(Kind::Dir, 2, 0);
+    m.dev = 2;
+    let mut s = meta(Kind::Dir, 3, 0);
+    s.mount_point = true;
+    let first = b
+        .add_children(
+            root,
+            [
+                child(b"m", &m, State::Scanned),
+                ChildSpec {
+                    name: b"n",
+                    meta: None,
+                    kind: Kind::Dir,
+                    state: State::Unreadable,
+                },
+                child(b"s", &s, State::Scanned),
+            ],
+        )
+        .unwrap();
+    let mut g = meta(Kind::File, 5, 10);
+    g.dev = 2;
+    b.add_children(first, [child(b"g", &g, State::Scanned)])
+        .unwrap();
+    let r = b.finish(Vec::new(), ScanInfo::default());
+    let at = |name: &[u8]| r.node(r.node(root).child(name).unwrap());
+    assert!(at(b"m").is_fs_boundary(), "device change");
+    assert!(at(b"s").is_fs_boundary(), "mount flag on the same device");
+    assert!(
+        !at(b"n").is_fs_boundary(),
+        "unexamined: no device to compare"
+    );
+    let g = r.node(at(b"m").id()).children().next().unwrap();
+    assert!(!r.node(g).is_fs_boundary(), "same device as its parent");
+    assert_eq!(r.node(root).fs_boundaries_below(), 2);
+    assert_eq!(at(b"m").fs_boundaries_below(), 0);
+    assert!(
+        !r.node(root).is_fs_boundary(),
+        "a root only by flag or state"
+    );
+
+    // Without boundaries: no side table at all; with one, four bytes per
+    // directory.
+    let build = |flag: bool| {
+        let mut b = ScanBuilder::new();
+        let root = b
+            .add_tree(b"/r", &meta(Kind::Dir, 1, 0), State::Scanned)
+            .unwrap();
+        let mut d = meta(Kind::Dir, 2, 0);
+        d.mount_point = flag;
+        b.add_children(root, [child(b"d", &d, State::Scanned)])
+            .unwrap();
+        (b.finish(Vec::new(), ScanInfo::default()), root)
+    };
+    let ((plain, root), (one, _)) = (build(false), build(true));
+    assert_eq!(plain.node(root).fs_boundaries_below(), 0);
+    assert_eq!(one.node(root).fs_boundaries_below(), 1);
+    assert_eq!(
+        one.memory_usage().dir_stats - plain.memory_usage().dir_stats,
+        2 * 4
+    );
+}

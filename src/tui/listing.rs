@@ -48,6 +48,8 @@ impl Listing {
         // label filter needs them (resolved in bulk: unlabelled children
         // share what they inherit).
         let mut tags: Vec<Option<Tag>> = Vec::new();
+        // A classification of another result is never applied.
+        let cls = cls.filter(|c| c.belongs_to(res));
         let label_filter = key.filter.needs_labels() && cls.is_some();
         if let (true, Some(cls)) = (label_filter, cls) {
             tags.reserve(dir.child_count());
