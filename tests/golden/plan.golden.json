@@ -101,18 +101,82 @@
     "no-filesystem-boundary",
     "no-protected-descendants"
   ],
+  "diagnostic_summaries": [
+    {
+      "profile": "cargo-build-output",
+      "status": "blocked",
+      "reason": "insufficient-classification-evidence",
+      "candidate_count": 1,
+      "observation_count": 1
+    },
+    {
+      "profile": "cargo-build-output",
+      "status": "blocked",
+      "reason": "unsupported-capability",
+      "candidate_count": 1,
+      "observation_count": 1
+    }
+  ],
   "candidates": [
     {
       "id": 1,
       "path": "/work/build�\n\u001b[31m/target",
       "path_b64": "L3dvcmsvYnVpbGT/ChtbMzFtL3RhcmdldA==",
+      "profile": "cargo-build-output",
+      "status": "potential",
+      "selected": true,
+      "authority": "single-observation",
+      "disposition": "regenerable",
+      "capability": "native",
+      "unit": {
+        "kind": "artifact"
+      },
+      "effects": [
+        "unit-contents"
+      ],
+      "impacts": [
+        "expensive-recomputation"
+      ],
+      "savings": {
+        "eligible_observed_bytes": 4096,
+        "observed_file_allocation_upper_bound_bytes": 4096,
+        "observed_surviving_allocations": 0,
+        "inferred_unobserved_allocations": 0,
+        "indeterminate_allocations": 0,
+        "indeterminate_entries": 0
+      },
+      "qualification": [
+        {
+          "requirement": "application-stopped",
+          "state": "not-evaluated"
+        },
+        {
+          "requirement": "no-protected-descendants",
+          "state": "observed"
+        },
+        {
+          "requirement": "live-identity-revalidated",
+          "state": "not-evaluated"
+        },
+        {
+          "requirement": "complete-observation",
+          "state": "observed"
+        },
+        {
+          "requirement": "no-active-writer",
+          "state": "not-evaluated"
+        },
+        {
+          "requirement": "no-filesystem-boundary",
+          "state": "observed"
+        }
+      ],
+      "diagnostics": [],
       "identity": {
         "device": 1,
         "inode": 4,
         "birth_time_ns": 1704164645000000000
       },
-      "status": "potential",
-      "selected": true,
       "classification": [
         {
           "rule": "rust.target",
@@ -154,8 +218,23 @@
           ]
         }
       ],
-      "disposition": "regenerable",
-      "capability": "native",
+      "measured": {
+        "logical_bytes": 804,
+        "allocated_bytes": 4096,
+        "scan_unique_bytes": 4096,
+        "lower_bound": false
+      },
+      "assessment_reasons": []
+    },
+    {
+      "id": 2,
+      "path": "/work/inferred/target",
+      "profile": "cargo-build-output",
+      "status": "blocked",
+      "selected": false,
+      "authority": "single-observation",
+      "disposition": "conditional",
+      "capability": "unsupported",
       "unit": {
         "kind": "artifact"
       },
@@ -165,20 +244,7 @@
       "impacts": [
         "expensive-recomputation"
       ],
-      "measured": {
-        "logical_bytes": 804,
-        "allocated_bytes": 4096,
-        "scan_unique_bytes": 4096,
-        "lower_bound": false
-      },
-      "savings": {
-        "eligible_observed_bytes": 4096,
-        "observed_file_allocation_upper_bound_bytes": 4096,
-        "observed_surviving_allocations": 0,
-        "inferred_unobserved_allocations": 0,
-        "indeterminate_allocations": 0,
-        "indeterminate_entries": 0
-      },
+      "savings": null,
       "qualification": [
         {
           "requirement": "application-stopped",
@@ -186,7 +252,7 @@
         },
         {
           "requirement": "no-protected-descendants",
-          "state": "observed"
+          "state": "indeterminate"
         },
         {
           "requirement": "live-identity-revalidated",
@@ -197,6 +263,10 @@
           "state": "observed"
         },
         {
+          "requirement": "classification-confirmed",
+          "state": "indeterminate"
+        },
+        {
           "requirement": "no-active-writer",
           "state": "not-evaluated"
         },
@@ -205,19 +275,17 @@
           "state": "observed"
         }
       ],
-      "diagnostics": [],
-      "assessment_reasons": []
-    },
-    {
-      "id": 2,
-      "path": "/work/inferred/target",
+      "diagnostics": [
+        {
+          "code": "insufficient-cargo-evidence",
+          "message": "Cargo build output needs directly observed, recognized evidence."
+        }
+      ],
       "identity": {
         "device": 1,
         "inode": 11,
         "birth_time_ns": 1704164645000000000
       },
-      "status": "blocked",
-      "selected": false,
       "classification": [
         {
           "rule": "rust.target",
@@ -258,60 +326,12 @@
           ]
         }
       ],
-      "disposition": "conditional",
-      "capability": "unsupported",
-      "unit": {
-        "kind": "artifact"
-      },
-      "effects": [
-        "unit-contents"
-      ],
-      "impacts": [
-        "expensive-recomputation"
-      ],
       "measured": {
         "logical_bytes": 0,
         "allocated_bytes": 0,
         "scan_unique_bytes": 0,
         "lower_bound": false
       },
-      "savings": null,
-      "qualification": [
-        {
-          "requirement": "application-stopped",
-          "state": "not-evaluated"
-        },
-        {
-          "requirement": "no-protected-descendants",
-          "state": "indeterminate"
-        },
-        {
-          "requirement": "live-identity-revalidated",
-          "state": "not-evaluated"
-        },
-        {
-          "requirement": "complete-observation",
-          "state": "observed"
-        },
-        {
-          "requirement": "classification-confirmed",
-          "state": "indeterminate"
-        },
-        {
-          "requirement": "no-active-writer",
-          "state": "not-evaluated"
-        },
-        {
-          "requirement": "no-filesystem-boundary",
-          "state": "observed"
-        }
-      ],
-      "diagnostics": [
-        {
-          "code": "insufficient-cargo-evidence",
-          "message": "Cargo build output needs directly observed, recognized evidence."
-        }
-      ],
       "assessment_reasons": [
         {
           "code": "inferred",

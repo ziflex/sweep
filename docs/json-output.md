@@ -188,13 +188,23 @@ fields identify the interpretation used. See [Planning](planning.md).
   `{path, path_b64?}`. A skipped entry makes the planning scope incomplete.
   `issues` follows the scan issue format.
 * `candidates` contains potential, blocked, unsupported, and excluded rows.
-  Each row includes a report-local numeric `id`, a lossless path, a snapshot
-  `identity` when available, classification evidence, policy IDs with
-  evidence claims and release applicability, disposition, capability, unit
-  and effects, impacts, and typed assessment reasons. Diagnostic witnesses use
-  the same path encoding. A row that combines conflicting directory
-  observations carries `competing_observations`, with measurements attached
-  to each view.
+  Each row includes a report-local numeric `id`, a lossless path, status,
+  selection state, disposition, capability, unit, effects, impacts and
+  typed planning findings. `profile` is `"cargo-build-output"` for a
+  candidate in that profile and `null` for other policy-backed artifacts.
+* A row with `authority: "single-observation"` includes the snapshot
+  `identity` when available, `classification`, `policies` with evidence
+  claims and release applicability, `measured` and `assessment_reasons`.
+  The authority field describes the source of the snapshot assessment.
+  Diagnostic witnesses use the same lossless path encoding.
+* A row with `authority: "unestablished"` has an unresolved unit with
+  boundary code `competing-observation`. Its path is a display label.
+  The entry-specific fields appear in `observations`, with one object per
+  view including the display path's view. Each view also gives its own
+  disposition, capability, unit, effects, impacts, preconditions and
+  findings. The row's effective assessment combines these views and has
+  unsupported capability. Each measurement and its bound apply to its own
+  view. There is no consolidated measurement.
 * `measured` contains `logical_bytes`, `allocated_bytes`,
   `scan_unique_bytes`, and `lower_bound`. A potential row includes
   `savings` for the whole unit in isolation. Other rows carry `null` for
@@ -208,8 +218,22 @@ fields identify the interpretation used. See [Planning](planning.md).
   allocations. Physical release remains unknown.
 * Row `qualification` records each requirement and snapshot status.
   `outstanding_requirements` lists the requirements across all potential
-  units. `counts` counts statuses across the complete plan and
-  `presentation` records limits and omission counts.
+  units. `counts` counts statuses across the complete plan.
+* Each `diagnostic_summaries` object has `profile`, `status`, a stable
+  `reason` identifier, `candidate_count` and `observation_count`. The
+  summaries use the full plan. Equivalent findings for one reason count
+  once per candidate and once per contributing view. For example,
+  `filesystem-boundary` combines equivalent planner and policy notices.
+  `unsupported-capability` comes from an observation's policy assessment,
+  and `unsupported-profile` describes the planner's supported scope.
+  The `competing-observation` summary counts the consolidated candidate
+  once and each competing view once. Plan-only findings have zero
+  contributing views. Reasons can overlap, so their counts cannot be
+  added for a candidate or observation total.
+* `presentation` records `top`, `min_size_bytes`,
+  `omitted_by_min_size` and `omitted_by_top`. Size filtering precedes the
+  row limit. Both filters leave diagnostics, totals, selection and
+  outstanding requirements based on the full plan.
 
 The JSON is a descriptive snapshot. Report IDs and object identity fields
 convey no authority over live paths. Interrupted discovery, scanning or

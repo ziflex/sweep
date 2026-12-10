@@ -3,13 +3,16 @@
 #![forbid(unsafe_code)]
 
 mod accounting;
+mod diagnostics;
 
 pub use accounting::{Estimate, Totals};
+pub use diagnostics::{DiagnosticReason, DiagnosticSummary};
 
 use crate::classify::{Classification, Confidence, Evidence, Provenance};
 use crate::policy::{
-    AssessError, Assessment, Assessor, Boundary, Capability, CleanupUnit, Disposition, Policy,
-    PolicyId, Precondition, Reason, Registry, RegistryError, Role, ToolContext,
+    AssessError, Assessment, Assessor, Boundary, Capability, CleanupUnit, Disposition, Effect,
+    Effects, Impacts, Policy, PolicyId, Precondition, Preconditions, Reason, Registry,
+    RegistryError, Role, ToolContext,
 };
 use crate::storage::{AllocId, Node, NodeId, ScanIdentity, ScanResult, State, Stats};
 use accounting::{UnitAccounting, aggregate};
@@ -70,6 +73,19 @@ impl Status {
             Self::Blocked => "blocked",
             Self::Unsupported => "unsupported",
             Self::Excluded => "excluded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Profile {
+    CargoBuildOutput,
+}
+
+impl Profile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CargoBuildOutput => "cargo-build-output",
         }
     }
 }
@@ -160,18 +176,13 @@ impl CandidateId {
 pub struct Candidate {
     id: CandidateId,
     status: Status,
+    profile: Option<Profile>,
     pub path: PathBuf,
-    pub object: Option<AllocId>,
-    pub evidence: Vec<Evidence>,
-    pub assessment: Assessment,
-    pub measured: Stats,
-    pub complete: bool,
-    pub findings: Vec<Finding>,
+    display: Observation,
+    competition: Option<Box<Competition>>,
+    findings: Vec<Finding>,
     pub qualifications: Vec<Qualification>,
     pub estimate: Option<Estimate>,
-    /// Separately materialized views of the same directory identity. The
-    /// row is blocked, and its display path gives no view priority.
-    pub competing: Vec<Observation>,
     accounting: Option<UnitAccounting>,
 }
 
@@ -179,6 +190,49 @@ pub struct Candidate {
 pub struct Observation {
     pub assessment: Assessment,
     pub evidence: Vec<Evidence>,
+    pub object: Option<AllocId>,
+    pub measured: Stats,
+    pub complete: bool,
+    pub findings: Vec<Finding>,
+    observed_filesystem_boundary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitScope {
+    Observed(CleanupUnit),
+    CompetingObservations,
+}
+
+/// Effective evidence for one candidate. Only an individual observation
+/// has an entry-level policy assessment and a measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitAssessment {
+    pub scope: UnitScope,
+    pub disposition: Disposition,
+    pub capability: Capability,
+    pub effects: Effects,
+    pub impacts: Impacts,
+    pub preconditions: Preconditions,
+}
+
+impl From<&Assessment> for UnitAssessment {
+    fn from(a: &Assessment) -> Self {
+        Self {
+            scope: UnitScope::Observed(a.unit),
+            disposition: a.disposition,
+            capability: a.capability,
+            effects: a.effects,
+            impacts: a.impacts,
+            preconditions: a.preconditions,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Competition {
+    assessment: UnitAssessment,
+    additional: Vec<Observation>,
+    max_allocated: u64,
 }
 
 impl Candidate {
@@ -190,8 +244,47 @@ impl Candidate {
         self.status
     }
 
-    pub fn node(&self) -> NodeId {
-        self.assessment.node
+    pub fn profile(&self) -> Option<Profile> {
+        self.profile
+    }
+
+    pub fn assessment(&self) -> UnitAssessment {
+        self.competition.as_ref().map_or_else(
+            || (&self.display.assessment).into(),
+            |group| group.assessment,
+        )
+    }
+
+    pub fn single_observation(&self) -> Option<&Observation> {
+        self.competition.is_none().then_some(&self.display)
+    }
+
+    pub fn observations(&self) -> impl Iterator<Item = &Observation> {
+        let additional = self.competition.as_ref().map_or(&[][..], |g| &g.additional);
+        std::iter::once(&self.display).chain(additional)
+    }
+
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
+    pub(crate) fn ranking_bytes(&self) -> u64 {
+        self.competition
+            .as_ref()
+            .map_or(self.display.measured.allocated, |g| g.max_allocated)
+    }
+
+    pub(crate) fn has_size_for_filter(&self) -> bool {
+        self.single_observation().is_some_and(|view| {
+            view.complete
+                && !view.findings.iter().any(|&finding| {
+                    uncertain_observation(finding) || finding == Finding::IncompleteObservation
+                })
+        })
+    }
+
+    fn node(&self) -> NodeId {
+        self.display.assessment.node
     }
 }
 
@@ -206,6 +299,7 @@ pub struct Counts {
 #[derive(Debug, Clone, Copy)]
 pub struct BuildTimings {
     pub enumeration: Duration,
+    pub diagnostics: Duration,
     pub initial_accounting: Duration,
 }
 
@@ -216,6 +310,7 @@ pub struct Plan<'a> {
     registry: Registry,
     items: Vec<Candidate>,
     counts: Counts,
+    diagnostics: Vec<DiagnosticSummary>,
     all_potential: Totals,
     assessments: usize,
     assessor_bytes: usize,
@@ -269,24 +364,40 @@ impl<'a> Plan<'a> {
                 .into_iter()
                 .chain(effective.also)
                 .collect();
-            let assessment = assessor.assess_stoppable(node.id(), stop)?;
-            let (status, findings) = profile(node, &evidence, &assessment, &registry);
+            let (assessment, observed_filesystem_boundary) =
+                assessor.assess_stoppable(node.id(), stop)?;
+            let cargo = evidence
+                .iter()
+                .find(|e| e.is_direct() && e.rule().id == CARGO_TARGET);
+            let profile = cargo.map(|_| Profile::CargoBuildOutput);
+            let (status, findings) = evaluate(
+                node,
+                cargo,
+                &assessment,
+                observed_filesystem_boundary,
+                &registry,
+            );
             items.push(Candidate {
                 id: CandidateId {
                     stamp: stamp.clone(),
                     index: 0,
                 },
                 status,
+                profile,
                 path: node.path(),
-                object: node.object_id(),
-                evidence,
-                assessment,
-                measured: node.stats(),
-                complete: complete(node),
-                findings,
+                display: Observation {
+                    object: node.object_id(),
+                    evidence,
+                    assessment,
+                    measured: node.stats(),
+                    complete: complete(node),
+                    findings,
+                    observed_filesystem_boundary,
+                },
+                findings: Vec::new(),
                 qualifications: Vec::new(),
                 estimate: None,
-                competing: Vec::new(),
+                competition: None,
                 accounting: None,
             });
         }
@@ -315,18 +426,7 @@ impl<'a> Plan<'a> {
                     parent = scan.node(p).parent();
                 }
             }
-            item.qualifications = qualifications(item, scan.node(item.node()));
-            if item.findings.iter().any(|f| {
-                matches!(
-                    f,
-                    Finding::IncompleteObservation
-                        | Finding::ChangedDuringScan
-                        | Finding::IndependentTree { .. }
-                        | Finding::CompetingObservation { .. }
-                )
-            }) {
-                item.complete = false;
-            }
+            item.qualifications = qualifications(item, stop)?;
         }
 
         let mut counts = Counts::default();
@@ -340,12 +440,15 @@ impl<'a> Plan<'a> {
                 Status::Excluded => &mut counts.excluded,
             } += 1;
         }
+        let diagnostics_start = Instant::now();
+        let diagnostics = diagnostics::summarize(&items, stop)?;
+        let diagnostics_time = diagnostics_start.elapsed();
         let enumeration = enumeration_start.elapsed();
         let accounting_start = Instant::now();
         for item in items.iter_mut().filter(|i| i.status == Status::Potential) {
             check(stop)?;
             let accounting = UnitAccounting::collect(scan, item.node(), stop)?;
-            item.estimate = Some(aggregate([(item.measured, &accounting)], stop)?.estimate);
+            item.estimate = Some(aggregate([(item.display.measured, &accounting)], stop)?.estimate);
             item.accounting = Some(accounting);
         }
         let all_potential = aggregate(items.iter().filter_map(unit_figures), stop)?;
@@ -356,11 +459,13 @@ impl<'a> Plan<'a> {
             registry,
             items,
             counts,
+            diagnostics,
             all_potential,
             assessments,
             assessor_bytes,
             timings: BuildTimings {
                 enumeration,
+                diagnostics: diagnostics_time,
                 initial_accounting,
             },
         })
@@ -380,6 +485,10 @@ impl<'a> Plan<'a> {
 
     pub fn counts(&self) -> Counts {
         self.counts
+    }
+
+    pub fn diagnostic_summaries(&self) -> &[DiagnosticSummary] {
+        &self.diagnostics
     }
 
     pub fn all_potential(&self) -> Totals {
@@ -403,24 +512,25 @@ impl<'a> Plan<'a> {
     pub fn memory_usage(&self) -> usize {
         self.registry.memory_usage()
             + self.items.capacity() * size_of::<Candidate>()
+            + self.diagnostics.capacity() * size_of::<DiagnosticSummary>()
             + self
                 .items
                 .iter()
                 .map(|c| {
                     c.path.capacity()
-                        + c.evidence.capacity() * size_of::<Evidence>()
-                        + c.assessment.applied.capacity() * size_of::<crate::policy::Applied>()
-                        + c.assessment.reasons.capacity() * size_of::<Reason>()
                         + c.findings.capacity() * size_of::<Finding>()
                         + c.qualifications.capacity() * size_of::<Qualification>()
-                        + c.competing.capacity() * size_of::<Observation>()
-                        + c.competing
-                            .iter()
+                        + c.competition.as_ref().map_or(0, |g| {
+                            size_of::<Competition>()
+                                + g.additional.capacity() * size_of::<Observation>()
+                        })
+                        + c.observations()
                             .map(|view| {
                                 view.evidence.capacity() * size_of::<Evidence>()
                                     + view.assessment.applied.capacity()
                                         * size_of::<crate::policy::Applied>()
                                     + view.assessment.reasons.capacity() * size_of::<Reason>()
+                                    + view.findings.capacity() * size_of::<Finding>()
                             })
                             .sum::<usize>()
                         + c.accounting
@@ -513,18 +623,22 @@ impl Selection {
 }
 
 fn path_key(item: &Candidate) -> (&[u8], Option<AllocId>) {
-    (item.path.as_os_str().as_encoded_bytes(), item.object)
+    (
+        item.path.as_os_str().as_encoded_bytes(),
+        item.display.object,
+    )
 }
 
 fn observation_order(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
     let measures = |c: &Candidate| {
+        let m = c.display.measured;
         (
-            c.measured.allocated,
-            c.measured.logical,
-            c.measured.unique,
-            c.measured.entries(),
-            c.measured.unreadable,
-            c.measured.skipped,
+            m.allocated,
+            m.logical,
+            m.unique,
+            m.entries(),
+            m.unreadable,
+            m.skipped,
         )
     };
     path_key(a)
@@ -532,10 +646,11 @@ fn observation_order(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
         .then_with(|| a.status.cmp(&b.status))
         .then_with(|| measures(a).cmp(&measures(b)))
         .then_with(|| {
-            a.evidence
+            a.display
+                .evidence
                 .iter()
                 .map(|e| (e.rule, e.confidence))
-                .cmp(b.evidence.iter().map(|e| (e.rule, e.confidence)))
+                .cmp(b.display.evidence.iter().map(|e| (e.rule, e.confidence)))
         })
 }
 
@@ -551,29 +666,48 @@ fn merge_observations(
     for item in items {
         check(stop)?;
         if scan.node(item.node()).is_dir()
-            && let Some(id) = item.object
+            && let Some(id) = item.display.object
         {
             let index = *dirs.entry((id.dev, id.ino)).or_insert(unique.len());
             if let Some(first) = unique.get_mut(index) {
                 first.status = Status::Blocked;
-                first.complete = false;
+                first.profile = first.profile.or(item.profile);
+                if first.competition.is_none() {
+                    first.findings.reserve_exact(1);
+                }
                 first
                     .findings
                     .push(Finding::CompetingObservation { other: item.node() });
-                first.competing.push(Observation {
-                    assessment: item.assessment,
-                    evidence: item.evidence,
+                let group = first.competition.get_or_insert_with(|| {
+                    let mut assessment = UnitAssessment::from(&first.display.assessment);
+                    assessment.scope = UnitScope::CompetingObservations;
+                    assessment.capability = Capability::Unsupported;
+                    assessment.effects = assessment.effects.with(Effect::Unbounded);
+                    Box::new(Competition {
+                        assessment,
+                        additional: Vec::with_capacity(1),
+                        max_allocated: first.display.measured.allocated,
+                    })
                 });
+                let a = &item.display.assessment;
+                group.assessment.disposition = group.assessment.disposition.at_least(a.disposition);
+                group.assessment.effects = group.assessment.effects.union(a.effects);
+                group.assessment.impacts = group.assessment.impacts.union(a.impacts);
+                group.assessment.preconditions =
+                    group.assessment.preconditions.union(a.preconditions);
+                group.max_allocated = group.max_allocated.max(item.display.measured.allocated);
+                group.additional.push(item.display);
                 continue;
             }
         }
         unique.push(item);
     }
+    unique.shrink_to_fit();
     Ok(unique)
 }
 
 fn unit_figures(item: &Candidate) -> Option<(Stats, &UnitAccounting)> {
-    item.accounting.as_ref().map(|a| (item.measured, a))
+    item.accounting.as_ref().map(|a| (item.display.measured, a))
 }
 
 fn complete(node: Node<'_>) -> bool {
@@ -581,15 +715,13 @@ fn complete(node: Node<'_>) -> bool {
     node.has_meta() && node.state() == State::Scanned && stats.complete() && stats.skipped == 0
 }
 
-fn profile(
+fn evaluate(
     node: Node<'_>,
-    evidence: &[Evidence],
+    cargo: Option<&Evidence>,
     assessment: &Assessment,
+    observed_filesystem_boundary: bool,
     registry: &Registry,
 ) -> (Status, Vec<Finding>) {
-    let cargo = evidence
-        .iter()
-        .find(|e| e.is_direct() && e.rule().id == CARGO_TARGET);
     let mut findings = Vec::new();
     let mut blocked = false;
     let mut enclosure = None;
@@ -613,6 +745,10 @@ fn profile(
         if !findings.contains(&finding) {
             findings.push(finding);
         }
+        blocked = true;
+    }
+    if observed_filesystem_boundary && !findings.contains(&Finding::FilesystemBoundary) {
+        findings.push(Finding::FilesystemBoundary);
         blocked = true;
     }
     if assessment.disposition.is_restrictive() {
@@ -667,47 +803,59 @@ fn profile(
     (Status::Potential, findings)
 }
 
-fn qualifications(item: &Candidate, node: Node<'_>) -> Vec<Qualification> {
+fn uncertain_observation(finding: Finding) -> bool {
+    matches!(
+        finding,
+        Finding::CompetingObservation { .. }
+            | Finding::IndependentTree { .. }
+            | Finding::ChangedDuringScan
+    )
+}
+
+fn qualifications(item: &Candidate, stop: &dyn Fn() -> bool) -> Result<Vec<Qualification>, Error> {
     use Precondition as P;
     use QualificationState as Q;
-    let mut all: Vec<_> = item
-        .assessment
+    let effective = item.assessment();
+    let mut all: Vec<_> = effective
         .preconditions
         .iter()
         .map(Requirement::Policy)
         .collect();
-    if item
-        .evidence
-        .iter()
-        .any(|e| e.is_direct() && e.rule().id == CARGO_TARGET)
-    {
+    if item.profile.is_some() || item.competition.is_some() {
         all.extend([
             Requirement::Policy(P::ObservationComplete),
             Requirement::Policy(P::NoProtectedDescendants),
-            Requirement::NoActiveWriter,
             Requirement::FilesystemBoundaryAbsent,
         ]);
     }
+    if item.profile.is_some() {
+        all.push(Requirement::NoActiveWriter);
+    }
     all.sort_unstable();
     all.dedup();
-    let uncertain = item.findings.iter().any(|f| {
-        matches!(
-            f,
-            Finding::CompetingObservation { .. }
-                | Finding::IndependentTree { .. }
-                | Finding::ChangedDuringScan
-        )
-    });
-    let complete =
-        item.complete && !uncertain && !item.findings.contains(&Finding::IncompleteObservation);
-    all.into_iter()
+    let complete = item.has_size_for_filter();
+    let mut uncertain = item.competition.is_some();
+    let mut boundary_observed = false;
+    let mut boundary_unresolved = false;
+    for observation in item.observations() {
+        check(stop)?;
+        boundary_observed |= observation.observed_filesystem_boundary;
+        uncertain |= observation
+            .findings
+            .iter()
+            .copied()
+            .any(uncertain_observation);
+        boundary_unresolved |= observation.findings.contains(&Finding::FilesystemBoundary);
+    }
+    Ok(all
+        .into_iter()
         .map(|requirement| {
             let state = match requirement {
                 Requirement::Policy(P::ObservationComplete) if complete => Q::Observed,
                 Requirement::Policy(P::ObservationComplete) if uncertain => Q::Indeterminate,
                 Requirement::Policy(P::ObservationComplete) => Q::Unsatisfied,
                 Requirement::Policy(P::NoProtectedDescendants)
-                    if item.assessment.disposition == Disposition::Protected =>
+                    if effective.disposition == Disposition::Protected =>
                 {
                     Q::Unsatisfied
                 }
@@ -722,14 +870,8 @@ fn qualifications(item: &Candidate, node: Node<'_>) -> Vec<Qualification> {
                     | P::ToolVersionEstablished
                     | P::LayoutVerified,
                 ) => Q::Indeterminate,
-                Requirement::FilesystemBoundaryAbsent
-                    if node.is_fs_boundary() || node.fs_boundaries_below() > 0 =>
-                {
-                    Q::Unsatisfied
-                }
-                Requirement::FilesystemBoundaryAbsent
-                    if complete && !item.findings.contains(&Finding::FilesystemBoundary) =>
-                {
+                Requirement::FilesystemBoundaryAbsent if boundary_observed => Q::Unsatisfied,
+                Requirement::FilesystemBoundaryAbsent if complete && !boundary_unresolved => {
                     Q::Observed
                 }
                 Requirement::FilesystemBoundaryAbsent => Q::Indeterminate,
@@ -737,7 +879,7 @@ fn qualifications(item: &Candidate, node: Node<'_>) -> Vec<Qualification> {
             };
             Qualification { requirement, state }
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]

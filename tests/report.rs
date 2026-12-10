@@ -920,6 +920,105 @@ fn pl26_and_pl27_plan_report_goldens_and_lossless_paths() {
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("Potential candidates: 1") && out.contains("Selected for review: 1"));
     assert!(!out.contains('\x1b') && out.contains(r#"\xff\n\x1b"#));
+    let wire_summaries = doc["diagnostic_summaries"].as_array().unwrap();
+    assert_eq!(wire_summaries.len(), plan.diagnostic_summaries().len());
+    for (summary, wire) in plan.diagnostic_summaries().iter().zip(wire_summaries) {
+        assert_eq!(wire["status"], summary.status.as_str());
+        assert_eq!(wire["reason"], summary.reason.as_str());
+        assert_eq!(wire["candidate_count"], summary.candidate_count);
+        assert_eq!(wire["observation_count"], summary.observation_count);
+        assert!(out.contains(&format!(
+            "{} — {} candidate{}, {} observation{}",
+            summary.reason.label(),
+            summary.candidate_count,
+            if summary.candidate_count == 1 {
+                ""
+            } else {
+                "s"
+            },
+            summary.observation_count,
+            if summary.observation_count == 1 {
+                ""
+            } else {
+                "s"
+            },
+        )));
+    }
+    let filtered = report::build_plan(
+        &plan,
+        &selection,
+        report::PlanOptions {
+            top: 1,
+            min_size: u64::MAX,
+        },
+        &meta(),
+        &|| false,
+    )
+    .unwrap();
+    let filtered = serde_json::to_value(filtered).unwrap();
+    for key in [
+        "counts",
+        "selection",
+        "all_potential",
+        "outstanding_requirements",
+        "diagnostic_summaries",
+    ] {
+        assert_eq!(doc[key], filtered[key], "{key}");
+    }
+    assert!(
+        filtered["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["selected"] == false)
+    );
     golden("plan.golden.json", &j);
     golden("plan.golden.txt", &out);
+}
+
+#[test]
+fn pa18_empty_and_diagnostic_only_plans() {
+    for diagnostic in [false, true] {
+        let fs = MemFs::new();
+        fs.mkdir_all("/home");
+        if diagnostic {
+            fs.file("/home/.codex/auth.json", 32, 64);
+        }
+        let scan = scan_fs(fs, &["/home"]);
+        let loc = sweep::classify::Locations {
+            home: b"/home".to_vec(),
+            targets: vec![(
+                "ai.codex.home",
+                b"/home/.codex".to_vec(),
+                sweep::targets::Source::Default,
+            )],
+        };
+        let cls = sweep::classify::classify(&scan, &loc, 0, &|| false).unwrap();
+        let plan = sweep::plan::Plan::build(&scan, &cls, &|| false).unwrap();
+        let report = report::build_plan(
+            &plan,
+            &plan.selection(),
+            report::PlanOptions {
+                top: 0,
+                min_size: u64::MAX,
+            },
+            &meta(),
+            &|| false,
+        )
+        .unwrap();
+        let doc = serde_json::to_value(&report).unwrap();
+        assert_eq!(doc["counts"]["potential"], 0);
+        assert_eq!(doc["all_potential"]["units"], 0);
+        assert!(doc["candidates"].as_array().unwrap().is_empty());
+        let summaries = doc["diagnostic_summaries"].as_array().unwrap();
+        assert_eq!(summaries.is_empty(), !diagnostic);
+        if diagnostic {
+            assert!(summaries.iter().any(|s| s["reason"] == "protected"));
+        }
+        let mut text = Vec::new();
+        report::write_plan_text(&report, &mut text, &TextOptions::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!(text.contains("Other policy-backed diagnostics"), diagnostic);
+        assert!(text.contains("No potential cleanup units were established"));
+    }
 }

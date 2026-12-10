@@ -3262,11 +3262,24 @@ fn target_with_mount(m: Option<(u64, bool)>, at: &[u8]) -> ScanResult {
     fx.build()
 }
 
+fn boundary_observed(res: &ScanResult, path: &str) -> bool {
+    let cls = run(res);
+    let reg = builtin();
+    let tools = ToolContext::default();
+    let assessor = Assessor::new(res, &cls, &reg, &tools, &|| false).unwrap();
+    assessor
+        .assess_stoppable(node(res, path), &|| false)
+        .unwrap()
+        .1
+}
+
 #[test]
 fn b18_no_native_unit_spans_a_filesystem_boundary() {
     // Negative control: no boundary, native.
-    let a = assess(&target_with_mount(None, b""), "/Users/u/p/target");
+    let res = target_with_mount(None, b"");
+    let a = assess(&res, "/Users/u/p/target");
     assert_eq!(a.capability, Capability::Native, "{a:?}");
+    assert!(!boundary_observed(&res, "/Users/u/p/target"));
     assert!(!has(&a, |r| matches!(r, Reason::FilesystemBoundary { .. })));
     // The mount flag on the same device (device ids alone would miss it),
     // a device change without the flag, and both, at any depth.
@@ -3278,6 +3291,7 @@ fn b18_no_native_unit_spans_a_filesystem_boundary() {
             assert_eq!(a.disposition, Regenerable, "{m:?}: disposition unchanged");
             assert_eq!(a.unit, CleanupUnit::Artifact);
             assert_eq!(a.capability, Capability::Unsupported, "{m:?}: {a:?}");
+            assert!(boundary_observed(&res, "/Users/u/p/target"));
             assert!(
                 has(&a, |r| *r == Reason::FilesystemBoundary { count: 1 }),
                 "{a:?}"
@@ -3378,6 +3392,7 @@ fn b17_a_nested_tree_attached_across_a_boundary_is_one() {
     disk.file(b"f", 1).mount(b"", 9, false);
     let res = build_trees(&mut [&mut home, &mut disk], Vec::new());
     let a = assess(&res, "/Users/u/p/target");
+    assert!(boundary_observed(&res, "/Users/u/p/target"));
     assert!(
         has(&a, |r| *r == Reason::FilesystemBoundary { count: 1 }),
         "{a:?}"
@@ -3393,6 +3408,7 @@ fn b17_a_nested_tree_attached_across_a_boundary_is_one() {
     disk.file(b"f", 1);
     let res = build_trees(&mut [&mut home, &mut disk], Vec::new());
     let a = assess(&res, "/Users/u/p/target");
+    assert!(!boundary_observed(&res, "/Users/u/p/target"));
     assert!(
         !has(&a, |r| matches!(r, Reason::FilesystemBoundary { .. })),
         "{a:?}"

@@ -4,12 +4,14 @@ use super::{
     Issues, Meta, SCHEMA_VERSION, ScanSection, TextOptions, ToolInfo, b64, issues_from,
     json_string, scan_section, system_ns, tool, units,
 };
-use crate::plan::{Candidate, Error, Estimate, Finding, Plan, Selection, Status, Totals};
+use crate::plan::{
+    Candidate, Error, Estimate, Finding, Observation, Plan, Selection, Status, Totals, UnitScope,
+};
 use crate::policy::{Applicability, Boundary, Claim, CleanupUnit, Correspondence, Reason, Role};
 use crate::storage::{AllocId, NodeId, ScanResult, Stats};
 use serde::Serialize;
-use std::collections::BTreeSet;
 use std::io::{self, Write};
+use std::{cmp::Ordering, collections::BTreeSet};
 
 const LIMITATION: &str = "Snapshot estimates use observed non-directory allocations. Clones, snapshots and filesystem metadata can change how much physical space becomes available.";
 
@@ -295,35 +297,57 @@ struct Row {
     id: usize,
     #[serde(flatten)]
     path: PathFields,
-    identity: Option<Identity>,
+    profile: Option<&'static str>,
     status: &'static str,
     selected: bool,
-    classification: Vec<EvidenceRef>,
-    policies: Vec<PolicyRef>,
+    authority: &'static str,
     disposition: &'static str,
     capability: &'static str,
     unit: Unit,
     effects: Vec<&'static str>,
     impacts: Vec<&'static str>,
-    measured: Measurement,
     savings: Option<Savings>,
     qualification: Vec<QualificationRow>,
     diagnostics: Vec<Diagnostic>,
-    assessment_reasons: Vec<Diagnostic>,
+    #[serde(flatten)]
+    observation: Option<ObservationEvidence>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    competing_observations: Vec<CompetingObservation>,
+    observations: Vec<ObservationRow>,
 }
 
 #[derive(Debug, Serialize)]
-struct CompetingObservation {
+struct ObservationRow {
     #[serde(flatten)]
     path: PathFields,
-    identity: Option<Identity>,
     disposition: &'static str,
     capability: &'static str,
-    measured: Measurement,
+    unit: Unit,
+    effects: Vec<&'static str>,
+    impacts: Vec<&'static str>,
+    preconditions: Vec<&'static str>,
+    diagnostics: Vec<Diagnostic>,
+    #[serde(flatten)]
+    evidence: ObservationEvidence,
+}
+
+#[derive(Debug, Serialize)]
+struct ObservationEvidence {
+    identity: Option<Identity>,
     classification: Vec<EvidenceRef>,
+    policies: Vec<PolicyRef>,
+    measured: Measurement,
     assessment_reasons: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Serialize)]
+struct DiagnosticSummaryRow {
+    profile: Option<&'static str>,
+    status: &'static str,
+    reason: &'static str,
+    #[serde(skip)]
+    label: &'static str,
+    candidate_count: usize,
+    observation_count: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -361,6 +385,7 @@ pub struct PlanReport {
     all_potential: Aggregate,
     selection: Aggregate,
     outstanding_requirements: Vec<&'static str>,
+    diagnostic_summaries: Vec<DiagnosticSummaryRow>,
     candidates: Vec<Row>,
     issues: Issues,
     estimate_limitation: &'static str,
@@ -383,18 +408,13 @@ pub fn build_plan(
         if item.status() == Status::Potential {
             requirements.extend(item.qualifications.iter().map(|q| q.requirement.as_str()));
         }
-        if item.complete && item.measured.allocated < opts.min_size {
+        if item.ranking_bytes() < opts.min_size && item.has_size_for_filter() {
             omitted_by_min_size += 1;
         } else {
             rows.push(item);
         }
     }
-    rows.sort_by(|a, b| {
-        a.status()
-            .cmp(&b.status())
-            .then_with(|| b.measured.allocated.cmp(&a.measured.allocated))
-            .then_with(|| a.id().number().cmp(&b.id().number()))
-    });
+    rows.sort_by(presentation_order);
     let mut omitted_by_top = 0;
     if opts.top != 0 && rows.len() > opts.top {
         omitted_by_top = rows.len() - opts.top;
@@ -403,7 +423,7 @@ pub fn build_plan(
     let mut candidates = Vec::with_capacity(rows.len());
     for candidate in rows {
         check(stop)?;
-        candidates.push(row(plan, selection, candidate));
+        candidates.push(row(plan, selection, candidate, stop)?);
     }
     let mut roots = Vec::with_capacity(scan.roots().len());
     for root in scan.roots() {
@@ -461,10 +481,38 @@ pub fn build_plan(
         all_potential: plan.all_potential().into(),
         selection: selection_totals.into(),
         outstanding_requirements: requirements.into_iter().collect(),
+        diagnostic_summaries: plan
+            .diagnostic_summaries()
+            .iter()
+            .map(|s| DiagnosticSummaryRow {
+                profile: s.profile.map(|p| p.as_str()),
+                status: s.status.as_str(),
+                reason: s.reason.as_str(),
+                label: s.reason.label(),
+                candidate_count: s.candidate_count,
+                observation_count: s.observation_count,
+            })
+            .collect(),
         candidates,
         issues,
         estimate_limitation: LIMITATION,
     })
+}
+
+fn presentation_order(a: &&Candidate, b: &&Candidate) -> Ordering {
+    fn tier(candidate: &Candidate) -> u8 {
+        match (candidate.status(), candidate.profile()) {
+            (Status::Potential, _) => 0,
+            (Status::Blocked, Some(_)) => 1,
+            (Status::Excluded, Some(_)) => 2,
+            _ => 3,
+        }
+    }
+    tier(a)
+        .cmp(&tier(b))
+        .then_with(|| b.ranking_bytes().cmp(&a.ranking_bytes()))
+        // IDs were assigned in lossless display-path order.
+        .then_with(|| a.id().number().cmp(&b.id().number()))
 }
 
 fn check(stop: &dyn Fn() -> bool) -> Result<(), Error> {
@@ -475,28 +523,109 @@ fn check(stop: &dyn Fn() -> bool) -> Result<(), Error> {
     }
 }
 
-fn row(plan: &Plan<'_>, selection: &Selection, c: &Candidate) -> Row {
+fn row(
+    plan: &Plan<'_>,
+    selection: &Selection,
+    c: &Candidate,
+    stop: &dyn Fn() -> bool,
+) -> Result<Row, Error> {
     let scan = plan.scan();
-    let a = &c.assessment;
-    let mut unit = Unit {
-        kind: a.unit.as_str(),
+    let a = c.assessment();
+    let (unit, authority) = match a.scope {
+        UnitScope::Observed(u) => (unit(plan, u), "single-observation"),
+        UnitScope::CompetingObservations => (
+            Unit {
+                kind: "unresolved",
+                boundary: Some(Diagnostic::new(
+                    "competing-observation",
+                    "Competing observations leave the cleanup scope unresolved.",
+                )),
+                members: None,
+                companions: None,
+            },
+            "unestablished",
+        ),
+    };
+    let observation = c
+        .single_observation()
+        .map(|view| observation_evidence(plan, view));
+    let mut observations = Vec::new();
+    if observation.is_none() {
+        for view in c.observations() {
+            check(stop)?;
+            let a = &view.assessment;
+            observations.push(ObservationRow {
+                path: PathFields::node(scan, a.node),
+                disposition: a.disposition.as_str(),
+                capability: a.capability.as_str(),
+                unit: self::unit(plan, a.unit),
+                effects: a.effects.iter().map(|v| v.as_str()).collect(),
+                impacts: a.impacts.iter().map(|v| v.as_str()).collect(),
+                preconditions: a.preconditions.iter().map(|v| v.as_str()).collect(),
+                diagnostics: view.findings.iter().map(|f| finding(scan, *f)).collect(),
+                evidence: observation_evidence(plan, view),
+            });
+        }
+    }
+    Ok(Row {
+        id: c.id().number(),
+        path: PathFields::new(c.path.as_os_str().as_encoded_bytes().to_vec()),
+        profile: c.profile().map(|p| p.as_str()),
+        status: c.status().as_str(),
+        selected: selection.contains(c.id()),
+        authority,
+        disposition: a.disposition.as_str(),
+        capability: a.capability.as_str(),
+        unit,
+        effects: a.effects.iter().map(|v| v.as_str()).collect(),
+        impacts: a.impacts.iter().map(|v| v.as_str()).collect(),
+        savings: c.estimate.map(Into::into),
+        qualification: c
+            .qualifications
+            .iter()
+            .map(|q| QualificationRow {
+                requirement: q.requirement.as_str(),
+                state: q.state.as_str(),
+            })
+            .collect(),
+        diagnostics: c
+            .findings()
+            .iter()
+            .chain(
+                c.single_observation()
+                    .into_iter()
+                    .flat_map(|view| &view.findings),
+            )
+            .map(|f| finding(scan, *f))
+            .collect(),
+        observation,
+        observations,
+    })
+}
+
+fn unit(plan: &Plan<'_>, unit: CleanupUnit) -> Unit {
+    let mut row = Unit {
+        kind: unit.as_str(),
         boundary: None,
         members: None,
         companions: None,
     };
-    match a.unit {
-        CleanupUnit::Unresolved(b) => unit.boundary = Some(boundary(plan, b)),
-        CleanupUnit::Collection { members } => unit.members = Some(members),
-        CleanupUnit::WithCompanions { companions } => unit.companions = Some(companions),
+    match unit {
+        CleanupUnit::Unresolved(b) => row.boundary = Some(boundary(plan, b)),
+        CleanupUnit::Collection { members } => row.members = Some(members),
+        CleanupUnit::WithCompanions { companions } => row.companions = Some(companions),
         _ => {}
     }
-    Row {
-        id: c.id().number(),
-        path: PathFields::new(c.path.as_os_str().as_encoded_bytes().to_vec()),
-        identity: c.object.map(Into::into),
-        status: c.status().as_str(),
-        selected: selection.contains(c.id()),
-        classification: evidence_refs(scan, c.node(), &c.evidence),
+    row
+}
+
+fn observation_evidence(plan: &Plan<'_>, view: &Observation) -> ObservationEvidence {
+    let scan = plan.scan();
+    let a = &view.assessment;
+    ObservationEvidence {
+        identity: view.object.map(Into::into),
+        measured: Measurement::new(view.measured, !view.complete),
+        classification: evidence_refs(scan, a.node, &view.evidence),
         policies: a
             .applied
             .iter()
@@ -536,44 +665,7 @@ fn row(plan: &Plan<'_>, selection: &Selection, c: &Candidate) -> Row {
                 }
             })
             .collect(),
-        disposition: a.disposition.as_str(),
-        capability: a.capability.as_str(),
-        unit,
-        effects: a.effects.iter().map(|v| v.as_str()).collect(),
-        impacts: a.impacts.iter().map(|v| v.as_str()).collect(),
-        measured: Measurement::new(c.measured, !c.complete),
-        savings: c.estimate.map(Into::into),
-        qualification: c
-            .qualifications
-            .iter()
-            .map(|q| QualificationRow {
-                requirement: q.requirement.as_str(),
-                state: q.state.as_str(),
-            })
-            .collect(),
-        diagnostics: c.findings.iter().map(|f| finding(scan, *f)).collect(),
         assessment_reasons: a.reasons.iter().map(|r| reason(plan, *r)).collect(),
-        competing_observations: c
-            .competing
-            .iter()
-            .map(|o| {
-                let node = scan.node(o.assessment.node);
-                CompetingObservation {
-                    path: PathFields::node(scan, node.id()),
-                    identity: node.object_id().map(Into::into),
-                    disposition: o.assessment.disposition.as_str(),
-                    capability: o.assessment.capability.as_str(),
-                    measured: Measurement::new(node.stats(), true),
-                    classification: evidence_refs(scan, node.id(), &o.evidence),
-                    assessment_reasons: o
-                        .assessment
-                        .reasons
-                        .iter()
-                        .map(|r| reason(plan, *r))
-                        .collect(),
-                }
-            })
-            .collect(),
     }
 }
 
@@ -847,73 +939,72 @@ pub fn write_plan_text<W: Write>(r: &PlanReport, mut w: W, o: &TextOptions) -> i
             "No potential cleanup units were established in this scan."
         )?;
     }
+    if r.all_potential.units > 0 {
+        write_savings(&mut w, "All potential units", &r.all_potential.savings)?;
+        writeln!(
+            w,
+            "Outstanding requirements: {}",
+            r.outstanding_requirements.join(", ")
+        )?;
+    }
+    write_summary(&mut w, &r.diagnostic_summaries)?;
     for c in &r.candidates {
         writeln!(w, "\n#{} [{}] {}", c.id, c.status, c.path.text(o))?;
-        for evidence in c.classification.iter().filter(|e| e.direct) {
-            writeln!(
-                w,
-                "  {} ({}, {}, {})",
-                evidence.label, evidence.rule, evidence.confidence, evidence.source
-            )?;
-        }
         writeln!(
             w,
             "  {} / {} / {}",
             c.disposition, c.capability, c.unit.kind
         )?;
         if let Some(boundary) = &c.unit.boundary {
-            write_diagnostic(&mut w, boundary, o)?;
+            write_diagnostic(&mut w, boundary, o, "  ")?;
         }
-        writeln!(
-            w,
-            "  Measured{}: {} logical, {} allocated, {} scan-unique",
-            if c.measured.lower_bound {
-                " lower bound"
-            } else {
-                ""
-            },
-            super::format_bytes(c.measured.logical_bytes),
-            super::format_bytes(c.measured.allocated_bytes),
-            super::format_bytes(c.measured.scan_unique_bytes)
-        )?;
         if let Some(savings) = &c.savings {
             write_savings(&mut w, "  Potential file allocation release", savings)?;
         }
-        if !c.effects.is_empty() {
-            writeln!(w, "  Effects: {}", c.effects.join(", "))?;
+        write_values(&mut w, "  Effects", &c.effects)?;
+        write_values(&mut w, "  Impacts", &c.impacts)?;
+        for diagnostic in &c.diagnostics {
+            write_diagnostic(&mut w, diagnostic, o, "  ")?;
         }
-        if !c.impacts.is_empty() {
-            writeln!(w, "  Impacts: {}", c.impacts.join(", "))?;
-        }
-        for policy in &c.policies {
-            writeln!(w, "  {} — {}", policy.id, policy.explanation)?;
-        }
-        for diagnostic in c.diagnostics.iter().chain(&c.assessment_reasons) {
-            write_diagnostic(&mut w, diagnostic, o)?;
-        }
-        for observation in &c.competing_observations {
+        if let Some(view) = &c.observation {
+            write_observation(&mut w, view, o, "  ")?;
+        } else {
             writeln!(
                 w,
-                "  Competing view {} [{}], {} allocated in this observation",
-                observation.path.text(o),
-                observation.disposition,
-                super::format_bytes(observation.measured.allocated_bytes)
+                "  Observation authority unestablished. Measurements are per view."
             )?;
+            for view in &c.observations {
+                writeln!(
+                    w,
+                    "  Observation {} [{} / {} / {}]",
+                    view.path.text(o),
+                    view.disposition,
+                    view.capability,
+                    view.unit.kind
+                )?;
+                if let Some(boundary) = &view.unit.boundary {
+                    write_diagnostic(&mut w, boundary, o, "    ")?;
+                }
+                write_observation(&mut w, &view.evidence, o, "    ")?;
+                write_values(&mut w, "    Effects", &view.effects)?;
+                write_values(&mut w, "    Impacts", &view.impacts)?;
+                write_values(&mut w, "    Preconditions", &view.preconditions)?;
+                for diagnostic in &view.diagnostics {
+                    write_diagnostic(&mut w, diagnostic, o, "    ")?;
+                }
+            }
         }
         for q in &c.qualification {
             writeln!(w, "  Requirement: {} [{}]", q.requirement, q.state)?;
         }
     }
-    let omitted = r.presentation.omitted_by_min_size + r.presentation.omitted_by_top;
-    if omitted > 0 {
-        writeln!(w, "\n{omitted} rows omitted by presentation filters.")?;
-    }
-    if r.all_potential.units > 0 {
-        write_savings(&mut w, "\nAll potential units", &r.all_potential.savings)?;
+    let top = r.presentation.omitted_by_top;
+    let size = r.presentation.omitted_by_min_size;
+    if top + size > 0 {
         writeln!(
             w,
-            "Outstanding requirements: {}",
-            r.outstanding_requirements.join(", ")
+            "\n{} rows omitted ({top} by --top, {size} by --min-size).",
+            top + size
         )?;
     }
     writeln!(w, "Selected for review: {}", r.selection.units)?;
@@ -927,8 +1018,81 @@ pub fn write_plan_text<W: Write>(r: &PlanReport, mut w: W, o: &TextOptions) -> i
     )
 }
 
-fn write_diagnostic(w: &mut impl Write, d: &Diagnostic, o: &TextOptions) -> io::Result<()> {
-    write!(w, "  {}", d.message)?;
+fn write_summary(w: &mut impl Write, rows: &[DiagnosticSummaryRow]) -> io::Result<()> {
+    let mut last = None;
+    for row in rows {
+        let key = (row.profile, row.status);
+        if Some(key) != last {
+            match row.profile {
+                Some(profile) => writeln!(w, "\n{profile} diagnostics [{}]", row.status)?,
+                None => writeln!(w, "\nOther policy-backed diagnostics [{}]", row.status)?,
+            }
+            last = Some(key);
+        }
+        writeln!(
+            w,
+            "  {} — {} candidate{}, {} observation{}",
+            row.label,
+            row.candidate_count,
+            if row.candidate_count == 1 { "" } else { "s" },
+            row.observation_count,
+            if row.observation_count == 1 { "" } else { "s" },
+        )?;
+    }
+    if !rows.is_empty() {
+        writeln!(
+            w,
+            "\nDiagnostic reasons may overlap. Counts include rows hidden by filters."
+        )?;
+    }
+    Ok(())
+}
+
+fn write_values(w: &mut impl Write, label: &str, values: &[&str]) -> io::Result<()> {
+    if !values.is_empty() {
+        writeln!(w, "{label}: {}", values.join(", "))?;
+    }
+    Ok(())
+}
+
+fn write_observation(
+    w: &mut impl Write,
+    view: &ObservationEvidence,
+    o: &TextOptions,
+    indent: &str,
+) -> io::Result<()> {
+    for evidence in view.classification.iter().filter(|e| e.direct) {
+        writeln!(
+            w,
+            "{indent}{} ({}, {}, {})",
+            evidence.label, evidence.rule, evidence.confidence, evidence.source
+        )?;
+    }
+    let m = &view.measured;
+    let bound = if m.lower_bound { " lower bound" } else { "" };
+    writeln!(
+        w,
+        "{indent}Measured{bound}: {} logical, {} allocated, {} scan-unique",
+        super::format_bytes(m.logical_bytes),
+        super::format_bytes(m.allocated_bytes),
+        super::format_bytes(m.scan_unique_bytes)
+    )?;
+    for policy in &view.policies {
+        writeln!(w, "{indent}{} — {}", policy.id, policy.explanation)?;
+    }
+    for diagnostic in &view.assessment_reasons {
+        write_diagnostic(w, diagnostic, o, indent)?;
+    }
+    Ok(())
+}
+
+fn write_diagnostic(
+    w: &mut impl Write,
+    d: &Diagnostic,
+    o: &TextOptions,
+    indent: &str,
+) -> io::Result<()> {
+    write!(w, "{indent}{}", d.message)?;
     if let Some(detail) = d.detail {
         write!(w, " [{detail}]")?;
     }

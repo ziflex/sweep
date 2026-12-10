@@ -210,10 +210,12 @@ cloud, documents, project, source, repository, platform, home."
     /// Assess potential whole-artifact cleanup units (read-only)
     #[command(
         after_help = "With no paths, scans your home directory. Only recognized Cargo build output
-can be a potential cleanup unit. Review still requires live qualification."
+can be a potential cleanup unit. Diagnostic counts cover the full plan.
+Detailed rows prioritize potential units, then blocked and excluded profile units.
+Review still requires live qualification."
     )]
     Plan {
-        /// Hide rows with allocated size below this (lower bounds stay visible)
+        /// Hide small measured rows (incomplete and competing views stay visible)
         #[arg(long)]
         min_size: Option<String>,
         /// Maximum rows listed (0 = unlimited)

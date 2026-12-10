@@ -412,9 +412,24 @@ continues to aggregate. The assessor borrows its
 inputs immutably and owns only its own arrays; it has no `unsafe`, no OS
 code, no I/O and no interior mutability, and `tests/readonly.rs` rejects
 filesystem, process, thread, environment and lock use in `src/policy`.
-There is no CLI, JSON or explorer surface yet. Contract, invariants and the
-policy inventory: [policy.md](policy.md); research behind each policy:
-[research/](research/README.md).
+The planning report consumes these assessments. See the [policy
+inventory](policy.md) and [research behind each policy](research/README.md).
+
+### Cleanup planning (`plan`)
+
+The planner binds its candidates and selection to one immutable scan. It
+enumerates policy-backed direct labels through a single assessor. Each
+entry-level assessment remains with its materialized observation. For
+competing views of a directory traversal identity, the planner folds
+disposition and requirement sets into a separate assessment with an
+unresolved boundary. Policy preserves positive filesystem-boundary
+evidence even when other attachments remain unresolved.
+
+Only potential units enter the cached allocation accounting. The plan
+also builds typed diagnostic counts across candidates and observations,
+independently of report filters. The report ranks rows by profile and
+status, then measurement and lossless path, and builds detail only for
+displayed rows. See [Planning](planning.md).
 
 ### Explorer session (`tui`)
 

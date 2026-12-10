@@ -8,7 +8,9 @@ authorization, and native execution are separate future work.
 
 ## Profile and scope
 
-Task 5 supports the built-in `rust.target` policy. Scan the Cargo project
+The `cargo-build-output` profile uses the built-in `rust.target` policy.
+Profile membership follows a direct Cargo build-output label, even when
+the evidence is insufficient or the unit is blocked or enclosed. Scan the Cargo project
 directory or a parent to include the observed manifest and the corroborated
 build directory. A bare directory named `target`, a scan of just a child
 of that directory, or inferred or ambiguous evidence cannot establish an
@@ -24,15 +26,23 @@ follow the existing classifier's scope.
 
 The planner prepares the built-in policy assessor once and assesses only
 entries with a relevant direct label, including conflicting alternatives.
-It retains the existing policy disposition, capability, effects and reasons
-for diagnostic rows. It never enumerates inherited files as cleanup units.
+It retains policy dispositions, capabilities, effects and reasons for
+individual observations. Inherited labels can inform an assessment.
 A rule without a cleanup policy adds no diagnostic row of its own. Active
 tool releases are unknown, so release-specific evidence has the same
 limits as in the existing assessor.
 
 Covered and duplicate roots and scanner-established aliases reuse the
-same entry. Separate observations of one directory identity produce a
-blocked row with the competing observations attached. Policy uses
+same entry. Independently materialized observations with the same
+directory traversal identity produce one blocked candidate. Each view
+retains its classification, policy assessment, findings and measurement.
+The consolidated candidate has unestablished observation authority, an
+unresolved unit and unsupported capability. It uses the most restrictive
+disposition and the union of effects, impacts and preconditions. The
+`unbounded` effect records the unresolved scope. The first path in byte
+order supplies a display label.
+
+Policy uses
 `storage::locate` to evaluate logically attached trees, including protected
 descendants and conflicting observations. If an independent tree lies
 inside the proposed Cargo unit, the planner blocks it even when that
@@ -60,7 +70,9 @@ report filters and conveys no authority over the live filesystem.
 ## Measurements and qualification
 
 Logical, allocated, and scan-attributed unique bytes describe the original
-observation. The planner also estimates possible release of **observed
+observation. For a competing group, any lower-bound flag describes an
+incomplete individual view. The group has no measured total or measurement
+bound. The planner estimates possible release of **observed
 non-directory allocations** for one candidate, for all potential units
 together, and for a review selection. It counts an allocation once when
 the snapshot consistently reported all of its links and the selected units
@@ -68,13 +80,18 @@ include each of those links. It records surviving links, inferred unobserved
 links, and indeterminate allocations or entries separately. An unknown
 whole-selection estimate is accompanied by the eligible observed subtotal.
 Directory allocations and physical filesystem metadata are outside this
-estimate. See [Storage accounting](accounting.md#cleanup-planning-estimates).
+estimate. Competing candidates are ineligible for both potential and
+selected estimates. See [Storage accounting](accounting.md#cleanup-planning-estimates).
 
 Every row retains the assessment's preconditions. Cargo planning also
 reports snapshot completeness, protected descendants, filesystem boundaries,
 and active writers. `observed` records what the snapshot supports,
 `unsatisfied` records a known gap or blocker, and `indeterminate` marks
-insufficient evidence. A snapshot cannot establish live identity,
+insufficient evidence. In a conflict, completeness is indeterminate.
+Protected content or a confirmed filesystem boundary in any relevant
+view makes the corresponding absence requirement unsatisfied. An
+unresolved boundary leaves that requirement indeterminate. A snapshot
+cannot establish live identity,
 application stop or absence of writers. Those checks are `not-evaluated`.
 `satisfied` is reserved for a future applicable qualification mechanism.
 A later execution proposal must revalidate identity, contents, and
@@ -85,15 +102,27 @@ requirements.
 
 With no paths, `sweep plan` scans the home directory. It shares
 `--workers`, `--exclude`, `--cross-devices`, and `--no-progress` with
-the scanner. `--min-size` and `--top` filter rows only. Lower-bound rows
-survive the size filter. Rows are ordered by status (potential, blocked,
-unsupported, excluded), allocated bytes descending, and raw path bytes.
+the scanner. `--min-size` and `--top` filter rows only. Incomplete and
+uncertain rows, including competing groups, survive the size filter.
+Potential units appear first, followed by blocked profile units,
+excluded profile units and other policy-backed rows. Within each tier,
+rows are ordered by descending allocated bytes, then raw path bytes.
+Competing rows use the largest individual observation for ranking.
 The default limit is 20 rows. `--top 0` removes the limit. The command
 takes no probe, execution, or interactive selection flags.
 
 Text and [versioned JSON](json-output.md#kind-plan-sweep-plan) describe the
-same snapshot, including root statuses and outstanding requirements. An
-empty plan is a valid result. A missing explicit root returns exit 1 and
+same snapshot, including root statuses, outstanding requirements and
+diagnostic summaries. The summaries group reasons by planning profile
+and candidate status. Each candidate and each contributing observation
+counts at most once per reason. A competing group counts once as a
+candidate, and all of its views contribute to the conflict observation
+count. Reasons derived solely from the plan have zero contributing
+observations. Counts can overlap across reasons. They include rows
+hidden by the filters, which leave qualification, potential estimates
+and selection totals intact.
+
+An empty plan is a valid result. A missing explicit root returns exit 1 and
 is recorded in the report. Interrupting discovery, scanning, or planning
 returns 130 with no plan on stdout. Incomplete observations that finish
 without interruption are reported with scope and size limits.

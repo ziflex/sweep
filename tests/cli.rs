@@ -1061,6 +1061,54 @@ fn pl25_plan_is_deterministic_across_worker_counts_and_root_permutations() {
 }
 
 #[test]
+fn pa11_default_plan_keeps_blocked_profile_rows_visible() {
+    let fs = plan_fixture();
+    for i in 0..24 {
+        fs.file(
+            &format!("/home/u/.claude/projects/p{i:02}/memory/MEMORY.md"),
+            65_536,
+            65_536,
+        );
+    }
+    let mut env = Env::with(fs);
+    assert_eq!(env.run(&["plan", "--json"]), 0);
+    let limited = env.json();
+    let rows = limited["candidates"].as_array().unwrap();
+    assert_eq!(rows.len(), 20);
+    assert_eq!(rows[0]["status"], "potential");
+    assert_eq!(rows[1]["status"], "potential");
+    assert_eq!(rows[2]["path"], "/home/u/mounted/target");
+    assert_eq!(rows[2]["profile"], "cargo-build-output");
+    let summaries = limited["diagnostic_summaries"].as_array().unwrap();
+    assert!(summaries.iter().any(|s| {
+        s["profile"] == "cargo-build-output"
+            && s["status"] == "blocked"
+            && s["reason"] == "filesystem-boundary"
+            && s["candidate_count"] == 1
+            && s["observation_count"] == 1
+    }));
+    assert!(summaries.iter().any(|s| {
+        s["profile"].is_null()
+            && s["reason"] == "protected"
+            && s["candidate_count"]
+                .as_u64()
+                .is_some_and(|count| count >= 25)
+    }));
+    assert_eq!(env.run(&["plan", "--json", "--top", "0"]), 0);
+    let full = env.json();
+    assert!(full["candidates"].as_array().unwrap().len() > 20);
+    assert_eq!(
+        limited["diagnostic_summaries"],
+        full["diagnostic_summaries"]
+    );
+    assert_eq!(
+        limited["outstanding_requirements"],
+        full["outstanding_requirements"]
+    );
+    assert_eq!(&full["candidates"].as_array().unwrap()[..20], rows);
+}
+
+#[test]
 fn plan_default_filters_and_errors_keep_measurement_independent() {
     let mut e = Env::with(plan_fixture());
     assert_eq!(e.run(&["plan", "--json", "--top", "0"]), 0);
@@ -1079,6 +1127,23 @@ fn plan_default_filters_and_errors_keep_measurement_independent() {
     assert_eq!(limited["candidates"][0]["path"], "/home/u/q/target");
     assert_eq!(limited["counts"], full["counts"]);
     assert_eq!(limited["all_potential"], full["all_potential"]);
+    assert_eq!(
+        limited["diagnostic_summaries"],
+        full["diagnostic_summaries"]
+    );
+    assert_eq!(
+        limited["outstanding_requirements"],
+        full["outstanding_requirements"]
+    );
+    assert_eq!(limited["selection"], full["selection"]);
+    assert_eq!(limited["candidates"][0], full["candidates"][0]);
+    assert!(
+        limited["presentation"]["omitted_by_min_size"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(limited["presentation"]["omitted_by_top"].as_u64().unwrap() > 0);
     assert_eq!(e.run(&["plan", "--json", "--exclude", "app"]), 0);
     let excluded = e.json();
     assert_eq!(excluded["counts"]["potential"], 0);

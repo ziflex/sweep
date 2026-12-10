@@ -116,7 +116,9 @@ acts on a label. Rules, evidence, sources and limits:
 
 `sweep plan [PATH...]` scans the given paths or your home directory. It
 reports recognized Cargo build directories as potential whole-artifact units,
-alongside blocked and unsupported policy assessments. Scan the project
+alongside other policy assessments. Reason counts cover the full plan.
+Detailed rows prioritize potential units and blocked or excluded Cargo
+units. Use `--top 0` to remove the row limit. Scan the project
 directory to include its manifest. Estimates account for observed hard
 links and leave unresolved cases explicit. Build and writer activity,
 live identity, and live contents still require qualification. See

@@ -40,7 +40,10 @@ fn pl1_to_pl4_requires_direct_corroborated_cargo_evidence() {
     let plan = build(&scan);
     assert_eq!(plan.counts().potential, 1);
     let good = item(&plan, "/Users/u/good/target");
-    assert_eq!(good.assessment.unit, CleanupUnit::Artifact);
+    assert_eq!(
+        good.assessment().scope,
+        UnitScope::Observed(CleanupUnit::Artifact)
+    );
     assert_eq!(good.status(), Status::Potential);
     assert_eq!(good.estimate.unwrap().eligible_observed_bytes, 800);
     for p in ["/Users/u/inferred/target", "/Users/u/ambiguous/target"] {
@@ -95,8 +98,8 @@ fn pl5_and_pl13_protected_descendants_dominate_even_in_separate_trees() {
         let plan = Plan::build(scan, &classification, &|| false).unwrap();
         let target = item(&plan, "/Users/u/p/target");
         assert_eq!(target.status(), Status::Blocked);
-        assert_eq!(target.assessment.disposition, Disposition::Protected);
-        assert!(target.assessment.reasons.iter().any(|r| matches!(
+        assert_eq!(target.assessment().disposition, Disposition::Protected);
+        assert!(target.display.assessment.reasons.iter().any(|r| matches!(
             r,
             Reason::Descendants {
                 strictest: Disposition::Protected,
@@ -125,7 +128,7 @@ fn pl6_incomplete_units_are_blocked_locally() {
     for p in ["partial", "skipped"] {
         let bad = item(&plan, &format!("/Users/u/{p}/target"));
         assert_eq!(bad.status(), Status::Blocked);
-        assert!(!bad.complete);
+        assert!(!bad.display.complete);
         assert!(bad.estimate.is_none());
     }
 }
@@ -142,7 +145,12 @@ fn pl7_and_pl8_even_fully_observed_mounts_block_the_unit() {
         let plan = build(&scan);
         let target = item(&plan, "/Users/u/p/target");
         assert_eq!(target.status(), Status::Blocked);
-        assert!(target.findings.contains(&Finding::FilesystemBoundary));
+        assert!(
+            target
+                .display
+                .findings
+                .contains(&Finding::FilesystemBoundary)
+        );
         assert!(target.qualifications.contains(&Qualification {
             requirement: Requirement::FilesystemBoundaryAbsent,
             state: QualificationState::Unsatisfied,
@@ -197,14 +205,20 @@ fn pl12_competing_observations_and_missing_attachment_paths_are_blocked() {
         let plan = build(&scan);
         let c = item(&plan, "/Users/u/p/target");
         assert_eq!(c.status(), Status::Blocked);
+        assert!(c.qualifications.contains(&Qualification {
+            requirement: Requirement::FilesystemBoundaryAbsent,
+            state: QualificationState::Indeterminate,
+        }));
         assert!(
-            c.findings
+            c.display
+                .findings
                 .iter()
                 .any(|f| matches!(f, Finding::IndependentTree { .. }))
         );
         if !missing_intermediate {
             assert!(
-                c.findings
+                c.display
+                    .findings
                     .iter()
                     .any(|f| matches!(f, Finding::CompetingObservation { .. }))
             );
@@ -239,7 +253,7 @@ fn pl14_to_pl16_selection_counts_all_links_once_and_ignores_attribution_owner() 
             .observed_file_allocation_upper_bound_bytes,
         Some(0)
     );
-    assert_eq!(b.measured.unique, b.measured.allocated - 48);
+    assert_eq!(b.display.measured.unique, b.display.measured.allocated - 48);
     let mut selection = plan.selection();
     for (ids, expected) in [
         (vec![a.id()], 8),
@@ -403,10 +417,27 @@ fn pl22_and_pl23_unsupported_policies_and_outstanding_live_requirements() {
     );
     let cache = item(&plan, "/Users/u/.codex/cache");
     assert_eq!(cache.status(), Status::Unsupported);
-    assert!(cache.assessment.reasons.iter().any(|r| matches!(
+    assert!(cache.display.assessment.reasons.iter().any(|r| matches!(
         r,
         Reason::UnknownVersion { .. } | Reason::NoReleaseCorrespondence { .. }
     )));
+    let summaries = plan.diagnostic_summaries();
+    for reason in [
+        DiagnosticReason::UnsupportedProfile,
+        DiagnosticReason::UnsupportedCapability,
+    ] {
+        assert!(
+            summaries.iter().any(|s| s.profile.is_none()
+                && s.status == Status::Unsupported
+                && s.reason == reason)
+        );
+    }
+    assert!(summaries.iter().any(|s| s.profile.is_none()
+        && s.status == Status::Unsupported
+        && matches!(
+            s.reason,
+            DiagnosticReason::UnknownVersion | DiagnosticReason::NoReleaseCorrespondence
+        )));
     assert_eq!(
         item(&plan, "/Users/u/.codex/auth.json").status(),
         Status::Blocked
@@ -452,6 +483,188 @@ fn pl24_cancellation_discards_every_in_progress_plan() {
 }
 
 #[test]
+fn pa1_to_pa10_competing_cargo_views_preserve_the_restrictive_assessment() {
+    use crate::policy::Impact;
+    let mut prior = None;
+    for reversed_display in [false, true] {
+        for reversed_trees in [false, true] {
+            let (native_path, protected_path): (&str, &str) = if reversed_display {
+                ("/b", "/a")
+            } else {
+                ("/a", "/b")
+            };
+            let mut native = Fx::new(native_path.as_bytes());
+            let mut protected = Fx::new(protected_path.as_bytes());
+            for fx in [&mut native, &mut protected] {
+                cargo(fx, "p");
+                fx.at(b"p/target").ino = Some(70);
+            }
+            cargo(&mut native, "independent");
+            native.file(b"independent/target/file", 120);
+            native.at(b"independent/target/file").nlink = Some(1);
+            protected
+                .file(b"p/target/agent/auth.json", 8192)
+                .file(b"p/target/agent/state_5.sqlite", 1024)
+                .nometa(b"p/target/unreadable", Kind::File)
+                .mount(b"p/target/mounted", 1, true);
+            let alias = ("/native-alias", RootStatus::Duplicate, native_path);
+            let n = (native_path, RootStatus::Scanned, native_path);
+            let p = (protected_path, RootStatus::Scanned, protected_path);
+            let scan = if reversed_trees {
+                build_with_roots(&mut [&mut protected, &mut native], &[p, alias, n])
+            } else {
+                build_with_roots(&mut [&mut native, &mut protected], &[n, p, alias])
+            };
+            let loc = relocated_codex(format!("{protected_path}/p/target/agent").as_bytes());
+            let cls = classify(&scan, &loc, 0, &|| false).unwrap();
+            let plan = Plan::build(&scan, &cls, &|| false).unwrap();
+            let row = item(&plan, "/a/p/target");
+            assert_eq!(row.status(), Status::Blocked);
+            assert_eq!(row.profile(), Some(Profile::CargoBuildOutput));
+            let effective = row.assessment();
+            assert_eq!(effective.disposition, Disposition::Protected);
+            assert_eq!(effective.capability, Capability::Unsupported);
+            assert_eq!(effective.scope, UnitScope::CompetingObservations);
+            assert!(effective.impacts.contains(Impact::ExpensiveRecomputation));
+            assert!(effective.impacts.contains(Impact::PermanentInformationLoss));
+            assert!(effective.effects.contains(Effect::ApplicationIndex));
+            for reason in [
+                DiagnosticReason::CoordinationRequired,
+                DiagnosticReason::UnsupportedCapability,
+            ] {
+                assert!(plan.diagnostic_summaries().contains(&DiagnosticSummary {
+                    profile: row.profile(),
+                    status: Status::Blocked,
+                    reason,
+                    candidate_count: 1,
+                    observation_count: 1,
+                }));
+            }
+            assert!(
+                effective
+                    .preconditions
+                    .contains(Precondition::LossAcknowledged)
+            );
+            let views: Vec<_> = row.observations().collect();
+            assert_eq!(views.len(), 2);
+            let native_obs = views
+                .iter()
+                .find(|v| v.assessment.capability == Capability::Native)
+                .unwrap();
+            assert_eq!(native_obs.assessment.disposition, Disposition::Regenerable);
+            assert!(native_obs.complete);
+            let protected_obs = views
+                .iter()
+                .find(|v| v.assessment.disposition == Disposition::Protected)
+                .unwrap();
+            assert!(!protected_obs.complete);
+            assert!(protected_obs.observed_filesystem_boundary);
+            assert!(!native_obs.observed_filesystem_boundary);
+            assert_ne!(
+                protected_obs.measured.allocated,
+                native_obs.measured.allocated
+            );
+            for view in views {
+                assert!(effective.effects.includes(view.assessment.effects));
+                assert!(effective.impacts.includes(view.assessment.impacts));
+                assert!(
+                    effective
+                        .preconditions
+                        .includes(view.assessment.preconditions)
+                );
+            }
+            for (requirement, state) in [
+                (
+                    Requirement::Policy(Precondition::NoProtectedDescendants),
+                    QualificationState::Unsatisfied,
+                ),
+                (
+                    Requirement::FilesystemBoundaryAbsent,
+                    QualificationState::Unsatisfied,
+                ),
+                (
+                    Requirement::Policy(Precondition::ObservationComplete),
+                    QualificationState::Indeterminate,
+                ),
+                (
+                    Requirement::Policy(Precondition::IdentityRevalidated),
+                    QualificationState::NotEvaluated,
+                ),
+                (
+                    Requirement::Policy(Precondition::AppStopped),
+                    QualificationState::NotEvaluated,
+                ),
+            ] {
+                assert!(
+                    row.qualifications
+                        .contains(&Qualification { requirement, state })
+                );
+            }
+            let invariant = (
+                effective,
+                row.qualifications.clone(),
+                plan.diagnostic_summaries().to_vec(),
+            );
+            if let Some(previous) = &prior {
+                assert_eq!(previous, &invariant);
+            } else {
+                prior = Some(invariant);
+            }
+            assert!(row.single_observation().is_none());
+            assert!(row.estimate.is_none());
+            let mut selection = plan.selection();
+            let independent = item(&plan, &format!("{native_path}/independent/target"));
+            selection.select(&plan, independent.id()).unwrap();
+            assert!(matches!(
+                selection.replace(&plan, [row.id()]),
+                Err(Error::CannotSelect)
+            ));
+            assert!(selection.contains(independent.id()));
+            assert_eq!(
+                selection.totals(&plan, &|| false).unwrap(),
+                plan.all_potential()
+            );
+            assert_eq!(plan.all_potential().units, 1);
+            assert_eq!(plan.all_potential().estimate.eligible_observed_bytes, 120);
+
+            if !reversed_display && !reversed_trees {
+                let report = crate::report::build_plan(
+                    &plan,
+                    &selection,
+                    crate::report::PlanOptions {
+                        top: 0,
+                        min_size: u64::MAX,
+                    },
+                    &crate::report::Meta::new("test", std::time::SystemTime::UNIX_EPOCH),
+                    &|| false,
+                )
+                .unwrap();
+                let json = serde_json::to_value(report).unwrap();
+                let conflict = json["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["path"] == "/a/p/target")
+                    .unwrap();
+                assert_eq!(conflict["authority"], "unestablished");
+                assert_eq!(
+                    conflict["unit"]["boundary"]["code"],
+                    "competing-observation"
+                );
+                assert_eq!(conflict["savings"], serde_json::Value::Null);
+                assert!(conflict.get("measured").is_none() && conflict.get("identity").is_none());
+                let views = conflict["observations"].as_array().unwrap();
+                assert_eq!(views[0]["capability"], "native");
+                assert_eq!(views[0]["measured"]["lower_bound"], false);
+                assert_eq!(views[1]["disposition"], "protected");
+                assert_eq!(views[1]["measured"]["lower_bound"], true);
+                assert!(!views[1]["policies"].as_array().unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn directory_identity_conflicts_produce_one_blocked_row_with_all_views() {
     let mut left = Fx::new(b"/a");
     let mut right = Fx::new(b"/b");
@@ -459,24 +672,46 @@ fn directory_identity_conflicts_produce_one_blocked_row_with_all_views() {
     cargo(&mut right, "p");
     for fx in [&mut left, &mut right] {
         fx.at(b"p/target").ino = Some(70);
+        fx.nometa(b"p/target/unreadable", Kind::File);
     }
     let scan = build_trees(&mut [&mut right, &mut left], Vec::new());
     let plan = build(&scan);
     assert_eq!(plan.counts().potential, 0);
     assert_eq!(plan.counts().blocked, 1);
     let candidate = item(&plan, "/a/p/target");
-    assert_eq!(candidate.competing.len(), 1);
+    assert_eq!(candidate.observations().count(), 2);
     assert_eq!(
-        scan.node(candidate.competing[0].assessment.node).path(),
+        scan.node(candidate.observations().last().unwrap().assessment.node)
+            .path(),
         Path::new("/b/p/target")
     );
     assert_eq!(candidate.status(), Status::Blocked);
     assert!(
         candidate
-            .findings
+            .findings()
             .iter()
             .any(|why| matches!(why, Finding::CompetingObservation { .. }))
     );
+    for reason in [
+        DiagnosticReason::CompetingObservation,
+        DiagnosticReason::IncompleteObservation,
+        DiagnosticReason::UnsupportedCapability,
+    ] {
+        assert!(plan.diagnostic_summaries().contains(&DiagnosticSummary {
+            profile: Some(Profile::CargoBuildOutput),
+            status: Status::Blocked,
+            reason,
+            candidate_count: 1,
+            observation_count: 2,
+        }));
+    }
+    assert!(plan.diagnostic_summaries().contains(&DiagnosticSummary {
+        profile: Some(Profile::CargoBuildOutput),
+        status: Status::Blocked,
+        reason: DiagnosticReason::UnresolvedUnit,
+        candidate_count: 1,
+        observation_count: 0,
+    }));
 }
 
 #[test]

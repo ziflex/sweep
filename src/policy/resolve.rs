@@ -426,7 +426,7 @@ pub struct Assessor<'a> {
     /// assessment (those below its root, plus one if any of its
     /// attachments crosses into another filesystem or cannot be shown not
     /// to).
-    tree_bounds: Vec<u32>,
+    tree_bounds: Vec<(u32, bool)>,
     /// Whether the root or any part of its local subtree was unobserved.
     tree_incomplete: Vec<bool>,
     /// Materialized regions affected by a conflict and the first conflicting
@@ -585,7 +585,7 @@ impl<'a> Assessor<'a> {
             + self.attach.capacity() * std::mem::size_of::<Attachment>()
             + (self.att_start.capacity() + self.inner.capacity() + self.inner_start.capacity()) * 4
             + self.cyclic.capacity()
-            + self.tree_bounds.capacity() * 4
+            + self.tree_bounds.capacity() * size_of::<(u32, bool)>()
             + self.tree_incomplete.capacity() * size_of::<bool>()
             + self.conflict_regions.capacity() * size_of::<(NodeId, NodeId)>()
             + self.tree_conflict.capacity()
@@ -597,16 +597,19 @@ impl<'a> Assessor<'a> {
     /// registry.
     pub fn assess(&self, node: NodeId) -> Assessment {
         match self.assess_with(node, &|| Ok::<_, std::convert::Infallible>(())) {
-            Ok(assessment) => assessment,
+            Ok((assessment, _)) => assessment,
             Err(never) => match never {},
         }
     }
 
+    /// Returns the assessment and whether a filesystem boundary was
+    /// observed. An unresolved attachment can block planning without
+    /// establishing a boundary.
     pub(crate) fn assess_stoppable(
         &self,
         node: NodeId,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Assessment, AssessError> {
+    ) -> Result<(Assessment, bool), AssessError> {
         self.assess_with(node, &|| {
             if stop() {
                 Err(AssessError::Cancelled)
@@ -620,7 +623,7 @@ impl<'a> Assessor<'a> {
         &self,
         node: NodeId,
         check: &impl Fn() -> Result<(), E>,
-    ) -> Result<Assessment, E> {
+    ) -> Result<(Assessment, bool), E> {
         check()?;
         let res = self.res;
         let n = res.node(node);
@@ -834,6 +837,7 @@ impl<'a> Assessor<'a> {
         // Filesystem boundaries a removal of the entry would cross, in its
         // tree and in every tree logically inside it.
         let mut bounds = n.fs_boundaries_below();
+        let mut observed_filesystem_boundary = n.is_fs_boundary() || bounds > 0;
         if !direct.is_empty() {
             let mine = self.tree_index(NodeId(mine)).unwrap_or(usize::MAX);
             let inside = self.inside(&direct, check)?;
@@ -850,13 +854,21 @@ impl<'a> Assessor<'a> {
                 }
                 nested_incomplete |= self.tree_incomplete[t];
                 f = self.merge(f, self.tree_own[t]);
-                bounds = bounds.saturating_add(self.tree_bounds[t]);
+                let (tree_bounds, observed) = self.tree_bounds[t];
+                bounds = bounds.saturating_add(tree_bounds);
+                observed_filesystem_boundary |= observed;
             }
         }
         let duplicate = if self.conflict_regions.is_empty() {
             NO
         } else {
-            self.fold_competing_views(node, &mut f, &mut nested_incomplete, check)?
+            self.fold_competing_views(
+                node,
+                &mut f,
+                &mut nested_incomplete,
+                &mut observed_filesystem_boundary,
+                check,
+            )?
         };
         if bounds > 0 {
             // A cleanup unit never spans filesystems: what the entry *is*
@@ -991,17 +1003,20 @@ impl<'a> Assessor<'a> {
         reasons.sort_by_key(Reason::key);
         reasons.dedup_by_key(|r| r.key());
         check()?;
-        Ok(Assessment {
-            node,
-            disposition,
-            capability,
-            unit,
-            effects,
-            impacts,
-            preconditions: pre,
-            applied,
-            reasons,
-        })
+        Ok((
+            Assessment {
+                node,
+                disposition,
+                capability,
+                unit,
+                effects,
+                impacts,
+                preconditions: pre,
+                applied,
+                reasons,
+            },
+            observed_filesystem_boundary,
+        ))
     }
 
     fn fold(
@@ -1736,10 +1751,15 @@ impl<'a> Assessor<'a> {
             .enumerate()
             .map(|(t, &root)| {
                 let (s, e) = (self.att_start[t] as usize, self.att_start[t + 1] as usize);
-                let crosses = self.attach[s..e].iter().any(|a| self.crosses(a));
-                res.node(root)
-                    .fs_boundaries_below()
-                    .saturating_add(u32::from(crosses))
+                let local = res.node(root).fs_boundaries_below();
+                let crossing = self.attach[s..e]
+                    .iter()
+                    .filter_map(|a| self.crosses(a))
+                    .max();
+                (
+                    local.saturating_add(u32::from(crossing.is_some())),
+                    local > 0 || crossing == Some(true),
+                )
             })
             .collect();
         Ok(())
@@ -1795,6 +1815,7 @@ impl<'a> Assessor<'a> {
         node: NodeId,
         facts: &mut Facts,
         incomplete: &mut bool,
+        observed_filesystem_boundary: &mut bool,
         check: &impl Fn() -> Result<(), E>,
     ) -> Result<u32, E> {
         let mut scopes = BTreeSet::new();
@@ -1833,6 +1854,9 @@ impl<'a> Assessor<'a> {
                     .map_or_else(|| self.below_unlabelled(node), |i| self.below[i])
             } else {
                 *incomplete |= !self.complete(root);
+                let observed = self.res.node(root);
+                *observed_filesystem_boundary |=
+                    observed.is_fs_boundary() || observed.fs_boundaries_below() > 0;
                 self.subtree_facts(root)
             };
             *facts = self.merge(*facts, contribution);
@@ -1847,24 +1871,32 @@ impl<'a> Assessor<'a> {
     /// devices; or the directories between anchor and root were never
     /// recorded (`Below`). A representation that is itself a boundary (an
     /// `other-fs` placeholder, a mount point) is counted where it lies.
-    fn crosses(&self, a: &Attachment) -> bool {
+    /// Returns `Some(true)` for observed and `Some(false)` for unresolved.
+    fn crosses(&self, a: &Attachment) -> Option<bool> {
         let res = self.res;
         if a.representation
             .is_some_and(|r| res.node(r).is_fs_boundary())
         {
-            return false;
+            return None;
         }
         let root = res.node(a.tree);
         if root.mount_point() || root.state() == State::OtherFs {
-            return true;
+            return Some(true);
         }
         match a.anchor {
-            Anchor::Below(_) => true,
-            Anchor::At(x) => {
+            Anchor::At(x) | Anchor::Below(x) => {
                 let x = res.node(x);
-                x.has_meta() && root.has_meta() && x.file_id().dev != root.file_id().dev
+                let different_device =
+                    x.has_meta() && root.has_meta() && x.file_id().dev != root.file_id().dev;
+                if different_device {
+                    Some(true)
+                } else if matches!(a.anchor, Anchor::Below(_)) {
+                    Some(false)
+                } else {
+                    None
+                }
             }
-            Anchor::Detached => false,
+            Anchor::Detached => None,
         }
     }
 

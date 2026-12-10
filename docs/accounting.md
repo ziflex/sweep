@@ -189,7 +189,12 @@ a whole-scan selection) and `storage::tests::link_groups_record_every_path_of_a_
 ## Cleanup planning estimates
 
 The planning layer reports the scan's logical, allocated and attributed
-unique sizes. Its separate estimate starts from the union of the selected
+unique sizes. When independent observations compete for one unit, sizes
+remain attached to their materialized observations. Each view can carry
+its own lower bound from incomplete observation. A conflict establishes
+neither a consolidated bound nor a contribution to release estimates.
+
+The separate estimate starts from the union of the selected
 whole units and uses the same allocation identity as `LinkGroup`. An
 allocation contributes its allocated bytes once when the selection includes
 all observed names and their link counts and allocation observations agree.
