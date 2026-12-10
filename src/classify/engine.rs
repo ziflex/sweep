@@ -15,7 +15,7 @@ use super::rules;
 use crate::platform::Kind;
 use crate::storage::locate::components;
 use crate::storage::{EntryPoint, EntryPoints, NodeId, ScanResult};
-use crate::targets::Target;
+use crate::targets::{Source, Target};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -30,8 +30,8 @@ const CHECK_EVERY: u32 = 4096;
 pub struct Locations {
     /// The user's home directory (pseudo-location `home`), absolute.
     pub home: Vec<u8>,
-    /// Registered targets: stable id and resolved absolute path.
-    pub targets: Vec<(&'static str, Vec<u8>)>,
+    /// Registered targets: stable id, resolved absolute path, and how the path was resolved.
+    pub targets: Vec<(&'static str, Vec<u8>, Source)>,
 }
 
 impl Locations {
@@ -40,19 +40,19 @@ impl Locations {
             home: home.as_os_str().as_bytes().to_vec(),
             targets: targets
                 .iter()
-                .map(|t| (t.id, t.path.as_os_str().as_bytes().to_vec()))
+                .map(|t| (t.id, t.path.as_os_str().as_bytes().to_vec(), t.source))
                 .collect(),
         }
     }
 
-    fn path_of(&self, anchor: &str) -> Option<&[u8]> {
+    fn location(&self, anchor: &str) -> Option<(&[u8], Option<Source>)> {
         if anchor == rules::HOME {
-            return (!self.home.is_empty()).then_some(self.home.as_slice());
+            return (!self.home.is_empty()).then_some((self.home.as_slice(), None));
         }
         self.targets
             .iter()
-            .find(|(id, _)| *id == anchor)
-            .map(|(_, p)| p.as_slice())
+            .find(|(id, _, _)| *id == anchor)
+            .map(|(_, p, source)| (p.as_slice(), Some(*source)))
     }
 }
 
@@ -71,6 +71,7 @@ struct Sig {
 
 struct LocRule {
     rule: u16,
+    required_source: Option<Source>,
     path: Vec<&'static [u8]>,
 }
 
@@ -127,10 +128,16 @@ impl Compiled {
             match r.place {
                 Place::Target(a) => c.loc.entry(a).or_default().push(LocRule {
                     rule: idx,
+                    required_source: None,
                     path: Vec::new(),
                 }),
-                Place::Under { anchor, path } => c.loc.entry(anchor).or_default().push(LocRule {
+                Place::Under {
+                    anchor,
+                    path,
+                    required_source,
+                } => c.loc.entry(anchor).or_default().push(LocRule {
                     rule: idx,
+                    required_source,
                     path: comps(path),
                 }),
                 Place::ProjectRoot(m) => c.roots[m as usize] = idx,
@@ -339,12 +346,17 @@ fn locations(
     let mut anchors: Vec<&'static str> = c.loc.keys().copied().collect();
     anchors.sort_unstable();
     for a in anchors {
-        let Some(ap) = locs.path_of(a) else { continue };
+        let Some((ap, source)) = locs.location(a) else {
+            continue;
+        };
         if ap.first() != Some(&b'/') {
             continue;
         }
         let acomps: Vec<&[u8]> = components(ap).collect();
         for lr in &c.loc[a] {
+            if lr.required_source.is_some() && lr.required_source != source {
+                continue;
+            }
             let rule = c.rule(lr.rule);
             let pat: Vec<&[u8]> = acomps.iter().chain(lr.path.iter()).copied().collect();
             claimed.clear();

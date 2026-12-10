@@ -110,7 +110,7 @@ impl Cols {
 pub(super) fn tag_cell(app: &App, id: NodeId) -> Option<(String, bool)> {
     let an = app.analysis()?;
     let res = app.result()?;
-    let t = an.classification.tag(res, id)?;
+    let t = an.classification.tag(res, id).ok()??;
     let r = t.rule();
     let mark = match t.confidence {
         crate::classify::Confidence::Recognized => "",

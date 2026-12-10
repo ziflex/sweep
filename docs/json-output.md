@@ -125,12 +125,9 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
 * `scan`, `presentation`, `totals`, `issues`: as in `scan`.
 * `classification`: `{ruleset_version, rules, group_by, classify_ms}`.
   `ruleset_version` changes when a rule's meaning changes; new rules do not
-  change it. It is **2** since typed evidence (classification.md, *Typed
-  evidence*): existing rules no longer match entries of the wrong kind. The
-  evidence-aggregation and contextual-attribution corrections that followed
-  (redundant requested roots, narrow regular-file roots) change no rule's
-  meaning and ship in the same, not yet released, `artifacts` document kind,
-  so the version stays 2.
+  change it. The current version is **4**. Version 2 introduced typed evidence and version 3
+  qualified additional tool layouts. Version 4 requires an environment-resolved Claude
+  configuration directory to recognize its nested global configuration file.
 * `accounting`: `{attribution: "exclusive", reconciles, partition_complete,
   scan_allocated_bytes, attributed_allocated_bytes, unclassified?, groups}`.
   Each entry's own bytes are in exactly one group, so `groups` plus

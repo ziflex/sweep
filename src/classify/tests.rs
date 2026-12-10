@@ -212,7 +212,7 @@ fn claude_code_config_dir_memory_and_running_sessions() {
     let c = run(&res);
     assert_eq!(
         primary(&res, &c, "/Users/u/.claude/.claude.json"),
-        Some(("claude.config-dir-global-config", Recognized, true))
+        Some(("claude.home", Inferred, false))
     );
     assert_eq!(
         primary(&res, &c, "/Users/u/.claude.json"),
@@ -284,8 +284,14 @@ fn depth_first_ids_give_the_same_labels() {
         let p = r1.node(id).path();
         let id2 = find_node(&r2, p.as_os_str().as_encoded_bytes()).unwrap();
         moved += usize::from(id2 != id);
-        let a = c1.primary(&r1, id).map(|e| (e.rule().id, e.confidence));
-        let b = c2.primary(&r2, id2).map(|e| (e.rule().id, e.confidence));
+        let a = c1
+            .primary(&r1, id)
+            .unwrap()
+            .map(|e| (e.rule().id, e.confidence));
+        let b = c2
+            .primary(&r2, id2)
+            .unwrap()
+            .map(|e| (e.rule().id, e.confidence));
         assert_eq!(a, b, "{}", p.display());
     }
     assert!(
@@ -343,7 +349,9 @@ fn conflicting_markers_make_the_artifact_ambiguous() {
         .file(b"mix/target/blob", 100);
     let res = fx.build();
     let c = run(&res);
-    let e = c.effective(&res, node(&res, "/Users/u/mix/target"));
+    let e = c
+        .effective(&res, node(&res, "/Users/u/mix/target"))
+        .unwrap();
     let p = e.primary.unwrap();
     assert_eq!(p.confidence, Confidence::Ambiguous);
     let mut all: Vec<_> = std::iter::once(p)
@@ -355,6 +363,7 @@ fn conflicting_markers_make_the_artifact_ambiguous() {
     // The conflict is deterministic: same primary on a rebuild.
     let again = run(&res)
         .primary(&res, node(&res, "/Users/u/mix/target"))
+        .unwrap()
         .unwrap();
     assert_eq!(again.rule, p.rule);
 }
@@ -552,6 +561,7 @@ fn complementary_labels_from_independent_layers() {
     assert!(t.contains(&"claude.project-worktrees"), "{t:?}");
     let p = c
         .effective(&res, node(&res, "/Users/u/app/.claude/worktrees/w1/target"))
+        .unwrap()
         .primary
         .unwrap();
     // Direct evidence wins over inherited evidence.
@@ -566,7 +576,7 @@ fn direct_versus_inherited_provenance() {
     let res = fx.build();
     let c = run(&res);
     let leaf = node(&res, "/Users/u/w/target/debug/deps/x.rlib");
-    let e = c.primary(&res, leaf).unwrap();
+    let e = c.primary(&res, leaf).unwrap().unwrap();
     match e.via {
         Via::Inherited { from, distance } => {
             assert_eq!(from, node(&res, "/Users/u/w/target"));
@@ -577,6 +587,7 @@ fn direct_versus_inherited_provenance() {
     assert_eq!(e.provider(leaf), node(&res, "/Users/u/w/target"));
     assert!(
         c.primary(&res, node(&res, "/Users/u/w/target"))
+            .unwrap()
             .unwrap()
             .is_direct()
     );
@@ -600,12 +611,15 @@ fn non_utf8_names_are_matched_by_bytes() {
         .child(b"\xff\xfe")
         .unwrap();
     assert_eq!(
-        c.primary(&res, id).map(|e| e.rule().id),
+        c.primary(&res, id).unwrap().map(|e| e.rule().id),
         Some("rust.target")
     );
     let weird = res.node(node(&res, "/Users/u")).child(b"\xc3\x28").unwrap();
     let t = res.node(weird).child(b"target").unwrap();
-    assert_eq!(c.primary(&res, t).map(|e| e.rule().id), Some("rust.target"));
+    assert_eq!(
+        c.primary(&res, t).unwrap().map(|e| e.rule().id),
+        Some("rust.target")
+    );
 }
 
 #[test]
@@ -621,7 +635,7 @@ fn symbolic_links_are_not_followed_or_labelled_as_directories() {
     // A symlink named `target` is not a build directory (and nothing below
     // it exists in the scan to inherit).
     let t = node(&res, "/Users/u/w/target");
-    let direct = c.primary(&res, t);
+    let direct = c.primary(&res, t).unwrap();
     assert!(
         direct.is_none()
             || direct.unwrap().rule().id != "rust.target"
@@ -726,7 +740,7 @@ fn effective_agrees_with_the_summary_walk_on_every_entry() {
     let mut seen = 0;
     let slots = summary::walk(&res, &c, &cancel_never, |v, _| {
         seen += 1;
-        let e = c.effective(&res, v.node);
+        let e = c.effective(&res, v.node).unwrap();
         assert_eq!(
             e.primary,
             v.primary,
@@ -859,10 +873,12 @@ fn classification_is_independent_of_insertion_order() {
         let p1 = r1.node(id).path();
         let a = c1
             .primary(&r1, id)
+            .unwrap()
             .map(|e| (e.rule().id, e.confidence, e.is_direct()));
         let id2 = find_node(&r2, p1.as_os_str().as_encoded_bytes()).unwrap();
         let b = c2
             .primary(&r2, id2)
+            .unwrap()
             .map(|e| (e.rule().id, e.confidence, e.is_direct()));
         assert_eq!(a, b, "{}", p1.display());
     }
@@ -1246,12 +1262,16 @@ fn child_tags_equal_per_entry_tags() {
             visited += 1;
             assert_eq!(
                 tag,
-                c.tag(&res, child),
+                c.tag(&res, child).unwrap(),
                 "{}",
                 res.node(child).path().display()
             );
-            assert_eq!(tag.map(|t| t.rule), c.primary(&res, child).map(|e| e.rule));
-        });
+            assert_eq!(
+                tag.map(|t| t.rule),
+                c.primary(&res, child).unwrap().map(|e| e.rule)
+            );
+        })
+        .unwrap();
     }
     assert_eq!(visited, res.len() - 1);
 }
@@ -1546,6 +1566,7 @@ fn evidence(
     path: &str,
 ) -> Option<(&'static str, Confidence, bool, Provenance)> {
     c.primary(res, node(res, path))
+        .unwrap()
         .map(|e| (e.rule().id, e.confidence, e.is_direct(), e.provenance))
 }
 
@@ -1558,7 +1579,7 @@ fn label_set(
     let mut v = Vec::new();
     for t in res.trees() {
         res.walk(*t, |n| {
-            if let Some(e) = c.primary(res, n.id()) {
+            if let Some(e) = c.primary(res, n.id()).unwrap() {
                 let mut p = Vec::new();
                 n.path_bytes(&mut p);
                 v.push((p, e.rule().id, e.confidence, e.provenance));
@@ -1834,12 +1855,17 @@ fn several_narrow_roots_are_classified_independently() {
     );
     // Non-UTF-8 location bytes are matched exactly.
     let mut locs = locations();
-    locs.targets
-        .push(("ai.codex.home", b"/Users/u/\xffhome".to_vec()));
+    locs.targets.push((
+        "ai.codex.home",
+        b"/Users/u/\xffhome".to_vec(),
+        crate::targets::Source::Env,
+    ));
     locs.targets
         .retain(|t| t.0 != "ai.codex.home" || t.1 != b"/Users/u/.codex");
     let c = classify(&res, &locs, 1, &cancel_never).unwrap();
-    let x = c.primary(&res, find_node(&res, b"/Users/u/\xffhome/x").unwrap());
+    let x = c
+        .primary(&res, find_node(&res, b"/Users/u/\xffhome/x").unwrap())
+        .unwrap();
     assert_eq!(
         x.map(|e| (e.rule().id, e.provenance)),
         Some(("codex.home", Outside))
@@ -1882,6 +1908,7 @@ fn root_label(
 ) -> Option<(&'static str, Confidence, bool, Provenance)> {
     let t = *res.trees().first().unwrap();
     c.primary(res, t)
+        .unwrap()
         .map(|e| (e.rule().id, e.confidence, e.is_direct(), e.provenance))
 }
 
@@ -2132,7 +2159,7 @@ fn contextual_attribution_never_exceeds_the_rules_own_confidence() {
     ] {
         let res = file_root(p, 1).build();
         let c = run(&res);
-        let e = c.primary(&res, res.trees()[0]).unwrap();
+        let e = c.primary(&res, res.trees()[0]).unwrap().unwrap();
         assert_eq!(e.provenance, Outside, "{}", String::from_utf8_lossy(p));
         assert!(e.confidence >= Inferred, "{}", String::from_utf8_lossy(p));
         assert!(e.confidence >= e.rule().confidence);
@@ -2247,8 +2274,11 @@ fn provenance_precedence_does_not_change_conflicts() {
     // ecosystems.
     let mut locs = locations();
     locs.targets.retain(|t| t.0 != "ai.codex.home");
-    locs.targets
-        .push(("ai.codex.home", b"/Users/u/.claude".to_vec()));
+    locs.targets.push((
+        "ai.codex.home",
+        b"/Users/u/.claude".to_vec(),
+        crate::targets::Source::Env,
+    ));
     let mut sets = Vec::new();
     for roots in [
         vec![BROAD],
@@ -2257,7 +2287,7 @@ fn provenance_precedence_does_not_change_conflicts() {
     ] {
         let res = claude_with_roots(&roots);
         let c = classify(&res, &locs, 1, &cancel_never).unwrap();
-        let e = c.effective(&res, node(&res, "/Users/u/.claude"));
+        let e = c.effective(&res, node(&res, "/Users/u/.claude")).unwrap();
         let p = e.primary.unwrap();
         assert_eq!(p.confidence, Ambiguous, "{roots:?}");
         assert_eq!(p.provenance, Observed);
@@ -2279,22 +2309,25 @@ fn provenance_precedence_does_not_change_conflicts() {
 /// that grouped figures reconcile with the scan totals.
 fn assert_consumers_agree(res: &ScanResult, c: &Classification) {
     summary::walk(res, c, &cancel_never, |v, _| {
-        assert_eq!(c.effective(res, v.node).primary, v.primary);
+        assert_eq!(c.effective(res, v.node).unwrap().primary, v.primary);
         true
     })
     .unwrap();
     for i in 0..res.len() {
         c.child_tags(res, NodeId::from_index(i), |child, tag| {
-            assert_eq!(tag, c.tag(res, child));
+            assert_eq!(tag, c.tag(res, child).unwrap());
             assert_eq!(
                 tag.map(|t| (t.rule, t.confidence)),
-                c.primary(res, child).map(|e| (e.rule, e.confidence))
+                c.primary(res, child)
+                    .unwrap()
+                    .map(|e| (e.rule, e.confidence))
             );
-        });
+        })
+        .unwrap();
     }
     let s = Summary::compute(res, c, &cancel_never).unwrap();
     for r in s.artifacts().iter().filter(|r| r.primary) {
-        let p = c.primary(res, r.node).unwrap();
+        let p = c.primary(res, r.node).unwrap().unwrap();
         assert!(p.is_direct());
         assert_eq!(
             (p.rule, p.confidence, p.provenance),
@@ -2727,7 +2760,7 @@ fn confidence_contributions_of_inferred_ambiguous_and_nested_roots() {
     // Complementary layers: the worktree directory's own entry belongs to
     // its nearer project label; its codex location label is inherited.
     let w = node(&res, "/Users/u/.codex/worktrees/w");
-    let e = c.effective(&res, w);
+    let e = c.effective(&res, w).unwrap();
     assert_eq!(e.primary.map(|p| p.rule().id), Some("project.rust"));
     assert!(e.also.iter().any(|x| x.rule().id == "codex.worktrees"));
     // Structural providers are listed for the group their bytes are in,
@@ -2802,7 +2835,7 @@ fn every_consumer_agrees_with_effective_on_every_entry() {
     let mut seen = 0;
     summary::walk(&res, &c, &cancel_never, |v, _| {
         seen += 1;
-        assert_eq!(c.effective(&res, v.node).primary, v.primary);
+        assert_eq!(c.effective(&res, v.node).unwrap().primary, v.primary);
         true
     })
     .unwrap();
@@ -2811,18 +2844,21 @@ fn every_consumer_agrees_with_effective_on_every_entry() {
     for i in 0..res.len() {
         let dir = NodeId::from_index(i);
         c.child_tags(&res, dir, |child, tag| {
-            assert_eq!(tag, c.tag(&res, child));
+            assert_eq!(tag, c.tag(&res, child).unwrap());
             assert_eq!(
                 tag.map(|t| (t.rule, t.confidence)),
-                c.primary(&res, child).map(|e| (e.rule, e.confidence))
+                c.primary(&res, child)
+                    .unwrap()
+                    .map(|e| (e.rule, e.confidence))
             );
-        });
+        })
+        .unwrap();
     }
     // 3. Artifact roots (report rows, drill-downs) carry what `effective`
     //    says about their entry.
     let s = Summary::compute(&res, &c, &cancel_never).unwrap();
     for r in s.artifacts().iter().filter(|r| r.primary) {
-        let p = c.primary(&res, r.node).unwrap();
+        let p = c.primary(&res, r.node).unwrap().unwrap();
         assert!(p.is_direct());
         assert_eq!(
             (p.rule, p.confidence, p.provenance),
@@ -2850,7 +2886,7 @@ fn every_consumer_agrees_with_effective_on_every_entry() {
                 {
                     continue; // inside a skipped subtree (never entered)
                 }
-                let Some(e) = c.primary(&res, id) else {
+                let Some(e) = c.primary(&res, id).unwrap() else {
                     continue;
                 };
                 if !sl.accepts(e.rule()) {
@@ -2886,5 +2922,88 @@ fn classification_is_independent_of_tree_order() {
         let res = rich(&order);
         let c = run(&res);
         assert_eq!((label_set(&res, &c), c.direct_len()), base, "{order:?}");
+    }
+}
+
+#[test]
+fn review_classification_rejects_foreign_point_lookups() {
+    let mut source = Fx::new(b"/Users/u/.codex");
+    source.file(b"auth.json", 1);
+    let source = source.build();
+    let c = run(&source);
+    let mut foreign = Fx::new(b"/elsewhere");
+    foreign.file(b"notes.txt", 1);
+    let foreign = foreign.build();
+    assert_eq!(source.len(), foreign.len());
+    let n = node(&foreign, "/elsewhere/notes.txt");
+    let root = foreign.trees()[0];
+    assert_eq!(c.primary(&foreign, n).unwrap_err(), ComputeError::Mismatch);
+    assert_eq!(
+        c.effective(&foreign, n).unwrap_err(),
+        ComputeError::Mismatch
+    );
+    assert_eq!(c.tag(&foreign, n).unwrap_err(), ComputeError::Mismatch);
+    assert_eq!(
+        c.child_tags(&foreign, root, |_, _| panic!("foreign child visited")),
+        Err(ComputeError::Mismatch)
+    );
+    let source = source.with_timing(std::time::SystemTime::UNIX_EPOCH, std::time::Duration::ZERO);
+    assert_eq!(
+        c.primary(&source, n).unwrap().unwrap().rule().id,
+        "codex.auth"
+    );
+    assert!(c.tag(&source, n).unwrap().is_some());
+    assert!(c.effective(&source, n).unwrap().primary.is_some());
+    let mut children = Vec::new();
+    c.child_tags(&source, source.trees()[0], |id, tag| {
+        children.push((id, tag))
+    })
+    .unwrap();
+    assert_eq!(children, vec![(n, c.tag(&source, n).unwrap())]);
+}
+
+#[test]
+fn review_claude_global_config_needs_the_resolved_override() {
+    let mut fx = Fx::new(HOME);
+    fx.file(b".claude.json", 1)
+        .file(b".claude/.claude.json", 1)
+        .file(b"moved/.claude.json", 1)
+        .dir(b"wrong/.claude.json");
+    let res = fx.build();
+    for override_dir in [
+        None,
+        Some("/Users/u/.claude"),
+        Some("/Users/u/moved"),
+        Some("/Users/u/wrong"),
+    ] {
+        let home = std::path::Path::new("/Users/u");
+        let targets = crate::targets::resolve(&crate::targets::Env {
+            home: home.into(),
+            getenv: &|k| {
+                override_dir
+                    .filter(|_| k == "CLAUDE_CONFIG_DIR")
+                    .map(str::to_owned)
+            },
+            read_file: &|_| None,
+            probe: None,
+        });
+        let c = classify(
+            &res,
+            &Locations::from_targets(home, &targets),
+            1,
+            &cancel_never,
+        )
+        .unwrap();
+        assert_eq!(
+            primary(&res, &c, "/Users/u/.claude.json").unwrap().0,
+            "claude.global-config"
+        );
+        for dir in ["/Users/u/.claude", "/Users/u/moved", "/Users/u/wrong"] {
+            let p = format!("{dir}/.claude.json");
+            assert_eq!(
+                ids(&res, &c, &p).contains(&"claude.config-dir-global-config"),
+                override_dir == Some(dir) && dir != "/Users/u/wrong"
+            );
+        }
     }
 }

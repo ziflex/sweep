@@ -1067,6 +1067,51 @@ fn nested_file_root_renamed_during_scan_not_double_counted() {
     assert_eq!(r.totals().unique, 100_000, "{}", dump(&r));
 }
 
+/// Resolution sees the nested directory, then its name disappears before
+/// the covering listing. Its separate unreadable tree still limits the unit.
+#[test]
+fn vanished_nested_directory_limits_policy_for_its_complete_covering_listing() {
+    use sweep::classify::{Locations, classify};
+    use sweep::policy::{Assessor, Capability, Reason, Registry, ToolContext};
+
+    for workers in [1, 4] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/Cargo.toml", 1, 1)
+            .file("/r/target/CACHEDIR.TAG", 1, 1)
+            .mkdir_all("/r/target/nested");
+        let mut gate = fs.gate("/r/target");
+        let provider = Arc::clone(&fs);
+        let scan = std::thread::spawn(move || {
+            Engine::new(provider, workers)
+                .scan(
+                    &opts(&["/r", "/r/target/nested"]),
+                    &CancelToken::new(),
+                    None,
+                )
+                .unwrap()
+        });
+        gate.entered.recv().unwrap();
+        fs.remove("/r/target/nested");
+        gate.release();
+        let res = scan.join().unwrap();
+        let target = find(&res, "/r/target");
+        assert!(res.node(target).stats().complete());
+        assert!(res.node(target).child(b"nested").is_none());
+        assert_eq!(
+            res.node(find(&res, "/r/target/nested")).state(),
+            State::Unreadable
+        );
+        let cls = classify(&res, &Locations::default(), 1, &|| false).unwrap();
+        let reg = Registry::builtin().unwrap();
+        let tools = ToolContext::unknown();
+        let assessment = Assessor::new(&res, &cls, &reg, &tools, &|| false)
+            .unwrap()
+            .assess(target);
+        assert_eq!(assessment.capability, Capability::Unsupported);
+        assert!(assessment.reasons.contains(&Reason::Incomplete));
+    }
+}
+
 #[test]
 fn identity_semantics_are_worker_count_independent() {
     let make = || {

@@ -393,7 +393,10 @@ For one entry:
    a populated directory, an empty directory or a regular file. Skipped
    placeholders defer to the independent scan. Missing metadata or matching
    object identity cannot establish authority across observations; their
-   content may have changed. Restrictive evidence from both views remains.
+   content may have changed. Both roots and their enclosing units include
+   restrictive evidence from both materializations. Each physical subtree contributes once across aliases.
+   The conflict reaches logically nested trees through every attachment. A
+   descendant inherits the conflict without inheriting evidence from its siblings.
    Relationships no consistent scan produces (a
    tree that lies, transitively, inside itself) are reported, never
    resolved: `InconsistentAttachment` (unit unresolved, `unsupported`);
@@ -415,9 +418,10 @@ For one entry:
 7. **The entry itself.** No metadata: at least `unknown`. A placeholder
    the scan did not enter: at least `unknown` (`NotExamined`). An
    incomplete subtree: at least `conditional` plus `complete-observation`
-   and `no-protected-descendants` (`Incomplete`); nested trees never make
-   the covering traversal complete. A mount point, or any entry that is
-   itself a filesystem boundary: at least `conditional` plus
+   and `no-protected-descendants` (`Incomplete`). An incomplete attached tree also
+   adds these requirements to its enclosing units, even when the covering
+   scan recorded no placeholder. A mount point, or any entry that is itself
+   a filesystem boundary: at least `conditional` plus
    `complete-observation` (`MountPoint`). Any of these: `unsupported`. Symbolic
    links (`SymbolicLink`) and shared storage (`SharedAllocations`) are
    reported.

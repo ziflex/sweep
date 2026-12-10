@@ -49,12 +49,11 @@ impl Listing {
         // share what they inherit).
         let mut tags: Vec<Option<Tag>> = Vec::new();
         // A classification of another result is never applied.
-        let cls = cls.filter(|c| c.belongs_to(res));
-        let label_filter = key.filter.needs_labels() && cls.is_some();
-        if let (true, Some(cls)) = (label_filter, cls) {
-            tags.reserve(dir.child_count());
-            cls.child_tags(res, key.dir, |_, t| tags.push(t));
-        }
+        let label_filter = key.filter.needs_labels()
+            && cls.is_some_and(|cls| {
+                tags.reserve(dir.child_count());
+                cls.child_tags(res, key.dir, |_, t| tags.push(t)).is_ok()
+            });
         for (i, c) in dir.children().enumerate() {
             let n = res.node(c);
             let st = n.stats();

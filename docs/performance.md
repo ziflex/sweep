@@ -609,3 +609,40 @@ Common format evidence is qualified once per collection assessment; a single
 ordered walk of the sparse classification index checks direct member labels.
 No per-entry assessor state was added. Observation conflicts add one compact
 state per attachment, and ancestry checks run only for conflicting ones.
+
+### PR 5 observation and scan-identity fixes
+
+On macOS arm64, Criterion ran the existing policy workloads against
+`4848948` and the corrected checkout in base, candidate, candidate, base
+order. Each run used ten samples, a one-second warm-up and two seconds of
+measurement. The Miri workers were suspended during these four runs.
+Each cell gives the two run medians in microseconds, in execution order
+for that revision.
+
+| Operation | `4848948` (µs) | Candidate (µs) |
+|---|---:|---:|
+| 100k entries, 1,000 points | 1,027 / 639 | 995 / 1,060 |
+| 400k entries, 1,000 points | 1,796 / 1,547 | 1,870 / 2,410 |
+| 800k entries, 1,000 points | 3,613 / 2,307 | 3,744 / 2,758 |
+| Interactive, 1,000 points × 10 | 2,573 / 1,779 | 2,672 / 3,065 |
+| Alias roots, prepare | 108 / 79 | 124 / 126 |
+| Alias roots, three points | 3.58 / 3.56 | 3.49 / 6.08 |
+| Multiple attachments, prepare | 284 / 193 | 211 / 209 |
+| Multiple attachments, four points | 23.22 / 14.59 | 21.74 / 14.56 |
+
+The 100k baseline alone varied by a factor of 1.6. The candidate had
+higher medians in both runs for 400k points, interactive browsing and
+alias preparation. Run-to-run variation limits attribution of those
+differences to the code change. The alias and multiple-attachment
+fixtures use skipped placeholders. They exercise ordinary attachment
+handling.
+
+A separate three-tree fixture exercised the conflict itself. An independently
+scanned directory competed with a covering entry, and an excluded placeholder
+inside it led to a third tree with a recognized Cargo target. A release-profile
+driver timed assessor preparation and three point queries (covering root,
+competing root, Cargo target). Each process ran five batches of 20,000 iterations.
+The medians across the eight measured batches per revision, after discarding
+each process's first batch, were 1.36 → 1.53 µs for preparation and
+0.78 → 1.33 µs for all three queries. The target changed from `Native` to
+`Unsupported`. Miri ran concurrently with this separate timing.

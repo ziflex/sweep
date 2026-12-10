@@ -37,6 +37,11 @@ macro_rules! target {
 /// `Place::Under`: a layout below a registered location.
 macro_rules! under {
     ($id:literal, $label:literal, $eco:ident, $kind:ident, $scope:ident, $conf:ident, $anchor:expr, $path:literal, $src:expr) => {
+        under!(
+            $id, $label, $eco, $kind, $scope, $conf, $anchor, $path, $src, None
+        )
+    };
+    ($id:literal, $label:literal, $eco:ident, $kind:ident, $scope:ident, $conf:ident, $anchor:expr, $path:literal, $src:expr, $source:expr) => {
         $crate::classify::model::Rule {
             id: $id,
             label: $label,
@@ -48,6 +53,7 @@ macro_rules! under {
             place: $crate::classify::model::Place::Under {
                 anchor: $anchor,
                 path: $path,
+                required_source: $source,
             },
             entry: $crate::classify::model::Scope::$scope.location_entry(),
             source: $src,
@@ -149,7 +155,8 @@ pub fn by_id(id: &str) -> Option<crate::classify::model::RuleId> {
 /// * 3: Codex names confirmed against the pinned source
 ///   (docs/research/codex-storage.md) are `recognized` (`codex-source`);
 ///   new Codex and Claude Code layouts qualified by Task 4 research.
-pub const RULESET_VERSION: u32 = 3;
+/// * 4: the nested Claude global config requires an environment-resolved home.
+pub const RULESET_VERSION: u32 = 4;
 
 /// Pseudo-location: the user's home directory.
 pub const HOME: &str = "home";

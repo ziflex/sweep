@@ -592,6 +592,65 @@ fn artifacts_report_of(
     .unwrap()
 }
 
+#[test]
+fn artifacts_report_respects_claude_config_override() {
+    use sweep::classify::{GroupBy, Locations, Summary, classify};
+    let fs = MemFs::new();
+    fs.file("/h/.claude.json", 1, 1)
+        .file("/h/.claude/.claude.json", 1, 1)
+        .file("/h/custom/.claude.json", 1, 1)
+        .mkdir_all("/h/wrong/.claude.json");
+    let res = scan_fs(fs, &["/h"]);
+    for override_dir in [
+        None,
+        Some("/h/.claude"),
+        Some("/h/custom"),
+        Some("/h/wrong"),
+    ] {
+        let targets = sweep::targets::resolve(&sweep::targets::Env {
+            home: "/h".into(),
+            getenv: &|k| {
+                override_dir
+                    .filter(|_| k == "CLAUDE_CONFIG_DIR")
+                    .map(str::to_owned)
+            },
+            read_file: &|_| None,
+            probe: None,
+        });
+        let locs = Locations::from_targets(std::path::Path::new("/h"), &targets);
+        let cls = classify(&res, &locs, 1, &|| false).unwrap();
+        let sum = Summary::compute(&res, &cls, &|| false).unwrap();
+        let opts = report::ArtifactOptions {
+            top: 0,
+            min_size: 0,
+            sort: SortKey::Allocated,
+            group_by: GroupBy::Ecosystem,
+            selector: Default::default(),
+            unclassified: false,
+        };
+        let out = report::build_artifacts(&res, &cls, &sum, &opts, &meta(), 0).unwrap();
+        assert!(
+            out.artifacts
+                .iter()
+                .any(|r| r.rule == "claude.global-config" && r.path == "/h/.claude.json")
+        );
+        let nested: Vec<_> = out
+            .artifacts
+            .iter()
+            .filter(|r| r.rule == "claude.config-dir-global-config")
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(
+            nested,
+            override_dir
+                .filter(|p| *p != "/h/wrong")
+                .map(|p| format!("{p}/.claude.json"))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 /// The report refuses a classification or summary of another scan result,
 /// even one of the same filesystem with the same number of entries.
 #[test]

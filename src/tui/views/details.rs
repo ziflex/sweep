@@ -34,7 +34,10 @@ fn classification_fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
         AnalysisState::Failed(e) => return vec![("Label", format!("unavailable: {e}"))],
     };
     let res = &d.result;
-    let eff = an.classification.effective(res, id);
+    let eff = match an.classification.effective(res, id) {
+        Ok(eff) => eff,
+        Err(e) => return vec![("Label", format!("unavailable: {e}"))],
+    };
     let Some(p) = eff.primary else {
         return vec![("Label", "none: no rule describes this entry".into())];
     };

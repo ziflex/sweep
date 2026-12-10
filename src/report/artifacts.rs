@@ -283,7 +283,8 @@ pub fn build_artifacts(
     m: &Meta,
     elapsed_ms: u64,
 ) -> Result<ArtifactsReport, ComputeError> {
-    if !cls.belongs_to(res) || !sum.belongs_to(res) {
+    let bound = cls.bind(res)?;
+    if !sum.belongs_to(res) {
         return Err(ComputeError::Mismatch);
     }
     let filtered = !o.selector.is_empty();
@@ -339,7 +340,7 @@ pub fn build_artifacts(
             .map(|r| {
                 let rule = r.rule.rule();
                 let path = path_of(r.node);
-                let eff = cls.effective(res, r.node);
+                let eff = bound.effective(r.node);
                 let also = eff
                     .primary
                     .iter()

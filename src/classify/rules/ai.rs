@@ -269,7 +269,8 @@ pub(super) static RULES: &[Rule] = &[
         Recognized,
         "ai.claude.home",
         ".claude.json",
-        CC
+        CC,
+        Some(crate::targets::Source::Env)
     ),
     under!(
         "claude.auto-memory",

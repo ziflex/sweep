@@ -430,6 +430,7 @@ pub enum Place {
     Under {
         anchor: &'static str,
         path: &'static str,
+        required_source: Option<crate::targets::Source>,
     },
     /// The directory that contains one of `markers` is itself a project
     /// root of the marker's ecosystem (the first marker in

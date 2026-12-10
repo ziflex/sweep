@@ -395,7 +395,12 @@ fn trees(c: &mut Criterion) {
             .map(NodeId::from_index)
             .collect();
         g.bench_function("effective_lookup_x1000", |b| {
-            b.iter(|| probe.iter().filter_map(|id| cls.tag(&res, *id)).count())
+            b.iter(|| {
+                probe
+                    .iter()
+                    .filter_map(|id| cls.tag(&res, *id).unwrap())
+                    .count()
+            })
         });
         g.bench_function("cancel_before_start", |b| {
             b.iter_batched(
@@ -472,7 +477,8 @@ fn wide_dir(c: &mut Criterion) {
     g.bench_function("child_tags", |b| {
         b.iter(|| {
             let mut k = 0usize;
-            cls.child_tags(&res, dir, |_, t| k += usize::from(t.is_some()));
+            cls.child_tags(&res, dir, |_, t| k += usize::from(t.is_some()))
+                .unwrap();
             k
         })
     });

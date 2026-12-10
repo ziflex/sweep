@@ -116,15 +116,14 @@ fn ctrl(t: &mut Harness, c: char) {
 
 /// Replaces wall-clock figures (scan duration, query time) so screens
 /// compare byte for byte. Durations are Go-style (`12.3ms`, `1.2s`, `450µs`).
-/// A line that fills the screen `width` is clipped by the terminal after a
-/// duration-dependent number of characters: such a line is cut as if the
+/// A line can lose its final space when the harness trims a rendered row.
+/// Give its suffix the same column budget on every run, as if the
 /// duration had been `MAX_DURATION` characters wide, so the comparison does
 /// not depend on how long the scan took.
 fn normalize(screen: &str, width: Option<usize>) -> String {
     const MAX_DURATION: usize = 10;
     let mut out = String::with_capacity(screen.len());
     for line in screen.lines() {
-        let full = width.is_some_and(|w| line.chars().count() >= w);
         let mut l = String::with_capacity(line.len());
         // (chars of `l` after the first placeholder, original start column)
         let mut first_duration: Option<(usize, usize)> = None;
@@ -154,7 +153,7 @@ fn normalize(screen: &str, width: Option<usize>) -> String {
             }
             col += word.chars().count();
         }
-        if let (true, Some(w), Some((at, start))) = (full, width, first_duration) {
+        if let (Some(w), Some((at, start))) = (width, first_duration) {
             let keep = w.saturating_sub(start + MAX_DURATION);
             l = l.chars().take(at + keep).collect();
         }
@@ -180,6 +179,19 @@ fn golden_normalization_does_not_depend_on_the_duration() {
     let short = normalize(&line("3ms"), Some(40));
     assert_eq!(normalize(&line("123.456ms"), Some(40)), short);
     assert_eq!(normalize(&line("1.2s"), Some(40)), short);
+    // A clipped row ending in a space is one column shorter once rendered.
+    let clipped = |d: &str| {
+        format!(" Scanned 11 entries in {d} · INCOMPLETE: 1 requested location is missing")
+            .chars()
+            .take(40)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    };
+    assert_eq!(
+        normalize(&clipped("0s"), Some(40)),
+        normalize(&clipped("10ms"), Some(40))
+    );
     // Lines narrower than the screen keep their text.
     assert_eq!(normalize("took 3ms · done", Some(40)), "took <t> · done\n");
 }
@@ -1715,7 +1727,7 @@ fn labels_and_details_show_their_evidence() {
     let an = t.app().analysis().unwrap().clone();
     let target = node(&t, "/r/app/target");
     let r = res(&t);
-    let tag = an.classification.tag(&r, target).expect("a label");
+    let tag = an.classification.tag(&r, target).unwrap().expect("a label");
     assert_eq!(tag.rule().ecosystem, Ecosystem::Rust);
     assert_ne!(tag.confidence, Confidence::Ambiguous);
     let f = sweep::tui::views::details::fields(t.app(), target);
@@ -1724,12 +1736,12 @@ fn labels_and_details_show_their_evidence() {
     // The lone `target` has no project marker: it is not labelled Rust as
     // recognized; whatever it gets is weaker, never silently "Recognized".
     let lone = node(&t, "/r/lone/target");
-    if let Some(tag) = an.classification.tag(&r, lone) {
+    if let Some(tag) = an.classification.tag(&r, lone).unwrap() {
         assert_ne!(tag.confidence, Confidence::Recognized);
     }
     // Plain data stays unlabelled and says so.
     let notes = node(&t, "/r/notes/readme.txt");
-    assert!(an.classification.tag(&r, notes).is_none());
+    assert!(an.classification.tag(&r, notes).unwrap().is_none());
     let f = sweep::tui::views::details::fields(t.app(), notes);
     let label = f.iter().find(|(k, _)| *k == "Label").expect("label field");
     assert!(label.1.starts_with("none"), "{f:?}");
@@ -1876,6 +1888,7 @@ fn a_rescan_invalidates_the_classification_and_stale_results_are_ignored() {
     assert!(
         new.classification
             .tag(&r, node(&t, "/r/app/target"))
+            .unwrap()
             .is_some()
     );
     assert!(matches!(

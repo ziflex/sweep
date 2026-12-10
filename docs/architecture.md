@@ -264,8 +264,9 @@ and cloning preserve it. Everything derived from a result
 plans) records the identity and is accepted only by `belongs_to(result)`:
 entry counts, root paths and generation numbers are never treated as
 identity (two scans of the same filesystem have equal counts and paths).
-The explorer installs a classification only if it belongs to the result it
-displays; the CLI report and the summary refuse a mismatch
+Point and child-tag lookups return `ComputeError::Mismatch` before reading
+a foreign node or visiting children. The explorer installs a classification
+only if it belongs to the result it displays; the CLI report and the summary refuse a mismatch
 (`ComputeError::Mismatch`). The identity is process-local.
 
 ### Identity-verified reads (`platform::darwin`)

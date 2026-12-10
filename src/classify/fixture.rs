@@ -277,7 +277,7 @@ pub(crate) fn locations() -> Locations {
     let p = |s: &str| format!("/Users/u/{s}").into_bytes();
     Locations {
         home: HOME.to_vec(),
-        targets: vec![
+        targets: [
             ("ai.claude.home", p(".claude")),
             ("ai.codex.home", p(".codex")),
             ("rust.cargo", p(".cargo")),
@@ -288,7 +288,10 @@ pub(crate) fn locations() -> Locations {
                 "apple.xcode.derived-data",
                 p("Library/Developer/Xcode/DerivedData"),
             ),
-        ],
+        ]
+        .into_iter()
+        .map(|(id, path)| (id, path, crate::targets::Source::Default))
+        .collect(),
     }
 }
 
@@ -307,11 +310,12 @@ pub(crate) fn primary(
     path: &str,
 ) -> Option<(&'static str, Confidence, bool)> {
     c.primary(res, node(res, path))
+        .unwrap()
         .map(|e| (e.rule().id, e.confidence, e.is_direct()))
 }
 
 pub(crate) fn ids(res: &ScanResult, c: &Classification, path: &str) -> Vec<&'static str> {
-    let e = c.effective(res, node(res, path));
+    let e = c.effective(res, node(res, path)).unwrap();
     e.primary
         .iter()
         .chain(e.also.iter())

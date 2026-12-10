@@ -201,7 +201,9 @@ symbolic link) gets no label from that rule; it keeps what it inherits from
 its ancestors, and the rejection is counted in `BuildStats::rejected`.
 
 Typed evidence changes what existing rules match, so it is **ruleset
-version 2**.
+version 2**. Ruleset version 4 additionally requires target discovery to report
+`Source::Env` for the nested Claude global configuration file, even when
+the explicit override resolves to the default directory.
 
 Classification confidence and measurement completeness are separate: a
 `target` directory that could not be read, beside a `Cargo.toml` file, is

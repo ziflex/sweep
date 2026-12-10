@@ -14,8 +14,9 @@ use crate::classify::{Classification, Locations, classify, find_node, rules};
 /// The fixture locations with target `id` moved to `at`.
 fn moved(id: &'static str, at: &[u8]) -> Locations {
     let mut l = locations();
-    l.targets.retain(|(t, _)| *t != id);
-    l.targets.push((id, at.to_vec()));
+    l.targets.retain(|(t, _, _)| *t != id);
+    l.targets
+        .push((id, at.to_vec(), crate::targets::Source::Env));
     l
 }
 
@@ -366,7 +367,7 @@ fn p7_contextual_labels_never_qualify_the_enclosing_artifact() {
         let res = fx.build();
         let p = std::str::from_utf8(root).unwrap();
         let c = run(&res);
-        let e = c.primary(&res, node(&res, p)).unwrap();
+        let e = c.primary(&res, node(&res, p)).unwrap().unwrap();
         assert_ne!(e.provenance, Provenance::Observed, "{p}");
         let reg = builtin();
         let a = assess_in(&res, &c, &reg, p);
@@ -710,7 +711,11 @@ fn p9_unverified_layouts_stay_conditional_or_restrictive() {
         .file(b".codex/prompts/p.md", 1);
     let res = fx.build();
     let mut locs = locations();
-    locs.targets.push(("ai.claude.app-support", home.to_vec()));
+    locs.targets.push((
+        "ai.claude.app-support",
+        home.to_vec(),
+        crate::targets::Source::Default,
+    ));
     let c = classify(&res, &locs, 1, &cancel_never).unwrap();
     let reg = builtin();
     let a = assess_in(
@@ -1214,7 +1219,7 @@ fn protected_content_always_dominates_every_ancestor() {
     let protected: Vec<NodeId> = (0..res.len())
         .map(NodeId::from_index)
         .filter(|&n| {
-            let e = c.effective(&res, n);
+            let e = c.effective(&res, n).unwrap();
             e.primary.iter().chain(e.also.iter()).any(|x| {
                 x.is_direct()
                     && reg
@@ -2464,7 +2469,9 @@ fn a13_coverage_is_hardened() {
         .file(b"repo/.claude/worktrees/w/mix/pom.xml", 1);
     let res = fx.build();
     let c = run(&res);
-    let mix = c.effective(&res, node(&res, "/Users/u/repo/.claude/worktrees/w/mix"));
+    let mix = c
+        .effective(&res, node(&res, "/Users/u/repo/.claude/worktrees/w/mix"))
+        .unwrap();
     if mix
         .primary
         .iter()
@@ -2494,7 +2501,7 @@ fn a13_coverage_is_hardened() {
 /// is also spelled through each recorded alias of a tree root (repeatedly,
 /// so aliases compose), the way the scanner established them.
 fn reference_protected(res: &ScanResult, c: &Classification, reg: &Registry) -> Vec<Vec<u8>> {
-    let aliases: Vec<(Vec<u8>, Vec<u8>)> = res
+    let mut aliases: Vec<(Vec<u8>, Vec<u8>)> = res
         .roots()
         .iter()
         .filter_map(|r| {
@@ -2506,10 +2513,17 @@ fn reference_protected(res: &ScanResult, c: &Classification, reg: &Registry) -> 
             Some((res.node(t).name_bytes().to_vec(), s))
         })
         .collect();
+    // A scanner-established alias can express a protected observation from
+    // either physical tree at the other spelling.
+    let reverse: Vec<_> = aliases
+        .iter()
+        .map(|(a, b)| (b.clone(), a.clone()))
+        .collect();
+    aliases.extend(reverse);
     let mut out: Vec<Vec<u8>> = (0..res.len())
         .map(NodeId::from_index)
         .filter(|&n| {
-            let e = c.effective(res, n);
+            let e = c.effective(res, n).unwrap();
             e.primary.iter().chain(e.also.iter()).any(|x| {
                 x.is_direct()
                     && reg
@@ -3383,4 +3397,112 @@ fn b17_a_nested_tree_attached_across_a_boundary_is_one() {
         !has(&a, |r| matches!(r, Reason::FilesystemBoundary { .. })),
         "{a:?}"
     );
+}
+
+#[test]
+fn review_incomplete_attached_tree_limits_enclosing_unit() {
+    for state in [State::Scanned, State::Unreadable, State::Excluded] {
+        let mut home = Fx::new(HOME);
+        rust_target(&mut home, "p", true);
+        let mut inner = Fx::new(b"/Users/u/p/target/nested");
+        inner.state(b"", state);
+        let res = build_trees(&mut [&mut home, &mut inner], Vec::new());
+        let a = assess(&res, "/Users/u/p/target");
+        check_invariants(&a);
+        if state == State::Scanned {
+            assert_eq!(a.capability, Capability::Native);
+        } else {
+            assert_eq!(a.capability, Capability::Unsupported);
+            assert_eq!(a.disposition, Conditional);
+            assert!(a.reasons.contains(&Reason::Incomplete));
+            assert!(a.preconditions.contains(P::ObservationComplete));
+            assert!(a.preconditions.contains(P::NoProtectedDescendants));
+        }
+    }
+}
+
+#[test]
+fn review_conflict_reaches_tree_attached_inside_either_view() {
+    for inner_alias in ["/middle/nested", "/home/view/nested"] {
+        let mut home = Fx::new(b"/home");
+        home.dir(b"view/nested")
+            .state(b"view/nested", State::Excluded);
+        rust_target(&mut home, "sibling", true);
+        let mut middle = Fx::new(b"/middle");
+        middle.dir(b"nested").state(b"nested", State::Excluded);
+        let mut inner = Fx::new(b"/inner");
+        rust_target(&mut inner, "p", true);
+        let res = build_with_roots(
+            &mut [&mut home, &mut middle, &mut inner],
+            &[
+                ("/home/view", DUPLICATE, "/middle"),
+                (inner_alias, DUPLICATE, "/inner"),
+            ],
+        );
+        let a = assess(&res, "/inner/p/target");
+        assert!(
+            has(&a, |r| matches!(r, Reason::DuplicateObservation { .. })),
+            "{a:?}"
+        );
+        assert_eq!(a.capability, Capability::Unsupported);
+        assert!(!a.unit.is_resolved());
+        assert_eq!(
+            assess(&res, "/home/sibling/target").capability,
+            Capability::Native
+        );
+    }
+}
+
+#[test]
+fn review_competing_roots_share_protected_evidence() {
+    for covering_has_credentials in [true, false] {
+        for reverse in [true, false] {
+            let mut home = Fx::new(b"/home");
+            home.dir(b"view");
+            let mut independent = Fx::new(b"/other");
+            let (owner, path) = if covering_has_credentials {
+                (&mut home, b"view/.codex/auth.json".as_slice())
+            } else {
+                (&mut independent, b".codex/auth.json".as_slice())
+            };
+            owner.file(path, 1);
+            let mut trees = [&mut home, &mut independent];
+            if reverse {
+                trees.reverse();
+            }
+            let res = build_with_roots(
+                &mut trees,
+                &[
+                    ("/home/view", DUPLICATE, "/other"),
+                    ("/home/view", DUPLICATE, "/other"),
+                ],
+            );
+            let locs = moved("ai.codex.home", b"/home/view/.codex");
+            let c = classify(&res, &locs, 1, &cancel_never).unwrap();
+            let reg = builtin();
+            let tools = ToolContext::unknown();
+            let ax = assessor(&res, &c, &reg, &tools);
+            let home = node(&res, "/home");
+            let rep = res.node(home).child(b"view").unwrap();
+            let protected = reference_protected(&res, &c, &reg);
+            for i in 0..res.len() {
+                let id = NodeId::from_index(i);
+                let path = crate::storage::locate::path_of(&res, id);
+                let expected = protected
+                    .iter()
+                    .any(|p| crate::storage::locate::below(&path, p).is_some());
+                assert_eq!(ax.assess(id).disposition == Protected, expected, "{path:?}");
+            }
+            let cred = ax.assess(node(&res, "/home/view/.codex/auth.json"));
+            for id in [home, rep, node(&res, "/other")] {
+                let a = ax.assess(id);
+                check_invariants(&a);
+                assert_eq!(a.disposition, Protected, "{a:?}");
+                assert!(a.impacts.includes(cred.impacts));
+                assert!(a.preconditions.includes(cred.preconditions));
+                assert!(a.effects.includes(cred.effects));
+                assert_eq!(descendants(&a), Some(2), "{a:?}");
+            }
+        }
+    }
 }

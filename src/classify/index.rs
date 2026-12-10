@@ -15,6 +15,24 @@
 use super::model::{Basis, Confidence, Layer, Provenance, Rule, RuleId, Scope};
 use crate::storage::{NodeId, ScanIdentity, ScanResult};
 
+use super::ComputeError;
+
+/// A checked pairing for consumers making many lookups on one result.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoundClassification<'a> {
+    pub(crate) index: &'a Classification,
+    res: &'a ScanResult,
+}
+
+impl BoundClassification<'_> {
+    pub(crate) fn effective(self, node: NodeId) -> Effective {
+        let mut cands = Vec::new();
+        self.index
+            .collect(self.res, Some(node), 0, [true, true], &mut cands);
+        Effective::from_candidates(cands)
+    }
+}
+
 const NO_RULE: u16 = u16::MAX;
 pub(crate) const NO_ALT: u32 = u32::MAX;
 
@@ -281,6 +299,17 @@ impl Classification {
         self.scan == *res.identity()
     }
 
+    pub(crate) fn bind<'a>(
+        &'a self,
+        res: &'a ScanResult,
+    ) -> Result<BoundClassification<'a>, ComputeError> {
+        if self.belongs_to(res) {
+            Ok(BoundClassification { index: self, res })
+        } else {
+            Err(ComputeError::Mismatch)
+        }
+    }
+
     /// Entries with a direct label.
     pub fn direct_len(&self) -> usize {
         self.direct.len()
@@ -392,15 +421,13 @@ impl Classification {
 
     /// Labels of `node`, direct or inherited from the nearest ancestors,
     /// and the complementary ones. Reads only the index and the tree.
-    pub fn effective(&self, res: &ScanResult, node: NodeId) -> Effective {
-        let mut cands = Vec::new();
-        self.collect(res, Some(node), 0, [true, true], &mut cands);
-        Effective::from_candidates(cands)
+    pub fn effective(&self, res: &ScanResult, node: NodeId) -> Result<Effective, ComputeError> {
+        Ok(self.bind(res)?.effective(node))
     }
 
     /// The compact form of [`Classification::effective`] for list rows.
-    pub fn tag(&self, res: &ScanResult, node: NodeId) -> Option<Tag> {
-        Tag::of(&self.effective(res, node))
+    pub fn tag(&self, res: &ScanResult, node: NodeId) -> Result<Option<Tag>, ComputeError> {
+        Ok(Tag::of(&self.effective(res, node)?))
     }
 
     /// Tags of every child of `dir` in id order. Children without a direct
@@ -411,11 +438,12 @@ impl Classification {
         res: &ScanResult,
         dir: NodeId,
         mut f: impl FnMut(NodeId, Option<Tag>),
-    ) {
+    ) -> Result<(), ComputeError> {
+        self.bind(res)?;
         let node = res.node(dir);
         let (Some(first), Some(last)) = (node.children().next(), node.children().next_back())
         else {
-            return;
+            return Ok(());
         };
         let mut base = Vec::new();
         self.collect(res, Some(dir), 1, [true, true], &mut base);
@@ -435,11 +463,16 @@ impl Classification {
                 f(c, inherited);
             }
         }
+        Ok(())
     }
 
     /// The primary label of `node`, if any.
-    pub fn primary(&self, res: &ScanResult, node: NodeId) -> Option<Evidence> {
-        self.effective(res, node).primary
+    pub fn primary(
+        &self,
+        res: &ScanResult,
+        node: NodeId,
+    ) -> Result<Option<Evidence>, ComputeError> {
+        Ok(self.effective(res, node)?.primary)
     }
 }
 
