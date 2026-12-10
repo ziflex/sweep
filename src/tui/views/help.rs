@@ -22,8 +22,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("[ ]", "previous / next requested location"),
     (
-        "Tab Shift+Tab 1-6",
-        "views: overview, explorer, largest files, selection, search, artifacts",
+        "Tab Shift+Tab 1-7",
+        "views: overview, explorer, largest files, selection, search, artifacts, review",
     ),
     ("m", "measure: allocated → logical → unique"),
     (
@@ -67,7 +67,31 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "Ctrl+C",
-        "stop a running scan (browse the partial result); again, or when idle: quit",
+        "stop a scan (initial: partial result; rescan: keep original); again, or idle: quit",
+    ),
+    (
+        "7 / p",
+        "cleanup review / review the highlighted artifact (also in details); never selects it",
+    ),
+    (
+        "v / D / V",
+        "review: category / full-plan diagnostics / complete selected-unit summary",
+    ),
+    (
+        "A / U",
+        "review: atomically add all matching potential units (including offscreen) / clear review selection",
+    ),
+    (
+        "x / p",
+        "review: cancel background preparation / retry; Esc returns to exploration",
+    ),
+    (
+        "o / [ ]",
+        "review: original observation location / switch observations in focused details",
+    ),
+    (
+        "f / c",
+        "review: minimum measured size / clear path, size and diagnostic filters; / filters paths",
     ),
     ("q", "quit (closes a dialog first)"),
     ("Esc", "close a dialog or leave an input"),

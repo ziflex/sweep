@@ -22,6 +22,7 @@ pub mod listing;
 pub mod locate;
 pub mod query;
 pub mod reconcile;
+pub mod review;
 pub mod state;
 pub mod terminal;
 pub mod text;
@@ -505,13 +506,14 @@ impl Harness {
     pub fn settle(&mut self) -> bool {
         self.pump_until(Duration::from_secs(20), |a| {
             a.phase == app::Phase::Browsing
-                && a.data
-                    .as_ref()
-                    .is_some_and(|d| d.generation == a.generation && d.volumes.is_some())
+                && a.data.as_ref().is_some_and(|d| d.volumes.is_some())
                 && !a.data.as_ref().is_some_and(|d| d.analysis.pending())
                 && a.files.list.pending.is_none()
                 && a.search.list.pending.is_none()
                 && a.selection.pending.is_none()
+                && !matches!(a.review.preparation, review::Preparation::Preparing(_))
+                && a.review.rows_pending.is_none()
+                && a.review.accounting_pending.is_none()
         })
     }
 

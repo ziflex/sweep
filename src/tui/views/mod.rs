@@ -11,6 +11,7 @@ mod help;
 mod lists;
 mod overview;
 mod progress;
+pub mod review;
 
 use super::app::{App, Confirm, InputKind, Mode, Phase, View};
 use super::text;
@@ -87,7 +88,7 @@ pub fn list_rows(app: &App) -> usize {
     let body = h.saturating_sub(4);
     let extra = match app.view {
         View::Overview => overview::HEADER_LINES + 1,
-        View::Explorer | View::Files | View::Search | View::Artifacts => 1,
+        View::Explorer | View::Files | View::Search | View::Artifacts | View::Review => 1,
         View::Selection => lists::SELECTION_HEADER_LINES + 1,
     };
     body.saturating_sub(extra).max(1)
@@ -98,8 +99,13 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
     let area = f.area();
     let t = Theme::new(app.color);
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let prefix = if app.view == View::Review {
+            "READ-ONLY REVIEW · "
+        } else {
+            ""
+        };
         let msg = format!(
-            "Terminal too small ({}×{}); need at least {MIN_WIDTH}×{MIN_HEIGHT}. q quits.",
+            "{prefix}Terminal too small ({}×{}); need at least {MIN_WIDTH}×{MIN_HEIGHT}. q quits.",
             area.width, area.height
         );
         f.render_widget(
@@ -118,6 +124,8 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
     f.render_widget(Paragraph::new(header_line(app, t, w as usize)), header);
     if app.data.is_none() {
         progress::render(f, app, t, context, body);
+    } else if app.view == View::Review {
+        review::render(f, app, t, context, body);
     } else {
         let (main, panel) = if app.details && app.details_as_panel() && app.highlighted().is_some()
         {
@@ -136,6 +144,7 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             View::Search => lists::render_search(f, app, t, context, main),
             View::Selection => lists::render_selection(f, app, t, context, main),
             View::Artifacts => artifacts::render(f, app, t, context, main),
+            View::Review => {}
         }
         if let (Some(p), Some(id)) = (panel, app.highlighted()) {
             details::render_panel(f, app, t, p, id);
@@ -168,20 +177,30 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
 }
 
 fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
-    let mut spans = vec![Span::styled(" sweep ", t.cursor())];
+    let brand = if app.view == View::Review {
+        " sweep READ-ONLY "
+    } else {
+        " sweep "
+    };
+    let mut spans = vec![Span::styled(brand, t.cursor())];
     let right = format!(
         " {} · sort {} ",
-        app.measure.label(),
+        if app.view == View::Review {
+            app.review.spec.measure.label()
+        } else {
+            app.measure.label()
+        },
         match app.view {
             View::Files => app.files.sort.label(),
             View::Search => app.search.sort.label(),
             View::Selection => "path ↑".into(),
             View::Overview => "size ↓".into(),
             View::Artifacts => "size ↓".into(),
+            View::Review => app.review.spec.sort.label().into(),
             View::Explorer => app.sort.label(),
         }
     );
-    let room = w.saturating_sub(7 + text::width(&right));
+    let room = w.saturating_sub(text::width(brand) + text::width(&right));
     let full: usize = View::ALL.iter().map(|v| text::width(v.title()) + 4).sum();
     let mut used = 0;
     for (i, v) in View::ALL.iter().enumerate() {
@@ -218,6 +237,13 @@ pub fn completeness(app: &App) -> Option<(&'static str, bool)> {
 }
 
 fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
+    if app.view == View::Review {
+        let message = app
+            .message
+            .as_ref()
+            .map_or_else(|| review::status(app), Clone::clone);
+        return Line::from(Span::styled(text::fit(&message, w).into_owned(), t.mark()));
+    }
     if let Some(m) = &app.message {
         return Line::from(Span::styled(
             text::fit(&format!(" {m}"), w).into_owned(),
@@ -325,6 +351,7 @@ fn hints_text(app: &App) -> String {
                 };
             }
             match app.view {
+                View::Review => review::hints(app),
                 View::Overview => {
                     " ↑↓ move · Enter open · Tab views · m measure · i/I details · F search · r rescan · ? help · q quit"
                 }
@@ -484,7 +511,7 @@ fn confirm(f: &mut Frame<'_>, t: Theme, area: Rect, c: &Confirm) {
     let msg = match c {
         Confirm::ClearSelection => "Clear the whole selection? (nothing on disk changes)",
         Confirm::Rescan(_) => {
-            "Rescan? Selected entries are carried over by path; ones that no longer exist are dropped."
+            "Rescan? Storage selections follow the same object at the same path. A new scan clears cleanup review selections. Cancellation keeps the original scan."
         }
     };
     let r = centered(area, 60, 6);

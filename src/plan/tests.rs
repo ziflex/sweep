@@ -751,3 +751,73 @@ fn sparse_enumeration_agrees_with_assessing_every_entry_of_a_single_tree() {
     assert_eq!(actual.len(), 2);
     assert!(plan.assessments_performed() < scan.len());
 }
+
+#[test]
+fn shared_plan_retains_one_arena_and_handles_do_not_retain_it() {
+    let mut fx = Fx::new(HOME);
+    cargo(&mut fx, "p");
+    let scan = Arc::new(fx.build());
+    let cls = run(&scan);
+    let weak = Arc::downgrade(&scan);
+    let plan = Plan::build_shared(scan.clone(), &cls, &|| false).unwrap();
+    assert!(std::ptr::eq(plan.scan(), scan.as_ref()));
+    assert_eq!(Arc::strong_count(&scan), 2);
+    let handle = plan.candidates()[0].id().clone();
+    let identity = plan.identity();
+    let selection = plan.selection();
+    drop(scan);
+    assert!(weak.upgrade().is_some());
+    drop(plan);
+    assert!(weak.upgrade().is_none());
+    drop((handle, identity, selection));
+}
+#[test]
+fn atomic_extension_checks_all_handles_before_adding() {
+    let mut fx = Fx::new(HOME);
+    cargo(&mut fx, "a");
+    cargo(&mut fx, "b");
+    let scan = fx.build();
+    let p = build(&scan);
+    let other = build(&scan);
+    let mut s = p.selection();
+    s.select(&p, p.candidates()[0].id()).unwrap();
+    let before = s.clone();
+    assert!(matches!(
+        s.extend(&p, [p.candidates()[1].id(), other.candidates()[0].id()]),
+        Err(Error::ForeignSelection)
+    ));
+    assert_eq!(s, before);
+    s.extend(&p, p.candidates().iter().map(Candidate::id))
+        .unwrap();
+    assert_eq!(s.ids(&p).unwrap().count(), s.len());
+    assert_eq!(s.len(), 2);
+}
+#[test]
+fn consolidated_unsupported_reason_does_not_claim_native_observations() {
+    let mut a = Fx::new(b"/a");
+    let mut b = Fx::new(b"/b");
+    for f in [&mut a, &mut b] {
+        cargo(f, "p");
+        f.at(b"p/target").ino = Some(70);
+    }
+    let scan = build_trees(&mut [&mut a, &mut b], Vec::new());
+    let p = build(&scan);
+    let c = &p.candidates()[0];
+    assert_eq!(c.assessment().capability, Capability::Unsupported);
+    assert!(
+        c.observations()
+            .all(|o| o.assessment.capability == Capability::Native)
+    );
+    assert!(
+        c.diagnostic_reasons(&|| false)
+            .unwrap()
+            .contains(&(DiagnosticReason::UnsupportedCapability, 0))
+    );
+    assert!(
+        p.diagnostic_summaries()
+            .iter()
+            .any(|d| d.reason == DiagnosticReason::UnsupportedCapability
+                && d.candidate_count == 1
+                && d.observation_count == 0)
+    );
+}

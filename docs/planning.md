@@ -129,3 +129,25 @@ without interruption are reported with scope and size limits.
 
 Sweep owns every future cleanup operation. The planner provides no
 execution surface, and its JSON cannot restore a plan or a selection.
+
+## Interactive consumer
+
+The explorer's seventh view uses the same plan, candidate handles and selection
+accounting. `Plan::build_shared` accepts an `Arc<ScanResult>` for background and
+interactive ownership; the borrowed CLI builder remains available. Both bind the
+classification to the scan and create a fresh plan identity. `Selection::extend`
+validates the entire input before adding handles, preserving existing selections
+on error. Checked iteration exposes selected handles without a path-based model.
+
+Review is prepared only on demand and reused until a new scan is installed.
+Filters affect rows only, never the selection or diagnostic totals. Every
+aggregate comes from `Selection::totals`; individual release estimates are not
+summed. A changed selection shows calculating until the matching revision arrives.
+A consolidated unsupported capability is counted once at candidate level even
+when every individual view is native; those native views contribute zero to that
+reason's observation count. JSON shape and schema version are unchanged.
+
+A completed replacement scan clears review. A cancelled or failed rescan keeps
+the authoritative original scan and its valid review. Review never restores
+cleanup selection by path or object identity and never evaluates live checks.
+See [the interactive workflow and keymap](tui.md#interactive-cleanup-review-task-6).

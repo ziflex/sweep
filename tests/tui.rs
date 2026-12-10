@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sweep::platform::{FsError, SysOp, Volume};
 use sweep::scanner::{self, Engine, Exclude};
-use sweep::storage::{NodeId, RootStatus, ScanResult};
+use sweep::storage::{NodeId, ScanResult};
 use sweep::testkit::{MEMFS_TIME_NS, MemFs};
 use sweep::tui::app::{Mode, Phase};
 use sweep::tui::driver::DriverEvent;
@@ -1449,85 +1449,53 @@ fn an_inaccessible_root_is_not_examined() {
 }
 
 #[test]
-fn cancelling_a_rescan_before_a_root_is_resolved_leaves_it_not_examined() {
-    // Two roots; the rescan is cancelled while the second one is being
-    // resolved: the first was resolved but never traversed, the second
-    // never resolved. Nothing under either was examined — not "outside
-    // the scope" and not "missing" (one of them really is gone).
+fn cancelling_a_rescan_before_resolution_retains_the_original_scope_and_selection() {
     let fs = fixture();
-    fs.mkdir_all("/s/sub").file("/s/sub/f", 10, 4096);
+    fs.file("/s/sub/f", 10, 4096);
     let mut t = ready(&fs, &["/r", "/s"], 100, 30);
     for p in ["/r/apps/small.txt", "/s/sub/f", "/s"] {
         let id = node(&t, p);
         t.rt.app.selection.set.insert(id);
     }
+    let original = res(&t);
+    let selected = t.app().selection.set.clone();
     fs.remove("/r/apps/small.txt");
     let mut gate = fs.gate_resolve("/s");
     t.key(KeyCode::Char('r'));
     t.key(KeyCode::Char('y'));
-    gate.entered
-        .recv_timeout(WAIT)
-        .expect("rescan resolving /s");
-    // The resolution stays blocked until the cancelled result is installed:
-    // releasing it earlier would let the scanner finish resolving first.
+    gate.entered.recv_timeout(WAIT).unwrap();
     ctrl(&mut t, 'c');
-    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing
-        && a.result().is_some_and(|r| r.info().interrupted)));
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
     gate.release();
-    let r = res(&t);
-    let statuses: Vec<_> = r
-        .roots()
-        .iter()
-        .map(|x| (x.path.is_some(), x.status))
-        .collect();
+    assert!(Arc::ptr_eq(&res(&t), &original));
+    assert_eq!(t.app().selection.set, selected);
+    assert!(t.app().selection.dropped.is_empty());
     assert_eq!(
-        statuses,
-        [
-            (true, RootStatus::NotScanned),
-            (true, RootStatus::NotScanned)
-        ]
+        t.app().request.scope,
+        Scope::Paths(vec!["/r".into(), "/s".into()])
     );
-    assert!(kept(&t).is_empty(), "{:?}", kept(&t));
-    assert_eq!(
-        dropped(&t),
-        [
-            ("/r/apps/small.txt".to_string(), Reason::NotExamined),
-            ("/s".to_string(), Reason::NotExamined),
-            ("/s/sub/f".to_string(), Reason::NotExamined)
-        ]
-    );
-    assert!(message(&t).contains("3 dropped: not examined by the rescan"));
 }
-
 #[test]
-fn a_root_cancelled_mid_traversal_keeps_what_was_listed() {
-    // Cancelled while /r/cache is being read: /r's own listing is complete
-    // (a removed entry there is missing), /r/cache's is not (unknown).
+fn cancelling_a_rescan_mid_traversal_retains_the_original_result() {
     let fs = fixture();
     let mut t = ready(&fs, &["/r"], 100, 30);
     for p in ["/r/.hidden", "/r/cache/data", "/r/empty"] {
         let id = node(&t, p);
         t.rt.app.selection.set.insert(id);
     }
+    let original = res(&t);
+    let selected = t.app().selection.set.clone();
     fs.remove("/r/.hidden");
     let mut gate = fs.gate("/r/cache");
     t.key(KeyCode::Char('r'));
     t.key(KeyCode::Char('y'));
-    gate.entered
-        .recv_timeout(WAIT)
-        .expect("rescan reading /r/cache");
+    gate.entered.recv_timeout(WAIT).unwrap();
     ctrl(&mut t, 'c');
-    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing
-        && a.result().is_some_and(|r| r.info().interrupted)));
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
     gate.release();
-    assert_eq!(kept(&t), ["/r/empty"]);
-    assert_eq!(
-        dropped(&t),
-        [
-            ("/r/.hidden".to_string(), Reason::Missing),
-            ("/r/cache/data".to_string(), Reason::NotExamined)
-        ]
-    );
+    assert!(Arc::ptr_eq(&res(&t), &original));
+    assert_eq!(t.app().selection.set, selected);
+    assert!(t.app().selection.dropped.is_empty());
 }
 
 #[test]
@@ -2125,4 +2093,505 @@ fn explorer_labels_follow_evidence_not_requested_roots() {
         detail(&t, f, "Provenance")
     );
     assert_eq!(res(&t).totals().allocated, 40_960);
+}
+
+fn review_fixture() -> Arc<MemFs> {
+    let fs = Arc::new(MemFs::new());
+    for p in ["a", "b", "blocked"] {
+        fs.file(&format!("/r/{p}/Cargo.toml"), 1, 0).file(
+            &format!("/r/{p}/target/CACHEDIR.TAG"),
+            0,
+            0,
+        );
+    }
+    fs.file("/r/a/target/independent", 4000, 4096)
+        .file("/r/b/target/independent", 3000, 3072)
+        .file("/r/a/target/shared", 2000, 2048)
+        .link("/r/a/target/shared", "/r/b/target/shared")
+        .mkdir_all("/r/blocked/target/denied");
+    fs.fail_open("/r/blocked/target/denied", libc::EACCES);
+    fs
+}
+fn open_review(t: &mut Harness) {
+    t.key(KeyCode::Char('7'));
+    assert!(t.settle(), "{:?}", t.app().review);
+}
+
+#[test]
+fn t6_01_to_03_review_is_lazy_reused_and_preserves_explorer_state() {
+    use sweep::tui::review::Preparation;
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 120, 30);
+    assert_eq!(t.app().review.preparation, Preparation::NotPrepared);
+    let opened = fs.opened().len();
+    let position = highlighted_path(&t);
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    let ordinary = t.app().selection.set.clone();
+    open_review(&mut t);
+    let id = t.app().review.plan.as_ref().unwrap().0.identity();
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    assert_eq!(t.app().review.selected(), 1);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().view, View::Explorer);
+    assert_eq!(t.app().selection.set, ordinary);
+    assert_ne!(highlighted_path(&t), position); // ordinary Space advanced
+    open_review(&mut t);
+    assert_eq!(t.app().review.plan.as_ref().unwrap().0.identity(), id);
+    assert_eq!(t.app().review.selected(), 1);
+    assert_eq!(
+        fs.opened().len(),
+        opened,
+        "review performs no filesystem reads"
+    );
+}
+#[test]
+fn t6_07_to_15_authoritative_selection_filters_bulk_and_hard_links() {
+    use sweep::tui::review::{Category, Page};
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 120, 30);
+    open_review(&mut t);
+    assert_eq!(
+        t.app().review.plan.as_ref().unwrap().0.counts().potential,
+        2
+    );
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    let one = t.app().review.accounting.as_ref().unwrap().totals;
+    assert_eq!(one.estimate.eligible_observed_bytes, 4096);
+    t.key(KeyCode::Char('/'));
+    t.chars("/b/");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert_eq!(t.app().review.rows.as_ref().unwrap().hidden_selected, 1);
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    let r = &t.app().review;
+    let a = r.accounting.as_ref().unwrap();
+    assert_eq!(
+        a.totals,
+        r.selection
+            .as_ref()
+            .unwrap()
+            .totals(&r.plan.as_ref().unwrap().0, &|| false)
+            .unwrap()
+    );
+    assert_eq!(a.totals.units, 2);
+    assert_eq!(a.totals.estimate.eligible_observed_bytes, 9216);
+    t.key(KeyCode::Char('c'));
+    t.key(KeyCode::Char('v'));
+    assert!(t.settle());
+    assert_eq!(t.app().review.spec.category, Category::Selected);
+    t.key(KeyCode::Char('-'));
+    assert!(t.settle());
+    assert_eq!(t.app().review.selected(), 1);
+    t.key(KeyCode::Char('v'));
+    assert!(t.settle());
+    assert_eq!(t.app().review.spec.category, Category::Blocked);
+    t.key(KeyCode::Char(' '));
+    assert_eq!(t.app().review.selected(), 1);
+    assert!(t.app().message.as_ref().unwrap().contains("only potential"));
+    t.key(KeyCode::Char('V'));
+    assert_eq!(t.app().review.page, Page::Summary);
+    let text = t.app().review.summary_cache.join("\n");
+    assert!(text.contains("no filesystem mutation occurred"));
+    assert!(text.contains("live-identity-revalidated"));
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Char('U'));
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    assert_eq!(t.app().review.selected(), 0);
+}
+#[test]
+fn t6_18_19_rescans_clear_review_only_when_a_new_result_is_installed() {
+    use sweep::tui::review::Preparation;
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 100, 25);
+    open_review(&mut t);
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    let original = res(&t);
+    let plan = t.app().review.plan.as_ref().unwrap().0.identity();
+    let mut gate = fs.gate("/r/a");
+    t.key(KeyCode::Char('r'));
+    gate.entered.recv_timeout(WAIT).unwrap();
+    ctrl(&mut t, 'c');
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    gate.release();
+    assert!(t.settle());
+    assert!(Arc::ptr_eq(&res(&t), &original));
+    assert_eq!(t.app().review.selected(), 2);
+    assert_eq!(t.app().review.plan.as_ref().unwrap().0.identity(), plan);
+    t.key(KeyCode::Char('r'));
+    assert!(t.settle());
+    assert_ne!(res(&t).identity(), original.identity());
+    assert_eq!(t.app().review.preparation, Preparation::Stale);
+    assert!(t.app().review.plan.is_none());
+    assert_eq!(t.app().review.selected(), 0);
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    assert_eq!(t.app().review.preparation, Preparation::Available);
+    assert_ne!(t.app().review.plan.as_ref().unwrap().0.identity(), plan);
+}
+#[test]
+fn t6_23_to_28_diagnostics_summary_and_small_terminal_rendering() {
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 120, 30);
+    open_review(&mut t);
+    let diagnostics = t
+        .app()
+        .review
+        .plan
+        .as_ref()
+        .unwrap()
+        .0
+        .diagnostic_summaries()
+        .to_vec();
+    golden("review-120x30", &t.render());
+    t.key(KeyCode::Char('/'));
+    t.chars("no-matches");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert_eq!(
+        t.app()
+            .review
+            .plan
+            .as_ref()
+            .unwrap()
+            .0
+            .diagnostic_summaries(),
+        diagnostics
+    );
+    t.key(KeyCode::Char('D'));
+    golden("review-diagnostics-120x30", &t.render());
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert!(t.app().review.spec.diagnostic.is_some());
+    t.key(KeyCode::Char('c'));
+    assert!(t.settle());
+    t.key(KeyCode::Enter);
+    t.resize(40, 10);
+    assert!(t.render().contains("READ-ONLY REVIEW"));
+    t.key(KeyCode::Char('G'));
+    assert!(t.app().review.scroll > 0);
+    golden("review-details-40x10", &t.render());
+    t.resize(120, 30);
+    assert!(t.render().contains("Review details"));
+}
+#[test]
+fn t6_05_06_cancel_retry_failure_and_no_duplicate_preparation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sweep::tui::{
+        Runtime,
+        query::{self, QueryKind, QueryWorker},
+        review::Preparation,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let (entered, rx) = crossbeam_channel::bounded(1);
+    let (release, wait) = crossbeam_channel::bounded(0);
+    let worker = QueryWorker::spawn_with(Arc::new(move |q, stop| {
+        if q.spec.kind() == QueryKind::PreparePlan {
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+            }
+            if n == 1 {
+                return Some(query::Output::Failed(query::QueryFailure {
+                    kind: QueryKind::PreparePlan,
+                    message: "injected failure".into(),
+                }));
+            }
+        }
+        query::execute(q, stop)
+    }))
+    .unwrap();
+    let fs = review_fixture();
+    let rt = Runtime::with_queries(
+        Engine::new(fs, 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        worker,
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 100, 24);
+    assert!(t.settle());
+    t.key(KeyCode::Char('7'));
+    rx.recv_timeout(WAIT).unwrap();
+    t.key(KeyCode::Char('7'));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    t.key(KeyCode::Char('x'));
+    assert_eq!(t.app().review.preparation, Preparation::Cancelled);
+    release.send(()).unwrap();
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().view, View::Explorer);
+    t.key(KeyCode::Char('7'));
+    assert!(t.settle());
+    assert!(matches!(t.app().review.preparation, Preparation::Failed(_)));
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    assert_eq!(t.app().review.preparation, Preparation::Available);
+}
+
+#[test]
+fn t6_16_17_20_rapid_changes_reject_obsolete_accounting_and_handles() {
+    use sweep::tui::{
+        Runtime,
+        query::{self, Answer, QueryWorker, Spec},
+    };
+    let (entered, rx) = crossbeam_channel::bounded(1);
+    let (release, wait) = crossbeam_channel::bounded(0);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executed = calls.clone();
+    let worker = QueryWorker::spawn_with(Arc::new(move |q, stop| {
+        if matches!(q.spec, Spec::ReviewAccounting(_)) {
+            executed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let output = query::execute(q, stop);
+        if let Spec::ReviewAccounting(r) = &q.spec
+            && r.revision == 2
+        {
+            entered
+                .send(Answer {
+                    id: q.id,
+                    generation: q.generation,
+                    output: output.clone().unwrap(),
+                })
+                .unwrap();
+            wait.recv().unwrap();
+        }
+        output
+    }))
+    .unwrap();
+    let fs = review_fixture();
+    let rt = Runtime::with_queries(
+        Engine::new(fs.clone(), 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        worker,
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 100, 24);
+    assert!(t.settle());
+    open_review(&mut t);
+    let old_handle = t.app().review.candidate().unwrap().id().clone();
+    t.key(KeyCode::Char(' '));
+    let stale = rx.recv_timeout(WAIT).unwrap();
+    assert!(t.app().review.accounting.is_none());
+    t.key(KeyCode::Char(' '));
+    for _ in 0..100 {
+        t.key(KeyCode::Char(' '));
+        t.key(KeyCode::Char(' '));
+    }
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Char(' '));
+    let newest = t.app().review.accounting_pending.unwrap();
+    t.send(Msg::Answer(stale.clone()));
+    assert!(t.app().review.accounting.is_none());
+    t.send(Msg::Answer(Answer {
+        id: newest,
+        ..stale
+    }));
+    assert!(
+        t.app().review.accounting.is_none(),
+        "revision checked independently of request id"
+    );
+    release.send(()).unwrap();
+    assert!(t.settle());
+    assert_eq!(
+        t.app()
+            .review
+            .accounting
+            .as_ref()
+            .unwrap()
+            .totals
+            .estimate
+            .eligible_observed_bytes,
+        3072
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "initial, cancelled, latest only; pending calculations coalesce"
+    );
+    t.key(KeyCode::Char('r'));
+    assert!(t.settle());
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    let r = &mut t.rt.app.review;
+    let p = r.plan.as_ref().unwrap();
+    assert!(
+        r.selection
+            .as_mut()
+            .unwrap()
+            .select(&p.0, &old_handle)
+            .is_err()
+    );
+}
+#[test]
+fn t6_19_failed_rescan_and_completion_racing_with_cancel_preserve_review() {
+    use sweep::tui::driver::ProgressEvent;
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 100, 24);
+    open_review(&mut t);
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    let original = res(&t);
+    let identity = t.app().review.plan.as_ref().unwrap().0.identity();
+    let mut gate = fs.gate("/r/a");
+    t.key(KeyCode::Char('r'));
+    gate.entered.recv_timeout(WAIT).unwrap();
+    let generation = t.app().generation;
+    t.send(Msg::Progress(ProgressEvent {
+        generation,
+        progress: sweep::scanner::Progress {
+            phase: sweep::scanner::Phase::Finalizing,
+            ..Default::default()
+        },
+    }));
+    ctrl(&mut t, 'c');
+    // Even a fully finalized result arriving after the user's cancellation
+    // intent cannot replace the authoritative snapshot.
+    t.send(Msg::Driver(DriverEvent::Finished {
+        generation,
+        result: original.clone(),
+        labels: Arc::new(Vec::new()),
+        locations: Default::default(),
+    }));
+    // A duplicate late completion of this cancelled generation remains
+    // rejected after the first discarded result was handled.
+    t.send(Msg::Driver(DriverEvent::Finished {
+        generation,
+        result: original.clone(),
+        labels: Arc::new(Vec::new()),
+        locations: Default::default(),
+    }));
+    gate.release();
+    assert_eq!(t.app().review.selected(), 2);
+    assert_eq!(t.app().review.plan.as_ref().unwrap().0.identity(), identity);
+    assert!(Arc::ptr_eq(&res(&t), &original));
+    t.key(KeyCode::Char('r'));
+    let generation = t.app().generation;
+    t.send(Msg::Driver(DriverEvent::Failed {
+        generation,
+        message: "injected rescan failure".into(),
+        interrupted: false,
+    }));
+    assert!(Arc::ptr_eq(&res(&t), &original));
+    assert_eq!(t.app().review.selected(), 2);
+}
+#[test]
+fn t6_09_descendant_and_details_entry_never_select_an_enclosing_unit() {
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r/a/target"], 100, 24);
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    let ordinary = t.app().selection.set.clone();
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.app().mode, Mode::Details);
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    assert_eq!(t.app().view, View::Review);
+    assert_eq!(t.app().review.selected(), 0);
+    assert_eq!(t.app().selection.set, ordinary);
+    assert!(
+        t.app()
+            .review
+            .plan
+            .as_ref()
+            .unwrap()
+            .0
+            .candidates()
+            .iter()
+            .all(|c| c.status() != sweep::plan::Status::Potential)
+    );
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Details);
+}
+#[test]
+fn t6_25_26_28_empty_diagnostic_and_hostile_reviews() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/plain", 0, 0);
+    let mut t = ready(&fs, &["/r"], 40, 10);
+    open_review(&mut t);
+    assert_eq!(t.app().review.len(), 0);
+    assert!(t.render().contains("READ-ONLY"));
+    let fs = review_fixture();
+    fs.mkdir_all_raw(b"/r/\xff\x1b[2J/target");
+    fs.file_raw(b"/r/\xff\x1b[2J/Cargo.toml", 1, 0).file_raw(
+        b"/r/\xff\x1b[2J/target/CACHEDIR.TAG",
+        0,
+        0,
+    );
+    let mut t = ready(&fs, &["/r"], 120, 30);
+    open_review(&mut t);
+    assert!(t.render().contains("\\xff\\x1b[2J"));
+    t.key(KeyCode::Char('I'));
+    let all = t.app().review.detail_cache.join("\n");
+    assert!(all.contains("not-evaluated"));
+    assert!(
+        all.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("not implementation or authorization")
+    );
+    t.resize(40, 10);
+    for line in t.render().lines() {
+        assert!(unicode_width::UnicodeWidthStr::width(line) <= 40);
+    }
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Char('/'));
+    t.send(Msg::Paste("q\nr\x1b[2J".into()));
+    assert!(t.app().exit.is_none());
+    assert_eq!(t.app().generation, 1);
+}
+
+#[test]
+fn t6_29_shutdown_cancels_review_work_and_releases_the_scan() {
+    use sweep::tui::{
+        Runtime,
+        query::{self, QueryKind, QueryWorker},
+    };
+    let (entered, rx) = crossbeam_channel::bounded(1);
+    let (release, wait) = crossbeam_channel::bounded(0);
+    let worker = QueryWorker::spawn_with(Arc::new(move |q, stop| {
+        if q.spec.kind() == QueryKind::PreparePlan {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+            assert!(stop());
+        }
+        query::execute(q, stop)
+    }))
+    .unwrap();
+    let fs = review_fixture();
+    let rt = Runtime::with_queries(
+        Engine::new(fs, 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        worker,
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 100, 24);
+    assert!(t.settle());
+    let weak = Arc::downgrade(t.app().result().unwrap());
+    let queries = t.rt.queries_exited().clone();
+    let driver = t.rt.driver_exited().clone();
+    t.key(KeyCode::Char('7'));
+    rx.recv_timeout(WAIT).unwrap();
+    drop(t);
+    release.send(()).unwrap();
+    assert_eq!(
+        queries.recv_timeout(WAIT),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(
+        driver.recv_timeout(WAIT),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+    assert!(weak.upgrade().is_none());
 }

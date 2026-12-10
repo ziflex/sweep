@@ -150,6 +150,30 @@ pub struct Qualification {
 #[derive(Debug)]
 struct PlanStamp;
 
+/// Identity of one prepared plan; keeping it does not retain the scan.
+#[derive(Debug, Clone)]
+pub struct PlanIdentity(Arc<PlanStamp>);
+impl PartialEq for PlanIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for PlanIdentity {}
+
+#[derive(Debug)]
+enum ScanOwner<'a> {
+    Borrowed(&'a ScanResult),
+    Shared(Arc<ScanResult>),
+}
+impl ScanOwner<'_> {
+    fn get(&self) -> &ScanResult {
+        match self {
+            Self::Borrowed(scan) => scan,
+            Self::Shared(scan) => scan,
+        }
+    }
+}
+
 /// Opaque review handle. Its ordinal can be displayed within one report,
 /// but only the original handle can be used by the selection API.
 #[derive(Debug, Clone)]
@@ -305,7 +329,7 @@ pub struct BuildTimings {
 
 #[derive(Debug)]
 pub struct Plan<'a> {
-    scan: &'a ScanResult,
+    scan: ScanOwner<'a>,
     stamp: Arc<PlanStamp>,
     registry: Registry,
     items: Vec<Candidate>,
@@ -323,6 +347,15 @@ impl<'a> Plan<'a> {
         classification: &Classification,
         stop: &dyn Fn() -> bool,
     ) -> Result<Self, Error> {
+        Self::build_with(ScanOwner::Borrowed(scan), classification, stop)
+    }
+
+    fn build_with(
+        owner: ScanOwner<'a>,
+        classification: &Classification,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        let scan = owner.get();
         if !classification.belongs_to(scan) {
             return Err(Error::ForeignClassification);
         }
@@ -454,7 +487,7 @@ impl<'a> Plan<'a> {
         let all_potential = aggregate(items.iter().filter_map(unit_figures), stop)?;
         let initial_accounting = accounting_start.elapsed();
         Ok(Self {
-            scan,
+            scan: owner,
             stamp,
             registry,
             items,
@@ -471,12 +504,23 @@ impl<'a> Plan<'a> {
         })
     }
 
-    pub fn scan(&self) -> &'a ScanResult {
-        self.scan
+    pub fn scan(&self) -> &ScanResult {
+        self.scan.get()
     }
 
     pub fn scan_identity(&self) -> &ScanIdentity {
-        self.scan.identity()
+        self.scan().identity()
+    }
+
+    pub fn identity(&self) -> PlanIdentity {
+        PlanIdentity(self.stamp.clone())
+    }
+
+    pub fn candidate(&self, id: &CandidateId) -> Result<&Candidate, Error> {
+        if !Arc::ptr_eq(&self.stamp, &id.stamp) {
+            return Err(Error::ForeignSelection);
+        }
+        self.items.get(id.index).ok_or(Error::CannotSelect)
     }
 
     pub fn candidates(&self) -> &[Candidate] {
@@ -562,6 +606,18 @@ impl<'a> Plan<'a> {
     }
 }
 
+impl Plan<'static> {
+    /// Shares the immutable scan arena; all semantic construction is identical
+    /// to the CLI's borrowed builder.
+    pub fn build_shared(
+        scan: Arc<ScanResult>,
+        classification: &Classification,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Self, Error> {
+        Self::build_with(ScanOwner::Shared(scan), classification, stop)
+    }
+}
+
 /// Review interest for exactly one plan. Rebuilding for the same scan creates
 /// a different plan and requires a new selection.
 #[derive(Debug, Clone)]
@@ -570,6 +626,12 @@ pub struct Selection {
     selected: BTreeSet<usize>,
 }
 
+impl PartialEq for Selection {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.stamp, &other.stamp) && self.selected == other.selected
+    }
+}
+impl Eq for Selection {}
 impl Selection {
     fn validate(&self, plan: &Plan<'_>) -> Result<(), Error> {
         if Arc::ptr_eq(&self.stamp, &plan.stamp) {
@@ -600,6 +662,36 @@ impl Selection {
             .map(|id| plan.selected_index(id))
             .collect::<Result<_, _>>()?;
         self.selected = selected;
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.selected.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty()
+    }
+
+    pub fn ids<'p>(
+        &'p self,
+        plan: &'p Plan<'_>,
+    ) -> Result<impl Iterator<Item = &'p CandidateId>, Error> {
+        self.validate(plan)?;
+        Ok(self.selected.iter().map(|&i| plan.items[i].id()))
+    }
+
+    /// Adds all supplied handles or changes nothing if any is invalid.
+    pub fn extend<'p>(
+        &mut self,
+        plan: &Plan<'_>,
+        ids: impl IntoIterator<Item = &'p CandidateId>,
+    ) -> Result<(), Error> {
+        self.validate(plan)?;
+        let indices = ids
+            .into_iter()
+            .map(|id| plan.selected_index(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.selected.extend(indices);
         Ok(())
     }
 

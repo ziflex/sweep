@@ -96,30 +96,7 @@ pub(super) fn summarize(
         if candidate.status == Status::Potential {
             continue;
         }
-        let mut row_reasons = Reasons::default();
-        let mut observations = [0; REASON_COUNT];
-        let mut view_count = 0;
-        for view in candidate.observations() {
-            check(stop)?;
-            view_count += 1;
-            let reasons = observation_reasons(view);
-            row_reasons.0 |= reasons.0;
-            for reason in reasons.iter() {
-                observations[reason as usize] += 1;
-            }
-        }
-        for reason in candidate
-            .findings()
-            .iter()
-            .copied()
-            .filter_map(finding_reason)
-        {
-            row_reasons.insert(reason);
-        }
-        if candidate.single_observation().is_none() {
-            row_reasons.insert(D::UnresolvedUnit);
-            observations[D::CompetingObservation as usize] = view_count;
-        }
+        let (row_reasons, observations) = contributions(candidate, stop)?;
         let group = counts
             .entry((candidate.profile, candidate.status))
             .or_default();
@@ -146,6 +123,52 @@ pub(super) fn summarize(
     summaries
         .sort_unstable_by_key(|s| (s.profile.is_none(), s.profile, s.status, s.reason.as_str()));
     Ok(summaries)
+}
+
+fn contributions(
+    candidate: &Candidate,
+    stop: &dyn Fn() -> bool,
+) -> Result<(Reasons, [usize; REASON_COUNT]), Error> {
+    let mut row_reasons = Reasons::default();
+    let mut observations = [0; REASON_COUNT];
+    let mut view_count = 0;
+    for view in candidate.observations() {
+        check(stop)?;
+        view_count += 1;
+        let reasons = observation_reasons(view);
+        row_reasons.0 |= reasons.0;
+        for reason in reasons.iter() {
+            observations[reason as usize] += 1;
+        }
+    }
+    for reason in candidate
+        .findings()
+        .iter()
+        .copied()
+        .filter_map(finding_reason)
+    {
+        row_reasons.insert(reason);
+    }
+    if candidate.assessment().capability == Capability::Unsupported {
+        row_reasons.insert(D::UnsupportedCapability);
+    }
+    if candidate.single_observation().is_none() {
+        row_reasons.insert(D::UnresolvedUnit);
+        observations[D::CompetingObservation as usize] = view_count;
+    }
+    Ok((row_reasons, observations))
+}
+
+impl Candidate {
+    /// The same contributions used by the full-plan summaries. A reason
+    /// imposed only on the consolidated unit has zero contributing views.
+    pub fn diagnostic_reasons(
+        &self,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<(DiagnosticReason, usize)>, Error> {
+        let (reasons, counts) = contributions(self, stop)?;
+        Ok(reasons.iter().map(|r| (r, counts[r as usize])).collect())
+    }
 }
 
 fn finding_reason(finding: Finding) -> Option<D> {

@@ -56,7 +56,7 @@ fn selection_note(carried: usize, r: &reconcile::Reconciled) -> String {
 }
 
 /// New offset for a scrolling key (line, page, first, last), or `None`.
-fn scroll_key(k: &KeyEvent, cur: usize, page: usize, max: usize) -> Option<usize> {
+pub(super) fn scroll_key(k: &KeyEvent, cur: usize, page: usize, max: usize) -> Option<usize> {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let page = page.max(1);
     let to = match k.code {
@@ -185,16 +185,18 @@ pub enum View {
     Search,
     /// Classified storage: groups, artifact roots, unclassified locations.
     Artifacts,
+    Review,
 }
 
 impl View {
-    pub const ALL: [View; 6] = [
+    pub const ALL: [View; 7] = [
         View::Overview,
         View::Explorer,
         View::Files,
         View::Selection,
         View::Search,
         View::Artifacts,
+        View::Review,
     ];
 
     pub fn title(self) -> &'static str {
@@ -205,6 +207,7 @@ impl View {
             View::Selection => "Selection",
             View::Search => "Search",
             View::Artifacts => "Artifacts",
+            View::Review => "Review",
         }
     }
 }
@@ -550,6 +553,8 @@ pub struct App {
     pub search: SearchState,
     pub selection: SelectionState,
     pub artifacts: ArtifactsState,
+    pub review: super::review::Review,
+    cancelled_rescan: bool,
     /// Details side panel (wide terminals).
     pub details: bool,
     /// The details panel has the keyboard (scrolling instead of moving).
@@ -565,7 +570,7 @@ pub struct App {
     /// The query thread stopped: whole-result queries are unavailable.
     pub queries_lost: bool,
     next_query: u64,
-    effects: Vec<Effect>,
+    pub(super) effects: Vec<Effect>,
     pub exit: Option<i32>,
 }
 
@@ -610,6 +615,8 @@ impl App {
             search: SearchState::default(),
             selection: SelectionState::default(),
             artifacts: ArtifactsState::default(),
+            review: super::review::Review::default(),
+            cancelled_rescan: false,
             details: false,
             details_focus: false,
             details_scroll: 0,
@@ -711,6 +718,10 @@ impl App {
     /// Keeps the details scroll position tied to the inspected entry
     /// (reset when it changes) and inside the content (after resizes).
     fn sync_details(&mut self) {
+        if self.view == View::Review {
+            self.sync_review_details();
+            return;
+        }
         let h = self.highlighted();
         if h != self.details_entry {
             self.details_entry = h;
@@ -782,6 +793,7 @@ impl App {
                     d.analysis = AnalysisState::Failed(e.clone());
                 }
                 self.analysis_changed();
+                self.review_lost(&e);
                 self.message = Some(format!("Error: {e}"));
             }
         }
@@ -793,6 +805,8 @@ impl App {
     }
 
     fn start_scan(&mut self, request: Arc<ScanRequest>) {
+        self.cancel_review_preparation();
+        self.cancelled_rescan = false;
         self.generation += 1;
         self.request = request.clone();
         self.phase = if request.scope == Scope::Defaults {
@@ -826,7 +840,20 @@ impl App {
                 labels,
                 locations,
                 ..
-            } => self.load(result, labels, locations),
+            } => {
+                if self.data.is_some() && (self.cancelled_rescan || result.info().interrupted) {
+                    self.phase = Phase::Browsing;
+                    if let Some(d) = &self.data {
+                        self.request = d.request.clone();
+                    }
+                    self.message = Some(
+                        "Rescan cancelled: retained the original scan and review selection".into(),
+                    );
+                    self.cancelled_rescan = true;
+                } else {
+                    self.load(result, labels, locations);
+                }
+            }
             DriverEvent::Failed {
                 message,
                 interrupted,
@@ -839,7 +866,18 @@ impl App {
                 };
                 if self.data.is_some() {
                     self.phase = Phase::Browsing;
-                    self.message = Some(format!("Rescan failed: {msg}"));
+                    if self.cancelled_rescan || interrupted {
+                        if let Some(d) = &self.data {
+                            self.request = d.request.clone();
+                        }
+                        self.cancelled_rescan = true;
+                        self.message = Some(
+                            "Rescan cancelled: retained the original scan and review selection"
+                                .into(),
+                        );
+                    } else {
+                        self.message = Some(format!("Rescan failed: {msg}"));
+                    }
                 } else {
                     self.phase = Phase::Failed(msg);
                 }
@@ -871,6 +909,8 @@ impl App {
             (r.clone(), sel, dir, row)
         });
         let request = self.request.clone();
+        let had_review = self.review.preparation != super::review::Preparation::NotPrepared;
+        self.invalidate_review();
         let loaded = build_loaded(self.generation, result, labels, request, locations);
         let first = self.data.is_none();
         self.data = Some(loaded);
@@ -887,6 +927,9 @@ impl App {
         let interrupted = self.result().is_some_and(|r| r.info().interrupted);
 
         let mut notes = Vec::new();
+        if had_review {
+            notes.push("New scan: cleanup review selection cleared; enter Review or press p there to prepare a new plan".into());
+        }
         if let Some((old, sel, dir, row)) = carried {
             let carried = sel.len();
             if let Some(res) = self.result().cloned() {
@@ -944,6 +987,7 @@ impl App {
         if a.generation != gen_now {
             return;
         }
+        self.review_answer(a.id, &a.output);
         let h = self.list_height();
         match a.output {
             Output::Search(rows) if self.search.list.pending == Some(a.id) => {
@@ -1020,6 +1064,9 @@ impl App {
         if !matches!(self.mode, Mode::Input { .. } | Mode::Filter { .. }) {
             self.message = None;
         }
+        if self.view == View::Review && self.mode == Mode::Normal && self.review_key(k) {
+            return;
+        }
         match self.mode.clone() {
             Mode::Normal => self.key_normal(k),
             Mode::Input { kind, .. } => self.key_input(kind, k),
@@ -1042,6 +1089,10 @@ impl App {
                 _ => {}
             },
             Mode::Details => {
+                if k.code == KeyCode::Char('p') {
+                    self.enter_review(true);
+                    return;
+                }
                 if self.details_key(&k) {
                     return;
                 }
@@ -1074,6 +1125,13 @@ impl App {
     /// Ctrl+C: cancel a running scan; quit otherwise (or when pressed again
     /// while a cancellation is pending).
     fn interrupt(&mut self) {
+        if self.data.is_some() && self.phase.scanning() && self.phase != Phase::Cancelling {
+            self.cancelled_rescan = true;
+            self.effects.push(Effect::Cancel);
+            self.phase = Phase::Cancelling;
+            self.message = Some("Cancelling rescan: the original scan and review will be retained (Ctrl+C again quits)".into());
+            return;
+        }
         match self.phase {
             Phase::Discovering
             | Phase::Scanning(scanner::Phase::Resolving)
@@ -1126,11 +1184,12 @@ impl App {
             return;
         }
         match k.code {
+            KeyCode::Char('p') => self.enter_review(true),
             KeyCode::Char('q') => self.quit(0),
             KeyCode::Char('?') => self.mode = Mode::Help { scroll: 0 },
             KeyCode::Tab => self.cycle_view(true),
             KeyCode::BackTab => self.cycle_view(false),
-            KeyCode::Char(c @ '1'..='6') => {
+            KeyCode::Char(c @ '1'..='7') => {
                 let i = (c as usize) - ('1' as usize);
                 self.switch_view(View::ALL[i]);
             }
@@ -1180,6 +1239,7 @@ impl App {
     fn key_view(&mut self, k: KeyEvent) {
         let enter = matches!(k.code, KeyCode::Enter | KeyCode::Right | KeyCode::Char('l'));
         match self.view {
+            View::Review => {}
             View::Overview => match k.code {
                 _ if enter => self.open_overview_row(),
                 KeyCode::Char('[') => self.move_cursor(Move::Up),
@@ -1394,6 +1454,14 @@ impl App {
 
     fn paste(&mut self, s: &str) {
         let s = text::clean_input(s);
+        if self.view == View::Review && self.mode == Mode::Normal {
+            for c in s.chars().take(256) {
+                if self.review.input.is_some() {
+                    self.review_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                }
+            }
+            return;
+        }
         match self.mode.clone() {
             Mode::Input { kind, .. } => {
                 let mut t = self.input_text(kind);
@@ -1562,6 +1630,10 @@ impl App {
         if self.data.is_none() {
             return;
         }
+        if v == View::Review {
+            self.enter_review(false);
+            return;
+        }
         self.view = v;
         match v {
             View::Explorer if self.explorer.dir.is_none() => {
@@ -1595,8 +1667,13 @@ impl App {
             View::Search => &mut self.search.list.cursor,
             View::Selection => &mut self.selection.cursor,
             View::Artifacts => &mut self.artifacts.cursor,
+            View::Review => &mut self.review.cursor,
         };
         c.apply(mv, len, h);
+        if self.view == View::Review {
+            self.review.observation = 0;
+            self.review.scroll = 0;
+        }
     }
 
     /// Rows in the current view's list.
@@ -1608,6 +1685,7 @@ impl App {
             View::Search => self.search.list.rows.as_ref().map_or(0, |r| r.rows.len()),
             View::Selection => self.selection.rows.len(),
             View::Artifacts => self.artifacts.rows.len(),
+            View::Review => self.review.len(),
         }
     }
 
@@ -1625,11 +1703,13 @@ impl App {
         self.selection.cursor.clamp(n, h);
         let n = self.artifacts.rows.len();
         self.artifacts.cursor.clamp(n, h);
+        self.review.cursor.clamp(self.review.len(), h);
     }
 
     /// The entry under the cursor in the current view.
     pub fn highlighted(&self) -> Option<NodeId> {
         match self.view {
+            View::Review => None,
             View::Overview => self
                 .data
                 .as_ref()
@@ -1787,7 +1867,7 @@ impl App {
     }
 
     /// Puts the explorer cursor on `id` if it is listed.
-    fn highlight(&mut self, id: NodeId) {
+    pub(super) fn highlight(&mut self, id: NodeId) {
         let h = self.list_height();
         if let Some(l) = self.explorer.listing.as_ref()
             && let Some(i) = l.position(id)
@@ -1932,7 +2012,7 @@ impl App {
 
     // ------------------------------------------------------------ queries
 
-    fn query(&mut self, spec: Spec) -> Option<u64> {
+    pub(super) fn query(&mut self, spec: Spec) -> Option<u64> {
         if self.queries_lost {
             self.message = Some(format!("Error: {QUERIES_LOST}"));
             return None;
@@ -1942,7 +2022,7 @@ impl App {
 
     /// Asks the query thread to classify the current result. Quiet when the
     /// thread is gone: the explorer then simply has no labels.
-    fn start_analysis(&mut self) {
+    pub(super) fn start_analysis(&mut self) {
         let Some(d) = self.data.as_ref() else { return };
         let spec = Spec::Classify(ClassifySpec {
             locations: d.locations.clone(),
@@ -1969,6 +2049,7 @@ impl App {
 
     /// Labels appeared (or will never appear): rebuild what shows them.
     fn analysis_changed(&mut self) {
+        self.review_analysis_changed();
         self.refresh_listing();
         self.rebuild_artifacts();
         self.clamp_all();

@@ -774,3 +774,42 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 * Filesystem boundaries are as complete as the metadata: with the `fstatat`
   backend a volume mounted after the provider was created *and* sharing its
   parent's device id carries no mount flag and is not a boundary.
+
+### Interactive review ownership and work (Task 6)
+
+The explorer's `Loaded` owns `Arc<ScanResult>` and `Arc<Analysis>`. Review is
+initially unprepared: ordinary exploration submits no planning jobs and retains
+no plan inventory. The existing classification is reused. `Plan::build_shared`
+shares that same scan allocation through a private borrowed-or-shared owner;
+`Plan::build` remains the borrowed CLI API. Neither constructor copies the arena.
+The same builder, assessor and accounting implement both paths.
+
+Review owns one `Arc<Plan<'static>>`, one authoritative `plan::Selection`,
+presentation options and the current row/detail caches. Candidate handles and
+`PlanIdentity` retain only the data-free plan stamp, not a scan. Classification
+is needed during construction but is not retained by the plan. A plan retains
+its scan until its last owner (review or background work) is dropped.
+
+The existing query worker now has seven fixed latest-wins slots: search, files,
+storage selection, classification, plan preparation, review rows and review
+accounting. There are no additional worker threads. Requests own immutable Arc
+handles and selection snapshots. Results carry query IDs and scan binding;
+review rows/accounting also carry plan identity and selection revision. Row
+options are associated with the published rows, so a changed filter does not
+make obsolete rows actionable. Selection changes immediately remove the old
+aggregate. Panic/error paths resolve pending state explicitly.
+
+Presentation caches contain candidate handles and escaped/wrapped strings, not
+copied trees. Only the inspected observation's details are prepared, and renders
+read cached rows. CLI ordering and typed diagnostic explanations are shared with
+review. Diagnostic category membership and counts use the same planner accessor;
+a consolidated-only capability restriction contributes no individual views.
+
+A rescan request cancels pending preparation. A completed replacement invalidates
+all old review work and drops the plan, selection and caches. Cancellation of a
+rescan retains `Loaded`, including its original requested scope, and never
+installs a late completed replacement after cancellation intent was recorded.
+An initial cancelled scan still exposes its partial observation. Storage-selection
+reconciliation is never used for review candidates. Shutdown closes the same
+worker mailbox and channels before terminal restoration; no new terminal owner,
+filesystem operation, external command or dependency is introduced.

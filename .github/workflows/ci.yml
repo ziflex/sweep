@@ -124,7 +124,7 @@ jobs:
           cargo +nightly miri test --lib --
           storage:: platform::attrbuf:: report::units:: scanner::exclude:: platform::tests::
           tui::listing:: tui::locate:: tui::reconcile:: tui::text:: tui::state::
-          tui::views::details:: classify:: policy:: plan::
+          tui::views::details:: tui::review:: classify:: policy:: plan::
 
   asan:
     name: AddressSanitizer (macOS, platform + scanner)
@@ -141,4 +141,4 @@ jobs:
           RUSTDOCFLAGS: -Zsanitizer=address
         run: >
           cargo +nightly test --target aarch64-apple-darwin
-          --lib --test darwin --test scanner --test cli
+          --lib --test darwin --test scanner --test cli --test tui

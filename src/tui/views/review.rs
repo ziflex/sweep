@@ -1,0 +1,571 @@
+//! Review renders cached rows and details. No accounting, sorting or I/O.
+use super::{Theme, centered};
+use crate::plan::{Estimate, UnitScope};
+use crate::policy::{Applicability, Claim, CleanupUnit, Correspondence};
+use crate::report::{format_bytes, plan as shared};
+use crate::tui::app::App;
+use crate::tui::review::{Input, Page, Preparation};
+use crate::tui::text;
+use ratatui::{
+    Frame,
+    layout::Rect,
+    text::Line,
+    widgets::{Block, Clear, Paragraph},
+};
+
+pub fn estimate(e: Option<Estimate>) -> String {
+    match e {
+        None => "unavailable".into(),
+        Some(e) => match e.observed_file_allocation_upper_bound_bytes {
+            Some(n) => format!("up to {}", format_bytes(n)),
+            None => format!(
+                "bound unknown ({} eligible observed)",
+                format_bytes(e.eligible_observed_bytes)
+            ),
+        },
+    }
+}
+fn applicability(a: Applicability) -> String {
+    match a {
+        Applicability::Unknown => "release applicability unknown".into(),
+        Applicability::Independent { basis } => format!("release independent: {basis}"),
+        Applicability::Exact { tool, releases } => format!(
+            "{tool}: exact releases {}",
+            releases
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Applicability::Pinned {
+            tool,
+            revision,
+            correspondence,
+        } => match correspondence {
+            Correspondence::Unestablished => {
+                format!("{tool} revision {revision}; release correspondence unestablished")
+            }
+            Correspondence::Established { releases, basis } => format!(
+                "{tool} revision {revision}; releases {} ({basis})",
+                releases
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
+        Applicability::Range {
+            tool,
+            from,
+            until,
+            basis,
+        } => format!("{tool}: releases {from} to {until} ({basis})"),
+    }
+}
+fn wrap(lines: Vec<String>, width: usize) -> Vec<String> {
+    lines
+        .into_iter()
+        .flat_map(|s| super::details::wrap(&s, width.max(1)))
+        .collect()
+}
+
+/// Prepared on a focus/observation/width change, never by render.
+pub fn build_details(app: &App, width: usize) -> Vec<String> {
+    let (Some(handle), Some(c)) = (app.review.plan.as_ref(), app.review.candidate()) else {
+        return Vec::new();
+    };
+    let p = &handle.0;
+    let a = c.assessment();
+    let path = |b: &[u8]| text::display_path(b, &app.home);
+    let mut lines = vec![
+        format!("Path: {}", path(c.path.as_os_str().as_encoded_bytes())),
+        format!(
+            "Status: {} · profile {}",
+            c.status().as_str(),
+            c.profile().map_or("outside profile", |p| p.as_str())
+        ),
+        format!("Disposition: {}", a.disposition.as_str()),
+        format!(
+            "Capability: {} (not implementation or authorization)",
+            a.capability.as_str()
+        ),
+    ];
+    match a.scope {
+        UnitScope::CompetingObservations=>lines.push("Scope: unresolved; observation authority unestablished. No consolidated measurement or release estimate.".into()),
+        UnitScope::Observed(unit)=>{lines.push(format!("Unit scope: {}",unit.as_str()));if let CleanupUnit::Unresolved(b)=unit{lines.push(shared::boundary(p,b).display(path));}},
+    }
+    lines.push(format!(
+        "Effects: {}",
+        a.effects
+            .iter()
+            .map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    lines.push(format!(
+        "Impacts: {}",
+        a.impacts
+            .iter()
+            .map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    for finding in c.findings() {
+        lines.push(shared::finding(p.scan(), *finding).display(path));
+    }
+    for q in &c.qualifications {
+        lines.push(format!(
+            "Requirement: {} — {}",
+            q.requirement.as_str(),
+            q.state.as_str()
+        ));
+    }
+    lines.push(format!(
+        "Release for this unit alone: {}",
+        estimate(c.estimate)
+    ));
+    let count = c.observations().count();
+    if let Some(view) = c
+        .observations()
+        .nth(app.review.observation.min(count.saturating_sub(1)))
+    {
+        lines.push(format!(
+            "Observation {}/{} ([ / ] switches)",
+            app.review.observation + 1,
+            count
+        ));
+        let raw = crate::storage::locate::path_of(p.scan(), view.assessment.node);
+        lines.push(format!("Observed path: {}", path(&raw)));
+        lines.push(format!(
+            "Observation assessment: {} / {}",
+            view.assessment.disposition.as_str(),
+            view.assessment.capability.as_str()
+        ));
+        let measured = view.measured;
+        lines.push(format!(
+            "Observation measured: logical {} · allocated {} · unique (scan) {}{}",
+            format_bytes(measured.logical),
+            format_bytes(measured.allocated),
+            format_bytes(measured.unique),
+            if view.complete { "" } else { " (lower bounds)" }
+        ));
+        for e in &view.evidence {
+            lines.push(format!(
+                "Classification: {} · {} · {} · {}",
+                e.rule().label,
+                e.confidence.as_str(),
+                e.basis().as_str(),
+                if e.is_direct() { "direct" } else { "inherited" }
+            ));
+            lines.push(format!(
+                "Rule {} · source {} · provenance {}",
+                e.rule().id,
+                e.rule().source,
+                e.provenance.as_str()
+            ));
+        }
+        for applied in &view.assessment.applied {
+            let policy = p.policy(applied.policy);
+            lines.push(format!(
+                "Policy {} · rule {}: {}",
+                policy.id,
+                applied.rule.rule().id,
+                policy.explanation
+            ));
+            for e in policy.evidence.iter().filter(|e| {
+                e.applies_to(applied.rule.rule())
+                    && e.supports.iter().any(|c| c != Claim::Lifecycle)
+            }) {
+                lines.push(format!(
+                    "Policy evidence {}: {} · claims {} · {}",
+                    e.source,
+                    e.status.as_str(),
+                    e.supports
+                        .iter()
+                        .filter(|c| *c != Claim::Lifecycle)
+                        .map(|c| c.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    applicability(e.applies)
+                ));
+            }
+        }
+        for reason in &view.assessment.reasons {
+            lines.push(shared::reason(p, *reason).display(path));
+        }
+        for finding in &view.findings {
+            lines.push(shared::finding(p.scan(), *finding).display(path));
+        }
+    }
+    if let Some(e) = c.estimate {
+        lines.extend(sharing(e));
+    }
+    lines.push(shared::LIMITATION.into());
+    lines.push("Live requirements remain outstanding. Review changes nothing on disk.".into());
+    wrap(lines, width.saturating_sub(2))
+}
+fn sharing(e: Estimate) -> Vec<String> {
+    vec![
+        format!(
+            "Surviving hard-link allocations: {}",
+            e.observed_surviving_allocations
+        ),
+        format!(
+            "Inferred unobserved links: {} allocations",
+            e.inferred_unobserved_allocations
+        ),
+        format!(
+            "Indeterminate: {} allocations, {} entries",
+            e.indeterminate_allocations, e.indeterminate_entries
+        ),
+    ]
+}
+pub fn detail_lines(app: &App) -> &[String] {
+    &app.review.detail_cache
+}
+pub fn build_summary(app: &App) -> Vec<String> {
+    let (Some(handle), Some(a)) = (app.review.plan.as_ref(), app.review.accounting.as_ref()) else {
+        return Vec::new();
+    };
+    let t = a.totals;
+    let mut lines = vec![
+        "READ-ONLY REVIEW SUMMARY — no filesystem mutation occurred".into(),
+        format!(
+            "{} exact cleanup units selected (including hidden units)",
+            t.units
+        ),
+        format!(
+            "Logical {} · allocated {} · unique (scan) {}",
+            format_bytes(t.measured.logical),
+            format_bytes(t.measured.allocated),
+            format_bytes(t.measured.unique)
+        ),
+        format!(
+            "Potential observed file-allocation release: {}",
+            estimate(Some(t.estimate))
+        ),
+    ];
+    lines.extend(sharing(t.estimate));
+    lines.push(shared::LIMITATION.into());
+    lines.push(format!(
+        "Effects: {}",
+        a.effects
+            .iter()
+            .map(|e| e.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    lines.push(format!(
+        "Impacts: {}",
+        a.impacts
+            .iter()
+            .map(|e| e.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    for q in &a.qualifications {
+        lines.push(format!(
+            "Outstanding qualification: {} — {}",
+            q.requirement.as_str(),
+            q.state.as_str()
+        ));
+    }
+    lines.push("Selected units (v cycles to the Selected list for inspection/removal):".into());
+    for id in &a.units {
+        if let Ok(c) = handle.0.candidate(id) {
+            lines.push(text::display(c.path.as_os_str().as_encoded_bytes()));
+            lines.push(format!(
+                "  Impacts: {}",
+                c.assessment()
+                    .impacts
+                    .iter()
+                    .map(|e| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    wrap(lines, app.size.0.saturating_sub(2) as usize)
+}
+pub fn hints(app: &App) -> &'static str {
+    if app.review.input.is_some() {
+        return " type filter · Enter apply · Esc cancel · controls are never commands";
+    }
+    if app.review.clear_confirm {
+        return " Clear the review selection? y yes · n cancel (nothing on disk changes)";
+    }
+    if app.review.inspect && (app.review.focused || !app.details_as_panel()) {
+        return " ↑↓ scroll · PgUp/PgDn page · [/] observation · Esc back · o location";
+    }
+    " ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare · x cancel · Esc back · ? help"
+}
+pub fn status(app: &App) -> String {
+    let r = &app.review;
+    if let Some(Input::Minimum(s)) = &r.input {
+        return format!(
+            "Minimum {} bytes: {}▏",
+            r.spec.measure.label(),
+            text::display(s.as_bytes())
+        );
+    }
+    if matches!(r.input, Some(Input::Path)) {
+        return format!("Path filter: {}▏", text::display(r.spec.text.as_bytes()));
+    }
+    let visibility = if r.rows_pending.is_some() {
+        "visibility updating".into()
+    } else {
+        format!(
+            "{} hidden",
+            r.rows.as_ref().map_or(0, |r| r.hidden_selected)
+        )
+    };
+    let estimate = if r.accounting_pending.is_some() {
+        "Calculating".into()
+    } else if let Some(e) = &r.accounting_error {
+        format!("Failed: {}", text::display(e.as_bytes()))
+    } else {
+        r.accounting.as_ref().map_or("not calculated".into(), |a| {
+            estimate(Some(a.totals.estimate))
+        })
+    };
+    format!(
+        "{} selected · {visibility} · release: {estimate}",
+        r.selected()
+    )
+}
+pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
+    let r = &app.review;
+    let heading = format!(
+        " READ-ONLY REVIEW · {} · {} · {}",
+        r.spec.category.label(),
+        r.spec.measure.label(),
+        r.spec.sort.label()
+    );
+    f.render_widget(
+        Paragraph::new(text::fit(&heading, context.width as usize).into_owned()),
+        context,
+    );
+    let message = match &r.preparation {
+        Preparation::NotPrepared => Some("Press p to prepare a plan for this scan".to_string()),
+        Preparation::Stale => {
+            Some("New scan: review cleared. Press p to prepare a new plan".to_string())
+        }
+        Preparation::Preparing(_) => {
+            Some("Preparing review in background · x cancels · Esc returns to exploration".into())
+        }
+        Preparation::Cancelled => {
+            Some("Preparation cancelled; no partial plan published · p retries".into())
+        }
+        Preparation::Failed(e) => Some(format!(
+            "Preparation failed: {} · p retries",
+            text::display(e.as_bytes())
+        )),
+        Preparation::Available => None,
+    };
+    if let Some(message) = message {
+        f.render_widget(
+            Paragraph::new(message).wrap(ratatui::widgets::Wrap { trim: false }),
+            body,
+        );
+        return;
+    }
+    if r.page == Page::Summary {
+        let lines = if r.accounting_pending.is_some() {
+            vec!["Calculating current selection…".into()]
+        } else if let Some(e) = &r.accounting_error {
+            vec![format!(
+                "Accounting failed: {}",
+                text::display(e.as_bytes())
+            )]
+        } else {
+            r.summary_cache
+                .iter()
+                .skip(r.cursor.index)
+                .take(body.height as usize)
+                .cloned()
+                .collect()
+        };
+        f.render_widget(
+            Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+            body,
+        );
+        return;
+    }
+    let (main, panel) = if r.inspect && app.details_as_panel() {
+        let w = 46.min(body.width / 2);
+        (
+            Rect::new(body.x, body.y, body.width - w, body.height),
+            Some(Rect::new(body.x + body.width - w, body.y, w, body.height)),
+        )
+    } else {
+        (body, None)
+    };
+    let count = r.plan.as_ref().map(|p| p.0.counts()).unwrap_or_default();
+    let counts = format!(
+        " Potential {} · blocked {} · excluded {} · unsupported {} (D reasons)",
+        count.potential, count.blocked, count.excluded, count.unsupported
+    );
+    f.render_widget(
+        Paragraph::new(text::fit(&counts, main.width as usize).into_owned()),
+        Rect::new(main.x, main.y, main.width, 1),
+    );
+    if r.page == Page::Diagnostics {
+        if let Some(p) = &r.plan {
+            let lines =
+                p.0.diagnostic_summaries()
+                    .iter()
+                    .enumerate()
+                    .skip(r.cursor.offset)
+                    .take(main.height.saturating_sub(2) as usize)
+                    .map(|(i, d)| {
+                        Line::styled(
+                            text::fit(
+                                &format!(
+                                    "{} [{}] {} — {} candidates / {} observations",
+                                    d.profile.map_or("other", |p| p.as_str()),
+                                    d.status.as_str(),
+                                    d.reason.label(),
+                                    d.candidate_count,
+                                    d.observation_count
+                                ),
+                                main.width as usize,
+                            )
+                            .into_owned(),
+                            if i == r.cursor.index {
+                                t.cursor()
+                            } else {
+                                t.plain()
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+            f.render_widget(
+                Paragraph::new(lines),
+                Rect::new(
+                    main.x,
+                    main.y + 1,
+                    main.width,
+                    main.height.saturating_sub(2),
+                ),
+            );
+            f.render_widget(
+                Paragraph::new(
+                    text::fit(
+                        " Reasons overlap; counts include filtered rows. Enter opens observations.",
+                        main.width as usize,
+                    )
+                    .into_owned(),
+                ),
+                Rect::new(
+                    main.x,
+                    main.y + main.height.saturating_sub(1),
+                    main.width,
+                    1,
+                ),
+            );
+        }
+    } else {
+        let mut lines = Vec::new();
+        if let Some(error) = &r.rows_error {
+            lines.push(Line::from(format!(
+                "List failed: {}",
+                text::display(error.as_bytes())
+            )));
+        } else if let (Some(rows), Some(p)) = (&r.rows, &r.plan) {
+            for (i, id) in rows
+                .rows
+                .iter()
+                .enumerate()
+                .skip(r.cursor.offset)
+                .take(main.height.saturating_sub(1) as usize)
+            {
+                if let Ok(c) = p.0.candidate(id) {
+                    let selected = r.selection.as_ref().is_some_and(|s| s.contains(id));
+                    let measured = c.single_observation().map_or("? competing".into(), |o| {
+                        text::size(r.spec.measure.of(&o.measured), !o.complete)
+                    });
+                    let path = text::display_path(c.path.as_os_str().as_encoded_bytes(), &app.home);
+                    let row = if main.width >= 95 {
+                        format!(
+                            "{} {:11} {:>12} {:20} {} {}",
+                            if selected { "*" } else { " " },
+                            c.status().as_str(),
+                            measured,
+                            c.profile().map_or("outside profile", |p| p.as_str()),
+                            estimate(c.estimate),
+                            path
+                        )
+                    } else {
+                        format!(
+                            "{} {:11} {:>12} {}",
+                            if selected { "*" } else { " " },
+                            c.status().as_str(),
+                            measured,
+                            path
+                        )
+                    };
+                    lines.push(Line::styled(
+                        text::fit(&row, main.width as usize).into_owned(),
+                        if i == r.cursor.index {
+                            t.cursor()
+                        } else if selected {
+                            t.mark()
+                        } else {
+                            t.plain()
+                        },
+                    ));
+                }
+            }
+            if rows.rows.is_empty() {
+                lines.push(Line::from(
+                    "No matching candidates · v categories · D diagnostics",
+                ));
+            }
+        } else {
+            lines.push(Line::from("Preparing candidate list…"));
+        }
+        f.render_widget(
+            Paragraph::new(lines),
+            Rect::new(
+                main.x,
+                main.y + 1,
+                main.width,
+                main.height.saturating_sub(1),
+            ),
+        );
+    }
+    if r.inspect {
+        let area =
+            panel.unwrap_or_else(|| centered(body, body.width.saturating_sub(2), body.height));
+        let height = area.height.saturating_sub(2) as usize;
+        let lines = r
+            .detail_cache
+            .iter()
+            .skip(r.scroll)
+            .take(height)
+            .cloned()
+            .map(Line::from)
+            .collect::<Vec<_>>();
+        let remaining = r.detail_cache.len().saturating_sub(r.scroll + height);
+        f.render_widget(Clear, area);
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::bordered()
+                    .title(format!(" Review details · {} below · Esc back ", remaining)),
+            ),
+            area,
+        );
+    }
+    if r.clear_confirm {
+        let area = centered(body, 60, 5);
+        f.render_widget(Clear, area);
+        f.render_widget(
+            Paragraph::new(
+                "Clear the entire review selection?\nNothing on disk changes. y yes · n cancel",
+            )
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .block(Block::bordered().title(" Review selection ")),
+            area,
+        );
+    }
+}

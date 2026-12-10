@@ -442,5 +442,252 @@ fn wide_dir(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, trees, wide_dir);
+criterion_group!(benches, trees, wide_dir, review);
 criterion_main!(benches);
+
+fn review(c: &mut Criterion) {
+    use sweep::tui::query::{Answer, Output, Spec};
+    use sweep::tui::review::{AccountingRequest, Category, ListSpec, RowsRequest};
+    use sweep::{
+        classify::{Analysis, Locations},
+        plan::Plan,
+        scanner::{CancelToken, Engine, ScanOptions},
+        testkit::MemFs,
+        tui::{DriverEnv, Harness, View},
+    };
+    let fs = Arc::new(MemFs::new());
+    let units = if full_run() { 320 } else { 20 };
+    for p in 0..units {
+        fs.file(&format!("/r/p{p:04}/Cargo.toml"), 1, 0).file(
+            &format!("/r/p{p:04}/target/CACHEDIR.TAG"),
+            0,
+            0,
+        );
+        for f in 0..64 {
+            let path = format!("/r/p{p:04}/target/o{f:03}");
+            fs.file(&path, 8192, 8192)
+                .link(&path, &format!("/r/p{:04}/target/l{f:03}", (p + 1) % units));
+        }
+    }
+    for p in 0..if full_run() { 2048 } else { 32 } {
+        fs.file(
+            &format!("/r/.claude/projects/p{p:04}/memory/MEMORY.md"),
+            1024,
+            4096,
+        );
+    }
+    let res = Arc::new(
+        Engine::new(fs.clone(), 4)
+            .scan(
+                &ScanOptions::new(vec!["/r".into()]),
+                &CancelToken::new(),
+                None,
+            )
+            .unwrap(),
+    );
+    let loc = Locations {
+        home: b"/r".to_vec(),
+        targets: vec![(
+            "ai.claude.home",
+            b"/r/.claude".to_vec(),
+            sweep::targets::Source::Default,
+        )],
+    };
+    let analysis = Arc::new(Analysis::compute(&res, &loc, 1, &never).unwrap());
+    let make_app = || {
+        let mut a = app(&res);
+        a.data.as_mut().unwrap().analysis = sweep::tui::app::AnalysisState::Ready(analysis.clone());
+        a
+    };
+    let flush = |a: &mut App| {
+        loop {
+            let effects = a.take_effects();
+            if effects.is_empty() {
+                break;
+            }
+            for effect in effects {
+                if let sweep::tui::app::Effect::Query(q) = effect
+                    && let Some(output) = query::execute(&q, &never)
+                {
+                    a.update(
+                        Msg::Answer(Answer {
+                            id: q.id,
+                            generation: q.generation,
+                            output,
+                        }),
+                        Instant::now(),
+                    );
+                }
+            }
+        }
+    };
+    let mut a = make_app();
+    a.update(
+        Msg::Key(KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE)),
+        Instant::now(),
+    );
+    flush(&mut a);
+    let plan = a.review.plan.clone().unwrap();
+    let mut selected = plan.0.selection();
+    selected
+        .extend(
+            &plan.0,
+            plan.0
+                .candidates()
+                .iter()
+                .filter(|c| c.status() == sweep::plan::Status::Potential)
+                .map(|c| c.id()),
+        )
+        .unwrap();
+    if full_run() {
+        eprintln!(
+            "review: entries={} observations={} units={} plan_heap={} presentation_heap={}",
+            res.totals().entries(),
+            plan.0.assessments_performed(),
+            selected.len(),
+            plan.0.memory_usage(),
+            a.review.presentation_bytes()
+        );
+    }
+    let mut g = c.benchmark_group("tui/review");
+    g.sample_size(10);
+    g.bench_function("planner_only", |b| {
+        b.iter(|| Plan::build_shared(res.clone(), &analysis.classification, &never).unwrap())
+    });
+    g.bench_function("prepare_and_publish", |b| {
+        b.iter_batched(
+            make_app,
+            |mut a| {
+                a.update(
+                    Msg::Key(KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE)),
+                    Instant::now(),
+                );
+                flush(&mut a);
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    g.bench_function("cached_return", |b| {
+        b.iter(|| {
+            key(&mut a, KeyCode::Esc);
+            key(&mut a, KeyCode::Char('7'));
+        })
+    });
+    let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
+    g.bench_function("cursor_and_frame", |b| {
+        b.iter(|| {
+            key(&mut a, KeyCode::Down);
+            term.draw(|f| views::render(f, &a)).unwrap();
+        })
+    });
+    g.bench_function("toggle_input", |b| {
+        b.iter(|| {
+            key(&mut a, KeyCode::Char(' '));
+        })
+    });
+    let rowq = query::Query {
+        id: 42,
+        generation: 1,
+        result: res.clone(),
+        spec: Spec::ReviewRows(RowsRequest {
+            plan: plan.clone(),
+            selection: selected.clone(),
+            revision: 1,
+            spec: ListSpec {
+                category: Category::All,
+                text: "p0".into(),
+                ..Default::default()
+            },
+        }),
+    };
+    g.bench_function("filter_diagnostics", |b| {
+        b.iter(|| query::execute(&rowq, &never))
+    });
+    let aq = query::Query {
+        id: 43,
+        generation: 1,
+        result: res.clone(),
+        spec: Spec::ReviewAccounting(AccountingRequest {
+            plan: plan.clone(),
+            selection: selected,
+            revision: 1,
+        }),
+    };
+    g.bench_function("hard_link_accounting", |b| {
+        b.iter(|| {
+            assert!(matches!(
+                query::execute(&aq, &never),
+                Some(Output::ReviewAccounting(_))
+            ));
+        })
+    });
+    g.bench_function("add_matching_input", |b| {
+        b.iter_batched(
+            || {
+                let mut a = make_app();
+                a.review.plan = Some(plan.clone());
+                a.review.selection = Some(plan.0.selection());
+                a.review.preparation = sweep::tui::review::Preparation::Available;
+                a.review.rows = a_rows(&rowq);
+                a.view = View::Review;
+                a
+            },
+            |mut a| key(&mut a, KeyCode::Char('A')),
+            BatchSize::SmallInput,
+        )
+    });
+    // Includes mailbox, worker scheduling, answer application and list/accounting
+    // publication after scanning; classification is already available.
+    let env = DriverEnv {
+        home: "/r".into(),
+        getenv: Arc::new(|_| None),
+        read_file: Arc::new(|_| None),
+        probe: Arc::new(|_, _| None),
+        volume_of: Arc::new(|_| {
+            Err(sweep::platform::FsError::os(
+                sweep::platform::SysOp::Lstat,
+                libc::ENOENT,
+            ))
+        }),
+    };
+    let cfg = Config {
+        request: ScanRequest {
+            scope: Scope::Paths(vec!["/r".into()]),
+            exclude: Exclude::default(),
+            exclude_raw: vec![],
+            cross_devices: false,
+            probe: false,
+        },
+        measure: Measure::Allocated,
+        min_size: 0,
+        home: "/r".into(),
+        now: UNIX_EPOCH,
+        color: false,
+    };
+    let mut h = Harness::new(Engine::new(fs, 4), cfg, env, 200, 60);
+    assert!(h.settle());
+    h.rt.app.data.as_mut().unwrap().analysis = sweep::tui::app::AnalysisState::Ready(Arc::new(
+        Analysis::compute(h.app().result().unwrap(), &loc, 1, &never).unwrap(),
+    ));
+    g.bench_function("open_existing_scan_end_to_end", |b| {
+        b.iter_custom(|n| {
+            let mut elapsed = Duration::ZERO;
+            for _ in 0..n {
+                h.rt.app.review = Default::default();
+                h.rt.app.view = View::Explorer;
+                let start = Instant::now();
+                h.key(KeyCode::Char('7'));
+                assert!(h.settle());
+                elapsed += start.elapsed();
+            }
+            elapsed
+        })
+    });
+    g.finish();
+}
+fn a_rows(q: &query::Query) -> Option<sweep::tui::review::ReviewRows> {
+    match query::execute(q, &never) {
+        Some(query::Output::ReviewRows(r)) => Some(*r),
+        _ => None,
+    }
+}

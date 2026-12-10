@@ -721,3 +721,60 @@ plan uses 2.2% more retained heap for observation and diagnostic fields.
 The limited JSON takes 3.1 µs more to render and carries 4.9% more bytes
 with the summary and additional fields. Aggregation visits the retained
 candidates and their evidence without a filesystem walk.
+
+## Interactive cleanup review (Task 6)
+
+Measured on macOS arm64 with pinned Rust 1.100.1, release profile, ten Criterion
+samples and one second each of warm-up and measurement. The synthetic review
+fixture has 48,386 entries, 2,369 policy-backed assessments and 320 potential
+Cargo units, with 20,480 allocations linked across units. Scanning and
+classification precede the review timings. `prepare_and_publish` applies query
+answers synchronously for attribution of CPU cost; `open_existing_scan_end_to_end`
+uses the real query worker, mailbox, answer handling and final publication.
+
+| Operation | Central estimate |
+|---|---:|
+| Planner only | 10.816 ms |
+| Prepare and publish, synchronous query execution | 10.689 ms |
+| Open existing scan, real worker and publication | 10.685 ms |
+| Return to cached review | 55 ns |
+| Cursor movement and 200×60 frame | 307 µs |
+| Single-unit toggle input, no wait for the worker | 105 ns |
+| Add 320 matching potential units, input processing | 14.5 µs |
+| Filter thousands of observations, query CPU | 60.4 µs |
+| Full hard-link selection accounting, query CPU | 2.787 ms |
+
+The current plan retains 4,382,182 capacity-accounted heap bytes, and the active
+potential-list/detail presentation retains 8,866 bytes. These exclude the shared
+scan and analysis, selection B-tree node/allocator overhead and transient worker
+allocations. Request snapshots clone selection indices, never scan arenas.
+There is still one query thread, now with seven fixed mailbox slots (one pending
+request per kind), one active query and the existing eight-answer channel. Rapid
+selection changes replace pending work; a gated 200-change regression rejects
+old revisions, and shutdown tests observe worker exit and release of the scan.
+These bounds and capacity measurements do not claim an incremental peak RSS.
+
+Back-to-back comparison with the accepted Task 5a source tree, using matching
+Criterion baselines and the same options:
+
+| Ordinary exploration, review unused | Baseline | Task 6 |
+|---|---:|---:|
+| Cursor + frame, 100k entries | 290.5 µs | 292.2 µs |
+| Cursor + frame, 500k entries | 557.1 µs | 556.6 µs |
+| Cursor + frame, 1M entries | 562.8 µs | 560.2 µs |
+| Cursor + frame, 100k-child directory | 619.5 µs | 567.5 µs |
+| Filter keystroke, 100k-child directory | 4.596 ms | 4.560 ms |
+
+Criterion detected no statistically significant change in these comparisons.
+All measured input/frame paths remain below the existing 16 ms budget. Worker
+latencies are delays before results appear, not time spent blocking input.
+Cancellation is also checked deterministically: preparation changes to Cancelled
+immediately, publishes no partial plan, and a released obsolete worker cannot
+replace it. Rescan completion races and stale accounting are exercised without
+sleeps. Full-process memory peaks and production-scale cancellation latency are
+not inferred from this in-memory workload.
+
+Reproduce with `cargo bench --bench tui -- tui/review --warm-up-time 1
+--measurement-time 1 --sample-size 10`. Benchmark smoke includes a smaller
+fixture. Rendering snapshots and the T6 regression tests document narrow
+terminals, uncertainty, diagnostic counts and selection visibility.

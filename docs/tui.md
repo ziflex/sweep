@@ -175,7 +175,7 @@ result.
 | Enter → l | open directory · go to an entry's location (lists) · details of a file |
 | ← h Backspace | parent directory (from a top-level location: overview) |
 | `[` `]` | previous / next requested location |
-| Tab Shift+Tab · `1`–`6` | views: overview, explorer, largest files, selection, search, artifacts |
+| Tab Shift+Tab · `1`–`7` | views: overview, explorer, largest files, selection, search, artifacts, review |
 | `m` | measure: allocated → logical → unique |
 | `s` / `S` | sort key (size, name, modified, entries, type) / reverse |
 | `/` | filter the current list by name (live) |
@@ -190,7 +190,7 @@ result.
 | in details: ↑/k ↓/j · PgUp PgDn ^U ^D · Home/g End/G · Esc | scroll a line · a page · to the top / end · return focus to the list (panel) or close (modal) |
 | `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
 | `r` / `R` | rescan the same locations / rescan only the highlighted directory (asks first when something is selected) |
-| Ctrl+C | stop a running scan and browse the partial result; again, or when idle: quit |
+| Ctrl+C | stop an initial scan and browse its partial result; cancel a rescan and keep the original; again, or when idle: quit |
 | `q` | quit (in a dialog: answers/closes it) |
 | `?` · Esc | help · close a dialog or leave an input |
 
@@ -206,9 +206,9 @@ can never run commands. No key deletes, moves, opens or writes anything.
 |---|---|---|
 | Initializing | before the first scan request | quit |
 | Discovering | resolving default targets (env, config files, `--probe`) on the engine pool | cancel → Failed ("press r") |
-| Scanning (resolving / traversing) | `scanner::Phase` from the progress snapshot | cancel → partial result, browsable |
-| Scanning (finalizing) | `ScanBuilder::finish`: bounded CPU, not interruptible | message only |
-| Cancelling | cancellation sent; the partial result follows promptly | quit at once (exit 130) |
+| Scanning (resolving / traversing) | `scanner::Phase` from the progress snapshot | cancel → partial initial result; original retained for rescans |
+| Scanning (finalizing) | `ScanBuilder::finish`: bounded CPU, not interruptible | initial: message only; rescan: discard replacement when it arrives |
+| Cancelling | cancellation sent; partial initial result or retained original follows promptly | quit at once (exit 130) |
 | Browsing | a result is shown; no scan running | quit |
 | Failed | no result could be produced (message + `r` retries) | quit |
 
@@ -563,3 +563,87 @@ without a timer; the 250 ms tick runs only while a scan is in progress.
   more than 16 are counted, not kept.
 * The bare-`sweep` pseudoterminal test reads system default targets and is
   `#[ignore]`d; the decision itself is unit-tested.
+
+## Interactive cleanup review (Task 6)
+
+View **7 Review** prepares a read-only plan on demand over the currently
+loaded scan. `p` enters review from ordinary exploration, an artifact source,
+or its details. An exact planner observation is focused when one exists;
+entering never selects anything, including an enclosing unit of a highlighted
+descendant. The ordinary storage selection is independent of review selection.
+
+The first visit waits for the existing classification, then prepares the plan
+on the query worker. Other views remain usable. `x` cancels preparation without
+publishing a partial plan; `p` retries. Leaving preserves a finished plan and
+its selection. Returning does not rebuild it. A failed preparation is explicit,
+and an interrupted initial scan requires a new scan before planning.
+
+| Key in Review | Action |
+|---|---|
+| `v` | Cycle Potential, Selected, Blocked, Unsupported/Excluded, All |
+| arrows, `j/k`, paging, `g/G` | Existing navigation conventions |
+| `/` | Live path substring filter (ASCII case-insensitive; other bytes exact) |
+| `f` / `c` | Edit minimum measured size / clear path, size and diagnostic filters |
+| `m`, `s/S` | Measure; cycle priority/size/path/status sorting; reverse |
+| Enter, `i/I` | Inspect; toggle details / focus details |
+| `[` / `]` in focused details | Previous / next materialized observation |
+| `o` | Visit that observation's original location in the scan |
+| Space / `-` | Toggle / remove one potential unit from review selection |
+| `A` | Atomically add all matching potential units, including offscreen rows |
+| `U` | Clear the entire review selection (asks first) |
+| `D` | Full-plan diagnostics; Enter opens the corresponding observations |
+| `V` | Scrollable summary of every selected unit, including hidden units |
+| `x` / `p` | Cancel preparation / prepare or retry |
+| Esc | Leave input/details/summary, then return to the originating workspace |
+
+Blocked, unsupported and excluded rows cannot be selected. The bulk operation
+adds to the selection; it excludes filtered units and is disabled while the
+matching list is updating. Hidden selected units remain counted. The status line
+reports selected and hidden counts; visibility says "updating" until the current
+list arrives. Text and paste in filter inputs never trigger commands.
+
+The default list focuses on potential Cargo whole-artifact units. Full-plan
+counts remain visible. The All list shares the CLI's priority: potential,
+blocked profile units, excluded profile units, other policy-backed observations.
+Size thresholds cannot hide uncertain observations as though their size were
+known. Competing observations have no authoritative consolidated measurement;
+their individual measurements and restrictions remain inspectable.
+
+Details use the planner's assessment and qualifications: classification and
+provenance, policy evidence and release applicability, scope, effects, impacts,
+requirements and uncertainty. Native capability is neither implementation nor
+authorization. The summary is a review record on screen, with no execution key
+or confirmation of an operation. The READ-ONLY indicator remains visible.
+
+Selection changes clear the previous aggregate immediately. "Calculating",
+available figures and failures are distinct. The worker calls the planner's
+selection-local accounting: selecting both sides of a shared allocation can
+increase the estimate beyond the sum of the individual-unit estimates. Unknown
+bounds are distinct from zero. Surviving, unobserved and indeterminate sharing
+remain separate. Physical release is unknown (clones, snapshots and filesystem
+metadata), and live requirements remain outstanding.
+
+### Rescan behavior
+
+During a rescan the previous result stays authoritative and browsable. Cancelling
+a rescan now **keeps that original result**, including both selections, instead
+of installing the partial replacement. This also applies to cancellation racing
+with completion or occurring during finalization. Initial scans still return a
+browsable partial result when cancelled. A failed rescan retains the original.
+
+Installing a newly completed scan clears the prepared review, candidate handles,
+review selection, estimates and pending jobs. Review says that a new plan is
+required. No path or identity matching restores cleanup selections. Ordinary
+storage selections still use the existing identity-at-the-same-path contract.
+
+Representative synthetic renders: `tests/golden/tui-review-120x30.txt`,
+`tui-review-diagnostics-120x30.txt` and `tui-review-details-40x10.txt`.
+
+```text
+ sweep READ-ONLY  1  2  3  4  5  6  Review
+ READ-ONLY REVIEW · Potential · allocated · priority
+ Potential 2 · blocked 1 · excluded 0 · unsupported 0 (D reasons)
+  potential         6.1 KB cargo-build-output   up to 4.1 KB /r/a/target
+  potential         5.1 KB cargo-build-output   up to 3.1 KB /r/b/target
+ 2 selected · 0 hidden · release: up to 9.2 KB
+```

@@ -189,7 +189,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
-| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify:: policy:: plan::` |
+| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify:: policy:: plan:: tui::review::` |
 | Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
 | Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
 
@@ -242,3 +242,15 @@ Idiomatic Rust 2024, `rustfmt`, errors as typed enums (`thiserror`), no
 `unwrap`/`expect`/`panic!` on paths reachable from user input outside tests, no
 global mutable state, cancellation passed explicitly. Keep comments for the
 *why*.
+
+## Interactive cleanup review
+
+Review prepares `plan` on demand, shares the scan arena through
+`Plan::build_shared`, and uses only plan-scoped handles and `plan::Selection`.
+Review filters and ordinary storage selection convey no cleanup authority.
+Background results require current scan/plan identity and selection revision;
+never display an old aggregate for a new selection. A completed rescan clears
+review; a cancelled rescan keeps the original loaded result and its review.
+Keep review's pure tests in the Miri selector and its runtime tests in the
+sanitizer gate. No execution, live qualification or additional profile belongs
+in this feature.
