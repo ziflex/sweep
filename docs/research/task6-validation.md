@@ -122,3 +122,31 @@ The AddressSanitizer library, Darwin, scanner, CLI and TUI gate passed.
 The six focused Review and details tests passed under Miri. The full
 portable suite was still running at publication. Hosted checks for the
 Task 6a commit are tracked in [PR #7](https://github.com/ziflex/sweep/pull/7).
+
+## Task 6b details restoration
+
+On reviewed head `b1ab4f219e49b2ea5a107079b15870e489dee72b`, the
+empty-listing Harness regression returned from Review in `Mode::Details`
+without a highlighted entry. The renderer drew no modal and Left could not
+navigate to the parent. The same regression passes with Task 6b and Left
+navigates immediately.
+
+Returning from Review restores the workspace and uses the existing navigation
+position. A replacement scan carries the suspended inspection by path through
+the installed snapshot. Details resume only when the originating workspace
+highlights that entry and the current terminal can display details. A fallback
+row, empty listing, or pending query releases focus and clears the inspection.
+Late query results leave it closed. A retained scan keeps valid scroll state,
+clamped to the viewport. A replacement starts the inspection at the top.
+
+| Task scenarios | Coverage |
+|---|---|
+| T6B-01–05, 10 | Empty explorer listing and immediate parent navigation, reused node ID on a fallback row, and a gated Files query that returns the old path without reopening details. |
+| T6B-06–08 | Return to the same modal and scroll position, resize between modal and panel, rebind a retained path after its node ID changes, and preserve the original inspection through cancelled and failed rescans. |
+| T6B-09 | Existing assertions cover invalidation of the prepared Review plan and selection on successful replacement. |
+
+Rebinding takes one path lookup against the replacement scan when Review has
+a suspended inspection. Returning uses the cursor and the existing details
+viewport. The correction adds no filesystem traversal, planner preparation,
+background query, or per-frame work. Task 6b local verification and hosted
+checks are recorded against its final revision in [PR #7](https://github.com/ziflex/sweep/pull/7).

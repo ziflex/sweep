@@ -2240,6 +2240,167 @@ fn t6_18_19_rescans_clear_review_only_when_a_new_result_is_installed() {
     assert_ne!(t.app().review.plan.as_ref().unwrap().0.identity(), plan);
 }
 #[test]
+fn t6b_leaving_review_after_a_rescan_to_an_empty_listing_restores_navigation() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/cache/entry", 512, 512);
+    let mut t = ready(&fs, &["/r"], 80, 20);
+    t.key(KeyCode::Enter);
+    assert_eq!(highlighted_path(&t), "/r/cache/entry");
+    t.key(KeyCode::Char('i'));
+    assert_eq!(t.app().mode, Mode::Details);
+    assert!(t.render().contains("Details · Esc closes"));
+    let original = res(&t);
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    assert_eq!(t.app().view, View::Review);
+
+    fs.remove("/r/cache/entry");
+    t.key(KeyCode::Char('r'));
+    assert!(t.settle());
+    assert_ne!(res(&t).identity(), original.identity());
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().view, View::Explorer);
+    assert_eq!(t.app().list_len(), 0);
+    assert!(t.app().highlighted().is_none());
+    assert!(!t.render().contains("Details · Esc closes"));
+    assert_eq!(t.app().mode, Mode::Normal);
+    assert!(!t.app().details && !t.app().details_focus);
+
+    t.key(KeyCode::Left);
+    assert_eq!(highlighted_path(&t), "/r/cache");
+}
+
+#[test]
+fn t6b_a_fallback_highlight_does_not_restore_the_removed_entry_details() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a-entry", 200, 200)
+        .file("/r/z-fallback", 100, 100);
+    let mut t = ready(&fs, &["/r"], 80, 20);
+    assert_eq!(highlighted_path(&t), "/r/a-entry");
+    let old_id = t.app().highlighted();
+    t.key(KeyCode::Char('i'));
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+
+    fs.remove("/r/a-entry");
+    t.key(KeyCode::Char('r'));
+    assert!(t.settle());
+    t.key(KeyCode::Esc);
+    assert_eq!(highlighted_path(&t), "/r/z-fallback");
+    assert_eq!(
+        t.app().highlighted(),
+        old_id,
+        "the new scan reused the node id"
+    );
+    assert_eq!(t.app().mode, Mode::Normal);
+    assert!(!t.app().details && !t.app().details_focus);
+    assert!(!t.render().contains("Details · Esc closes"));
+}
+
+#[test]
+fn t6b_a_retained_highlight_restores_details_at_the_current_terminal_size() {
+    let fs = Arc::new(MemFs::new());
+    let entry = "/r/this-entry-has-a-long-name-for-a-scrollable-details-panel";
+    fs.file(entry, 200, 200);
+    let mut t = ready(&fs, &["/r"], 80, 10);
+    let old_id = t.app().highlighted();
+    t.key(KeyCode::Char('i'));
+    t.key(KeyCode::Char('G'));
+    let scroll = t.app().details_scroll;
+    assert!(scroll > 0);
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Details);
+    assert_eq!(t.app().details_scroll, scroll);
+
+    t.key(KeyCode::Char('p'));
+    t.resize(120, 10);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Normal);
+    assert!(t.app().details && t.app().details_focus);
+    assert!(t.app().details_scroll <= scroll);
+    assert!(t.render().contains("Details · Esc back"));
+
+    t.key(KeyCode::Char('p'));
+    fs.file("/r/a-smaller-entry", 100, 100);
+    t.key(KeyCode::Char('r'));
+    assert!(t.settle());
+    t.resize(80, 10);
+    t.key(KeyCode::Esc);
+    assert_eq!(highlighted_path(&t), entry);
+    assert_ne!(t.app().highlighted(), old_id);
+    assert_eq!(t.app().mode, Mode::Details);
+    assert_eq!(t.app().details_scroll, 0);
+    assert!(t.render().contains("Details · Esc closes"));
+
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    t.resize(39, 9);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Normal);
+    t.resize(80, 10);
+    assert!(!t.render().contains("Details · Esc closes"));
+}
+
+#[test]
+fn t6b_a_delayed_files_result_does_not_reopen_details() {
+    use sweep::tui::{
+        Runtime,
+        query::{self, QueryWorker, Spec},
+    };
+    let (entered, rx) = crossbeam_channel::bounded(1);
+    let (release, wait) = crossbeam_channel::bounded(0);
+    let worker = QueryWorker::spawn_with(Arc::new(move |q, stop| {
+        if q.generation == 2 && matches!(q.spec, Spec::Files(_)) {
+            entered.send(()).unwrap();
+            wait.recv().ok()?;
+        }
+        query::execute(q, stop)
+    }))
+    .unwrap();
+    let fs = fixture();
+    let rt = Runtime::with_queries(
+        Engine::new(fs, 2),
+        config(&["/r"]),
+        env(),
+        std::time::Instant::now(),
+        worker,
+    )
+    .unwrap();
+    let mut t = Harness::with_runtime(rt, 120, 24);
+    assert!(t.settle());
+    t.key(KeyCode::Char('3'));
+    assert!(t.settle());
+    let entry = highlighted_path(&t);
+    t.key(KeyCode::Char('I'));
+    assert!(t.app().details && t.app().details_focus);
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+
+    t.key(KeyCode::Char('r'));
+    assert!(t.settle());
+    t.resize(80, 20);
+    t.key(KeyCode::Esc);
+    rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(t.app().view, View::Files);
+    assert!(t.app().files.list.pending.is_some());
+    assert!(t.app().highlighted().is_none());
+    assert_eq!(t.app().mode, Mode::Normal);
+    assert!(!t.app().details && !t.app().details_focus);
+
+    release.send(()).unwrap();
+    assert!(t.settle());
+    assert_eq!(highlighted_path(&t), entry);
+    assert_eq!(t.app().mode, Mode::Normal);
+    assert!(!t.app().details && !t.app().details_focus);
+    t.resize(120, 24);
+    assert!(!t.render().contains("Details"));
+    t.key(KeyCode::Char('I'));
+    assert!(t.render().contains("Details · Esc back"));
+}
+
+#[test]
 fn t6_23_to_28_diagnostics_summary_and_small_terminal_rendering() {
     let fs = review_fixture();
     let mut t = ready(&fs, &["/r"], 120, 30);
@@ -2442,8 +2603,14 @@ fn t6_16_17_20_rapid_changes_reject_obsolete_accounting_and_handles() {
 fn t6_19_failed_rescan_and_completion_racing_with_cancel_preserve_review() {
     use sweep::tui::driver::ProgressEvent;
     let fs = review_fixture();
-    let mut t = ready(&fs, &["/r"], 100, 24);
-    open_review(&mut t);
+    let mut t = ready(&fs, &["/r"], 100, 10);
+    let inspected = highlighted_path(&t);
+    t.key(KeyCode::Char('i'));
+    t.key(KeyCode::Char('G'));
+    let scroll = t.app().details_scroll;
+    assert!(scroll > 0);
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
     t.key(KeyCode::Char('A'));
     assert!(t.settle());
     let original = res(&t);
@@ -2481,6 +2648,11 @@ fn t6_19_failed_rescan_and_completion_racing_with_cancel_preserve_review() {
     assert_eq!(t.app().review.selected(), 2);
     assert_eq!(t.app().review.plan.as_ref().unwrap().0.identity(), identity);
     assert!(Arc::ptr_eq(&res(&t), &original));
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Details);
+    assert_eq!(highlighted_path(&t), inspected);
+    assert_eq!(t.app().details_scroll, scroll);
+    t.key(KeyCode::Char('p'));
     t.key(KeyCode::Char('r'));
     t.key(KeyCode::Char('y'));
     let generation = t.app().generation;
@@ -2496,6 +2668,10 @@ fn t6_19_failed_rescan_and_completion_racing_with_cancel_preserve_review() {
         t.app().data.as_ref().unwrap().request.scope
     );
     assert_eq!(t.app().review.selected(), 2);
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Details);
+    assert_eq!(highlighted_path(&t), inspected);
+    assert_eq!(t.app().details_scroll, scroll);
 }
 #[test]
 fn t6_09_descendant_and_details_entry_never_select_an_enclosing_unit() {

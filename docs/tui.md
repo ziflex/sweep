@@ -611,8 +611,13 @@ in filter inputs never trigger
 commands.
 
 Ordinary details and Review details keep separate focus and scroll positions.
-Esc returns to the originating view and adapts its details to the current
-terminal width. Tab, Shift+Tab, and the numbered view keys keep their usual
+Esc returns to the originating view. Existing navigation reconciliation sets
+its position. Details resume only if the current highlight resolves to the
+previously inspected path and the terminal can display them. A fallback row,
+an empty list, or a pending query closes details and returns focus to the list.
+Later query results leave details closed. A retained inspection adapts to the
+current terminal size and starts at the top after successful replacement.
+Tab, Shift+Tab, and the numbered view keys keep their usual
 destinations outside text entry and confirmations. The diagnostic footer
 uses one row, so diagnostic pages hold one fewer item than candidate pages.
 Details scroll within their border, and the selected-unit summary scrolls
@@ -649,7 +654,8 @@ rescan runs, Review continues to show observations from the original scan.
 A successful rescan clears the prepared Review plan, candidate handles, Review
 selection, estimates, and pending jobs. Ordinary storage selections are
 reconciled by object identity at the same path. Cancellation or failure keeps
-the original scan, both selections, and valid Review accounting. The same rule
+the original scan, both selections, valid Review accounting, and valid
+ordinary inspection and scroll state. The same rule
 holds when cancellation races with finalization or completion. A cancelled
 initial scan can still yield a browsable partial result.
 

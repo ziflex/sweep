@@ -727,15 +727,22 @@ impl App {
             self.details_entry = h;
             self.details_scroll = 0;
         }
-        let shown = matches!(self.mode, Mode::Details) || (self.details && self.details_as_panel());
-        if !shown && self.mode == Mode::Normal {
-            self.details_focus = false;
-        }
         if let Some(id) = h
             && let Some((lines, height)) = super::views::details::line_count(self, id)
         {
             self.details_scroll = self.details_scroll.min(lines.saturating_sub(height));
+        } else if self.mode == Mode::Details || self.details_focus {
+            self.dismiss_details();
         }
+    }
+
+    fn dismiss_details(&mut self) {
+        if self.mode == Mode::Details {
+            self.mode = Mode::Normal;
+        }
+        self.details = false;
+        self.details_focus = false;
+        self.details_scroll = 0;
     }
 
     /// Scrolls the details (focused panel or modal); `false` if `k` is not
@@ -908,6 +915,16 @@ impl App {
             let row = self.explorer_row().map(|d| locate::path_of(r, d));
             (r.clone(), sel, dir, row)
         });
+        // Review keeps the ordinary inspection suspended. Carry its entry
+        // by path like navigation, since node ids belong to one scan.
+        self.details_entry = self
+            .review
+            .origin
+            .filter(|&(_, modal)| modal || self.details)
+            .and(self.details_entry)
+            .and_then(|id| self.result().map(|old| locate::path_of(old, id)))
+            .and_then(|path| locate::find(&result, &path));
+        self.details_scroll = 0;
         let request = self.request.clone();
         let had_review = self.review.preparation != super::review::Preparation::NotPrepared;
         self.invalidate_review();
@@ -1657,20 +1674,20 @@ impl App {
             self.enter_review(false);
             return;
         }
-        if self.view == View::Review {
+        let origin = if self.view == View::Review {
             let origin = self.review.origin.take();
             self.review.contextual = None;
-            self.mode = if origin == Some((v, true)) {
-                Mode::Details
-            } else {
-                Mode::Normal
-            };
-            if origin.is_none_or(|(origin, _)| origin != v) {
+            self.mode = Mode::Normal;
+            if origin.is_none_or(|(view, _)| view != v) {
                 self.details_focus = false;
             }
-        } else if v != self.view && self.mode == Mode::Details {
-            self.mode = Mode::Normal;
-        }
+            origin
+        } else {
+            if v != self.view && self.mode == Mode::Details {
+                self.mode = Mode::Normal;
+            }
+            None
+        };
         self.view = v;
         match v {
             View::Explorer if self.explorer.dir.is_none() => {
@@ -1692,6 +1709,16 @@ impl App {
             _ => {}
         }
         self.clamp_all();
+        if let Some((view, modal)) = origin
+            && view == v
+            && (modal || self.details)
+        {
+            if self.details_entry.is_none() || self.details_entry != self.highlighted() {
+                self.dismiss_details();
+            } else if modal {
+                self.mode = Mode::Details;
+            }
+        }
     }
 
     fn move_cursor(&mut self, mv: Move) {
