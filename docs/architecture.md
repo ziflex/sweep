@@ -705,8 +705,14 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
   See [planning.md](planning.md).
 * **Live qualification** uses a request-bound worker and native read-only
   observers. It reconstructs a scoped classifier input and collects a single
-  process inventory per selection. Reports retain observations and no open
-  descriptors. The [qualification contract](qualification.md) records the
+  process inventory per selection. Each unit retains bounded summaries
+  by reason and origin. Both mount samples are scoped to the reviewed
+  namespace independently of directory traversal. Local failures preserve
+  partial listings and evidence from other bound siblings. The inspector
+  evaluates each typed requirement after gathering the evidence. Only a
+  complete applicable observation can support a positive result. Reports
+  retain representative paths, counts and intervals without descriptors.
+  The [qualification contract](qualification.md) records the
   requirements for a separate, explicitly reviewed execution feature.
 * **History.** `ScanResult` and the JSON report are plain data.
 

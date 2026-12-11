@@ -1,8 +1,8 @@
-use super::{Reason, Source, Unit};
+use super::{Origin, Reason, Source, Unit, evidence::Evidence};
 use crate::classify::classify;
-use crate::plan::{Plan, QualificationState as Q, Requirement, UnitAssessment};
+use crate::plan::{Plan, UnitAssessment};
 use crate::platform::{Kind, Meta};
-use crate::policy::Precondition as P;
+use crate::policy::Disposition;
 use crate::storage::{
     AllocId, ChildSpec, Node, NodeId, RootRecord, RootStatus, ScanBuilder, State,
 };
@@ -20,6 +20,8 @@ pub struct Directory {
     pub meta: Meta,
     pub children: BTreeMap<Vec<u8>, Meta>,
     pub boundary: Option<bool>,
+    /// A failed or truncated enumeration still carries positive observations.
+    pub partial: Option<(Reason, PathBuf)>,
 }
 /// Each call walks from the resolved root, verifies the supplied observed
 /// anchors, and releases all descriptors before returning. A listing must
@@ -52,120 +54,62 @@ pub(crate) fn object(m: &Meta) -> AllocId {
     }
 }
 type Failure = (Reason, PathBuf);
-fn compare(n: Node<'_>, m: &Meta) -> Result<(), Reason> {
+// Only a strong correspondence permits a directory walk. Missing change
+// fields limit coverage independently of any differences in the other fields.
+fn compare(n: Node<'_>, m: &Meta, path: &Path, observed: &mut Evidence) -> bool {
+    let mut record = |r| observed.record(Origin::Listing, r, path);
     if n.kind() != m.kind {
-        return Err(Reason::KindChanged);
+        record(Reason::KindChanged);
+        return false;
     }
-    let old = n.object_id().ok_or(Reason::WeakIdentity)?;
-    if old.dev != m.dev || old.ino != m.ino {
-        return Err(Reason::Replaced);
+    let Some(old) = n.object_id() else {
+        record(Reason::WeakIdentity);
+        return false;
+    };
+    if old.dev != m.dev || old.ino != m.ino || (!old.weak() && m.btime != 0 && old.btime != m.btime)
+    {
+        record(Reason::Replaced);
+        return false;
     }
     if old.weak() || m.btime == 0 {
-        return Err(Reason::WeakIdentity);
+        record(Reason::WeakIdentity);
+        return false;
     }
-    if old.btime != m.btime {
-        return Err(Reason::Replaced);
-    }
-    if n.ctime_ns() == 0
-        || n.mtime_ns() == 0
-        || n.mode() == 0
-        || m.mode == 0
-        || m.ctime == 0
-        || m.mtime == 0
-    {
-        return Err(Reason::MetadataUnavailable);
-    }
-    if !n.is_dir() && (n.nlink() == 0 || m.nlink == 0) {
-        return Err(Reason::WeakIdentity);
-    }
-    if !n.is_dir() && n.nlink() != m.nlink {
-        return Err(Reason::LinksChanged);
-    }
-    if n.mode() != m.mode
-        || n.mtime_ns() != m.mtime
-        || n.ctime_ns() != m.ctime
-        || n.logical() != m.size
-        || n.allocated() != m.allocated
-    {
-        return Err(Reason::MetadataChanged);
-    }
-    // Access time can be changed by this inspection itself. A mismatch is
-    // descriptive only. An absent optional bulk timestamp cannot prove stability.
-    Ok(())
-}
-fn changed(r: &Reason) -> bool {
-    matches!(
-        r,
-        Reason::Added
-            | Reason::Missing
-            | Reason::KindChanged
-            | Reason::Replaced
-            | Reason::DirectoryChanged
-            | Reason::LinksChanged
-            | Reason::MetadataChanged
-            | Reason::ProtectedDescendant
-            | Reason::PolicyChanged
-            | Reason::Boundary
-    )
-}
-fn remember_failure(existing: &mut Option<Failure>, reason: Reason, path: PathBuf) {
-    // A later coverage gap cannot erase a known contradiction.
-    if existing.as_ref().is_none_or(|(earlier, _)| {
-        !changed(earlier) || changed(&reason) && *earlier == Reason::MetadataChanged
-    }) {
-        *existing = Some((reason, path))
-    }
-}
-// A contradiction of one requirement may only prevent observing another.
-// Keep the unit-level drift even when its cause cannot disprove a particular check.
-fn contradicts(requirement: Requirement, reason: &Reason) -> bool {
-    match requirement {
-        Requirement::Policy(P::IdentityRevalidated) => matches!(
-            reason,
-            Reason::Missing | Reason::Replaced | Reason::KindChanged
-        ),
-        Requirement::Policy(P::ObservationComplete) => matches!(
-            reason,
-            Reason::Added
-                | Reason::Missing
-                | Reason::Replaced
-                | Reason::KindChanged
-                | Reason::LinksChanged
-                | Reason::MetadataChanged
-                | Reason::DirectoryChanged
-        ),
-        Requirement::Policy(P::NoProtectedDescendants) => *reason == Reason::ProtectedDescendant,
-        Requirement::Policy(P::ClassificationConfirmed) => *reason == Reason::PolicyChanged,
-        Requirement::FilesystemBoundaryAbsent => *reason == Reason::Boundary,
-        _ => false,
-    }
-}
-fn set(
-    unit: &mut Unit,
-    source: Source,
-    result: Result<(), Failure>,
-    start: SystemTime,
-    duration: Duration,
-) {
-    for c in unit.checks.iter_mut().filter(|c| c.source == source) {
-        c.start = start;
-        c.duration = duration;
-        match &result {
-            Ok(()) => {
-                c.state = Q::Satisfied;
-                c.reason = Reason::Matched
-            }
-            Err((r, path)) => {
-                c.state = if contradicts(c.requirement, r) {
-                    Q::Unsatisfied
-                } else {
-                    Q::Indeterminate
-                };
-                c.reason = r.clone();
-                c.path = Some(path.clone());
-                unit.needs_new_plan |= changed(r);
-            }
+    if !n.is_dir() {
+        if n.nlink() == 0 || m.nlink == 0 {
+            record(Reason::WeakIdentity);
+        } else if n.nlink() != m.nlink {
+            record(Reason::LinksChanged);
         }
+    }
+    // Access time can change due to this inspection itself.
+    let mut changed = n.logical() != m.size || n.allocated() != m.allocated;
+    let mut unavailable = false;
+    for (old, new) in [
+        (n.ctime_ns(), m.ctime),
+        (n.mtime_ns(), m.mtime),
+        (i64::from(n.mode()), i64::from(m.mode)),
+    ] {
+        if old == 0 || new == 0 {
+            unavailable = true;
+        } else {
+            changed |= old != new;
+        }
+    }
+    if unavailable {
+        record(Reason::MetadataUnavailable);
+    }
+    if changed {
+        record(Reason::MetadataChanged);
+    }
+    true
+}
+fn directory_error(observed: &mut Evidence, origin: Origin, reason: Reason, path: &Path) {
+    if reason == Reason::Boundary {
+        observed.record(Origin::DirectoryStatus, reason, path);
+        observed.record(origin, Reason::IncompleteWalk, path);
+    } else {
+        observed.record(origin, reason, path);
     }
 }
 
@@ -176,16 +120,11 @@ pub(super) fn inspect(
     mounts: Option<&Mounts>,
     stop: &dyn Fn() -> bool,
     start: SystemTime,
+    observed: &mut Evidence,
 ) -> Duration {
     let time = Instant::now();
     let mut policy_time = Duration::ZERO;
-    let mut boundary = if mounts.is_some() {
-        Ok(())
-    } else {
-        Err((Reason::MountCoverage, unit.path.clone()))
-    };
-    let mut context = Err((Reason::UnobservedContext, unit.path.clone()));
-    let mut membership: Option<Failure> = None;
+    let mut replayed = false;
     let result = (|| -> Result<(), Failure> {
         let expired = || (Reason::Superseded, unit.path.clone());
         let plan = weak.upgrade().ok_or_else(expired)?;
@@ -225,6 +164,11 @@ pub(super) fn inspect(
         let fresh = fs.live_locations(&locs, stop);
         let complete_context = single_scope && fresh.as_ref() == Some(locs.as_ref());
         let registry_changed = fresh.as_ref().is_some_and(|l| l != locs.as_ref());
+        if registry_changed {
+            observed.record(Origin::Registry, Reason::PolicyChanged, &unit.path);
+        } else if !complete_context {
+            observed.record(Origin::Registry, Reason::UnobservedContext, &unit.path);
+        }
         let replay_locations = fresh.as_ref().unwrap_or(&locs);
         // Recreate every observed ancestor binding for each walk. A moved
         // directory must never validate its path through a replacement parent.
@@ -247,7 +191,7 @@ pub(super) fn inspect(
         let mut live = ScanBuilder::new();
         let mut stack = vec![(tree, tree_path.clone(), None)];
         let mut touched = Vec::new();
-        let mut special = false;
+        let mut incomplete = false;
         while let Some((old, path, slot)) = stack.pop() {
             if stop() {
                 return Err((Reason::Cancelled, path));
@@ -255,8 +199,9 @@ pub(super) fn inspect(
             let inside = !lineage.contains(&old);
             let bindings = bindings_for(old)?;
             if inside && mounts.is_some_and(|m| m.contains_key(&path)) {
-                boundary = Err((Reason::Boundary, path.clone()));
-                return Err((Reason::Boundary, path));
+                observed.record(Origin::Listing, Reason::IncompleteWalk, &path);
+                incomplete = true;
+                continue;
             }
             let limit = weak
                 .upgrade()
@@ -265,27 +210,41 @@ pub(super) fn inspect(
                 .node(old)
                 .child_count()
                 .saturating_add(1);
-            let dir = fs
-                .directory(&path, &bindings, Some(limit), inside, stop)
-                .map_err(|r| (r, path.clone()))?;
+            let dir = match fs.directory(&path, &bindings, Some(limit), inside, stop) {
+                Ok(d) => d,
+                Err(reason) => {
+                    if slot.is_none() || stop() {
+                        return Err((reason, path));
+                    }
+                    directory_error(observed, Origin::Listing, reason, &path);
+                    incomplete = true;
+                    continue;
+                }
+            };
+            if let Some((reason, subject)) = &dir.partial {
+                observed.record(Origin::Listing, reason.clone(), subject);
+                incomplete = true;
+            }
             if inside {
                 match dir.boundary {
                     Some(true) => {
-                        boundary = Err((Reason::Boundary, path.clone()));
-                        return Err((Reason::Boundary, path));
+                        directory_error(observed, Origin::Listing, Reason::Boundary, &path);
+                        incomplete = true;
+                        continue;
                     }
-                    None => boundary = Err((Reason::MountCoverage, path.clone())),
+                    None => observed.record(Origin::DirectoryStatus, Reason::MountCoverage, &path),
                     _ => {}
                 }
             }
             let plan = weak.upgrade().ok_or_else(expired)?;
             let scan = plan.scan();
             let node = scan.node(old);
-            if let Err(r) = compare(node, &dir.meta) {
-                if r != Reason::MetadataChanged {
-                    return Err((r, path));
+            if !compare(node, &dir.meta, &path, observed) {
+                if slot.is_none() {
+                    return Err((Reason::IncompleteWalk, path));
                 }
-                membership.get_or_insert((r, path.clone()));
+                incomplete = true;
+                continue;
             }
             touched.push((path.clone(), old, dir.meta.mtime, dir.meta.ctime, inside));
             let live_id = match slot {
@@ -294,7 +253,14 @@ pub(super) fn inspect(
                     .add_tree(path.as_os_str().as_bytes(), &dir.meta, State::Scanned)
                     .map_err(|_| (Reason::InspectionFailed, path.clone()))?,
             };
-            live.set_state(live_id, State::Scanned);
+            live.set_state(
+                live_id,
+                if dir.partial.is_some() {
+                    State::Unreadable
+                } else {
+                    State::Scanned
+                },
+            );
             let first = live
                 .add_children(
                     live_id,
@@ -315,25 +281,32 @@ pub(super) fn inspect(
                     return Err((Reason::Cancelled, path));
                 }
                 let child_path = path.join(OsStr::from_bytes(name));
-                let Some(child) = node.child(name) else {
-                    remember_failure(&mut membership, Reason::Added, child_path);
+                let child = node.child(name);
+                let selected = inside || child == Some(root);
+                let boundary = selected && (m.mount_point || m.dev != dir.meta.dev);
+                if selected && m.mount_point {
+                    observed.record(Origin::DirectoryStatus, Reason::Boundary, &child_path);
+                }
+                if selected && m.dev != dir.meta.dev {
+                    observed.record(Origin::Device, Reason::Boundary, &child_path);
+                }
+                let Some(child) = child else {
+                    observed.record(Origin::Listing, Reason::Added, &child_path);
+                    incomplete |= m.kind == Kind::Dir;
                     continue;
                 };
-                let selected = inside || child == root;
-                if selected && (m.mount_point || m.dev != dir.meta.dev) {
-                    boundary = Err((Reason::Boundary, child_path.clone()));
-                    return Err((Reason::Boundary, child_path));
-                }
                 if selected && scan.node(child).atime_ns() != m.atime {
                     unit.access_time_differences += 1;
                 }
                 // Project-level markers and corroborating metadata are part of the review context.
-                if let Err(reason) = compare(scan.node(child), m) {
-                    let can_descend = reason == Reason::MetadataChanged;
-                    remember_failure(&mut membership, reason, child_path.clone());
-                    if !can_descend {
-                        continue;
-                    }
+                if !compare(scan.node(child), m, &child_path, observed) {
+                    incomplete |= m.kind == Kind::Dir || scan.node(child).is_dir();
+                    continue;
+                }
+                if boundary {
+                    incomplete = true;
+                    observed.record(Origin::Listing, Reason::IncompleteWalk, &child_path);
+                    continue;
                 }
                 if lineage.contains(&child) {
                     stack.push((
@@ -352,15 +325,19 @@ pub(super) fn inspect(
                             Some(NodeId::from_index(first.index() + i)),
                         ))
                     } else if m.kind != Kind::File {
-                        special = true
+                        observed.record(Origin::Replay, Reason::SpecialEntry, &child_path)
                     }
                 }
             }
-            if let Some(n) = node
-                .children()
-                .find(|&n| !dir.children.contains_key(scan.node(n).name_bytes()))
-            {
-                remember_failure(&mut membership, Reason::Missing, scan.node(n).path());
+            if dir.partial.is_none() {
+                for n in node.children() {
+                    if stop() {
+                        return Err((Reason::Cancelled, path));
+                    }
+                    if !dir.children.contains_key(scan.node(n).name_bytes()) {
+                        observed.record(Origin::Listing, Reason::Missing, &scan.node(n).path());
+                    }
+                }
             }
         }
         for (path, old, mtime, ctime, inside) in touched {
@@ -368,24 +345,34 @@ pub(super) fn inspect(
                 return Err((Reason::Cancelled, path));
             }
             let bindings = bindings_for(old)?;
-            let d = fs
-                .directory(&path, &bindings, None, inside, stop)
-                .map_err(|r| (r, path.clone()))?;
-            if d.meta.mtime != mtime || d.meta.ctime != ctime {
-                return Err((Reason::DirectoryChanged, path));
+            let d = match fs.directory(&path, &bindings, None, inside, stop) {
+                Ok(d) => d,
+                Err(reason) => {
+                    directory_error(observed, Origin::Recheck, reason, &path);
+                    incomplete = true;
+                    continue;
+                }
+            };
+            if let Some((reason, subject)) = &d.partial {
+                observed.record(Origin::Recheck, reason.clone(), subject);
+                incomplete = true;
             }
-            if inside
-                && d.boundary != Some(false)
-                && !matches!(&boundary, Err((Reason::Boundary, _)))
-            {
-                boundary = Err((
-                    if d.boundary == Some(true) {
-                        Reason::Boundary
-                    } else {
-                        Reason::MountCoverage
-                    },
-                    path,
-                ));
+            if inside && d.boundary != Some(false) {
+                let reason = if d.boundary == Some(true) {
+                    Reason::Boundary
+                } else {
+                    Reason::MountCoverage
+                };
+                observed.record(Origin::DirectoryStatus, reason, &path);
+            }
+            let times = [(d.meta.mtime, mtime), (d.meta.ctime, ctime)];
+            if times.iter().any(|&(a, b)| a == 0 || b == 0) {
+                observed.record(Origin::Recheck, Reason::MetadataUnavailable, &path);
+                incomplete = true;
+            }
+            if times.iter().any(|&(a, b)| a != 0 && b != 0 && a != b) {
+                observed.record(Origin::Recheck, Reason::DirectoryChanged, &path);
+                incomplete = true;
             }
         }
         let t = Instant::now();
@@ -399,21 +386,25 @@ pub(super) fn inspect(
         let scoped = live.finish(roots, Default::default());
         let labels = classify(&scoped, replay_locations, 0, stop)
             .ok_or_else(|| (Reason::Cancelled, unit.path.clone()))?;
-        let live_root = crate::storage::locate::find(&scoped, unit.path.as_os_str().as_bytes())
-            .ok_or((Reason::Missing, unit.path.clone()))?;
+        let Some(live_root) =
+            crate::storage::locate::find(&scoped, unit.path.as_os_str().as_bytes())
+        else {
+            policy_time = t.elapsed();
+            return Ok(());
+        };
         let registry = crate::policy::Registry::builtin()
             .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
         let tools = crate::policy::ToolContext::default();
         let assessor = crate::policy::Assessor::new(&scoped, &labels, &registry, &tools, stop)
             .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
         let assessment = assessor.assess(live_root);
-        let observed = labels
+        let effective = labels
             .effective(&scoped, live_root)
             .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
-        let same_rules = observed
+        let same_rules = effective
             .primary
             .into_iter()
-            .chain(observed.also)
+            .chain(effective.also)
             .map(|e| {
                 (
                     e.rule,
@@ -424,49 +415,42 @@ pub(super) fn inspect(
             })
             .eq(expected_rules);
         let equivalent = same_rules && UnitAssessment::from(&assessment) == expected_assessment;
-        if assessment.disposition == crate::policy::Disposition::Protected {
-            context = Err((Reason::ProtectedDescendant, unit.path.clone()))
-        } else if registry_changed || (!equivalent && complete_context) {
-            context = Err((Reason::PolicyChanged, unit.path.clone()))
-        } else if equivalent && complete_context && !special && membership.is_none() {
-            context = Ok(())
-        } else if special {
-            context = Err((Reason::SpecialEntry, unit.path.clone()))
+        if assessment.disposition == Disposition::Protected {
+            let example = assessment.reasons.iter().find_map(|reason| match reason {
+                crate::policy::Reason::Descendants {
+                    strictest: Disposition::Protected,
+                    example,
+                    ..
+                } => Some(scoped.node(*example).path()),
+                _ => None,
+            });
+            observed.record(
+                Origin::Replay,
+                Reason::ProtectedDescendant,
+                example.as_deref().unwrap_or(&unit.path),
+            );
         }
+        if !equivalent && complete_context && !incomplete {
+            observed.record(Origin::Replay, Reason::PolicyChanged, &unit.path);
+        }
+        replayed = true;
         policy_time = t.elapsed();
         Ok(())
     })();
-    if let Some((_, path)) = &membership
-        && boundary.is_ok()
-    {
-        boundary = Err((Reason::MountCoverage, path.clone()))
+    if let Err((reason, path)) = result {
+        directory_error(observed, Origin::Listing, reason, &path);
     }
-    if let Err((r, path)) = &result {
-        if r == &Reason::Boundary {
-            boundary = Err((r.clone(), path.clone()))
-        } else if boundary.is_ok() {
-            boundary = Err((Reason::MountCoverage, path.clone()))
-        }
-        if changed(r) && context.is_ok() {
-            context = Err((Reason::UnobservedContext, path.clone()))
-        }
+    if observed.has(Source::Namespace) {
+        observed.record(Origin::MountComparison, Reason::MountCoverage, &unit.path);
     }
-    if let Err((r, p)) = result {
-        remember_failure(&mut membership, r, p)
+    if !replayed || observed.has(Source::Namespace) {
+        observed.record(Origin::Replay, Reason::UnobservedContext, &unit.path);
     }
-    let namespace = membership.map_or(Ok(()), Err);
-    set(unit, Source::Namespace, namespace, start, time.elapsed());
-    set(unit, Source::PolicyContext, context, start, time.elapsed());
-    set(unit, Source::MountStatus, boundary, start, time.elapsed());
+    let duration = time.elapsed();
     for c in &mut unit.checks {
-        if c.source == Source::Namespace
-            && !matches!(
-                c.requirement,
-                Requirement::Policy(P::ObservationComplete | P::IdentityRevalidated)
-            )
-        {
-            c.state = Q::Indeterminate;
-            c.reason = Reason::UnimplementedRequirement;
+        if matches!(c.source, Source::Namespace | Source::PolicyContext) {
+            c.start = start;
+            c.duration = duration;
         }
     }
     policy_time

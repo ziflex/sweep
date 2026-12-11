@@ -388,19 +388,25 @@ mod tests {
             return;
         };
         let d = Path::new(&dir);
-        std::env::set_current_dir(d).unwrap();
-        let _read = fs::File::open("read").unwrap();
-        let write = fs::OpenOptions::new().write(true).open("write").unwrap();
-        let mut lock = libc::flock {
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
-            l_type: libc::F_WRLCK,
-            l_whence: libc::SEEK_SET as i16,
-        };
-        // SAFETY: this test child sets a record lock on its own isolated fixture descriptor.
-        let rc = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETLK, &raw mut lock) };
-        assert_eq!(rc, 0);
+        let cwd = std::env::var_os("SWEEP_RESOURCE_CWD");
+        std::env::set_current_dir(cwd.as_deref().map(Path::new).unwrap_or(d)).unwrap();
+        let _read = fs::File::open(d.join("read")).unwrap();
+        let write = fs::OpenOptions::new()
+            .write(true)
+            .open(d.join("write"))
+            .unwrap();
+        if cwd.is_none() {
+            let mut lock = libc::flock {
+                l_start: 0,
+                l_len: 0,
+                l_pid: 0,
+                l_type: libc::F_WRLCK,
+                l_whence: libc::SEEK_SET as i16,
+            };
+            // SAFETY: this test child sets a record lock on its own isolated fixture descriptor.
+            let rc = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETLK, &raw mut lock) };
+            assert_eq!(rc, 0);
+        }
         let mut maps = Vec::new();
         for (name, flags, prot) in [
             ("private", libc::MAP_PRIVATE, 3),
@@ -410,7 +416,7 @@ mod tests {
             let file = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(name)
+                .open(d.join(name))
                 .unwrap();
             // SAFETY: a private fixture has at least one page, a valid fd and checked mmap result.
             let ptr =
@@ -457,23 +463,7 @@ mod tests {
                 vec![i],
             );
         }
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "platform::darwin::processes::tests::child_resources",
-                "--nocapture",
-            ])
-            .env(FIXTURE, tmp.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        while !line.contains("fixture-ready") {
-            line.clear();
-            assert_ne!(output.read_line(&mut line).unwrap(), 0);
-        }
+        let mut child = ready_child(tmp.path(), None);
         let pid = child.id() as i32;
         assert!(pids().unwrap().0.contains(&pid));
         fs::rename(tmp.path().join("write"), tmp.path().join("renamed")).unwrap();
@@ -547,5 +537,341 @@ mod tests {
                 || (i == 3 && hits.contains(&(i, Use::WritableMappingUnresolved)));
             assert!(observed, "missing {usage:?} · {hits:?}");
         }
+    }
+    fn ready_child(path: &Path, cwd: Option<&Path>) -> std::process::Child {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        if let Some(cwd) = cwd {
+            command.env("SWEEP_RESOURCE_CWD", cwd);
+        }
+        let mut child = command
+            .args([
+                "--exact",
+                "platform::darwin::processes::tests::child_resources",
+                "--nocapture",
+            ])
+            .env(FIXTURE, path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("fixture-ready") {
+            line.clear();
+            assert_ne!(output.read_line(&mut line).unwrap(), 0);
+        }
+        child.stdout = Some(output.into_inner());
+        child
+    }
+
+    const WORKFLOW: &str = "SWEEP_NATIVE_WORKFLOW";
+    const CASES: [&str; 6] = ["cwd", "read", "write", "private", "shared", "mapping"];
+
+    // Run in a separate process so no test changes the environment of another
+    // resolver. The production registry and live observer each resolve it.
+    #[test]
+    fn q7a_native_workflow() {
+        use crate::{
+            classify::{Locations, classify},
+            plan::{Plan, QualificationState as Q, Requirement, Status},
+            platform::darwin::{Backend, Darwin, live::Live},
+            policy::Precondition as P,
+            qualify::{FileObserver, Outcome, Progress, Reason, Report, Request, Unit},
+            scanner::{CancelToken, Engine, ScanOptions},
+            targets,
+            tui::live::native,
+        };
+        use std::{
+            cell::{Cell, RefCell},
+            os::unix::fs::PermissionsExt,
+            sync::Arc,
+        };
+        let Some(home) = std::env::var_os(WORKFLOW) else {
+            // The default Darwin temp directory falls inside a registered
+            // system storage location and would change the candidate policy.
+            let tmp = tempfile::tempdir_in("/private/tmp").unwrap();
+            let home = fs::canonicalize(tmp.path()).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "platform::darwin::processes::tests::q7a_native_workflow",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(WORKFLOW, &home)
+                .env("GOENV", "off")
+                .env("HOMEBREW_CACHE", home.join("brew-cache"))
+                .current_dir(&home)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let home = Path::new(&home);
+        let projects = home.join("projects");
+        let resources = home.join("resources");
+        fs::create_dir(&resources).unwrap();
+        for name in CASES {
+            let project = projects.join(name);
+            let target = project.join("target");
+            fs::create_dir_all(target.join("debug")).unwrap();
+            fs::write(
+                project.join("Cargo.toml"),
+                b"[package]\nname = \"fixture\"\nversion = \"0.0.1\"\n",
+            )
+            .unwrap();
+            fs::write(target.join("CACHEDIR.TAG"), b"fixture").unwrap();
+            fs::write(target.join("debug/out"), [0u8; 4096]).unwrap();
+            if name != "cwd" {
+                // The held name is outside every reviewed unit.
+                fs::hard_link(target.join("debug/out"), resources.join(name)).unwrap();
+            }
+        }
+        let resolved = targets::resolve(&targets::Env {
+            home: home.to_owned(),
+            getenv: &targets::system_getenv,
+            read_file: &targets::system_read_file,
+            probe: None,
+        });
+        let locations = Locations::from_targets(home, &resolved);
+        assert!(!locations.targets.is_empty());
+        assert!(Live.live_locations(&locations, &|| false).as_ref() == Some(&locations));
+        let scan = Arc::new(
+            Engine::new(Darwin::new(Backend::Bulk), 2)
+                .scan(
+                    &ScanOptions::new(vec![projects.clone()]),
+                    &CancelToken::new(),
+                    None,
+                )
+                .unwrap(),
+        );
+        let labels = classify(&scan, &locations, 0, &|| false).unwrap();
+        let plan = Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap());
+        let mut selection = plan.selection();
+        for candidate in plan
+            .candidates()
+            .iter()
+            .filter(|c| c.status() == Status::Potential)
+        {
+            selection.select(&plan, candidate.id()).unwrap();
+        }
+        let before = selection.totals(&plan, &|| false).unwrap();
+        let request = Request::new(&plan, &selection, 1).unwrap();
+        let inspect = |name: &str, stop: &dyn Fn() -> bool, progress: &dyn Fn(Progress)| {
+            let report = native(&request, stop, progress).unwrap();
+            assert_eq!(report.binding(), request.binding());
+            assert_eq!(report.units().len(), CASES.len());
+            assert_eq!(selection.totals(&plan, &|| false).unwrap(), before);
+            assert!(
+                selection
+                    .ids(&plan)
+                    .unwrap()
+                    .eq(report.units().iter().map(|u| &u.id))
+            );
+            let associations = report
+                .units()
+                .iter()
+                .map(|u| u.uses.len() + u.omitted_uses)
+                .sum::<usize>();
+            println!(
+                "{name} {:?} associations={associations} filesystem={:?} replay={:?} inventory={:?} total={:?}",
+                report.coverage(),
+                report.filesystem_time(),
+                report.policy_time(),
+                report.process_time(),
+                report.elapsed()
+            );
+            report
+        };
+        fn state(unit: &Unit, req: Requirement) -> Q {
+            unit.checks
+                .iter()
+                .find(|c| c.requirement == req)
+                .unwrap()
+                .state
+        }
+        let unit = |report: &Report, name: &str| {
+            report
+                .units()
+                .iter()
+                .position(|u| u.path == projects.join(name).join("target"))
+                .unwrap()
+        };
+        let descriptors = || fs::read_dir("/dev/fd").unwrap().count();
+        let initial = descriptors();
+        let quiet = inspect("stable", &|| false, &|_| {});
+        assert_eq!(descriptors(), initial);
+        assert!(quiet.coverage().listed > 0 && quiet.coverage().identified > 0);
+        for u in quiet.units() {
+            for requirement in [
+                Requirement::Policy(P::IdentityRevalidated),
+                Requirement::Policy(P::ObservationComplete),
+                Requirement::Policy(P::NoProtectedDescendants),
+                Requirement::FilesystemBoundaryAbsent,
+            ] {
+                assert_eq!(
+                    state(u, requirement),
+                    Q::Satisfied,
+                    "{requirement:?} {:?}",
+                    u.findings
+                );
+            }
+            assert!(!u.needs_new_plan);
+            assert_eq!(
+                state(u, Requirement::Policy(P::AppStopped)),
+                Q::Indeterminate
+            );
+            let writer = u.uses.iter().any(|r| r.usage.writer());
+            assert_eq!(
+                state(u, Requirement::NoActiveWriter),
+                if writer {
+                    Q::Unsatisfied
+                } else {
+                    Q::Indeterminate
+                }
+            );
+            assert_eq!(
+                u.outcome,
+                if u.uses.iter().any(|r| r.usage.known_use()) {
+                    Outcome::Blocked
+                } else {
+                    Outcome::Insufficient
+                }
+            );
+        }
+
+        let mut child = ready_child(&resources, Some(&projects.join("cwd/target/debug")));
+        let pid = child.id() as i32;
+        let active = inspect("active", &|| false, &|_| {});
+        for (name, expected) in CASES.into_iter().zip([
+            Use::WorkingDirectory,
+            Use::ReadDescriptor,
+            Use::WritableDescriptor,
+            Use::CopyOnWriteMapping,
+            Use::WritableMappingUnresolved,
+            Use::ReadMapping,
+        ]) {
+            let u = &active.units()[unit(&active, name)];
+            let hit = u
+                .uses
+                .iter()
+                .find(|r| r.pid == pid)
+                .expect("missing controlled resource");
+            println!("fixture {name} {:?}", hit.usage);
+            assert!(
+                hit.usage == expected
+                    || (name == "private" && hit.usage == Use::WritableMappingUnresolved)
+                    || (name == "shared"
+                        && matches!(
+                            hit.usage,
+                            Use::SharedWritableMapping | Use::CopyOnWriteMapping
+                        ))
+            );
+            assert_eq!(u.outcome, Outcome::Blocked);
+            assert!(!u.needs_new_plan);
+            assert_eq!(
+                state(u, Requirement::Policy(P::AppStopped)),
+                Q::Indeterminate
+            );
+            assert_eq!(
+                state(u, Requirement::NoActiveWriter),
+                if u.uses.iter().any(|r| r.usage.writer()) {
+                    Q::Unsatisfied
+                } else {
+                    Q::Indeterminate
+                }
+            );
+        }
+        // Processes polls once before taking the list. Its next poll is in
+        // inventory_with, before the first identity lookup for that frozen list.
+        let processing = Cell::new(false);
+        let calls = Cell::new(0);
+        let child = RefCell::new(&mut child);
+        let lost = inspect(
+            "child exit",
+            &|| {
+                if processing.get() {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 2 {
+                        let mut c = child.borrow_mut();
+                        drop(c.stdin.take());
+                        assert!(c.wait().unwrap().success());
+                        drop(c.stdout.take());
+                    }
+                }
+                false
+            },
+            &|p| processing.set(matches!(p, Progress::Processes)),
+        );
+        assert!(calls.get() >= 2 && lost.coverage().lost > 0 && lost.coverage().partial());
+        assert!(
+            lost.units()
+                .iter()
+                .all(|u| u.uses.iter().all(|r| r.pid != pid))
+        );
+        assert_eq!(descriptors(), initial);
+        let polls = Cell::new(0);
+        let cancelled = inspect(
+            "cancel",
+            &|| {
+                if processing.get() {
+                    polls.set(polls.get() + 1);
+                }
+                polls.get() >= 8
+            },
+            &|p| {
+                if matches!(p, Progress::Processes) {
+                    processing.set(true);
+                }
+            },
+        );
+        assert!(cancelled.coverage().partial());
+        assert!(
+            cancelled
+                .units()
+                .iter()
+                .all(|u| u.outcome == Outcome::Cancelled)
+        );
+
+        fs::remove_file(projects.join("read/Cargo.toml")).unwrap();
+        fs::write(projects.join("write/target/debug/new"), b"new").unwrap();
+        fs::write(projects.join("private/target/debug/out"), b"changed").unwrap();
+        fs::remove_file(projects.join("mapping/target/debug/out")).unwrap();
+        fs::write(projects.join("mapping/target/debug/out"), b"changed").unwrap();
+        let denied = projects.join("shared/target/debug");
+        let mode = fs::metadata(&denied).unwrap().permissions();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        let drift = inspect("drift", &|| false, &|_| {});
+        fs::set_permissions(&denied, mode).unwrap();
+        for (name, reason) in [
+            ("read", Reason::Missing),
+            ("read", Reason::PolicyChanged),
+            ("write", Reason::Added),
+            ("private", Reason::MetadataChanged),
+            ("mapping", Reason::Replaced),
+        ] {
+            let u = &drift.units()[unit(&drift, name)];
+            assert_eq!(u.outcome, Outcome::Blocked);
+            assert!(
+                u.needs_new_plan && u.findings.iter().any(|f| f.reason == reason),
+                "{name} {:?}",
+                u.findings
+            );
+        }
+        let restricted = &drift.units()[unit(&drift, "shared")];
+        if rustix::process::geteuid().is_root() {
+            println!("directory denial unavailable as root");
+        } else {
+            assert!(
+                restricted
+                    .findings
+                    .iter()
+                    .any(|f| matches!(f.reason, Reason::Unreadable(libc::EACCES | libc::EPERM)))
+            );
+        }
+        fs::write(home.join(".npmrc"), b"").unwrap();
+        assert!(Live.live_locations(&locations, &|| false).is_none());
+        println!("descriptors before={initial} after={}", descriptors());
+        assert_eq!(descriptors(), initial);
     }
 }

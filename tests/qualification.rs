@@ -307,3 +307,28 @@ fn repeated_inspections_release_directory_descriptors() {
     }
     println!("open descriptors before and after each inspection: {start}");
 }
+
+#[test]
+fn bounded_native_listing_keeps_additions_without_inventing_missing_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fs::canonicalize(tmp.path()).unwrap();
+    project(&path);
+    let (_plan, request) = build(&path, Backend::Bulk);
+    for i in 0..8 {
+        fs::write(path.join(format!("target/debug/new-{i}")), b"fixture").unwrap();
+    }
+    let report = request.inspect(&Live, &Quiet, &|| false, &|_| {});
+    let u = &report.units()[0];
+    assert_eq!(u.outcome, Outcome::Blocked);
+    assert!(u.findings.iter().any(|f| f.reason == Reason::Added
+        && f.path.parent() == Some(path.join("target/debug").as_path())));
+    assert!(
+        u.findings
+            .iter()
+            .any(|f| f.reason == Reason::IncompleteWalk)
+    );
+    assert!(!u.findings.iter().any(|f| f.reason == Reason::Missing));
+    assert!(u.checks.iter().any(|c| c.requirement
+        == Requirement::Policy(Precondition::IdentityRevalidated)
+        && c.state == Q::Indeterminate));
+}

@@ -316,6 +316,12 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
                 } else if r
                     .units
                     .iter()
+                    .any(|u| u.outcome == crate::qualify::Outcome::Superseded)
+                {
+                    "Superseded"
+                } else if r
+                    .units
+                    .iter()
                     .any(|u| u.outcome == crate::qualify::Outcome::Failed)
                 {
                     "Failed"
@@ -354,16 +360,38 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
                 live.push("Snapshot estimate · new scan and plan required".into())
             }
             for c in &u.checks {
-                live.push(format!(
-                    "  {} · {} · {} {}",
+                let source = match c.source {
+                    crate::qualify::Source::Namespace => "namespace",
+                    crate::qualify::Source::PolicyContext => "policy replay",
+                    crate::qualify::Source::MountStatus => "mounts",
+                    crate::qualify::Source::ProcessInventory => "process inventory",
+                };
+                let mut summary = format!(
+                    "  {} · {} · {source} · {}",
                     c.requirement.as_str(),
                     c.state.as_str(),
                     c.reason,
-                    c.path
-                        .as_ref()
-                        .map(|p| text::display(p.as_os_str().as_encoded_bytes()))
-                        .unwrap_or_default()
-                ));
+                );
+                let mut shown = vec![&c.reason];
+                for finding in &u.findings {
+                    if finding.contradicts(c.requirement) && !shown.contains(&&finding.reason) {
+                        summary.push_str(&format!(", {}", finding.reason));
+                        shown.push(&finding.reason);
+                    }
+                }
+                live.push(summary);
+            }
+            for finding in &u.findings {
+                let mut line = format!(
+                    "  {} · {} · {}",
+                    finding.origin.label(),
+                    finding.reason,
+                    text::display(finding.path.as_os_str().as_encoded_bytes())
+                );
+                if finding.count > 1 {
+                    line.push_str(&format!(" · {} more omitted", finding.count - 1));
+                }
+                live.push(line);
             }
             if u.omitted_uses > 0 {
                 live.push(format!(

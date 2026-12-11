@@ -2176,7 +2176,11 @@ fn live_outcomes_are_revision_bound_across_edits_and_rescans() {
     struct Observers(std::sync::atomic::AtomicUsize);
     impl FileObserver for Observers {
         fn mounts(&self) -> Result<Mounts, i32> {
-            Ok(Default::default())
+            Ok(Mounts::from([
+                ("/".into(), [1, 1]),
+                ("/r/a/target/cache".into(), [1, 1]),
+                ("/r/a/target/other".into(), [1, 1]),
+            ]))
         }
         fn directory(
             &self,
@@ -2187,7 +2191,7 @@ fn live_outcomes_are_revision_bound_across_edits_and_rescans() {
             _: &dyn Fn() -> bool,
         ) -> Result<Directory, Reason> {
             if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                Err(Reason::Boundary)
+                Err(Reason::Replaced)
             } else {
                 Err(Reason::Unreadable(13))
             }
@@ -2236,7 +2240,18 @@ fn live_outcomes_are_revision_bound_across_edits_and_rescans() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    golden("review-live-findings-120x30", &snapshot(t.render()));
+    let findings = t.render();
+    for expected in [
+        "initial mount table",
+        "final mount table",
+        "1 more omitted",
+        "live-identity-revalidated · unsatisfied",
+        "no-filesystem-boundary · unsatisfied",
+        "new scan and plan required",
+    ] {
+        assert!(findings.contains(expected), "{expected}: {findings}");
+    }
+    golden("review-live-findings-120x30", &snapshot(findings));
     t.key(KeyCode::Esc);
     t.key(KeyCode::Char('7'));
     assert!(t.settle());

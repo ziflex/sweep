@@ -682,8 +682,12 @@ cancellation, scroll to examine each unit and its requirements, or press
 navigating, selecting and filtering never initiate native inspection.
 
 The interval, process coverage, individual findings and outstanding
-requirements appear above the snapshot assessment. Review keeps failed and
-blocked candidates selected. A selection change or rescan makes previous
-observations historical. A successfully installed scan clears the review.
+requirements appear above the snapshot assessment. Each check names its
+source. Scroll through representative paths, repeated observations omitted
+from the display, coverage gaps and independent contradictions. The initial
+and final mount tables are labelled separately. A drift finding calls for a
+new scan and plan. Review keeps failed and blocked candidates
+selected. A selection change or rescan makes previous observations
+historical. A successfully installed scan clears the review.
 The worker releases its descriptors independently of the terminal.
 See [qualification](qualification.md) and the [rendered findings fixture](../tests/golden/tui-review-live-findings-120x30.txt).

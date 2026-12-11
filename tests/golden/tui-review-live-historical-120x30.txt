@@ -5,26 +5,26 @@ Historical live observations · [interval]
 Processes: 0 listed, 0 identified, 0 denied calls, 0 lost, 0 incomplete · unavailable true
 /r/a/target · Blocked · 0 entries examined
 Snapshot estimate · new scan and plan required
-  application-stopped · indeterminate · application stop cannot be established
-  no-protected-descendants · indeterminate · project or registry context incomplete /r/a/target
-  live-identity-revalidated · indeterminate · filesystem boundary detected /r
-  complete-observation · indeterminate · filesystem boundary detected /r
-  no-active-writer · indeterminate · process coverage incomplete
-  no-filesystem-boundary · unsatisfied · filesystem boundary detected /r
+  application-stopped · indeterminate · process inventory · application stop cannot be established
+  no-protected-descendants · indeterminate · policy replay · project or registry context incomplete
+  live-identity-revalidated · unsatisfied · namespace · object replaced
+  complete-observation · unsatisfied · namespace · object replaced
+  no-active-writer · indeterminate · process inventory · process coverage incomplete
+  no-filesystem-boundary · unsatisfied · mounts · filesystem boundary detected
+  namespace · object replaced · /r
+  registered locations · project or registry context incomplete · /r/a/target
+  policy replay · project or registry context incomplete · /r/a/target
+  initial mount table · filesystem boundary detected · /r/a/target/cache · 1 more omitted
+  final mount table · filesystem boundary detected · /r/a/target/cache · 1 more omitted
+  mount coverage · mount coverage incomplete · /r/a/target
 /r/b/target · Insufficient · 0 entries examined
-  application-stopped · indeterminate · application stop cannot be established
-  no-protected-descendants · indeterminate · project or registry context incomplete /r/b/target
-  live-identity-revalidated · indeterminate · read failed (errno 13) /r
-  complete-observation · indeterminate · read failed (errno 13) /r
-  no-active-writer · indeterminate · process coverage incomplete
-  no-filesystem-boundary · indeterminate · mount coverage incomplete /r
-Conditions can change after inspection. Execution would require fresh checks.
-Snapshot assessment
-1 exact cleanup units selected (including hidden units)
-Logical 5.0 KB · allocated 5.1 KB · unique (scan) 3.1 KB
-Potential observed file-allocation release: up to 3.1 KB
-Surviving hard-link allocations: 1
-Inferred unobserved links: 0 allocations
-Indeterminate: 0 allocations, 0 entries
+  application-stopped · indeterminate · process inventory · application stop cannot be established
+  no-protected-descendants · indeterminate · policy replay · project or registry context incomplete
+  live-identity-revalidated · indeterminate · namespace · read failed (errno 13)
+  complete-observation · indeterminate · namespace · read failed (errno 13)
+  no-active-writer · indeterminate · process inventory · process coverage incomplete
+  no-filesystem-boundary · indeterminate · mounts · mount coverage incomplete
+  namespace · read failed (errno 13) · /r
+  registered locations · project or registry context incomplete · /r/b/target
 1 selected · visibility unavailable · release: up to 3.1 KB
  L inspect live selection · x cancel · ↑↓ scroll · Esc back

@@ -6,20 +6,20 @@ Cancelled live observations · [interval]
 Processes: 0 listed, 0 identified, 0 denied calls, 0 lost, 0 incomplete · unavailable false
 /r/a/target · Cancelled · 0 entries examined
   No filesystem observations reported
-  application-stopped · not-evaluated · inspection failed
-  no-protected-descendants · not-evaluated · inspection failed
-  live-identity-revalidated · not-evaluated · inspection failed
-  complete-observation · not-evaluated · inspection failed
-  no-active-writer · not-evaluated · inspection failed
-  no-filesystem-boundary · not-evaluated · inspection failed
+  application-stopped · not-evaluated · process inventory · inspection failed
+  no-protected-descendants · not-evaluated · policy replay · inspection failed
+  live-identity-revalidated · not-evaluated · namespace · inspection failed
+  complete-observation · not-evaluated · namespace · inspection failed
+  no-active-writer · not-evaluated · process inventory · inspection failed
+  no-filesystem-boundary · not-evaluated · mounts · inspection failed
 /r/b/target · Cancelled · 0 entries examined
   No filesystem observations reported
-  application-stopped · not-evaluated · inspection failed
-  no-protected-descendants · not-evaluated · inspection failed
-  live-identity-revalidated · not-evaluated · inspection failed
-  complete-observation · not-evaluated · inspection failed
-  no-active-writer · not-evaluated · inspection failed
-  no-filesystem-boundary · not-evaluated · inspection failed
+  application-stopped · not-evaluated · process inventory · inspection failed
+  no-protected-descendants · not-evaluated · policy replay · inspection failed
+  live-identity-revalidated · not-evaluated · namespace · inspection failed
+  complete-observation · not-evaluated · namespace · inspection failed
+  no-active-writer · not-evaluated · process inventory · inspection failed
+  no-filesystem-boundary · not-evaluated · mounts · inspection failed
 Conditions can change after inspection. Execution would require fresh checks.
 Snapshot assessment
 2 exact cleanup units selected (including hidden units)

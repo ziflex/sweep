@@ -28,7 +28,54 @@ Enumerate the complete selected subtree, bracket each enumeration with directory
 
 The live projection also includes the observed ancestor chain, project and immediate sibling entries. Sibling directories outside the selected subtree stay unexamined. This intentionally detects changes to surrounding markers and can request a rescan for an unrelated changed sibling. Run the existing classifier and policy assessor over this projection. Compare rule, confidence, provenance, directness and unit assessment against the reviewed observation. A live protected assessment blocks. Affirmative protected-content absence requires complete membership, equivalent rules and assessment, a single original requested root, and independently reproduced registered locations. Multiple roots can carry competing attachment evidence. Missing home context, previously probed locations, or a present or inaccessible location configuration can prevent complete replay. Sweep reuses passive target resolution and checks for configuration presence using metadata. It does not open configuration files for qualification.
 
-Compare parent and child devices, per-directory returned Darwin mount status and fresh mount-table samples on either side of the filesystem phase. A positive observation within the unit blocks, including a same-device mount. Unavailable status or mount-table churn gives uncertainty. A later positive mount-table entry within the unit blocks even if the earlier walk saw an ordinary directory. `--cross-devices` supplies no exception. Neither sample excludes a transient mount between observations.
+### Independent observations and consolidation
+
+Sample the mount table at both ends of the filesystem phase. Match the exact
+unit or its descendants by raw path components. For example, a mount under
+`target-old` has no bearing on `target`. A stable mount above the unit is
+ordinary context. An ancestor mount appearing, disappearing or changing fsid
+leaves coverage uncertain. Churn elsewhere has no effect. Matching never
+adds a path to the walk or to the selection.
+
+Either sample, a directory mount flag or a parent/child device transition
+can disprove boundary absence. This includes same-device mounts, newly
+listed children and the final binding check. Keep every positive even if the
+walk stops, the mount disappears or another query fails. Satisfying absence
+requires two available, nonempty applicable samples, a matching namespace,
+clear directory status and stable enclosing mounts. `--cross-devices` gives
+no exception. A transient mount can escape both samples.
+
+The qualifier collects observations before evaluating the plan's checks.
+For each check an applicable contradiction wins over any number of gaps or
+matches. Without a contradiction a gap leaves the check indeterminate.
+Unreached checks remain unevaluated. A report can retain positive findings
+when cancelled or superseded. The outcome still records the interruption.
+
+| Evidence | Contradicted requirement |
+|---|---|
+| Missing, replaced or different-kind reviewed object | Identity revalidation and complete observation |
+| Added entry, changed links, metadata or directory | Complete observation |
+| Confirmed mount or device crossing | Filesystem boundary absence |
+| Protected content found by the assessor | Absence of protected descendants |
+| Changed classification or policy evidence | Classification confirmation where required, plus unit-level drift |
+
+A partial listing retains metadata already obtained. Unseen names cannot
+be declared missing. The inspector can continue through independently
+verified siblings. It never enters a new or replaced directory, and an
+incomplete projection cannot certify policy correspondence. A strong
+directory identity still permits a read-only check when a change field is
+missing. Both an unavailable field and a confirmed change can be reported.
+
+`Unit::findings` contains one representative per origin and reason variant.
+The smallest raw path wins, with errno as a tie-breaker. Counts refer to
+observations, including repeated checks of the same entry. Review shows
+`count - 1` omitted details. Each origin maps to a check source and its
+interval. Boundary checks span the initial through final samples. A check's
+primary reason and path summarize the result. Review lists additional
+contradictions and source-specific observations below the requirements.
+Diagnostic space per unit is bounded by the finite reason and origin sets
+and representative path lengths. The temporary projection and allocation
+index are released after inspection.
 
 ## Process coverage
 
@@ -42,7 +89,7 @@ A single bounded inventory serves every selected unit. The selected allocation i
 | Weak allocation correspondence | Association remains uncertain. |
 | No matching resource | Negative only within examined coverage. Both absence of writers and application stop remain indeterminate. |
 
-Passive queries cover listed processes, vnode descriptors, cwd and vnode-backed regions. The kernel may deny queries, suppress resources, reuse an FD or report changing regions. Bounds are 32,768 PID slots, 4,096 FD slots per process and 8,192 regions per process. Saturation, malformed results, a changing PID list and lost processes reduce coverage. Counters describe calls or observations and need not form a partition of the PID list. Only selected associations (up to 64 per unit, preserving stronger evidence) and coverage counters survive. No process arguments, environment, paths from libproc, memory contents or unrelated identities enter the report. Cargo has no reviewed lock protocol that proves exclusive access.
+Passive queries cover listed processes, vnode descriptors, cwd and vnode-backed regions. The kernel may deny queries, suppress resources, reuse an FD or report changing regions. Bounds are 32,768 PID slots, 4,096 FD slots per process and 8,192 regions per process. Saturation, malformed results, a changing PID list and lost processes reduce coverage. Counters describe calls or observations and need not form a partition of the PID list. Only selected associations (up to 64 per unit, reserving a representative of each observed use kind) and coverage counters survive. No process arguments, environment, paths from libproc, memory contents or unrelated identities enter the report. Cargo has no reviewed lock protocol that proves exclusive access.
 
 ## Worker and freshness
 
@@ -51,6 +98,12 @@ The explorer allocates one qualification worker on first request, separate from 
 The request holds a weak plan reference. Native calls operate on copied scoped identities and release directory descriptors before returning to orchestration. The traversal needs the currently opened directory and at most one next directory or enumerator descriptor. The scoped arena and allocation index are temporary. Reports retain no filesystem or process descriptors. See [measurements](performance.md#live-qualification) and [Darwin experiments](research/cleanup-qualification.md#task-7a-native-experiments).
 
 ## Task 7b decision record — execution remains open
+
+The [complete native workflow](research/cleanup-qualification.md#task-7a1-complete-native-workflow)
+matched all six stable units but left application stop and writer absence
+unresolved. Even a known shared mapping exposed ambiguous sharing information.
+The maintainer still needs to decide how to establish exclusion and what
+residual concurrency risk an execution contract could accept.
 
 1. **At review time** strong anchors, exact names and membership, policy evidence and boundary observations can correspond over an interval. Positive process use can contradict a requirement.
 2. **Before an operation** independently reconstruct the selection, obtain explicit authorization for the exact scope, reopen and bind its ancestry, repeat namespace, policy, boundary and coordination checks. Historical reports provide no shortcut.
@@ -74,4 +127,21 @@ The request holds a weak plan reference. Native calls operate on copied scoped i
 | Q28–Q32, Q36 | Review harness records two different candidate outcomes, historical findings, successful/failed/cancelled rescans, rapid supersession and obsolete results. Four terminal golden files cover progress, results, history and cancellation. |
 | Q33, Q37–Q38 | Isolated descriptor census, blocked observer releasing obsolete plan ownership, single-worker supersession, native PTY restoration on exit, compiler and source read-only guards. |
 
-No privileged mount or cross-user fixture is required. Native coverage is limited to the cases actually exercised in the [research record](research/cleanup-qualification.md#task-7a-native-experiments).
+Native coverage combines the [original component tests](research/cleanup-qualification.md#task-7a-native-experiments) and [complete workflow](research/cleanup-qualification.md#task-7a1-complete-native-workflow). Privileged mounts and cross-user fixtures remain outside these experiments.
+
+## Task 7a.1 regression map
+
+On `63a8270fcb07ea0251c7d589129b53e67ca64921` the new Q7A-01/02 test returned
+`Indeterminate / MountCoverage` after a denied first listing despite identical
+positive mount tables. Q7A-08/09 returned `Indeterminate / Added` for identity
+when the addition sorted first. The reverse order exposed the replacement.
+Both controls now report `Unsatisfied` for the contradicted checks.
+
+| Cases | Reproduction and assertions |
+|---|---|
+| Q7A-01–07 | Portable mount sequences, failed first listing, raw bytes, ancestors, unrelated changes, same-device flags and device transition on a new entry. |
+| Q7A-08–13 | Both name orders, missing metadata, failed sibling with a protected entry, rechecks, partial listing, diagnostic saturation and resource-kind retention. Native bounded enumeration also checks for invented missing names. |
+| Q7A-14–15, 25 | Two distinct units and cancellation, one inventory and unchanged totals. The native workflow also compares selected handles and totals on every run. |
+| Q7A-16–24 | `q7a_native_workflow` covers direct registry replay, six resource associations, child exit, drift, denial and negative process coverage. |
+| Q7A-26 | Review harness and live findings, historical and cancelled screens. |
+| Q7A-27–28 | Scanner worker and cross-device matrix, worker replacement and shutdown, native descriptor census, PTY restoration, Clippy and `tests/readonly.rs`. |

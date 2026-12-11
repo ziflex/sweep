@@ -453,3 +453,38 @@ fn malformed_configuration_falls_back() {
         assert_eq!(t.source, Source::Default, "{id}: {:?}", t.path);
     }
 }
+
+#[test]
+fn fixed_brew_cache_skips_only_shadowed_sources() {
+    for value in ["  ", "/fixture/cache"] {
+        let paths = std::sync::Mutex::new(Vec::new());
+        let targets = resolve(&Env {
+            home: "/fixture".into(),
+            getenv: &|k| (k == "HOMEBREW_CACHE").then(|| value.to_owned()),
+            read_file: &|p| {
+                paths.lock().unwrap().push(p.to_owned());
+                Some("HOMEBREW_CACHE=/configured".into())
+            },
+            probe: None,
+        });
+        let paths = paths.into_inner().unwrap();
+        assert!(paths.iter().any(|p| p.ends_with(".npmrc")));
+        let from_config = value.trim().is_empty();
+        assert_eq!(
+            paths.iter().filter(|p| p.ends_with("brew.env")).count(),
+            if from_config { 2 } else { 0 }
+        );
+        let cache = targets
+            .iter()
+            .find(|t| t.id == "pkg.homebrew.cache")
+            .unwrap();
+        assert_eq!(
+            cache.source,
+            if from_config {
+                Source::Config
+            } else {
+                Source::Env
+            }
+        );
+    }
+}

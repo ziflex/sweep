@@ -38,7 +38,7 @@ fn walk(
     path: &Path,
     anchors: &[(PathBuf, AllocId)],
     stop: &dyn Fn() -> bool,
-) -> Result<(OwnedFd, Option<bool>), Reason> {
+) -> Result<(OwnedFd, Meta, Option<bool>), Reason> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut fd = fs::open("/", flags, Mode::empty()).map_err(error)?;
     let mut prefix = PathBuf::from("/");
@@ -60,19 +60,23 @@ fn walk(
         parent_dev = Some(stat(&fd)?.dev);
         fd = fs::openat(&fd, name, flags, Mode::empty()).map_err(error)?;
         prefix.push(name);
-        if let Some((_, expected)) = anchors.iter().find(|(p, _)| *p == prefix) {
+        // Defer the last binding to directory(), so a failed identity check
+        // cannot hide the independently observed mount on this descriptor.
+        if prefix != path
+            && let Some((_, expected)) = anchors.iter().find(|(p, _)| *p == prefix)
+        {
             check(stat(&fd)?, *expected)?;
             verify_name(&fd, name)?;
         }
     }
-    let device = stat(&fd)?.dev;
-    let device_change = parent_dev.is_some_and(|dev| dev != device);
+    let meta = stat(&fd)?;
+    let device_change = parent_dev.is_some_and(|dev| dev != meta.dev);
     let boundary = if device_change {
         Some(true)
     } else {
         mount_status(&fd)
     };
-    Ok((fd, boundary))
+    Ok((fd, meta, boundary))
 }
 fn verify_name(fd: &OwnedFd, name: &OsStr) -> Result<(), Reason> {
     // Darwin lookups may fold case and normalize Unicode. Opening an inode
@@ -135,7 +139,7 @@ impl FileObserver for Live {
         let config = |p: &Path| {
             let missing = (|| {
                 let fd = match walk(p.parent()?, &[], &|| false) {
-                    Ok((fd, _)) => fd,
+                    Ok((fd, _, _)) => fd,
                     Err(Reason::Missing) => return Some(true),
                     Err(_) => return None,
                 };
@@ -198,41 +202,71 @@ impl FileObserver for Live {
         unit: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Directory, Reason> {
-        let (fd, boundary) = walk(path, anchors, stop)?;
-        let before = stat(&fd)?;
+        let (fd, before, boundary) = walk(path, anchors, stop)?;
+        let binding = if let Some((_, expected)) = anchors.iter().find(|(p, _)| p == path) {
+            check(before, *expected).and_then(|()| match path.file_name() {
+                Some(name) => verify_name(&fd, name),
+                None => Ok(()),
+            })
+        } else {
+            Ok(())
+        };
         if unit && boundary == Some(true) {
-            return Err(Reason::Boundary);
+            return Ok(Directory {
+                meta: before,
+                boundary,
+                partial: binding.err().map(|r| (r, path.to_owned())),
+                children: BTreeMap::new(),
+            });
         }
+        binding?;
         let mut children = BTreeMap::new();
-        if let Some(limit) = list {
-            let mut dir = fs::Dir::read_from(&fd).map_err(error)?;
-            while let Some(entry) = dir.read() {
-                if stop() {
-                    return Err(Reason::Cancelled);
+        let mut subject = path.to_owned();
+        let partial = (|| -> Result<(), Reason> {
+            if let Some(limit) = list {
+                let mut dir = fs::Dir::read_from(&fd).map_err(error)?;
+                while let Some(entry) = dir.read() {
+                    if stop() {
+                        return Err(Reason::Cancelled);
+                    }
+                    let entry = entry.map_err(error)?;
+                    let name = entry.file_name();
+                    let bytes = name.to_bytes();
+                    if matches!(bytes, b"." | b"..") {
+                        continue;
+                    }
+                    if children.len() >= limit {
+                        // The retained prefix already exceeds the reviewed count.
+                        // The unexamined name itself might have existed before.
+                        return Err(Reason::IncompleteWalk);
+                    }
+                    let m = fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                        subject.push(OsStr::from_bytes(bytes));
+                        // An entry vanished between readdir and stat. It may be a new name.
+                        if e == rustix::io::Errno::NOENT {
+                            Reason::DirectoryChanged
+                        } else {
+                            error(e)
+                        }
+                    })?;
+                    if children
+                        .insert(bytes.to_vec(), meta_from_stat(&m))
+                        .is_some()
+                    {
+                        return Err(Reason::DirectoryChanged);
+                    }
                 }
-                let entry = entry.map_err(error)?;
-                let name = entry.file_name();
-                let bytes = name.to_bytes();
-                if matches!(bytes, b"." | b"..") {
-                    continue;
-                }
-                if children.len() >= limit {
-                    return Err(Reason::Added);
-                }
-                let m = fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(error)?;
-                if children
-                    .insert(bytes.to_vec(), meta_from_stat(&m))
-                    .is_some()
-                {
+                let after = stat(&fd)?;
+                if before.mtime != after.mtime || before.ctime != after.ctime {
                     return Err(Reason::DirectoryChanged);
                 }
             }
-            let after = stat(&fd)?;
-            if before.mtime != after.mtime || before.ctime != after.ctime {
-                return Err(Reason::DirectoryChanged);
-            }
-        }
+            Ok(())
+        })()
+        .err()
+        .map(|reason| (reason, subject));
         Ok(Directory {
+            partial,
             meta: before,
             children,
             boundary,

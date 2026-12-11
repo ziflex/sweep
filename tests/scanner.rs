@@ -1412,3 +1412,88 @@ fn cancelling_a_followup_scan_cannot_change_the_original_immutable_result() {
     let next = engine.scan(&o, &CancelToken::new(), None).unwrap();
     assert_eq!(next.totals(), measured);
 }
+
+#[test]
+fn live_mount_findings_are_independent_of_scan_workers_and_cross_devices() {
+    use std::sync::atomic::Ordering;
+    use sweep::{
+        classify::{Locations, classify},
+        plan::{Plan, QualificationState, Requirement, Status},
+        qualify::*,
+        storage::AllocId,
+    };
+    struct Denied;
+    impl FileObserver for Denied {
+        fn mounts(&self) -> Result<Mounts, i32> {
+            Ok(Mounts::from([
+                ("/".into(), [1, 1]),
+                ("/r/target/debug".into(), [1, 1]),
+            ]))
+        }
+        fn directory(
+            &self,
+            _: &std::path::Path,
+            _: &[(PathBuf, AllocId)],
+            _: Option<usize>,
+            _: bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Directory, Reason> {
+            Err(Reason::Unreadable(libc::EACCES))
+        }
+    }
+    impl ProcessObserver for Denied {
+        fn observe(
+            &self,
+            _: &Index,
+            _: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(usize, ResourceUse),
+        ) -> Coverage {
+            Coverage {
+                unavailable: true,
+                ..Default::default()
+            }
+        }
+    }
+    for (workers, cross) in [(1, false), (1, true), (4, false), (4, true)] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/Cargo.toml", 1, 1)
+            .file("/r/target/CACHEDIR.TAG", 1, 1)
+            .file("/r/target/debug/out", 1, 1);
+        let mut options = opts(&["/r"]);
+        options.cross_devices = cross;
+        let scan = Arc::new(
+            Engine::new(fs.clone(), workers)
+                .scan(&options, &CancelToken::new(), None)
+                .unwrap(),
+        );
+        let before = dump(&scan);
+        let opened = fs.opened();
+        let labels = classify(&scan, &Locations::default(), 0, &|| false).unwrap();
+        let plan = Arc::new(Plan::build_shared(scan.clone(), &labels, &|| false).unwrap());
+        let mut selection = plan.selection();
+        let c = plan
+            .candidates()
+            .iter()
+            .find(|c| c.status() == Status::Potential)
+            .unwrap();
+        selection.select(&plan, c.id()).unwrap();
+        let report = Request::new(&plan, &selection, 1).unwrap().inspect(
+            &Denied,
+            &Denied,
+            &|| false,
+            &|_| {},
+        );
+        let unit = &report.units()[0];
+        assert_eq!(unit.outcome, Outcome::Blocked);
+        assert!(
+            unit.checks
+                .iter()
+                .any(|c| c.requirement == Requirement::FilesystemBoundaryAbsent
+                    && c.state == QualificationState::Unsatisfied)
+        );
+        assert_eq!(dump(&scan), before);
+        assert_eq!(fs.opened(), opened);
+        assert!(fs.stats.open_max.load(Ordering::SeqCst) <= workers);
+        assert_eq!(fs.stats.open_now.load(Ordering::SeqCst), 0);
+    }
+}

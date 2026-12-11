@@ -1,6 +1,7 @@
 //! Interval-scoped observations about an exact planner selection.
 #![forbid(unsafe_code)]
 
+mod evidence;
 mod filesystem;
 pub mod process;
 #[cfg(test)]
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
+pub use evidence::{Finding, Origin};
 pub use filesystem::{Directory, FileObserver, Mounts};
 pub use process::{Coverage, ProcessObserver, ResourceUse};
 
@@ -106,7 +108,7 @@ pub enum Source {
     MountStatus,
     ProcessInventory,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
     Matched,
     NotExamined,
@@ -119,6 +121,7 @@ pub enum Reason {
     LinksChanged,
     WeakIdentity,
     NamespaceUnconfirmed,
+    IncompleteWalk,
     DirectoryChanged,
     Unreadable(i32),
     UnobservedContext,
@@ -150,6 +153,7 @@ impl std::fmt::Display for Reason {
             Self::MetadataUnavailable => "required metadata unavailable",
             Self::LinksChanged => "link count changed",
             Self::WeakIdentity => "allocation identity incomplete",
+            Self::IncompleteWalk => "namespace walk incomplete",
             Self::NamespaceUnconfirmed => "entry spelling unconfirmed",
             Self::DirectoryChanged => "directory changed during inspection",
             Self::Unreadable(errno) => return write!(f, "read failed (errno {errno})"),
@@ -187,6 +191,7 @@ pub struct Unit {
     pub path: PathBuf,
     pub outcome: Outcome,
     pub checks: Vec<Check>,
+    pub findings: Vec<Finding>,
     pub entries: usize,
     pub examined: bool,
     pub needs_new_plan: bool,
@@ -206,19 +211,16 @@ impl Unit {
             return;
         }
         self.omitted_uses += 1;
-        let rank = |u: process::Use| {
-            if u.writer() {
-                2
-            } else if u.known_use() {
-                1
-            } else {
-                0
-            }
-        };
-        if let Some(slot) = self.uses.iter_mut().min_by_key(|s| rank(s.usage))
-            && rank(slot.usage) < rank(r.usage)
+        // Keep at least one representative of every usage. The number of
+        // kinds is strictly below the limit, so a repeat can always give way.
+        if !self.uses.iter().any(|s| s.usage == r.usage)
+            && let Some(i) = self
+                .uses
+                .iter()
+                .enumerate()
+                .position(|(i, item)| self.uses[..i].iter().any(|s| s.usage == item.usage))
         {
-            *slot = r;
+            self.uses[i] = r;
         }
     }
 }
@@ -305,6 +307,7 @@ impl Request {
                 path: reviewed.path.clone(),
                 outcome,
                 checks,
+                findings: Vec::new(),
                 entries: 0,
                 examined: false,
                 needs_new_plan: false,
@@ -364,7 +367,10 @@ impl Request {
         let mut report = self.initial_report(start, Outcome::Insufficient, Reason::NotExamined);
         let mut index = Index::new();
         let stopped = || stop() || self.plan.strong_count() == 0;
+        let mount_start = now.elapsed();
         let mounts = (!stopped()).then(|| files.mounts()).and_then(Result::ok);
+        report.filesystem_time += now.elapsed().saturating_sub(mount_start);
+        let mut observations = Vec::with_capacity(report.units.len());
         for (i, unit) in report.units.iter_mut().enumerate() {
             if stopped() {
                 break;
@@ -375,6 +381,8 @@ impl Request {
             });
             unit.examined = true;
             let time = Instant::now();
+            let mut evidence = evidence::Evidence::default();
+            evidence.sample(&unit.path, mounts.as_ref(), Origin::InitialMounts);
             self.index_unit(unit, i, &mut index, &stopped);
             let policy = filesystem::inspect(
                 &self.plan,
@@ -383,40 +391,21 @@ impl Request {
                 mounts.as_ref(),
                 &stopped,
                 start + now.elapsed(),
+                &mut evidence,
             );
+            observations.push(evidence);
             report.policy_time += policy;
             report.filesystem_time += time.elapsed().saturating_sub(policy);
         }
+        let final_phase = Instant::now();
+        let after = (!stopped()).then(|| files.mounts()).and_then(Result::ok);
+        let mount_elapsed = now.elapsed().saturating_sub(mount_start);
+        for (unit, mut evidence) in report.units.iter_mut().zip(observations) {
+            evidence.finish_mounts(&unit.path, mounts.as_ref(), after.as_ref());
+            evidence.publish(unit, start + mount_start, mount_elapsed);
+        }
+        report.filesystem_time += final_phase.elapsed();
         if !stopped() {
-            let after = files.mounts().ok();
-            if after.is_none() || mounts != after {
-                for unit in &mut report.units {
-                    if let Some(c) = unit
-                        .checks
-                        .iter_mut()
-                        .find(|c| c.source == Source::MountStatus && c.state != State::Unsatisfied)
-                    {
-                        if let Some((path, _)) = after.as_ref().and_then(|table| {
-                            table.iter().find(|(path, _)| path.starts_with(&unit.path))
-                        }) {
-                            c.state = State::Unsatisfied;
-                            c.reason = Reason::Boundary;
-                            c.path = Some(path.clone());
-                            unit.needs_new_plan = true;
-                        } else {
-                            c.state = State::Indeterminate;
-                            c.reason = if after.is_none() {
-                                Reason::MountCoverage
-                            } else {
-                                Reason::MountChanged
-                            };
-                        }
-                        c.duration = (start + now.elapsed())
-                            .duration_since(c.start)
-                            .unwrap_or_default();
-                    }
-                }
-            }
             progress(Progress::Processes);
             let t = Instant::now();
             let start = start + now.elapsed();
@@ -459,9 +448,11 @@ impl Request {
             }
         }
         for u in &mut report.units {
-            u.outcome = if self.plan.strong_count() == 0 {
+            u.outcome = if self.plan.strong_count() == 0
+                || u.findings.iter().any(|f| f.reason == Reason::Superseded)
+            {
                 Outcome::Superseded
-            } else if stop() {
+            } else if stop() || u.findings.iter().any(|f| f.reason == Reason::Cancelled) {
                 Outcome::Cancelled
             } else if u.needs_new_plan
                 || u.checks.iter().any(|c| c.state == State::Unsatisfied)
@@ -469,9 +460,9 @@ impl Request {
             {
                 Outcome::Blocked
             } else if u
-                .checks
+                .findings
                 .iter()
-                .any(|c| c.reason == Reason::InspectionFailed)
+                .any(|f| f.reason == Reason::InspectionFailed)
             {
                 Outcome::Failed
             } else if !u.checks.is_empty() && u.checks.iter().all(|c| c.state == State::Satisfied) {

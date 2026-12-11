@@ -847,3 +847,59 @@ estimates for planner-only were 10.472 and 10.807 ms, cached return 62.50 and
 58.60 ns, and cursor plus frame 319.27 and 323.85 µs respectively. Concurrent
 quick-mode samples are a smoke comparison. Entering Review creates no native
 inspection worker or process inventory.
+
+### Task 7a.1 native inventory
+
+Apple arm64, macOS 26.7.3, pinned Rust 1.100.1, debug test binary.
+One production inventory covered all six selected units in each row.
+Times are milliseconds. The filesystem phase includes allocation indexing,
+both table samples, the walk and evidence consolidation. Replay includes
+finishing the scoped arena, classification and assessment. Denied, lost and
+incomplete count observations and can overlap within a process.
+
+| Scenario | Listed | Identified | Denied | Lost | Incomplete | Hits | Filesystem | Replay | Inventory | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Stable | 930 | 582 | 416 | 1 | 99 | 0 | 3.96 | 1.86 | 691.55 | 697.38 |
+| Active child | 931 | 583 | 416 | 1 | 99 | 6 | 3.97 | 1.95 | 693.65 | 699.59 |
+| Child exit | 931 | 582 | 416 | 2 | 100 | 0 | 4.12 | 1.91 | 689.31 | 695.35 |
+| Cancelled | 930 | 0 | 6 | 0 | 2 | 0 | 4.06 | 1.96 | 0.27 | 6.30 |
+| Drift | 930 | 582 | 416 | 1 | 99 | 0 | 3.65 | 1.77 | 686.46 | 691.89 |
+
+The measured harness ran directly under `/usr/bin/time -l` with the
+[isolated environment](research/cleanup-qualification.md#task-7a1-complete-native-workflow).
+Peak RSS was 9,142,272 bytes for the entire test, including fixtures, the
+scanner, reports, allocator and harness. Descriptor counts returned to four
+after the stable run, child exit and drift. Cancellation was requested on
+the eighth process-phase poll. The 0.27 ms includes enumeration up to that
+poll. An in-flight kernel call has no guaranteed completion time. All five
+samples had partial coverage. The cost and visibility of this busy machine
+do not predict another host's inventory.
+
+### Task 7a.1 incremental costs
+
+Matched debug fixture measurements against `63a8270`. Timings are local
+observations subject to scheduling noise. The following use injected process
+observations, independently of the production inventory above.
+
+| Workload | Reviewed | Corrected |
+|---|---:|---:|
+| Portable unchanged unit, 1,000 runs, mean | 215.84 µs | 207.11 µs |
+| One replacement, 1,000 runs, mean | 214.56 µs | 200.16 µs |
+| 4,096 extra unchanged files, 12 runs, mean | 13.26 ms | 12.60 ms |
+| 4,097 replacements, 12 runs, mean | 12.91 ms | 12.22 ms |
+| Three native units, 556 entries, three runs | 44.41–45.26 ms | 38.48–39.25 ms |
+| Rebuild and render two live summaries at 120×30, 200 frames, mean | 1.98 ms | 2.13 ms |
+
+Temporary test instrumentation added sequentially named files to the portable
+fixture before planning and changed inode numbers after planning. The Review
+measurement invalidated the summary cache, sent a same-size resize and drew a
+TestBackend frame. The corrected screen includes sources and omitted counts.
+The scoped native workload is `timings_for_scoped_workloads`.
+
+In 100 isolated repetitions, recording 4,097 replacements plus an addition
+averaged 262.51 µs and publishing the checks averaged 0.95 µs. One and 4,097
+replacements each retained three summaries, using 250 and 253 bytes of vector
+and representative path capacity respectively. The small difference reflects
+path length. These counts exclude fixed unit and check fields, process hits
+and temporary traversal memory. The permanent order and saturation regressions
+verify the bound without timing thresholds.
