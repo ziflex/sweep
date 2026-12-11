@@ -774,3 +774,52 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 * Filesystem boundaries are as complete as the metadata: with the `fstatat`
   backend a volume mounted after the provider was created *and* sharing its
   parent's device id carries no mount flag and is not a boundary.
+
+### Interactive review ownership and work (Task 6)
+
+The explorer's `Loaded` owns `Arc<ScanResult>` and `Arc<Analysis>`. Review is
+initially unprepared: ordinary exploration submits no planning jobs and retains
+no plan inventory. The existing classification is reused. `Plan::build_shared`
+shares that same scan allocation through a private borrowed-or-shared owner;
+`Plan::build` remains the borrowed CLI API. Neither constructor copies the arena.
+The same builder, assessor and accounting implement both paths.
+
+Review owns one `Arc<Plan<'static>>`, one authoritative `plan::Selection`,
+presentation options and the current row/detail caches. Candidate handles and
+`PlanIdentity` retain only the data-free plan stamp, not a scan. Classification
+is needed during construction but is not retained by the plan. A plan retains
+its scan until its last owner (review or background work) is dropped.
+
+The existing query worker now has seven fixed latest-wins slots: search, files,
+storage selection, classification, plan preparation, review rows and review
+accounting. There are no additional worker threads. Requests own immutable Arc
+handles and selection snapshots. Results carry query IDs and scan binding;
+review rows/accounting also carry plan identity and selection revision. Row
+state is shared by candidate rendering, inspection and selection. A refresh
+can retain rows for the current plan, options and membership. Selected-only
+membership also depends on the selection revision. A row failure discards the
+presentation and leaves the prepared plan and current selection accounting
+available. The row query can be retried against that plan. A hidden count
+requires a current row revision. Selection changes immediately remove the
+previous aggregate.
+
+Presentation caches contain candidate handles and escaped/wrapped strings, not
+copied trees. Only the inspected observation's details are prepared, and renders
+read cached rows. CLI ordering and typed diagnostic explanations are shared with
+review. Diagnostic category membership and counts use the same planner accessor;
+a consolidated-only capability restriction contributes no individual views.
+
+Review owns its page, focused details and scroll offsets. Ordinary details
+adapt to the terminal only while the ordinary workspace owns the interaction.
+The Review layout supplies the visible candidate and diagnostic row rectangles
+and the inner details and summary viewports to both rendering and navigation.
+
+A replacement request asks for confirmation when either selection is nonempty
+and cancels pending preparation when it starts. Review can browse the original
+snapshot during progress and cancellation. A completed replacement drops the
+old plan, Review selection, estimates and caches. A failed or cancelled rescan
+retains `Loaded` and its request. The application rejects obsolete driver
+results and respects cancellation intent when finalization races with
+completion. An initial cancelled scan can still expose its partial result.
+Storage-selection reconciliation applies to ordinary entries. Shutdown
+closes the query mailbox and channels before terminal restoration.

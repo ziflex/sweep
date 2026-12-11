@@ -1,4 +1,4 @@
- sweep  1  2  3  Selection  5  6                        allocated · sort path ↑
+ sweep  1  2  3  Selection  5  6  7                     allocated · sort path ↑
 ┌ Help · Esc closes · ↑↓ scroll ───────────────────────────────────────────────┐
 │ ↑/k ↓/j            move                                                      │
 │ PgUp PgDn ^U ^D    page                                                      │
@@ -7,8 +7,8 @@
 │file                                                                          │
 │ ← h Backspace      parent directory (from a top-level location: overview)    │
 │ [ ]                previous / next requested location                        │
-│ Tab Shift+Tab 1-6  views: overview, explorer, largest files, selection,      │
-│search, artifacts                                                             │
+│ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection,      │
+│search, artifacts, review                                                     │
 │ m                  measure: allocated → logical → unique                     │
 │ s / S              sort key (size, name, modified, entries, type) / reverse  │
 │ /                  filter the current list by name (live)                    │

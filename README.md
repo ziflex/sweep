@@ -191,3 +191,12 @@ ziflex/sweep#1.
 ## License
 
 See [LICENSE](LICENSE).
+
+In the terminal explorer, **7 Review** (or `p` from an artifact or its details)
+opens read-only cleanup review. Prepare once, inspect candidates and blockers,
+select exact units and see selection-local allocation estimates. `D` explains
+diagnostics, `V` shows the full selected-unit summary, and Esc returns to
+exploration. `x` cancels preparation. Review performs no cleanup; live
+qualification and native execution remain future work. A completed rescan clears
+review selection; cancelling a rescan keeps the original scan and review.
+See [review usage and keybindings](docs/tui.md#interactive-cleanup-review-task-6).

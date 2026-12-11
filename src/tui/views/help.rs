@@ -22,8 +22,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("[ ]", "previous / next requested location"),
     (
-        "Tab Shift+Tab 1-6",
-        "views: overview, explorer, largest files, selection, search, artifacts",
+        "Tab Shift+Tab 1-7",
+        "views: overview, explorer, largest files, selection, search, artifacts, review",
     ),
     ("m", "measure: allocated → logical → unique"),
     (
@@ -63,11 +63,35 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "r / R",
-        "rescan the same locations / rescan only the highlighted directory",
+        "rescan the same locations / highlighted directory · either selection prompts",
     ),
     (
         "Ctrl+C",
-        "stop a running scan (browse the partial result); again, or when idle: quit",
+        "stop a scan (initial: partial result; rescan: keep original); again, or idle: quit",
+    ),
+    (
+        "7 / p",
+        "cleanup review / review the highlighted artifact (also in details); never selects it",
+    ),
+    (
+        "v / D / V",
+        "review: category / full-plan diagnostics / complete selected-unit summary",
+    ),
+    (
+        "A / U",
+        "review: atomically add all matching potential units (including offscreen) / clear review selection",
+    ),
+    (
+        "x / p",
+        "cancel Review preparation / prepare or retry a failed list · Esc returns",
+    ),
+    (
+        "o / [ ]",
+        "review: original observation location / switch observations in focused details",
+    ),
+    (
+        "f / c",
+        "review: minimum measured size / clear path, size and diagnostic filters; / filters paths",
     ),
     ("q", "quit (closes a dialog first)"),
     ("Esc", "close a dialog or leave an input"),
@@ -84,7 +108,7 @@ const NOTES: &[&str] = &[
     "sweep never modifies, moves or deletes anything. Navigation never rescans; r does.",
 ];
 
-pub(super) fn render(f: &mut Frame<'_>, _app: &App, t: Theme, area: Rect, scroll: usize) {
+pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) {
     let r = centered(area, 100, area.height.saturating_sub(2));
     let mut lines: Vec<Line<'static>> = KEYS
         .iter()
@@ -100,12 +124,18 @@ pub(super) fn render(f: &mut Frame<'_>, _app: &App, t: Theme, area: Rect, scroll
         lines.push(Line::from(Span::styled(format!(" {n}"), t.dim())));
     }
     let max = lines.len().saturating_sub(1);
+    let title = super::rescan_status(app)
+        .filter(|_| app.view == super::View::Review)
+        .map_or_else(
+            || " Help · Esc closes · ↑↓ scroll ".into(),
+            |progress| format!(" Help · {progress} "),
+        );
     f.render_widget(Clear, r);
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((u16::try_from(scroll.min(max)).unwrap_or(0), 0))
-            .block(Block::bordered().title(" Help · Esc closes · ↑↓ scroll ")),
+            .block(Block::bordered().title(title)),
         r,
     );
 }

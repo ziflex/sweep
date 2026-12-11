@@ -1,4 +1,4 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  /r  INCOMPLETE
          Size                 % Type  Name                                ┌ Details · Esc back ↑1 ↓10 more ────────────┐
        4.1 KB ██████████ 100.0% dir   very-long-directory-name-that-will-…│               hat-will-not-fit             │

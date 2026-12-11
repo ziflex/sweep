@@ -6,7 +6,7 @@
 //! and field order (docs/json-output.md); additions are new enum values only.
 
 mod artifacts;
-mod plan;
+pub(crate) mod plan;
 mod text;
 pub mod units;
 

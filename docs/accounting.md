@@ -317,3 +317,9 @@ Directories are opened by absolute path, so a directory whose path exceeds
 `PATH_MAX` (1024 bytes on macOS) cannot be opened (`ENAMETOOLONG`). It is
 reported `unreadable` with class `error` — the totals become lower bounds,
 nothing is silently skipped.
+
+Interactive cleanup review uses these exact planner estimates. The selected-unit
+summary includes filtered-out units. It clears an obsolete aggregate as soon as
+the selection changes and publishes only a result for the current plan and
+selection revision. Per-row estimates describe each unit alone and are not
+additive when links span units. Review does not remeasure or revalidate storage.

@@ -1,4 +1,4 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  Rust · 3 sources · allocated attributed · subtree sizes overlap · * tool home or project (other contents) · Esc back
    Attributed     Subtree Root conf. Ecosystem/kind     Path
        2.0 MB      2.0 MB recognized rust/build         /r/app/target

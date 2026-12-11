@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::io::{self, Write};
 use std::{cmp::Ordering, collections::BTreeSet};
 
-const LIMITATION: &str = "Snapshot estimates use observed non-directory allocations. Clones, snapshots and filesystem metadata can change how much physical space becomes available.";
+pub(crate) const LIMITATION: &str = "Snapshot estimates use observed non-directory allocations. Clones, snapshots and filesystem metadata can change how much physical space becomes available.";
 
 #[derive(Debug, Clone, Copy)]
 pub struct PlanOptions {
@@ -237,7 +237,7 @@ struct PolicyRef {
 }
 
 #[derive(Debug, Serialize)]
-struct Diagnostic {
+pub(crate) struct Diagnostic {
     code: &'static str,
     message: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -249,6 +249,20 @@ struct Diagnostic {
 }
 
 impl Diagnostic {
+    pub(crate) fn display(&self, path: impl Fn(&[u8]) -> String) -> String {
+        let mut text = self.message.to_string();
+        if let Some(detail) = self.detail {
+            text.push_str(&format!(" {detail}"));
+        }
+        if let Some(count) = self.count {
+            text.push_str(&format!(" ({count})"));
+        }
+        if let Some(witness) = &self.witness {
+            text.push_str(&format!(" {}", path(&witness.raw)));
+        }
+        text
+    }
+
     fn new(code: &'static str, message: &'static str) -> Self {
         Self {
             code,
@@ -499,7 +513,7 @@ pub fn build_plan(
     })
 }
 
-fn presentation_order(a: &&Candidate, b: &&Candidate) -> Ordering {
+pub(crate) fn presentation_order(a: &&Candidate, b: &&Candidate) -> Ordering {
     fn tier(candidate: &Candidate) -> u8 {
         match (candidate.status(), candidate.profile()) {
             (Status::Potential, _) => 0,
@@ -688,7 +702,7 @@ fn evidence_refs(
         .collect()
 }
 
-fn finding(scan: &ScanResult, finding: Finding) -> Diagnostic {
+pub(crate) fn finding(scan: &ScanResult, finding: Finding) -> Diagnostic {
     let d = Diagnostic::new;
     match finding {
         Finding::InsufficientCargoEvidence => d(
@@ -733,7 +747,7 @@ fn finding(scan: &ScanResult, finding: Finding) -> Diagnostic {
     }
 }
 
-fn boundary(plan: &Plan<'_>, b: Boundary) -> Diagnostic {
+pub(crate) fn boundary(plan: &Plan<'_>, b: Boundary) -> Diagnostic {
     let d = Diagnostic::new;
     let scan = plan.scan();
     match b {
@@ -789,7 +803,7 @@ fn boundary(plan: &Plan<'_>, b: Boundary) -> Diagnostic {
     }
 }
 
-fn reason(plan: &Plan<'_>, r: Reason) -> Diagnostic {
+pub(crate) fn reason(plan: &Plan<'_>, r: Reason) -> Diagnostic {
     let d = Diagnostic::new;
     let scan = plan.scan();
     match r {

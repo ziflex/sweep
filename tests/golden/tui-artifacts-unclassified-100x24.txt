@@ -1,4 +1,4 @@
- sweep  1  2  3  4  5  Artifacts                                            allocated · sort size ↓
+ sweep  1  2  3  4  5  Artifacts  7                                         allocated · sort size ↓
  Where unclassified storage sits · 5 locations · rows nest, they are not a partition · Esc back
   Unclassified       Total Location
         1.0 MB      3.5 MB /r

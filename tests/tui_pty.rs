@@ -1063,3 +1063,69 @@ fn forced_exit_with_a_stuck_step_restores_attributes_and_reports_failure() {
     );
     assert!(!stderr.contains(&0x1b), "escape bytes on stderr");
 }
+
+#[test]
+fn cleanup_review_restores_the_terminal_without_mutation() {
+    let (_d, h) = home();
+    std::fs::write(
+        h.join("proj/Cargo.toml"),
+        "[package]\nname='fixture'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(h.join("proj/target")).unwrap();
+    std::fs::write(h.join("proj/target/CACHEDIR.TAG"), "").unwrap();
+    let artifact = h.join("proj/target/object");
+    std::fs::write(&artifact, b"review fixture").unwrap();
+    let before_bytes = std::fs::read(&artifact).unwrap();
+    let mut pty = Pty::open(120, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&h)
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_for(b"big.bin");
+    pty.send(b"I");
+    pty.wait_for("Details · Esc back".as_bytes());
+    pty.send(b"7");
+    pty.wait_for(b"READ-ONLY");
+    let resize = |pty: &mut Pty, cols, rows| {
+        tcsetwinsize(
+            &pty.slave,
+            Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            Command::new("kill")
+                .args(["-WINCH", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    resize(&mut pty, 39, 9);
+    pty.wait_for(b"Terminal"); // cursor moves can split words at blank cells
+    pty.seen.clear();
+    resize(&mut pty, 80, 16);
+    pty.wait_for(b"priority");
+    pty.send(b"D");
+    pty.wait_for(b"overlap;");
+    pty.seen.clear();
+    // Native temporary fixtures may also carry the registered macOS temp
+    // label; inspect the blocked view rather than assuming eligibility.
+    pty.send(b"vv");
+    pty.wait_for(b"/target");
+    pty.send(b"x");
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+    assert_eq!(std::fs::read(&artifact).unwrap(), before_bytes);
+}

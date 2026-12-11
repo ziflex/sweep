@@ -1,4 +1,4 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  Requested locations (3)  INCOMPLETE
  Scanned 11 entries in <t> · INCOMPLETE: 1 requested location is missing; ≥ marks lower bounds
  Allocated ≥ 720.0 MB · logical ≥ 720.0 MB · unique ≥ 420.0 MB · 7 files · 4 dirs (overlaps counted once)

@@ -1389,3 +1389,26 @@ fn birth_time_gaps_are_explicit_without_merging_allocations() {
     assert_eq!(strong.link_group(), None);
     assert_eq!(scan.totals().unique, scan.totals().allocated);
 }
+
+#[test]
+fn cancelling_a_followup_scan_cannot_change_the_original_immutable_result() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a/f", 10, 4096);
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let o = opts(&["/r"]);
+    let original = engine.scan(&o, &CancelToken::new(), None).unwrap();
+    let identity = original.identity().clone();
+    let measured = original.totals();
+    let mut gate = fs.gate("/r/a");
+    let h = engine.spawn_scan(o.clone());
+    gate.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    h.cancel();
+    let partial = h.join().unwrap();
+    assert!(partial.info().interrupted);
+    assert_ne!(partial.identity(), &identity);
+    assert_eq!(original.identity(), &identity);
+    assert_eq!(original.totals(), measured);
+    gate.release();
+    let next = engine.scan(&o, &CancelToken::new(), None).unwrap();
+    assert_eq!(next.totals(), measured);
+}

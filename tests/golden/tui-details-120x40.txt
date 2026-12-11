@@ -1,4 +1,4 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  /r  INCOMPLETE
          Size                 % Type  Name                                ┌ Details (i · I scroll) ────────────────────┐
 *    420.0 MB █████▉      58.3% dir   cache/                              │Path           /r/apps                      │

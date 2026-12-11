@@ -32,6 +32,9 @@ pub enum QueryKind {
     Selection = 2,
     /// Classification of the whole result (once per generation).
     Classify = 3,
+    PreparePlan = 4,
+    ReviewRows = 5,
+    ReviewAccounting = 6,
 }
 
 /// Global search over names or paths.
@@ -76,6 +79,9 @@ pub enum Spec {
     Files(FilesSpec),
     Selection(SelectionSpec),
     Classify(ClassifySpec),
+    PreparePlan(AnalysisHandle),
+    ReviewRows(super::review::RowsRequest),
+    ReviewAccounting(super::review::AccountingRequest),
 }
 
 impl Spec {
@@ -85,6 +91,9 @@ impl Spec {
             Spec::Files(_) => QueryKind::Files,
             Spec::Selection(_) => QueryKind::Selection,
             Spec::Classify(_) => QueryKind::Classify,
+            Spec::PreparePlan(_) => QueryKind::PreparePlan,
+            Spec::ReviewRows(_) => QueryKind::ReviewRows,
+            Spec::ReviewAccounting(_) => QueryKind::ReviewAccounting,
         }
     }
 }
@@ -180,6 +189,9 @@ pub enum Output {
     Files(Rows),
     Selection(SelectionAccounting),
     Classified(AnalysisHandle),
+    Prepared(super::review::PlanHandle),
+    ReviewRows(Box<super::review::ReviewRows>),
+    ReviewAccounting(Box<super::review::ReviewAccounting>),
     Failed(QueryFailure),
 }
 
@@ -193,8 +205,8 @@ pub struct Answer {
 
 #[derive(Debug)]
 struct Mailbox {
-    slots: Mutex<[Option<Query>; 4]>,
-    latest: [AtomicU64; 4],
+    slots: Mutex<[Option<Query>; 7]>,
+    latest: [AtomicU64; 7],
     stop: AtomicBool,
 }
 
@@ -230,13 +242,8 @@ impl QueryWorker {
     #[doc(hidden)]
     pub fn spawn_with(exec: Exec) -> std::io::Result<QueryWorker> {
         let mailbox = Arc::new(Mailbox {
-            slots: Mutex::new([None, None, None, None]),
-            latest: [
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-            ],
+            slots: Mutex::new(std::array::from_fn(|_| None)),
+            latest: std::array::from_fn(|_| AtomicU64::new(0)),
             stop: AtomicBool::new(false),
         });
         let (wake, wake_rx) = bounded::<()>(1);
@@ -304,6 +311,9 @@ impl QueryWorker {
             QueryKind::Files,
             QueryKind::Selection,
             QueryKind::Classify,
+            QueryKind::PreparePlan,
+            QueryKind::ReviewRows,
+            QueryKind::ReviewAccounting,
         ] {
             self.cancel(k);
         }
@@ -366,6 +376,9 @@ fn worker(mb: &Mailbox, wake: &Receiver<()>, out: &Sender<Answer>, exec: &ExecFn
 /// Runs one query against its result.
 pub fn execute(q: &Query, cancelled: &dyn Fn() -> bool) -> Option<Output> {
     match &q.spec {
+        Spec::PreparePlan(_) | Spec::ReviewRows(_) | Spec::ReviewAccounting(_) => {
+            super::review::execute(q, cancelled)
+        }
         Spec::Search(s) => search(&q.result, s, cancelled).map(Output::Search),
         Spec::Files(s) => largest_files(&q.result, s, cancelled).map(Output::Files),
         Spec::Selection(s) => selection(&q.result, s, cancelled).map(Output::Selection),

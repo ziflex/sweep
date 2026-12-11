@@ -1,4 +1,4 @@
- sweep  1  Explorer  3  4  5  6                         allocated · sort size ↓
+ sweep  1  Explorer  3  4  5  6  7                      allocated · sort size ↓
  /┌ Details · Esc closes ────────────────────────────────────────────────────┐
   │Path           /r/apps                                                    │
 * │Type           dir                                                        │

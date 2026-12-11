@@ -1,4 +1,4 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort path ↑
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort path ↑
  Selected ┌ Help · Esc closes · ↑↓ scroll ───────────────────────────────────────────────────────────────────┐
  1 selecte│ ↑/k ↓/j            move                                                                          │
  Unique wi│ PgUp PgDn ^U ^D    page                                                                          │
@@ -6,7 +6,7 @@
          S│ Enter → l          open directory · go to an entry's location · details of a file                │Modified
 *    420.0│ ← h Backspace      parent directory (from a top-level location: overview)                        │2024-01-02
           │ [ ]                previous / next requested location                                            │
-          │ Tab Shift+Tab 1-6  views: overview, explorer, largest files, selection, search, artifacts        │
+          │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
           │ m                  measure: allocated → logical → unique                                         │
           │ s / S              sort key (size, name, modified, entries, type) / reverse                      │
           │ /                  filter the current list by name (live)                                        │
@@ -21,20 +21,20 @@
           │ i                  details of the highlighted entry (panel on wide terminals)                    │
           │ I                  focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list  │
           │ D                  selection view: entries the last rescan dropped, and why                      │
-          │ r / R              rescan the same locations / rescan only the highlighted directory             │
-          │ Ctrl+C             stop a running scan (browse the partial result); again, or when idle: quit    │
+          │ r / R              rescan the same locations / highlighted directory · either selection prompts  │
+          │ Ctrl+C             stop a scan (initial: partial result; rescan: keep original); again, or idle: │
+          │quit                                                                                              │
+          │ 7 / p              cleanup review / review the highlighted artifact (also in details); never     │
+          │selects it                                                                                        │
+          │ v / D / V          review: category / full-plan diagnostics / complete selected-unit summary     │
+          │ A / U              review: atomically add all matching potential units (including offscreen) /   │
+          │clear review selection                                                                            │
+          │ x / p              cancel Review preparation / prepare or retry a failed list · Esc returns      │
+          │ o / [ ]            review: original observation location / switch observations in focused details│
+          │ f / c              review: minimum measured size / clear path, size and diagnostic filters; /    │
+          │filters paths                                                                                     │
           │ q                  quit (closes a dialog first)                                                  │
           │ Esc                close a dialog or leave an input                                              │
           │                                                                                                  │
-          │ Allocated: storage the filesystem reports for each path (st_blocks), like du. A hard-linked file │
-          │counts for every path.                                                                            │
-          │ Logical: apparent file length (ls -l). Sparse and compressed files differ from allocated.        │
-          │ Unique: allocated with each file identity counted once in the whole scan, owned by its first path│
-          │in path order. A directory's unique figure is smaller when a link partner lives elsewhere in the  │
-          │scan.                                                                                             │
-          │ None of these is 'reclaimable' space: APFS clones, snapshots and links outside the scan are      │
-          │invisible to a file walk.                                                                         │
-          │ ≥ marks a lower bound: something below could not be read (or the scan was interrupted).          │
-          │Unreadable is never shown as empty.                                                               │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close
