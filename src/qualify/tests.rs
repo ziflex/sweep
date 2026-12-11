@@ -418,3 +418,36 @@ fn mount_table_changes_preserve_restrictive_evidence() {
         assert_eq!((&check.state, &check.reason), (&state, &reason));
     }
 }
+
+#[test]
+fn mount_evidence_and_policy_drift_only_contradict_their_own_checks() {
+    let mut f = Fixture::new();
+    let plan = f.plan(&Locations::default());
+    let req = request(&plan);
+    f.failed = Some(Reason::Boundary);
+    let u = run(&req, &f, &Inventory::default());
+    assert_eq!(u.outcome, Outcome::Blocked);
+    assert!(
+        u.checks
+            .iter()
+            .filter(|c| c.source == Source::Namespace)
+            .all(|c| c.state == Q::Indeterminate)
+    );
+    f.failed = None;
+    f.locations = Some(Locations {
+        home: b"/changed".to_vec(),
+        targets: vec![],
+    });
+    let u = run(&req, &f, &Inventory::default());
+    let c = u
+        .checks
+        .iter()
+        .find(|c| c.requirement == Requirement::Policy(Precondition::NoProtectedDescendants))
+        .unwrap();
+    assert_eq!(
+        (&c.reason, c.state),
+        (&Reason::PolicyChanged, Q::Indeterminate)
+    );
+    assert!(u.needs_new_plan);
+    assert_eq!(u.outcome, Outcome::Blocked);
+}

@@ -116,6 +116,30 @@ fn remember_failure(existing: &mut Option<Failure>, reason: Reason, path: PathBu
         *existing = Some((reason, path))
     }
 }
+// A contradiction of one requirement may only prevent observing another.
+// Keep the unit-level drift even when its cause cannot disprove a particular check.
+fn contradicts(requirement: Requirement, reason: &Reason) -> bool {
+    match requirement {
+        Requirement::Policy(P::IdentityRevalidated) => matches!(
+            reason,
+            Reason::Missing | Reason::Replaced | Reason::KindChanged
+        ),
+        Requirement::Policy(P::ObservationComplete) => matches!(
+            reason,
+            Reason::Added
+                | Reason::Missing
+                | Reason::Replaced
+                | Reason::KindChanged
+                | Reason::LinksChanged
+                | Reason::MetadataChanged
+                | Reason::DirectoryChanged
+        ),
+        Requirement::Policy(P::NoProtectedDescendants) => *reason == Reason::ProtectedDescendant,
+        Requirement::Policy(P::ClassificationConfirmed) => *reason == Reason::PolicyChanged,
+        Requirement::FilesystemBoundaryAbsent => *reason == Reason::Boundary,
+        _ => false,
+    }
+}
 fn set(
     unit: &mut Unit,
     source: Source,
@@ -132,7 +156,7 @@ fn set(
                 c.reason = Reason::Matched
             }
             Err((r, path)) => {
-                c.state = if changed(r) {
+                c.state = if contradicts(c.requirement, r) {
                     Q::Unsatisfied
                 } else {
                     Q::Indeterminate
@@ -350,7 +374,10 @@ pub(super) fn inspect(
             if d.meta.mtime != mtime || d.meta.ctime != ctime {
                 return Err((Reason::DirectoryChanged, path));
             }
-            if inside && d.boundary != Some(false) {
+            if inside
+                && d.boundary != Some(false)
+                && !matches!(&boundary, Err((Reason::Boundary, _)))
+            {
                 boundary = Err((
                     if d.boundary == Some(true) {
                         Reason::Boundary

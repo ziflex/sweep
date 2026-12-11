@@ -16,7 +16,7 @@ The inspector starts with the plan’s typed requirements. Each check records it
 | Unsatisfied | Evidence contradicts the required condition or the reviewed correspondence. |
 | Indeterminate | Coverage, identity strength, context or the native interface leaves the condition unresolved. |
 
-A known contradiction or strongly associated active resource blocks the candidate. A weak association, incomplete enumeration or negative process inventory leaves insufficient evidence. A failed inspector, cancellation and supersession have distinct outcomes. All checks would have to be satisfied to report an established unit. Under the current Cargo contract native observation cannot establish every requirement. Original units stay selected. Storage figures belong to the snapshot. A detected change requires a new scan and plan.
+A detected change to the review, a known contradiction, or a strongly associated active resource blocks the candidate. A mount discovered before enumeration contradicts boundary absence and leaves unchecked identities indeterminate. A changed registry alone cannot establish that protected content exists. A weak association, incomplete enumeration or negative process inventory leaves insufficient evidence. A failed inspector, cancellation and supersession have distinct outcomes. All checks would have to be satisfied to report an established unit. Under the current Cargo contract native observation cannot establish every requirement. Original units stay selected. Storage figures belong to the snapshot. A detected change requires a new scan and plan.
 
 ## Filesystem and policy evidence
 

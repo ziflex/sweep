@@ -463,7 +463,8 @@ impl Request {
                 Outcome::Superseded
             } else if stop() {
                 Outcome::Cancelled
-            } else if u.checks.iter().any(|c| c.state == State::Unsatisfied)
+            } else if u.needs_new_plan
+                || u.checks.iter().any(|c| c.state == State::Unsatisfied)
                 || u.uses.iter().any(|r| r.usage.known_use())
             {
                 Outcome::Blocked

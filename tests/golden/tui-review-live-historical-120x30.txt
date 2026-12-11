@@ -7,8 +7,8 @@ Processes: 0 listed, 0 identified, 0 denied calls, 0 lost, 0 incomplete · unava
 Snapshot estimate · new scan and plan required
   application-stopped · indeterminate · application stop cannot be established
   no-protected-descendants · indeterminate · project or registry context incomplete /r/a/target
-  live-identity-revalidated · unsatisfied · filesystem boundary detected /r
-  complete-observation · unsatisfied · filesystem boundary detected /r
+  live-identity-revalidated · indeterminate · filesystem boundary detected /r
+  complete-observation · indeterminate · filesystem boundary detected /r
   no-active-writer · indeterminate · process coverage incomplete
   no-filesystem-boundary · unsatisfied · filesystem boundary detected /r
 /r/b/target · Insufficient · 0 entries examined
