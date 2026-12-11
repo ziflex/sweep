@@ -83,7 +83,8 @@ or values, and configuration is only parsed, never sourced or executed.
   `~/.npmrc`. Top-level `cache` and `store-dir` keys (section entries are
   ignored), quotes stripped, `~/` expanded. Values containing `${…}`
   (npm's environment interpolation) are not evaluated and therefore ignored.
-* **Homebrew**: `/etc/homebrew/brew.env`, then
+* **Homebrew** skips both configuration files when a nonempty
+  `HOMEBREW_CACHE` supplies their only key. Otherwise read `/etc/homebrew/brew.env`, then
   `$XDG_CONFIG_HOME/homebrew/brew.env` or `~/.homebrew/brew.env`; later files
   win, like Homebrew itself.
 

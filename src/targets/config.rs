@@ -60,6 +60,11 @@ pub(super) fn read_all(
         }
     }
 
+    // Both brew.env files can supply only this key. A fixed environment
+    // answer also lets live replay avoid inspecting unrelated configuration.
+    if !unset(&["HOMEBREW_CACHE"]) {
+        return out;
+    }
     let user_brew = match get("XDG_CONFIG_HOME") {
         Some(x) => PathBuf::from(x).join("homebrew/brew.env"),
         None => env.home.join(".homebrew/brew.env"),

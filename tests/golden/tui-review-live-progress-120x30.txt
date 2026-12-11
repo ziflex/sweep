@@ -1,0 +1,30 @@
+ sweep READ-ONLY  1  2  3  4  5  6  Review                                                    allocated · sort priority
+ READ-ONLY REVIEW · Potential · allocated · priority
+READ-ONLY REVIEW SUMMARY — no filesystem mutation occurred
+Inspecting process resources
+2 exact cleanup units selected (including hidden units)
+Logical 11.0 KB · allocated 11.3 KB · unique (scan) 9.2 KB
+Potential observed file-allocation release: up to 9.2 KB
+Surviving hard-link allocations: 0
+Inferred unobserved links: 0 allocations
+Indeterminate: 0 allocations, 0 entries
+Snapshot estimates use observed non-directory allocations. Clones, snapshots and filesystem metadata can change how
+much physical space becomes available.
+Effects: unit-contents
+Impacts: expensive-recomputation
+Outstanding qualification: application-stopped — not-evaluated
+Outstanding qualification: no-protected-descendants — observed
+Outstanding qualification: live-identity-revalidated — not-evaluated
+Outstanding qualification: complete-observation — observed
+Outstanding qualification: no-active-writer — not-evaluated
+Outstanding qualification: no-filesystem-boundary — observed
+Selected units (v cycles to the Selected list for inspection/removal):
+/r/a/target
+  Impacts: expensive-recomputation
+/r/b/target
+  Impacts: expensive-recomputation
+
+
+
+2 selected · visibility unavailable · release: up to 9.2 KB
+ L inspect live selection · x cancel · ↑↓ scroll · Esc back

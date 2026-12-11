@@ -1,0 +1,883 @@
+use super::*;
+use crate::plan::QualificationState as Q;
+use crate::{
+    classify::{Locations, classify},
+    platform::{Kind, Meta},
+    storage::{ChildSpec, NodeId, RootRecord, RootStatus, ScanBuilder, State as NodeState},
+};
+use std::collections::BTreeMap;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Fixture {
+    dirs: BTreeMap<PathBuf, Directory>,
+    mounts: Mounts,
+    next_mounts: Option<Mounts>,
+    mount_calls: AtomicUsize,
+    failed: Option<Reason>,
+    changing: bool,
+    denied: Option<PathBuf>,
+    recheck_boundary: bool,
+    final_unavailable: bool,
+    locations: Option<Locations>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let mut f = Self {
+            dirs: BTreeMap::new(),
+            mounts: Mounts::from([("/".into(), [1, 1])]),
+            next_mounts: None,
+            mount_calls: AtomicUsize::new(0),
+            failed: None,
+            changing: false,
+            denied: None,
+            recheck_boundary: false,
+            final_unavailable: false,
+            locations: None,
+        };
+        let m = |ino, kind| Meta {
+            kind,
+            dev: 1,
+            ino,
+            btime: 20,
+            mtime: 30,
+            ctime: 30,
+            mode: 0o755,
+            nlink: 1,
+            ..Default::default()
+        };
+        for (i, p) in ["/project", "/project/target", "/project/target/debug"]
+            .iter()
+            .enumerate()
+        {
+            let meta = m(i as u64 + 1, Kind::Dir);
+            let path = Path::new(p);
+            if let Some(parent) = path.parent().and_then(|p| f.dirs.get_mut(p)) {
+                parent
+                    .children
+                    .insert(path.file_name().unwrap().as_bytes().into(), meta);
+            }
+            f.dirs.insert(
+                path.into(),
+                Directory {
+                    meta,
+                    children: Default::default(),
+                    boundary: Some(false),
+                    partial: None,
+                },
+            );
+        }
+        for (i, name) in ["Cargo.toml", "target/CACHEDIR.TAG", "target/debug/output"]
+            .iter()
+            .enumerate()
+        {
+            let p = Path::new("/project").join(name);
+            f.dirs
+                .get_mut(p.parent().unwrap())
+                .unwrap()
+                .children
+                .insert(
+                    p.file_name().unwrap().as_bytes().into(),
+                    m(10 + i as u64, Kind::File),
+                );
+        }
+        f
+    }
+    fn plan(&self, locs: &Locations) -> Arc<Plan<'static>> {
+        let mut b = ScanBuilder::new();
+        let p = Path::new("/project");
+        let root = b
+            .add_tree(b"/project", &self.dirs[p].meta, NodeState::Scanned)
+            .unwrap();
+        let mut stack = vec![(p.to_owned(), root)];
+        while let Some((path, node)) = stack.pop() {
+            let children = &self.dirs[&path].children;
+            let first = b
+                .add_children(
+                    node,
+                    children.iter().map(|(name, m)| ChildSpec {
+                        name,
+                        meta: Some(m),
+                        kind: m.kind,
+                        state: NodeState::Scanned,
+                    }),
+                )
+                .unwrap();
+            for (i, (name, m)) in children.iter().enumerate() {
+                if m.kind == Kind::Dir {
+                    stack.push((
+                        path.join(std::ffi::OsStr::from_bytes(name)),
+                        NodeId::from_index(first.index() + i),
+                    ))
+                }
+            }
+        }
+        let scan = Arc::new(b.finish(
+            vec![RootRecord {
+                requested: p.into(),
+                path: Some(p.into()),
+                node: Some(root),
+                status: RootStatus::Scanned,
+                issue: None,
+            }],
+            Default::default(),
+        ));
+        let c = classify(&scan, locs, 0, &|| false).unwrap();
+        Arc::new(Plan::build_shared(scan, &c, &|| false).unwrap())
+    }
+    fn file(&mut self) -> &mut Meta {
+        self.dirs
+            .get_mut(Path::new("/project/target/debug"))
+            .unwrap()
+            .children
+            .get_mut(b"output".as_slice())
+            .unwrap()
+    }
+}
+impl FileObserver for Fixture {
+    fn live_locations(&self, expected: &Locations, _: &dyn Fn() -> bool) -> Option<Locations> {
+        Some(self.locations.clone().unwrap_or_else(|| expected.clone()))
+    }
+    fn mounts(&self) -> Result<Mounts, i32> {
+        if self.mount_calls.fetch_add(1, Ordering::Relaxed) > 0
+            && let Some(table) = &self.next_mounts
+        {
+            if self.final_unavailable {
+                return Err(5);
+            }
+            return Ok(table.clone());
+        }
+        Ok(self.mounts.clone())
+    }
+    fn directory(
+        &self,
+        path: &Path,
+        anchors: &[(PathBuf, AllocId)],
+        list: Option<usize>,
+        _: bool,
+        _: &dyn Fn() -> bool,
+    ) -> Result<Directory, Reason> {
+        if self.denied.as_deref() == Some(path) {
+            return Err(Reason::Unreadable(13));
+        }
+        if let Some(r) = &self.failed {
+            return Err(r.clone());
+        }
+        for (p, id) in anchors {
+            let m = self.dirs.get(p).ok_or(Reason::Missing)?.meta;
+            if filesystem::object(&m) != *id {
+                return Err(Reason::Replaced);
+            }
+        }
+        let mut d = self.dirs.get(path).unwrap().clone();
+        if self.recheck_boundary && list.is_none() {
+            d.boundary = Some(true);
+        }
+        if self.changing && list.is_none() {
+            d.meta.ctime += 1
+        }
+        Ok(d)
+    }
+}
+struct Inventory {
+    usage: Option<process::Use>,
+    partial: bool,
+    calls: AtomicUsize,
+}
+impl Default for Inventory {
+    fn default() -> Self {
+        Self {
+            usage: None,
+            partial: false,
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+impl ProcessObserver for Inventory {
+    fn observe(
+        &self,
+        index: &Index,
+        _: &dyn Fn() -> bool,
+        found: &mut dyn FnMut(usize, ResourceUse),
+    ) -> Coverage {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(usage) = self.usage
+            && let Some((&object, owners)) = index.iter().next()
+        {
+            found(
+                owners[0],
+                ResourceUse {
+                    pid: 42,
+                    start: (20, 1),
+                    object,
+                    usage,
+                },
+            )
+        }
+        Coverage {
+            listed: 4,
+            identified: 3,
+            denied: usize::from(self.partial),
+            ..Default::default()
+        }
+    }
+}
+fn selection(p: &Plan<'_>) -> Selection {
+    let mut s = p.selection();
+    for c in p
+        .candidates()
+        .iter()
+        .filter(|c| c.status() == Status::Potential)
+    {
+        s.select(p, c.id()).unwrap();
+    }
+    s
+}
+fn request(p: &Arc<Plan<'static>>) -> Request {
+    Request::new(p, &selection(p), 4).unwrap()
+}
+fn run(r: &Request, f: &Fixture, inv: &Inventory) -> Unit {
+    r.inspect_at(f, inv, &|| false, &|_| {}, SystemTime::UNIX_EPOCH)
+        .units
+        .remove(0)
+}
+#[test]
+fn q01_to_03_28_32_34_35_bindings_and_expiry() {
+    let f = Fixture::new();
+    let p = f.plan(&Default::default());
+    let q = f.plan(&Default::default());
+    let original = selection(&p);
+    assert!(Request::new(&q, &original, 4).is_err());
+    assert!(Request::new(&p, &p.selection(), 4).is_err());
+    let r = request(&p);
+    assert_ne!(r.binding(), request(&p).binding());
+    let before = original.totals(&p, &|| false).unwrap();
+    let inv = Inventory::default();
+    let u = run(&r, &f, &inv);
+    assert_eq!(u.outcome, Outcome::Insufficient);
+    assert_eq!(before, original.totals(&p, &|| false).unwrap());
+    assert_eq!(
+        r.inspect_at(&f, &inv, &|| true, &|_| {}, SystemTime::UNIX_EPOCH)
+            .units[0]
+            .outcome,
+        Outcome::Cancelled
+    );
+    drop(p);
+    let expired = run(&r, &f, &inv);
+    assert_eq!(expired.outcome, Outcome::Superseded);
+    assert!(!expired.examined);
+    assert!(!expired.checks.is_empty());
+    assert_eq!(inv.calls.load(Ordering::Relaxed), 1);
+}
+#[test]
+fn q04_to_20_changes_coverage_and_context() {
+    type Change = fn(&mut Fixture);
+    for (reason, edit) in [
+        (
+            Reason::Replaced,
+            (|f: &mut Fixture| f.file().btime += 1) as Change,
+        ),
+        (Reason::WeakIdentity, |f| f.file().btime = 0),
+        (Reason::KindChanged, |f| f.file().kind = Kind::Symlink),
+        (Reason::MetadataChanged, |f| f.file().allocated += 1),
+        (Reason::LinksChanged, |f| f.file().nlink += 1),
+        (Reason::Missing, |f| {
+            f.dirs
+                .get_mut(Path::new("/project/target/debug"))
+                .unwrap()
+                .children
+                .clear();
+        }),
+        (Reason::Added, |f| {
+            let m = *f.file();
+            f.dirs
+                .get_mut(Path::new("/project/target"))
+                .unwrap()
+                .children
+                .insert(b"extra".into(), m);
+        }),
+        (Reason::Unreadable(13), |f| {
+            f.failed = Some(Reason::Unreadable(13))
+        }),
+        (Reason::MountCoverage, |f| {
+            f.dirs
+                .get_mut(Path::new("/project/target"))
+                .unwrap()
+                .boundary = None
+        }),
+        (Reason::Boundary, |f| {
+            f.mounts.insert("/project/target/debug".into(), [1, 2]);
+        }),
+        (Reason::Boundary, |f| {
+            f.dirs
+                .get_mut(Path::new("/project/target"))
+                .unwrap()
+                .boundary = Some(true)
+        }),
+        (Reason::DirectoryChanged, |f| f.changing = true),
+        (Reason::Missing, |f| {
+            f.dirs
+                .get_mut(Path::new("/project"))
+                .unwrap()
+                .children
+                .remove(b"Cargo.toml".as_slice());
+        }),
+        (Reason::InspectionFailed, |f| {
+            f.failed = Some(Reason::InspectionFailed)
+        }),
+    ] {
+        let mut f = Fixture::new();
+        let p = f.plan(&Default::default());
+        let r = request(&p);
+        edit(&mut f);
+        let u = run(&r, &f, &Inventory::default());
+        assert!(
+            u.checks.iter().any(|c| c.reason == reason),
+            "{reason:?}: {u:?}"
+        );
+        assert_ne!(u.outcome, Outcome::Established);
+        if reason == Reason::InspectionFailed {
+            assert_eq!(u.outcome, Outcome::Failed)
+        }
+    }
+}
+#[test]
+fn q21_to_27_writer_and_coverage_are_independent() {
+    let f = Fixture::new();
+    let p = f.plan(&Default::default());
+    let r = request(&p);
+    for usage in [
+        None,
+        Some(process::Use::WritableDescriptor),
+        Some(process::Use::SharedWritableMapping),
+        Some(process::Use::ReadDescriptor),
+        Some(process::Use::WorkingDirectory),
+        Some(process::Use::WritableMappingUnresolved),
+        Some(process::Use::WeakAssociation),
+    ] {
+        let inv = Inventory {
+            usage,
+            partial: true,
+            ..Default::default()
+        };
+        let u = run(&r, &f, &inv);
+        let writer = u
+            .checks
+            .iter()
+            .find(|c| c.requirement == Requirement::NoActiveWriter)
+            .unwrap();
+        assert_eq!(
+            writer.state,
+            if usage.is_some_and(process::Use::writer) {
+                Q::Unsatisfied
+            } else {
+                Q::Indeterminate
+            }
+        );
+        assert_eq!(
+            u.outcome,
+            if usage.is_some_and(process::Use::known_use) {
+                Outcome::Blocked
+            } else {
+                Outcome::Insufficient
+            }
+        );
+    }
+}
+
+#[test]
+fn q16_new_protected_registered_content_is_reported() {
+    let mut f = Fixture::new();
+    let locs = Locations {
+        home: b"/home/synthetic".to_vec(),
+        targets: vec![(
+            "ai.codex.home",
+            b"/project/target/debug".into(),
+            crate::targets::Source::Env,
+        )],
+    };
+    let p = f.plan(&Locations::default());
+    f.locations = Some(locs);
+    let r = request(&p);
+    let m = *f.file();
+    f.dirs
+        .get_mut(Path::new("/project/target/debug"))
+        .unwrap()
+        .children
+        .insert(b"auth.json".into(), m);
+    let u = run(&r, &f, &Inventory::default());
+    assert_eq!(u.outcome, Outcome::Blocked);
+    assert!(
+        u.checks
+            .iter()
+            .any(|c| c.source == Source::PolicyContext && c.reason == Reason::ProtectedDescendant),
+        "{u:?}"
+    );
+}
+
+#[test]
+fn mount_table_changes_preserve_restrictive_evidence() {
+    for (path, state, reason) in [
+        ("/elsewhere", Q::Satisfied, Reason::Matched),
+        ("/project/target/debug", Q::Unsatisfied, Reason::Boundary),
+    ] {
+        let mut fixture = Fixture::new();
+        let plan = fixture.plan(&Locations::default());
+        let mut after = fixture.mounts.clone();
+        after.insert(path.into(), [1, 1]);
+        fixture.next_mounts = Some(after);
+        let unit = run(&request(&plan), &fixture, &Inventory::default());
+        let check = unit
+            .checks
+            .iter()
+            .find(|c| c.source == Source::MountStatus)
+            .unwrap();
+        assert_eq!((&check.state, &check.reason), (&state, &reason));
+    }
+}
+
+#[test]
+fn mount_evidence_and_policy_drift_only_contradict_their_own_checks() {
+    let mut f = Fixture::new();
+    let plan = f.plan(&Locations::default());
+    let req = request(&plan);
+    f.failed = Some(Reason::Boundary);
+    let u = run(&req, &f, &Inventory::default());
+    assert_eq!(u.outcome, Outcome::Blocked);
+    assert!(
+        u.checks
+            .iter()
+            .filter(|c| c.source == Source::Namespace)
+            .all(|c| c.state == Q::Indeterminate)
+    );
+    f.failed = None;
+    f.locations = Some(Locations {
+        home: b"/changed".to_vec(),
+        targets: vec![],
+    });
+    let u = run(&req, &f, &Inventory::default());
+    let c = u
+        .checks
+        .iter()
+        .find(|c| c.requirement == Requirement::Policy(Precondition::NoProtectedDescendants))
+        .unwrap();
+    assert_eq!(
+        (&c.reason, c.state),
+        (&Reason::PolicyChanged, Q::Indeterminate)
+    );
+    assert!(u.needs_new_plan);
+    assert_eq!(u.outcome, Outcome::Blocked);
+}
+
+fn check(unit: &Unit, requirement: Requirement) -> &Check {
+    unit.checks
+        .iter()
+        .find(|c| c.requirement == requirement)
+        .unwrap()
+}
+
+#[test]
+fn q7a_01_02_mount_before_early_failure() {
+    let mut f = Fixture::new();
+    let plan = f.plan(&Locations::default());
+    let path = Path::new("/project/target/debug");
+    f.mounts.insert(path.into(), [1, 1]);
+    f.failed = Some(Reason::Unreadable(13));
+    let unit = run(&request(&plan), &f, &Inventory::default());
+    let boundary = check(&unit, Requirement::FilesystemBoundaryAbsent);
+    assert_eq!(boundary.state, Q::Unsatisfied, "{boundary:?}");
+    assert_eq!(boundary.path.as_deref(), Some(path));
+    assert_eq!(unit.outcome, Outcome::Blocked);
+    assert!(unit.needs_new_plan);
+}
+
+#[test]
+fn q7a_08_09_added_and_replaced_in_either_order() {
+    for extra in [b"z".as_slice(), b"a"] {
+        let mut f = Fixture::new();
+        let plan = f.plan(&Locations::default());
+        f.file().ino += 100;
+        let added = *f.file();
+        f.dirs
+            .get_mut(Path::new("/project/target/debug"))
+            .unwrap()
+            .children
+            .insert(extra.into(), added);
+        let unit = run(&request(&plan), &f, &Inventory::default());
+        let identity = check(
+            &unit,
+            Requirement::Policy(Precondition::IdentityRevalidated),
+        );
+        assert_eq!(identity.state, Q::Unsatisfied, "{extra:?}: {identity:?}");
+        assert_eq!(identity.reason, Reason::Replaced);
+        let complete = check(
+            &unit,
+            Requirement::Policy(Precondition::ObservationComplete),
+        );
+        assert_eq!(complete.state, Q::Unsatisfied);
+        assert_eq!(
+            unit.findings
+                .iter()
+                .filter(|f| f.contradicts(complete.requirement))
+                .count(),
+            2
+        );
+        assert_eq!(
+            unit.findings
+                .iter()
+                .filter(|f| f.contradicts(identity.requirement))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn q7a_03_to_07_applicable_mount_samples() {
+    let raw = Path::new(std::ffi::OsStr::from_bytes(b"/project/target/raw\xff"));
+    let root = Path::new("/project/target");
+    let other = Path::new("/project/target-copy");
+    let parent = Path::new("/project");
+    for (before, after, expected) in [
+        (Some(root), None, Q::Unsatisfied),
+        (Some(raw), None, Q::Unsatisfied),
+        (None, Some(raw), Q::Unsatisfied),
+        (Some(other), None, Q::Satisfied),
+        (None, Some(other), Q::Satisfied),
+        (Some(parent), Some(parent), Q::Satisfied),
+        (Some(parent), None, Q::Indeterminate),
+        (None, Some(parent), Q::Indeterminate),
+    ] {
+        let mut f = Fixture::new();
+        let p = f.plan(&Locations::default());
+        let mut end = f.mounts.clone();
+        if let Some(path) = before {
+            f.mounts.insert(path.into(), [1, 1]);
+        }
+        if let Some(path) = after {
+            end.insert(path.into(), [1, 1]);
+        }
+        f.next_mounts = Some(end);
+        let u = run(&request(&p), &f, &Inventory::default());
+        let c = check(&u, Requirement::FilesystemBoundaryAbsent);
+        assert_eq!(c.state, expected, "{before:?} {after:?}");
+        assert_eq!(u.needs_new_plan, expected == Q::Unsatisfied);
+        if expected == Q::Unsatisfied {
+            assert_eq!(c.path.as_deref(), before.or(after));
+            assert_eq!(u.outcome, Outcome::Blocked);
+        }
+    }
+    for positive in [false, true] {
+        for unavailable in [false, true] {
+            let mut f = Fixture::new();
+            let p = f.plan(&Locations::default());
+            if positive {
+                f.mounts.insert(raw.into(), [1, 1]);
+            }
+            f.next_mounts = Some(Mounts::new());
+            f.final_unavailable = unavailable;
+            let u = run(&request(&p), &f, &Inventory::default());
+            assert_eq!(
+                check(&u, Requirement::FilesystemBoundaryAbsent).state,
+                if positive {
+                    Q::Unsatisfied
+                } else {
+                    Q::Indeterminate
+                }
+            );
+            assert!(
+                u.findings
+                    .iter()
+                    .any(|f| f.origin == Origin::FinalMounts && f.reason == Reason::MountCoverage)
+            );
+        }
+    }
+    let mut f = Fixture::new();
+    let p = f.plan(&Locations::default());
+    f.next_mounts = Some(f.mounts.clone());
+    f.mounts.clear();
+    let u = run(&request(&p), &f, &Inventory::default());
+    assert_eq!(
+        check(&u, Requirement::FilesystemBoundaryAbsent).state,
+        Q::Indeterminate
+    );
+}
+
+#[test]
+fn q7a_07_10_12_partial_listing_and_recheck_keep_contradictions() {
+    let mut f = Fixture::new();
+    let p = f.plan(&Locations::default());
+    let path = Path::new("/project/target/debug");
+    f.file().ino += 10;
+    let mut added = *f.file();
+    added.dev += 1;
+    let d = f.dirs.get_mut(path).unwrap();
+    d.children.insert(b"new".into(), added);
+    d.partial = Some((Reason::MetadataUnavailable, path.join("unknown")));
+    f.changing = true;
+    f.recheck_boundary = true;
+    let u = run(&request(&p), &f, &Inventory::default());
+    for r in [
+        Reason::DirectoryChanged,
+        Reason::MetadataUnavailable,
+        Reason::Added,
+        Reason::Replaced,
+    ] {
+        assert!(u.findings.iter().any(|f| f.reason == r));
+    }
+    for origin in [Origin::Device, Origin::DirectoryStatus] {
+        assert!(
+            u.findings
+                .iter()
+                .any(|f| f.origin == origin && f.reason == Reason::Boundary)
+        );
+    }
+    assert_eq!(
+        check(&u, Requirement::FilesystemBoundaryAbsent).state,
+        Q::Unsatisfied
+    );
+    assert_eq!(
+        check(&u, Requirement::Policy(Precondition::IdentityRevalidated)).state,
+        Q::Unsatisfied
+    );
+    assert_eq!(
+        check(
+            &u,
+            Requirement::Policy(Precondition::NoProtectedDescendants)
+        )
+        .state,
+        Q::Indeterminate
+    );
+    assert!(!u.findings.iter().any(|f| f.reason == Reason::Missing));
+}
+
+#[test]
+fn q7a_10_metadata_gap_and_changed_links_are_independent() {
+    let mut f = Fixture::new();
+    let p = f.plan(&Locations::default());
+    f.file().mtime = 0;
+    f.file().nlink += 1;
+    let u = run(&request(&p), &f, &Inventory::default());
+    assert_eq!(
+        check(&u, Requirement::Policy(Precondition::IdentityRevalidated)).state,
+        Q::Indeterminate
+    );
+    assert_eq!(
+        check(&u, Requirement::Policy(Precondition::ObservationComplete)).state,
+        Q::Unsatisfied
+    );
+    assert!(
+        u.findings
+            .iter()
+            .any(|f| f.reason == Reason::MetadataUnavailable)
+    );
+    assert!(u.findings.iter().any(|f| f.reason == Reason::LinksChanged));
+}
+
+#[test]
+fn q7a_11_sibling_failure_keeps_protected_evidence() {
+    let mut f = Fixture::new();
+    let target = Path::new("/project/target");
+    let mut sibling = f.dirs[&target.join("debug")].clone();
+    sibling.meta.ino += 100;
+    sibling.children.clear();
+    f.dirs
+        .get_mut(target)
+        .unwrap()
+        .children
+        .insert(b"zzz".into(), sibling.meta);
+    f.dirs.insert(target.join("zzz"), sibling);
+    let p = f.plan(&Locations::default());
+    f.denied = Some(target.join("zzz"));
+    f.locations = Some(Locations {
+        home: b"/home/synthetic".to_vec(),
+        targets: vec![(
+            "ai.codex.home",
+            b"/project/target/debug".to_vec(),
+            crate::targets::Source::Env,
+        )],
+    });
+    let m = *f.file();
+    f.dirs
+        .get_mut(&target.join("debug"))
+        .unwrap()
+        .children
+        .insert(b"auth.json".into(), m);
+    let u = run(&request(&p), &f, &Inventory::default());
+    assert_eq!(
+        check(
+            &u,
+            Requirement::Policy(Precondition::NoProtectedDescendants)
+        )
+        .state,
+        Q::Unsatisfied
+    );
+    assert!(
+        u.findings
+            .iter()
+            .any(|f| f.reason == Reason::Unreadable(13))
+    );
+    assert!(u.findings.iter().any(|f| f.reason == Reason::PolicyChanged));
+    assert!(
+        u.findings
+            .iter()
+            .any(|f| f.reason == Reason::ProtectedDescendant && f.path.ends_with("auth.json"))
+    );
+}
+
+#[test]
+fn q7a_13_summary_is_bounded_and_order_independent() {
+    let f = Fixture::new();
+    let p = f.plan(&Locations::default());
+    let mut prior = None;
+    for reverse in [false, true] {
+        let mut evidence = evidence::Evidence::default();
+        for i in 0..128 {
+            let n = if reverse { 127 - i } else { i };
+            let path = PathBuf::from(format!("/project/target/{n:03}"));
+            evidence.record(Origin::Listing, Reason::Added, &path);
+            evidence.record(Origin::Recheck, Reason::Unreadable(n), &path);
+            if n == 77 {
+                evidence.record(Origin::Listing, Reason::Replaced, &path);
+            }
+        }
+        let mut u = request(&p)
+            .initial_report(
+                SystemTime::UNIX_EPOCH,
+                Outcome::Insufficient,
+                Reason::NotExamined,
+            )
+            .units
+            .remove(0);
+        evidence.publish(&mut u, SystemTime::UNIX_EPOCH, Duration::ZERO);
+        assert_eq!(u.findings.len(), 3);
+        assert_eq!(u.findings.iter().filter(|f| f.count == 128).count(), 2);
+        assert_eq!(
+            check(&u, Requirement::Policy(Precondition::IdentityRevalidated)).state,
+            Q::Unsatisfied
+        );
+        if let Some(previous) = prior {
+            assert_eq!(u.findings, previous);
+        }
+        prior = Some(u.findings);
+    }
+}
+
+#[test]
+fn q7a_14_15_25_candidates_and_cancellation_keep_their_own_evidence() {
+    let mut f = Fixture::new();
+    for (path, mut dir) in Fixture::new().dirs {
+        dir.meta.ino += 100;
+        for m in dir.children.values_mut() {
+            m.ino += 100;
+        }
+        let nested = Path::new("/project/other").join(path.strip_prefix("/project").unwrap());
+        if path == Path::new("/project") {
+            f.dirs
+                .get_mut(path.as_path())
+                .unwrap()
+                .children
+                .insert(b"other".into(), dir.meta);
+        }
+        f.dirs.insert(nested, dir);
+    }
+    let p = f.plan(&Locations::default());
+    let s = selection(&p);
+    assert_eq!(s.len(), 2);
+    let before = s.totals(&p, &|| false).unwrap();
+    let r = Request::new(&p, &s, 2).unwrap();
+    f.mounts
+        .insert("/project/other/target/debug".into(), [1, 1]);
+    f.file().ino += 1000;
+    let inv = Inventory::default();
+    let report = r.inspect_at(&f, &inv, &|| false, &|_| {}, SystemTime::UNIX_EPOCH);
+    assert_eq!(inv.calls.load(Ordering::Relaxed), 1);
+    for u in report.units() {
+        let mounted = u.path.starts_with("/project/other");
+        assert_eq!(
+            check(u, Requirement::FilesystemBoundaryAbsent).state == Q::Unsatisfied,
+            mounted
+        );
+        assert_eq!(
+            check(u, Requirement::Policy(Precondition::IdentityRevalidated)).state
+                == Q::Unsatisfied,
+            !mounted
+        );
+    }
+    let cancel = std::cell::Cell::new(false);
+    let partial = r.inspect_at(
+        &f,
+        &inv,
+        &|| cancel.get(),
+        &|p| {
+            if matches!(p, Progress::Filesystem { unit: 2, .. }) {
+                cancel.set(true);
+            }
+        },
+        SystemTime::UNIX_EPOCH,
+    );
+    assert!(
+        partial
+            .units()
+            .iter()
+            .all(|u| u.outcome == Outcome::Cancelled
+                && check(u, Requirement::NoActiveWriter).state == Q::NotEvaluated)
+    );
+    assert_eq!(s.totals(&p, &|| false).unwrap(), before);
+    assert_eq!(inv.calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn q7a_13_usage_limit_preserves_each_material_kind() {
+    use process::Use;
+    let f = Fixture::new();
+    let p = f.plan(&Locations::default());
+    let mut u = run(&request(&p), &f, &Inventory::default());
+    let mut resource = ResourceUse {
+        pid: 1,
+        start: (2, 3),
+        object: filesystem::object(&f.dirs[Path::new("/project/target")].meta),
+        usage: Use::ReadDescriptor,
+    };
+    for pid in 1..=80 {
+        resource.pid = pid;
+        u.record_use(resource.clone());
+    }
+    for usage in [
+        Use::WritableDescriptor,
+        Use::WritableMappingUnresolved,
+        Use::WorkingDirectory,
+    ] {
+        resource.usage = usage;
+        u.record_use(resource.clone());
+    }
+    assert_eq!(u.uses.len(), 64);
+    assert_eq!(u.omitted_uses, 19);
+    for usage in [
+        Use::ReadDescriptor,
+        Use::WritableDescriptor,
+        Use::WritableMappingUnresolved,
+        Use::WorkingDirectory,
+    ] {
+        assert!(u.uses.iter().any(|r| r.usage == usage));
+    }
+}
+
+#[test]
+fn q7a_07_12_mount_and_failed_binding_in_one_sample() {
+    let mut f = Fixture::new();
+    let p = f.plan(&Locations::default());
+    let path = Path::new("/project/target/debug");
+    let d = f.dirs.get_mut(path).unwrap();
+    d.boundary = Some(true);
+    d.partial = Some((Reason::Replaced, path.into()));
+    let u = run(&request(&p), &f, &Inventory::default());
+    for requirement in [
+        Requirement::FilesystemBoundaryAbsent,
+        Requirement::Policy(Precondition::IdentityRevalidated),
+        Requirement::Policy(Precondition::ObservationComplete),
+    ] {
+        assert_eq!(check(&u, requirement).state, Q::Unsatisfied);
+    }
+}

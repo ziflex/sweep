@@ -19,6 +19,7 @@ pub mod app;
 pub mod driver;
 pub mod input;
 pub mod listing;
+pub mod live;
 pub mod locate;
 pub mod query;
 pub mod reconcile;
@@ -82,6 +83,8 @@ pub struct Runtime {
     pub app: App,
     driver: Driver,
     queries: QueryWorker,
+    live: Option<live::Worker>,
+    inspect: live::Inspect,
     /// Tokens of the running generation: (cancel, abort).
     current: Option<(CancelToken, CancelToken)>,
     closed: bool,
@@ -125,9 +128,18 @@ impl Runtime {
             app: App::new(cfg, now),
             driver,
             queries,
+            live: None,
+            inspect: live::Inspect(Arc::new(|_, _, _| {
+                Err("Live inspection unavailable for this provider".into())
+            })),
             current: None,
             closed: false,
         })
+    }
+
+    #[doc(hidden)]
+    pub fn set_inspector(&mut self, inspect: live::Inspect) {
+        self.inspect = inspect;
     }
 
     /// Sets the screen size and starts the first scan.
@@ -186,6 +198,7 @@ impl Runtime {
             a.cancel();
         }
         self.app.take_effects();
+        self.live.take();
         self.queries.shutdown();
         self.driver.close();
     }
@@ -228,6 +241,44 @@ impl Runtime {
                         c.cancel();
                     }
                 }
+                Effect::Inspect(req) => {
+                    let binding = req.binding().clone();
+                    let worker = match &mut self.live {
+                        Some(worker) => Ok(worker),
+                        slot => live::Worker::spawn(self.inspect.clone())
+                            .map(|worker| slot.insert(worker)),
+                    };
+                    let failure = match worker {
+                        Ok(worker) => worker.submit(req).map(|request| {
+                            (request, String::from("Inspection worker unavailable"))
+                        }),
+                        Err(error) => Some((req, error.to_string())),
+                    };
+                    if let Some((request, e)) = failure {
+                        let report = request.initial_report(
+                            std::time::SystemTime::now(),
+                            crate::qualify::Outcome::Failed,
+                            crate::qualify::Reason::InspectionFailed,
+                        );
+                        self.app.update(
+                            Msg::Live(live::Event {
+                                binding,
+                                update: live::Update::Failure(Arc::new(report), e),
+                            }),
+                            Instant::now(),
+                        )
+                    }
+                }
+                Effect::InterruptInspection => {
+                    if let Some(w) = &self.live {
+                        w.interrupt()
+                    }
+                }
+                Effect::CancelInspection => {
+                    if let Some(w) = &mut self.live {
+                        w.cancel()
+                    }
+                }
                 Effect::Query(q) => self.queries.submit(q),
                 Effect::CancelQuery(k) => self.queries.cancel(k),
                 Effect::Quit(_) => {
@@ -256,6 +307,7 @@ impl Runtime {
             never()
         };
         let limit = timeout.map_or_else(never, after);
+        let live_events = self.live.as_ref().map_or_else(never, |w| w.events.clone());
         let got = select! {
             recv(input) -> e => match e {
                 Ok(e) => Got::Next(event_msg(e).map_or(Next::Timeout, Next::Msg)),
@@ -273,6 +325,7 @@ impl Runtime {
                 Ok(a) => Got::Next(Next::Msg(Msg::Answer(a))),
                 Err(_) => Got::Lost(Component::Queries),
             },
+            recv(live_events) -> e => match e {Ok(e)=>Got::Next(Next::Msg(Msg::Live(e))),Err(_)=>{self.live.take();Got::Next(Next::Timeout)}},
             recv(signals) -> _ => Got::Next(Next::Msg(Msg::Signal)),
             recv(tick) -> _ => Got::Next(Next::Msg(Msg::Tick)),
             recv(limit) -> _ => Got::Next(Next::Timeout),
@@ -330,17 +383,36 @@ pub fn run<P: Provider>(
     slot: Arc<terminal::TuiSlot>,
     signals: &CancelToken,
 ) -> Outcome {
-    let result = run_session(engine, cfg, env, out, session.clone(), slot, signals);
+    run_with_runtime(
+        || {
+            let mut rt = Runtime::new(engine, cfg, env, Instant::now())?;
+            rt.set_inspector(live::Inspect(Arc::new(live::native)));
+            Ok(rt)
+        },
+        out,
+        session,
+        slot,
+        signals,
+    )
+}
+
+/// Runs a terminal session with an explicitly supplied runtime and observation backend.
+pub fn run_with_runtime(
+    make_runtime: impl FnOnce() -> std::io::Result<Runtime>,
+    out: &mut dyn Write,
+    session: Arc<terminal::Session>,
+    slot: Arc<terminal::TuiSlot>,
+    signals: &CancelToken,
+) -> Outcome {
+    let result = run_session(make_runtime, out, session.clone(), slot, signals);
     Outcome {
         result,
         diagnostics: session.take_diagnostics(),
     }
 }
 
-fn run_session<P: Provider>(
-    engine: Engine<P>,
-    cfg: Config,
-    env: DriverEnv,
+fn run_session(
+    make_runtime: impl FnOnce() -> std::io::Result<Runtime>,
     out: &mut dyn Write,
     session: Arc<terminal::Session>,
     slot: Arc<terminal::TuiSlot>,
@@ -352,7 +424,7 @@ fn run_session<P: Provider>(
     let mut guard = terminal::TerminalGuard::enter(out, session.clone(), slot)?;
     let input = input::InputThread::spawn()?;
     let size = guard.terminal.size()?;
-    let mut rt = Runtime::new(engine, cfg, env, Instant::now())?;
+    let mut rt = make_runtime()?;
     rt.begin(size.width, size.height);
     event_loop(
         &mut rt,

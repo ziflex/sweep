@@ -251,3 +251,40 @@ fn lifecycle_evidence_has_no_execution_surface() {
         "resolution reads lifecycle evidence"
     );
 }
+
+#[test]
+fn qualification_has_only_read_only_native_observation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = vec![
+        root.join("src/platform/darwin/live.rs"),
+        root.join("src/platform/darwin/processes.rs"),
+    ];
+    rust_files(&root.join("src/qualify"), &mut files);
+    for f in files {
+        if f.ends_with("tests.rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&f).unwrap();
+        let product = code_only(src.split("#[cfg(test)]\nmod tests {").next().unwrap());
+        for forbidden in [
+            "Command::new",
+            "std::process::Command",
+            "run_probes",
+            "libc::kill",
+            "task_for_pid",
+            "mach_vm_read",
+            "F_SETLK",
+            "LOCK_EX",
+            "LOCK_SH",
+            "SIGSTOP",
+            "SIGTERM",
+            "serde::Deserialize",
+        ] {
+            assert!(
+                !product.contains(forbidden),
+                "{} uses {forbidden}",
+                f.display()
+            );
+        }
+    }
+}

@@ -11,6 +11,7 @@ pub mod cli;
 pub mod plan;
 pub mod platform;
 pub mod policy;
+pub mod qualify;
 pub mod report;
 pub mod scanner;
 pub mod storage;

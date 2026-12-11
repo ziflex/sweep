@@ -181,6 +181,11 @@ pub struct Review {
     pub plan: Option<PlanHandle>,
     pub selection: Option<Selection>,
     pub revision: u64,
+    pub active_live: Option<crate::qualify::Binding>,
+    pub live_report: Option<Arc<crate::qualify::Report>>,
+    pub live_status: Option<String>,
+    pub historical: bool,
+    pub cancelling_live: bool,
     pub spec: ListSpec,
     rows: RowState,
     pub accounting: Option<ReviewAccounting>,
@@ -601,7 +606,75 @@ impl App {
         };
     }
 
+    pub(super) fn invalidate_live(&mut self) {
+        if self.review.active_live.take().is_some() {
+            self.effects.push(super::app::Effect::CancelInspection)
+        }
+        self.review.cancelling_live = false;
+        self.review.historical = self.review.live_report.is_some();
+        self.review.live_status = None;
+        self.review.summary_key = None;
+    }
+    pub(super) fn live_event(&mut self, event: super::live::Event) {
+        if self.review.active_live.as_ref() != Some(&event.binding) {
+            return;
+        }
+        use super::live::Update;
+        match event.update {
+            Update::Progress(_) if self.review.cancelling_live => return,
+            Update::Progress(p) => {
+                self.review.live_status = Some(match p {
+                    crate::qualify::Progress::Filesystem { unit, total } => {
+                        format!("Inspecting filesystem · unit {unit} of {total}")
+                    }
+                    crate::qualify::Progress::Processes => "Inspecting process resources".into(),
+                    crate::qualify::Progress::Finished => "Finishing inspection".into(),
+                })
+            }
+            Update::Complete(report) | Update::Failure(report, _)
+                if report.binding != event.binding =>
+            {
+                return;
+            }
+            Update::Complete(report) => self.finish_live(report, None),
+            Update::Failure(report, e) => self.finish_live(report, Some(e)),
+        }
+        self.review.summary_key = None;
+    }
+    fn finish_live(&mut self, mut report: Arc<crate::qualify::Report>, error: Option<String>) {
+        self.review.active_live = None;
+        self.review.live_status = if self.review.cancelling_live {
+            for u in &mut Arc::make_mut(&mut report).units {
+                u.outcome = crate::qualify::Outcome::Cancelled;
+            }
+            Some("Live inspection cancelled".into())
+        } else {
+            error.map(|e| format!("Live inspection failed · {e}"))
+        };
+        self.review.historical = false;
+        self.review.cancelling_live = false;
+        self.review.live_report = Some(report);
+    }
+    fn inspect_live(&mut self) {
+        if self.phase.scanning() {
+            self.message = Some("Finish the rescan before inspecting live units".into());
+            return;
+        }
+        if let (Some(p), Some(s)) = (&self.review.plan, &self.review.selection) {
+            match crate::qualify::Request::new(&p.0, s, self.review.revision) {
+                Ok(req) => {
+                    self.invalidate_live();
+                    self.review.active_live = Some(req.binding().clone());
+                    self.review.live_status = Some("Live inspection queued".into());
+                    self.review.summary_scroll = 0;
+                    self.effects.push(super::app::Effect::Inspect(req));
+                }
+                Err(e) => self.message = Some(e.to_string()),
+            }
+        }
+    }
     fn review_selection_changed(&mut self) {
+        self.invalidate_live();
         self.review.revision += 1;
         self.review.summary_cache.clear();
         self.review.summary_key = None;
@@ -851,6 +924,13 @@ impl App {
                 } else {
                     self.prepare_review();
                 }
+            }
+            KeyCode::Char('L') if self.review.page == Page::Summary => self.inspect_live(),
+            KeyCode::Char('x') if self.review.active_live.is_some() => {
+                self.effects.push(super::app::Effect::InterruptInspection);
+                self.review.cancelling_live = true;
+                self.review.summary_key = None;
+                self.review.live_status = Some("Cancelling live inspection".into());
             }
             KeyCode::Char('x') => self.cancel_review_preparation(),
             KeyCode::Char('v') => {

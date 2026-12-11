@@ -2,8 +2,8 @@
 
 What a future cleanup planner (Task 5) and executor (Tasks 6–7) would have
 to establish **against the live system** before proposing or performing
-any removal. This is research for those tasks: nothing here is implemented,
-and `sweep` stays read-only. The policy layer ([../policy.md](../policy.md))
+any removal. The original research below predates implementation. The
+[Task 7a experiments](#task-7a-native-experiments) record the supported subset. The policy layer ([../policy.md](../policy.md))
 names these requirements as *preconditions*; this document says how each
 could be established and how far the answer can be trusted.
 
@@ -152,3 +152,83 @@ below apply to future qualification and execution.
    coordination (index, configuration or repository metadata updates)
    before they can be planned. Tool mechanisms are lifecycle evidence and
    are never run or recommended in place of sweep's own operation.
+
+## Task 7a native experiments
+
+Observed on macOS 26.7.3 (25G342), Apple arm64, SDK 27.2. The tests construct
+disposable Cargo layouts and inspect a controlled child. The process fixture
+uses the system PID list only to confirm that the child is listed. It reads
+resources for the child alone. Reproduce with `cargo test --test qualification
+-- --nocapture` and `cargo test --lib platform::darwin::processes:: -- --nocapture`.
+
+| Interface | Contract and observed result |
+|---|---|
+| `openat`, `fstatat`, `fstat`, `F_GETPATH` | Component no-follow directory opens and exact spelling checks worked from either snapshot backend. Same-path replacement, renamed directories, symlink substitution, changed marker, changed link count and inaccessible directories produced restrictive outcomes. A controlled change between directory observations was detected. |
+| `fgetattrlist(ATTR_DIR_MOUNTSTATUS)`, `getfsstat` | Accept a directory status only if the call succeeds, the output is 28 bytes and the returned directory bitmap contains the requested bit. Ordinary fixture directories returned clear status. Compare fresh mount-point bytes and fsid before/after. Positive same-device and changing mounts were injected. No privileged mount or APFS volume-group change was performed. |
+| `proc_listpids`, `PROC_PIDTBSDINFO` | The list returns bytes, including PID slots. The child appeared in the list. Full BSD records returned the child's PID and nonzero start time. A child exited between samples and its pending findings were discarded. Reuse and cross-user denial were injected. |
+| `PROC_PIDLISTFDS`, `PROC_PIDFDVNODEINFO` | Check integral array lengths and require a complete vnode FD record (176 bytes). Kernel FREAD/FWRITE bits distinguished held read-only and writable fixtures. A live writable fd matched the selected allocation through a hard link after a rename. |
+| `PROC_PIDVNODEPATHINFO` | The cwd vnode matched the selected directory by allocation identity. Embedded path fields are discarded. |
+| `PROC_PIDREGIONPATHINFO` | A 96-byte region in a 1272-byte result supplies protection, flags, share mode, address, length and vnode. Advance by checked address plus size. The observed end of iteration yielded EINVAL. With FD closed a read mapping matched. A private writable fixture returned COW (mode 1), flags 0. A shared writable fixture returned private (mode 2), flags 0. Consequently those latter fields alone cannot prove a file writer. Both cases retain blocking use. The affirmative shared-writer combination was not observed on this host. |
+| POSIX record locks | A child held a write lock on its own file. Parent `F_GETLK` returned 0, F_WRLCK and that child's PID. This covers a conflicting POSIX record lock only. Opening and closing a descriptor can disturb one's own process-associated locks. The production qualifier performs no lock probes or acquisitions. |
+
+The ARM64 C record sizes were checked against the installed SDK headers.
+Buffer saturation, denied calls, short records and missing identities remain
+coverage gaps. The fixtures do not establish completeness for another user,
+sandbox, OS release or filesystem. Comparing list endpoints misses processes
+that start and exit between them. The scoped filesystem walk is not atomic.
+[Apple XNU libproc implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c)
+and [proc_info records](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info.h).
+
+## Task 7a.1 complete native workflow
+
+Observed on Apple arm64, macOS 26.7.3. Reproduce with
+`cargo test --locked --lib q7a_native_workflow -- --nocapture`.
+The test re-executes the test binary with a cleared environment and a
+temporary registry home. The usual Darwin temporary directory lies under
+a registered system-storage path. Using that location yielded no selectable
+units. A disposable directory under `/private/tmp` avoids that classification
+without changing any rule. Six Cargo projects in one scan each have a
+manifest, a corroborated target directory and a nested output file.
+
+The snapshot uses passive `targets::resolve` with the production environment
+and configuration reader. The live observer independently resolves the
+registry with metadata-only configuration checks. `GOENV=off` removes the
+Go file dependency. A nonempty fixture-local `HOMEBREW_CACHE` determines the
+only key served by either brew.env file. The resolver now skips those
+shadowed reads. This also avoids a no-follow walk through Darwin's `/etc`
+symlink. A present fixture npmrc made live replay uncertain in the negative
+control. No tool probe or real home configuration was used.
+
+The bulk scanner, classifier, policy-backed shared plan, selection and
+request feed the same native entry point as Review. Every run uses both
+`Live` and `Processes`. The first unchanged observation matched identity,
+membership, boundary and policy evidence on all six units. There were zero
+relevant associations. Writer absence and application stop stayed
+indeterminate. The fixture accepts incidental positive use and records it
+without retrying. Selection handles and snapshot totals survived every run.
+
+A pipe-gated child held one resource per unit. Five file resources were
+accessed through hard links outside the scan. The inventory associated them
+by allocation identity. The remaining unit held the working directory.
+
+| Resource | Observed result |
+|---|---|
+| Writable descriptor | Blocked, writer requirement unsatisfied |
+| Read descriptor, cwd and read mapping | Each blocked, writer indeterminate |
+| Private writable mapping with FD closed | Copy-on-write use, blocked |
+| Shared writable mapping with FD closed | Writable use with unresolved sharing, blocked, writer indeterminate |
+
+The child exited through its control pipe after PID enumeration and before
+the first process lookup. The inventory reported loss and published no
+association for the exited child. A separate controlled poll cancelled
+inventory partway through. Removing a manifest changed policy evidence.
+Adding a name, replacing an allocation, changing metadata and denying a
+directory read each retained the applicable finding. Permissions were
+restored inside the disposable fixture.
+
+[Production inventory timings and coverage](../performance.md#task-7a1-native-inventory)
+describe one host and one interval. Denials, lost resources and incomplete
+responses limit every negative result. An affirmative shared-writer signal
+was unavailable for the shared mapping. Same-device mount transitions,
+precise order permutations and PID reuse remain synthetic controls.
+The experiment used no privileged mounts or cross-user fixtures.

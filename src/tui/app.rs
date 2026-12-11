@@ -104,6 +104,7 @@ pub enum Msg {
     Driver(DriverEvent),
     Progress(ProgressEvent),
     Answer(Answer),
+    Live(super::live::Event),
     /// SIGINT/SIGTERM/SIGHUP delivered to the process.
     Signal,
     /// A required background component stopped (its channel disconnected).
@@ -130,6 +131,9 @@ pub enum Effect {
     },
     /// Cancel the running generation (its partial result still arrives).
     Cancel,
+    Inspect(crate::qualify::Request),
+    CancelInspection,
+    InterruptInspection,
     Query(Query),
     CancelQuery(QueryKind),
     Quit(i32),
@@ -690,6 +694,7 @@ impl App {
                     self.progress = Some(p.progress);
                 }
             }
+            Msg::Live(e) => self.live_event(e),
             Msg::Answer(a) => self.answer(a),
             Msg::Signal => {
                 self.effects.push(Effect::Cancel);
@@ -815,6 +820,7 @@ impl App {
     }
 
     fn start_scan(&mut self, request: Arc<ScanRequest>) {
+        self.invalidate_live();
         self.cancel_review_preparation();
         self.cancelled_rescan = false;
         self.generation += 1;

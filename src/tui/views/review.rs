@@ -301,6 +301,123 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
             estimate(Some(t.estimate))
         ),
     ];
+    if let Some(r) = &app.review.live_report {
+        let mut live = vec![
+            format!(
+                "{} live observations · {} · {:.3}s",
+                if app.review.historical {
+                    "Historical"
+                } else if r
+                    .units
+                    .iter()
+                    .any(|u| u.outcome == crate::qualify::Outcome::Cancelled)
+                {
+                    "Cancelled"
+                } else if r
+                    .units
+                    .iter()
+                    .any(|u| u.outcome == crate::qualify::Outcome::Superseded)
+                {
+                    "Superseded"
+                } else if r
+                    .units
+                    .iter()
+                    .any(|u| u.outcome == crate::qualify::Outcome::Failed)
+                {
+                    "Failed"
+                } else {
+                    "Completed"
+                },
+                r.start
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| i64::try_from(d.as_nanos()).ok())
+                    .map(crate::report::units::rfc3339_utc)
+                    .unwrap_or_else(|| String::from("time unavailable")),
+                r.elapsed.as_secs_f64()
+            ),
+            format!(
+                "Processes: {} listed, {} identified, {} denied calls, {} lost, {} incomplete · unavailable {}",
+                r.coverage.listed,
+                r.coverage.identified,
+                r.coverage.denied,
+                r.coverage.lost,
+                r.coverage.incomplete,
+                r.coverage.unavailable
+            ),
+        ];
+        for u in &r.units {
+            live.push(format!(
+                "{} · {:?} · {} entries examined",
+                text::display(u.path.as_os_str().as_encoded_bytes()),
+                u.outcome,
+                u.entries
+            ));
+            if !u.examined {
+                live.push("  No filesystem observations reported".into())
+            }
+            if u.needs_new_plan {
+                live.push("Snapshot estimate · new scan and plan required".into())
+            }
+            for c in &u.checks {
+                let source = match c.source {
+                    crate::qualify::Source::Namespace => "namespace",
+                    crate::qualify::Source::PolicyContext => "policy replay",
+                    crate::qualify::Source::MountStatus => "mounts",
+                    crate::qualify::Source::ProcessInventory => "process inventory",
+                };
+                let mut summary = format!(
+                    "  {} · {} · {source} · {}",
+                    c.requirement.as_str(),
+                    c.state.as_str(),
+                    c.reason,
+                );
+                let mut shown = vec![&c.reason];
+                for finding in &u.findings {
+                    if finding.contradicts(c.requirement) && !shown.contains(&&finding.reason) {
+                        summary.push_str(&format!(", {}", finding.reason));
+                        shown.push(&finding.reason);
+                    }
+                }
+                live.push(summary);
+            }
+            for finding in &u.findings {
+                let mut line = format!(
+                    "  {} · {} · {}",
+                    finding.origin.label(),
+                    finding.reason,
+                    text::display(finding.path.as_os_str().as_encoded_bytes())
+                );
+                if finding.count > 1 {
+                    line.push_str(&format!(" · {} more omitted", finding.count - 1));
+                }
+                live.push(line);
+            }
+            if u.omitted_uses > 0 {
+                live.push(format!(
+                    "  {} additional relevant observations",
+                    u.omitted_uses
+                ));
+            }
+            for resource in &u.uses {
+                live.push(format!(
+                    "  PID {} started {}.{:06} · {}",
+                    resource.pid,
+                    resource.start.0,
+                    resource.start.1,
+                    resource.usage.description()
+                ))
+            }
+        }
+        live.push(
+            "Conditions can change after inspection. Execution would require fresh checks.".into(),
+        );
+        live.push("Snapshot assessment".into());
+        lines.splice(1..1, live);
+    }
+    if let Some(message) = &app.review.live_status {
+        lines.insert(1, message.clone());
+    }
     lines.extend(sharing(t.estimate));
     lines.push(shared::LIMITATION.into());
     lines.push(format!(
@@ -344,6 +461,9 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
     wrap(lines, width)
 }
 pub fn hints(app: &App) -> &'static str {
+    if app.review.page == Page::Summary && app.review.input.is_none() {
+        return " L inspect live selection · x cancel · ↑↓ scroll · Esc back";
+    }
     if app.review.input.is_some() {
         return " type filter · Enter apply · Esc cancel · controls are never commands";
     }

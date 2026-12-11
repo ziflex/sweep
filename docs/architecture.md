@@ -2,8 +2,8 @@
 
 `sweep` measures where storage goes. This release is **strictly read-only**: it
 scans, accounts, classifies, reports and lets the user explore the result
-interactively. It also reports potential cleanup units for review. Live
-qualification and execution are future components that will consume this data.
+interactively. It reports potential cleanup units for review and can inspect selected Cargo
+units live. Authorization and execution remain future work.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
 the Go prototype (ziflex/sweep#1, commit `2d31372`), whose design this document
@@ -25,6 +25,7 @@ src/targets/                registry of well-known locations, passive resolution
 src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
 src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code, library only)
 src/plan/                   snapshot cleanup candidates, review selection and allocation estimates
+src/qualify/                plan-bound live evidence and scoped classifier/policy replay
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
 src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader
@@ -402,7 +403,7 @@ assessment. Nothing in it is a permission:
 the most restrictive contribution wins, protected descendants always
 dominate, weak, inherited, contextual or ambiguous evidence only ever makes
 an affirmative policy more conditional, and every affirmative result
-requires live revalidation by a future planner. Collection membership-format
+requires independent live revalidation. Collection membership-format
 qualification uses the same evidence contract
 used for individual members. It checks common evidence once per collection
 assessment and checks each member's structure and direct classification
@@ -659,6 +660,9 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 |---|---|---|
 | `platform/darwin/bulk.rs` | `getattrlistbulk` | valid owned fd; live `attrlist`; buffer pointer/length describe an initialised exclusive allocation; nothing retained |
 | `platform/darwin/volumes.rs` (3) | `getfsstat` count; `getfsstat` fill; `Vec::set_len` | buffer capacity ≥ byte size passed; length set to the count the kernel filled (≤ capacity); `statfs` is plain data |
+| `platform/darwin/live.rs` | `fcntl(F_GETPATH)`, `fgetattrlist`, `fsid_t` representation conversion | An owned directory fd stays open for the call. Fixed native buffers have the documented alignment and capacity. Check the returned length, bit and spelling. Darwin fsid consists of two 32-bit words. |
+| `platform/darwin/processes.rs` | `proc_listpids`, `proc_pidinfo` (records and FD list), `proc_pidfdinfo`, `MaybeUninit::assume_init` | Byte capacities bound each write. Fixed records use matching integer-only C layouts and zero-initialized storage. Accept full records or whole array elements only. No pointer outlives the call. |
+| `platform/darwin/processes.rs` (test child and observer) | `mmap`, one volatile byte read, `munmap`, `fcntl(F_SETLK/F_GETLK)` | Own 4096-byte fixture files. Check each mapping and keep it valid through the read. Unmap each once. The child locks its fixture and the observer queries the conflict using its own fd and a native flock buffer. |
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
@@ -668,7 +672,7 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 | Need | Choice | Why / alternatives |
 |---|---|---|
 | Concurrency | std threads + `crossbeam-channel` (`select!` over results, cancel, ticker) | Blocking syscalls are the workload; an async runtime (Tokio) adds nothing and cannot interrupt them either. `rayon` cannot abandon blocked tasks; `walkdir`/`jwalk` offer neither identity verification nor abandonment. |
-| File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers); `libc` only for `getattrlistbulk`, `getfsstat`, `localtime_r` | minimal `unsafe` |
+| File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers); `libc` for native interfaces in the unsafe inventory above | minimal `unsafe` |
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
 | JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
@@ -699,9 +703,17 @@ The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
   immutable result. It reuses policy and location decisions and caches
   selection-local contributions for observed allocations.
   See [planning.md](planning.md).
-* **Future qualification and execution** require live checks and an explicit,
-  reviewed exception to the read-only guard for mutation. See
-  [research/cleanup-qualification.md](research/cleanup-qualification.md).
+* **Live qualification** uses a request-bound worker and native read-only
+  observers. It reconstructs a scoped classifier input and collects a single
+  process inventory per selection. Each unit retains bounded summaries
+  by reason and origin. Both mount samples are scoped to the reviewed
+  namespace independently of directory traversal. Local failures preserve
+  partial listings and evidence from other bound siblings. The inspector
+  evaluates each typed requirement after gathering the evidence. Only a
+  complete applicable observation can support a positive result. Reports
+  retain representative paths, counts and intervals without descriptors.
+  The [qualification contract](qualification.md) records the
+  requirements for a separate, explicitly reviewed execution feature.
 * **History.** `ScanResult` and the JSON report are plain data.
 
 ## Go prototype defects and their resolution
