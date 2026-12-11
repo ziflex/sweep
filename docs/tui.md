@@ -671,3 +671,19 @@ Representative synthetic renders: `tests/golden/tui-review-120x30.txt`,
   potential         5.1 KB cargo-build-output   up to 3.1 KB /r/b/target
  2 selected · 0 hidden · release: up to 9.2 KB
 ```
+
+## Inspecting a cleanup selection
+
+In Review (`7`), select potential units and press `V` for the summary.
+Press `L` to inspect the whole selection, including filtered-out units.
+The summary shows filesystem and process progress. Press `x` to request
+cancellation, scroll to examine each unit and its requirements, or press
+`Esc` to return. A new `L` supersedes pending work. Opening Review,
+navigating, selecting and filtering never initiate native inspection.
+
+The interval, process coverage, individual findings and outstanding
+requirements appear above the snapshot assessment. Review keeps failed and
+blocked candidates selected. A selection change or rescan makes previous
+observations historical. A successfully installed scan clears the review.
+The worker releases its descriptors independently of the terminal.
+See [qualification](qualification.md) and the [rendered findings fixture](../tests/golden/tui-review-live-findings-120x30.txt).

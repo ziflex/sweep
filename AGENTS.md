@@ -6,7 +6,7 @@ Guidance for people and coding agents working on `sweep`.
 
 A read-only storage analyzer for developer machines (macOS arm64 first),
 written in Rust. It measures, classifies and reports potential cleanup units
-for review. Live qualification and cleanup execution are future features.
+for review. Review can inspect selected Cargo units live. Cleanup execution is future work.
 Read [docs/architecture.md](docs/architecture.md) before changing the scanner,
 the storage model or the platform layer.
 
@@ -164,6 +164,15 @@ merge or delete it from here.
     Report uncertainty, keep filters outside accounting, and publish only a
     finished plan. The output is descriptive and has no execution surface.
 
+21. **Qualification records interval-scoped evidence.** Only inspect explicitly
+    selected potential Cargo handles in their owning scan, plan and request.
+    Never promote a blocked unit, treat quiet process coverage as absence, or
+    reuse a report for execution. Keep native metadata inspection read-only
+    and on a bounded worker. Compare full observed ancestry, raw namespace
+    names, strong allocation identities, policy context and boundaries.
+    Preserve every candidate and incomplete requirement. See
+    [docs/qualification.md](docs/qualification.md).
+
 No async runtime, plugin framework, daemon, database or speculative abstraction
 layers. New dependencies need a reason recorded in architecture.md and must pass
 `cargo deny check`.
@@ -189,7 +198,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
-| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify:: policy:: plan:: tui::review::` |
+| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify:: policy:: plan:: qualify:: tui::review::` |
 | Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
 | Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
 
@@ -252,5 +261,5 @@ Background results require current scan/plan identity and selection revision;
 never display an old aggregate for a new selection. A completed rescan clears
 review; a cancelled rescan keeps the original loaded result and its review.
 Keep review's pure tests in the Miri selector and its runtime tests in the
-sanitizer gate. No execution, live qualification or additional profile belongs
-in this feature.
+sanitizer gate. Keep live qualification separate from planning. Preserve its coverage,
+read-only guard, terminal exit tests and conservative native API interpretation.

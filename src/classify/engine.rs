@@ -618,14 +618,16 @@ pub fn classify(
 
     let (direct, alts) = resolve(raw);
     stats.elapsed = t0.elapsed();
-    Some(Classification::new(
+    let mut classification = Classification::new(
         res.identity().clone(),
         generation,
         res.len(),
         direct,
         alts,
         stats,
-    ))
+    );
+    classification.locations = std::sync::Arc::new(locs.clone());
+    Some(classification)
 }
 
 /// Chooses, per entry and layer, the most specific rule; equally specific

@@ -329,6 +329,7 @@ pub struct BuildTimings {
 
 #[derive(Debug)]
 pub struct Plan<'a> {
+    pub(crate) locations: Arc<crate::classify::Locations>,
     scan: ScanOwner<'a>,
     stamp: Arc<PlanStamp>,
     registry: Registry,
@@ -487,6 +488,7 @@ impl<'a> Plan<'a> {
         let all_potential = aggregate(items.iter().filter_map(unit_figures), stop)?;
         let initial_accounting = accounting_start.elapsed();
         Ok(Self {
+            locations: classification.locations.clone(),
             scan: owner,
             stamp,
             registry,

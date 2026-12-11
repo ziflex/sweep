@@ -3,8 +3,8 @@
 `sweep plan [PATH...]` measures the requested scope and reports whole cleanup
 units that could be considered for review. It does not modify the inspected
 filesystem or start external tools. A potential candidate identifies a
-unit and describes its expected consequences. Live qualification,
-authorization, and native execution are separate future work.
+unit and describes its expected consequences. Review can request live observations through the separate
+[qualification component](qualification.md). Authorization and execution remain future work.
 
 ## Profile and scope
 
@@ -93,7 +93,7 @@ view makes the corresponding absence requirement unsatisfied. An
 unresolved boundary leaves that requirement indeterminate. A snapshot
 cannot establish live identity,
 application stop or absence of writers. Those checks are `not-evaluated`.
-`satisfied` is reserved for a future applicable qualification mechanism.
+Only the separate live report can mark an applicable condition `satisfied` within its inspection interval.
 A later execution proposal must revalidate identity, contents, and
 boundaries against the live system, and establish the process and writer
 requirements.
@@ -149,5 +149,5 @@ reason's observation count. JSON shape and schema version are unchanged.
 
 A completed replacement scan clears review. A cancelled or failed rescan keeps
 the authoritative original scan and its valid review. Review never restores
-cleanup selection by path or object identity and never evaluates live checks.
+cleanup selection by path or object identity and explicitly requests live checks through the qualification worker.
 See [the interactive workflow and keymap](tui.md#interactive-cleanup-review-task-6).

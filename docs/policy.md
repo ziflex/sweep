@@ -16,7 +16,7 @@ It never says that anything may be removed.
   [research/claude-storage.md](research/claude-storage.md),
   [research/cleanup-qualification.md](research/cleanup-qualification.md),
   sources in [research/sources.md](research/sources.md).
-* **Planning and future qualification**: [Planning boundary](#planning-boundary).
+* **Planning and qualification**: [Planning boundary](#planning-boundary).
 
 ## Layering
 
@@ -26,7 +26,7 @@ It never says that anything may be removed.
 | Classification | What is it, and what evidence supports the label? | `classify` | implemented |
 | **Cleanup policy** | What are the consequences, units, effects and prerequisites of removal, and does sweep have an approach of its own? | `policy` | **this layer** |
 | Planning | Which concrete units could be reviewed? | `plan` | implemented for Cargo build output |
-| Qualification | Do live observations establish the requirements for this unit? | — | future |
+| Qualification | Do live observations establish the requirements for this unit? | [qualify](qualification.md) | read-only inspection of selected Cargo units |
 | Execution | Revalidate, authorize, execute, report. | — | future (Tasks 6–7) |
 
 Each layer consumes the previous one and never reaches back:
@@ -766,3 +766,11 @@ release-specific rule are future work. See
   computed on demand per assessment (proportional to the collection's
   entries and the path depth).
 * `ScanIdentity` is process-local.
+
+## Live evidence for reviewed Cargo units
+
+The qualifier reuses the built-in assessor on fresh scoped observations.
+Policy continues to describe the consequences and requirements for a unit.
+No inventory outcome weakens application-stop or writer requirements.
+The [qualification contract and Task 7b decision](qualification.md) describe
+the limits of native evidence and the unresolved coordination decision.

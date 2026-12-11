@@ -245,6 +245,7 @@ pub struct BuildStats {
 /// same result.
 #[derive(Debug, Clone)]
 pub struct Classification {
+    pub(crate) locations: std::sync::Arc<super::Locations>,
     /// The result it was built from (the only identity that counts).
     scan: ScanIdentity,
     generation: u64,
@@ -266,6 +267,7 @@ impl Classification {
     ) -> Classification {
         debug_assert!(direct.windows(2).all(|w| w[0].node < w[1].node));
         Classification {
+            locations: Default::default(),
             scan,
             generation,
             entries,

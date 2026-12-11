@@ -2095,6 +2095,176 @@ fn explorer_labels_follow_evidence_not_requested_roots() {
     assert_eq!(res(&t).totals().allocated, 40_960);
 }
 
+#[test]
+fn live_review_supersession_and_history() {
+    use sweep::tui::live::{Event, Inspect, Update};
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 120, 30);
+    let (enter, entered) = crossbeam_channel::bounded(2);
+    let (release, gate) = crossbeam_channel::bounded(2);
+    t.rt.set_inspector(Inspect(Arc::new(move |req, stop, progress| {
+        progress(sweep::qualify::Progress::Processes);
+        enter.send(req.clone()).unwrap();
+        gate.recv().unwrap();
+        if stop() {
+            return Err("obsolete fixture response".into());
+        }
+        Err("fixture inspection failed".into())
+    })));
+    open_review(&mut t);
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    t.key(KeyCode::Char('V'));
+    assert!(entered.try_recv().is_err());
+    t.key(KeyCode::Char('L'));
+    let first = entered.recv_timeout(WAIT).unwrap();
+    assert!(t.pump_until(WAIT, |a| a.review.live_status.as_deref()
+        == Some("Inspecting process resources")));
+    golden("review-live-progress-120x30", &t.render());
+    for _ in 0..30 {
+        t.key(KeyCode::Char('L'));
+    }
+    assert!(entered.try_recv().is_err());
+    t.send(Msg::Live(Event {
+        binding: first.binding().clone(),
+        update: Update::Progress(sweep::qualify::Progress::Finished),
+    }));
+    assert_ne!(
+        t.app().review.live_status.as_deref(),
+        Some("Finishing inspection")
+    );
+    release.send(()).unwrap();
+    let last = entered.recv_timeout(WAIT).unwrap();
+    assert_ne!(last.binding(), first.binding());
+    t.key(KeyCode::Char('x'));
+    assert!(t.app().review.cancelling_live);
+    release.send(()).unwrap();
+    assert!(t.pump_until(WAIT, |a| a.review.active_live.is_none()));
+    assert!(
+        t.app()
+            .review
+            .live_report
+            .as_ref()
+            .unwrap()
+            .units()
+            .iter()
+            .all(|u| u.outcome == sweep::qualify::Outcome::Cancelled)
+    );
+    golden(
+        "review-live-cancelled-120x30",
+        &t.render()
+            .lines()
+            .map(|line| {
+                if line.contains("live observations ·") {
+                    line.split("observations ·").next().unwrap().to_owned()
+                        + "observations · [interval]"
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    assert_eq!(t.app().review.selected(), 2);
+}
+
+#[test]
+fn live_outcomes_are_revision_bound_across_edits_and_rescans() {
+    use sweep::qualify::*;
+    use sweep::storage::AllocId;
+    use sweep::tui::live::{Event, Inspect, Update};
+    struct Observers(std::sync::atomic::AtomicUsize);
+    impl FileObserver for Observers {
+        fn mounts(&self) -> Result<Mounts, i32> {
+            Ok(Default::default())
+        }
+        fn directory(
+            &self,
+            _: &std::path::Path,
+            _: &[(PathBuf, AllocId)],
+            _: Option<usize>,
+            _: bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Directory, Reason> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                Err(Reason::Boundary)
+            } else {
+                Err(Reason::Unreadable(13))
+            }
+        }
+    }
+    impl ProcessObserver for Observers {
+        fn observe(
+            &self,
+            _: &Index,
+            _: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(usize, ResourceUse),
+        ) -> Coverage {
+            Coverage {
+                unavailable: true,
+                ..Default::default()
+            }
+        }
+    }
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 120, 30);
+    t.rt.set_inspector(Inspect(Arc::new(|r, stop, progress| {
+        let o = Observers(Default::default());
+        Ok(r.inspect(&o, &o, stop, progress))
+    })));
+    open_review(&mut t);
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    t.key(KeyCode::Char('V'));
+    t.key(KeyCode::Char('L'));
+    assert!(t.pump_until(WAIT, |a| a.review.live_report.is_some()));
+    let report = t.app().review.live_report.clone().unwrap();
+    assert_eq!(report.units().len(), 2);
+    assert_eq!(report.units()[0].outcome, Outcome::Blocked);
+    assert_eq!(report.units()[1].outcome, Outcome::Insufficient);
+    let snapshot = |screen: String| {
+        screen
+            .lines()
+            .map(|line| {
+                if line.contains("live observations ·") {
+                    line.split("observations ·").next().unwrap().to_owned()
+                        + "observations · [interval]"
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    golden("review-live-findings-120x30", &snapshot(t.render()));
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Char('7'));
+    assert!(t.settle());
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    assert!(t.app().review.historical);
+    t.key(KeyCode::Char('V'));
+    golden("review-live-historical-120x30", &snapshot(t.render()));
+    let mut gate = fs.gate("/r/a");
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    gate.entered.recv_timeout(WAIT).unwrap();
+    ctrl(&mut t, 'c');
+    gate.release();
+    assert!(t.settle());
+    assert!(t.app().review.historical);
+    assert_eq!(t.app().review.selected(), 1);
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    t.send(Msg::Live(Event {
+        binding: report.binding().clone(),
+        update: Update::Complete(report),
+    }));
+    assert!(t.app().review.live_report.is_none());
+    assert_eq!(t.app().review.selected(), 0);
+}
+
 fn review_fixture() -> Arc<MemFs> {
     let fs = Arc::new(MemFs::new());
     for p in ["a", "b", "blocked"] {

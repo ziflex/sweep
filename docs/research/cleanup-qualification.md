@@ -2,8 +2,8 @@
 
 What a future cleanup planner (Task 5) and executor (Tasks 6–7) would have
 to establish **against the live system** before proposing or performing
-any removal. This is research for those tasks: nothing here is implemented,
-and `sweep` stays read-only. The policy layer ([../policy.md](../policy.md))
+any removal. The original research below predates implementation. The
+[Task 7a experiments](#task-7a-native-experiments) record the supported subset. The policy layer ([../policy.md](../policy.md))
 names these requirements as *preconditions*; this document says how each
 could be established and how far the answer can be trusted.
 
@@ -152,3 +152,29 @@ below apply to future qualification and execution.
    coordination (index, configuration or repository metadata updates)
    before they can be planned. Tool mechanisms are lifecycle evidence and
    are never run or recommended in place of sweep's own operation.
+
+## Task 7a native experiments
+
+Observed on macOS 26.7.3 (25G342), Apple arm64, SDK 27.2. The tests construct
+disposable Cargo layouts and inspect a controlled child. The process fixture
+uses the system PID list only to confirm that the child is listed. It reads
+resources for the child alone. Reproduce with `cargo test --test qualification
+-- --nocapture` and `cargo test --lib platform::darwin::processes:: -- --nocapture`.
+
+| Interface | Contract and observed result |
+|---|---|
+| `openat`, `fstatat`, `fstat`, `F_GETPATH` | Component no-follow directory opens and exact spelling checks worked from either snapshot backend. Same-path replacement, renamed directories, symlink substitution, changed marker, changed link count and inaccessible directories produced restrictive outcomes. A controlled change between directory observations was detected. |
+| `fgetattrlist(ATTR_DIR_MOUNTSTATUS)`, `getfsstat` | Accept a directory status only if the call succeeds, the output is 28 bytes and the returned directory bitmap contains the requested bit. Ordinary fixture directories returned clear status. Compare fresh mount-point bytes and fsid before/after. Positive same-device and changing mounts were injected. No privileged mount or APFS volume-group change was performed. |
+| `proc_listpids`, `PROC_PIDTBSDINFO` | The list returns bytes, including PID slots. The child appeared in the list. Full BSD records returned the child's PID and nonzero start time. A child exited between samples and its pending findings were discarded. Reuse and cross-user denial were injected. |
+| `PROC_PIDLISTFDS`, `PROC_PIDFDVNODEINFO` | Check integral array lengths and require a complete vnode FD record (176 bytes). Kernel FREAD/FWRITE bits distinguished held read-only and writable fixtures. A live writable fd matched the selected allocation through a hard link after a rename. |
+| `PROC_PIDVNODEPATHINFO` | The cwd vnode matched the selected directory by allocation identity. Embedded path fields are discarded. |
+| `PROC_PIDREGIONPATHINFO` | A 96-byte region in a 1272-byte result supplies protection, flags, share mode, address, length and vnode. Advance by checked address plus size. The observed end of iteration yielded EINVAL. With FD closed a read mapping matched. A private writable fixture returned COW (mode 1), flags 0. A shared writable fixture returned private (mode 2), flags 0. Consequently those latter fields alone cannot prove a file writer. Both cases retain blocking use. The affirmative shared-writer combination was not observed on this host. |
+| POSIX record locks | A child held a write lock on its own file. Parent `F_GETLK` returned 0, F_WRLCK and that child's PID. This covers a conflicting POSIX record lock only. Opening and closing a descriptor can disturb one's own process-associated locks. The production qualifier performs no lock probes or acquisitions. |
+
+The ARM64 C record sizes were checked against the installed SDK headers.
+Buffer saturation, denied calls, short records and missing identities remain
+coverage gaps. The fixtures do not establish completeness for another user,
+sandbox, OS release or filesystem. Comparing list endpoints misses processes
+that start and exit between them. The scoped filesystem walk is not atomic.
+[Apple XNU libproc implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c)
+and [proc_info records](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info.h).

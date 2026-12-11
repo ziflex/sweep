@@ -1,0 +1,30 @@
+ sweep READ-ONLY  1  2  3  4  5  6  Review                                                    allocated · sort priority
+ READ-ONLY REVIEW · Potential · allocated · priority
+READ-ONLY REVIEW SUMMARY — no filesystem mutation occurred
+Historical live observations · [interval]
+Processes: 0 listed, 0 identified, 0 denied calls, 0 lost, 0 incomplete · unavailable true
+/r/a/target · Blocked · 0 entries examined
+Snapshot estimate · new scan and plan required
+  application-stopped · indeterminate · application stop cannot be established
+  no-protected-descendants · indeterminate · project or registry context incomplete /r/a/target
+  live-identity-revalidated · unsatisfied · filesystem boundary detected /r
+  complete-observation · unsatisfied · filesystem boundary detected /r
+  no-active-writer · indeterminate · process coverage incomplete
+  no-filesystem-boundary · unsatisfied · filesystem boundary detected /r
+/r/b/target · Insufficient · 0 entries examined
+  application-stopped · indeterminate · application stop cannot be established
+  no-protected-descendants · indeterminate · project or registry context incomplete /r/b/target
+  live-identity-revalidated · indeterminate · read failed (errno 13) /r
+  complete-observation · indeterminate · read failed (errno 13) /r
+  no-active-writer · indeterminate · process coverage incomplete
+  no-filesystem-boundary · indeterminate · mount coverage incomplete /r
+Conditions can change after inspection. Execution would require fresh checks.
+Snapshot assessment
+1 exact cleanup units selected (including hidden units)
+Logical 5.0 KB · allocated 5.1 KB · unique (scan) 3.1 KB
+Potential observed file-allocation release: up to 3.1 KB
+Surviving hard-link allocations: 1
+Inferred unobserved links: 0 allocations
+Indeterminate: 0 allocations, 0 entries
+1 selected · visibility unavailable · release: up to 3.1 KB
+ L inspect live selection · x cancel · ↑↓ scroll · Esc back

@@ -34,6 +34,10 @@ pub fn volume_of(path: &Path) -> Result<Volume, FsError> {
 
 /// All mounted filesystems (`getfsstat(MNT_NOWAIT)`).
 pub fn volumes() -> Result<Vec<Volume>, FsError> {
+    Ok(mount_records()?.iter().map(from_statfs).collect())
+}
+
+pub(super) fn mount_records() -> Result<Vec<libc::statfs>, FsError> {
     let size = std::mem::size_of::<libc::statfs>();
     // SAFETY: a null buffer with size 0 asks only for the number of mounts;
     // the kernel writes nothing.
@@ -58,11 +62,14 @@ pub fn volumes() -> Result<Vec<Volume>, FsError> {
             &std::io::Error::last_os_error(),
         ));
     }
-    let filled = (m as usize).min(cap);
+    if m as usize >= cap || m == 0 {
+        return Err(FsError::os(SysOp::Lstat, libc::EAGAIN));
+    }
+    let filled = m as usize;
     // SAFETY: the kernel initialised the first `filled` elements (plain C
     // structs, valid for any bit pattern), and `filled <= capacity`.
     unsafe { buf.set_len(filled) };
-    Ok(buf.iter().map(from_statfs).collect())
+    Ok(buf)
 }
 
 #[cfg(test)]

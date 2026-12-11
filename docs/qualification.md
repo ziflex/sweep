@@ -1,0 +1,77 @@
+# Native live qualification
+
+In the explorer, open Review with `7`, select potential Cargo units, open the summary with `V` and press `L`. An inspection records what Sweep could establish for that selection over a stated interval. Open-file evidence can block a candidate even when its complete directory still matches the scan. A quiet inventory leaves the writer requirement indeterminate.
+
+## Request and result
+
+`qualify::Request::new` resolves every selected handle in the owning plan before I/O. It requires a nonempty selection, potential status, a single observation and the existing Cargo whole-artifact profile. The binding includes the scan and plan identities, caller's selection revision and a distinct process-local request identity. Paths are observation subjects. Each result slot retains its original handle, including on failure, cancellation and supersession. The report has no import, execution or serialization interface.
+
+The inspector starts with the plan’s typed requirements. Each check records its source, state, reason, applicable path, start and elapsed time. The report includes per-unit entry counts and selected process associations, shared process coverage and phase durations. Its wall-clock start and monotonic elapsed times describe an interval. An interval cannot predict how long an observation will hold.
+
+| State | Interpretation |
+|---|---|
+| Not evaluated | Inspection did not reach this requirement. |
+| Observed | The planner can record a descriptive observation. A live check can retain that evidence without strengthening it. |
+| Satisfied | The particular requirement held within the documented scope of the observations. |
+| Unsatisfied | Evidence contradicts the required condition or the reviewed correspondence. |
+| Indeterminate | Coverage, identity strength, context or the native interface leaves the condition unresolved. |
+
+A known contradiction or strongly associated active resource blocks the candidate. A weak association, incomplete enumeration or negative process inventory leaves insufficient evidence. A failed inspector, cancellation and supersession have distinct outcomes. All checks would have to be satisfied to report an established unit. Under the current Cargo contract native observation cannot establish every requirement. Original units stay selected. Storage figures belong to the snapshot. A detected change requires a new scan and plan.
+
+## Filesystem and policy evidence
+
+For each unit, walk from the filesystem root with directory-only, read-only, component-relative, no-follow opens. Verify the retained directory identities up to the project and down to each inspected directory. A component above the scanned tree has only a current binding. The first strong observed tree anchor, its observed chain to the project, the reviewed unit, and exact child names establish the comparison scope. An isolated tree without the required project evidence cannot qualify by its basename. Darwin descriptor path spelling checks detect lookup aliases on case-insensitive or normalization-insensitive filesystems. Unconfirmable spelling stays uncertain.
+
+Directory traversal uses device and inode. Namespace comparison of children uses the bound parent and raw stored name. Comparing allocations additionally requires birth time. Hard links retain distinct entries and a shared allocation. Compare kind, logical and allocated size, permission/mode bits, change and modification timestamps, and retained nondirectory link counts. Atime differences are counted separately because inspection can change atime. Missing required metadata or birth time gives uncertainty. Sweep opens no member file to compare contents. These observations cannot establish byte equality.
+
+Enumerate the complete selected subtree, bracket each enumeration with directory metadata and walk the directories again to check their bindings and change times. A directory listing has room for the reviewed names and one additional name. Growth beyond that bound also establishes a change. Added, missing, replaced, renamed or inaccessible entries never enter the original selection. Symlinks and special nodes receive no-follow metadata inspection only. A matching special node defers policy correspondence. There is no retry to manufacture a stable pass. A file can change after its observation, and changes can occur between a name lookup and the next call.
+
+The live projection also includes the observed ancestor chain, project and immediate sibling entries. Sibling directories outside the selected subtree stay unexamined. This intentionally detects changes to surrounding markers and can request a rescan for an unrelated changed sibling. Run the existing classifier and policy assessor over this projection. Compare rule, confidence, provenance, directness and unit assessment against the reviewed observation. A live protected assessment blocks. Affirmative protected-content absence requires complete membership, equivalent rules and assessment, a single original requested root, and independently reproduced registered locations. Multiple roots can carry competing attachment evidence. Missing home context, previously probed locations, or a present or inaccessible location configuration can prevent complete replay. Sweep reuses passive target resolution and checks for configuration presence using metadata. It does not open configuration files for qualification.
+
+Compare parent and child devices, per-directory returned Darwin mount status and fresh mount-table samples on either side of the filesystem phase. A positive observation within the unit blocks, including a same-device mount. Unavailable status or mount-table churn gives uncertainty. A later positive mount-table entry within the unit blocks even if the earlier walk saw an ordinary directory. `--cross-devices` supplies no exception. Neither sample excludes a transient mount between observations.
+
+## Process coverage
+
+A single bounded inventory serves every selected unit. The selected allocation index comes from the original units, so a vnode can match after a rename, deletion of a name, or access through a different hard link. Match device, inode and birth time. A match with missing birth time is an unresolved association. Confirm PID and start time before and after each process inspection. Discard its pending associations on exit or reuse.
+
+| Positive association | Effect |
+|---|---|
+| Writable vnode descriptor or affirmatively shared writable mapping | Writer requirement unsatisfied. |
+| Read descriptor, read mapping, copy-on-write mapping, working directory | Known use blocks the candidate. Writer status still indeterminate. |
+| Unknown descriptor access or ambiguous writable mapping | Known use blocks. File-write capability remains unresolved. |
+| Weak allocation correspondence | Association remains uncertain. |
+| No matching resource | Negative only within examined coverage. Both absence of writers and application stop remain indeterminate. |
+
+Passive queries cover listed processes, vnode descriptors, cwd and vnode-backed regions. The kernel may deny queries, suppress resources, reuse an FD or report changing regions. Bounds are 32,768 PID slots, 4,096 FD slots per process and 8,192 regions per process. Saturation, malformed results, a changing PID list and lost processes reduce coverage. Counters describe calls or observations and need not form a partition of the PID list. Only selected associations (up to 64 per unit, preserving stronger evidence) and coverage counters survive. No process arguments, environment, paths from libproc, memory contents or unrelated identities enter the report. Cargo has no reviewed lock protocol that proves exclusive access.
+
+## Worker and freshness
+
+The explorer allocates one qualification worker on first request, separate from ordinary queries. It has one waiting request and one latest event. A newer request cancels the previous one and replaces queued work. The UI checks the entire request binding. Selection edits and rescan attempts retire applicability. A failed or cancelled rescan retains the original snapshot selection and labels retained observations historical. A successful replacement clears them. Press `x` to cancel and `Esc` to return to Review. The worker checks cancellation between calls. A blocked syscall can hold its current buffers or descriptor until it returns. Exiting the explorer never waits for it or transfers terminal ownership.
+
+The request holds a weak plan reference. Native calls operate on copied scoped identities and release directory descriptors before returning to orchestration. The traversal needs the currently opened directory and at most one next directory or enumerator descriptor. The scoped arena and allocation index are temporary. Reports retain no filesystem or process descriptors. See [measurements](performance.md#live-qualification) and [Darwin experiments](research/cleanup-qualification.md#task-7a-native-experiments).
+
+## Task 7b decision record — execution remains open
+
+1. **At review time** strong anchors, exact names and membership, policy evidence and boundary observations can correspond over an interval. Positive process use can contradict a requirement.
+2. **Before an operation** independently reconstruct the selection, obtain explicit authorization for the exact scope, reopen and bind its ancestry, repeat namespace, policy, boundary and coordination checks. Historical reports provide no shortcut.
+3. **During recursion** verify the current directory and each parent/name binding, kind, allocation identity, membership and mount evidence immediately before each relevant step. Recheck coordination continuously where its contract requires it.
+4. **Descriptor ownership** would move to an executor that keeps the verified root parent and active directory chain live through the corresponding operations. Define depth/resource limits and failure behavior before implementing it.
+5. **Drift** must stop the affected operation. Preserve discovered names, mismatches and outstanding work in the outcome. A broader scope needs a new scan, plan and review.
+6. **Writers** can start between queries, lose or acquire mappings and be hidden by process visibility. Negative libproc and lock queries cannot guarantee exclusion.
+7. **Policy decision** remains with maintainers. Keeping the current writer and application-stop requirements defers execution until a stronger, independently reviewed coordination mechanism can establish them. Changing either requirement needs an explicit policy proposal and review of its consequences.
+8. **Residual risk** includes substitution in the final component of a descriptor-relative operation, mutation by another actor, transient mounts, and changes after an inspection. The maintainer must decide what concurrency/coordination guarantees would justify proceeding.
+9. **Partial outcomes** must enumerate completed entries, failed or mismatched entries, work never attempted, and uncertainty following interruption. Recovery requires fresh evidence for everything remaining. Snapshot byte estimates cannot certify actual space released.
+10. **Read-only guard** would require separate review of a narrowly scoped executor-only exception for specifically audited descriptor-relative mutation. The scanner, qualifier, provider and other modules must retain their current compiler and source guards.
+
+## Regression map
+
+| Scenarios | Evidence |
+|---|---|
+| Q1–Q3, Q34–Q35 | Request binding, empty/expired/foreign selection, planner selection eligibility, failed checks and unchanged accounting in the portable qualification and planner suites. |
+| Q4–Q15, Q20 | Portable changes matrix and APFS fixtures for both scan backends, object/ancestor changes, hard links, marker and enumeration races. |
+| Q16–Q19 | Protected registered content through the real classifier and assessor, injected same-device positive/unknown statuses and changing mount tables. Ordinary native directory mount attributes exercised on APFS. |
+| Q21–Q27 | Controlled child with FD, cwd, closed-FD mappings and exit, synthetic PID reuse, denial, weak associations and quiet coverage. |
+| Q28–Q32, Q36 | Review harness records two different candidate outcomes, historical findings, successful/failed/cancelled rescans, rapid supersession and obsolete results. Four terminal golden files cover progress, results, history and cancellation. |
+| Q33, Q37–Q38 | Isolated descriptor census, blocked observer releasing obsolete plan ownership, single-worker supersession, native PTY restoration on exit, compiler and source read-only guards. |
+
+No privileged mount or cross-user fixture is required. Native coverage is limited to the cases actually exercised in the [research record](research/cleanup-qualification.md#task-7a-native-experiments).

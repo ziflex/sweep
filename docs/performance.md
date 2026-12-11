@@ -817,3 +817,33 @@ accounting jobs. The existing mailbox and worker resource bounds apply.
 Run the `tui/review` group in `cargo bench --bench tui` to compare releases.
 The refresh and failure cases apply query answers synchronously to measure
 query and publication cost without worker scheduling variability.
+
+## Live qualification
+
+Apple arm64, macOS 26.7.3. Debug tests measure only fixture data. The filesystem
+timer includes building the selected allocation index and walking from the root
+for each directory. The policy timer covers construction of the scoped result,
+classification and assessment. Process samples below are separate. Wall times
+include scheduling noise and concurrent verification.
+
+| Workload | Observed time or bound |
+|---|---|
+| One Cargo unit, four entries | fstatat snapshot 2.55 ms filesystem and 0.72 ms policy. Bulk snapshot 0.95 ms and 0.20 ms. |
+| Three units, 556 entries | 256 wide files, 256 hard links and 32 nested directories. Three consecutive inspections took 41.8–43.7 ms total, including 40.8–42.8 ms filesystem and 0.85–0.96 ms policy. Injected quiet process observer. |
+| One controlled native process | 2.30 ms for the cwd, FD and mapped-vnode pass and both process identity samples. |
+| 10,000 synthetic inventory records | 5.09 ms including injected denial, exit and reuse. This measures association and coverage bookkeeping only. |
+| Memory and descriptors | Standalone debug timing test high-water RSS 5,505,024 bytes (includes fixture, scanner, allocator and test harness). A child counted four process descriptors before and after each of ten inspections. Retained allocator RSS attributable solely to the qualifier was not isolated. |
+| Worker and cancellation | One lazy thread, one waiting request and one latest event. A gated worker received only the first and newest of 31 requests. A PTY test exits and restores the terminal with the inspector still blocked. Polling during native child resource enumeration discarded partial associations. Cancellation latency of an in-progress syscall has no guaranteed bound. |
+
+Reproduce with `cargo test --test qualification -- --nocapture` and
+`cargo test --lib platform::darwin::processes:: -- --nocapture`.
+For RSS, run the built qualification test with `/usr/bin/time -l` and
+`--exact timings_for_scoped_workloads --nocapture`.
+
+For ordinary Review, compare the accepted PR #7 tree with this implementation
+using `cargo bench --bench tui -- 'tui/review/(cached_return|cursor_and_frame|planner_only)' --quick`.
+The fixture contains 48,386 entries, 2,369 observations and 320 units. Central
+estimates for planner-only were 10.472 and 10.807 ms, cached return 62.50 and
+58.60 ns, and cursor plus frame 319.27 and 323.85 µs respectively. Concurrent
+quick-mode samples are a smoke comparison. Entering Review creates no native
+inspection worker or process inventory.

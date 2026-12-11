@@ -528,6 +528,10 @@ impl<W: Write> Write for Faulty<W> {
 }
 
 fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
+    if case == "qualify-cancel" {
+        fs.file("/r/Cargo.toml", 1, 0)
+            .file("/r/target/CACHEDIR.TAG", 0, 0);
+    }
     let cfg = Config {
         request: ScanRequest {
             scope: Scope::Paths(vec![PathBuf::from("/r")]),
@@ -561,10 +565,24 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
     };
     let tty = std::io::stdout().as_fd().try_clone_to_owned().unwrap();
     let session = Arc::new(Session::new(tty));
-    let o = sweep::tui::run(
-        Engine::new(fs.clone(), 2),
-        cfg,
-        env,
+    let o = sweep::tui::run_with_runtime(
+        || {
+            let mut rt = sweep::tui::Runtime::new(
+                Engine::new(fs.clone(), 2),
+                cfg,
+                env,
+                std::time::Instant::now(),
+            )?;
+            if case == "qualify-cancel" {
+                rt.set_inspector(sweep::tui::live::Inspect(Arc::new(|_, _, progress| {
+                    progress(sweep::qualify::Progress::Processes);
+                    // Simulate a non-interruptible kernel call in this isolated child.
+                    std::thread::park();
+                    Err("fixture released".into())
+                })));
+            }
+            Ok(rt)
+        },
         &mut out,
         session,
         slot.clone(),
@@ -1062,6 +1080,24 @@ fn forced_exit_with_a_stuck_step_restores_attributes_and_reports_failure() {
         String::from_utf8_lossy(&stderr)
     );
     assert!(!stderr.contains(&0x1b), "escape bytes on stderr");
+}
+
+#[test]
+fn live_qualification_cancels_and_restores_while_worker_is_blocked() {
+    let mut pty = Pty::open(120, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = spawn_child("qualify-cancel", &pty, Stdio::null());
+    pty.wait_for(b"alpha.bin");
+    pty.send(b"7");
+    pty.wait_for(b"/target");
+    pty.send(b"AV");
+    pty.wait_for(b"SUMMARY");
+    pty.send(b"L");
+    pty.wait_for(b"Inspecting");
+    pty.send(b"xq");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
 }
 
 #[test]
