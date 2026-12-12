@@ -6,21 +6,12 @@
 //! (opening one can have side effects), a directory, or a huge file. The
 //! policy:
 //!
-//! 1. `stat` (following symbolic links: dotfile managers commonly link
-//!    `~/.npmrc` and friends; the *target* must be a regular file). Anything
-//!    else is rejected **without being opened**.
-//! 2. `open(O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC)`: if the path was
-//!    replaced by a FIFO in between, the open still returns immediately.
-//! 3. `fstat` on the descriptor: it must be a regular file with the identity
-//!    seen in step 1, so a concurrent replacement cannot slip another file
-//!    type or file past the check.
-//! 4. Files larger than the limit are rejected (never parsed partially); at
-//!    most `limit + 1` bytes are read, so a file growing during the read is
-//!    rejected too, and memory stays bounded.
-//! 5. The contents must be UTF-8; otherwise the file is ignored as a whole.
-//!
-//! Contents are only parsed (never sourced or executed) and never appear in
-//! reports or diagnostics: failures are silent fallbacks to the next source.
+//! The compatibility entry point checks the path before and after the read.
+//! Darwin discovery and qualification additionally verify each path binding,
+//! including supported configuration links, and pass the prechecked descriptor
+//! to the same bounded reader. Descriptor checks prevent reading a substituted
+//! object. They cannot undo side effects of an open racing a device substitution.
+//! See docs/targets.md for the scope of that guarantee.
 
 use rustix::fs::{FileType, Mode, OFlags};
 use std::io::Read;
@@ -36,10 +27,24 @@ pub enum ConfigError {
     NotRegular,
     #[error("larger than the size limit")]
     TooLarge,
-    #[error("replaced while being opened")]
+    #[error("configuration changed during observation")]
     Changed,
     #[error("not valid UTF-8")]
     InvalidUtf8,
+    #[error("unresolved configuration binding")]
+    Binding,
+    #[error("dangling configuration link")]
+    Dangling,
+    #[error("configuration observation incomplete")]
+    Incomplete,
+    #[error("configuration inaccessible")]
+    Inaccessible,
+    #[error("unsupported location setting")]
+    Unsupported,
+    #[error("unresolved environment setting")]
+    Environment,
+    #[error("observation cancelled")]
+    Cancelled,
     #[error("I/O error {0}")]
     Io(i32),
 }
@@ -51,6 +56,7 @@ pub(crate) enum Stage {
     Examined,
     /// After the descriptor was verified, before its contents are read.
     Verified,
+    Read,
 }
 
 /// Reads a configuration file under the policy in the module documentation.
@@ -74,25 +80,81 @@ pub(crate) fn read_config_with(
     hook(Stage::Examined);
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(io)?;
-    let fst = rustix::fs::fstat(&fd).map_err(io)?;
-    if FileType::from_raw_mode(fst.st_mode) != FileType::RegularFile {
-        return Err(ConfigError::NotRegular);
-    }
-    if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino) {
+    let text = read_checked(fd, &st, limit, hook, &|| false, &|_| true)?;
+    let after = rustix::fs::stat(path).map_err(io)?;
+    if !same(&st, &after) {
         return Err(ConfigError::Changed);
     }
-    if fst.st_size < 0 || fst.st_size as u64 > limit {
+    Ok(text)
+}
+
+fn same(a: &rustix::fs::Stat, b: &rustix::fs::Stat) -> bool {
+    a.st_dev == b.st_dev
+        && a.st_ino == b.st_ino
+        && a.st_mode == b.st_mode
+        && a.st_nlink == b.st_nlink
+        && a.st_size == b.st_size
+        && a.st_mtime == b.st_mtime
+        && a.st_mtime_nsec == b.st_mtime_nsec
+        && a.st_ctime == b.st_ctime
+        && a.st_ctime_nsec == b.st_ctime_nsec
+}
+
+/// Both the compatibility entry point and descriptor-relative native reads
+/// enforce the same content limits. The platform can require stronger identity.
+pub(crate) fn read_checked(
+    fd: rustix::fd::OwnedFd,
+    st: &rustix::fs::Stat,
+    limit: u64,
+    hook: &mut dyn FnMut(Stage),
+    stop: &dyn Fn() -> bool,
+    strong: &dyn Fn(&rustix::fs::Stat) -> bool,
+) -> Result<String, ConfigError> {
+    let verify = |file: &std::fs::File| {
+        if stop() {
+            return Err(ConfigError::Cancelled);
+        }
+        let now = rustix::fs::fstat(file).map_err(|e| ConfigError::Io(e.raw_os_error()))?;
+        if FileType::from_raw_mode(now.st_mode) != FileType::RegularFile {
+            return Err(ConfigError::NotRegular);
+        }
+        if now.st_size < 0 || now.st_size as u64 > limit {
+            return Err(ConfigError::TooLarge);
+        }
+        if !same(st, &now) || !strong(&now) {
+            return Err(ConfigError::Changed);
+        }
+        Ok(())
+    };
+    let mut file = std::fs::File::from(fd);
+    verify(&file)?;
+    hook(Stage::Verified);
+    let len = usize::try_from(st.st_size).map_err(|_| ConfigError::TooLarge)?;
+    // A single sentinel byte detects growth without doubling capacity.
+    let mut bytes = vec![0u8; len.checked_add(1).ok_or(ConfigError::TooLarge)?];
+    let mut used = 0;
+    while used <= len {
+        if stop() {
+            return Err(ConfigError::Cancelled);
+        }
+        let end = (used + 65536).min(bytes.len());
+        let n = file
+            .read(&mut bytes[used..end])
+            .map_err(|e| ConfigError::Io(e.raw_os_error().unwrap_or(0)))?;
+        if n == 0 {
+            break;
+        }
+        used += n;
+    }
+    hook(Stage::Read);
+    verify(&file)?;
+    if used as u64 > limit {
         return Err(ConfigError::TooLarge);
     }
-    hook(Stage::Verified);
-    let mut bytes = Vec::with_capacity(fst.st_size as usize);
-    std::fs::File::from(fd)
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| ConfigError::Io(e.raw_os_error().unwrap_or(0)))?;
-    if bytes.len() as u64 > limit {
-        return Err(ConfigError::TooLarge); // grew while being read
+    if used != len {
+        return Err(ConfigError::Changed);
     }
+    bytes.truncate(used);
     String::from_utf8(bytes).map_err(|_| ConfigError::InvalidUtf8)
 }
 

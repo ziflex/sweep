@@ -442,3 +442,9 @@ tui::app::tests::size_tokens_in_search_input
 
 native write-error The failed restoration write opens a real read-only device. Keep native and ASan coverage.
 tui::terminal::tests::a_failed_write_is_reported_once
+
+A registry-observation Check key selection, input ownership, parser boundaries, historical provenance and independent contradictions.
+targets::tests::registry_shadowing_and_derived_dependencies
+targets::tests::observation_gaps_are_typed_and_local
+qualify::tests::registry_provenance_and_historical_fallback
+qualify::tests::registry_gap_keeps_drift_protection_and_mount_evidence

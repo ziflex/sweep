@@ -151,7 +151,7 @@ fn competing_views_keep_their_measurements_in_review_and_cannot_be_selected() {
             generation: 1,
             result: scan.clone(),
             labels: Arc::new(vec![]),
-            locations: Arc::new(locations()),
+            locations: Arc::new(locations().into()),
         }),
         Instant::now(),
     );

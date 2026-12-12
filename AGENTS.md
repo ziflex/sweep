@@ -73,8 +73,9 @@ merge or delete it from here.
     thread. A `done`/`Complete` progress snapshot means the immutable result
     already exists.
 14. **Safe configuration reads.** Configuration files go through
-    `targets::read_config`: regular files only (checked before opening and on
-    the descriptor), non-blocking open, size-limited with rejection rather than
+    the shared `targets::file` reader (see docs/targets.md). Require regular
+    files (checked before opening and on the descriptor), non-blocking
+    open, size limits with rejection rather than
     truncation, valid UTF-8, never executed.
 15. **One terminal owner.** Only the explorer's UI thread owns the terminal,
     through `tui::terminal::Session`: every terminal change is recorded before

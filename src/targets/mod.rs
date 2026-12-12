@@ -18,7 +18,10 @@
 //! missing directories; existence is determined by the caller.
 
 mod config;
-mod file;
+pub(crate) mod file;
+mod observation;
+pub use observation::{ConfigRead, ReadConfig, Resolution, resolve_observed};
+pub(crate) use observation::{Dependency, Evidence, InputState, Trace};
 mod probe;
 mod registry;
 
@@ -137,7 +140,7 @@ pub fn system_getenv(key: &str) -> Option<String> {
 
 /// Reads a configuration file safely (see [`read_config`]): only regular
 /// files (symbolic links to them included) up to [`CONFIG_LIMIT`], verified
-/// on the descriptor, never blocking on FIFOs or devices. Anything else is
+/// on the descriptor, with a nonblocking open. Anything else is
 /// `None`, a silent fallback to the next source.
 pub fn system_read_file(path: &Path) -> Option<String> {
     read_config(path, CONFIG_LIMIT).ok()
@@ -150,35 +153,42 @@ pub(crate) struct Resolved {
 }
 
 pub(crate) struct Resolver<'a> {
-    env: &'a Env<'a>,
+    home: &'a Path,
+    inputs: &'a observation::Inputs,
+    trace: Trace,
     /// Probe key → output, filled before resolution.
     probes: HashMap<&'static str, String>,
     /// Config key → value, read once before resolution.
-    config: HashMap<&'static str, String>,
+    config: config::Configuration,
 }
 
 impl Resolver<'_> {
     /// First set variable among `keys`, cleaned.
-    pub(crate) fn getenv(&self, keys: &[&str]) -> Option<PathBuf> {
-        keys.iter()
-            .find_map(|k| nonempty((self.env.getenv)(k)).map(|v| clean(&v)))
+    pub(crate) fn getenv(&mut self, keys: &[&'static str]) -> Option<PathBuf> {
+        let (key, value) = self.inputs.first(keys, &mut self.trace)?;
+        self.trace.variable = Some(key);
+        Some(clean(value))
     }
 
     pub(crate) fn home(&self, rel: &str) -> PathBuf {
-        clean_path(&self.env.home.join(rel))
+        clean_path(&self.home.join(rel))
     }
 
     /// env → config → tool probe; `key` names the value in the config and
     /// probe tables (for example `go:GOPATH`). Non-absolute values from
     /// configuration files or tools are ignored.
-    pub(crate) fn pick_opt(&self, env_keys: &[&str], key: &str) -> Option<Resolved> {
+    pub(crate) fn pick_opt(
+        &mut self,
+        env_keys: &[&'static str],
+        key: &'static str,
+    ) -> Option<Resolved> {
         if let Some(v) = self.getenv(env_keys) {
             return Some(Resolved {
                 path: v,
                 src: Source::Env,
             });
         }
-        if let Some(v) = self.config.get(key).filter(|v| v.starts_with('/')) {
+        if let Some(v) = self.config(key).filter(|v| v.starts_with('/')) {
             return Some(Resolved {
                 path: clean(v),
                 src: Source::Config,
@@ -199,20 +209,24 @@ impl Resolver<'_> {
     }
 
     /// [`Resolver::pick_opt`], else the built-in default.
-    pub(crate) fn pick(&self, env_keys: &[&str], key: &str, def: PathBuf) -> Resolved {
+    pub(crate) fn pick(
+        &mut self,
+        env_keys: &[&'static str],
+        key: &'static str,
+        def: PathBuf,
+    ) -> Resolved {
         self.pick_opt(env_keys, key).unwrap_or(Resolved {
             path: def,
             src: Source::Default,
         })
     }
 
-    pub(crate) fn config(&self, key: &str) -> Option<&str> {
-        self.config.get(key).map(String::as_str)
+    pub(crate) fn config(&mut self, key: &'static str) -> Option<&str> {
+        if let Some(deps) = self.config.dependencies.get(key) {
+            self.trace.config.extend_from_slice(deps);
+        }
+        self.config.values.get(key).map(String::as_str)
     }
-}
-
-fn nonempty(v: Option<String>) -> Option<String> {
-    v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 /// Lexical path cleaning with Go `filepath.Clean` semantics: duplicate
@@ -258,33 +272,18 @@ fn clean_path(p: &Path) -> PathBuf {
 /// set) run in parallel and only for answers not already fixed by the
 /// environment or a configuration file.
 pub fn resolve(env: &Env<'_>) -> Vec<Target> {
-    let unset = |keys: &[&str]| keys.iter().all(|k| nonempty((env.getenv)(k)).is_none());
-    let config = config::read_all(env, &unset);
-    let probes = match env.probe {
-        Some(p) => run_probes(p, &|keys: &[&str], key: &str| {
-            unset(keys) && !config.contains_key(key)
-        }),
-        None => HashMap::new(),
-    };
-    let r = Resolver {
-        env,
-        probes,
-        config,
-    };
-    registry::DEFS
-        .iter()
-        .map(|d| {
-            let p = (d.path)(&r);
-            Target {
-                id: d.id,
-                name: d.name,
-                category: d.cat,
-                path: p.path,
-                source: p.src,
-                notes: d.notes,
-            }
-        })
-        .collect()
+    resolve_observed(
+        env.home.clone(),
+        &|k| (env.getenv)(k).map(Into::into),
+        &|p, _| {
+            (env.read_file)(p)
+                .map(ConfigRead::present)
+                .ok_or(ConfigError::Incomplete)
+        },
+        env.probe,
+        &|| false,
+    )
+    .targets
 }
 
 struct ProbeJob {

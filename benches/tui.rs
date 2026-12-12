@@ -735,7 +735,7 @@ fn review(c: &mut Criterion) {
     let env = DriverEnv {
         home: "/r".into(),
         getenv: Arc::new(|_| None),
-        read_file: Arc::new(|_| None),
+        read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
         probe: Arc::new(|_, _| None),
         volume_of: Arc::new(|_| {
             Err(sweep::platform::FsError::os(

@@ -19,6 +19,7 @@
 //! `getattrlistbulk` and `getfsstat`) and in `platform::localtime`.
 
 mod bulk;
+pub mod config;
 pub mod live;
 pub mod processes;
 mod volumes;

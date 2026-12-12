@@ -1,7 +1,7 @@
 //! Everything the explorer needs from one classification, computed once
 //! per scan result on a background thread and shared immutably afterwards.
 
-use super::engine::{Locations, classify};
+use super::engine::{Locations, RegistryContext, classify_registry};
 use super::index::Classification;
 use super::summary::{ComputeError, Summary, UnclassifiedDir, unclassified_locations};
 use crate::storage::ScanResult;
@@ -32,9 +32,22 @@ impl Analysis {
         generation: u64,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Analysis, ComputeError> {
+        Self::compute_registry(
+            res,
+            std::sync::Arc::new(locs.clone().into()),
+            generation,
+            cancelled,
+        )
+    }
+    pub(crate) fn compute_registry(
+        res: &ScanResult,
+        locs: std::sync::Arc<RegistryContext>,
+        generation: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Analysis, ComputeError> {
         let t0 = Instant::now();
         let classification =
-            classify(res, locs, generation, cancelled).ok_or(ComputeError::Cancelled)?;
+            classify_registry(res, locs, generation, cancelled).ok_or(ComputeError::Cancelled)?;
         let summary = Summary::compute(res, &classification, cancelled)?;
         let mut roots: Vec<u32> = summary
             .artifacts()

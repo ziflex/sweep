@@ -26,7 +26,43 @@ Directory traversal uses device and inode. Namespace comparison of children uses
 
 Enumerate the complete selected subtree, bracket each enumeration with directory metadata and walk the directories again to check their bindings and change times. A directory listing has room for the reviewed names and one additional name. Growth beyond that bound also establishes a change. Added, missing, replaced, renamed or inaccessible entries never enter the original selection. Symlinks and special nodes receive no-follow metadata inspection only. A matching special node defers policy correspondence. There is no retry to manufacture a stable pass. A file can change after its observation, and changes can occur between a name lookup and the next call.
 
-The live projection also includes the observed ancestor chain, project and immediate sibling entries. Sibling directories outside the selected subtree stay unexamined. This intentionally detects changes to surrounding markers and can request a rescan for an unrelated changed sibling. Run the existing classifier and policy assessor over this projection. Compare rule, confidence, provenance, directness and unit assessment against the reviewed observation. A live protected assessment blocks. Affirmative protected-content absence requires complete membership, equivalent rules and assessment, a single original requested root, and independently reproduced registered locations. Multiple roots can carry competing attachment evidence. Missing home context, previously probed locations, or a present or inaccessible location configuration can prevent complete replay. Sweep reuses passive target resolution and checks for configuration presence using metadata. It does not open configuration files for qualification.
+The live projection also includes the observed ancestor chain, project and immediate sibling entries. Sibling directories outside the selected subtree stay unexamined. This intentionally detects changes to surrounding markers and can request a rescan for an unrelated changed sibling. Run the existing classifier and policy assessor over this projection. Compare rule, confidence, provenance, directness and unit assessment against the reviewed observation. A live protected assessment blocks. Affirmative protected-content absence requires complete membership, equivalent rules and assessment, a single original requested root, and independently reproduced registered locations. Multiple roots can carry competing attachment evidence.
+
+### Registry comparison
+
+Each candidate gets a fresh passive [target resolution](targets.md#path-resolution)
+from the current home, registry environment and applicable files. The
+observer receives no reviewed answers. It never invokes a tool. Review
+shows the result separately from the requirement states.
+
+* **Equivalent** requires the same home, ordered target identities,
+  normalized locations, sources, winning variable names, applicable key
+  dependencies, selector names and paths, and configuration link positions
+  and destinations. A disabled Go file is distinct from a missing file.
+  Verified absence and a verified file with no applicable key have the
+  same effect for that key. Shadowed inputs and unrelated edits can change.
+  A regular file replaced between passes can still establish the same
+  settings if each pass verifies its own binding and contents independently.
+* **Changed** means a known location or meaningful provenance changed.
+  Even a different winning variable yielding the same path counts. This
+  blocks the candidate and requires a new scan and plan. A registry
+  contradiction alone does not establish a protected descendant.
+* **Incomplete** covers missing original evidence, a failed historical
+  fallback, tool-derived locations, unresolved environment inputs,
+  inaccessible files, unresolved bindings, rejected files or values,
+  observed instability and incomplete reads. Equal fallback paths cannot
+  fill a gap. Cancellation invalidates applicability. An unstarted check
+  remains unobserved.
+
+Compare targets independently. A confirmed change takes precedence over
+gaps and the bounded findings retain the other reasons. Replay the
+classifier and assessor with confirmed current locations. When locations
+are unavailable, retain protective results under the reviewed context as
+well. Neither a subset nor reviewed locations can establish a complete
+match. Registry equivalence alone establishes no namespace, mount, process
+or multi-root requirement. The observation interval is historical. See
+[fixture results](research/cleanup-qualification.md#task-7ar1-registry-reconstruction)
+and [costs](performance.md#registry-reconstruction).
 
 ### Independent observations and consolidation
 

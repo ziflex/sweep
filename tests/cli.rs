@@ -59,11 +59,11 @@ impl Env {
             Some(x) => Err(format!("unknown metadata backend {x:?}")),
         };
         let vars = self.vars.clone();
-        let getenv: cli::GetEnv = Arc::new(move |k: &str| vars.get(k).cloned());
+        let getenv: cli::GetEnv = Arc::new(move |k: &str| vars.get(k).cloned().map(Into::into));
         let read_file: cli::ReadFile = self
             .read_file
             .clone()
-            .unwrap_or_else(|| Arc::new(|_: &Path| None));
+            .unwrap_or_else(|| Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())));
         let probe: cli::Probe = Arc::new(|_: &str, _: &[&str]| -> Option<String> {
             panic!("probe must not run in these tests")
         });
@@ -274,10 +274,10 @@ fn cancellation_during_target_discovery_is_prompt() {
     let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(16);
     let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
     let mut e = Env::new();
-    e.read_file = Some(Arc::new(move |_: &Path| {
+    e.read_file = Some(Arc::new(move |_: &Path, _| {
         let _ = entered_tx.try_send(());
         let _ = release_rx.recv(); // a read that never completes
-        None
+        Err(sweep::targets::ConfigError::Cancelled)
     }));
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
@@ -630,10 +630,11 @@ fn binary_runs_no_tools_without_probe() {
     let run = |args: &[&str]| {
         bin()
             .args(args)
+            .env_clear()
             .env("PATH", &path)
             .env("HOME", &home)
             .env_remove("GOPATH")
-            .env_remove("HOMEBREW_CACHE")
+            .env("HOMEBREW_CACHE", home.join("brew"))
             .output()
             .unwrap()
     };

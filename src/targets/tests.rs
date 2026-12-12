@@ -463,7 +463,8 @@ fn fixed_brew_cache_skips_only_shadowed_sources() {
             getenv: &|k| (k == "HOMEBREW_CACHE").then(|| value.to_owned()),
             read_file: &|p| {
                 paths.lock().unwrap().push(p.to_owned());
-                Some("HOMEBREW_CACHE=/configured".into())
+                (p == Path::new("/etc/homebrew/brew.env"))
+                    .then(|| "HOMEBREW_CACHE=/configured".into())
             },
             probe: None,
         });
@@ -487,4 +488,130 @@ fn fixed_brew_cache_skips_only_shadowed_sources() {
             }
         );
     }
+}
+
+#[test]
+fn registry_shadowing_and_derived_dependencies() {
+    use std::cell::RefCell;
+    let seen = RefCell::new(HashSet::new());
+    let paths = Mutex::new(Vec::new());
+    let r = resolve_observed(
+        "/h".into(),
+        &|k| {
+            assert!(seen.borrow_mut().insert(k.to_owned()));
+            Some(
+                match k {
+                    "GOENV" => "/go",
+                    "GOCACHE" => "/build",
+                    "npm_config_cache" => "/env",
+                    "NPM_CONFIG_CACHE" => "/ignored",
+                    "npm_config_userconfig" => "  ",
+                    "NPM_CONFIG_USERCONFIG" => "/npm",
+                    "XDG_CONFIG_HOME" => "/xdg",
+                    _ => return None,
+                }
+                .into(),
+            )
+        },
+        &|p, _| {
+            paths.lock().unwrap().push(p.to_owned());
+            let text = match p.to_str().unwrap() {
+                "/go" => "GOPATH=/first:/second\nGOPATH=/last\nGOCACHE=relative",
+                "/npm" => "cache=${UNRESOLVED}\nstore-dir='~/store'\n[section]\nstore-dir=/ignored",
+                "/xdg/homebrew/brew.env" => "HOMEBREW_CACHE=/system\nHOMEBREW_CACHE=/user",
+                _ => panic!("shadowed input"),
+            };
+            Ok(ConfigRead::present(text.into()))
+        },
+        None,
+        &|| false,
+    );
+    assert_eq!(paths.into_inner().unwrap().len(), 3);
+    for (id, path) in [
+        ("go.gopath", "/first"),
+        ("go.modcache", "/first/pkg/mod"),
+        ("go.buildcache", "/build"),
+        ("pkg.npm", "/env"),
+        ("pkg.pnpm", "/h/store"),
+        ("pkg.homebrew.cache", "/user"),
+    ] {
+        let i = r.targets.iter().position(|t| t.id == id).unwrap();
+        assert_eq!(r.targets[i].path, Path::new(path));
+        let trace = &r.evidence.traces[i];
+        assert_eq!(trace.gaps().count(), 0);
+        if id == "go.modcache" {
+            assert_eq!(trace.config.len(), 2);
+        }
+        if id == "pkg.npm" {
+            assert_eq!(trace.variable, Some("npm_config_cache"));
+            assert!(trace.config.is_empty());
+        }
+    }
+    let all = resolve_observed(
+        "/h".into(),
+        &|k| {
+            matches!(
+                k,
+                "GOPATH"
+                    | "GOCACHE"
+                    | "GOMODCACHE"
+                    | "PNPM_HOME"
+                    | "npm_config_cache"
+                    | "HOMEBREW_CACHE"
+            )
+            .then(|| "/env".into())
+        },
+        &|_, _| panic!("fully shadowed"),
+        None,
+        &|| false,
+    );
+    assert!(
+        all.evidence
+            .traces
+            .iter()
+            .all(|t| t.config.is_empty() && t.gaps().next().is_none())
+    );
+}
+
+#[test]
+fn observation_gaps_are_typed_and_local() {
+    use std::os::unix::ffi::OsStringExt;
+    let r = resolve_observed(
+        "/h".into(),
+        &|k| match k {
+            "GOPATH" => Some("relative".into()),
+            "GOCACHE" => Some(std::ffi::OsString::from_vec(vec![255])),
+            "GOENV" => Some("off".into()),
+            "NPM_CONFIG_USERCONFIG" => Some("relative".into()),
+            _ => None,
+        },
+        &|p, _| {
+            if p.starts_with("/etc") {
+                Ok(ConfigRead::present("HOMEBREW_CACHE=/system".into()))
+            } else {
+                Err(ConfigError::Inaccessible)
+            }
+        },
+        None,
+        &|| false,
+    );
+    let gap = |id| {
+        r.evidence.traces[r.targets.iter().position(|t| t.id == id).unwrap()]
+            .gaps()
+            .next()
+    };
+    for id in ["go.gopath", "go.buildcache", "go.modcache"] {
+        assert_eq!(gap(id), Some(ConfigError::Environment));
+    }
+    assert_eq!(gap("pkg.npm"), Some(ConfigError::Binding));
+    assert_eq!(gap("pkg.homebrew.cache"), Some(ConfigError::Inaccessible));
+    assert_eq!(gap("rust.cargo"), None);
+    assert_eq!(
+        r.targets
+            .iter()
+            .find(|t| t.id == "pkg.homebrew.cache")
+            .unwrap()
+            .path,
+        Path::new("/system")
+    );
 }

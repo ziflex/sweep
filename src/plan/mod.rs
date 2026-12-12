@@ -329,7 +329,7 @@ pub struct BuildTimings {
 
 #[derive(Debug)]
 pub struct Plan<'a> {
-    pub(crate) locations: Arc<crate::classify::Locations>,
+    pub(crate) locations: Arc<crate::classify::RegistryContext>,
     scan: ScanOwner<'a>,
     stamp: Arc<PlanStamp>,
     registry: Registry,

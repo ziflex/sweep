@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn q7a_native_workflow() {
         use crate::{
-            classify::{Locations, classify},
+            classify::{RegistryContext, classify_registry},
             plan::{Plan, QualificationState as Q, Requirement, Status},
             platform::darwin::{Backend, Darwin, live::Live},
             policy::Precondition as P,
@@ -599,6 +599,7 @@ mod tests {
                 ])
                 .env_clear()
                 .env(WORKFLOW, &home)
+                .env("HOME", &home)
                 .env("GOENV", "off")
                 .env("HOMEBREW_CACHE", home.join("brew-cache"))
                 .current_dir(&home)
@@ -627,15 +628,24 @@ mod tests {
                 fs::hard_link(target.join("debug/out"), resources.join(name)).unwrap();
             }
         }
-        let resolved = targets::resolve(&targets::Env {
-            home: home.to_owned(),
-            getenv: &targets::system_getenv,
-            read_file: &targets::system_read_file,
-            probe: None,
-        });
-        let locations = Locations::from_targets(home, &resolved);
-        assert!(!locations.targets.is_empty());
-        assert!(Live.live_locations(&locations, &|| false).as_ref() == Some(&locations));
+        fs::write(
+            home.join(".npmrc"),
+            b"cache=~/cache\nstore-dir=/fixture/pnpm\n",
+        )
+        .unwrap();
+        let resolved = targets::resolve_observed(
+            home.to_owned(),
+            &|k| std::env::var_os(k),
+            &crate::platform::darwin::config::discover,
+            None,
+            &|| false,
+        );
+        let locations = Arc::new(RegistryContext::from(&resolved));
+        assert!(!locations.locations.targets.is_empty());
+        assert_eq!(
+            Live.live_registry(&|| false).unwrap().locations,
+            locations.locations
+        );
         let scan = Arc::new(
             Engine::new(Darwin::new(Backend::Bulk), 2)
                 .scan(
@@ -645,7 +655,7 @@ mod tests {
                 )
                 .unwrap(),
         );
-        let labels = classify(&scan, &locations, 0, &|| false).unwrap();
+        let labels = classify_registry(&scan, locations.clone(), 0, &|| false).unwrap();
         let plan = Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap());
         let mut selection = plan.selection();
         for candidate in plan
@@ -869,8 +879,15 @@ mod tests {
                     .any(|f| matches!(f.reason, Reason::Unreadable(libc::EACCES | libc::EPERM)))
             );
         }
-        fs::write(home.join(".npmrc"), b"").unwrap();
-        assert!(Live.live_locations(&locations, &|| false).is_none());
+        fs::write(
+            home.join(".npmrc"),
+            b"cache=~/cache\nstore-dir=/fixture/pnpm\ncolor=true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Live.live_registry(&|| false).unwrap().locations,
+            locations.locations
+        );
         println!("descriptors before={initial} after={}", descriptors());
         assert_eq!(descriptors(), initial);
     }

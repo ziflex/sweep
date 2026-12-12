@@ -181,6 +181,7 @@ and [proc_info records](https://github.com/apple-oss-distributions/xnu/blob/main
 
 ## Task 7a.1 complete native workflow
 
+Historical results at `6dfeede`, before the registry change below.
 Observed on Apple arm64, macOS 26.7.3. Reproduce with
 `cargo test --locked --lib q7a_native_workflow -- --nocapture`.
 The test re-executes the test binary with a cleared environment and a
@@ -232,3 +233,38 @@ responses limit every negative result. An affirmative shared-writer signal
 was unavailable for the shared mapping. Same-device mount transitions,
 precise order permutations and PID reuse remain synthetic controls.
 The experiment used no privileged mounts or cross-user fixtures.
+
+## Task 7a.R1 registry reconstruction
+
+The [E5 coverage experiments](https://github.com/ziflex/sweep/blob/980ec94902134ff4c0736e792eb406194fb30fad/docs/research/execution-safety/experiments.md#e5--qualification-coverage)
+motivated these isolated controls. On local macOS 26.7.3 arm64,
+`cargo test --locked --test registry -- --nocapture` ran the bulk
+scanner, registry, classifier, policy-backed plan, selection, request and
+Darwin filesystem observer in children with cleared environments and
+temporary homes. The [measurements](../performance.md#registry-reconstruction)
+compare the same seven stable cases against the metadata-only observer.
+Supported Go, npm, combined and user Homebrew files and fully shadowed
+settings now permit policy correspondence. Process coverage was deliberately
+unavailable in this matrix.
+
+A linked npm file matched until the destination changed, even though
+both destinations supplied the same answer. Replacing an ordinary file
+between passes with the same answers plus an unrelated synthetic token
+preserved equivalence without exposing the token. Invalid UTF-8 left
+a gap. Independent Go drift still blocked that request. Environment
+drift blocked, a simulated historical tool answer stayed unresolved,
+duplicate requested roots prevented complete replay and cancellation
+preserved selection accounting.
+
+Darwin configuration tests checked the actual `/etc` alias using metadata
+only. They routed the registry's system brew path to a disposable alias
+with a regular file and verified the XDG user override skipped that read.
+No host brew configuration was used. Hooks covered replacement, rebinding,
+growth, truncation, observable equal-length edits and cancellation.
+These controls have the [ordinary-edit limitations](../targets.md#configuration-read-contract).
+
+`cargo test --locked --lib q7a_native_workflow -- --nocapture` now runs
+with supported npm settings and the real process observer. Six known
+associations still blocked all six units. Zero matches on the initial
+pass and incomplete process coverage established neither writer absence
+nor application stop. No registry result authorizes an operation.
