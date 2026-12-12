@@ -8,27 +8,33 @@ completion condition. Do not begin Task 7b from a documentation merge.
 
 ## 1. Resolve feasibility first
 
-1. **Member provenance.** Test an independently verifiable source of
-   artifact origin, membership continuity and regeneration for every
-   entry in one reviewed unit. Include a valid tag with personal content,
-   altered outputs, custom scripts, alternate target and build directories,
-   shared workspaces and missing inputs. Compare with [E5](experiments.md).
-   Document what can be established without inspecting user contents,
-   running projects or relying on acknowledgment. If no admissible source
-   distinguishes equal-looking fixtures, stop this execution path.
-2. **Containment.** Require a supported native contract preventing
-   substituted final names, moved parents, unexpected directory children
-   and transient boundary crossings through the last effect. Check explicit
-   deployment and filesystem applicability. Reproduce E1–E3 on each
-   proposed baseline, including open and multiply linked `._` arrivals.
-   Successful samples cannot establish an atomic guarantee absent an API
-   or enforceable coordination contract. If unavailable, stop before 7b.
-3. **Coordination.** For A require a documented, independently implementable
-   way to drain existing use and prevent re-entry by every actor.
-   For C seek explicit approval of D02–D04, D06 and D11 only after the
-   first two gates. Document build disruption separately from scope.
-   Reject a design that cannot support even one genuine whole Cargo
-   fixture under its own link, visibility and provenance rules.
+**Current verdict — no-go.** Do not schedule an executor to discover
+whether its essential guarantees are possible. Reopen on a concrete
+new source of evidence or a newly qualified mechanism. Test these
+independent gates before investing in execution.
+
+1. **Purpose (D05).** Demonstrate dedicated whole-unit use and continuity
+   without proving byte-for-byte reproduction. Require positive evidence
+   available to Sweep on an ordinary installation. Distinguish the
+   [modified control](applicability.md#observations), E5 personal file,
+   arbitrary script output and independently meaningful nested project.
+   If the only distinction is knowledge held by the experimenter, stop.
+2. **Effect limits (D06–D08).** Identify supported deployment-specific
+   prevention of wrong final names, moved ancestry, boundary redirection
+   and implicit effects. Challenge with E1–E3 including open and linked
+   late children. If the design only detects loss afterward, stop.
+   Omitting directories must go back for a different product decision.
+3. **Internal sharing (D05–D06).** Demonstrate the [group transition](purpose.md#internal-link-contract)
+   with a genuine internal pair and a last-link guard. Reject split,
+   external, same-count exchanged and incomplete groups. Require protection
+   during nonfinal calls. Otherwise block those units and show a genuine
+   qualifying single-link alternative or stop.
+4. **Concurrency (D02–D04).** For C demonstrate bounded collection with
+   applicable gaps identified, positive use retained and explainable
+   residual harms limited to established output and consumer disruption.
+   Compare the zero-gap and broader cases in [admission](admission.md).
+   For A separately demonstrate complete exclusion. Stop if accepting
+   an unseen writer would also accept unrelated loss.
 
 ## 2. Focused read-only work
 
@@ -41,7 +47,7 @@ Some could improve read-only Review even if execution is deferred.
 | Root context | Derive exact required ancestors, siblings, registry evidence and attachment closure with `storage::locate`. | Differential comparison to full classifier and assessor across root order, aliases, disjoint, covered, duplicate, unexamined, nested, protected and competing trees. Unknown correspondence still blocks. |
 | Owner and volume evidence | Read and bind UID, permissions, ACL effects, file flags, local APFS identity, mount and sharing limitations separately from scan measurements. | Temp fixtures plus injected denied, absent and contradictory fields, same-device boundaries and drift. No ownership or mount manipulation on a host. |
 | Process coverage | Distinguish unavailable, denied, lost, incomplete, saturated, unstable, weak and known use with bounded data. | Controlled child plus deterministic injected cases. Preserve positive associations and privacy. Never infer absence from quiet coverage. |
-| Link feasibility | Determine whether a genuine output unit can meet the single-link restriction. Separately assess supporting fully internal sharing. | Compare [E4](experiments.md) with split layouts, external aliases, link growth, mixed birth evidence and expected self-induced decrements. Keep allocation estimates separate. |
+| Link feasibility | Validate observed closure and model confirmed decrements without touching user data. | Compare [E4](experiments.md) and [E6](applicability.md) with split layouts, external aliases, link growth, disappearance and mixed birth evidence. Keep allocation estimates separate. |
 
 Retain 7a.1's regression map, phase independence, selection bindings,
 worker bounds, cancellation and terminal ownership. Recheck the scenario
@@ -50,8 +56,15 @@ Classify a narrower projection as equivalent only on established evidence.
 
 ## 3. Return for an explicit go/no-go decision
 
-Present an end-to-end read-only example passing all objective requirements,
-plus failing controls at every boundary. Resolve D01–D13 explicitly.
+On a qualified Darwin configuration reproduce at least one genuine Cargo
+unit end to end with production-available evidence and negative controls
+for every gate. Include isolated debug, release, workspace and split layouts,
+realistic registry context, active use and incomplete coverage. Repeat the
+[E6](applicability.md) comparisons on APFS before making native claims.
+No Linux observation, injected clean registry or container isolation can
+stand in for this demonstration. Record support limits and unresolved gaps.
+Resolve D01–D13 explicitly. A rejection or missing prerequisite keeps
+execution unavailable unless an alternative clears the same obligations.
 If policy changes are chosen, review them separately with compatibility,
 evidence and requirement-version tests. No weakening of unrelated rules.
 Specify supported OS builds, resource bounds and operational limitations

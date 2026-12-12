@@ -8,22 +8,25 @@ developer's Mac. [Policy](../../policy.md#resolution) states consequences,
 review, and [qualification](../../qualification.md) observes an interval.
 The following properties would apply only to a separately approved operation.
 
-## Properties in priority order
+## Independent safety properties
 
-| Property | Proposed obligation | Can today's evidence meet it? |
-|---|---|---|
-| Preserve irreplaceable data | Every member has applicable evidence of regeneration and exclusive artifact purpose. Unknown members block the whole unit. | No. Even unchanged personal material can pass replay ([E5](experiments.md#e5--qualification-coverage)). |
-| Confine effects to review | No substituted object, unreviewed child, external alias effect or additional unit. | No. [E2 and E3](experiments.md) show distinct counterexamples. |
-| Avoid traversing unrelated objects | Walk only strongly bound directories, without following links or crossing mounts. | Supported for verified observations. An open directory can be moved elsewhere. |
-| Avoid application interference | Keep known readers, writers, cwd and mapping users undisturbed. | Detected use can veto admission. Missed use remains possible. |
-| Avoid loss of build progress | No disrupted active build or subsequent lost changes under strict exclusion. | Unavailable. The bounded alternative explicitly risks failed builds and recomputation. |
-| Detect changes | Identify observed divergence before acting again. | Comparisons detect many changes, never all intervening events or byte changes. |
-| Report effects | Attribute completed calls, failures, gaps and unstarted work accurately. | Requires a new outcome model. A crash can erase in-memory observations. |
-| Resist deliberate races | Prevent an actively hostile local actor from redirecting an effect. | No evidence of this guarantee. Exclude contested environments and never advertise adversarial resistance. |
+The residual choices below are proposals for C. A stronger result on
+one row cannot compensate for a failed row elsewhere.
 
-First protect data and scope. Consent to a rebuild cannot authorize the
-loss of a newly introduced file. Absence of a recognized protected label
-is a narrower property than absence of valuable data.
+| Property | Establish or prevent | Detection only | Residual, consequence and proposed treatment |
+|---|---|---|---|
+| Artifact identification | Typed project, direct recognized unit and supported layout. Refuse ambiguous scope. | Marker, registry or version drift | Unknown lifetime purpose could misclassify a mixed-use directory. Block without the [hybrid evidence](purpose.md). |
+| User intent | Bind one immediate local decision to the entire frozen operation. Reject reuse. | Selection, session and evidence changes | A user may underestimate the cost. Disclose consequences and accept only an explicit decision about that exact unit. Never waive a blocker. |
+| Namespace containment | Directory-only, no-follow opens of single components prevent descent through symlinks. Freeze the worklist. | Rebinding, mount samples, enumeration, unexpected children | A moved descriptor, transient crossing or implicit removal can affect unreviewed names. Reject such exposure under D06. |
+| Identity correspondence | Strong comparisons veto an observed replacement. | Final lookup and postcheck | A later substitute may be lost permanently despite success. Require a constraint at the effect or block. |
+| Data preservation | Refuse protected, unresolved, foreign or unsupported members and aliases. | Modified metadata, added names, changed counts | Earlier unrecorded edits or uncontrolled writes can destroy a sole copy. Reject unrelated loss. Exact reproduction of independently established scratch bytes need not be guaranteed. |
+| Application interference | Known readers, writers, mappings and cwd veto admission. | Passive inventory and busy refusals | A hidden or later consumer may see missing files or keep old objects live. Consider interruption of output consumers only under D02–D04 with independently confined effects. |
+| Build disruption | Reject known active builds touching the unit. | Lock or activity evidence, drift between steps | A missed or new build may fail, lose intermediates or require expensive recomputation. Potentially acceptable for established output only. A rebuild can fail. |
+| Outcome accuracy | Distinguish dispatch, return, confirmed effect, later observation and unattempted work. | Reconciliation and discrepancy reporting | Crash or in-flight loss can leave unknown effects and no surviving report. Accept explicit uncertainty, never claim clean completion, rollback or physical release. |
+
+A privately owned Mac still has ordinary competing writers. Deliberately
+hostile peers and privileged interference are outside the claim. Their
+absence cannot be verified. No attacker is needed for E2 or E3.
 
 ## Actors and failures
 
@@ -44,7 +47,7 @@ is a narrower property than absence of valuable data.
 |---|---|---|
 | Unprivileged single owner | Real and effective user agree and are non-root. Check owner of project, unit and members, permissions and effective ACLs on each relevant parent and ancestor. Allow trusted system ancestors only when other untrusted accounts cannot redirect the chain. | A UID does not identify the author or all active users. Unknown rights, inherited grants permitting others to modify, ignored ownership or a shared writable parent block. |
 | Local, ordinary APFS | Verify type, local and mount flags, fsid, device, mount status and applicable table entries. Reject read-only, remote, removable, automounted, dataless, provider-managed or known sync/shared locations. | APFS alone cannot prove absence of synchronization, export or a brief remount. Unsupported or unresolved applicable storage evidence blocks. |
-| No uncontrolled changes to reviewed names | Independent control of the entire writer population or a mechanism enforcing reviewed effects at operation time. | No such mechanism demonstrated. “My project is private” cannot establish this condition. |
+| Effects confined to reviewed bindings | Evaluate per-operation constraints on the affected parent chain, operand, aliases and implicit effects. | No sufficient mechanism demonstrated. Other unrelated host activity need not cease. A private project is no proof of exclusive namespace control. |
 | No competing cleanup or application use | Current resource positives and approved cooperative signals are actionable. | A scan cannot prove cooperation, detect every user or prevent later launches. Silence cannot establish strict exclusion. |
 | No malicious peer or privileged interference | Refuse observed manipulation, inconsistent identity and known contention. | Intent, future behavior and privileged activity cannot be certified. Exclusion is a stated limit on the threat model, never an admission fact. |
 | Available process evidence | Measure list coverage, query failures, start-time stability and resource classes. | Existing aggregate counters cannot localize every denial. See [D03](decisions.md#d03). |

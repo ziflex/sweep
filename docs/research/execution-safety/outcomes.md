@@ -38,12 +38,17 @@ before dispatch. A truncated report cannot claim exhaustive reconciliation.
 Retain an immutable original manifest and a separate expected remainder.
 Subtract only confirmed, authorized effects. Removal can change the
 parent's membership and change fields, directory sizes and the link count
-or change time of other names. The initial draft rejects shared regular
-files. Never loosen all timestamp or link checks after the first effect.
-Before continuing, rebind affected ancestors, compare exact remaining
-names, verify unchanged members and explain each permitted parent delta
-under maintained control. Do not treat a fresh listing as an expanded
-manifest. Ambiguous self-effects stop the operation.
+or change time of other names. The [internal-group proposal](purpose.md#internal-link-contract)
+supersedes the initial shared-file veto only where every decrement is
+protected. Keep a per-group count across directory boundaries. Never
+subtract on a disputed return. After a confirmed change rebind affected
+ancestors, check the parent's exact set difference and the surviving
+group's identities, sizes, modes, modification times and decremented counts.
+Only refresh the affected parent membership, size and change fields and
+the affected group's change time where the qualified platform contract
+explains them. Unrelated fields and members stay pinned. A timestamp
+coincidence cannot attribute a concurrent write. If causation or the
+remaining observations are uncertain, stop without adopting the new tree.
 
 Keep the original classification decision and its reviewed supporting
 facts. Do not reclassify a half-removed directory and grant new authority

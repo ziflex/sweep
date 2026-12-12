@@ -2,20 +2,22 @@
 
 [Decision record](decisions.md) · [Evidence](experiments.md) · [API limits](native-contracts.md)
 
-**Keep A as the current gate.** B can only reduce conflicts with
-cooperating Cargo invocations. C is the most useful direction for further
-read-only work, with a separate requirement for containment. D helps
-separate future lookups from an old directory and introduces another
-operation with its own risks. None currently justifies Task 7b.
+**Prefer C for a conditional design and F for current use.** The
+[fixture comparison](applicability.md#applying-the-alternatives) leaves
+no demonstrated executable unit. Direct removal avoids a second namespace
+and persistent recovery obligations. Neither convenience nor deferral
+solves a wrong-object effect. All alternatives below are research only.
 
 ## A — Strict exclusion
 
-Define “stopped” for this operation as quiescence of *all* activities
-using the unit, including compiler children, build scripts, IDE jobs and
-users of built binaries, with new access barred until completion.
-“No active writer” also covers aliases, mappings, open parent directories
+Require independent applicable evidence of per-member origin,
+continuity and regeneration. E5 shows why current membership alone
+cannot supply it. Define “stopped” for this operation as quiescence of
+all activities using the unit, including compiler children, build scripts,
+IDE jobs and users of built binaries, with new access barred until
+completion. Writer exclusion also covers aliases, mappings, open parents
 and namespace creation by actors without any current handle to the unit.
-Merely waiting for the foreground Cargo PID to exit meets neither condition.
+Waiting for the foreground Cargo PID to exit meets neither condition.
 
 A system that controls every entrant and drains outstanding use could
 supply such a guarantee in principle. It would need to cover existing
@@ -87,12 +89,12 @@ tag cannot certify the provenance of individual files. [Build scripts](https://d
 can put arbitrary outputs into their output directories. E5 demonstrates
 a simpler counterexample without any tool running.
 
-For a future independently established unit, investigate direct,
-serial, manifest-limited operations. Treat known use as a veto. Accepting
-only possible build disruption buys no protection against loss of an
-unrelated file. [E2 and E3](experiments.md) defeat a design consisting
-only of preflight, even with per-entry checks and all tested flags.
-Reject that design for implementation today.
+The revised [whole-unit test](purpose.md) could accommodate outputs
+that are useful to regenerate differently. Require a known-use veto,
+accounted coverage, exact serial effects and no automatic expansion.
+Unrelated activity can continue. E6 shows that a narrow structural
+screen has reach but still admits a modified file. E2 and E3 defeat
+checks alone even on a previously perfect tree. No offer of execution.
 
 ## Staging and recovery
 
@@ -126,31 +128,42 @@ individual removal results. Preview and partial reporting transfer well.
 Repository rules and path-based recursion cannot establish Cargo ownership
 or prevent replacement. Apple's [removefileat](native-contracts.md#higher-level-operations-and-interruption)
 illustrates why even a descriptor-taking library entry point needs source
-review. E, a file-by-file busy/unique guard, has concrete value as a
-supplement to C. Leaving directories behind would change the whole-unit
-contract and still allow the E3 replacement. No new profile is proposed.
+review.
+
+## E — Restrict the operation to entries
+
+Compare removing only explicitly reviewed single-link regular files
+while retaining all directories and all other names. Never dispatch a
+directory removal. This prevents that specific recursive implicit-child
+effect and leaves an observable incomplete build tree. It does nothing
+for an exchanged file or moved parent. Even removing an apparently
+independent dependency file can break a build. Keeping tags or lock files
+does not preserve a coherent cache. Selecting files separately would need
+new policy evidence, a different unit definition, selection, accounting
+and authorization. [Whole-unit policy](../../policy.md#resolution) gives
+no such authority. E is neither a new profile nor a fallback on failure.
+
+## F — Continue read-only review
+
+Keep reporting the current selection, estimates, observed interference
+and uncertainty. This is the only demonstrated choice that needs no new
+destructive assumption. It provides no storage release. Improvements to
+context and coverage remain independently useful if direct removal stops.
 
 ## Decision matrix
 
-Qualitative costs assume a reviewed tree of N entries and depth H. The
-current [six-unit interval](../../performance.md#task-7a1-native-inventory)
-spent about 692 ms on one inventory. Repeating that inventory per entry
-would dominate that workload. No executor throughput was measured.
+All performance and maintenance costs are engineering comparisons. N is
+the entry count and H the maximum depth. [Effort bounds](native-contracts.md#resource-budget)
+are separate from measured 7a.1 timings.
 
-| Dimension | A strict | B Cargo | C direct with observations | D stage or retain | E native flags alone |
-|---|---|---|---|---|---|
-| Data preservation | Needs separate provenance even with exclusion | No provenance proof | Conditional on independent proof | Delay can preserve a copy of the moved object until purge | No provenance proof |
-| Namespace containment | Requires control of names and mounts too | Locks cover selected files | Strong detection, E2/E3 open | Source and destination both exposed | Intermediate lookup constraints |
-| Writer coordination | All entrants for lifetime | Some participants | Evidence at intervals | Old handles survive | Some busy targets rejected |
-| Concurrent changes | Prevent within effective boundary | Other profiles and clients continue | Stop on observed drift | Separates later original-name traffic | Checks current operand |
-| Residual race | Depends on verifiable isolation | Recreated lock and names | Wrong object and implicit children | Wrong relocation plus later purge | Both demonstrated |
-| Developer compatibility | No demonstrated ordinary coverage | Layout-dependent | Context and provenance currently limit reach | Requires private space and recovery UI | Hard links common even in E4 |
-| macOS support | No reviewed tree primitive | Advisory primitives available | Metadata and relative calls available | Capability-dependent rename | Version and filesystem dependent |
-| Native-only | Conditional on native boundary | Can mimic subsets | Yes in principle | Own staging only | Yes |
-| Performance | Unbounded wait without refusal | Multiple locks and lookups | At least O(N), O(H) active descriptors, repeated listings may be quadratic | Rename plus full validation and eventual walk | Extra flags per operation |
-| Complexity | High, external participation | High and version-sensitive | High evidence and outcome tracking | Highest with durable recovery | Low, inadequate alone |
-| Crash behavior | Exclusion can end after partial effects | Lock lifetime ends, partial effects remain | Partial or unknown | Stranded objects and status gaps | Partial or unknown |
-| Other profiles | Need separate participant proofs | Cargo-specific | Reuse lifecycle only | New retention and effect policies | Platform-specific supplement |
+| Alternative | Preservation and namespace | Interference and residual loss | Practical reach and cost | Complexity, portability and maintenance |
+|---|---|---|---|---|
+| A strict | Per-member origin plus enforced whole-tree control could protect both | Must drain and bar all users through last effect. Partial failure still possible. | No demonstrated ordinary isolation. Full history and traversal, potentially unbounded waits without refusal. | Very high. Requires qualified containment and producer integration on each platform. |
+| B cooperative | Participating locks add no purpose or final-name check | Other profiles, nonparticipants, new and replaced locks escape | Some Cargo operations only. Multiple layout lookups and possible contention. | High ongoing release, platform lock and protocol tracking. |
+| C direct | Hybrid purpose and exact manifest. E2/E3 remain unresolved. | Known use blocks. Hidden activity can disrupt builds or cause wrong-object loss without independent guards. | Four ordinary E6 preliminary matches, zero admissions. O(H) active chain, potentially quadratic comparisons. | High. Portable lifecycle, independent native qualification, ongoing layout and evidence maintenance. |
+| D stage, quarantine or defer | New source and destination exposures, later purge still needs C's protections | Live references survive. Wrong relocation and stranded objects possible. | Same-volume move plus full later walk. Retains storage and may require durable reconciliation. | Highest with recovery. Private storage, crash behavior and restore semantics per platform. |
+| E entry-only | Avoids directory calls. Still vulnerable to substitution and implicit file side effects on applicable filesystems. | Missed readers and partial cache damage, possible unrelated loss | No current unit. Fewer calls, still needs coverage and validation. | New rule, selection and effect model plus per-platform file semantics. |
+| F review | No destructive effects | Historical observations can go stale | Usable today, one bounded inventory per inspection, no storage release | Existing portable analysis and native observers, no executor maintenance |
 
-No option earns admission from a favorable score on another dimension.
-The unresolved data and namespace guarantees are decisive.
+A failed destructive operation may leave partial effects in every A–E
+design. Neither a favorable cost nor a recovery option resolves a veto.

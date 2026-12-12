@@ -1,17 +1,36 @@
-# Task 7a.D — Native execution safety
+# Task 7a.D.1 — Practical native execution contract
 
-**Recommendation — keep Sweep read-only. Do not start Task 7b.**
-The first Cargo profile can identify output for review and check
-correspondence during an interval. No investigated approach establishes
-that removal would affect only the reviewed, reproducible material on an
-ordinary developer Mac. All [D01–D13](decisions.md) remain pending.
+**Keep Sweep read-only. Do not start Task 7b.** Direct serial removal
+remains the preferred operation if it can be qualified. No tested
+contract admits a genuine whole Cargo unit on an ordinary Mac with the
+proposed protection against unrelated loss. All [D01–D13](decisions.md)
+remain pending explicit maintainer approval.
 
-The baseline is [main at ed76d07](https://github.com/ziflex/sweep/commit/ed76d07b2ef1aab261fe421da2df96a64709dd04).
-Its tree matches [PR #8](https://github.com/ziflex/sweep/pull/8) head
-`ffaa8625ca38cdedeba58330f37f31d6bbf7937d`. All five [accepted checks](https://github.com/ziflex/sweep/actions/runs/48884924354)
-passed. [Policy](../../policy.md), [planning](../../planning.md) and
-[live qualification](../../qualification.md) remain authoritative.
-This bundle changes none of them.
+In the [new Cargo trials](applicability.md#what-relaxing-the-rules-buys),
+nine of ten fixtures reached review. Allowing internal hard links instead
+of requiring single links let four ordinary layouts pass a preliminary
+screen for structure and sharing. A pre-review overwrite of a generated
+file passed too. None established execution eligibility. These Linux
+layout observations supplement the original Darwin trials. They cannot
+qualify APFS.
+
+## What changed since 7a.D
+
+The [original proposal](https://github.com/ziflex/sweep/tree/d6aaf35d175f34896dba2f0c82ad439a17b2ada5/docs/research/execution-safety)
+and unchanged [E1–E5](experiments.md) remain the evidence baseline.
+The original experiments used [ed76d07](https://github.com/ziflex/sweep/commit/ed76d07b2ef1aab261fe421da2df96a64709dd04),
+the accepted [PR #8](https://github.com/ziflex/sweep/pull/8) tree
+([five checks](https://github.com/ziflex/sweep/actions/runs/48884924354)).
+The following revisions supersede **research recommendations only**.
+[Policy](../../policy.md), [planning](../../planning.md) and
+[qualification](../../qualification.md) remain authoritative.
+
+| Prior threshold | Revised question for C | Why execution remains unavailable |
+|---|---|---|
+| Prove individual reproducibility | Is whole-unit scratch purpose established independently and still applicable to every member? | Recognized output, layout and review cannot identify earlier repurposing. |
+| Reject all file sharing | Are all links inside this exact unit with protected, predictable decrements? | Ordinary outputs have internal pairs. A split layout crosses scope. No nonfinal expected-count guard was established. |
+| Exclude all writers or require zero inventory gaps | Can known use veto while only independently irrelevant gaps and bounded consumer disruption are tolerated? | Current coverage cannot localize denials. Even tolerating every blind spot leaves independent data and identity failures. |
+| Control the namespace continuously | Can each effect be constrained locally while purpose and exact remainder stay established? | A moved parent, closed substitute or implicitly removed child can escape the last check. |
 
 ## Why a quiet build is insufficient
 
@@ -30,18 +49,20 @@ does not answer either question.
 
 ## Proposed direction
 
-Keep strict exclusion as the binding default. Investigate a narrower
-**Cargo-only bounded disruption contract** only behind independent proof
-of member purpose and continuous control of the reviewed namespace.
-If those proofs become available, prefer a serial, direct operation bound
-to an exact manifest, with a single immediate authorization, fresh
-preflight, per-step checks, stop across the full selection and explicit
-partial outcomes. A Cargo lock, a quiet inventory, staging and a final
-user prompt each fail as substitutes for the missing proofs.
+Bound the **consequences** of concurrency. A failed build, lost disposable
+intermediates and an interrupted consumer are separate decisions. None
+covers an unintended object or an irreplaceable edit. A shorter race
+window cannot quantify either probability or maximum harm.
 
-No executor, mutation interface, policy amendment or exception is granted.
-If the feasibility work cannot meet the requirements, the useful product
-remains review and qualification. No automatic transition to execution.
+Retain exact frozen review, one immediate authorization, fresh evidence,
+serial child-before-parent operation and a whole-selection stop. A known
+blocker precludes confirmation. No delegated cleanup, automatic fallback,
+staging, recovery promise or guaranteed space release. Keeping directories
+would change the unit and still leave file replacement exposed.
+
+Reconsider only on new evidence for dedicated purpose and effect-time
+protection, followed by a real passing Darwin example. Improving registry
+replay alone could help review but cannot resolve those blockers.
 
 ## Reading guide
 
@@ -50,13 +71,14 @@ remains review and qualification. No automatic transition to execution.
 | What is in scope and which assumptions are checkable? | [Threat and failure model](threat-model.md) |
 | What do the alternatives buy? | [Coordination, precedents and decision matrix](alternatives.md) |
 | Which guarantees exist at the OS boundary? | [Native contracts](native-contracts.md) and [race inventory](race-inventory.md) |
-| What evidence would admission require? | [Admission and replay limits](admission.md) |
+| What evidence would admission require? | [Unit purpose and internal links](purpose.md) · [Admission and replay limits](admission.md) |
 | Which transitions need fresh evidence? | [Authorization](authorization.md) and [partial outcomes](outcomes.md) |
-| How can the observations be reproduced? | [Experiments, negative controls and limitations](experiments.md) |
+| How can the observations be reproduced? | [Darwin E1–E5](experiments.md) · [Cargo layouts and controls E6](applicability.md) |
 | What needs approval and what could follow? | [Decision record](decisions.md) and [implementation sequence](implementation-plan.md) |
 
 Evidence follows [the repository's status definitions](../sources.md).
 Pinned source links support behavior for those revisions. Official manuals
-describe interfaces. E1–E5 are experimentally observed within the stated
-fixture limits. Proposed requirements and comparisons are engineering
-judgments. No observation upgrades the accepted policy evidence.
+describe interfaces. E1–E6 report observations within the stated fixture
+limits. E6 separates injected assumptions from measured layout. Proposed
+requirements and comparisons are engineering judgments. No observation
+upgrades the accepted policy evidence.

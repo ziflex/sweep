@@ -2,127 +2,134 @@
 
 [Threat model](threat-model.md) · [Pending decisions](decisions.md) · [Authorization](authorization.md)
 
-**Current result on ordinary developer storage — unavailable.**
-This document proposes tests for a future contract. No value returned by
-today's classifier, assessor, planner or qualifier satisfies that contract
-by itself. A user cannot override a blocker.
+**Proposed C, pending D01–D13. No demonstrated admission.**
+Change the *question* about activity to what was observed and what could
+be missed. Change the purpose test to whether loss of the whole unit
+is justified. Keep the effect restricted to the exact reviewed bindings.
+Neither change grants permission to remove an unreviewed object.
 
 ## Current requirements and proposed treatment
 
-The [policy table](../../../src/policy/table.rs) declares the first two
-policy checks for `rust.target`. The [planner](../../../src/plan/mod.rs)
-carries assessment preconditions and adds four profile checks. The
-[qualifier](../../../src/qualify/mod.rs) consolidates evidence for each.
-Apply every row to each original candidate. A contradiction dominates a
-gap. A gap never becomes a match because another observation succeeded.
+The [policy table](../../../src/policy/table.rs), [planner](../../../src/plan/mod.rs)
+and [qualifier](../../../src/qualify/mod.rs) still govern Review. A retains
+strict stop and writer exclusion with per-member provenance. C would amend
+two activity predicates for `cargo-build-output` only. A positive
+contradiction wins over a gap. A mandatory gap blocks the full selection.
 
-| Existing requirement | What supports it now | What defeats or limits it | Proposed execution rule |
+| Current check | Present evidence | Proposed C requirement | Hard stop |
 |---|---|---|---|
-| `application-stopped` | Policy. Passive inspection leaves this indeterminate. | A distributed build ecosystem has no authoritative stopped application. | A requires exclusive quiescence. C would replace this row only for the initial profile as specified below. |
-| `live-identity-revalidated` | Policy. Strong corresponding objects, kinds, ancestry and names over a walk. | Changed object contradicts. Weak birth time, lost binding or unobserved comparison leaves a gap. | Mandatory fresh comparison plus continuous protection of the name-to-object relationship. |
-| `no-active-writer` | Planner. Writable FD or confirmed writable shared mapping contradicts. | Read use still blocks the unit. No matching resource never establishes absence. | A requires maintained exclusion. C would replace only this profile's added row. |
-| `complete-observation` | Planner. Exact complete observed membership and corresponding metadata, including link counts. | Addition, loss, replacement, kind or metadata change contradicts. An incomplete listing cannot establish missing entries. | Mandatory full preflight and comparison against reviewed remainder before each effect. |
-| `no-protected-descendants` | Planner. Equivalent classification, assessment and complete applicable evidence, including registry. | A positive protected assessment contradicts. Unreproduced context, special entry or partial observation leaves a gap. | Mandatory. Also require independent evidence that every member is reproducible. |
-| `no-filesystem-boundary` | Planner. Two applicable mount samples, clear statuses, corresponding walk and stable enclosing mounts. | One confirmed boundary vetoes, including on the same device. Unavailable evidence remains uncertain. | Mandatory, including coverage during use. No cross-device override. |
+| `application-stopped` | Passive observation cannot establish shutdown | Replace prospectively with `no-relevant-use-observed` below | Positive use, contention, unresolved candidate association |
+| `no-active-writer` | Writable FD or established shared writable mapping contradicts. Quiet remains indeterminate. | Replace prospectively with `writer-screen-completed` below | Known writer or unacceptable coverage gap |
+| `live-identity-revalidated` | Strong observations over an interval | Rebind every original ancestor, raw name, kind and allocation at preflight and each effect | Weak, stale, moved, changed or unprotected binding |
+| `complete-observation` | Exact membership and comparison fields | Complete manifest, controlled self-deltas, exact remainder | Unexpected, missing, ambiguous or unavailable data |
+| `no-protected-descendants` | Equivalent policy replay with sufficient context | Reproduce policy, attachments and registry. Separately establish whole-unit purpose | Protected, conflicting or independently meaningful content, unknown applicability |
+| `no-filesystem-boundary` | Applicable samples and directory observations | Recheck enclosing volume, mount and transition evidence through use | Crossing, unstable or unresolved storage, even on the same device |
 
-Any other assessment precondition also applies. In particular,
-`classification-confirmed` cannot turn an inferred label into a selectable
-unit. A changed rule can block the unit even without such a row.
-Version-specific evidence requires an established applicable release.
-Unimplemented, not evaluated, merely observed or indeterminate mandatory
-requirements block. Keep today's `POLICY_VERSION`, output and five-state
-qualification vocabulary unchanged.
-
-## Four classes of evidence
-
-| Class | Proposed rule |
-|---|---|
-| Mandatory established | All identity, scope, provenance, ownership, boundary, observation and applicable policy conditions below. Under A also prove stopped use and writer exclusion continuously. Under C establish both proposed observation predicates and independent scope protection. |
-| Mandatory veto | Protected or restrictive evidence, known active use of any kind, detected writer, changed membership or identity, policy drift, crossing, competing authority, conflicting effects, disallowed ownership, revoked coordination or cancellation. Do not drop just the failing candidate. |
-| Potentially acceptable uncertainty, pending approval | Under C only, an otherwise valid negative activity screen might miss an idle client, a later reader or concurrent use despite the checks. This permits possible build interruption only where independent controls still preserve data and reviewed scope. No estimate of physical release is required for namespace operations. |
-| Unacceptable uncertainty | Weak or conflicting identity, unknown purpose or reproduction, alias or authority gaps, incomplete namespace, unclear policy context, unresolved permissions/storage, weak use association, unavailable or materially incomplete screening, uncontained final names or implicit child effects. No confirmation exception. |
+All other applicable requirements still apply. `classification-confirmed`
+cannot promote inferred evidence. Release-specific claims require applicable
+versions. No change to `POLICY_VERSION`, the five qualification states,
+CLI, JSON, policy or plan is made here.
 
 ### Mandatory conditions beyond today's report
 
-1. A nonempty exact selection in one current scan and plan. Every handle
-   still resolves to one directly observed, recognized, affirmative,
-   native `rust.target` whole artifact with local effects. No overlapping
-   operation, competing materialization or unresolved attachment. Filters
-   and display paths have no authority.
-2. Bind a complete immutable manifest of all reviewed directory and file
-   entries, project evidence and applicable ancestry. Require stored name
-   bytes, parent correspondence, kind, strong object identity and all
-   required comparison fields. No link traversal, special nodes, skipped
-   members, unavailable status or weak identities. Start with single-link
-   regular files only. Any multiple link vetoes this draft, even internal
-   links. [E4](experiments.md#e4--cargo-contention) shows how much this can
-   cost. A later proposal for internal groups must prove all links remain
-   inside the unit and model each decrement and change time.
-3. Reproduce exact registry provenance and relevant locations, marker kinds,
-   effective labels and assessment using the real classifier and assessor.
-   Require evidence of dedicated output purpose and regeneration for every
-   member, including arbitrary build-script outputs. A sufficient future
-   evidence source would have to account for each binding's origin, changes
-   since production and reproducible inputs. **No such source is established
-   here.** A name allowlist, owner UID, valid cache tag, empty conflict list
-   or blanket user assertion cannot do this. See [E5](experiments.md#e5--qualification-coverage).
-4. Establish the [ownership and local filesystem restrictions](threat-model.md#operating-assumptions-and-how-to-check-them)
-   and the [native boundary evidence](native-contracts.md#filesystem-and-ownership)
-   on the actual operation chain. A component above the scanned anchor
-   only has a current binding in 7a. Record and review any additional
-   required ancestor evidence before confirmation. Reject unresolved
-   ancestry rather than treating current lookup as historical correspondence.
-5. Establish a mechanism that prevents effects on substitutes, moved
-   parents, unseen arrivals and other storage for the duration required.
-   Include implicit filesystem effects. [E2 and E3](experiments.md) show
-   where the proposed macOS controls fall short. No path retries, retries
-   with reduced flags, permission changes or selection expansion.
+1. One nonempty selection in a current scan and plan. Every handle resolves
+   to one directly observed, recognized, affirmative, native `rust.target`
+   whole artifact with local effects. No competing materialization, overlap,
+   unresolved attachment or competing cleanup. Include relevant context
+   above the scanned anchor in the actual review.
+2. Require the [purpose and membership rule](purpose.md#candidate-rule)
+   and its [internal-link conditions](purpose.md#internal-link-contract).
+   Unknown evidence remains a blocker. Filters, ownership and confirmation
+   cannot manufacture origin or exclusive use.
+3. Establish [environment restrictions](threat-model.md#operating-assumptions-and-how-to-check-them),
+   [effect limits](native-contracts.md#minimum-contract-for-a-direct-operation)
+   and resource budgets *before* offering confirmation. A known inability
+   to finish a directory or process a group blocks the entire unit before
+   the first file. Stop on loss of these conditions.
+4. Require the two screens below and [fresh authorization](authorization.md).
+   No bypass, escalation, reduced flags, path retries or salvage of a subset.
 
 ## Exact C amendments for discussion
 
-These proposed names describe prospective predicates. Do not reinterpret
-`Satisfied` on either existing check or change policy for other profiles.
+**No relevant use observed.** Index every selected object including
+directories and aliases by strong identity. Include applicable project and
+parent bindings in the interference analysis. An actor need not be named
+Cargo. Preserve a positive even when other queries fail. A parent's sole
+presence as a path prefix is no positive. Distinguish Sweep's own proven
+inspection references individually or release them before sampling.
 
-- Replace the `rust.target` application-stop requirement for this execution
-  profile with **`no-relevant-use-observed`**. A completed fresh inventory
-  of the selected objects, including directories and all observed aliases,
-  must have no strong association for any descriptor, cwd or mapping and no
-  unresolved candidate association. Include read-only, unknown-access and
-  copy-on-write resources. An association with a weak key is a gap, never
-  a clean result.
-- Replace the profile's writer-absence row with
-  **`writer-screen-completed`**. Require a nonempty, unsaturated, stable
-  PID inventory at both ends, stable PID/start-time pairs for in-scope
-  queries, completed FD, cwd and region observations, no matching write
-  capability, no conflicting approved coordination signal, and no lost,
-  malformed, denied or truncated relevant queries. No mandatory lock
-  acquisition is implied. Retain separate writer evidence even when the
-  first predicate already vetoes use.
+| Finding | Activity decision | Independent risk |
+|---|---|---|
+| Writable descriptor or proven shared writable mapping | Veto as a writer | In-flight changes, even through another link |
+| Read descriptor, read or copy-on-write mapping | Veto as use, writer status unresolved | Broken reader, mapped executable or retained storage |
+| Relevant working directory or directory descriptor | Veto as use | Relative access and later child creation |
+| Strong object, ambiguous access or writable sharing | Veto as use | Cannot clear write capability |
+| Possible selected object with weak identity or unstable positive | Block as unresolved | Misattribution or missed active client |
+| Known competing operation or participating lock conflict | Veto even without a matched file | Partial protocol coverage |
+| Quiet interval, idle launcher or later process | No positive observed | Hidden handle, new build or cleanup can still race |
 
-With current counters require zero reported gaps and successful coverage
-of the inventory. **A more permissive D03 option**, only after a separate
-observer review, could tolerate a denied query solely when an independent
-enforced boundary proves that actor cannot use or modify any selected
-object or parent, including through pre-existing handles. Another UID
-alone is insufficient. No such proof exists today. Never infer absence
-from a percentage or subtract overlapping coverage counters. All five
-[retained intervals](../../performance.md#task-7a1-native-inventory) had
-partial coverage. Even perfect reporting of available resources cannot
-prevent future access.
+**Writer screen completed.** Require fresh, bounded, nonempty process
+enumeration bracketing one shared selection pass. Attempt identity,
+descriptor, cwd and mapped-vnode queries for every listed process, bind
+results to PID and start time and account for changes in both lists.
+Record use and coverage separately. Missing inventory, cancellation,
+saturation, malformed records, unexamined classes or ambiguous selected
+associations fail the screen. Do not turn absence of a detected writer
+into proof of no writer. Use the [existing bounds](../../qualification.md#process-coverage).
 
-Screen once before confirmation, again immediately after it across the
-selection and before starting each later unit. Keep the independent
-containment mechanism in force and check its continued applicability
-before each step. Take the screen before acquiring any new unit-local
-descriptors. A future design retaining such descriptors across screens
-must account exactly for its own references without excluding an entire
-process. Changes in applicable findings invalidate the grant. These checks
-cannot promise continuous application availability.
+### Which gaps can be localized?
 
-A profile-specific amendment would need separate policy, planning and
-qualification reviews with explicit versioning and compatibility tests.
-A remains in force. C as specified still admits no demonstrated ordinary
-unit, even if D11 were approved in isolation.
+A match can be localized by allocation, even after a rename. A denied
+query supplies no allocation to compare. The [current aggregates](../../../src/qualify/process.rs)
+overlap and cannot establish actor relevance, successful resource classes
+or independence. The [five 7a.1 intervals](../../performance.md#task-7a1-native-inventory)
+were partial, including cancellation. No coverage percentage is defensible.
+
+A path-based shortcut also fails. In published XNU 12377.1.9
+[`proc_listpidspath`](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/libproc/libproc.h#L47-L89)
+searches a file or volume. The [comparison](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/libproc/proc_listpidspath.c#L132-L152)
+uses device and ordinarily inode, without birth time. The
+[process loops](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/libsyscall/wrappers/libproc/proc_listpidspath.c#L614-L670)
+retain matches and can fill the buffer. A directory query misses child-only
+references. Repeating per member multiplies work without a coherent instant
+or a per-process account of failed queries. These findings apply to the
+published revision. No new Darwin probe ran.
+
+| D03 option | Treatment of denial, exit, PID turnover or incomplete resources | What could still happen |
+|---|---|---|
+| Original zero-gap screen | Reject every gap or changed process set | Even a complete pass misses new users. Excludes all five retained intervals. |
+| **Proposed narrow C** | Exempt only a specifically accounted gap proved unable to affect this selection, including inherited handles, mappings, aliases and mutable parents. Otherwise block. | A subsequently launched or newly active client may interfere. Require independent purpose and effect controls. |
+| Broader C sensitivity test | Permit individually recorded denials and vanished or new PIDs without a known match, still rejecting all global failures above and any lost positive. Require at least one complete non-Sweep observation of each class. | Even all relevant clients could be hidden. A denied same-user writer can replace a file, write unrelated bytes or lose application state. Reject on ordinary Darwin. |
+
+The narrow exception would require affirmative isolation evidence covering
+prior handles as well as future access, or a conclusively irrelevant
+observation, such as a failed ancillary query after the applicable resource
+was independently resolved outside scope with coverage intact. UID,
+process name, a different working directory or an apparent exit alone
+does not cover inherited resources. No such exemption follows from today's
+denial counters. Even granting **all** blind spots in the broader case
+cannot repair E2, E3 or the modified file in E6. Busy refusal, a frozen
+manifest, no-follow constraints and immediate rechecks reduce exposure
+independently but cannot bound the potential loss to build progress.
+
+### Timing and residual risk
+
+Screen before confirmation, again immediately after it for the entire
+selection, and before each later unit. Release temporary unit descriptors
+before rescreening. At every effect revalidate the affected bindings,
+remaining membership, applicable coordination and newly available findings.
+Compare evidence classes and exact scope, never raw unrelated PID counts.
+Any new veto, stale association or worsening applicable uncertainty stops
+the selection. Do not spin until the inventory looks quiet.
+
+Cargo, rustc, scripts, IDEs, agents and nonparticipating cleanup utilities
+may start in any gap. A cooperating utility can signal contention but
+cannot speak for the rest. Under C only missed consumer interruption,
+failed builds and lost disposable work could be considered for acceptance,
+with independently enforced scope and data protection. No quantified
+probability, maximum outage or guarantee of rebuilding follows. If the
+remaining exposure includes an unintended object, a valuable edit or a
+new child, **reject C**. The proposed amendments are insufficient today.
 
 ## Practical replay limits
 

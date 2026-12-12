@@ -122,3 +122,75 @@ Poll cancellation before each call. A poll cannot retract an in-flight
 operation. Capture its actual result or record uncertainty. On an
 ambiguous interruption, never repeat a name-based call just because the
 old result is missing. [Outcomes](outcomes.md) specifies reconciliation.
+
+## Minimum contract for a direct operation
+
+The portable requirements are exact reviewed effects, preserved purpose,
+checked boundaries and an honest account. The following mechanisms and
+shortfalls are specific to Darwin. A port must establish its own effects
+and failure semantics independently.
+
+### Deployment envelope
+
+| Question | Candidate minimum and possible observations | Remaining limit |
+|---|---|---|
+| Can this identity act here? | Non-root real and effective UID agree. Check project, unit and member owners, parent deletion and rename rights, mode, ACLs including inherited entries, flags and effective access along the chain. Trust only non-redirectable system ancestors. | Owner identity cannot exclude another process of that user. Unsupported ACLs, writable shared parents, external grants or restricted files block. Never adjust rights. |
+| Which storage is affected? | Require local writable owner-enforcing APFS, stable fsid, device and enclosing mounts, verified mount attributes and table samples. Check each binding including the root parent. | Reject unknown, remote, removable, managed, sync, shared, automounted and dataless storage. Local APFS alone cannot prove private use, exclude exports or detect a transient mount. |
+| Are capabilities applicable? | Qualify exact OS build, SDK, volume and required no-follow, beneath, busy, link and directory semantics using supported documentation and separate controls. | An accepted bit, a successful sample or a source branch on another release gives insufficient assurance. Unknown capability blocks without probing by mutating the selected tree. |
+| Could other actors redirect an effect? | Check for positive sharing, resource use, contention and drift. Require protection at the affected bindings and all possible additional effects. | Ordinary same-user actions suffice. An assumption of no deliberate interference cannot resolve these gaps. |
+
+The first two rows contain inputs a future observer could collect as well
+as facts that cannot be inferred from them. In particular, no reviewed
+method here establishes absence of all file providers or external
+sharing. Keep unsupported cases outside the proposed envelope. No
+privilege, production lock or permission change is part of the proposal.
+
+### Per-effect comparison
+
+| Operation | Actually constrained | Detected before or after | Remaining decision |
+|---|---|---|---|
+| Reopen and retain one verified directory chain | Single raw component, no symlink descent, traversal relative to held object | Rewalk from anchor including each parent/name relationship, spelling, mount and identity | The chain can move after its check. E3 rules out treating location as pinned. |
+| Unlink one reviewed regular name | Qualified busy and unique guards reject some **current** operands. No recursive discovery. | Compare type, strong identity, metadata, membership, links and parent immediately before dispatch. Reconcile afterward. | A closed, single-link substitute passes all four flags. Narrowing the interval cannot bound the value of the wrong object. |
+| Remove an internally linked name | Busy protection can still apply. Unique conflicts with the intended count above one. | [Exact remainder and counts](purpose.md#internal-link-contract) detect many discrepancies | No expected-count comparison for multiple links was established. Additional alias effects need independent control. |
+| Remove a reviewed empty directory | Ordinary extra content may force refusal | Compare exact empty remainder immediately beforehand. Preserve possible collateral effects even on failure. | E2 bypasses ordinary nonempty refusal. A final-name comparison alone would still miss implicit children. |
+| Retain every directory | Eliminates the E2 directory call entirely | Detect leftover structure and file drift | E3 still applies to files. Requires new operation, unit policy and accounting, with partial residue visible to builds. |
+
+File-only operations also need a separate side-effect review. In the
+published [VFS removal wrappers](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/kpi_vfs.c#L4328-L4392),
+with AppleDouble support and without native extended attributes, successful
+removal can invoke [companion-file removal](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/kpi_vfs.c#L5207-L5305)
+for a regular `._<name>` sibling. This distinct conditional source path
+was **not** observed in E2 and makes no claim about activation on APFS.
+Omitting directory calls only eliminates that particular child-removal path.
+
+A sufficient mechanism could constrain *just the affected bindings* during
+each effect, with continued proof of purpose and exact remainder between
+effects. It need not serialize the host. It must refuse redirected ancestry,
+replacement, unapproved alias changes, boundary transitions and any
+unreviewed implicit effect before the first unintended change. Controlling
+only the final name, refreshing a listing, polling events or verifying a
+successful return cannot meet that criterion. No applicable supported
+combination was established. If no independent constraint is available,
+direct removal requires accepting possible permanent unrelated loss.
+Recommend against it.
+
+### Resource budget
+
+For N entries, B stored name and context bytes, H maximum bound depth
+and U units, reserve O(N + B) manifest, index, remainder and outcome space.
+Use one serial iterative traversal and one outstanding effect. Reserve the
+active chain including the anchor and parent, one next directory and one
+enumerator, plus explicitly budgeted platform overhead. Reject a depth,
+byte, count or available-descriptor limit breach before the first effect.
+Bound a fresh listing by the expected count plus one and never enqueue
+arrivals. A late resource failure stops with partial accounting.
+
+A full remainder comparison per step can cost O(N²) entry visits,
+plus O(NH) ancestry checks, even if ordinary traversal is linear. Repeated
+sorting and byte comparisons add cost. There are U + 1 selection inventory
+rounds under [C](admission.md#timing-and-residual-risk) for a complete
+nonempty run. At the retained 7a.1 scale a single inventory took about
+0.69 s. No executor throughput or safe numeric deployment caps have been
+measured. Require measured caps and worst-case rejection tests before
+implementation. Faster incremental checks would need a demonstrated
+equivalence argument.

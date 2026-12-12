@@ -25,11 +25,16 @@ Bind all of the following together in the owning process.
   the exact manifest, protected scope, ancestry and consequences for
   **all** selected units, independent of filters. Neither a relocated
   object nor an additional entry can become a new operand.
-- Relevant evidence, collection intervals, uncertainty classes, activity
-  and scope findings, evidence of coordination and independent purpose.
-  Show irreversible effects, build disruption, possible partial results
-  and unknown physical release. Record only the risks already approved by
-  maintainers for this contract. The user may decline any of them.
+- [Independent purpose](purpose.md), exact link groups, retained and
+  changing metadata, effect limits, registry and owner evidence, versioned
+  activity and gap rules, and collection intervals. Keep the reviewed
+  baseline immutable even as confirmed effects change the remainder.
+- Show every affected project, profile and workspace, permanent removal,
+  possible interruption of consumers, lost build progress, recomputation,
+  possible partial results and unknown physical release. State each approved
+  residual risk separately. Acknowledging downtime cannot waive a scope,
+  data or use veto. A file-only or staging operation needs different
+  evidence and a different decision.
 
 Allow one immediate handoff to revalidation. No queue, retry, background
 resume, export, time-based freshness promise or reusable authorization.
@@ -83,7 +88,9 @@ entire selection** at the first contradiction, evidence gap, cancellation
 or error. No best effort, automatic restart or narrowing an authorization
 to a conveniently passing subset.
 
-A blocked native call has no promised completion time. An executing owner
-would need explicit in-flight tracking through UI exit and interruption.
-The read-only runtime's ability to discard late results cannot be copied
-to an executor. This is a prerequisite for future design review.
+Before dispatch record the exact outstanding step. Cancellation during the
+call prevents further dispatch. Hold ownership until its return can be
+recorded or explicitly classified as lost. A blocked native call has no
+promised completion time. UI exit and terminal restoration cannot manufacture
+a cancellation result. Discarding late observations is unsuitable here.
+This is a prerequisite for future design review.

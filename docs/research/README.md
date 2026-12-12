@@ -1,6 +1,6 @@
 # Storage research
 
-[Task 7a.D — Native execution safety](execution-safety/README.md) examines Cargo coordination, namespace races and the pending maintainer decisions. Sweep remains read-only.
+[Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the pending maintainer decisions. Sweep remains read-only.
 
 ## Task 4
 
