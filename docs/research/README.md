@@ -1,4 +1,8 @@
-# Storage research (Task 4)
+# Storage research
+
+[Task 7a.D — Native execution safety](execution-safety/README.md) examines Cargo coordination, namespace races and the pending maintainer decisions. Sweep remains read-only.
+
+## Task 4
 
 Evidence about what AI development tools keep on disk, what removing each
 part costs, and what a future cleanup planner would have to establish
