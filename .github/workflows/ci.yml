@@ -73,9 +73,10 @@ jobs:
           # redirected output.
           expect 1 $B explore . </dev/null
           test -z "$($B explore . </dev/null 2>/dev/null)"
-          $B explore . </dev/null 2>&1 | grep -q 'needs an interactive terminal'
+          grep -q 'needs an interactive terminal' <<<"$($B explore . </dev/null 2>&1)"
           for args in "scan . --no-progress" "scan . --json --no-progress" "files . --min-size 0"; do
-            n=$($B $args </dev/null 2>/dev/null | LC_ALL=C grep -c $'\x1b' || true)
+            read -r -a argv <<<"$args"
+            n=$($B "${argv[@]}" </dev/null 2>/dev/null | LC_ALL=C grep -c $'\x1b' || true)
             echo "$args -> $n escape bytes"; test "$n" -eq 0
           done
 
@@ -90,7 +91,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Tests
-        run: cargo test --locked --all-targets
+        shell: bash
+        run: |
+          cargo test --locked --all-targets | tee "$RUNNER_TEMP/native.log"
+          python3 scripts/miri.py --native-log "$RUNNER_TEMP/native.log"
       - name: Build
         run: cargo build --locked --release
 
@@ -108,23 +112,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Qualification negative controls
+        run: python3 -B scripts/test_miri.py
       - name: Nightly with Miri
         run: |
           rustup toolchain install nightly --profile minimal --component miri,rust-src
+          cargo +nightly miri --version
           cargo +nightly miri setup
       - name: Miri
-        # Pure code with the most index arithmetic and byte parsing: the
-        # storage arena, getattrlistbulk buffer parsing (on synthetic buffers),
-        # units/quoting, glob matching, error classification, and the
-        # explorer's listing, path resolution, selection reconciliation and
-        # width-aware text fitting and wrapping, and the artifact
-        # classification engine, index and grouped accounting, and the
-        # cleanup policy registry and resolution, and cleanup planning.
-        run: >
-          cargo +nightly miri test --lib --
-          storage:: platform::attrbuf:: report::units:: scanner::exclude:: platform::tests::
-          tui::listing:: tui::locate:: tui::reconcile:: tui::text:: tui::state::
-          tui::views::details:: tui::review:: classify:: policy:: plan:: qualify::
+        run: python3 scripts/miri.py
 
   asan:
     name: AddressSanitizer (macOS, platform + scanner)

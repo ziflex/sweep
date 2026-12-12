@@ -1,5 +1,8 @@
 # Performance
 
+See [Miri qualification](miri.md) and its [CI.1 measurements](research/ci1-miri.md)
+for interpreter costs and runner time. The benchmarks below measure the product.
+
 ## Setup
 
 | | |

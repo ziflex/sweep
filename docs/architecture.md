@@ -378,7 +378,8 @@ it. Grouped accounting keeps entry-oriented figures
 (exclusive, by effective confidence, with their contributors) apart from
 root-oriented ones (inclusive, computed per selector).
 Behaviour, evidence and the rule inventory: [classification.md](classification.md).
-The module has no `unsafe` and no OS code, so it is covered by Miri in CI.
+Miri covers the portable engine, index and accounting. Ordinary tests also
+verify documentation inventories and the full cancellation workload.
 
 ### Cleanup policy (`policy`)
 
@@ -666,6 +667,16 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
+
+### Interpreter qualification
+
+[Portable qualification](miri.md) checks the exact Linux library inventory
+against both Miri discovery and the passing ordinary Linux suite. Miri
+exercises portable representation, ownership, synchronization and
+state transitions, including the parser's borrowed buffer boundary.
+Darwin calls still require native fixtures and the macOS sanitizer gate.
+Selection belongs to verification tooling and introduces no product
+configuration or runtime dependencies.
 
 ## Technology decisions
 
