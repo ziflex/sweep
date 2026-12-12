@@ -1,4 +1,8 @@
-# Storage research (Task 4)
+# Storage research
+
+[Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the pending maintainer decisions. Sweep remains read-only.
+
+## Task 4
 
 Evidence about what AI development tools keep on disk, what removing each
 part costs, and what a future cleanup planner would have to establish

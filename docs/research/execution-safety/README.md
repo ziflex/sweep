@@ -1,0 +1,84 @@
+# Task 7a.D.1 — Practical native execution contract
+
+**Keep Sweep read-only. Do not start Task 7b.** Direct serial removal
+remains the preferred operation if it can be qualified. No tested
+contract admits a genuine whole Cargo unit on an ordinary Mac with the
+proposed protection against unrelated loss. All [D01–D13](decisions.md)
+remain pending explicit maintainer approval.
+
+In the [new Cargo trials](applicability.md#what-relaxing-the-rules-buys),
+nine of ten fixtures reached review. Allowing internal hard links instead
+of requiring single links let four ordinary layouts pass a preliminary
+screen for structure and sharing. A pre-review overwrite of a generated
+file passed too. None established execution eligibility. These Linux
+layout observations supplement the original Darwin trials. They cannot
+qualify APFS.
+
+## What changed since 7a.D
+
+The [original proposal](https://github.com/ziflex/sweep/tree/d6aaf35d175f34896dba2f0c82ad439a17b2ada5/docs/research/execution-safety)
+and unchanged [E1–E5](experiments.md) remain the evidence baseline.
+The original experiments used [ed76d07](https://github.com/ziflex/sweep/commit/ed76d07b2ef1aab261fe421da2df96a64709dd04),
+the accepted [PR #8](https://github.com/ziflex/sweep/pull/8) tree
+([five checks](https://github.com/ziflex/sweep/actions/runs/48884924354)).
+The following revisions supersede **research recommendations only**.
+[Policy](../../policy.md), [planning](../../planning.md) and
+[qualification](../../qualification.md) remain authoritative.
+
+| Prior threshold | Revised question for C | Why execution remains unavailable |
+|---|---|---|
+| Prove individual reproducibility | Is whole-unit scratch purpose established independently and still applicable to every member? | Recognized output, layout and review cannot identify earlier repurposing. |
+| Reject all file sharing | Are all links inside this exact unit with protected, predictable decrements? | Ordinary outputs have internal pairs. A split layout crosses scope. No nonfinal expected-count guard was established. |
+| Exclude all writers or require zero inventory gaps | Can known use veto while only independently irrelevant gaps and bounded consumer disruption are tolerated? | Current coverage cannot localize denials. Even tolerating every blind spot leaves independent data and identity failures. |
+| Control the namespace continuously | Can each effect be constrained locally while purpose and exact remainder stay established? | A moved parent, closed substitute or implicitly removed child can escape the last check. |
+
+## Why a quiet build is insufficient
+
+| Question | Evidence and conclusion |
+|---|---|
+| Can every member be regenerated? | [E5](experiments.md#e5--qualification-coverage) found that a pre-existing unrelated file passed all four non-process checks in a recognized unit. Typed markers and complete observation do not establish provenance. |
+| Can Sweep exclude active and future writers? | [7a.1](../cleanup-qualification.md#task-7a1-complete-native-workflow) detected known use but could not establish shutdown. [E4](experiments.md#e4--cargo-contention) found profile-specific contention. Whole-directory Cargo cleanup can skip the locks. |
+| Can the kernel restrict deletion to a previously checked object? | [E1–E3](experiments.md) found effective busy and link-count controls. A closed replacement still disappeared with all four flags. An open directory FD also remained usable after relocation. |
+| Does an empty listing constrain directory removal? | On this APFS build, ordinary late content stopped removal. A newly added one-byte `._late` file disappeared along with its directory. Even a held FD and a surviving hard link failed to protect the corresponding child names. See [the AppleDouble case](native-contracts.md#directory-removal). |
+| Would a narrower policy be usable? | In 17 designed cases, 15 reached inspection and only three passed the four non-process checks. One of those included unrelated data. Even the small Cargo fixture had multiply linked files. Population prevalence remains unknown. |
+
+The last two namespace failures are independent. A compare-and-remove
+primitive for a final name alone would still leave the directory's
+implicit child effects to address. A user's willingness to rerun a build
+does not answer either question.
+
+## Proposed direction
+
+Bound the **consequences** of concurrency. A failed build, lost disposable
+intermediates and an interrupted consumer are separate decisions. None
+covers an unintended object or an irreplaceable edit. A shorter race
+window cannot quantify either probability or maximum harm.
+
+Retain exact frozen review, one immediate authorization, fresh evidence,
+serial child-before-parent operation and a whole-selection stop. A known
+blocker precludes confirmation. No delegated cleanup, automatic fallback,
+staging, recovery promise or guaranteed space release. Keeping directories
+would change the unit and still leave file replacement exposed.
+
+Reconsider only on new evidence for dedicated purpose and effect-time
+protection, followed by a real passing Darwin example. Improving registry
+replay alone could help review but cannot resolve those blockers.
+
+## Reading guide
+
+| Review question | Document |
+|---|---|
+| What is in scope and which assumptions are checkable? | [Threat and failure model](threat-model.md) |
+| What do the alternatives buy? | [Coordination, precedents and decision matrix](alternatives.md) |
+| Which guarantees exist at the OS boundary? | [Native contracts](native-contracts.md) and [race inventory](race-inventory.md) |
+| What evidence would admission require? | [Unit purpose and internal links](purpose.md) · [Admission and replay limits](admission.md) |
+| Which transitions need fresh evidence? | [Authorization](authorization.md) and [partial outcomes](outcomes.md) |
+| How can the observations be reproduced? | [Darwin E1–E5](experiments.md) · [Cargo layouts and controls E6](applicability.md) |
+| What needs approval and what could follow? | [Decision record](decisions.md) and [implementation sequence](implementation-plan.md) |
+
+Evidence follows [the repository's status definitions](../sources.md).
+Pinned source links support behavior for those revisions. Official manuals
+describe interfaces. E1–E6 report observations within the stated fixture
+limits. E6 separates injected assumptions from measured layout. Proposed
+requirements and comparisons are engineering judgments. No observation
+upgrades the accepted policy evidence.
