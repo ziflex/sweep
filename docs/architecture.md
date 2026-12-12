@@ -346,6 +346,26 @@ symlinks, FIFOs, NFD names, > one buffer of entries) and on `/usr`,
 safe, bounds-checked Rust in `platform::attrbuf`, tested on synthetic and
 truncated buffers on every platform (and under Miri in CI).
 
+### Registry observations
+
+`targets::resolve_observed` runs the static definitions in
+`targets/registry.rs` once over captured inputs and the supported parsers.
+`Resolution` pairs ordinary target values with per-target dependency evidence
+in registry order. `classify::RegistryContext` shares the locations and this
+evidence immutably through classification and the plan. Only the values
+feed the rules. Neither the scanner nor the policy assessor reads a file
+for resolution. Classification from bare `Locations` remains available
+without evidence of original discovery.
+
+Discovery runs on the existing engine pool. Live reconstruction uses the
+separate qualification worker once per candidate, without a probe, expected
+locations or a cross-unit cache. The Darwin configuration observer holds at
+most one parent and one file descriptor at once and releases both before
+replay. Only this reader resolves configuration links. Namespace checks
+and scanner traversal retain their no-follow contract. See the
+[read and privacy limits](targets.md#configuration-read-contract) and
+[comparison rules](qualification.md#registry-comparison).
+
 ### Classification (`classify`)
 
 A pure function of two inputs: the immutable `ScanResult` and the resolved

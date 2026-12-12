@@ -1,0 +1,233 @@
+//! One pass owns the input snapshot. Only location provenance survives it.
+use super::{ConfigError, ProbeFn, Resolver, Source, Target, config, registry, run_probes};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// Transient input to the parsers. Debug must never format a file or a link target.
+pub struct ConfigRead {
+    pub(crate) text: Option<String>,
+    pub(crate) links: Vec<(PathBuf, OsString)>,
+}
+impl std::fmt::Debug for ConfigRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigRead")
+            .field("present", &self.text.is_some())
+            .finish_non_exhaustive()
+    }
+}
+impl ConfigRead {
+    pub fn absent() -> Self {
+        Self {
+            text: None,
+            links: vec![],
+        }
+    }
+    pub fn present(text: String) -> Self {
+        Self {
+            text: Some(text),
+            links: vec![],
+        }
+    }
+}
+pub type ReadConfig<'a> =
+    dyn Fn(&Path, &dyn Fn() -> bool) -> Result<ConfigRead, ConfigError> + Send + Sync + 'a;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum InputState {
+    Disabled,
+    Absent,
+    NoKey,
+    Value,
+    Error(ConfigError),
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct Dependency {
+    pub key: &'static str,
+    pub selector: Option<&'static str>,
+    pub path: PathBuf,
+    pub links: Vec<(PathBuf, OsString)>,
+    pub state: InputState,
+}
+
+impl Dependency {
+    // The supported key's absence has the same effect in a missing file and
+    // in an independently parsed file with only unrelated settings.
+    pub(crate) fn equivalent(&self, other: &Self) -> bool {
+        use InputState::{Absent, NoKey};
+        self.key == other.key
+            && self.selector == other.selector
+            && self.path.as_os_str() == other.path.as_os_str()
+            && self.links == other.links
+            && (self.state == other.state
+                || matches!((self.state, other.state), (Absent | NoKey, Absent | NoKey)))
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Trace {
+    pub variable: Option<&'static str>,
+    pub invalid_environment: bool,
+    pub config: Vec<Arc<Dependency>>,
+}
+impl Trace {
+    pub(crate) fn equivalent(&self, other: &Self) -> bool {
+        self.variable == other.variable
+            && self.config.len() == other.config.len()
+            && self
+                .config
+                .iter()
+                .zip(&other.config)
+                .all(|(a, b)| a.equivalent(b))
+    }
+    pub(crate) fn gaps(&self) -> impl Iterator<Item = ConfigError> + '_ {
+        self.invalid_environment
+            .then_some(ConfigError::Environment)
+            .into_iter()
+            .chain(self.config.iter().filter_map(|d| match d.state {
+                InputState::Error(e) => Some(e),
+                _ => None,
+            }))
+    }
+}
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Evidence {
+    pub traces: Vec<Trace>,
+    pub cancelled: bool,
+}
+impl std::fmt::Debug for Evidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryEvidence")
+            .field("targets", &self.traces.len())
+            .finish_non_exhaustive()
+    }
+}
+/// Values and evidence are constructed together in registry order.
+#[derive(Debug)]
+pub struct Resolution {
+    pub(crate) home: PathBuf,
+    pub(crate) targets: Vec<Target>,
+    pub(crate) evidence: Evidence,
+}
+impl Resolution {
+    pub fn targets(&self) -> &[Target] {
+        &self.targets
+    }
+}
+
+pub(super) struct Inputs(HashMap<&'static str, Option<OsString>>);
+impl Inputs {
+    fn capture(get: &dyn Fn(&str) -> Option<OsString>) -> Self {
+        // The registry never enumerates the process environment.
+        const KEYS: &[&str] = &[
+            "GOPATH",
+            "GOCACHE",
+            "GOMODCACHE",
+            "GOENV",
+            "npm_config_userconfig",
+            "NPM_CONFIG_USERCONFIG",
+            "npm_config_cache",
+            "NPM_CONFIG_CACHE",
+            "npm_config_store_dir",
+            "PNPM_STORE_DIR",
+            "PNPM_HOME",
+            "XDG_CONFIG_HOME",
+            "HOMEBREW_PREFIX",
+            "HOMEBREW_CACHE",
+            "BUN_INSTALL",
+            "BUN_INSTALL_CACHE_DIR",
+            "XDG_CACHE_HOME",
+            "YARN_CACHE_FOLDER",
+            "YARN_GLOBAL_FOLDER",
+            "PIP_CACHE_DIR",
+            "GRADLE_USER_HOME",
+            "MAVEN_USER_HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+        ];
+        Self(KEYS.iter().map(|&k| (k, get(k))).collect())
+    }
+    pub(super) fn first(
+        &self,
+        keys: &[&'static str],
+        trace: &mut Trace,
+    ) -> Option<(&'static str, &str)> {
+        for &k in keys {
+            match self.0.get(k) {
+                Some(Some(raw)) => match raw.to_str().map(str::trim) {
+                    Some("") => (),
+                    Some(s) => return Some((k, s)),
+                    None => trace.invalid_environment = true,
+                },
+                Some(None) => (),
+                None => trace.invalid_environment = true,
+            }
+        }
+        None
+    }
+    pub(super) fn unset(&self, keys: &[&str]) -> bool {
+        keys.iter().all(|k| {
+            self.0
+                .get(k)
+                .and_then(Option::as_ref)
+                .and_then(|s| s.to_str())
+                .is_none_or(|s| s.trim().is_empty())
+        })
+    }
+}
+
+/// Resolve once using the caller's home and a bounded snapshot of registry inputs.
+/// A cancelled pass cannot supply affirmative evidence, including for defaults.
+pub fn resolve_observed(
+    home: PathBuf,
+    getenv: &dyn Fn(&str) -> Option<OsString>,
+    read: &ReadConfig<'_>,
+    probe: Option<&ProbeFn<'_>>,
+    stop: &dyn Fn() -> bool,
+) -> Resolution {
+    let inputs = Inputs::capture(getenv);
+    let config = config::read_all(&home, &inputs, read, stop);
+    let probes = match probe {
+        Some(p) if !stop() => run_probes(p, &|keys, key| {
+            inputs.unset(keys) && !config.values.contains_key(key)
+        }),
+        _ => HashMap::new(),
+    };
+    let mut resolver = Resolver {
+        home: &home,
+        inputs: &inputs,
+        config,
+        probes,
+        trace: Trace::default(),
+    };
+    let mut evidence = Evidence::default();
+    let targets = registry::DEFS
+        .iter()
+        .map(|d| {
+            let p = (d.path)(&mut resolver);
+            let mut trace = std::mem::take(&mut resolver.trace);
+            trace.invalid_environment |= !p.path.is_absolute() && p.src != Source::Tool;
+            evidence.traces.push(trace);
+            Target {
+                id: d.id,
+                name: d.name,
+                category: d.cat,
+                path: p.path,
+                source: p.src,
+                notes: d.notes,
+            }
+        })
+        .collect();
+    evidence.cancelled = stop();
+    Resolution {
+        home,
+        targets,
+        evidence,
+    }
+}

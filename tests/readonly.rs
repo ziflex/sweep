@@ -91,6 +91,26 @@ fn code_only(src: &str) -> String {
         .join("\n")
 }
 
+// The read-only call contains the substring "linkat". Strip only the
+// fully qualified call token so a mutation on the same line is still caught.
+fn contains_api(line: &str, pattern: &str) -> bool {
+    if pattern == "linkat" {
+        return line
+            .replace("rustix::fs::readlinkat_raw(", "(")
+            .contains(pattern);
+    }
+    line.contains(pattern)
+}
+
+#[test]
+fn link_guard_distinguishes_descriptor_reads() {
+    let read = "rustix::fs::readlinkat_raw(fd,name,buf)";
+    assert!(!contains_api(read, "linkat"));
+    for mutation in ["libc::linkat(", "use rustix::fs::linkat as l", "linkat("] {
+        assert!(contains_api(&format!("{read}; {mutation}"), "linkat"));
+    }
+}
+
 #[test]
 fn product_sources_use_no_mutating_filesystem_api() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -115,7 +135,7 @@ fn product_sources_use_no_mutating_filesystem_api() {
         };
         for (n, line) in code.lines().enumerate() {
             for pat in FORBIDDEN {
-                if line.contains(pat) {
+                if contains_api(line, pat) {
                     hits.push(format!("{rel}:{}: `{pat}`: {}", n + 1, line.trim()));
                 }
             }
@@ -257,6 +277,7 @@ fn qualification_has_only_read_only_native_observation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = vec![
         root.join("src/platform/darwin/live.rs"),
+        root.join("src/platform/darwin/config.rs"),
         root.join("src/platform/darwin/processes.rs"),
     ];
     rust_files(&root.join("src/qualify"), &mut files);

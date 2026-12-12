@@ -1,4 +1,4 @@
-//! Descriptor-bound metadata observations. File contents are never opened.
+//! Descriptor-bound metadata observations. Only registry reconstruction reads supported configuration.
 use super::meta_from_stat;
 use crate::platform::Meta;
 use crate::qualify::{Directory, FileObserver, Mounts, Reason};
@@ -122,53 +122,19 @@ fn mount_status(fd: &OwnedFd) -> Option<bool> {
 }
 
 impl FileObserver for Live {
-    fn live_locations(
-        &self,
-        expected: &crate::classify::Locations,
-        stop: &dyn Fn() -> bool,
-    ) -> Option<crate::classify::Locations> {
-        use crate::{classify::Locations, targets};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let home = Path::new(OsStr::from_bytes(&expected.home));
-        if !home.is_absolute() || stop() {
+    fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<crate::classify::RegistryContext> {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        if stop() {
             return None;
         }
-        // Resolve with the original registry. An existing or inaccessible
-        // config could affect the resulting locations. Never read its contents.
-        let unknown = AtomicBool::new(false);
-        let config = |p: &Path| {
-            let missing = (|| {
-                let fd = match walk(p.parent()?, &[], &|| false) {
-                    Ok((fd, _, _)) => fd,
-                    Err(Reason::Missing) => return Some(true),
-                    Err(_) => return None,
-                };
-                Some(matches!(
-                    fs::statat(&fd, p.file_name()?, AtFlags::SYMLINK_NOFOLLOW),
-                    Err(rustix::io::Errno::NOENT)
-                ))
-            })();
-            if missing != Some(true) {
-                unknown.store(true, Ordering::Relaxed)
-            }
-            None
-        };
-        let observed = targets::resolve(&targets::Env {
-            home: home.into(),
-            getenv: &targets::system_getenv,
-            read_file: &config,
-            probe: None,
-        });
-        if unknown.load(Ordering::Relaxed)
-            || stop()
-            || expected
-                .targets
-                .iter()
-                .any(|t| t.2 == targets::Source::Tool)
-        {
-            return None;
-        }
-        Some(Locations::from_targets(home, &observed))
+        let resolved = crate::targets::resolve_observed(
+            home,
+            &|k| std::env::var_os(k),
+            &super::config::observe,
+            None,
+            stop,
+        );
+        Some((&resolved).into())
     }
     fn mounts(&self) -> Result<Mounts, i32> {
         super::volumes::mount_records()

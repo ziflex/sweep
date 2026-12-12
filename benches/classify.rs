@@ -511,7 +511,7 @@ fn explorer(res: &Arc<ScanResult>, locs: &Locations) -> App {
             generation: 1,
             result: res.clone(),
             labels: Arc::new(Vec::new()),
-            locations: Arc::new(locs.clone()),
+            locations: Arc::new(locs.clone().into()),
         }),
         Instant::now(),
     );

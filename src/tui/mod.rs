@@ -652,7 +652,7 @@ mod tests {
         let env = DriverEnv {
             home: PathBuf::from("/home/u"),
             getenv: Arc::new(|_: &str| None),
-            read_file: Arc::new(|_: &Path| None),
+            read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
             probe: Arc::new(|_: &str, _: &[&str]| None),
             volume_of: Arc::new(|_: &Path| {
                 Err(crate::platform::FsError::os(

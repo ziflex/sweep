@@ -49,7 +49,7 @@ fn env() -> DriverEnv {
     DriverEnv {
         home: PathBuf::from("/home/u"),
         getenv: Arc::new(|_: &str| None),
-        read_file: Arc::new(|_: &Path| None),
+        read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
         probe: Arc::new(|_: &str, _: &[&str]| -> Option<String> { panic!("probes must not run") }),
         volume_of: Arc::new(|p: &Path| -> Result<Volume, FsError> {
             if p.starts_with("/r") || p.starts_with("/s") {
@@ -3400,4 +3400,83 @@ fn t6a_rescan_confirmation_and_review_progress_preserve_the_original() {
     assert_eq!(t.app().selection.set, ordinary);
     assert_eq!(t.app().review.accounting, accounting);
     assert!(Arc::ptr_eq(&res(&t), &original));
+}
+
+#[test]
+fn blocked_registry_keeps_search_and_shutdown_independent() {
+    use sweep::{classify::RegistryContext, qualify::*, targets, tui::live::Inspect};
+    struct Block {
+        enter: crossbeam_channel::Sender<()>,
+        gate: crossbeam_channel::Receiver<()>,
+    }
+    impl FileObserver for Block {
+        fn mounts(&self) -> Result<Mounts, i32> {
+            Ok(Mounts::from([("/".into(), [1, 1])]))
+        }
+        fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<RegistryContext> {
+            let r = targets::resolve_observed(
+                "/fixture".into(),
+                &|_| None,
+                &|_, stop| {
+                    self.enter.send(()).unwrap();
+                    self.gate.recv().unwrap();
+                    assert!(stop());
+                    Err(targets::ConfigError::Cancelled)
+                },
+                None,
+                stop,
+            );
+            Some((&r).into())
+        }
+        fn directory(
+            &self,
+            _: &Path,
+            _: &[(PathBuf, sweep::storage::AllocId)],
+            _: Option<usize>,
+            _: bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Directory, Reason> {
+            panic!("cancelled before traversal")
+        }
+    }
+    impl ProcessObserver for Block {
+        fn observe(
+            &self,
+            _: &Index,
+            _: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(usize, ResourceUse),
+        ) -> Coverage {
+            panic!("cancelled before inventory")
+        }
+    }
+    let mut t = ready(&review_fixture(), &["/r"], 120, 30);
+    let (enter, entered) = crossbeam_channel::bounded(1);
+    let (release, gate) = crossbeam_channel::bounded(0);
+    let (done, finished) = crossbeam_channel::bounded(1);
+    let observer = Block { enter, gate };
+    t.rt.set_inspector(Inspect(Arc::new(move |req, stop, progress| {
+        let r = req.inspect(&observer, &observer, stop, progress);
+        done.send(
+            r.units()
+                .iter()
+                .all(|u| matches!(u.outcome, Outcome::Superseded | Outcome::Cancelled)),
+        )
+        .unwrap();
+        Ok(r)
+    })));
+    open_review(&mut t);
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    t.chars("VL");
+    entered.recv_timeout(WAIT).unwrap();
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Char('1'));
+    t.chars("Findependent");
+    assert!(t.settle());
+    assert_eq!(t.app().search.list.rows.as_ref().unwrap().rows.len(), 2);
+    let [driver, queries] = exits(&t);
+    drop(t);
+    assert!(ended(&driver) && ended(&queries));
+    release.send(()).unwrap();
+    assert!(finished.recv_timeout(WAIT).unwrap());
 }

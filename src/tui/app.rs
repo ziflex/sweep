@@ -15,8 +15,8 @@ use super::reconcile::{self, Dropped};
 use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use super::text;
 use crate::classify::{
-    Acc, Analysis, Contribution, Ecosystem, Group, GroupBy, GroupKey, Kind as Role, Locations,
-    Selector,
+    Acc, Analysis, Contribution, Ecosystem, Group, GroupBy, GroupKey, Kind as Role,
+    RegistryContext, Selector,
 };
 use crate::platform::Volume;
 use crate::report::{RootLabel, parse_size};
@@ -376,7 +376,7 @@ pub struct Loaded {
     /// Default targets that do not exist on this machine (label ids).
     pub not_present: Vec<String>,
     /// Registered locations resolved for this generation.
-    pub locations: Arc<Locations>,
+    pub locations: Arc<RegistryContext>,
     pub analysis: AnalysisState,
 }
 
@@ -912,7 +912,7 @@ impl App {
         &mut self,
         result: Arc<ScanResult>,
         labels: Arc<Vec<RootLabel>>,
-        locations: Arc<Locations>,
+        locations: Arc<RegistryContext>,
     ) {
         let carried = self.data.as_ref().map(|old| {
             let r = &old.result;
@@ -2449,7 +2449,7 @@ fn build_loaded(
     result: Arc<ScanResult>,
     labels: Arc<Vec<RootLabel>>,
     request: Arc<ScanRequest>,
-    locations: Arc<Locations>,
+    locations: Arc<RegistryContext>,
 ) -> Loaded {
     let defaults = request.scope == Scope::Defaults;
     let roots = result.roots();

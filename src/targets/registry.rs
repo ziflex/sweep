@@ -10,7 +10,7 @@ pub(super) struct Def {
     pub name: &'static str,
     pub cat: C,
     pub notes: &'static str,
-    pub path: fn(&Resolver<'_>) -> Resolved,
+    pub path: fn(&mut Resolver<'_>) -> Resolved,
 }
 
 macro_rules! note_app_data {
@@ -32,7 +32,7 @@ macro_rules! note_metadata {
 /// A fixed location under the home directory.
 macro_rules! home {
     ($rel:literal) => {
-        |r: &Resolver<'_>| Resolved {
+        |r: &mut Resolver<'_>| Resolved {
             path: r.home($rel),
             src: Source::Default,
         }
@@ -42,7 +42,7 @@ macro_rules! home {
 /// A fixed absolute location.
 macro_rules! abs {
     ($p:literal) => {
-        |_: &Resolver<'_>| Resolved {
+        |_: &mut Resolver<'_>| Resolved {
             path: PathBuf::from($p),
             src: Source::Default,
         }
@@ -52,14 +52,14 @@ macro_rules! abs {
 /// First set environment variable among `keys`, else a home-relative default.
 macro_rules! env_or_home {
     ([$($k:literal),+], $rel:literal) => {
-        |r: &Resolver<'_>| match r.getenv(&[$($k),+]) {
+        |r: &mut Resolver<'_>| match r.getenv(&[$($k),+]) {
             Some(path) => Resolved { path, src: Source::Env },
             None => Resolved { path: r.home($rel), src: Source::Default },
         }
     };
 }
 
-fn go_path(r: &Resolver<'_>) -> Resolved {
+fn go_path(r: &mut Resolver<'_>) -> Resolved {
     let mut p = r.pick(&["GOPATH"], "go:GOPATH", r.home("go"));
     // GOPATH may list several entries; the first one holds the module cache.
     if let Some(s) = p.path.to_str()
@@ -70,7 +70,7 @@ fn go_path(r: &Resolver<'_>) -> Resolved {
     p
 }
 
-fn go_modcache(r: &Resolver<'_>) -> Resolved {
+fn go_modcache(r: &mut Resolver<'_>) -> Resolved {
     match r.pick_opt(&["GOMODCACHE"], "go:GOMODCACHE") {
         Some(p) => p,
         None => {
@@ -83,7 +83,7 @@ fn go_modcache(r: &Resolver<'_>) -> Resolved {
     }
 }
 
-fn go_buildcache(r: &Resolver<'_>) -> Resolved {
+fn go_buildcache(r: &mut Resolver<'_>) -> Resolved {
     r.pick(
         &["GOCACHE"],
         "go:GOCACHE",
@@ -91,7 +91,7 @@ fn go_buildcache(r: &Resolver<'_>) -> Resolved {
     )
 }
 
-fn npm(r: &Resolver<'_>) -> Resolved {
+fn npm(r: &mut Resolver<'_>) -> Resolved {
     r.pick(
         &["npm_config_cache", "NPM_CONFIG_CACHE"],
         "npm:cache",
@@ -99,7 +99,7 @@ fn npm(r: &Resolver<'_>) -> Resolved {
     )
 }
 
-fn pnpm(r: &Resolver<'_>) -> Resolved {
+fn pnpm(r: &mut Resolver<'_>) -> Resolved {
     if let Some(path) = r.getenv(&["npm_config_store_dir", "PNPM_STORE_DIR"]) {
         return Resolved {
             path,
@@ -124,7 +124,7 @@ fn pnpm(r: &Resolver<'_>) -> Resolved {
     }
 }
 
-fn brew_cache(r: &Resolver<'_>) -> Resolved {
+fn brew_cache(r: &mut Resolver<'_>) -> Resolved {
     r.pick(
         &["HOMEBREW_CACHE"],
         "brew:cache",
@@ -132,7 +132,7 @@ fn brew_cache(r: &Resolver<'_>) -> Resolved {
     )
 }
 
-fn brew_prefix(r: &Resolver<'_>) -> Resolved {
+fn brew_prefix(r: &mut Resolver<'_>) -> Resolved {
     r.pick(
         &["HOMEBREW_PREFIX"],
         "brew:prefix",
@@ -140,7 +140,7 @@ fn brew_prefix(r: &Resolver<'_>) -> Resolved {
     )
 }
 
-fn bun_cache(r: &Resolver<'_>) -> Resolved {
+fn bun_cache(r: &mut Resolver<'_>) -> Resolved {
     if let Some(path) = r.getenv(&["BUN_INSTALL_CACHE_DIR"]) {
         return Resolved {
             path,

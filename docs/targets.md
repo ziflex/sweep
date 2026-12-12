@@ -48,48 +48,85 @@ be absolute paths; anything else is ignored.
 | `ai.codex.home` | `CODEX_HOME` | — | — | `~/.codex` |
 | `ai.claude.home` | `CLAUDE_CONFIG_DIR` | — | — | `~/.claude` |
 
-Empty or whitespace-only environment values count as unset. `~/` and relative
-paths are cleaned like Go's `filepath.Clean`.
+Each resolution pass captures just the registry's allowlist of environment
+names once. The first nonempty trimmed value in precedence order wins.
+Whitespace-only values count as unset. Target paths use lexical cleaning
+like Go's `filepath.Clean`. Only the npm parser below expands `~/`.
+An applicable non-UTF-8 variable or a relative target leaves an evidence gap
+even when exploration finds a fallback. HOME is a native path and must be
+absolute for qualification. Sweep assumes the process environment is stable
+during capture. It neither enumerates the environment nor takes an atomic
+system snapshot.
 
 ### Configuration files (read passively, never executed)
 
-Each file is read by `targets::read_config`, which never blocks on special
-files and never accepts partial content:
+* **Go** uses `GOENV` (`off` disables the file), otherwise
+  `~/Library/Application Support/go/env` on Darwin. The first exact
+  `KEY=VALUE` for each applicable Go key wins, verbatim. The derived module
+  cache depends on the first GOPATH entry when GOMODCACHE has no answer.
+* **npm and pnpm** share `npm_config_userconfig` / `NPM_CONFIG_USERCONFIG`,
+  otherwise `~/.npmrc`. Use the last top-level `cache` and `store-dir`
+  assignments before the first section. Strip matching quotes and expand
+  `~/`. Do not evaluate `${…}` interpolation.
+* **Homebrew** uses the last literal `HOMEBREW_CACHE` assignment. A nonempty
+  environment answer skips both brew files and affects no other file.
+  Otherwise check `$XDG_CONFIG_HOME/homebrew/brew.env` or
+  `~/.homebrew/brew.env` first. A usable user answer shadows
+  `/etc/homebrew/brew.env`. A failed user read leaves a gap even if the
+  system file supplies a fallback.
 
-1. `stat` the path, **following symbolic links**: dotfile managers commonly
-   symlink `~/.npmrc` and friends, so a link to a regular file is supported.
-   The final target must be a regular file; FIFOs, sockets, devices and
-   directories are rejected *without being opened*.
-2. `open(O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC)`: even if the path is
-   swapped for a FIFO or a terminal between the two calls, the open returns
-   immediately and cannot acquire a controlling terminal.
-3. `fstat` the descriptor: it must still be a regular file with the
-   `(dev, ino)` seen in step 1 (descriptor-based check against concurrent
-   replacement).
-4. Files larger than **1 MiB** are rejected, not truncated; reading stops at
-   limit + 1 bytes, so a file that grows past the limit while being read is
-   rejected too.
-5. Invalid UTF-8 rejects the whole file.
+Each file is observed at most once per pass, only if at least one key
+remains applicable. A shadowed key contributes no dependency. An explicit
+relative configuration selector can still serve discovery from the working
+directory, but cannot establish live evidence. No project files, global
+npmrc or additional tool settings are searched. These rules describe
+Sweep's supported subset. They do not predict every external tool version.
 
-Any rejection, I/O error or malformed content falls back silently to the
-next source in the resolution order. Diagnostics never include file contents
-or values, and configuration is only parsed, never sourced or executed.
+### Configuration read contract
 
-* **Go env file**: `$GOENV` if set (`GOENV=off` disables it), otherwise
-  `~/Library/Application Support/go/env` (`os.UserConfigDir()/go/env`, as
-  `go env -w` writes it). Lines `KEY=VALUE`; keys `GOPATH`, `GOMODCACHE`,
-  `GOCACHE`.
-* **npmrc**: `npm_config_userconfig` / `NPM_CONFIG_USERCONFIG`, else
-  `~/.npmrc`. Top-level `cache` and `store-dir` keys (section entries are
-  ignored), quotes stripped, `~/` expanded. Values containing `${…}`
-  (npm's environment interpolation) are not evaluated and therefore ignored.
-* **Homebrew** skips both configuration files when a nonempty
-  `HOMEBREW_CACHE` supplies their only key. Otherwise read `/etc/homebrew/brew.env`, then
-  `$XDG_CONFIG_HOME/homebrew/brew.env` or `~/.homebrew/brew.env`; later files
-  win, like Homebrew itself.
+Darwin discovery and live observation use `platform/darwin/config.rs`
+and the same bounded reader in `targets/file.rs` as `targets::read_config`.
 
-Project-level files (`./.npmrc`, `go.work`) are deliberately not read: the
-result must not depend on the current directory.
+1. Bind the absolute path component by component. Open directory prefixes
+   with `O_DIRECTORY | O_NOFOLLOW_ANY`, compare their descriptor identities
+   and use no-follow metadata relative to the verified parent. For this
+   contract alone, read and recheck link destinations including linked
+   ancestors and Darwin's `/etc`. Process each destination before its suffix.
+   An absent suffix below a verified directory can establish absence.
+   A missing link destination, failed traversal, cycle or unresolved
+   parent cannot. Bound each walk to 512 steps and 32 links, with path
+   and individual link inputs shorter than Darwin's MAXPATHLEN.
+2. Require a regular leaf and recheck its metadata immediately before
+   descriptor-relative read-only open with `O_NONBLOCK | O_NOCTTY |
+   O_NOFOLLOW | O_CLOEXEC`. Reject observed devices, sockets, FIFOs and
+   directories before opening the leaf. Check the descriptor before reading
+   and again after reading. Verify identity including birth time, type,
+   mode, link count, size, allocation and change and modification times.
+   Ignore access time and unrelated directory bookkeeping changes.
+3. Reject files above **1 MiB** and read in chunks of at most 64 KiB with
+   one extra byte of capacity to detect growth. Reject length mismatches
+   and invalid UTF-8. Repeat the path observation including links and
+   absence. Reject observable changes without retry or weaker fallback.
+   Check cancellation between steps, chunks and batches of lines.
+4. Use only supported location keys. A supported file can contain unrelated
+   sensitive material, including credentials. Temporary buffers hold the
+   complete bounded file and are dropped after parsing each file. There is
+   no secure-erasure guarantee. Retain location paths and source evidence,
+   never raw contents, unrelated settings or file-content fingerprints.
+   The existing target path display rules still apply. Diagnostics contain
+   no configuration text.
+
+These checks assume ordinary concurrent edits and a filesystem reporting
+reliable metadata. They cannot prove byte stability, catch every transient
+replacement or interrupt a blocked kernel call. Darwin's
+[open flags](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h)
+and [open implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_vnops.c)
+provide no regular-file-only atomic open here. A substituted link cannot
+redirect the final open. Direct device substitution after the last type
+check could still cause an open side effect before descriptor rejection.
+Do not assume safety against a hostile namespace. Failed checks leave
+[qualification](qualification.md#registry-comparison) incomplete even if
+discovery can display a fallback.
 
 ### Tool queries — opt-in (`--probe`)
 

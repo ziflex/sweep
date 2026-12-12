@@ -1,7 +1,7 @@
 use super::*;
 use crate::plan::QualificationState as Q;
 use crate::{
-    classify::{Locations, classify},
+    classify::{Locations, RegistryContext, classify_registry},
     platform::{Kind, Meta},
     storage::{ChildSpec, NodeId, RootRecord, RootStatus, ScanBuilder, State as NodeState},
 };
@@ -10,6 +10,19 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn synthetic(mut locations: Locations) -> RegistryContext {
+    if locations.home.is_empty() {
+        locations.home = b"/fixture".to_vec();
+    }
+    let traces = vec![crate::targets::Trace::default(); locations.targets.len()];
+    RegistryContext {
+        locations,
+        evidence: Some(crate::targets::Evidence {
+            traces,
+            cancelled: false,
+        }),
+    }
+}
 struct Fixture {
     dirs: BTreeMap<PathBuf, Directory>,
     mounts: Mounts,
@@ -21,6 +34,7 @@ struct Fixture {
     recheck_boundary: bool,
     final_unavailable: bool,
     locations: Option<Locations>,
+    registry: Option<RegistryContext>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -35,6 +49,7 @@ impl Fixture {
             recheck_boundary: false,
             final_unavailable: false,
             locations: None,
+            registry: None,
         };
         let m = |ino, kind| Meta {
             kind,
@@ -85,6 +100,9 @@ impl Fixture {
         f
     }
     fn plan(&self, locs: &Locations) -> Arc<Plan<'static>> {
+        self.plan_context(synthetic(locs.clone()))
+    }
+    fn plan_context(&self, context: RegistryContext) -> Arc<Plan<'static>> {
         let mut b = ScanBuilder::new();
         let p = Path::new("/project");
         let root = b
@@ -123,7 +141,7 @@ impl Fixture {
             }],
             Default::default(),
         ));
-        let c = classify(&scan, locs, 0, &|| false).unwrap();
+        let c = classify_registry(&scan, Arc::new(context), 0, &|| false).unwrap();
         Arc::new(Plan::build_shared(scan, &c, &|| false).unwrap())
     }
     fn file(&mut self) -> &mut Meta {
@@ -136,8 +154,10 @@ impl Fixture {
     }
 }
 impl FileObserver for Fixture {
-    fn live_locations(&self, expected: &Locations, _: &dyn Fn() -> bool) -> Option<Locations> {
-        Some(self.locations.clone().unwrap_or_else(|| expected.clone()))
+    fn live_registry(&self, _: &dyn Fn() -> bool) -> Option<RegistryContext> {
+        self.registry
+            .clone()
+            .or_else(|| Some(synthetic(self.locations.clone().unwrap_or_default())))
     }
     fn mounts(&self) -> Result<Mounts, i32> {
         if self.mount_calls.fetch_add(1, Ordering::Relaxed) > 0
@@ -879,5 +899,135 @@ fn q7a_07_12_mount_and_failed_binding_in_one_sample() {
         Requirement::Policy(Precondition::ObservationComplete),
     ] {
         assert_eq!(check(&u, requirement).state, Q::Unsatisfied);
+    }
+}
+
+fn context(
+    vars: &[(&str, &str)],
+    npm: Result<Option<&str>, crate::targets::ConfigError>,
+) -> RegistryContext {
+    use crate::targets::*;
+    let r = resolve_observed(
+        "/home/fixture".into(),
+        &|k| vars.iter().find(|v| v.0 == k).map(|v| v.1.into()),
+        &|p, _| {
+            if p.ends_with(".npmrc") {
+                npm.map(|v| v.map_or_else(ConfigRead::absent, |s| ConfigRead::present(s.into())))
+            } else {
+                Ok(ConfigRead::absent())
+            }
+        },
+        None,
+        &|| false,
+    );
+    RegistryContext::from(&r)
+}
+
+#[test]
+fn registry_provenance_and_historical_fallback() {
+    use crate::targets::{ConfigError as E, Source as S};
+    let mut f = Fixture::new();
+    let original = context(&[], Ok(None));
+    let mut tool = original.clone();
+    tool.locations
+        .targets
+        .iter_mut()
+        .find(|t| t.0 == "pkg.npm")
+        .unwrap()
+        .2 = S::Tool;
+    let test = |f: &mut Fixture, old, new| {
+        let p = f.plan_context(old);
+        f.registry = Some(new);
+        run(&request(&p), f, &Inventory::default())
+    };
+    let secret = "SYNTHETIC_SENTINEL_7AR1";
+    let other = context(
+        &[],
+        Ok(Some(&format!("//fixture/:_authToken={secret}\ncolor=true"))),
+    );
+    assert!(!format!("{other:?}").contains(secret));
+    let u = test(&mut f, original.clone(), other);
+    assert_eq!(u.registry, RegistryStatus::Equivalent);
+    assert!(!format!("{u:?}").contains(secret));
+    for (old, new) in [
+        (original.clone(), context(&[], Ok(Some("cache=~/.npm")))),
+        (
+            context(&[("NPM_CONFIG_CACHE", "/same")], Ok(None)),
+            context(&[("npm_config_cache", "/same")], Ok(None)),
+        ),
+        (original.clone(), context(&[("GOENV", "off")], Ok(None))),
+        (
+            original.clone(),
+            context(
+                &[("npm_config_userconfig", "/home/fixture/.npmrc")],
+                Ok(None),
+            ),
+        ),
+    ] {
+        let u = test(&mut f, old, new);
+        assert_eq!(u.registry, RegistryStatus::Changed);
+        assert!(u.needs_new_plan);
+        assert_eq!(u.outcome, Outcome::Blocked);
+    }
+    for (old, why) in [
+        (tool, Reason::ToolContext),
+        (
+            context(&[], Err(E::Inaccessible)),
+            Reason::ConfigInaccessible,
+        ),
+        (context(&[], Err(E::Changed)), Reason::ConfigChanged),
+        (context(&[], Err(E::Dangling)), Reason::ConfigBinding),
+        (context(&[], Err(E::InvalidUtf8)), Reason::ConfigRejected),
+        (context(&[], Err(E::TooLarge)), Reason::ConfigRejected),
+        (
+            context(&[], Ok(Some("cache=${HOME}/cache"))),
+            Reason::ConfigRejected,
+        ),
+        (
+            context(&[], Ok(Some("store-dir=relative"))),
+            Reason::ConfigRejected,
+        ),
+        (context(&[], Ok(Some("cache"))), Reason::ConfigRejected),
+    ] {
+        let u = test(&mut f, old, original.clone());
+        assert_eq!(u.registry, RegistryStatus::Incomplete);
+        assert_eq!(u.outcome, Outcome::Insufficient);
+        assert!(u.findings.iter().any(|v| v.reason == why));
+    }
+}
+
+#[test]
+fn registry_gap_keeps_drift_protection_and_mount_evidence() {
+    let mut f = Fixture::new();
+    let p = f.plan_context(context(&[], Ok(None)));
+    f.registry = Some(context(
+        &[
+            ("CODEX_HOME", "/project/target/debug"),
+            ("GOCACHE", "/other"),
+        ],
+        Err(crate::targets::ConfigError::Inaccessible),
+    ));
+    let m = *f.file();
+    f.dirs
+        .get_mut(Path::new("/project/target/debug"))
+        .unwrap()
+        .children
+        .insert(b"auth.json".to_vec(), m);
+    f.mounts.insert("/project/target/mount".into(), [1, 2]);
+    let u = run(&request(&p), &f, &Inventory::default());
+    assert_eq!(u.registry, RegistryStatus::Changed);
+    assert_eq!(u.outcome, Outcome::Blocked);
+    for reason in [
+        Reason::ConfigInaccessible,
+        Reason::PolicyChanged,
+        Reason::ProtectedDescendant,
+        Reason::Boundary,
+        Reason::Added,
+    ] {
+        assert!(
+            u.findings.iter().any(|v| v.reason == reason),
+            "{reason:?} {:?}",
+            u.findings
+        );
     }
 }
