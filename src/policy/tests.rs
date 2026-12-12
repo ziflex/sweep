@@ -29,7 +29,11 @@ use crate::storage::{NodeId, ScanResult, State};
 // Helpers
 
 fn builtin() -> Registry {
-    Registry::builtin().unwrap_or_else(|e| panic!("built-in table: {e}"))
+    // The built-in table is fixed. Give each fixture its own lookup vector
+    // without revalidating the same rule bindings for every assessment.
+    static TEMPLATE: std::sync::LazyLock<Registry> =
+        std::sync::LazyLock::new(|| Registry::builtin().expect("valid built-in table"));
+    TEMPLATE.clone()
 }
 
 fn assessor<'a>(
@@ -1290,7 +1294,7 @@ fn hard_links_symlinks_and_shared_storage_are_reported() {
 
 #[test]
 fn builtin_registry_is_valid_and_binds_existing_rules() {
-    let reg = builtin();
+    let reg = Registry::builtin().expect("valid built-in table");
     assert!(!reg.all().is_empty());
     for p in reg.all() {
         for r in p.rules {
@@ -1299,10 +1303,14 @@ fn builtin_registry_is_valid_and_binds_existing_rules() {
         }
     }
     // Most rules deliberately have no policy.
-    let bound = rules::all()
-        .iter()
-        .filter(|r| reg.policy_for(rule(r.id)).is_some())
-        .count();
+    let copy = builtin();
+    let mut bound = 0;
+    for r in rules::all() {
+        let id = rule(r.id);
+        let binding = reg.policy_for(id).map(|p| p.0);
+        assert_eq!(copy.policy_for(id).map(|p| p.0), binding, "{}", r.id);
+        bound += usize::from(binding.is_some());
+    }
     assert!(bound < rules::all().len() / 2);
     assert!(reg.memory_usage() <= rules::all().len() * 2 + 64);
 }
@@ -2991,6 +2999,8 @@ fn c17_conflict_is_deterministic_across_requested_root_order() {
 
 #[test]
 fn c7_c13_materialized_observations_and_placeholders() {
+    let reg = builtin();
+    let tools = ToolContext::unknown();
     for case in 0..6 {
         let mut home = Fx::new(HOME);
         let mut independent = Fx::new(b"/fw/debug");
@@ -3027,8 +3037,10 @@ fn c7_c13_materialized_observations_and_placeholders() {
                 ("/Users/u/.claude/debug", DUPLICATE, "/fw/debug"),
             ],
         );
-        let outer = assess(&res, "/Users/u/.claude/debug");
-        let inner = assess(&res, "/fw/debug");
+        let c = run(&res);
+        let ax = assessor(&res, &c, &reg, &tools);
+        let outer = ax.assess(node(&res, "/Users/u/.claude/debug"));
+        let inner = ax.assess(node(&res, "/fw/debug"));
         let conflict =
             |a: &Assessment| has(a, |r| matches!(r, Reason::DuplicateObservation { .. }));
         assert_eq!(conflict(&outer), case != 4, "case {case}: {outer:?}");
@@ -3275,38 +3287,46 @@ fn boundary_observed(res: &ScanResult, path: &str) -> bool {
 
 #[test]
 fn b18_no_native_unit_spans_a_filesystem_boundary() {
+    let reg = builtin();
+    let tools = ToolContext::unknown();
     // Negative control: no boundary, native.
     let res = target_with_mount(None, b"");
-    let a = assess(&res, "/Users/u/p/target");
+    let c = run(&res);
+    let ax = assessor(&res, &c, &reg, &tools);
+    let target = node(&res, "/Users/u/p/target");
+    let a = ax.assess(target);
     assert_eq!(a.capability, Capability::Native, "{a:?}");
-    assert!(!boundary_observed(&res, "/Users/u/p/target"));
+    assert!(!ax.assess_stoppable(target, &cancel_never).unwrap().1);
     assert!(!has(&a, |r| matches!(r, Reason::FilesystemBoundary { .. })));
     // The mount flag on the same device (device ids alone would miss it),
     // a device change without the flag, and both, at any depth.
     for m in [(1, true), (9, false), (9, true)] {
         for at in [b"p/target/disk".as_slice(), b"p/target/debug/deep/disk"] {
             let res = target_with_mount(Some(m), at);
-            let a = assess(&res, "/Users/u/p/target");
+            let c = run(&res);
+            let ax = assessor(&res, &c, &reg, &tools);
+            let target = node(&res, "/Users/u/p/target");
+            let a = ax.assess(target);
             check_invariants(&a);
             assert_eq!(a.disposition, Regenerable, "{m:?}: disposition unchanged");
             assert_eq!(a.unit, CleanupUnit::Artifact);
             assert_eq!(a.capability, Capability::Unsupported, "{m:?}: {a:?}");
-            assert!(boundary_observed(&res, "/Users/u/p/target"));
+            assert!(ax.assess_stoppable(target, &cancel_never).unwrap().1);
             assert!(
                 has(&a, |r| *r == Reason::FilesystemBoundary { count: 1 }),
                 "{a:?}"
             );
             // Ancestors see it too; the mount itself is a mount point.
-            let p = assess(&res, "/Users/u/p");
+            let p = ax.assess(node(&res, "/Users/u/p"));
             assert!(has(&p, |r| *r == Reason::FilesystemBoundary { count: 1 }));
             let mut path = b"/Users/u/".to_vec();
             path.extend_from_slice(at);
-            let d = assess(&res, std::str::from_utf8(&path).unwrap());
+            let d = ax.assess(node(&res, std::str::from_utf8(&path).unwrap()));
             check_invariants(&d);
             assert!(has(&d, |r| *r == Reason::MountPoint), "{d:?}");
             assert_ne!(d.capability, Capability::Native);
             // Siblings outside the boundary are unaffected.
-            let app = assess(&res, "/Users/u/p/target/debug/app");
+            let app = ax.assess(node(&res, "/Users/u/p/target/debug/app"));
             assert!(!has(&app, |r| matches!(
                 r,
                 Reason::FilesystemBoundary { .. }

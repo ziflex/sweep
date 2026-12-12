@@ -1,0 +1,444 @@
+A representation Sentinel labels, marker uniqueness and enum round trips protect compact representations.
+classify::index::tests::label_none_is_not_a_rule
+classify::model::tests::markers_have_distinct_names
+classify::model::tests::names_round_trip
+
+A rule-table Check typed anchors, descriptor kinds and rule keys before indexed lookups.
+classify::rules::tests::anchors_exist_in_the_target_registry
+classify::rules::tests::described_entry_kinds_are_audited
+classify::rules::tests::ids_are_unique_and_well_formed
+
+C rule-docs Repeated Markdown searches check published rule IDs and sources. The live rule table stays covered.
+classify::rules::tests::rules_are_documented
+classify::rules::tests::sources_are_inventoried
+
+C vocabulary Search static labels and explanations for forbidden words. Representation and registry tests stay under Miri.
+classify::rules::tests::labels_make_no_policy_claims
+classify::tests::nothing_in_the_vocabulary_makes_a_policy_claim
+policy::tests::no_policy_text_claims_permission
+
+A context Resolve overlapping entry points and outside anchors without transferring evidence between entries.
+classify::tests::a_build_directory_whose_manifest_is_outside_the_scan_is_not_a_project_artifact
+classify::tests::a_covered_requested_root_does_not_weaken_observed_evidence
+classify::tests::a_directly_scanned_registered_location_is_observed
+classify::tests::a_file_root_inside_an_opaque_name_gets_the_naming_context
+classify::tests::a_file_root_is_labelled_like_the_directory_around_it
+classify::tests::a_narrow_scan_inside_an_opaque_store_finds_no_projects
+classify::tests::a_narrow_scan_inside_node_modules_finds_no_projects
+classify::tests::a_recorded_alias_of_a_location_resolves_through_the_scanner_match
+classify::tests::a_scan_rooted_at_a_documented_child_keeps_its_location
+classify::tests::a_scan_rooted_deep_inside_a_location_inherits_its_context
+classify::tests::aliases_with_different_specificity_resolve_to_one_node_and_best_evidence
+classify::tests::an_overridden_tool_home_is_matched_where_it_resolved
+classify::tests::contextual_attribution_never_exceeds_the_rules_own_confidence
+classify::tests::entry_scoped_rules_give_no_context_to_descendants
+classify::tests::locations_resolve_through_independently_scanned_nested_trees
+classify::tests::locations_without_a_scanned_anchor_label_nothing
+classify::tests::mixed_narrow_and_broad_trees_reconcile_and_agree
+classify::tests::narrow_roots_keep_the_context_of_enclosing_registered_locations
+classify::tests::placeholders_never_supersede_independent_trees_whatever_the_roots
+classify::tests::provenance_precedence_does_not_change_conflicts
+classify::tests::redundant_nested_roots_and_their_order_do_not_change_classification
+classify::tests::roots_that_are_not_established_files_or_directories_get_no_context
+classify::tests::several_narrow_roots_are_classified_independently
+classify::tests::similar_paths_outside_a_location_are_not_matched
+classify::tests::unknown_children_of_a_tool_home_get_the_home_as_context
+
+A evidence Match kinds, corroboration and opaque boundaries across sparse labels, links and missing metadata.
+classify::tests::a_directory_named_like_a_marker_is_not_a_marker
+classify::tests::a_marker_in_an_unlisted_directory_proves_nothing
+classify::tests::a_valid_marker_beside_an_invalid_one_is_not_a_conflict
+classify::tests::an_unreadable_build_directory_is_identified_by_its_surroundings
+classify::tests::claude_code_config_dir_memory_and_running_sessions
+classify::tests::claude_code_layout_is_recognized_and_unknown_state_stays_generic
+classify::tests::claude_code_new_layouts_negative_controls
+classify::tests::codex_layouts_confirmed_against_the_source
+classify::tests::codex_layouts_need_the_documented_kind_and_anchor
+classify::tests::codex_only_documented_names_are_labelled
+classify::tests::complementary_labels_from_independent_layers
+classify::tests::conflicting_markers_make_the_artifact_ambiguous
+classify::tests::direct_versus_inherited_provenance
+classify::tests::entry_scope_labels_do_not_leak_to_children
+classify::tests::excluded_evidence_is_not_evidence_but_unscanned_directories_are
+classify::tests::generic_names_are_never_classified_alone
+classify::tests::git_directories_and_worktree_files_are_both_repository_data
+classify::tests::gradle_build_needs_gradle_markers
+classify::tests::incorrectly_typed_corroboration_does_not_raise_confidence
+classify::tests::markers_without_metadata_prove_nothing
+classify::tests::nested_projects_and_monorepos
+classify::tests::node_modules_by_evidence
+classify::tests::project_markers_inside_opaque_stores_do_not_create_projects
+classify::tests::registered_locations_and_layouts
+classify::tests::registered_locations_occupied_by_the_wrong_kind_are_not_labelled
+classify::tests::review_claude_global_config_needs_the_resolved_override
+classify::tests::rust_target_needs_cargo_toml_beside_it
+classify::tests::rust_target_with_cargo_signature_files_is_recognized
+classify::tests::signature_rules_recognize_by_the_tools_own_files
+classify::tests::symbolic_link_markers_and_signatures_are_not_evidence
+classify::tests::symbolic_links_are_not_followed_or_labelled_as_directories
+classify::tests::the_wrong_kind_at_a_registered_location_is_not_that_location
+classify::tests::valid_file_markers_and_directory_signatures_are_recognized
+
+A identity Reject foreign indexes and preserve ownership through cloning, sharing and alternative arena orders.
+classify::tests::child_tags_equal_per_entry_tags
+classify::tests::classification_is_independent_of_insertion_order
+classify::tests::classification_is_independent_of_tree_order
+classify::tests::depth_first_ids_give_the_same_labels
+classify::tests::derived_data_is_bound_to_one_scan_result
+classify::tests::effective_agrees_with_the_summary_walk_on_every_entry
+classify::tests::engine_reads_only_the_result
+classify::tests::every_consumer_agrees_with_effective_on_every_entry
+classify::tests::review_classification_rejects_foreign_point_lookups
+classify::tests::shared_and_cloned_representations_keep_their_binding
+
+A raw-names Compare byte paths precisely across invalid UTF-8 and hostile names.
+classify::tests::case_is_not_folded
+classify::tests::find_node_is_exact
+classify::tests::hostile_names_do_not_confuse_matching
+classify::tests::non_utf8_names_are_matched_by_bytes
+
+A accounting Traverse direct and inherited labels, nested groups and link attribution through filtered summaries.
+classify::tests::a_recognized_root_contributes_its_inherited_entries_to_the_inferred_group
+classify::tests::a_selected_ancestor_includes_its_selected_descendants_once
+classify::tests::an_unselected_ancestor_does_not_hide_a_selected_descendant
+classify::tests::analysis_orders_roots_by_size_then_path_and_is_cancellable
+classify::tests::confidence_contributions_of_inferred_ambiguous_and_nested_roots
+classify::tests::file_only_scans_account_only_for_observed_storage
+classify::tests::filtered_inclusive_figures_keep_hard_links_and_uncertainty
+classify::tests::grouping_orders_largest_first_with_stable_ties
+classify::tests::groups_partition_the_scan_totals
+classify::tests::hard_links_across_groups_follow_scan_attribution
+classify::tests::inclusive_sums_only_outermost_roots_of_a_group
+classify::tests::incomplete_scans_stay_lower_bounds
+classify::tests::nested_artifacts_are_not_counted_twice
+classify::tests::nested_roots_and_independent_trees_under_filters
+classify::tests::partial_and_skipped_subtrees_keep_their_uncertainty
+classify::tests::skipped_entries_are_counted_as_skipped_not_as_empty
+classify::tests::structural_roots_count_only_when_their_kind_is_asked_for
+classify::tests::structural_roots_do_not_hide_artifacts_from_inclusive_figures
+classify::tests::unclassified_discovery_omits_rows_that_are_a_rounding_error
+classify::tests::unclassified_discovery_points_at_the_dominant_directory
+
+native scale The 5000-pair cancellation stress case retains the same assertions as the checkpoint family below.
+classify::tests::cancellation_returns_nothing
+
+B checkpoint Keep 4096 directory and visit checkpoints plus pending stack work using mostly empty directories.
+classify::tests::cancellation_at_first_walk_checkpoint
+
+A sparse Bound sparse index memory, ordering and ownership in a mostly unlabelled arena.
+classify::tests::index_is_sparse_and_sorted
+
+A handles Check plan and scan lifetimes, foreign handles, atomic changes and cancellation at every poll.
+plan::tests::atomic_extension_checks_all_handles_before_adding
+plan::tests::pl19_to_pl21_foreign_inputs_are_rejected_and_bulk_selection_is_atomic
+plan::tests::pl24_cancellation_discards_every_in_progress_plan
+plan::tests::shared_plan_retains_one_arena_and_handles_do_not_retain_it
+
+A planning Compare competing views, sparse enumeration, unit boundaries and per-allocation link sets.
+plan::tests::consolidated_unsupported_reason_does_not_claim_native_observations
+plan::tests::directory_identity_conflicts_produce_one_blocked_row_with_all_views
+plan::tests::pa1_to_pa10_competing_cargo_views_preserve_the_restrictive_assessment
+plan::tests::pl12_competing_observations_and_missing_attachment_paths_are_blocked
+plan::tests::pl14_to_pl16_selection_counts_all_links_once_and_ignores_attribution_owner
+plan::tests::pl17_and_pl18_outside_links_and_conflicting_identity_have_no_precise_bound
+plan::tests::pl1_to_pl4_requires_direct_corroborated_cargo_evidence
+plan::tests::pl22_and_pl23_unsupported_policies_and_outstanding_live_requirements
+plan::tests::pl5_and_pl13_protected_descendants_dominate_even_in_separate_trees
+plan::tests::pl6_incomplete_units_are_blocked_locally
+plan::tests::pl7_and_pl8_even_fully_observed_mounts_block_the_unit
+plan::tests::pl9_to_pl11_matching_requested_roots_never_duplicate_a_candidate
+plan::tests::sparse_enumeration_agrees_with_assessing_every_entry_of_a_single_tree
+
+A attrbuf Borrow binary record slices and reject truncated, malformed or incomplete attributes.
+platform::attrbuf::tests::complete_file_is_accepted
+platform::attrbuf::tests::directory_mount_status_is_optional_but_explicit
+platform::attrbuf::tests::genuine_zero_values_are_accepted
+platform::attrbuf::tests::missing_identities_are_never_defaulted
+platform::attrbuf::tests::missing_optional_attributes_are_unknown_not_fatal
+platform::attrbuf::tests::missing_required_attributes_need_stat
+platform::attrbuf::tests::parses_file_and_directory_entries
+platform::attrbuf::tests::per_entry_error
+platform::attrbuf::tests::rejects_truncated_and_hostile_buffers
+
+A errors Exercise bytewise listing order and errno conversion at the portable provider boundary.
+platform::tests::classify
+platform::tests::errno_text_is_stable_and_clean
+platform::tests::listing_sorts_bytewise
+platform::tests::messages_match_go_wording
+
+A policy-model Check byte formats, bit positions, enum ordering and version representation.
+policy::model::tests::member_name_formats_match_bytes_exactly
+policy::model::tests::names_round_trip_and_order_is_explicit
+policy::model::tests::releases_keep_their_pre_release_identity
+policy::model::tests::sets_are_bitsets_in_declaration_order
+
+A registry Validate rule bindings, reject invalid registries and require compatible evidence on the same item.
+policy::tests::b1_strong_evidence_for_the_established_release_qualifies
+policy::tests::b2_strong_inapplicable_and_weak_applicable_evidence_do_not_combine
+policy::tests::b3_applicable_evidence_for_another_claim_does_not_qualify_removal_scope
+policy::tests::b4_evidence_of_another_tool_family_does_not_qualify
+policy::tests::b5_source_without_release_correspondence_never_qualifies_a_release
+policy::tests::builtin_registry_is_valid_and_binds_existing_rules
+policy::tests::every_collection_policy_states_its_member_qualification
+policy::tests::membership_needs_its_format_evidence_qualified_for_the_release
+policy::tests::registry_judges_strength_and_applicability_on_the_same_item
+policy::tests::registry_rejects_tables_that_would_weaken_an_invariant
+
+A assessor Check borrowed scan identity, foreign-input rejection and early cancellation.
+policy::tests::a5_a6_the_assessor_is_bound_to_exactly_one_scan_result
+policy::tests::assessor_rejects_foreign_indexes_and_honours_cancellation
+policy::tests::p16_evaluation_performs_no_io_and_no_mutation
+
+A relationships Follow aliases, cycles, competing observations and boundary counts across attached trees.
+policy::tests::a11_entries_of_a_nested_tree_see_the_enclosing_unit
+policy::tests::a11_protected_content_in_a_nested_root_dominates_its_logical_ancestors
+policy::tests::a12_a_location_observed_twice_with_content_is_unresolved
+policy::tests::a12_duplicate_and_covered_roots_are_counted_once
+policy::tests::b10_a_nested_tree_related_only_through_its_alias_dominates_its_ancestors
+policy::tests::b11_aliases_on_the_enclosing_side_and_on_both_sides
+policy::tests::b12_several_relationships_count_each_tree_once
+policy::tests::b13_transitive_and_conflicting_relationships
+policy::tests::b14_cyclic_relationships_terminate_and_are_reported
+policy::tests::b17_a_nested_tree_attached_across_a_boundary_is_one
+policy::tests::b19_boundaries_are_counted_once_and_compactly
+policy::tests::c15_c18_nested_conflict_stays_local_and_preserves_protection
+policy::tests::c17_conflict_is_deterministic_across_requested_root_order
+policy::tests::c8_empty_directory_competing_with_independent_tree_is_a_conflict
+policy::tests::review_competing_roots_share_protected_evidence
+policy::tests::review_conflict_reaches_tree_attached_inside_either_view
+policy::tests::review_incomplete_attached_tree_limits_enclosing_unit
+
+B repeated-assessment Check mounts and placeholders through every original path while reusing one assessor per scan.
+policy::tests::b18_no_native_unit_spans_a_filesystem_boundary
+policy::tests::c7_c13_materialized_observations_and_placeholders
+
+A reference Compare the sparse fold against a naive reference and transformations of roots and protection.
+policy::tests::assessments_agree_with_a_naive_reference_across_trees
+policy::tests::metamorphic_adding_protected_content_never_lowers_an_ancestor
+policy::tests::metamorphic_alias_order_and_equivalent_spellings_change_nothing
+policy::tests::metamorphic_unrelated_trees_and_root_order_change_nothing
+policy::tests::protected_content_always_dominates_every_ancestor
+
+A units Check indexed policy resolution, member evidence, conservative folds and scope of resulting units.
+policy::tests::a10_sqlite_database_and_companions_are_one_unit
+policy::tests::a13_coverage_is_hardened
+policy::tests::a1_a2_disposition_and_capability_are_separate
+policy::tests::a3_tool_lifecycle_effects_beyond_the_unit_are_never_native
+policy::tests::a9_linked_worktrees_are_the_members_not_their_buckets
+policy::tests::b6_a_qualified_member_is_individually_removable
+policy::tests::b7_an_arbitrary_regular_file_in_a_collection_is_not_a_member
+policy::tests::b8_misleading_names_and_kinds_are_not_members
+policy::tests::b9_known_members_stay_assessable_but_the_collection_takes_in_nothing_unknown
+policy::tests::c6_collection_does_not_absorb_a_conflicting_member_label
+policy::tests::hard_links_symlinks_and_shared_storage_are_reported
+policy::tests::p10_incomplete_observation_cannot_establish_absence_of_protected_content
+policy::tests::p11_protected_descendant_inside_a_regenerable_directory
+policy::tests::p12_conditional_worktree_policy
+policy::tests::p13_lifecycle_is_evidence_never_an_operation
+policy::tests::p14_resolution_is_deterministic
+policy::tests::p15_unknown_policy_fallback
+policy::tests::p1_recognized_artifact_without_policy_is_unknown
+policy::tests::p2_qualified_regenerable_artifact
+policy::tests::p3_protected_credentials_and_configuration
+policy::tests::p4_ambiguous_classification_is_never_affirmative
+policy::tests::p5_conflicting_policies_resolve_conservatively
+policy::tests::p6_inherited_classification_is_never_regenerable
+policy::tests::p7_contextual_labels_never_qualify_the_enclosing_artifact
+policy::tests::p8_unknown_tool_version_requires_establishing_it
+policy::tests::p9_unverified_layouts_stay_conditional_or_restrictive
+policy::tests::policies_follow_the_kind_of_what_they_describe
+
+C debug-text A4 scans derived Debug strings. The unrelated-trees metamorphic test assesses the same rich scan with the same release.
+policy::tests::a4_assessments_carry_no_tool_operation
+
+C policy-docs Markdown row and evidence searches audit publication. Registry construction and binding still run.
+policy::tests::policies_are_documented
+policy::tests::policy_sources_are_inventoried
+
+A live-binding Keep weak plan references, candidate identity and cancellation scoped to a request.
+qualify::tests::q01_to_03_28_32_34_35_bindings_and_expiry
+qualify::tests::q7a_14_15_25_candidates_and_cancellation_keep_their_own_evidence
+
+A live-replay Recheck injected namespace, mount, policy and process evidence without masking contradictions.
+qualify::tests::mount_evidence_and_policy_drift_only_contradict_their_own_checks
+qualify::tests::mount_table_changes_preserve_restrictive_evidence
+qualify::tests::q04_to_20_changes_coverage_and_context
+qualify::tests::q16_new_protected_registered_content_is_reported
+qualify::tests::q21_to_27_writer_and_coverage_are_independent
+qualify::tests::q7a_01_02_mount_before_early_failure
+qualify::tests::q7a_03_to_07_applicable_mount_samples
+qualify::tests::q7a_07_10_12_partial_listing_and_recheck_keep_contradictions
+qualify::tests::q7a_07_12_mount_and_failed_binding_in_one_sample
+qualify::tests::q7a_08_09_added_and_replaced_in_either_order
+qualify::tests::q7a_10_metadata_gap_and_changed_links_are_independent
+qualify::tests::q7a_11_sibling_failure_keeps_protected_evidence
+
+A saturation Exercise bounded diagnostic aggregation and resource-kind retention across repeated observations.
+qualify::tests::q7a_13_summary_is_bounded_and_order_independent
+qualify::tests::q7a_13_usage_limit_preserves_each_material_kind
+
+A formatting Exercise byte escaping, numeric parsing, time arithmetic and buffer boundaries.
+report::units::tests::count_format
+report::units::tests::durations_match_go
+report::units::tests::quoting_matches_go
+report::units::tests::rfc3339
+report::units::tests::size_format
+report::units::tests::size_parse
+
+A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.
+scanner::exclude::tests::bad_patterns
+scanner::exclude::tests::go_filepath_match_cases
+scanner::exclude::tests::invalid_utf8_names
+scanner::exclude::tests::name_vs_full_path
+
+A locate Follow raw paths, aliases, placeholders and chained attachments across overlapping roots.
+storage::locate::tests::aliases_on_both_sides_give_every_relationship_once
+storage::locate::tests::an_alias_inside_its_own_tree_is_not_a_relationship
+storage::locate::tests::attachments_cross_unrecorded_directories_and_chain
+storage::locate::tests::duplicate_covered_and_alias_roots_are_not_trees
+storage::locate::tests::failed_descent_continues_with_the_next_entry_point
+storage::locate::tests::finds_exact_paths_in_the_longest_tree
+storage::locate::tests::nested_trees_attach_to_their_placeholder_whatever_the_order
+storage::locate::tests::requested_roots_are_entry_points_at_their_resolved_path
+
+A arena Exercise compact records, contiguous children, name offsets, allocation keys and partial state.
+storage::tests::attribution_skips_and_paths
+storage::tests::child_lookup_is_exact_bytewise
+storage::tests::filesystem_boundaries_need_examined_entries_and_cost_nothing_when_absent
+storage::tests::incompleteness_and_issue_counters
+storage::tests::inode_reuse_with_different_birth_time_is_not_merged
+storage::tests::link_groups_record_every_path_of_a_possibly_shared_identity
+storage::tests::non_utf8_names_and_child_lookup
+storage::tests::not_scanned_directories_are_incomplete
+storage::tests::record_is_compact
+
+A listing Sort and filter borrowed arena rows while preserving identity and totals.
+tui::listing::tests::empty_directory
+tui::listing::tests::filters_hide_without_changing_totals
+tui::listing::tests::measures_change_order_and_totals
+tui::listing::tests::sorts_by_every_key_with_name_ties
+
+A reconcile Bind rescan entries to the right parent and allocation despite aliases and missing evidence.
+tui::reconcile::tests::containment_respects_component_boundaries
+tui::reconcile::tests::covered_and_duplicate_roots_are_entry_points
+tui::reconcile::tests::listings_outrank_root_records
+tui::reconcile::tests::missing_identity_is_never_assumed
+tui::reconcile::tests::missing_outside_and_unexamined_paths
+tui::reconcile::tests::modified_in_place_is_kept
+tui::reconcile::tests::non_utf8_roots_are_matched_by_bytes
+tui::reconcile::tests::partial_resolution_and_narrower_scopes
+tui::reconcile::tests::replacements_are_dropped
+tui::reconcile::tests::requests_map_aliased_roots
+tui::reconcile::tests::same_inode_under_a_different_parent_is_another_entry
+tui::reconcile::tests::unavailable_requested_roots_explain_their_entries
+tui::reconcile::tests::unchanged_entries_are_kept
+
+A review Retain plan identity through filtered views, cancelled queries and conflicting observations.
+tui::review::tests::cancelled_review_queries_publish_nothing_and_foreign_scan_is_rejected
+tui::review::tests::competing_views_keep_their_measurements_in_review_and_cannot_be_selected
+tui::review::tests::list_filters_are_presentation_only_and_follow_cli_order
+tui::review::tests::review_diagnostics_and_cli_summary_use_the_same_candidate_observation_counts
+tui::review::tests::unknown_bound_and_measured_zero_remain_distinct
+
+A text Exercise state cycles, byte escaping, Unicode fitting, wrapping and display arithmetic.
+tui::state::tests::cycles
+tui::state::tests::folded_substring
+tui::text::tests::ages
+tui::text::tests::bars_and_percentages
+tui::text::tests::fitting_respects_wide_characters
+tui::text::tests::home_is_abbreviated_at_boundaries
+tui::text::tests::hostile_names_are_escaped
+tui::views::details::tests::wrap_respects_width_and_never_splits_wide_characters
+
+A query-index Traverse path stacks and account for shared and uncertain links in the query layer.
+tui::query::tests::cancelled_queries_return_nothing
+tui::query::tests::inconsistent_link_counts_are_uncertain
+tui::query::tests::largest_files_lists_every_link_and_skips_excluded
+tui::query::tests::link_count_changing_during_the_scan_is_uncertain_but_still_observed
+tui::query::tests::link_removed_during_the_scan_is_uncertain
+tui::query::tests::links_outside_the_scan_are_inferred_not_observed
+tui::query::tests::logical_and_allocated_are_independent_of_sharing
+tui::query::tests::missing_birth_time_makes_sharing_uncertain
+tui::query::tests::search_by_name_path_type_and_size
+tui::query::tests::selection_counts_shared_allocation_once
+tui::query::tests::sharing_with_both_links_observed_at_two
+tui::query::tests::unavailable_metadata_and_inode_reuse
+
+A query-worker Transfer queries across threads and exercise panic recovery, supersession and shutdown.
+tui::query::tests::failing_query_becomes_a_failed_answer_and_the_worker_survives
+tui::query::tests::shutdown_ends_the_worker_thread
+tui::query::tests::worker_answers_latest_query
+
+A restoration Exercise claims, in-flight operations, deadlines and repeated restoration using pipes.
+tui::terminal::tests::a_claim_waits_for_the_operation_in_flight_and_refuses_later_ones
+tui::terminal::tests::a_second_caller_waits_for_the_claimant_or_times_out
+tui::terminal::tests::a_stuck_operation_fails_restoration_after_the_deadline
+tui::terminal::tests::emergency_restore_without_a_session_closes_the_slot
+tui::terminal::tests::the_owner_does_not_wait_for_its_own_operation
+
+A target-input Exercise valid and malformed configuration parsing and scoped parallel callbacks with fake probes.
+targets::tests::config_files
+targets::tests::malformed_configuration_falls_back
+targets::tests::probes_run_in_parallel
+
+native cli Presentation wording, column defaults and CLI dispatch use native CLI tests. Escaping is covered in text.
+cli::progress::tests::line_is_sanitized_truncated_and_abbreviated
+cli::progress::tests::width_from_columns
+cli::tests::report_only_options_select_the_report
+
+native calendar The local date conversion requires localtime_r, unavailable in isolation. Retain native and ASan runs.
+platform::localtime::tests::formats_a_date
+
+native files Requires real descriptors, file replacement, FIFOs, sockets or symlink fixtures.
+targets::file::tests::concurrent_replacement_is_detected
+targets::file::tests::fifo_without_writer_does_not_block
+targets::file::tests::growing_while_read_is_rejected
+targets::file::tests::invalid_utf8_is_ignored_as_a_whole
+targets::file::tests::over_the_limit_is_rejected_not_truncated
+targets::file::tests::small_empty_and_exact_limit
+targets::file::tests::sockets_devices_and_directories_are_rejected
+targets::file::tests::symlink_to_regular_file_is_followed
+
+native processes Requires native child processes, process groups, signals or descriptor accounting.
+targets::probe::tests::cancellation_is_prompt
+targets::probe::tests::descendant_escaping_the_group_cannot_pin_the_probe
+targets::probe::tests::descendant_holding_stdout_does_not_pin_the_probe
+targets::probe::tests::output_limit_rejects_instead_of_truncating
+targets::probe::tests::repeated_failing_probes_leak_no_descriptors_or_children
+targets::probe::tests::success_and_failure
+targets::probe::tests::timeout_kills_and_reaps
+targets::tests::exec_probe_hardening
+
+native precedence Target defaults, registry contents and override outcomes are ordinary configuration assertions. Parsing and parallel callbacks run separately.
+targets::tests::caution_notes
+targets::tests::defaults
+targets::tests::env_beats_config_and_goenv_variable_is_honoured
+targets::tests::env_overrides
+targets::tests::fixed_brew_cache_skips_only_shadowed_sources
+targets::tests::garbage_probe_output_is_ignored
+targets::tests::go_clean_semantics
+targets::tests::no_probe_runs_without_a_probe_function
+targets::tests::npmrc_env_expansion_is_not_reproduced
+targets::tests::probe_skipped_when_config_file_answers
+targets::tests::probe_skipped_when_env_set
+targets::tests::registry_invariants
+targets::tests::tool_probes
+targets::tests::whitespace_only_env_counts_as_unset
+
+native app The real Engine fixture reads the realtime clock. Keep state transitions in native tests and ASan.
+tui::app::tests::an_analysis_of_another_result_is_never_installed
+tui::app::tests::details_are_a_modal_on_narrow_terminals_and_a_panel_on_wide_ones
+tui::app::tests::filter_form_captures_text_and_never_changes_totals
+tui::app::tests::first_result_opens_the_single_directory
+tui::app::tests::help_and_confirm_modals_swallow_commands
+tui::app::tests::hide_dotfiles_and_measure_cycle
+tui::app::tests::stale_answers_and_events_are_ignored
+tui::tests::closed_input_ends_the_loop_and_shutdown_cancels
+tui::tests::rendering_failure_ends_the_loop
+
+native input Failure messaging and search form syntax are ordinary UI assertions. Numeric parsing remains covered.
+tui::app::tests::failure_without_a_result_is_a_failed_phase
+tui::app::tests::size_tokens_in_search_input
+
+native write-error The failed restoration write opens a real read-only device. Keep native and ASan coverage.
+tui::terminal::tests::a_failed_write_is_reported_once
