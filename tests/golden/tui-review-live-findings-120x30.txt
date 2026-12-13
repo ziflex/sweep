@@ -4,6 +4,7 @@ READ-ONLY REVIEW SUMMARY — no filesystem mutation occurred
 Completed live observations · [interval]
 Processes: 0 listed, 0 identified, 0 denied calls, 0 lost, 0 incomplete · unavailable true
 /r/a/target · Blocked · 0 entries examined
+  Root context changed · 1 relevant · 0 separate · 0 absent · 0 attachments
 Snapshot estimate · new scan and plan required
   application-stopped · indeterminate · process inventory · application stop cannot be established
   no-protected-descendants · indeterminate · policy replay · project or registry context incomplete
@@ -13,18 +14,17 @@ Snapshot estimate · new scan and plan required
   no-filesystem-boundary · unsatisfied · mounts · filesystem boundary detected
   namespace · object replaced · /r
   registered locations · project or registry context incomplete · /r/a/target
+  root context · root or alias binding changed · /r
   policy replay · project or registry context incomplete · /r/a/target
   initial mount table · filesystem boundary detected · /r/a/target/cache · 1 more omitted
   final mount table · filesystem boundary detected · /r/a/target/cache · 1 more omitted
   mount coverage · mount coverage incomplete · /r/a/target
 /r/b/target · Insufficient · 0 entries examined
+  Root context incomplete · 1 relevant · 0 separate · 0 absent · 0 attachments
   application-stopped · indeterminate · process inventory · application stop cannot be established
   no-protected-descendants · indeterminate · policy replay · project or registry context incomplete
   live-identity-revalidated · indeterminate · namespace · read failed (errno 13)
   complete-observation · indeterminate · namespace · read failed (errno 13)
   no-active-writer · indeterminate · process inventory · process coverage incomplete
-  no-filesystem-boundary · indeterminate · mounts · mount coverage incomplete
-  namespace · read failed (errno 13) · /r
-  registered locations · project or registry context incomplete · /r/b/target
 2 selected · visibility unavailable · release: up to 9.2 KB
  L inspect live selection · x cancel · ↑↓ scroll · Esc back

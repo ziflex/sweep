@@ -1,7 +1,9 @@
 //! Interval-scoped observations about an exact planner selection.
 #![forbid(unsafe_code)]
 
+mod context;
 mod evidence;
+pub use context::{RootBinding, RootContext, RootContextStatus};
 mod filesystem;
 mod registry;
 pub use registry::RegistryStatus;
@@ -127,6 +129,11 @@ pub enum Reason {
     DirectoryChanged,
     Unreadable(i32),
     UnobservedContext,
+    RootUnresolved,
+    RootChanged,
+    AttachmentIncomplete,
+    CompetingObservation,
+    UnsupportedTopology,
     ConfigInaccessible,
     ConfigRejected,
     ConfigBinding,
@@ -166,6 +173,11 @@ impl std::fmt::Display for Reason {
             Self::DirectoryChanged => "directory changed during inspection",
             Self::Unreadable(errno) => return write!(f, "read failed (errno {errno})"),
             Self::UnobservedContext => "project or registry context incomplete",
+            Self::RootUnresolved => "root binding unresolved",
+            Self::RootChanged => "root or alias binding changed",
+            Self::AttachmentIncomplete => "attachment evidence incomplete",
+            Self::CompetingObservation => "competing materialized observation",
+            Self::UnsupportedTopology => "root relationship unsupported",
             Self::ConfigInaccessible => "applicable configuration inaccessible",
             Self::ConfigRejected => "configuration or location setting unsupported",
             Self::ConfigBinding => "configuration binding unresolved",
@@ -209,6 +221,7 @@ pub struct Unit {
     pub entries: usize,
     pub examined: bool,
     pub registry: RegistryStatus,
+    pub root_context: RootContext,
     pub needs_new_plan: bool,
     pub access_time_differences: usize,
     pub uses: Vec<ResourceUse>,
@@ -246,6 +259,7 @@ pub struct Report {
     pub(crate) elapsed: Duration,
     pub(crate) filesystem_time: Duration,
     pub(crate) policy_time: Duration,
+    pub(crate) topology_time: Duration,
     pub(crate) process_time: Duration,
     pub(crate) coverage: Coverage,
     pub(crate) units: Vec<Unit>,
@@ -265,6 +279,10 @@ impl Report {
     }
     pub fn filesystem_time(&self) -> Duration {
         self.filesystem_time
+    }
+    /// Once per request, separate from per-candidate scope construction.
+    pub fn topology_time(&self) -> Duration {
+        self.topology_time
     }
     pub fn policy_time(&self) -> Duration {
         self.policy_time
@@ -298,6 +316,7 @@ impl Request {
             elapsed: Duration::ZERO,
             filesystem_time: Duration::ZERO,
             policy_time: Duration::ZERO,
+            topology_time: Duration::ZERO,
             process_time: Duration::ZERO,
             coverage: Coverage::default(),
             units: Vec::new(),
@@ -326,6 +345,7 @@ impl Request {
                 entries: 0,
                 examined: false,
                 registry: RegistryStatus::Unobserved,
+                root_context: RootContext::default(),
                 needs_new_plan: false,
                 access_time_differences: 0,
                 uses: Vec::new(),
@@ -334,7 +354,17 @@ impl Request {
         }
         report
     }
-    fn index_unit(&self, unit: &Unit, owner: usize, index: &mut Index, stop: &dyn Fn() -> bool) {
+    fn index_unit(
+        &self,
+        unit: &Unit,
+        owner: usize,
+        index: &mut Index,
+        directories: &mut std::collections::BTreeMap<
+            crate::platform::FileId,
+            crate::storage::NodeId,
+        >,
+        stop: &dyn Fn() -> bool,
+    ) {
         // An open vnode can survive the disappearance of its reviewed name.
         let Some(plan) = self.plan.upgrade() else {
             return;
@@ -352,6 +382,9 @@ impl Request {
                 return;
             }
             let node = plan.scan().node(id);
+            if node.is_dir() {
+                directories.insert(node.file_id(), id);
+            }
             if let Some(key) = node.object_id() {
                 let owners = index.entry(key).or_default();
                 if owners.last() != Some(&owner) {
@@ -383,14 +416,20 @@ impl Request {
         let mut report = self.initial_report(start, Outcome::Insufficient, Reason::NotExamined);
         let mut index = Index::new();
         let stopped = || stop() || self.plan.strong_count() == 0;
+        let topology_start = Instant::now();
+        let topology = self
+            .plan
+            .upgrade()
+            .and_then(|plan| context::Topology::new(plan.scan(), &stopped));
+        report.topology_time = topology_start.elapsed();
         let mount_start = now.elapsed();
         let mounts = (!stopped()).then(|| files.mounts()).and_then(Result::ok);
         report.filesystem_time += now.elapsed().saturating_sub(mount_start);
         let mut observations = Vec::with_capacity(report.units.len());
         for (i, unit) in report.units.iter_mut().enumerate() {
-            if stopped() {
+            let Some(topology) = topology.as_ref().filter(|_| !stopped()) else {
                 break;
-            }
+            };
             progress(Progress::Filesystem {
                 unit: i + 1,
                 total: self.candidates.len(),
@@ -399,9 +438,10 @@ impl Request {
             let time = Instant::now();
             let mut evidence = evidence::Evidence::default();
             evidence.sample(&unit.path, mounts.as_ref(), Origin::InitialMounts);
-            self.index_unit(unit, i, &mut index, &stopped);
+            let mut dirs = std::collections::BTreeMap::new();
+            self.index_unit(unit, i, &mut index, &mut dirs, &stopped);
             let policy = filesystem::inspect(
-                &self.plan,
+                (&self.plan, topology, dirs),
                 unit,
                 files,
                 mounts.as_ref(),

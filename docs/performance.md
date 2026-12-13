@@ -967,3 +967,82 @@ A fixture changes npm between units one and two. The first retains the
 match and the remaining five report drift. Reusing one answer for all six
 would lose that observation interval. Reconstruct per candidate and share
 only the immutable reviewed context. See the [native controls](research/cleanup-qualification.md#task-7ar1-registry-reconstruction).
+
+## Multi-root qualification
+
+Task 7a.R2, macOS arm64, Rust 1.100.1, unoptimized test builds. Run
+`cargo test --locked --test registry -- --nocapture` for the synthetic
+home matrix. These are medians of seven inspections using the bulk scan
+as the reference. The fixture also runs with fstatat and reversed requests.
+No process inventory is included. Times are microseconds per request.
+
+| Case | Requests / trees | Units | Original entries | Relevant requests / attachments per unit | Projected entries per unit | Listings | Context | Native | Finish | Replay | Total | Peak bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| One | 1 / 1 | 1 | 6 | 1 / 0 | 6 | 3 | 14 | 779 | 5 | 340 | 1,301 | 44,551 |
+| Disjoint | 2 / 2 | 1 | 7 | 1 / 0 | 6 | 3 | 19 | 1,108 | 4 | 313 | 1,535 | 44,551 |
+| Many trees | 65 / 65 | 1 | 70 | 1 / 0 | 6 | 3 | 570 | 6,447 | 11 | 347 | 7,601 | 54,214 |
+| Repeated and covered | 65 / 1 | 1 | 6 | 65 / 0 | 6 | 3 | 98 | 722 | 12 | 410 | 1,315 | 66,792 |
+| Six projects | 6 / 6 | 6 | 36 | 1 / 0 | 6 | 18 | 165 | 8,074 | 33 | 1,909 | 10,593 | 49,873 |
+| Separate 4,096-file tree | 2 / 2 | 1 | 4,103 | 1 / 0 | 6 | 3 | 17 | 1,069 | 3 | 305 | 1,475 | 44,551 |
+| Home and nested requests | 4 / 1 | 1 | 4,200 | 4 / 0 | 79 | 5 | 22 | 1,508 | 16 | 462 | 2,162 | 52,363 |
+| Exact attachment | 2 / 2 | 1 | 4,201 | 2 / 1 | 80 | 5 | 27 | 1,354 | 25 | 435 | 2,113 | 54,745 |
+| Excluded ancestry, incomplete | 2 / 2 | 1 | 4,170 | 2 / 1 | 74 | 4 | 26 | 1,064 | 23 | 425 | 1,851 | 53,858 |
+
+Context combines the request attachment index with per-unit scope
+construction. Native sums timed calls to the Darwin file observer,
+including registry reconstruction, mount samples, binding probes and
+directory rechecks. Finish covers root remapping, arena finalization and
+attachment verification. Replay is the rest of the policy interval,
+including classifier and assessor construction and comparison. Total
+also includes selection indexing, comparing and adding entries while
+walking, and publishing the results. Component medians need not add up.
+
+Peak is the maximum rise in outstanding Rust allocation requests during
+`Request::inspect` in a separate instrumented run of the same seven
+trials. A disposable external test harness wrapped the system allocator,
+added successful layout sizes, subtracted released sizes, and reset the
+high-water mark to the current count immediately before inspection.
+This process-wide measurement excludes the existing scan and plan from
+the starting delta. It includes result construction, allocator requests
+from the test harness and any concurrent Rust allocations. Stack space,
+allocator overhead, native buffers and kernel memory are outside it.
+The root summary is 80 inline bytes per unit on this build. The entire
+report left a measured net 1,370 bytes for one matched unit, 1,628 for
+the gap case and 4,636 for six units. No topology, probe list or projected
+arena survives. The isolated census stayed at four descriptors before
+and after each request. The descriptor walk holds a parent and one child
+at a time. Cancelling during attachment indexing at poll 24 returned in
+66 µs (bulk) and 75 µs (fstatat) with zero native observer calls. This
+does not bound a blocked system call.
+
+### Comparisons and scaling
+
+For the earlier six-project, single-request fixture, the 11-sample
+median total at `0739803` and on R2 was 1,828 → 1,264, 3,562 → 3,887
+and 6,303 → 7,602 µs for one, three and six selections with absent
+configuration. With both files present the corresponding pairs were
+1,184 → 1,540, 3,433 → 4,059 and 6,896 → 8,269 µs. The last case
+regressed about 20%. The separately timed registry calls also rose from
+1,859 to 2,213 µs in that case. These were separate runs under variable
+host load, including interpreter work during R2. They cannot isolate a
+causal cost for the new checks. The historical results above still apply
+to their original revisions.
+
+The canonical attachment search considers each tree against request
+records and covering entry points. With many distinct roots this can be
+quadratic in the root count, in addition to path descent. It runs once
+for the reviewed forest per request. Each candidate still checks root
+relevance, builds entry points and replays the smaller forest. Checking
+each spelling against possible claims can also be quadratic. Two live
+samples cost path walks per distinct separate or alternate spelling.
+No fresh binding or registry answer is reused across units. The projection
+cost follows selected entries and immediate children of listed ancestors.
+A wide ancestor can still be expensive. The separate large tree had the
+same number of listings and projected entries as the empty separate
+tree. Increasing the number of trees increased binding work.
+
+In a separate all-target run with native inventory, six quiet units took
+2,679 ms (2,654 ms inventory), six active associations took 1,559 ms
+(1,492 ms inventory), and a cancelled request returned after 26 ms.
+These individual observations had different process populations and
+incomplete coverage. See the [fixture scope](research/multi-root-qualification.md).

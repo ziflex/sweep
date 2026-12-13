@@ -2,6 +2,8 @@
 use super::{Mounts, Reason, Source, Unit};
 use crate::plan::{QualificationState as Q, Requirement};
 use crate::policy::Precondition as P;
+use crate::storage::NodeId;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -10,6 +12,7 @@ pub enum Origin {
     Listing,
     Recheck,
     Registry,
+    RootContext,
     Replay,
     InitialMounts,
     FinalMounts,
@@ -23,6 +26,7 @@ impl Origin {
         match self {
             Self::Listing => "namespace",
             Self::Recheck => "directory recheck",
+            Self::RootContext => "root context",
             Self::Registry => "registered locations",
             Self::Replay => "policy replay",
             Self::InitialMounts => "initial mount table",
@@ -36,7 +40,7 @@ impl Origin {
     pub fn source(self) -> Source {
         match self {
             Self::Listing | Self::Recheck => Source::Namespace,
-            Self::Registry | Self::Replay => Source::PolicyContext,
+            Self::Registry | Self::RootContext | Self::Replay => Source::PolicyContext,
             _ => Source::MountStatus,
         }
     }
@@ -80,13 +84,17 @@ impl Finding {
         self.contradicts(Requirement::Policy(P::ObservationComplete))
             || matches!(
                 self.reason,
-                Reason::PolicyChanged | Reason::ProtectedDescendant | Reason::Boundary
+                Reason::PolicyChanged
+                    | Reason::ProtectedDescendant
+                    | Reason::Boundary
+                    | Reason::RootChanged
+                    | Reason::CompetingObservation
             )
     }
 }
 
 #[derive(Default)]
-pub(super) struct Evidence(Vec<Finding>);
+pub(super) struct Evidence(Vec<Finding>, BTreeMap<(PathBuf, NodeId), [bool; 2]>);
 impl Evidence {
     pub(super) fn record(&mut self, origin: Origin, reason: Reason, path: &Path) {
         // Errno values are details, not additional buckets. Keep the same
@@ -114,6 +122,27 @@ impl Evidence {
         self.0.iter().any(|f| f.origin.source() == source)
     }
 
+    pub(super) fn root_status(&self) -> super::RootContextStatus {
+        use super::RootContextStatus as Status;
+        let mut status = Status::Equivalent;
+        for finding in &self.0 {
+            if finding.origin == Origin::RootContext {
+                if matches!(
+                    finding.reason,
+                    Reason::RootChanged | Reason::CompetingObservation
+                ) {
+                    return Status::Changed;
+                }
+                status = Status::Incomplete;
+            }
+        }
+        status
+    }
+
+    pub(super) fn alias(&mut self, path: PathBuf, node: NodeId, round: usize) {
+        self.1.entry((path, node)).or_default()[round] = true;
+    }
+
     pub(super) fn sample(&mut self, root: &Path, table: Option<&Mounts>, phase: Origin) {
         let Some(table) = table.filter(|t| !t.is_empty()) else {
             self.record(phase, Reason::MountCoverage, root);
@@ -130,7 +159,29 @@ impl Evidence {
         before: Option<&Mounts>,
         after: Option<&Mounts>,
     ) {
+        for ((alias, _), applicable) in std::mem::take(&mut self.1) {
+            if applicable[0] {
+                self.sample(&alias, before, Origin::InitialMounts);
+            }
+            if applicable[1] {
+                self.sample(&alias, after, Origin::FinalMounts);
+            }
+            if applicable == [true, true] {
+                self.compare_enclosing_mounts(&alias, before, after);
+            } else {
+                self.record(Origin::MountComparison, Reason::MountCoverage, &alias);
+            }
+        }
         self.sample(root, after, Origin::FinalMounts);
+        self.compare_enclosing_mounts(root, before, after);
+    }
+
+    fn compare_enclosing_mounts(
+        &mut self,
+        root: &Path,
+        before: Option<&Mounts>,
+        after: Option<&Mounts>,
+    ) {
         if let (Some(a), Some(b)) = (before, after)
             && !a.is_empty()
             && !b.is_empty()

@@ -26,7 +26,71 @@ Directory traversal uses device and inode. Namespace comparison of children uses
 
 Enumerate the complete selected subtree, bracket each enumeration with directory metadata and walk the directories again to check their bindings and change times. A directory listing has room for the reviewed names and one additional name. Growth beyond that bound also establishes a change. Added, missing, replaced, renamed or inaccessible entries never enter the original selection. Symlinks and special nodes receive no-follow metadata inspection only. A matching special node defers policy correspondence. There is no retry to manufacture a stable pass. A file can change after its observation, and changes can occur between a name lookup and the next call.
 
-The live projection also includes the observed ancestor chain, project and immediate sibling entries. Sibling directories outside the selected subtree stay unexamined. This intentionally detects changes to surrounding markers and can request a rescan for an unrelated changed sibling. Run the existing classifier and policy assessor over this projection. Compare rule, confidence, provenance, directness and unit assessment against the reviewed observation. A live protected assessment blocks. Affirmative protected-content absence requires complete membership, equivalent rules and assessment, a single original requested root, and independently reproduced registered locations. Multiple roots can carry competing attachment evidence.
+### Root context equivalence
+
+Qualification is per selected observation. A request can span several
+trees. The original plan, selection, membership and release estimate stay
+fixed. For each candidate Sweep uses the following evidence.
+
+1. Start with the whole selected directory. Include its project, observed
+   ancestors and the immediate entries of each such directory. These
+   entries supply typed markers, signatures and sibling evidence. A changed
+   sibling can still require a rescan. Listing an ancestor does not establish
+   the contents of its other directories.
+2. Use the scan's entry points and logical attachments, including aliases.
+   Follow incoming anchors and representation parents to their observed
+   ancestors. Check both ends of outgoing relationships for competition.
+   An exact incoming attachment requires the observed immediate parent
+   and its excluded child, strongly identical to the separately observed
+   directory. Verify both views, the original exclusion rule, boundary
+   evidence and the same relationship in the fresh projection. Preserve
+   the placeholder and materialization as distinct nodes.
+3. Keep mapped request records, including covered and duplicate records.
+   One listing can bind several requests at the same spelling. Independently
+   check other resolved spellings before and after traversal. Require strong
+   endpoint identity and kind, stable strong parent walks and, for a file,
+   the same observed parent and raw entry name. Check alternate unit
+   spellings against the applicable mount samples. Never follow a symbolic
+   link or infer correspondence from case or Unicode equivalence.
+4. Omit an unrelated request only after checking its reviewed relationships,
+   possible overlap with the dependency paths and both live samples.
+   A separate endpoint must not coincide with a relevant directory, name
+   a directory on the walk to the tree, or descend through a selected
+   directory. A confirmed absence can also establish separation. Changes
+   within such a root need no subtree listing. Inability to bind a possibly
+   relevant root leaves uncertainty. A newly competing observation blocks
+   correspondence even when the registry is incomplete.
+5. Rebuild only from current observations. Replay the ordinary classifier
+   and assessor. Compare the unit and inherited providers through strongly
+   matched nodes, including inheritance distance, rule order, confidence,
+   provenance, policies, roles, contributions, reasons, disposition,
+   capability, unit, effects, impacts and preconditions. The advisory
+   `SharedAllocations` reason can depend on unique attribution in another
+   tree. It is outside this comparison. Link identities, metadata and
+   counts remain part of the namespace check.
+
+A missing intermediate ancestor below an exclusion stays missing. A
+descriptor walk to an already reviewed tree may detect a conflicting
+binding. It cannot supply historical project evidence. Sweep never lists
+the gap to infer the missing context. Ambiguous attachments, multiple
+incoming relationships to one tree, inconsistent representations and
+unverified aliases cannot establish equivalence. Independent materialization
+inside the candidate stays restrictive, including with `--cross-devices`.
+The selection never grows.
+
+Review distinguishes root context from [registry comparison](#registry-comparison).
+It reports included requests, separate and absent observations and attachment
+counts. Binding changes, unresolved roots, attachment gaps, competition and
+unsupported relationships have separate typed findings. A matched root
+context alone establishes no policy requirement. Affirmative absence of
+protected descendants requires complete membership, root and registry
+correspondence and equivalent policy replay. A known protected descendant,
+conflict or drift is retained even when a different check is incomplete.
+If a spelling changes binding, replay distinct strongly matched bindings
+individually with the canonical classifier and assessor. Each such replay
+can establish protection and competition. Only the reviewed projection can
+confirm correspondence.
+See the [dependency inventory and controls](research/multi-root-qualification.md).
 
 ### Registry comparison
 
@@ -72,6 +136,17 @@ unit or its descendants by raw path components. For example, a mount under
 ordinary context. An ancestor mount appearing, disappearing or changing fsid
 leaves coverage uncertain. Churn elsewhere has no effect. Matching never
 adds a path to the walk or to the selection.
+
+For an alternate spelling, use the mount sample from the same round as
+its confirmed binding. An alias of the unit or a selected descendant covers
+that spelling and paths beneath it. An alias of an ancestor covers the unit's
+stored suffix when the reviewed tree establishes that suffix. An ancestor
+binding across an attachment can leave the alternate route unresolved.
+When a spelling changes binding, each confirmed scope keeps its own
+sample. A later binding cannot make an earlier mount applicable. Compare
+enclosing mounts when both rounds establish the same scope. A missing
+sample or a one-sided scope leaves coverage incomplete. The probes and the
+mount tables bracket the inspection and can observe separate instants.
 
 Either sample, a directory mount flag or a parent/child device transition
 can disprove boundary absence. This includes same-device mounts, newly

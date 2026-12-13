@@ -437,6 +437,14 @@ impl ScanResult {
         &self.identity
     }
 
+    /// Reuse the private qualification arena with a different set of bound
+    /// spellings. Classification and policy must belong to the new view.
+    pub(crate) fn with_qualification_roots(mut self, roots: Vec<RootRecord>) -> Self {
+        self.roots = roots;
+        self.identity = ScanIdentity::new();
+        self
+    }
+
     /// Number of entries (all trees).
     pub fn len(&self) -> usize {
         self.nodes.len()

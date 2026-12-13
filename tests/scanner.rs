@@ -1534,3 +1534,110 @@ fn cancelled_registry_read_releases_worker_without_observing_more_files() {
     assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     assert!(run_with(&engine, &opts(&["/data"])).complete());
 }
+
+#[test]
+fn blocked_root_probe_does_not_retain_the_reviewed_forest() {
+    use sweep::{
+        classify::{Locations, classify},
+        plan::{Plan, Status},
+        qualify::*,
+        storage::AllocId,
+    };
+    struct Blocked(
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Receiver<()>,
+    );
+    impl FileObserver for Blocked {
+        fn mounts(&self) -> Result<Mounts, i32> {
+            Ok(Mounts::from([("/".into(), [1, 1])]))
+        }
+        fn root_binding(
+            &self,
+            path: &std::path::Path,
+            _: &dyn Fn() -> bool,
+        ) -> Result<RootBinding, Reason> {
+            if path == std::path::Path::new("/r") {
+                return Err(Reason::RootUnresolved);
+            }
+            assert_eq!(path, std::path::Path::new("/other"));
+            self.0.send(()).unwrap();
+            self.1.recv().unwrap();
+            Err(Reason::Missing)
+        }
+        fn directory(
+            &self,
+            _: &std::path::Path,
+            _: &[(PathBuf, AllocId)],
+            _: Option<usize>,
+            _: bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Directory, Reason> {
+            panic!("expired before listing")
+        }
+    }
+    impl ProcessObserver for Blocked {
+        fn observe(
+            &self,
+            _: &Index,
+            _: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(usize, ResourceUse),
+        ) -> Coverage {
+            panic!("expired before inventory")
+        }
+    }
+    let fs = MemFs::new();
+    fs.file("/r/Cargo.toml", 1, 1)
+        .file("/r/target/CACHEDIR.TAG", 1, 1)
+        .file("/r/target/debug/out", 1, 1)
+        .mkdir_all("/other");
+    let engine = Engine::new(fs, 2);
+    let scan = Arc::new(run_with(&engine, &opts(&["/r", "/other", "/r/target"])));
+    let weak = Arc::downgrade(&scan);
+    let labels = classify(&scan, &Locations::default(), 0, &|| false).unwrap();
+    let plan = Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap());
+    let mut selection = plan.selection();
+    let c = plan
+        .candidates()
+        .iter()
+        .find(|c| c.status() == Status::Potential)
+        .unwrap();
+    selection.select(&plan, c.id()).unwrap();
+    let req = Request::new(&plan, &selection, 1).unwrap();
+    let (enter, entered) = crossbeam_channel::bounded(1);
+    let (release, gate) = crossbeam_channel::bounded(0);
+    let worker = std::thread::spawn(move || {
+        let observer = Blocked(enter, gate);
+        req.inspect(&observer, &observer, &|| false, &|_| {})
+    });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(plan);
+    assert!(weak.upgrade().is_none());
+    release.send(()).unwrap();
+    assert_eq!(
+        worker.join().unwrap().units()[0].outcome,
+        Outcome::Superseded
+    );
+
+    // An independent observation within the artifact cannot be admitted
+    // to a request. The cross-device scan option never overrides the planner.
+    for cross in [true, false] {
+        let mut o = opts(&["/r", "/r/target/debug"]);
+        o.exclude = Exclude::new(&["debug"]).unwrap();
+        o.cross_devices = cross;
+        let scan = Arc::new(run_with(&engine, &o));
+        assert_eq!(scan.trees().len(), 2);
+        let labels = classify(&scan, &Locations::default(), 0, &|| false).unwrap();
+        let plan = Plan::build_shared(scan, &labels, &|| false).unwrap();
+        let candidate = plan
+            .candidates()
+            .iter()
+            .find(|c| {
+                c.single_observation().is_some_and(|v| {
+                    plan.scan().node(v.assessment.node).path() == std::path::Path::new("/r/target")
+                })
+            })
+            .unwrap();
+        assert_ne!(candidate.status(), Status::Potential);
+        assert!(plan.selection().select(&plan, candidate.id()).is_err());
+    }
+}

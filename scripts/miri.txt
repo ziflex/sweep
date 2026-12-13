@@ -255,6 +255,17 @@ C policy-docs Markdown row and evidence searches audit publication. Registry con
 policy::tests::policies_are_documented
 policy::tests::policy_sources_are_inventoried
 
+A root-context Verify projection remapping under reordered arenas, retained alias attachment evidence, independent registry gaps, cancellation and competing traversal identities.
+qualify::tests::r2_forest_and_projection_agree
+qualify::tests::r2_exact_and_unobserved_attachments
+qualify::tests::r2_alias_drift_and_independent_gaps
+qualify::tests::r2_cancellation_and_competing_view
+
+A root-rebinding Keep separate policy replays and match each mount sample to the bindings observed in its round.
+qualify::tests::r2a_protection_survives_rebinding
+qualify::tests::r2a_mount_samples_follow_confirmed_scope
+qualify::tests::r2a_enclosing_mount_changes_and_missing_samples
+
 A live-binding Keep weak plan references, candidate identity and cancellation scoped to a request.
 qualify::tests::q01_to_03_28_32_34_35_bindings_and_expiry
 qualify::tests::q7a_14_15_25_candidates_and_cancellation_keep_their_own_evidence

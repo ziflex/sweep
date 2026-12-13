@@ -1,7 +1,7 @@
 //! Descriptor-bound metadata observations. Only registry reconstruction reads supported configuration.
 use super::meta_from_stat;
 use crate::platform::Meta;
-use crate::qualify::{Directory, FileObserver, Mounts, Reason};
+use crate::qualify::{Directory, FileObserver, Mounts, Reason, RootBinding};
 use crate::storage::AllocId;
 use rustix::fd::{AsRawFd, OwnedFd};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
@@ -37,6 +37,7 @@ fn check(m: Meta, expected: AllocId) -> Result<(), Reason> {
 fn walk(
     path: &Path,
     anchors: &[(PathBuf, AllocId)],
+    mut parents: Option<&mut Vec<AllocId>>,
     stop: &dyn Fn() -> bool,
 ) -> Result<(OwnedFd, Meta, Option<bool>), Reason> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -57,9 +58,20 @@ fn walk(
         let Component::Normal(name) = c else {
             return Err(Reason::UnobservedContext);
         };
-        parent_dev = Some(stat(&fd)?.dev);
+        let parent = stat(&fd)?;
+        parent_dev = Some(parent.dev);
+        if let Some(ids) = parents.as_mut() {
+            ids.push(AllocId {
+                dev: parent.dev,
+                ino: parent.ino,
+                btime: parent.btime,
+            });
+        }
         fd = fs::openat(&fd, name, flags, Mode::empty()).map_err(error)?;
         prefix.push(name);
+        if parents.is_some() {
+            verify_name(&fd, name)?;
+        }
         // Defer the last binding to directory(), so a failed identity check
         // cannot hide the independently observed mount on this descriptor.
         if prefix != path
@@ -122,6 +134,46 @@ fn mount_status(fd: &OwnedFd) -> Option<bool> {
 }
 
 impl FileObserver for Live {
+    fn root_binding(&self, path: &Path, stop: &dyn Fn() -> bool) -> Result<RootBinding, Reason> {
+        let mut parents = Vec::new();
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Reason::RootUnresolved);
+        };
+        let (fd, m, _) = walk(parent, &[], Some(&mut parents), stop)?;
+        parents.push(AllocId {
+            dev: m.dev,
+            ino: m.ino,
+            btime: m.btime,
+        });
+        if stop() {
+            return Err(Reason::Cancelled);
+        }
+        let mut entry = fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map(|s| meta_from_stat(&s))
+            .map_err(error)?;
+        if entry.kind == crate::platform::Kind::Dir {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let child = fs::openat(&fd, name, flags, Mode::empty()).map_err(|e| {
+                if e == rustix::io::Errno::NOENT {
+                    Reason::DirectoryChanged
+                } else {
+                    error(e)
+                }
+            })?;
+            verify_name(&child, name)?;
+            check(
+                stat(&child)?,
+                AllocId {
+                    dev: entry.dev,
+                    ino: entry.ino,
+                    btime: entry.btime,
+                },
+            )?;
+            entry.mount_point =
+                mount_status(&child).ok_or(Reason::MountCoverage)? || entry.dev != m.dev;
+        }
+        Ok(RootBinding { parents, entry })
+    }
     fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<crate::classify::RegistryContext> {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         if stop() {
@@ -168,7 +220,7 @@ impl FileObserver for Live {
         unit: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Directory, Reason> {
-        let (fd, before, boundary) = walk(path, anchors, stop)?;
+        let (fd, before, boundary) = walk(path, anchors, None, stop)?;
         let binding = if let Some((_, expected)) = anchors.iter().find(|(p, _)| p == path) {
             check(before, *expected).and_then(|()| match path.file_name() {
                 Some(name) => verify_name(&fd, name),

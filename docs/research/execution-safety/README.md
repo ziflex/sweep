@@ -92,6 +92,23 @@ the reader on one synthetic target. The equivalent and missing registry
 controls, injected process associations and metadata changes passed.
 The ten-layout results remain historical.
 
+## Verification after 7a.R2
+
+A separate Darwin run used the [same supervisor and isolation](experiments.md#reproduction-and-isolation)
+with `--e5-only` following the test executable argument. It ran all 17
+E5 scenarios. Of the 15 reaching inspection, ten satisfied the four
+non-process checks. In particular, the two materialized trees, covered
+request and duplicate request each retained one candidate and matched both
+the registry and root context. The fixture asserts the scanner relationships
+and each requirement independently. Both process checks remained
+indeterminate for all 15 under the unavailable observer. No unit satisfied
+all six. The other two cases still had no request.
+
+These results update the current controls only. The earlier tables,
+the E6 isolation requirement and all pending decisions remain unchanged.
+No E6 rerun or execution experiment was part of R2. See the
+[scope and limitations](../multi-root-qualification.md).
+
 ## Reading guide
 
 | Review question | Document |
