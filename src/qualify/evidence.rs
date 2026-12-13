@@ -10,6 +10,7 @@ pub enum Origin {
     Listing,
     Recheck,
     Registry,
+    RootContext,
     Replay,
     InitialMounts,
     FinalMounts,
@@ -23,6 +24,7 @@ impl Origin {
         match self {
             Self::Listing => "namespace",
             Self::Recheck => "directory recheck",
+            Self::RootContext => "root context",
             Self::Registry => "registered locations",
             Self::Replay => "policy replay",
             Self::InitialMounts => "initial mount table",
@@ -36,7 +38,7 @@ impl Origin {
     pub fn source(self) -> Source {
         match self {
             Self::Listing | Self::Recheck => Source::Namespace,
-            Self::Registry | Self::Replay => Source::PolicyContext,
+            Self::Registry | Self::RootContext | Self::Replay => Source::PolicyContext,
             _ => Source::MountStatus,
         }
     }
@@ -80,13 +82,17 @@ impl Finding {
         self.contradicts(Requirement::Policy(P::ObservationComplete))
             || matches!(
                 self.reason,
-                Reason::PolicyChanged | Reason::ProtectedDescendant | Reason::Boundary
+                Reason::PolicyChanged
+                    | Reason::ProtectedDescendant
+                    | Reason::Boundary
+                    | Reason::RootChanged
+                    | Reason::CompetingObservation
             )
     }
 }
 
 #[derive(Default)]
-pub(super) struct Evidence(Vec<Finding>);
+pub(super) struct Evidence(Vec<Finding>, Vec<PathBuf>);
 impl Evidence {
     pub(super) fn record(&mut self, origin: Origin, reason: Reason, path: &Path) {
         // Errno values are details, not additional buckets. Keep the same
@@ -114,6 +120,28 @@ impl Evidence {
         self.0.iter().any(|f| f.origin.source() == source)
     }
 
+    pub(super) fn root_status(&self) -> super::RootContextStatus {
+        use super::RootContextStatus as Status;
+        let mut status = Status::Equivalent;
+        for finding in &self.0 {
+            if finding.origin == Origin::RootContext {
+                if matches!(
+                    finding.reason,
+                    Reason::RootChanged | Reason::CompetingObservation
+                ) {
+                    return Status::Changed;
+                }
+                status = Status::Incomplete;
+            }
+        }
+        status
+    }
+
+    pub(super) fn alias(&mut self, path: PathBuf, before: Option<&Mounts>) {
+        self.sample(&path, before, Origin::InitialMounts);
+        self.1.push(path);
+    }
+
     pub(super) fn sample(&mut self, root: &Path, table: Option<&Mounts>, phase: Origin) {
         let Some(table) = table.filter(|t| !t.is_empty()) else {
             self.record(phase, Reason::MountCoverage, root);
@@ -130,6 +158,13 @@ impl Evidence {
         before: Option<&Mounts>,
         after: Option<&Mounts>,
     ) {
+        for alias in std::mem::take(&mut self.1) {
+            self.finish_one(&alias, before, after);
+        }
+        self.finish_one(root, before, after);
+    }
+
+    fn finish_one(&mut self, root: &Path, before: Option<&Mounts>, after: Option<&Mounts>) {
         self.sample(root, after, Origin::FinalMounts);
         if let (Some(a), Some(b)) = (before, after)
             && !a.is_empty()

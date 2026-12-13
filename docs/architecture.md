@@ -735,9 +735,16 @@ configuration or runtime dependencies.
   selection-local contributions for observed allocations.
   See [planning.md](planning.md).
 * **Live qualification** uses a request-bound worker and native read-only
-  observers. It reconstructs a scoped classifier input and collects a single
-  process inventory per selection. Each unit retains bounded summaries
-  by reason and origin. Both mount samples are scoped to the reviewed
+  observers. It indexes the reviewed `storage::locate` attachments once
+  per request. Each candidate gets its own independently observed roots,
+  registry, ancestor listings and complete selected namespace. Only
+  reviewed relationships guide the scope. Native calls hold no strong
+  plan or scan reference. A temporary `ScanBuilder` preserves separate
+  trees and excluded representations for canonical classification and
+  assessment. No gap in the original ancestry is filled by live discovery.
+  See [root context equivalence](qualification.md#root-context-equivalence).
+  The worker collects a single process inventory per selection. Each
+  unit retains bounded summaries by reason and origin. Both mount samples are scoped to the reviewed
   namespace independently of directory traversal. Local failures preserve
   partial listings and evidence from other bound siblings. The inspector
   evaluates each typed requirement after gathering the evidence. Only a

@@ -646,15 +646,13 @@ mod tests {
             Live.live_registry(&|| false).unwrap().locations,
             locations.locations
         );
+        let roots = CASES.iter().map(|name| projects.join(name)).collect();
         let scan = Arc::new(
             Engine::new(Darwin::new(Backend::Bulk), 2)
-                .scan(
-                    &ScanOptions::new(vec![projects.clone()]),
-                    &CancelToken::new(),
-                    None,
-                )
+                .scan(&ScanOptions::new(roots), &CancelToken::new(), None)
                 .unwrap(),
         );
+        assert_eq!(scan.trees().len(), CASES.len());
         let labels = classify_registry(&scan, locations.clone(), 0, &|| false).unwrap();
         let plan = Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap());
         let mut selection = plan.selection();
@@ -713,6 +711,11 @@ mod tests {
         assert_eq!(descriptors(), initial);
         assert!(quiet.coverage().listed > 0 && quiet.coverage().identified > 0);
         for u in quiet.units() {
+            assert_eq!(
+                u.root_context.status,
+                crate::qualify::RootContextStatus::Equivalent
+            );
+            assert_eq!(u.root_context.separate, CASES.len() - 1);
             for requirement in [
                 Requirement::Policy(P::IdentityRevalidated),
                 Requirement::Policy(P::ObservationComplete),

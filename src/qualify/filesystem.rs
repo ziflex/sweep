@@ -1,11 +1,10 @@
+use super::context::{self, RootContextStatus, Scope, Topology};
 use super::{Origin, Reason, Source, Unit, evidence::Evidence};
 use crate::classify::classify;
-use crate::plan::{Plan, UnitAssessment};
+use crate::plan::Plan;
 use crate::platform::{Kind, Meta};
 use crate::policy::Disposition;
-use crate::storage::{
-    AllocId, ChildSpec, Node, NodeId, RootRecord, RootStatus, ScanBuilder, State,
-};
+use crate::storage::{AllocId, ChildSpec, Node, NodeId, ScanBuilder, State};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -27,6 +26,15 @@ pub struct Directory {
 /// anchors, and releases all descriptors before returning. A listing must
 /// bracket enumeration with directory/change and path binding checks.
 pub trait FileObserver: Send + Sync {
+    /// Metadata only, no enumeration or link traversal. Missing means a
+    /// confirmed absence. Inability to verify a binding is a distinct gap.
+    fn root_binding(
+        &self,
+        _path: &Path,
+        _stop: &dyn Fn() -> bool,
+    ) -> Result<super::RootBinding, Reason> {
+        Err(Reason::RootUnresolved)
+    }
     fn mounts(&self) -> Result<Mounts, i32>;
     /// Original registered locations can only support affirmative policy replay when independently reproduced.
     fn live_registry(&self, _stop: &dyn Fn() -> bool) -> Option<crate::classify::RegistryContext> {
@@ -41,7 +49,6 @@ pub trait FileObserver: Send + Sync {
         stop: &dyn Fn() -> bool,
     ) -> Result<Directory, Reason>;
 }
-#[cfg(test)]
 pub(crate) fn object(m: &Meta) -> AllocId {
     AllocId {
         dev: m.dev,
@@ -52,24 +59,20 @@ pub(crate) fn object(m: &Meta) -> AllocId {
 type Failure = (Reason, PathBuf);
 // Only a strong correspondence permits a directory walk. Missing change
 // fields limit coverage independently of any differences in the other fields.
-fn compare(n: Node<'_>, m: &Meta, path: &Path, observed: &mut Evidence) -> bool {
+fn compare(n: Node<'_>, m: &Meta, path: &Path, observed: &mut Evidence) -> Result<(), Reason> {
     let mut record = |r| observed.record(Origin::Listing, r, path);
     if n.kind() != m.kind {
-        record(Reason::KindChanged);
-        return false;
+        return Err(Reason::KindChanged);
     }
     let Some(old) = n.object_id() else {
-        record(Reason::WeakIdentity);
-        return false;
+        return Err(Reason::WeakIdentity);
     };
     if old.dev != m.dev || old.ino != m.ino || (!old.weak() && m.btime != 0 && old.btime != m.btime)
     {
-        record(Reason::Replaced);
-        return false;
+        return Err(Reason::Replaced);
     }
     if old.weak() || m.btime == 0 {
-        record(Reason::WeakIdentity);
-        return false;
+        return Err(Reason::WeakIdentity);
     }
     if !n.is_dir() {
         if n.nlink() == 0 || m.nlink == 0 {
@@ -98,7 +101,7 @@ fn compare(n: Node<'_>, m: &Meta, path: &Path, observed: &mut Evidence) -> bool 
     if changed {
         record(Reason::MetadataChanged);
     }
-    true
+    Ok(())
 }
 fn directory_error(observed: &mut Evidence, origin: Origin, reason: Reason, path: &Path) {
     if reason == Reason::Boundary {
@@ -110,7 +113,11 @@ fn directory_error(observed: &mut Evidence, origin: Origin, reason: Reason, path
 }
 
 pub(super) fn inspect(
-    weak: &Weak<Plan<'static>>,
+    (weak, topology, dirs): (
+        &Weak<Plan<'static>>,
+        &Topology,
+        BTreeMap<crate::platform::FileId, NodeId>,
+    ),
     unit: &mut Unit,
     fs: &dyn FileObserver,
     mounts: Option<&Mounts>,
@@ -129,43 +136,32 @@ pub(super) fn inspect(
         let c = plan.candidate(&unit.id).map_err(|_| expired())?;
         let obs = c.single_observation().ok_or_else(expired)?;
         let root = obs.assessment.node;
-        let project = scan
-            .node(root)
-            .parent()
-            .ok_or((Reason::UnobservedContext, unit.path.clone()))?;
-        let tree = crate::storage::locate::tree_of(scan, project);
-        let tree_path = scan.node(tree).path();
-        let mut lineage = std::collections::BTreeSet::new();
         let locs = plan.locations.clone();
-        let mut ancestor = Some(project);
-        while let Some(n) = ancestor {
-            lineage.insert(n);
-            ancestor = scan.node(n).parent();
-        }
-        // Attachments and ancestor classification may depend on context not in this projection.
-        let single_scope = scan.roots().len() == 1;
-        let expected_assessment = c.assessment();
-        let expected_rules: Vec<_> = obs
-            .evidence
-            .iter()
-            .map(|e| {
+        let excluded = crate::scanner::Exclude::new(&scan.info().exclude)
+            .map_err(|_| (Reason::InspectionFailed, subject.clone()))?;
+        let mut scope =
+            Scope::new(scan, topology, root, dirs, unit, observed, stop).ok_or_else(|| {
                 (
-                    e.rule,
-                    e.confidence,
-                    e.provenance,
-                    matches!(e.via, crate::classify::Via::Direct),
+                    if stop() {
+                        Reason::Cancelled
+                    } else {
+                        Reason::UnobservedContext
+                    },
+                    subject.clone(),
                 )
-            })
+            })?;
+        let mut stack: Vec<_> = scope
+            .trees
+            .iter()
+            .map(|&t| (t, scan.node(t).path(), None))
             .collect();
         drop(plan);
+        unit.root_context.construction_time = time.elapsed();
         // Legacy classifications carry no original observation contract.
         // Never resolve the host registry for those synthetic or missing inputs.
         let fresh = locs.evidence.as_ref().and_then(|_| fs.live_registry(stop));
         let replay_locations = super::registry::compare(&locs, fresh, unit, observed);
-        let complete_context = single_scope && unit.registry == super::RegistryStatus::Equivalent;
-        if !single_scope {
-            observed.record(Origin::Registry, Reason::UnobservedContext, &unit.path);
-        }
+        scope.observe(fs, unit, observed, mounts, false, stop);
         // Recreate every observed ancestor binding for each walk. A moved
         // directory must never validate its path through a replacement parent.
         let bindings_for = |id| {
@@ -173,6 +169,9 @@ pub(super) fn inspect(
             let mut bindings = Vec::new();
             let mut ancestor = Some(id);
             while let Some(n) = ancestor {
+                if stop() {
+                    return Err((Reason::Cancelled, subject.clone()));
+                }
                 let node = plan.scan().node(n);
                 let path = node.path();
                 let key = node
@@ -185,15 +184,22 @@ pub(super) fn inspect(
             Ok::<_, Failure>(bindings)
         };
         let mut live = ScanBuilder::new();
-        let mut stack = vec![(tree, tree_path.clone(), None)];
         let mut touched = Vec::new();
         let mut incomplete = false;
         while let Some((old, path, slot)) = stack.pop() {
             if stop() {
                 return Err((Reason::Cancelled, path));
             }
-            let inside = !lineage.contains(&old);
-            let bindings = bindings_for(old)?;
+            let inside = !scope.lineage.contains(&old);
+            let bindings = match bindings_for(old) {
+                Ok(b) => b,
+                Err((r, p)) if !stop() => {
+                    directory_error(observed, Origin::Listing, r, &p);
+                    incomplete = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if inside && mounts.is_some_and(|m| m.contains_key(&path)) {
                 observed.record(Origin::Listing, Reason::IncompleteWalk, &path);
                 incomplete = true;
@@ -209,9 +215,10 @@ pub(super) fn inspect(
             let dir = match fs.directory(&path, &bindings, Some(limit), inside, stop) {
                 Ok(d) => d,
                 Err(reason) => {
-                    if slot.is_none() || stop() {
+                    if stop() {
                         return Err((reason, path));
                     }
+                    scope.binding_error(old, &reason, &path, observed);
                     directory_error(observed, Origin::Listing, reason, &path);
                     incomplete = true;
                     continue;
@@ -220,6 +227,9 @@ pub(super) fn inspect(
             if let Some((reason, subject)) = &dir.partial {
                 observed.record(Origin::Listing, reason.clone(), subject);
                 incomplete = true;
+            }
+            if !inside && scope.trees.len() > 1 && dir.boundary != Some(false) {
+                observed.record(Origin::RootContext, Reason::AttachmentIncomplete, &path);
             }
             if inside {
                 match dir.boundary {
@@ -235,10 +245,9 @@ pub(super) fn inspect(
             let plan = weak.upgrade().ok_or_else(expired)?;
             let scan = plan.scan();
             let node = scan.node(old);
-            if !compare(node, &dir.meta, &path, observed) {
-                if slot.is_none() {
-                    return Err((Reason::IncompleteWalk, path));
-                }
+            if let Err(reason) = compare(node, &dir.meta, &path, observed) {
+                scope.binding_error(old, &reason, &path, observed);
+                observed.record(Origin::Listing, reason, &path);
                 incomplete = true;
                 continue;
             }
@@ -249,6 +258,7 @@ pub(super) fn inspect(
                     .add_tree(path.as_os_str().as_bytes(), &dir.meta, State::Scanned)
                     .map_err(|_| (Reason::InspectionFailed, path.clone()))?,
             };
+            scope.map(old, live_id, true);
             live.set_state(
                 live_id,
                 if dir.partial.is_some() {
@@ -264,7 +274,14 @@ pub(super) fn inspect(
                         name,
                         meta: Some(m),
                         kind: m.kind,
-                        state: if m.kind == Kind::Dir {
+                        state: if !inside
+                            && !excluded.is_empty()
+                            && excluded.is_excluded(
+                                name,
+                                Some(path.join(OsStr::from_bytes(name)).as_os_str().as_bytes()),
+                            ) {
+                            State::Excluded
+                        } else if m.kind == Kind::Dir {
                             State::NotScanned
                         } else {
                             State::Scanned
@@ -295,16 +312,28 @@ pub(super) fn inspect(
                     unit.access_time_differences += 1;
                 }
                 // Project-level markers and corroborating metadata are part of the review context.
-                if !compare(scan.node(child), m, &child_path, observed) {
+                if let Err(reason) = compare(scan.node(child), m, &child_path, observed) {
+                    scope.binding_error(child, &reason, &child_path, observed);
+                    observed.record(Origin::Listing, reason, &child_path);
                     incomplete |= m.kind == Kind::Dir || scan.node(child).is_dir();
                     continue;
+                }
+                let projected = NodeId::from_index(first.index() + i);
+                scope.map(child, projected, selected && m.kind == Kind::Dir);
+                if !inside
+                    && scan.node(child).state().skipped()
+                    && live.state(projected) != scan.node(child).state()
+                {
+                    // An independently entered or skipped representation is
+                    // never made into an ordinary complete observation.
+                    live.set_state(projected, State::NotScanned);
                 }
                 if boundary {
                     incomplete = true;
                     observed.record(Origin::Listing, Reason::IncompleteWalk, &child_path);
                     continue;
                 }
-                if lineage.contains(&child) {
+                if scope.lineage.contains(&child) {
                     stack.push((
                         child,
                         child_path,
@@ -331,7 +360,9 @@ pub(super) fn inspect(
                         return Err((Reason::Cancelled, path));
                     }
                     if !dir.children.contains_key(scan.node(n).name_bytes()) {
-                        observed.record(Origin::Listing, Reason::Missing, &scan.node(n).path());
+                        let missing = scan.node(n).path();
+                        scope.binding_error(n, &Reason::Missing, &missing, observed);
+                        observed.record(Origin::Listing, Reason::Missing, &missing);
                     }
                 }
             }
@@ -344,6 +375,7 @@ pub(super) fn inspect(
             let d = match fs.directory(&path, &bindings, None, inside, stop) {
                 Ok(d) => d,
                 Err(reason) => {
+                    scope.binding_error(old, &reason, &path, observed);
                     directory_error(observed, Origin::Recheck, reason, &path);
                     incomplete = true;
                     continue;
@@ -352,6 +384,9 @@ pub(super) fn inspect(
             if let Some((reason, subject)) = &d.partial {
                 observed.record(Origin::Recheck, reason.clone(), subject);
                 incomplete = true;
+            }
+            if !inside && scope.trees.len() > 1 && d.boundary != Some(false) {
+                observed.record(Origin::RootContext, Reason::AttachmentIncomplete, &path);
             }
             if inside && d.boundary != Some(false) {
                 let reason = if d.boundary == Some(true) {
@@ -371,21 +406,31 @@ pub(super) fn inspect(
                 incomplete = true;
             }
         }
+        scope.observe(fs, unit, observed, mounts, true, stop);
+        if stop() {
+            return Err((Reason::Cancelled, subject.clone()));
+        }
         let t = Instant::now();
-        let roots = vec![RootRecord {
-            requested: tree_path.clone(),
-            path: Some(tree_path),
-            status: RootStatus::Scanned,
-            node: Some(NodeId::from_index(0)),
-            issue: None,
-        }];
+        let plan = weak.upgrade().ok_or_else(expired)?;
+        let roots = scope
+            .records(plan.scan(), observed, &subject, stop)
+            .ok_or_else(|| (Reason::Cancelled, subject.clone()))?;
+        drop(plan);
         let scoped = live.finish(roots, Default::default());
-        let Some(live_root) =
-            crate::storage::locate::find(&scoped, unit.path.as_os_str().as_bytes())
-        else {
+        unit.root_context.projected_entries = scoped.len();
+        if !scope.corresponds(&scoped, stop) {
+            observed.record(Origin::RootContext, Reason::AttachmentIncomplete, &subject);
+        }
+        unit.root_context.projection_time = t.elapsed();
+        let Some(&live_root) = scope.mapped.get(&root) else {
             policy_time = t.elapsed();
             return Ok(());
         };
+        if scoped.entry_points().find(subject.as_os_str().as_bytes()) != Some(live_root) {
+            observed.record(Origin::RootContext, Reason::CompetingObservation, &subject);
+        }
+        let complete_context = observed.root_status() == RootContextStatus::Equivalent
+            && unit.registry == super::RegistryStatus::Equivalent;
         let registry = crate::policy::Registry::builtin()
             .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
         let tools = crate::policy::ToolContext::default();
@@ -399,24 +444,44 @@ pub(super) fn inspect(
                 .ok_or_else(|| (Reason::Cancelled, unit.path.clone()))?;
             let assessor = crate::policy::Assessor::new(&scoped, &labels, &registry, &tools, stop)
                 .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
-            let assessment = assessor.assess(live_root);
+            let (assessment, _) = assessor.assess_stoppable(live_root, stop).map_err(|_| {
+                (
+                    if stop() {
+                        Reason::Cancelled
+                    } else {
+                        Reason::InspectionFailed
+                    },
+                    subject.clone(),
+                )
+            })?;
             let effective = labels
                 .effective(&scoped, live_root)
                 .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
-            let same_rules = effective
-                .primary
-                .into_iter()
-                .chain(effective.also)
-                .map(|e| {
-                    (
-                        e.rule,
-                        e.confidence,
-                        e.provenance,
-                        matches!(e.via, crate::classify::Via::Direct),
-                    )
-                })
-                .eq(expected_rules.iter().copied());
-            let equivalent = same_rules && UnitAssessment::from(&assessment) == expected_assessment;
+            let plan = weak.upgrade().ok_or_else(expired)?;
+            let reviewed = plan
+                .candidate(&unit.id)
+                .ok()
+                .and_then(|c| c.single_observation())
+                .ok_or_else(expired)?;
+            let equivalent = context::equivalent(reviewed, &effective, &assessment, &scope.mapped);
+            #[cfg(test)]
+            if equivalent && complete_context && !incomplete {
+                super::tests::check_replay(plan.scan(), reviewed, &scoped, &effective, &assessment);
+            }
+            drop(plan);
+            for r in &assessment.reasons {
+                use crate::policy::Reason as R;
+                if let R::DuplicateObservation { tree }
+                | R::NestedTree { tree }
+                | R::InconsistentAttachment { tree } = r
+                {
+                    observed.record(
+                        Origin::RootContext,
+                        Reason::CompetingObservation,
+                        &scoped.node(*tree).path(),
+                    );
+                }
+            }
             if assessment.disposition == Disposition::Protected {
                 let example = assessment.reasons.iter().find_map(|reason| match reason {
                     crate::policy::Reason::Descendants {
@@ -449,6 +514,12 @@ pub(super) fn inspect(
     if !replayed || observed.has(Source::Namespace) {
         observed.record(Origin::Replay, Reason::UnobservedContext, &unit.path);
     }
+    unit.root_context.status = match observed.root_status() {
+        RootContextStatus::Equivalent if !replayed || observed.has(Source::Namespace) || stop() => {
+            RootContextStatus::Incomplete
+        }
+        status => status,
+    };
     let duration = time.elapsed();
     for c in &mut unit.checks {
         if matches!(c.source, Source::Namespace | Source::PolicyContext) {

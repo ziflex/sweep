@@ -154,6 +154,27 @@ impl Fixture {
     }
 }
 impl FileObserver for Fixture {
+    fn root_binding(&self, path: &Path, _: &dyn Fn() -> bool) -> Result<RootBinding, Reason> {
+        let entry = self.dirs.get(path).ok_or(Reason::Missing)?.meta;
+        let parents = path
+            .ancestors()
+            .skip(1)
+            .map(|p| {
+                self.dirs
+                    .get(p)
+                    .map(|d| filesystem::object(&d.meta))
+                    .unwrap_or(AllocId {
+                        dev: 1,
+                        ino: 999,
+                        btime: 20,
+                    })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        Ok(RootBinding { entry, parents })
+    }
     fn live_registry(&self, _: &dyn Fn() -> bool) -> Option<RegistryContext> {
         self.registry
             .clone()
@@ -1030,4 +1051,498 @@ fn registry_gap_keeps_drift_protection_and_mount_evidence() {
             u.findings
         );
     }
+}
+
+// The reference builder materializes the entire fixture, including branches
+// never read by qualification. Change tree insertion order to renumber nodes.
+impl Fixture {
+    fn forest(
+        &self,
+        trees: &[&str],
+        requests: &[(&str, RootStatus, &str)],
+        excluded: &[&str],
+    ) -> Arc<Plan<'static>> {
+        let mut b = ScanBuilder::new();
+        let mut ids = BTreeMap::new();
+        for tree in trees {
+            let p = PathBuf::from(tree);
+            let id = b
+                .add_tree(tree.as_bytes(), &self.dirs[&p].meta, NodeState::Scanned)
+                .unwrap();
+            ids.insert(p.clone(), id);
+            let mut stack = vec![(p, id)];
+            while let Some((p, parent)) = stack.pop() {
+                let children = &self.dirs[&p].children;
+                let path = |name: &[u8]| p.join(std::ffi::OsStr::from_bytes(name));
+                let first = b
+                    .add_children(
+                        parent,
+                        children.iter().map(|(name, m)| ChildSpec {
+                            name,
+                            meta: Some(m),
+                            kind: m.kind,
+                            state: if excluded.iter().any(|x| path(name) == Path::new(x)) {
+                                NodeState::Excluded
+                            } else {
+                                NodeState::Scanned
+                            },
+                        }),
+                    )
+                    .unwrap();
+                for (i, (name, m)) in children.iter().enumerate() {
+                    let id = NodeId::from_index(first.index() + i);
+                    if b.state(id) != NodeState::Excluded {
+                        ids.insert(path(name), id);
+                        if m.kind == Kind::Dir {
+                            stack.push((path(name), id));
+                        }
+                    }
+                }
+            }
+        }
+        let roots = requests
+            .iter()
+            .map(|&(path, status, entry)| RootRecord {
+                requested: path.into(),
+                path: Some(path.into()),
+                status,
+                node: ids.get(Path::new(entry)).copied(),
+                issue: None,
+            })
+            .collect();
+        let scan = Arc::new(b.finish(
+            roots,
+            crate::storage::ScanInfo {
+                exclude: excluded.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+        ));
+        let labels = classify_registry(
+            &scan,
+            Arc::new(synthetic(self.locations.clone().unwrap_or_default())),
+            0,
+            &|| false,
+        )
+        .unwrap();
+        Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap())
+    }
+
+    fn outer(&mut self, gap: bool) -> &'static str {
+        let project = &self.dirs[Path::new("/project")];
+        let mut outer = project.clone();
+        outer.meta.ino = 70;
+        outer.children.clear();
+        let mut rep = project.meta;
+        if gap {
+            rep.ino = 71;
+        }
+        outer.children.insert(b"slot".to_vec(), rep);
+        self.dirs.insert("/outer".into(), outer);
+        let alias = if gap {
+            "/outer/slot/gap/project"
+        } else {
+            "/outer/slot"
+        };
+        self.dirs
+            .insert(alias.into(), self.dirs[Path::new("/project")].clone());
+        alias
+    }
+}
+
+// Independent differential oracle. Resolve providers by absolute stored
+// bytes and strong allocation identity in the *full* forest. Compare the
+// complete typed values after translating from the smaller arena.
+pub(super) fn check_replay(
+    full: &crate::storage::ScanResult,
+    reviewed: &crate::plan::Observation,
+    live: &crate::storage::ScanResult,
+    effective: &crate::classify::Effective,
+    assessment: &crate::policy::Assessment,
+) {
+    use crate::{
+        classify::Via,
+        policy::{Reason as R, Role},
+    };
+    let translate = |id| {
+        let n = live.node(id);
+        let old = full
+            .entry_points()
+            .find(n.path().as_os_str().as_bytes())
+            .unwrap();
+        assert_eq!(full.node(old).kind(), n.kind());
+        assert_eq!(full.node(old).object_id(), n.object_id());
+        assert!(!n.object_id().unwrap().weak());
+        old
+    };
+    let rules: Vec<_> = effective
+        .primary
+        .iter()
+        .chain(&effective.also)
+        .copied()
+        .map(|mut item| {
+            if let Via::Inherited { from, .. } = &mut item.via {
+                *from = translate(*from);
+            }
+            item
+        })
+        .collect();
+    assert_eq!(reviewed.evidence, rules);
+    let mut old = reviewed.assessment.clone();
+    let mut new = assessment.clone();
+    new.node = translate(new.node);
+    for applied in &mut new.applied {
+        if let Role::Inherited { from } = &mut applied.role {
+            *from = translate(*from);
+        }
+    }
+    for reason in &mut new.reasons {
+        if let R::Inherited { from, .. } = reason {
+            *from = translate(*from);
+        }
+    }
+    for a in [&mut old, &mut new] {
+        a.reasons.retain(|r| *r != R::SharedAllocations);
+    }
+    assert_eq!(old, new);
+}
+
+fn protection(u: &Unit) -> Q {
+    check(u, Requirement::Policy(Precondition::NoProtectedDescendants)).state
+}
+
+#[test]
+fn r2_forest_and_projection_agree() {
+    use RootStatus::*;
+    for reverse in [false, true] {
+        let mut f = Fixture::new();
+        let mut other = f.dirs[Path::new("/project")].clone();
+        other.meta.ino = 99;
+        other.children.clear();
+        f.file().nlink = 2;
+        f.file().allocated = 4096;
+        other.children.insert(b"other".to_vec(), *f.file());
+        f.dirs.insert("/other".into(), other);
+        let mut records = [
+            ("/other", Scanned, "/other"),
+            ("/project", Scanned, "/project"),
+            ("/project", Duplicate, "/project"),
+            ("/project/target", Covered, "/project/target"),
+            (
+                "/project/target/debug/output",
+                Covered,
+                "/project/target/debug/output",
+            ),
+            ("/project/target", Duplicate, "/project/target"),
+        ];
+        let mut trees = ["/other", "/project"];
+        if reverse {
+            trees.reverse();
+            records.reverse();
+        }
+        f.locations = Some(Locations {
+            home: b"/fixture".to_vec(),
+            targets: vec![(
+                "rust.cargo",
+                b"/project".to_vec(),
+                crate::targets::Source::Env,
+            )],
+        });
+        let p = f.forest(&trees, &records, &[]);
+        let reviewed = p
+            .candidates()
+            .iter()
+            .find(|c| c.status() == Status::Potential)
+            .unwrap()
+            .single_observation()
+            .unwrap();
+        let labels =
+            crate::classify::classify(p.scan(), f.locations.as_ref().unwrap(), 0, &|| false)
+                .unwrap();
+        let mut evidence = labels
+            .effective(p.scan(), reviewed.assessment.node)
+            .unwrap();
+        let mut mapped = BTreeMap::from([(reviewed.assessment.node, reviewed.assessment.node)]);
+        let from = reviewed
+            .evidence
+            .iter()
+            .find_map(|e| match e.via {
+                crate::classify::Via::Inherited { from, .. } => Some(from),
+                _ => None,
+            })
+            .unwrap();
+        mapped.insert(from, from);
+        assert!(context::equivalent(
+            reviewed,
+            &evidence,
+            &reviewed.assessment,
+            &mapped
+        ));
+        for item in evidence.primary.iter_mut().chain(&mut evidence.also) {
+            if let crate::classify::Via::Inherited { distance, .. } = &mut item.via {
+                *distance += 1;
+            }
+        }
+        assert!(!context::equivalent(
+            reviewed,
+            &evidence,
+            &reviewed.assessment,
+            &mapped
+        ));
+        let req = request(&p);
+        let inv = Inventory::default();
+        let before = p.all_potential();
+        // A different tree owns the allocation's first attribution. The
+        // advisory sharing reason may change without changing the unit.
+        f.denied = Some("/other".into());
+        for n in 0..3 {
+            if n == 1 {
+                f.dirs
+                    .get_mut(Path::new("/other"))
+                    .unwrap()
+                    .children
+                    .clear();
+            }
+            if n == 2 {
+                f.dirs.remove(Path::new("/other"));
+            }
+            let u = run(&req, &f, &inv);
+            assert_eq!(
+                u.root_context.status,
+                RootContextStatus::Equivalent,
+                "{u:?}"
+            );
+            assert_eq!(u.root_context.relevant, 5);
+            assert_eq!(u.root_context.absent, usize::from(n == 2));
+            assert_eq!(u.root_context.projected_entries, 6);
+            assert_eq!(protection(&u), Q::Satisfied);
+            assert_eq!(u.outcome, Outcome::Insufficient);
+        }
+        assert_eq!(p.all_potential(), before);
+    }
+}
+
+#[test]
+fn r2_exact_and_unobserved_attachments() {
+    use RootStatus::*;
+    for gap in [false, true] {
+        let mut f = Fixture::new();
+        let alias = f.outer(gap);
+        let p = f.forest(
+            &["/project", "/outer"],
+            &[
+                ("/project", Scanned, "/project"),
+                ("/outer", Scanned, "/outer"),
+                (alias, Duplicate, "/project"),
+            ],
+            &["/outer/slot"],
+        );
+        let req = request(&p);
+        let inv = Inventory::default();
+        let u = run(&req, &f, &inv);
+        assert_eq!(u.root_context.attachments, 1);
+        assert_eq!(
+            protection(&u),
+            if gap { Q::Indeterminate } else { Q::Satisfied },
+            "{u:?}"
+        );
+        assert_eq!(
+            u.findings
+                .iter()
+                .any(|f| f.reason == Reason::AttachmentIncomplete),
+            gap
+        );
+        // Changing the observed enclosing placeholder must invalidate the
+        // attachment without suppressing protection through the bound alias.
+        f.dirs
+            .get_mut(Path::new("/outer"))
+            .unwrap()
+            .children
+            .get_mut(b"slot".as_slice())
+            .unwrap()
+            .btime += 10;
+        let changed = run(&req, &f, &inv);
+        assert_ne!(protection(&changed), Q::Satisfied);
+        assert!(
+            changed
+                .findings
+                .iter()
+                .any(|f| f.reason == Reason::Replaced)
+        );
+        // The live registry assigns a protected rule through only the alias.
+        // No directory in the unrecorded gap is available to this observer.
+        f.locations = Some(Locations {
+            home: b"/fixture".to_vec(),
+            targets: vec![(
+                "ai.codex.home",
+                format!("{alias}/target/debug").into_bytes(),
+                crate::targets::Source::Env,
+            )],
+        });
+        let m = *f.file();
+        f.dirs
+            .get_mut(Path::new("/project/target/debug"))
+            .unwrap()
+            .children
+            .insert(b"auth.json".to_vec(), m);
+        let u = run(&req, &f, &inv);
+        assert!(u.findings.iter().any(|f| f.reason == Reason::Replaced));
+        assert_eq!(protection(&u), Q::Unsatisfied, "{u:?}");
+        assert!(
+            u.findings
+                .iter()
+                .any(|f| f.reason == Reason::ProtectedDescendant)
+        );
+    }
+}
+
+#[test]
+fn r2_alias_drift_and_independent_gaps() {
+    use RootStatus::*;
+    let mut f = Fixture::new();
+    let alias = Path::new("/cargo/registry/alias");
+    f.dirs
+        .insert(alias.into(), f.dirs[Path::new("/project")].clone());
+    let p = f.forest(
+        &["/project"],
+        &[
+            ("/project", Scanned, "/project"),
+            (alias.to_str().unwrap(), Duplicate, "/project"),
+        ],
+        &[],
+    );
+    let req = request(&p);
+    let inv = Inventory::default();
+    f.next_mounts = Some(Mounts::from([
+        ("/".into(), [1, 1]),
+        (alias.join("target/debug"), [1, 2]),
+    ]));
+    let u = run(&req, &f, &inv);
+    assert_eq!(
+        check(&u, Requirement::FilesystemBoundaryAbsent).state,
+        Q::Unsatisfied
+    );
+    f.next_mounts = None;
+    f.locations = Some(Locations {
+        home: b"/fixture".to_vec(),
+        targets: vec![(
+            "rust.cargo",
+            b"/cargo".to_vec(),
+            crate::targets::Source::Env,
+        )],
+    });
+    let opaque = f.forest(
+        &["/project"],
+        &[
+            ("/project", Scanned, "/project"),
+            (alias.to_str().unwrap(), Duplicate, "/project"),
+        ],
+        &[],
+    );
+    assert!(
+        !opaque
+            .candidates()
+            .iter()
+            .any(|c| c.status() == Status::Potential)
+    );
+    let u = run(&req, &f, &inv);
+    assert!(u.needs_new_plan);
+    assert_ne!(protection(&u), Q::Satisfied);
+    f.dirs.get_mut(alias).unwrap().meta.btime = 0;
+    f.locations = Some(Locations {
+        home: b"/different".to_vec(),
+        targets: vec![],
+    });
+    let u = run(&req, &f, &inv);
+    assert_eq!(u.registry, RegistryStatus::Changed);
+    assert_eq!(u.root_context.status, RootContextStatus::Incomplete);
+    assert!(u.needs_new_plan);
+    f.dirs.get_mut(alias).unwrap().meta.btime = 400;
+    f.registry = Some(RegistryContext::from(Locations::default()));
+    let u = run(&req, &f, &inv);
+    assert_eq!(u.registry, RegistryStatus::Incomplete);
+    assert_eq!(u.root_context.status, RootContextStatus::Changed);
+    assert_eq!(u.outcome, Outcome::Blocked);
+    assert!(u.findings.iter().any(|f| f.reason == Reason::RootChanged));
+    assert_eq!(protection(&u), Q::Indeterminate);
+}
+
+#[test]
+fn r2_cancellation_and_competing_view() {
+    use RootStatus::*;
+    let mut f = Fixture::new();
+    let mut other = f.dirs[Path::new("/project/target/debug")].clone();
+    other.meta.ino = 100;
+    f.dirs.insert("/other".into(), other);
+    let mut parent = f.dirs[Path::new("/project")].clone();
+    parent.meta.ino = 87;
+    f.dirs.insert("/z".into(), parent);
+    f.dirs
+        .insert("/z/project".into(), f.dirs[Path::new("/project")].clone());
+    let p = f.forest(
+        &["/project", "/other"],
+        &[
+            ("/project", Scanned, "/project"),
+            ("/other", Scanned, "/other"),
+            ("/z/project", Duplicate, "/project"),
+        ],
+        &[],
+    );
+    let req = request(&p);
+    let inv = Inventory::default();
+    let polls = std::cell::Cell::new(0);
+    let report = req.inspect_at(
+        &f,
+        &inv,
+        &|| {
+            polls.set(polls.get() + 1);
+            polls.get() >= 4
+        },
+        &|_| {},
+        SystemTime::UNIX_EPOCH,
+    );
+    assert_eq!(report.units()[0].outcome, Outcome::Cancelled);
+    assert_eq!(inv.calls.load(Ordering::Relaxed), 0);
+    // A change can enclose only an alternate spelling. Its parent is
+    // outside the reviewed forest and cannot supply historical evidence.
+    assert_eq!(protection(&run(&req, &f, &inv)), Q::Satisfied);
+    f.dirs.get_mut(Path::new("/other")).unwrap().meta.ino = 87;
+    let parent_conflict = run(&req, &f, &inv);
+    assert!(
+        parent_conflict
+            .findings
+            .iter()
+            .any(|f| f.reason == Reason::CompetingObservation)
+    );
+    f.dirs.get_mut(Path::new("/other")).unwrap().meta.ino = 2;
+    let u = run(&req, &f, &inv);
+    assert!(
+        u.findings
+            .iter()
+            .any(|f| f.reason == Reason::CompetingObservation)
+    );
+    assert_eq!(u.outcome, Outcome::Blocked);
+    assert_eq!(protection(&u), Q::Indeterminate);
+    // The unrelated spelling now reaches the reviewed unit. Replay under
+    // that fresh binding can reveal positive evidence even during conflict.
+    f.locations = Some(Locations {
+        home: b"/fixture".to_vec(),
+        targets: vec![(
+            "ai.codex.home",
+            b"/other/debug".to_vec(),
+            crate::targets::Source::Env,
+        )],
+    });
+    let m = *f.file();
+    f.dirs
+        .get_mut(Path::new("/project/target/debug"))
+        .unwrap()
+        .children
+        .insert(b"auth.json".to_vec(), m);
+    let u = run(&req, &f, &inv);
+    assert!(
+        u.findings
+            .iter()
+            .any(|f| f.reason == Reason::CompetingObservation)
+    );
+    assert_eq!(protection(&u), Q::Unsatisfied, "{u:?}");
 }

@@ -388,6 +388,13 @@ fn qualification_contexts() {
             .scan(&ScanOptions::new(roots), &CancelToken::new(), None)
             .unwrap(),
     );
+    use sweep::storage::RootStatus;
+    match case {
+        "disjoint" => assert_eq!(scan.trees().len(), 2),
+        "covered" => assert_eq!(scan.roots()[1].status, RootStatus::Covered),
+        "duplicate" => assert_eq!(scan.roots()[1].status, RootStatus::Duplicate),
+        _ => (),
+    }
     let labels = classify_registry(&scan, registry, 0, &|| false).unwrap();
     let plan = Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap());
     let mut selection = plan.selection();
@@ -456,6 +463,13 @@ fn qualification_contexts() {
         _ => assert_eq!(unit.registry, RegistryStatus::Equivalent),
     }
     let expected = match case {
+        "disjoint" | "duplicate" | "covered" => {
+            assert_eq!(
+                unit.root_context.status,
+                sweep::qualify::RootContextStatus::Equivalent
+            );
+            [Q::Satisfied; 4]
+        }
         "home" | "project" | "unrelated" | "npm" | "go" | "both" | "user-brew" => [Q::Satisfied; 4],
         "after-review" | "sibling" => [
             Q::Indeterminate,

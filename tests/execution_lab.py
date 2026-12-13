@@ -62,7 +62,7 @@ os.close(parent)
 """
 
 
-def run_lab(root, binary, rust):
+def run_lab(root, binary, rust, *, e5_only=False):
     env = dict(HOME=str(root), TMPDIR=str(root), CARGO_HOME=str(root / "cargo"),
                PATH=str(rust / "bin"), CARGO_NET_OFFLINE="true")
     sandbox = ["/usr/bin/sandbox-exec", "-D", f"ROOT={root}", "-D", f"TEST={binary}",
@@ -96,6 +96,9 @@ def run_lab(root, binary, rust):
                 raise RuntimeError(child.returncode, output.decode(errors="replace").replace(str(root), "<lab>"))
             return output.decode(errors="replace")
 
+    if e5_only:
+        print(run(binary, "--ignored", "--exact", "qualification_contexts", "--nocapture"))
+        return
     print(run(binary, "--ignored", "--test-threads=1", "--nocapture"))
     print(run(Path(sys.executable).resolve(), "-I", "-B", "-c", MAPPINGS))
     (root / "src").mkdir()
@@ -142,4 +145,6 @@ if __name__ == "__main__":
     toolchain = Path(subprocess.check_output(
         ["rustup", "which", "--toolchain", "1.100.1", "rustc"], text=True).strip()).parent.parent
     with tempfile.TemporaryDirectory(dir="/private/tmp") as temp:
-        run_lab(Path(temp), exe, toolchain)
+        if sys.argv[2:] not in ([], ["--e5-only"]):
+            sys.exit("Expected no option or --e5-only")
+        run_lab(Path(temp), exe, toolchain, e5_only=bool(sys.argv[2:]))

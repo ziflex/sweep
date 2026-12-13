@@ -363,6 +363,19 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
                 }
                 RegistryStatus::Unobserved | RegistryStatus::Incomplete => (),
             }
+            use crate::qualify::RootContextStatus;
+            let roots = &u.root_context;
+            if roots.status != RootContextStatus::Unobserved {
+                let status = match roots.status {
+                    RootContextStatus::Equivalent => "matched",
+                    RootContextStatus::Changed => "changed",
+                    _ => "incomplete",
+                };
+                live.push(format!(
+                    "  Root context {status} · {} relevant · {} separate · {} absent · {} attachments",
+                    roots.relevant, roots.separate, roots.absent, roots.attachments
+                ));
+            }
             if !u.examined {
                 live.push("  No filesystem observations reported".into())
             }

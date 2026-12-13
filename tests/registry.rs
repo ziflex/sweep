@@ -61,6 +61,9 @@ fn registry_workflow() {
         &|| false,
     );
     let locations = Arc::new(RegistryContext::from(&resolved));
+    if case == "forest" {
+        return native_forest(home, locations);
+    }
     let mut roots = vec![projects.clone()];
     if case == "multi" {
         roots.push(projects.clone());
@@ -89,13 +92,26 @@ fn registry_workflow() {
             let unit = &r.units()[0];
             match case {
                 "multi" => {
-                    assert_eq!(unit.registry, RegistryStatus::Equivalent);
-                    assert!(
-                        unit.checks
-                            .iter()
-                            .any(|c| c.source == Source::PolicyContext
-                                && c.state == Q::Indeterminate)
+                    assert_eq!(
+                        plan.scan().roots()[1].status,
+                        sweep::storage::RootStatus::Duplicate
                     );
+                    for u in r.units() {
+                        assert_eq!(u.registry, RegistryStatus::Equivalent);
+                        assert_eq!(u.root_context.status, RootContextStatus::Equivalent);
+                        assert_eq!(u.root_context.relevant, 2);
+                        assert_eq!(u.outcome, Outcome::Insufficient);
+                        for c in &u.checks {
+                            assert_eq!(
+                                c.state,
+                                if c.source == Source::ProcessInventory {
+                                    Q::Indeterminate
+                                } else {
+                                    Q::Satisfied
+                                }
+                            );
+                        }
+                    }
                 }
                 "tool" => {
                     assert_eq!(unit.registry, RegistryStatus::Incomplete);
@@ -219,7 +235,8 @@ fn registry_workflow() {
 
 fn run_isolated_cases() {
     for case in [
-        "absent", "npm", "go", "both", "large", "shadow", "brew", "linked", "multi", "env", "tool",
+        "forest", "absent", "npm", "go", "both", "large", "shadow", "brew", "linked", "multi",
+        "env", "tool",
     ] {
         let tmp = tempfile::tempdir_in("/private/tmp").unwrap();
         let home = tmp.path();
@@ -270,5 +287,264 @@ fn run_isolated_cases() {
             .unwrap();
         }
         assert!(cmd.status().unwrap().success());
+    }
+}
+
+// Count only calls made by qualification. The scanner's complete forest
+// and registry resolution precede every timing window.
+#[derive(Default)]
+struct Meter {
+    nanos: std::sync::atomic::AtomicU64,
+    listings: std::sync::atomic::AtomicUsize,
+}
+impl Meter {
+    fn timed<T>(&self, call: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let value = call();
+        self.nanos.fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        value
+    }
+}
+
+impl FileObserver for Meter {
+    fn root_binding(&self, path: &Path, stop: &dyn Fn() -> bool) -> Result<RootBinding, Reason> {
+        self.timed(|| Live.root_binding(path, stop))
+    }
+    fn mounts(&self) -> Result<Mounts, i32> {
+        self.timed(|| Live.mounts())
+    }
+    fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<RegistryContext> {
+        self.timed(|| Live.live_registry(stop))
+    }
+    fn directory(
+        &self,
+        path: &Path,
+        anchors: &[(std::path::PathBuf, sweep::storage::AllocId)],
+        list: Option<usize>,
+        unit: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Directory, Reason> {
+        if list.is_some() {
+            self.listings
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.timed(|| Live.directory(path, anchors, list, unit, stop))
+    }
+}
+
+fn native_forest(home: &Path, locations: Arc<RegistryContext>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use sweep::scanner::Exclude;
+    use sweep::storage::RootStatus;
+    let projects = home.join("projects");
+    let first = projects.join("0");
+    let large = home.join("large");
+    fs::create_dir(&large).unwrap();
+    for i in 0..4096 {
+        fs::write(large.join(i.to_string()), []).unwrap();
+    }
+    let separate: Vec<_> = (0..64).map(|i| home.join(format!("other-{i}"))).collect();
+    for p in &separate {
+        fs::create_dir(p).unwrap();
+    }
+    let count = || fs::read_dir("/dev/fd").unwrap().count();
+    for backend in [Backend::Bulk, Backend::Fstatat] {
+        let engine = Engine::new(Darwin::new(backend), 2);
+        for case in [
+            "one",
+            "two",
+            "many",
+            "duplicates",
+            "six",
+            "large",
+            "home",
+            "exact",
+            "gap",
+        ] {
+            let mut roots = vec![first.clone()];
+            match case {
+                "one" => {}
+                "two" => roots.push(separate[0].clone()),
+                "many" => roots.extend_from_slice(&separate),
+                "duplicates" => {
+                    for _ in 0..32 {
+                        roots.extend([first.clone(), first.join("target/debug")]);
+                    }
+                }
+                "six" => roots.extend((1..6).map(|i| projects.join(i.to_string()))),
+                "large" => roots.push(large.clone()),
+                "home" => roots.extend([home.to_owned(), first.join("target"), large.clone()]),
+                "exact" | "gap" => roots.push(home.to_owned()),
+                _ => unreachable!(),
+            }
+            if matches!(backend, Backend::Fstatat) {
+                roots.reverse();
+            }
+            let mut opts = ScanOptions::new(roots);
+            if matches!(case, "exact" | "gap") {
+                let skip = if case == "exact" { &first } else { &projects };
+                opts.exclude = Exclude::new(&[skip.to_str().unwrap()]).unwrap();
+            }
+            let scan = Arc::new(engine.scan(&opts, &CancelToken::new(), None).unwrap());
+            let labels = classify_registry(&scan, locations.clone(), 0, &|| false).unwrap();
+            let plan = Arc::new(Plan::build_shared(scan.clone(), &labels, &|| false).unwrap());
+            let mut selection = plan.selection();
+            for c in plan
+                .candidates()
+                .iter()
+                .filter(|c| c.status() == Status::Potential)
+            {
+                let node = c.single_observation().unwrap().assessment.node;
+                if case == "six" || scan.node(node).path() == first.join("target") {
+                    selection.select(&plan, c.id()).unwrap();
+                }
+            }
+            let req = Request::new(&plan, &selection, 1).unwrap();
+            let has = |s| scan.roots().iter().any(|r| r.status == s);
+            if case == "duplicates" {
+                assert!(has(RootStatus::Duplicate) && has(RootStatus::Covered));
+            }
+            if case == "home" {
+                assert_eq!(scan.trees().len(), 1);
+                assert!(has(RootStatus::Covered));
+            }
+            let count_before = count();
+            let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for iteration in 0..7 {
+                let meter = Meter::default();
+                let report = req.inspect(&meter, &Quiet, &|| false, &|_| {});
+                assert_eq!(count(), count_before);
+                let units = report.units();
+                let n = units.len();
+                assert_eq!(n, if case == "six" { 6 } else { 1 });
+                let mut construct = report.topology_time();
+                let mut project = std::time::Duration::ZERO;
+                for unit in units {
+                    let ctx = unit.root_context;
+                    construct += ctx.construction_time;
+                    project += ctx.projection_time;
+                    assert_eq!(unit.registry, RegistryStatus::Equivalent);
+                    assert_eq!(
+                        ctx.attachments,
+                        usize::from(matches!(case, "exact" | "gap"))
+                    );
+                    if case == "gap" {
+                        assert_eq!(ctx.status, RootContextStatus::Incomplete, "{unit:?}");
+                        assert!(
+                            unit.findings
+                                .iter()
+                                .any(|f| f.reason == Reason::AttachmentIncomplete)
+                        );
+                        assert!(
+                            unit.checks.iter().any(|c| c.source == Source::PolicyContext
+                                && c.state == Q::Indeterminate)
+                        );
+                        continue;
+                    }
+                    assert_eq!(ctx.status, RootContextStatus::Equivalent, "{case} {unit:?}");
+                    assert_eq!(unit.outcome, Outcome::Insufficient);
+                    assert_eq!(ctx.relevant + ctx.separate + ctx.absent, scan.roots().len());
+                    assert_eq!(
+                        unit.checks
+                            .iter()
+                            .filter(|c| c.state == Q::Satisfied)
+                            .count(),
+                        4,
+                        "{case} {unit:?}"
+                    );
+                    assert_eq!(
+                        unit.checks
+                            .iter()
+                            .filter(|c| c.source == Source::ProcessInventory
+                                && c.state == Q::Indeterminate)
+                            .count(),
+                        2
+                    );
+                    if !matches!(case, "home" | "exact") {
+                        assert_eq!(ctx.projected_entries, 6);
+                    }
+                }
+                let calls = meter.listings.load(Relaxed);
+                let expected = match case {
+                    "home" | "exact" => 5,
+                    "gap" => 4,
+                    _ => 3 * n,
+                };
+                assert_eq!(calls, expected, "{case}");
+                let times = [
+                    construct.as_micros(),
+                    u128::from(meter.nanos.load(Relaxed)) / 1000,
+                    project.as_micros(),
+                    report.policy_time().saturating_sub(project).as_micros(),
+                    report.elapsed().as_micros(),
+                ];
+                for (s, t) in samples.iter_mut().zip(times) {
+                    s.push(t);
+                }
+                if iteration == 6 {
+                    let medians = samples.each_mut().map(|s| {
+                        s.sort_unstable();
+                        s[3]
+                    });
+                    let ctx = units[0].root_context;
+                    println!(
+                        "R2 {backend:?} {case} roots={} trees={} selected={n} arena={} relevant={} attachments={} projected={} calls={calls} fds={count_before} retained={} us={medians:?}",
+                        scan.roots().len(),
+                        scan.trees().len(),
+                        scan.len(),
+                        ctx.relevant,
+                        ctx.attachments,
+                        ctx.projected_entries,
+                        size_of::<RootContext>()
+                    );
+                }
+            }
+            if case == "many" {
+                let polls = std::cell::Cell::new(0);
+                let meter = Meter::default();
+                let cancelled = req.inspect(
+                    &meter,
+                    &Quiet,
+                    &|| {
+                        polls.set(polls.get() + 1);
+                        polls.get() >= 24
+                    },
+                    &|_| {},
+                );
+                assert_eq!(cancelled.units()[0].outcome, Outcome::Cancelled);
+                assert_eq!(meter.nanos.load(Relaxed), 0);
+                println!(
+                    "R2 cancel polls={} elapsed={:?}",
+                    polls.get(),
+                    cancelled.elapsed()
+                );
+            }
+            if case == "two" {
+                let inspect = || req.inspect(&Live, &Quiet, &|| false, &|_| {});
+                let other = &separate[0];
+                let backup = home.join("aside");
+                fs::rename(other, &backup).unwrap();
+                assert_eq!(inspect().units()[0].root_context.absent, 1);
+                fs::create_dir(other).unwrap();
+                assert_eq!(inspect().units()[0].root_context.separate, 1);
+                let config = home.join(".npmrc");
+                fs::write(&config, [0xff]).unwrap();
+                assert_eq!(inspect().units()[0].registry, RegistryStatus::Incomplete);
+                let saved = home.join("saved");
+                fs::rename(&first, &saved).unwrap();
+                fs::create_dir(&first).unwrap();
+                let changed = inspect();
+                let unit = &changed.units()[0];
+                assert_eq!(unit.outcome, Outcome::Blocked);
+                assert!(unit.findings.iter().any(|f| f.reason == Reason::Replaced));
+                assert_eq!(unit.registry, RegistryStatus::Incomplete);
+                fs::remove_dir(&first).unwrap();
+                fs::rename(saved, &first).unwrap();
+                fs::remove_file(config).unwrap();
+            }
+        }
     }
 }
