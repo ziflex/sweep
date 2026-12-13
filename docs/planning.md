@@ -21,7 +21,7 @@ follow the existing classifier's scope.
 |---|---|
 | `potential` | A directly observed, recognized Cargo unit has an affirmative, native policy assessment, a resolved whole-artifact unit, local effects and complete observations. Live requirements remain open. |
 | `blocked` | Policy restrictions, insufficient evidence within the Cargo profile, a gap in observation, another materialization, or a filesystem boundary prevents consideration. |
-| `unsupported` | The artifact has a policy assessment and lies outside the Task 5 profile. |
+| `unsupported` | The artifact has a policy assessment and lies outside the Cargo build-output profile. |
 | `excluded` | The entry is part of another unit and cannot be selected independently. |
 
 The planner prepares the built-in policy assessor once and assesses only
@@ -132,7 +132,7 @@ execution surface, and its JSON cannot restore a plan or a selection.
 
 ## Interactive consumer
 
-The explorer's seventh view uses the same plan, candidate handles and selection
+The explorer’s [Review view](tui.md#inspecting-a-cleanup-selection) uses the same plan, candidate handles and selection
 accounting. `Plan::build_shared` accepts an `Arc<ScanResult>` for background and
 interactive ownership; the borrowed CLI builder remains available. Both bind the
 classification to the scan and create a fresh plan identity. `Selection::extend`

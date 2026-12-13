@@ -1,5 +1,7 @@
 # Storage research
 
+[Product readiness for V1](v1-r0/README.md) covers installation, explorer and CLI workflows, measurements, release blockers and distribution options.
+
 [Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the pending maintainer decisions. Sweep remains read-only.
 
 ## Task 4

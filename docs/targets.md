@@ -133,9 +133,11 @@ discovery can display a fallback.
 The Go prototype ran `go`, `npm` and `brew` by default. Those programs are not
 guaranteed to be read-only: `go env` can download a toolchain when
 `GOTOOLCHAIN` asks for a newer one, `npm` can write logs and update-notifier
-state, `brew` can auto-update. Because the task requires that executable probing
-whose read-only behaviour cannot be established is explicit opt-in, **no
-process is started unless `--probe` is given** (`sweep`, `scan`, `targets`).
+state, `brew` can auto-update. Sweep starts these queries only with **`--probe`**.
+The commands that use discovery are `targets`, default-target scans,
+`artifacts` and the explorer (including bare interactive `sweep`). Explicit
+`scan` paths and `files` skip discovery. Planning and live inspection
+always resolve locations passively. See the [command reference](cli.md).
 `--no-probe` is accepted as a hidden no-op for compatibility with the
 prototype.
 
@@ -197,7 +199,8 @@ machine, names and sizes only, no file contents read).
 These directories mix credentials, configuration, memories, conversation
 history, databases and caches. They are registered as measurement targets with
 an explicit caution note and **must not be treated as disposable as a whole**;
-per-item classification is future work.
+the [classification rules](classification.md#rule-inventory) describe
+supported layouts and leave unfamiliar entries without a specific label.
 
 ## Locations that need care
 

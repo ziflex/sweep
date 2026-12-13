@@ -27,7 +27,7 @@ It never says that anything may be removed.
 | **Cleanup policy** | What are the consequences, units, effects and prerequisites of removal, and does sweep have an approach of its own? | `policy` | **this layer** |
 | Planning | Which concrete units could be reviewed? | `plan` | implemented for Cargo build output |
 | Qualification | Do live observations establish the requirements for this unit? | [qualify](qualification.md) | read-only inspection of selected Cargo units |
-| Execution | Revalidate, authorize, execute, report. | — | future (Tasks 6–7) |
+| Execution | Revalidate, authorize, execute, report. | — | unavailable |
 
 Each layer consumes the previous one and never reaches back:
 
@@ -214,9 +214,9 @@ or skipped), `classification-confirmed` (the label is inferred) and
 `layout-verified` (the policy's evidence is a convention only).
 
 Preconditions are distinct from evidence (what the classification and the
-policy rest on) and from the disposition. They are requirements for a
-future planner, not facts this layer can check: it never inspects
-processes, Git state or the live filesystem.
+policy rest on) and from the disposition. The [planner](planning.md) carries
+these requirements into Review. The policy layer never inspects processes,
+Git state or the live filesystem.
 
 ### Evidence
 
@@ -772,5 +772,5 @@ release-specific rule are future work. See
 The qualifier reuses the built-in assessor on fresh scoped observations.
 Policy continues to describe the consequences and requirements for a unit.
 No inventory outcome weakens application-stop or writer requirements.
-The [qualification contract and Task 7b decision](qualification.md) describe
+The [qualification contract](qualification.md) describes
 the limits of native evidence and the unresolved coordination decision.

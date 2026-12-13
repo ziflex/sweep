@@ -2,9 +2,10 @@
 
 A keyboard-driven terminal explorer over one scan result, in the spirit of
 `ncdu`: scan once, then navigate, sort, filter, search, inspect and select
-without touching the filesystem again. It is **read-only** like the rest of
-`sweep`: selecting entries marks candidates for later work and changes
-nothing on disk.
+from memory. A rescan or an explicit [live inspection](#inspecting-a-cleanup-selection)
+makes fresh observations. Ordinary selection measures entries together.
+[Review](#interactive-cleanup-review-task-6) has its own selection. Both
+are **read-only**.
 
 ```bash
 sweep                         # on a terminal: explore the default targets
@@ -19,7 +20,7 @@ sweep --json                  # report options always print the report
 Bare `sweep` opens the explorer only when **stdin and stdout are both
 terminals** (and `TERM` is not `dumb`) and no report-only option is given
 (`--json`, `--depth`, `--top`, `--no-progress`, `--timings`). Otherwise it
-prints exactly the report it printed before this feature. `sweep explore`
+prints the [default-target scan report](cli.md). `sweep explore`
 without a terminal exits 1 with:
 
 ```text
@@ -35,22 +36,21 @@ Options shared with `scan`: `--exclude`, `--cross-devices`, `--workers`,
 
 ## Screens
 
-Captures are the golden renders from `tests/golden/tui-*.txt` (colour
-removed; `<t>` replaces wall-clock durations).
+Captures are the golden renders from `tests/golden/tui-*.txt` (colour and empty rows removed, `<t>` replaces wall-clock durations).
 
 Explorer (120×40, trimmed): selection mark, size (`≥` for lower bounds), bar
 and percentage of the parent in the active measure, type, name, entry count
 and modification date.
 
 ```text
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  /r  INCOMPLETE
-         Size                       % Type  Name                                                        Items Modified
-     420.0 MB █████████▍        58.3% dir   cache/                                                          4 2024-01-02
-     300.0 MB ██████▋           41.7% dir   apps/                                                           2 2024-01-02
-       4.1 KB                    0.0% file  .hidden                                                           2024-01-02
-       4.1 KB                    0.0% file  名前.txt                                                          2024-01-02
-          0 B                    0.0% dir   empty/                                                          0 2024-01-02
+         Size                       % Type  Label                  Name                                 Items Modified
+     420.0 MB █████████▍        58.3% dir                          cache/                                   4 2024-01-02
+     300.0 MB ██████▋           41.7% dir                          apps/                                    2 2024-01-02
+       4.1 KB                    0.0% file                         .hidden                                    2024-01-02
+       4.1 KB                    0.0% file                         名前.txt                                   2024-01-02
+          0 B                    0.0% dir                          empty/                                   0 2024-01-02
  ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I details · F search · ? …
 ```
 
@@ -72,29 +72,42 @@ Largest files and selection (80×24): `+` marks an entry included through a
 selected directory; the second hard link is marked `(link)`.
 
 ```text
+ sweep  1  2  Largest files  4  5  6  7                 allocated · sort size ↓
  Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB · <t>
-         Size      % Path
-     300.0 MB  41.7% /r/apps/big.bin
-+    300.0 MB  41.7% /r/cache/hl (link)
-+    120.0 MB  16.7% /r/cache/data
+         Size      % Label            Path
+     300.0 MB  41.7%                  /r/apps/big.bin
++    300.0 MB  41.7%                  /r/cache/hl (link)
++    120.0 MB  16.7%                  /r/cache/data
  ● 1 selected · 420.0 MB allocated
+ ↑↓ move · Enter go to · Space select · t threshold · / filter · s/S sort · m m…
 ```
 
 ```text
+ sweep  1  2  3  Selection  5  6  7                     allocated · sort path ↑
  Selected entries: candidates only, nothing on disk is changed
- 1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · allocated 420.0 MB (per path)
- Unique within the selection 420.0 MB · 300.0 MB also linked from outside it (1 file)
+ 1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · …
+ Unique within the selection 420.0 MB · 300.0 MB also linked from outside it (1…
+         Size      % Type  Label            Path
+*    420.0 MB  58.3% dir                    /r/cache/
+ ● 1 selected · 420.0 MB allocated
+ Enter go to · Space/- remove · U clear all · i/I details · ? help
 ```
 
 Hostile names are quoted and escaped, never interpreted
 (`tests/golden/tui-hostile-120x40.txt`):
 
 ```text
-       4.1 KB ██▎               14.3% file  "\x1b[2Jclear"
-       4.1 KB ██▎               14.3% file  "tab\there"
-       4.1 KB ██▎               14.3% file  "‮evil.txt"
-       4.1 KB ██▎               14.3% file  日本語のファイル名.txt
-       4.1 KB ██▎               14.3% file  "\xff\xferaw"
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort name ↑
+ /r
+         Size                       % Type  Label                  Name                                 Items Modified
+       4.1 KB ██▎               14.3% file                         "\x1b[2Jclear"                             2024-01-02
+       4.1 KB ██▎               14.3% file                         é                                          2024-01-02
+       4.1 KB ██▎               14.3% file                         "tab\there"                                2024-01-02
+       4.1 KB ██▎               14.3% file                         é                                          2024-01-02
+       4.1 KB ██▎               14.3% file                         "\u202eevil.txt"                           2024-01-02
+       4.1 KB ██▎               14.3% file                         日本語のファイル名.txt                     2024-01-02
+       4.1 KB ██▎               14.3% file                         "\xff\xferaw"                              2024-01-02
+ ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I details · F search · ? …
 ```
 
 Layouts degrade down to 40×10; below that a "terminal too small" message is
@@ -109,7 +122,7 @@ size; unreadable and not-scanned entries keep their state, never zero.
 
 ```text
  sweep  1       allocated · sort size ↓
- …┌ Details · Esc closes ↓27 more ───┐前
+ …┌ Details · Esc closes ↓30 more ───┐前
   │Path           /r/very-long-direct│
   │               ory-name-that-will-│…
   │               not-fit/深い階層の │
@@ -150,21 +163,23 @@ the explorer works without labels. A rescan invalidates the analysis with its
 result.
 
 ```text
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  Storage by ecosystem · allocated · each entry's own bytes in exactly one group · g changes grouping
          Size      %   Sources Group
        2.0 MB  57.1%         3 Rust
      500.0 KB  14.2%         2 Node.js
        1.0 MB  28.7%           unclassified: no label describes it (Enter: where it sits)
+ ↑↓ move · Enter artifacts of the group · g grouping · u unclassified · m measure · i/I details · ? help
 ```
 
 ```text
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  Rust · 3 sources · allocated attributed · subtree sizes overlap · * tool home or project (other contents) · Esc back
    Attributed     Subtree Root conf. Ecosystem/kind     Path
        2.0 MB      2.0 MB recognized rust/build         /r/app/target
        4.1 KB      4.1 KB inferred   rust/source*       /r/app/src
           0 B      2.0 MB inferred   rust/project*      /r/app
+ ↑↓ move · Enter go to · Space select · Esc back · m measure · i/I details · ? help
 ```
 
 ## Keymap
@@ -198,14 +213,14 @@ Text inputs (`/`, `F`, `t`, the filter form's size field) capture every
 printable key, so typing `q`, `j` or `r` there never navigates, quits or
 rescans. Pasted text (bracketed paste) goes into the active input as one line
 with control characters removed; outside an input it is ignored, so a paste
-can never run commands. No key deletes, moves, opens or writes anything.
+can never run commands. No key deletes, moves or writes inspected entries.
 
 ## Lifecycle
 
 | Phase | Meaning | Ctrl+C |
 |---|---|---|
 | Initializing | before the first scan request | quit |
-| Discovering | resolving default targets (env, config files, `--probe`) on the engine pool | cancel → Failed ("press r") |
+| Discovering | resolving target locations for classification and any default roots on the engine pool | cancel → Failed ("press r") |
 | Scanning (resolving / traversing) | `scanner::Phase` from the progress snapshot | cancel → partial initial result; original retained for rescans |
 | Scanning (finalizing) | `ScanBuilder::finish`: bounded CPU, not interruptible | initial: message only; rescan: discard replacement when it arrives |
 | Cancelling | cancellation sent; partial initial result or retained original follows promptly | quit at once (exit 130) |
@@ -593,6 +608,7 @@ and an interrupted initial scan requires a new scan before planning.
 | `U` | Clear the entire review selection (asks first) |
 | `D` | Full-plan diagnostics; Enter opens the corresponding observations |
 | `V` | Scrollable summary of every selected unit, including hidden units |
+| `L` / `x` in the summary | [Inspect the whole selection live](#inspecting-a-cleanup-selection) / cancel inspection |
 | `x` / `p` | Cancel preparation / prepare or retry preparation or a failed candidate list |
 | Esc | Leave input/details/summary, then return to the originating workspace |
 
@@ -664,12 +680,13 @@ Representative synthetic renders: `tests/golden/tui-review-120x30.txt`,
 `tui-review-list-failed-120x30.txt`, and `tui-review-rescan-confirm-40x10.txt`.
 
 ```text
- sweep READ-ONLY  1  2  3  4  5  6  Review
+ sweep READ-ONLY  1  2  3  4  5  6  Review                                                    allocated · sort priority
  READ-ONLY REVIEW · Potential · allocated · priority
  Potential 2 · blocked 1 · excluded 0 · unsupported 0 (D reasons)
   potential         6.1 KB cargo-build-output   up to 4.1 KB /r/a/target
   potential         5.1 KB cargo-build-output   up to 3.1 KB /r/b/target
- 2 selected · 0 hidden · release: up to 9.2 KB
+0 selected · 0 hidden · release: up to 0 B
+ ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare/retry · x…
 ```
 
 ## Inspecting a cleanup selection
@@ -682,7 +699,11 @@ cancellation, scroll to examine each unit and its requirements, or press
 navigating, selecting and filtering never initiate native inspection.
 
 The interval, process coverage, individual findings and outstanding
-requirements appear above the snapshot assessment. Each check names its
+requirements appear above the snapshot assessment. Review also compares
+[current locations and sources](qualification.md#registry-comparison) and
+[relevant roots and aliases](qualification.md#root-context-equivalence).
+A match in one check does not establish another. Known process use can
+block a unit. Quiet coverage leaves writer absence indeterminate. Each check names its
 source. Scroll through representative paths, repeated observations omitted
 from the display, coverage gaps and independent contradictions. The initial
 and final mount tables are labelled separately. A drift finding calls for a

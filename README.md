@@ -1,202 +1,137 @@
-# sweep
+# Sweep
 
-A **read-only** storage analyzer for developer machines. `sweep` shows where
-disk space goes — caches, build artifacts, package-manager stores, Xcode data,
-AI-tool state, large files — with honest accounting and explicit statements
-about what it could not see.
+Find out which projects, build outputs and tool caches take up space on your Mac.
+Sweep scans in parallel, then lets you explore the results in your terminal.
+Jump from a large directory to the files inside it, see why Sweep recognizes an
+artifact and compare storage across projects without scanning again.
 
-> **Status: read-only Rust release.** `sweep` measures, classifies and reports
-> potential Cargo cleanup units for review. It never modifies, moves or deletes
-> anything. Primary platform: **macOS on Apple silicon**;
-> other Unix systems build and run the tests, but scanning is macOS-only for now.
+**Sweep is read-only.** No command or key deletes, moves or changes your files.
 
-## Install
+## Install from source
 
-Requires the Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it
-automatically).
+Sweep is a native Rust application for **macOS on Apple silicon**. You need
+Apple's Command Line Tools (or Xcode), [rustup](https://rustup.rs/) and Cargo
+on your `PATH`. The declared Rust minimum is 1.100. These commands use
+the project's pinned toolchain.
 
-```bash
-cargo install --locked --git https://github.com/ziflex/sweep sweep
-```
-
-or from a checkout:
-
-```bash
-cargo build --release        # produces ./target/release/sweep
-```
-
-## Usage
-
-```bash
-sweep                              # on a terminal: explore the default targets interactively
-sweep explore ~/Developer          # explore a directory (scan once, then navigate)
-sweep | less                       # redirected: the default-target report (same as `sweep scan`)
-sweep scan ~/Developer             # report on a directory
-sweep scan ~/Developer ~/.cache    # several; overlapping roots are read once
-sweep scan ~/Library/Caches --depth 3 --top 30
-sweep scan --min-size 100MB        # hide small entries
-sweep scan ~/Developer --sort logical
-sweep scan ~/Developer --exclude node_modules   # names/globs match the base name; patterns with '/' match the full path
-sweep files ~ --min-size 500MB     # largest files
-sweep artifacts ~/Developer        # what the storage is: Rust/Node/JVM/… build output, AI tool state, caches
-sweep artifacts --ecosystem rust,node --min-size 100MB --group-by kind
-sweep artifacts --unclassified     # where storage that no rule describes sits
-sweep plan ~/Developer             # review whole Cargo build directories
-sweep plan ~/Developer --json      # measurements, estimates and outstanding requirements
-sweep targets                      # list recognized targets and whether they exist
-sweep targets --probe              # also ask go/npm/brew for their locations (runs those tools)
-sweep disk                         # volume capacity and free space
-sweep scan --json                  # machine-readable output
+```sh
+rustup toolchain install 1.100.1 --profile minimal
+cargo +1.100.1 install --locked --git https://github.com/ziflex/sweep sweep
 sweep version
 ```
 
-Bare `sweep` opens the explorer only when stdin and stdout are terminals and
-no report option (`--json`, `--depth`, `--top`, `--no-progress`, `--timings`)
-is given; otherwise it prints the same report as before. Scripts are
-unaffected: redirected output never contains escape sequences.
+This builds the current default branch. Cargo normally installs the executable
+in `~/.cargo/bin`. For a local checkout, run `cargo build --locked --release`
+and use `./target/release/sweep`. See [installation and removal](docs/cli.md#installation).
 
-Sizes are shown in decimal units (1 KB = 1000 B, as Finder does); `--min-size`
-accepts `100MB`, `1.5GB`, `64MiB`, … JSON always uses bytes.
+## Quick start
 
-### Example
+Run `sweep` in a terminal to discover common developer storage, including
+package stores, Xcode data, application support folders and caches. To start
+with your own projects, replace `~/Developer` below with a directory you use.
+
+```sh
+sweep explore ~/Developer
+```
+
+Press **3** to find large files, **6** to see storage by ecosystem, or **i**
+to inspect an entry. Press **q** to quit. For a report you can read or script,
+try these commands.
+
+```sh
+sweep scan ~/Developer --depth 1 --top 10
+sweep files ~/Developer --min-size 0 --top 10
+sweep artifacts ~/Developer
+sweep scan ~/Developer --json
+```
+
+Piping bare `sweep` prints a report on the default targets. Use
+[the command reference](docs/cli.md) for filters, multiple roots and exit codes.
+
+## Explore a scan
 
 ```text
-$ sweep scan ~/Library/Caches --depth 1 --top 3
-Scanned 495,072 entries in 2.52s (INCOMPLETE - some locations could not be read)
-
-  ALLOCATED     LOGICAL      FILES  LOCATION
- ≥ 101.0 GB   ≥ 99.5 GB    465,393  ~/Library/Caches
-    52.3 GB     51.4 GB    248,299    go-build
-    37.0 GB     36.8 GB    109,294    JetBrains
-     4.0 GB      3.9 GB      4,187    Homebrew
-     7.7 GB                           ... 251 more (hidden by --top / --min-size)
-
- ≥ 101.0 GB   ≥ 99.5 GB    465,393  TOTAL (overlapping locations counted once)
- ≥ 101.0 GB                         of which unique (hard links counted once)
-
-Incomplete scan: 14 locations could not be read. Figures marked ≥ are lower bounds, not zero.
-     14  operation not permitted - usually macOS privacy protection; grant Full Disk Access to your terminal to include these
-  e.g. ~/Library/Caches/CloudKit: open: operation not permitted
-  ...
+ sweep  1  Explorer  3  4  5  6  7                      allocated · sort size ↓
+ ~/Developer
+         Size                 % Type  Label            Name
+       1.1 MB █████▊      57.2% dir   rust/project~    tool/
+     802.8 KB ████▏       41.5% dir   rust/project~    app/
+      20.5 KB ▏            1.1% dir   node/project~    web/
+       4.1 KB              0.2% dir                    unknown/
+          0 B              0.0% link                   link
+ ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter ·…
 ```
 
-### Interactive explorer
+*Terminal capture from a generated workspace, with colour and blank rows removed.*
 
-`sweep explore [PATH...]` scans once and opens a keyboard-driven explorer
-over the result: overview of the requested locations and volumes, directory
-navigation with size bars, three measures (`m`: allocated, logical, unique),
-sorting (`s`/`S`), filters (`/`, `f`), whole-scan search (`F`), largest files
-(`3`), entry details with the classification evidence (`i`), label
-column and filters, an artifacts view (`6`) and a selection (Space) whose totals never double
-count. Ctrl+C stops a running scan and lets you browse what was found; `r`
-rescans; `?` shows every key. Selecting marks candidates only — nothing is
-ever deleted. Details, keymap and the selection contract:
-[docs/tui.md](docs/tui.md).
+| View | Try this |
+| --- | --- |
+| **1** Overview | Compare requested locations, volumes and incomplete results. |
+| **2** Explorer | Move with the arrows, open with Enter, go up with ←. Use `s` to change sort order and `S` to reverse it. |
+| **3** Largest files | Press `t` to change the 100 MB threshold. Enter `0` to include small files. |
+| **4** Selection | Mark entries with Space and compare totals. A folder and its selected children count once. |
+| **5** Search | Press `F` to search across the scan. Use `/` to filter a directory or `f` for more filters. |
+| **6** Artifacts | Open a group, inspect its sources, or press `u` to find unclassified storage. |
+| **7** Review | Inspect potential Cargo build directories and what might prevent their cleanup. |
 
-### Artifact classification
+Sweep recognizes layouts such as Rust `target`, Node.js `node_modules` and
+Python environments. Details (`i`) show the evidence behind a label. A `~`
+marks an inference and a `?` marks ambiguity. Entries without enough evidence
+stay unclassified.
 
-`sweep artifacts [PATH...]` (and the explorer's *Artifacts* view, key `6`)
-says **what** measured storage is: Rust `target/`, Node `node_modules/`,
-Gradle and Maven output, Python environments, CMake builds, Xcode
-`DerivedData`, Homebrew caches, Playwright browsers, JetBrains caches, Claude
-Code and Codex state (sessions, history, config, credentials, plugins, logs,
-caches, worktrees), macOS caches and logs, mail, messages, backups, cloud
-folders … Every label carries its evidence (registered location, documented
-layout, project marker or naming convention) and a confidence (`recognized`,
-`inferred`, `ambiguous`); what no rule describes stays **unclassified** and is
-reported as such. The groups plus the unclassified storage add up to the scan
-total, so nothing is counted twice.
+Use `m` to switch measurements, `r` to rescan, `?` for help and Esc to go back.
+The [explorer guide](docs/tui.md) covers all controls.
 
-**Recognition is not permission:** a label is never advice. There is no
-"safe to delete", "stale" or "reclaimable" anywhere in the output, and nothing
-acts on a label. Rules, evidence, sources and limits:
-[docs/classification.md](docs/classification.md).
+## Read the numbers
 
-### Cleanup planning
+- **Allocated** counts the blocks reported for each path. Hard links can count the same file more than once.
+- **Logical** measures apparent length. A sparse file can look much larger than its allocation.
+- **Unique** counts a hard-linked allocation once across the scan. It cannot predict how much space deletion would free. Links outside the scan, APFS clones, snapshots and purgeable space complicate that estimate.
 
-`sweep plan [PATH...]` scans the given paths or your home directory. It
-reports recognized Cargo build directories as potential whole-artifact units,
-alongside other policy assessments. Reason counts cover the full plan.
-Detailed rows prioritize potential units and blocked or excluded Cargo
-units. Use `--top 0` to remove the row limit. Scan the project
-directory to include its manifest. Estimates account for observed hard
-links and leave unresolved cases explicit. Build and writer activity,
-live identity, and live contents still require qualification. See
-[docs/planning.md](docs/planning.md).
+A **≥** marks a lower bound. If Sweep cannot examine part of a tree, the
+measured total may be smaller than the actual total. See [storage accounting](docs/accounting.md).
 
-### What the numbers mean
+## Review Cargo build output
 
-* **Allocated** — what the filesystem reports as allocated (`st_blocks`), the
-  figure `du` reports. Sorting defaults to it.
-* **Logical** — apparent file length (`ls -l`). Sparse and compressed files
-  differ.
-* **Unique** — allocated size with each file identity (hard links) counted
-  once. It is *not* "exclusive" or "reclaimable" storage.
-* **Reclaimable** — *not provided.* APFS clones, snapshots and purgeable space
-  make "how much would I free" unknowable from a file walk. See
-  [docs/accounting.md](docs/accounting.md).
+Run `sweep plan ~/Developer` for a snapshot report. Include the project
+directory so Sweep can see both the manifest and evidence inside `target`.
+Only recognized, fully observed whole Cargo units can become candidates.
 
-`≥` means the figure is a **lower bound** because something below it could not
-be read. An unreadable directory is never presented as empty.
+In the explorer, press **7**, select a potential unit with **Space**, then
+press **V**. Review has its own selection. The estimate considers all
+observed hard links across the selected units, including units hidden by filters.
 
-### Defaults and safety
+Press **L** in the summary to inspect the selection live. Sweep checks the
+current entries, tool locations and their sources, relevant roots and aliases,
+protected content and filesystem boundaries. It checks process resources for
+use of the selected files and directories. A change can require a new scan.
+An open file can block a unit. Even if Sweep observes no use, it cannot
+rule out writers or confirm that an application has stopped.
 
-* Symbolic links are never followed — not inside the tree, and not a requested
-  path that is itself a link (it is reported as a link with a warning). A
-  directory that is replaced by a link while the scan runs is detected and not
-  entered.
-* Other filesystems are not entered (`--cross-devices` opts in). APFS volume
-  group members and other mount points count as boundaries.
-* No other programs are run unless you pass `--probe`; tool locations come from
-  environment variables and configuration files
-  ([docs/targets.md](docs/targets.md)).
-* No elevated privileges are requested. Entries that cannot be read are
-  reported and the scan continues.
-* Ctrl+C stops a scan with exit status 130. Scan reports can show the partial
-  result. The planning command publishes a plan only after it finishes.
-  A second Ctrl+C terminates immediately.
-* Diagnostics and progress go to stderr; `--json` output on stdout is always a
-  single clean document ([schema](docs/json-output.md)).
+Press `x` to cancel inspection. Results describe the observation interval
+and never authorize deletion. See [planning](docs/planning.md) and
+[live inspection](docs/qualification.md).
 
-### macOS privacy (Full Disk Access)
+## Privacy and access
 
-macOS protects locations such as `~/Library/Messages`, `~/Library/Mail` and
-parts of `~/Library/Containers`. Without *Full Disk Access* for your terminal
-app, `sweep` reports them as unreadable (`operation not permitted`). Scanning
-`~/Library/Containers` / `Group Containers` may also make macOS show an
-"access data from other apps" prompt, and reads block until it is answered;
-`sweep` shows "Waiting on ..." in its progress line and never answers prompts
-for you. Granting Full Disk Access in *System Settings → Privacy & Security*
-avoids both. Only metadata (names, sizes, timestamps) is ever read, never file
-contents.
+- Scanning and classification use names and metadata. Sweep resolves parent components of requested paths, reports a final symlink as a link and does not descend through links it encounters. It stays on the same filesystem by default.
+- To locate tools, Sweep can read supported Go, npm and Homebrew configuration files up to 1 MiB each. For these files it can follow and recheck symbolic links. It uses only location settings. Sweep drops the file buffers after parsing and retains no unrelated settings. Reports can include sensitive paths.
+- Sweep runs no external tools by default. Optional `--probe` queries can run Go, npm or Homebrew, which may have side effects. [Target discovery](docs/targets.md) describes the limits.
+- macOS can deny access or pause for consent. Full Disk Access may help with some locations. Prompts and permission errors can still occur. Sweep never requests elevated privileges. Ctrl+C can stop a scan and leave partial results.
 
-## Development
+## Status and contributing
 
-```bash
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets
-cargo bench                 # criterion benchmarks
-scripts/bench.sh            # Rust vs Go prototype vs du (see docs/performance.md)
-```
+Sweep is at **0.1.0**. Prebuilt distribution is planned. macOS on Apple
+silicon is the current product target. Linux runs portable verification only.
+Windows is unsupported. Broader platform support is future work.
 
-Documentation: [explorer](docs/tui.md) · [architecture](docs/architecture.md) ·
-[accounting](docs/accounting.md) · [targets](docs/targets.md) ·
-[JSON output](docs/json-output.md) · [performance](docs/performance.md) ·
-[contributor rules](AGENTS.md).
+- **Using Sweep** · [CLI](docs/cli.md) · [Explorer](docs/tui.md) · [Classification](docs/classification.md) · [JSON reports](docs/json-output.md)
+- **Contributing** · [Project guidelines](AGENTS.md) · [Architecture](docs/architecture.md) · [Policy](docs/policy.md) · [Performance](docs/performance.md)
 
-The Go prototype this implementation was qualified against is preserved in
-ziflex/sweep#1.
+[Report an issue](https://github.com/ziflex/sweep/issues) with `sweep version`,
+your macOS version, terminal and steps to reproduce. Use sample paths and
+remove private data from reports and captures.
 
 ## License
 
-See [LICENSE](LICENSE).
-
-In the terminal explorer, **7 Review** (or `p` from an artifact or its details)
-opens read-only cleanup review. Prepare once, inspect candidates and blockers,
-select exact units and see selection-local allocation estimates. `D` explains
-diagnostics, `V` shows the full selected-unit summary, and Esc returns to
-exploration. `x` cancels preparation. Review performs no cleanup; live
-qualification and native execution remain future work. A completed rescan clears
-review selection; cancelling a rescan keeps the original scan and review.
-See [review usage and keybindings](docs/tui.md#interactive-cleanup-review-task-6).
+[MIT](LICENSE) © 2026 Tim Voronov.
