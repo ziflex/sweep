@@ -512,9 +512,10 @@ It scans once (the same engine and traversal flags as `sweep scan`:
 `--exclude`, `--cross-devices`, `--workers`, `--probe`, `--no-progress`),
 classifies the immutable result and prints the grouped summary followed by the
 artifact roots. Target discovery, existence checks and root resolution run on
-the engine's pool. Ctrl+C during the scan classifies what was read (the
-figures are lower bounds, marked `≥`); Ctrl+C during classification stops with
-the interrupted exit status and prints no partial classification.
+the engine's pool. An interrupted scan or classification
+can leave no artifact report. Check for [exit 130](json-output.md#exit-codes).
+A completed scan with unreadable entries can still produce a report. The
+affected figures are lower bounds, marked `≥`.
 
 | Option | Effect |
 |---|---|
@@ -528,7 +529,7 @@ the interrupted exit status and prints no partial classification.
 Sample (the golden fixture, `tests/golden/artifacts.golden.txt`):
 
 ```text
-Scanned 40 entries in 1.5s (INCOMPLETE - some locations could not be read); classified with 169 rules
+Scanned 40 entries in 1.5s (INCOMPLETE - some locations could not be read); classified with 181 rules
 
 Storage by ecosystem (each entry's own bytes are counted in exactly one group)
   ALLOCATED     LOGICAL ARTIFACTS  GROUP
@@ -627,8 +628,10 @@ artifact.
 * The classification code has no mutating call (`clippy.toml` bans them for the
   whole crate) and no `unsafe`; it never opens a file or directory, never
   starts a process and never calls `git` or a build tool.
-* Credentials and secrets are labelled by **name only** (`claude.credentials`,
-  `rust.cargo-credentials`): file contents are never read.
+* Credential labels (`claude.credentials`, `rust.cargo-credentials`) require
+  the expected name, location and metadata. Classification never examines
+  the contents. [Target discovery](targets.md#configuration-read-contract)
+  can separately read supported tool configuration files.
 * No label, kind, ecosystem, report heading or JSON field uses the vocabulary
   of cleanup policy; unit tests check the rule labels and the vocabulary.
 * The explorer renders names and evidence through the same sanitiser as every

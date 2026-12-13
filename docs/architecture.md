@@ -119,7 +119,7 @@ appear in `Progress::phase`:
 | `Resolving` | pool `Root` jobs | `realpath` of the parent, `lstat` of the final component, ancestor identities; for default targets this *is* the existence check | the scan finishes with every unresolved root `not_scanned` |
 | `Traversing` | pool `Dir` jobs + coordinator | reading directories | see the cancellation contract below |
 | `Finalizing` | coordinator thread | `ScanBuilder::finish` (one CPU pass, no I/O; ≈ 34M entries/s, i.e. ≈ 30 ms per million, performance.md) | **not interrupted**: a cancel arriving now changes nothing; `interrupted` reflects traversal only |
-| `Complete` | — | the immutable `ScanResult` exists | the CLI still prints the report and exits with the code `interrupted` implies |
+| `Complete` | — | the immutable `ScanResult` exists | Consumers decide whether to publish a report. See [CLI interruption behavior](json-output.md#exit-codes). |
 
 * `Engine::run_blocking(cancel, f)` runs `f` on the existing fixed pool and
   waits in `select!` on its result and the cancel token. A task blocked in the
@@ -160,7 +160,7 @@ because workers mutated nodes). Guarantees, precisely:
 * While such calls are pending, a subsequent scan on the same engine has
   `workers − blocked` threads available; stalls are reported through
   `Progress::stalled` (reads pending ≥ 3 s).
-* The CLI exits after the report is printed; a second Ctrl+C exits at once.
+* A second Ctrl+C requests immediate exit and can interrupt output.
 
 ### Three identities
 
@@ -723,8 +723,8 @@ configuration or runtime dependencies.
   `Engine::spawn_scan` per generation; navigates the immutable `ScanResult`
   with `node`, `children`, `child`, `stats`, `path_bytes`; sorting and
   filtering live in `tui::listing`, exactly as `report::build_scan` keeps
-  them out of storage. Future interactive review can use plan-bound IDs and
-  selections.
+  them out of storage. Interactive [Review](tui.md#interactive-cleanup-review-task-6) uses
+  plan-bound handles and a separate selection.
 * **Classification** is a pure function over node metadata plus the `targets`
   registry; it produces labels and leaves storage unchanged.
 * **Cleanup policy (implemented, library only)** consumes the scan, the

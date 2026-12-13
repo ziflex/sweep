@@ -1,0 +1,117 @@
+# Sweep command reference
+
+Run `sweep --help` for the command list and `sweep help COMMAND` or
+`sweep COMMAND --help` for one command. `-h` shows short help. Put options
+after the command. Paths belong after a command such as `scan` or `explore`.
+
+## Installation
+
+The [source install](../README.md#install-from-source) uses Cargo, Apple's
+command line developer tools and the pinned Rust toolchain. If Cargo cannot
+find the requested toolchain, check that your `cargo` comes from rustup. If
+your shell cannot find `sweep`, put the installation root's `bin` directory
+on `PATH`.
+
+From a checkout, use `cargo build --locked --release` to build
+`./target/release/sweep` or `cargo install --locked --path .` to install it.
+Git installs follow the default branch unless you pin a revision with
+`--rev COMMIT`. Check the build with `sweep version`.
+
+Use `cargo uninstall sweep` for a Cargo installation. If you chose a custom
+root, supply the same `--root DIR` to install and uninstall. Building in the
+checkout alone does not install a command on your path.
+
+## Choosing a command
+
+| Command | Without paths | Purpose |
+| --- | --- | --- |
+| `sweep` | Default targets | Interactive explorer when possible, otherwise the scan report |
+| `sweep explore [PATH...]` | Default targets | [Browse one scan](tui.md), including Review |
+| `sweep scan [PATH...]` | Default targets | Measured directory tree and totals |
+| `sweep files [PATH...]` | Home directory | Largest regular files |
+| `sweep artifacts [PATH...]` | Home directory | [Groups, labels and supporting evidence](classification.md) |
+| `sweep plan [PATH...]` | Home directory | [Snapshot assessments](planning.md) and potential whole Cargo units |
+| `sweep targets` | Takes no paths | [Registered locations](targets.md), sources and presence |
+| `sweep disk [PATH...]` | Home volume and external local volumes | Capacity and availability per volume |
+| `sweep version` | Takes no paths | Package version, available build metadata and platform |
+
+Bare `sweep` requires terminal input **and** output with `TERM` other than
+`dumb` to open the explorer. An explicit `--json`, `--top`, `--depth` or
+`--no-progress` selects a report. `sweep explore` needs a supported terminal
+and exits 1 if it cannot use one. Use at least 40 columns by 10 rows.
+
+```sh
+sweep explore ~/Developer ~/Projects
+sweep scan ~/Developer --depth 2 --top 20 --sort logical
+sweep scan ~/Developer --exclude node_modules --exclude '*.log'
+sweep files ~/Developer --min-size 64MiB --top 30
+sweep artifacts ~/Developer --ecosystem rust,node --group-by kind
+sweep artifacts ~/Developer --unclassified
+sweep plan ~/Developer --top 0 --json
+sweep disk ~/Developer
+sweep targets --json
+```
+
+Multiple paths share one scan. Overlapping trees contribute once to totals.
+A missing explicit root is an error. Missing default targets are omitted.
+Unreadable locations can leave an incomplete report even on exit 0.
+
+## Options
+
+| Option | Commands | Effect |
+| --- | --- | --- |
+| `--json` | scan, files, artifacts, plan, targets, disk | Emit [schema v1](json-output.md) on stdout. Bare `sweep --json` uses scan. |
+| `--exclude GLOB` | scan, explore, files, artifacts, plan | Skip matching entries during traversal. Repeat for more patterns. |
+| `--cross-devices` | Same five | Enter other filesystems. Review still checks boundaries. |
+| `--workers N` | Same five | Concurrent directory reads. Omitted or `0` uses available CPUs capped at 8. |
+| `--no-progress` | scan, files, artifacts, plan | Suppress progress on terminal stderr. Useful with `TERM=dumb`. |
+| `--sort allocated` or `--sort logical` | scan, files, artifacts, explore | Order by size or set the explorer's initial measure. Default is allocated. |
+| `--min-size SIZE` | scan, files, artifacts, plan, explore | Filter displayed entries. Files starts at 100 MB, other commands at zero. |
+| `--top N` | scan, files, artifacts, plan | Limit rows, per directory for scan. Default 50 for files and 20 elsewhere. `0` shows all. |
+| `--depth N` | scan | Levels below each root. Defaults to 1 with paths and 0 for default targets. |
+| `--probe` | targets, default-target scan, artifacts, explore | Allow [external location queries](targets.md) where applicable. These tools can have side effects. |
+
+Bare `sweep` accepts scan options. For explicit paths, `scan` does not
+resolve tool locations. `files` accepts `--probe` but uses no discovery.
+`artifacts` and `explore` resolve locations even with explicit paths.
+`plan` uses passive discovery. No CLI option runs live Review.
+
+Exclude patterns without `/` match the entry name. Others match the full
+path. Quote globs to prevent shell expansion. `*` and `?` do not cross `/`.
+An explicitly requested root remains in scope. Traversal never descends
+through a symlink it discovers. `--follow-symlinks` is rejected.
+
+Size inputs accept bytes, decimal units (`100MB`, `1.5GB`) and binary units
+(`64MiB`). Reports filter on allocated bytes even with logical sorting.
+In the explorer, use `m` to change measures and `t` in Largest files to
+set its separate threshold. Depth, size and row limits affect presentation
+only. Read [accounting](accounting.md) before comparing unique totals.
+
+For `artifacts`, `--ecosystem` and `--kind` take comma-separated or repeated
+values. See `sweep artifacts --help` for the names. `--group-by` accepts
+`ecosystem` (default), `kind`, `location` or `confidence`. `--unclassified`
+lists locations with unlabeled storage. In `plan` the filters leave the
+full diagnostics and estimates intact.
+
+## Using reports in scripts
+
+Check both the exit status and the document. For scan-based reports,
+inspect `scan.complete`, `scan.interrupted` and the issues. When present,
+check root statuses and skipped counts too. Treat paths as potentially
+sensitive. Progress and diagnostics go to stderr. Keep it separate from stdout.
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Report produced or command completed. Check for incomplete observation. |
+| 1 | Operational error. A missing requested scan path can still produce a report. |
+| 2 | Usage error. |
+| 130 | Interrupted. A partial scan or files report may be available. |
+
+See [output and cancellation](json-output.md#exit-codes) for details.
+For example, with `jq` installed, this command succeeds only for a complete
+schema v1 scan and prints its allocated byte count.
+
+```sh
+report=$(sweep scan ~/Developer --json) &&
+  printf '%s\n' "$report" | jq -e 'select(.schema_version == 1 and .kind == "scan" and .scan.complete) | .totals.allocated_bytes'
+```

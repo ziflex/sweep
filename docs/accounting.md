@@ -16,7 +16,7 @@ implementation are marked **(Rust)**.
 |---|---|---|
 | `logical_bytes` | `st_size` (`ATTR_FILE_DATALENGTH` with the bulk backend) | Apparent length of files (what `ls -l` shows). |
 | `allocated_bytes` | `st_blocks × 512` (`ATTR_FILE_ALLOCSIZE`) | Storage the filesystem reports as allocated to the files, per path. Matches `du` per-path semantics. |
-| `unique_bytes` | allocated, each file identity once | Like `du -sk` over the whole scan: each `(dev, ino)` of a non-directory entry is counted once. |
+| `unique_bytes` | allocated, each file identity once | Each non-directory allocation identity `(device, inode, birth time)` counts once across the scan. |
 | reclaimable | — | **Not provided.** Requires knowing clone sharing, snapshots and whether anything else references the data. |
 
 Directory inodes' own blocks are included (as `du` does). Symbolic links count
@@ -304,12 +304,12 @@ Observed on macOS 26 as an unprivileged process:
   the report states the scan is incomplete.
 * Reading some locations (notably `~/Library/Containers` and `Group Containers`
   on recent macOS) can **block** while macOS evaluates or prompts for consent.
-  Granting *Full Disk Access* to the terminal application avoids prompts and
-  `EPERM`. `sweep` never requests elevated privileges and never answers
-  prompts. Ctrl+C returns a consistent partial result immediately **(Rust;
-  the prototype waited a 2 s grace period)**; the blocked system call itself
-  finishes in the background (see the cancellation contract in
-  architecture.md).
+  *Full Disk Access* for the terminal application may help with protected
+  locations. Other restrictions and prompts can still apply. Sweep never
+  requests elevated privileges or answers prompts. During traversal, Ctrl+C
+  stops dispatching work. The scanner finalizes the partial result without
+  waiting for a blocked system call. See [cancellation](architecture.md#cancellation-contract)
+  and [command-specific output](json-output.md#exit-codes).
 
 ## Long paths
 
