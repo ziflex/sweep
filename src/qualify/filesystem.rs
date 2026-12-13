@@ -161,7 +161,7 @@ pub(super) fn inspect(
         // Never resolve the host registry for those synthetic or missing inputs.
         let fresh = locs.evidence.as_ref().and_then(|_| fs.live_registry(stop));
         let replay_locations = super::registry::compare(&locs, fresh, unit, observed);
-        scope.observe(fs, unit, observed, mounts, false, stop);
+        scope.observe(fs, unit, observed, (weak, root), false, stop);
         // Recreate every observed ancestor binding for each walk. A moved
         // directory must never validate its path through a replacement parent.
         let bindings_for = |id| {
@@ -406,17 +406,15 @@ pub(super) fn inspect(
                 incomplete = true;
             }
         }
-        scope.observe(fs, unit, observed, mounts, true, stop);
+        scope.observe(fs, unit, observed, (weak, root), true, stop);
         if stop() {
             return Err((Reason::Cancelled, subject.clone()));
         }
         let t = Instant::now();
-        let plan = weak.upgrade().ok_or_else(expired)?;
-        let roots = scope
-            .records(plan.scan(), observed, &subject, stop)
+        let (roots, alternatives) = scope
+            .records(observed, &subject, stop)
             .ok_or_else(|| (Reason::Cancelled, subject.clone()))?;
-        drop(plan);
-        let scoped = live.finish(roots, Default::default());
+        let mut scoped = live.finish(roots, Default::default());
         unit.root_context.projected_entries = scoped.len();
         if !scope.corresponds(&scoped, stop) {
             observed.record(Origin::RootContext, Reason::AttachmentIncomplete, &subject);
@@ -429,8 +427,9 @@ pub(super) fn inspect(
         if scoped.entry_points().find(subject.as_os_str().as_bytes()) != Some(live_root) {
             observed.record(Origin::RootContext, Reason::CompetingObservation, &subject);
         }
-        let complete_context = observed.root_status() == RootContextStatus::Equivalent
-            && unit.registry == super::RegistryStatus::Equivalent;
+        let compare = observed.root_status() == RootContextStatus::Equivalent
+            && unit.registry == super::RegistryStatus::Equivalent
+            && !incomplete;
         let registry = crate::policy::Registry::builtin()
             .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
         let tools = crate::policy::ToolContext::default();
@@ -439,66 +438,106 @@ pub(super) fn inspect(
         // case. Only complete live evidence can confirm correspondence.
         let fallback = (replay_locations.targets.len() < locs.locations.targets.len())
             .then_some(&locs.locations);
-        for locations in std::iter::once(&replay_locations).chain(fallback) {
-            let labels = classify(&scoped, locations, 0, stop)
-                .ok_or_else(|| (Reason::Cancelled, unit.path.clone()))?;
-            let assessor = crate::policy::Assessor::new(&scoped, &labels, &registry, &tools, stop)
-                .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
-            let (assessment, _) = assessor.assess_stoppable(live_root, stop).map_err(|_| {
-                (
-                    if stop() {
-                        Reason::Cancelled
-                    } else {
-                        Reason::InspectionFailed
-                    },
-                    subject.clone(),
-                )
-            })?;
-            let effective = labels
-                .effective(&scoped, live_root)
-                .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
-            let plan = weak.upgrade().ok_or_else(expired)?;
-            let reviewed = plan
-                .candidate(&unit.id)
-                .ok()
-                .and_then(|c| c.single_observation())
-                .ok_or_else(expired)?;
-            let equivalent = context::equivalent(reviewed, &effective, &assessment, &scope.mapped);
-            #[cfg(test)]
-            if equivalent && complete_context && !incomplete {
-                super::tests::check_replay(plan.scan(), reviewed, &scoped, &effective, &assessment);
-            }
-            drop(plan);
-            for r in &assessment.reasons {
-                use crate::policy::Reason as R;
-                if let R::DuplicateObservation { tree }
-                | R::NestedTree { tree }
-                | R::InconsistentAttachment { tree } = r
-                {
+        let mut replay = |scoped: &crate::storage::ScanResult, compare| -> Result<(), Failure> {
+            for locations in std::iter::once(&replay_locations).chain(fallback) {
+                let labels = classify(scoped, locations, 0, stop)
+                    .ok_or_else(|| (Reason::Cancelled, unit.path.clone()))?;
+                let assessor =
+                    crate::policy::Assessor::new(scoped, &labels, &registry, &tools, stop)
+                        .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
+                let (assessment, _) = assessor.assess_stoppable(live_root, stop).map_err(|_| {
+                    (
+                        if stop() {
+                            Reason::Cancelled
+                        } else {
+                            Reason::InspectionFailed
+                        },
+                        subject.clone(),
+                    )
+                })?;
+                for r in &assessment.reasons {
+                    use crate::policy::Reason as R;
+                    if let R::DuplicateObservation { tree }
+                    | R::NestedTree { tree }
+                    | R::InconsistentAttachment { tree } = r
+                    {
+                        observed.record(
+                            Origin::RootContext,
+                            Reason::CompetingObservation,
+                            &scoped.node(*tree).path(),
+                        );
+                    }
+                }
+                if assessment.disposition == Disposition::Protected {
+                    let example = assessment.reasons.iter().find_map(|reason| match reason {
+                        crate::policy::Reason::Descendants {
+                            strictest: Disposition::Protected,
+                            example,
+                            ..
+                        } => Some(scoped.node(*example).path()),
+                        _ => None,
+                    });
                     observed.record(
-                        Origin::RootContext,
-                        Reason::CompetingObservation,
-                        &scoped.node(*tree).path(),
+                        Origin::Replay,
+                        Reason::ProtectedDescendant,
+                        example.as_deref().unwrap_or(&unit.path),
                     );
                 }
+                if compare {
+                    let effective = labels
+                        .effective(scoped, live_root)
+                        .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
+                    let plan = weak.upgrade().ok_or_else(expired)?;
+                    let reviewed = plan
+                        .candidate(&unit.id)
+                        .ok()
+                        .and_then(|c| c.single_observation())
+                        .ok_or_else(expired)?;
+                    let equivalent =
+                        context::equivalent(reviewed, &effective, &assessment, &scope.mapped);
+                    #[cfg(test)]
+                    if equivalent {
+                        super::tests::check_replay(
+                            plan.scan(),
+                            reviewed,
+                            scoped,
+                            &effective,
+                            &assessment,
+                        );
+                    }
+                    if !equivalent {
+                        observed.record(Origin::Replay, Reason::PolicyChanged, &unit.path);
+                    }
+                }
             }
-            if assessment.disposition == Disposition::Protected {
-                let example = assessment.reasons.iter().find_map(|reason| match reason {
-                    crate::policy::Reason::Descendants {
-                        strictest: Disposition::Protected,
-                        example,
-                        ..
-                    } => Some(scoped.node(*example).path()),
-                    _ => None,
-                });
-                observed.record(
-                    Origin::Replay,
-                    Reason::ProtectedDescendant,
-                    example.as_deref().unwrap_or(&unit.path),
-                );
-            }
-            if !equivalent && complete_context && !incomplete {
-                observed.record(Origin::Replay, Reason::PolicyChanged, &unit.path);
+            Ok(())
+        };
+        replay(&scoped, compare)?;
+        if !alternatives.is_empty() {
+            let reviewed = scoped.roots().to_vec();
+            for record in alternatives {
+                if stop() {
+                    return Err((Reason::Cancelled, subject.clone()));
+                }
+                let Some(path) = &record.path else {
+                    continue;
+                };
+                // Replay one binding at a time. Another spelling with
+                // overlapping reach may describe an incompatible namespace.
+                let mut roots: Vec<_> = reviewed
+                    .iter()
+                    .filter(|r| {
+                        r.node.zip(r.path.as_ref()).is_some_and(|(id, other)| {
+                            other != path
+                                && (other == &scoped.node(id).path()
+                                    || (!other.starts_with(path) && !path.starts_with(other)))
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                roots.push(record);
+                scoped = scoped.with_qualification_roots(roots);
+                replay(&scoped, false)?;
             }
         }
         replayed = true;

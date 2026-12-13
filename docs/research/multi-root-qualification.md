@@ -83,6 +83,39 @@ assessment fixed. It must fail correspondence.
 These are injected controls in `src/qualify/tests.rs` and
 `tests/scanner.rs`. They do not demonstrate a native mount change.
 
+### Changing root bindings (7a.R2a)
+
+On `3a501471a3427dd54531ee897e803f791fe980c5`, an independently probed
+spelling first bound to the Cargo unit and then to its descendant. Only
+the first binding resolved a registered protected child.
+`NoProtectedDescendants` reported `Indeterminate / CompetingObservation`
+with no protection finding. A separate control bound the spelling to the
+unit in both rounds with a same-device mount in the initial table.
+`FilesystemBoundaryAbsent` reported `Satisfied / Matched`.
+
+The portable regressions check the reverse binding order, duplicate
+observations, an unresolved second binding, and independent registry and
+namespace gaps. They also check one-sided mount applicability, descendant
+and ancestor scopes, unrelated sibling mounts, enclosing mount changes,
+and unavailable tables. They assert individual requirements and typed
+findings alongside the requirement for a new plan.
+
+Measured on macOS arm64 with Rust 1.100.1 in the same synthetic forest.
+An allocator wrapper tracked the rise in outstanding Rust allocations
+during an inspection. Times are medians of seven batches of 120 warmed
+requests. Allocation peaks are medians of seven individual inspections.
+
+| Case | Classifier runs | Total, µs | Policy phase, µs | Peak bytes |
+|---|---:|---:|---:|---:|
+| Separate root stays separate | 1 → 1 | 276.5 → 276.8 | 214.2 → 214.7 | 28,955 → 28,907 |
+| Spelling binds to two selected directories | 1 → 3 | 289.4 → 609.5 | 225.9 → 541.1 | 29,315 → 30,729 |
+
+Both versions used two probes of the competing spelling and two mount
+samples per request. The changing case adds two restrictive replays and
+1,414 bytes of measured peak allocation. Each replay reuses the same
+finalized arena. The fixture measures qualification overhead independently
+of native filesystem and process latency.
+
 ## Native observations
 
 On macOS arm64 the isolated `registry_workflow` runs the production

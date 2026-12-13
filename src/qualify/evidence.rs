@@ -2,6 +2,8 @@
 use super::{Mounts, Reason, Source, Unit};
 use crate::plan::{QualificationState as Q, Requirement};
 use crate::policy::Precondition as P;
+use crate::storage::NodeId;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -92,7 +94,7 @@ impl Finding {
 }
 
 #[derive(Default)]
-pub(super) struct Evidence(Vec<Finding>, Vec<PathBuf>);
+pub(super) struct Evidence(Vec<Finding>, BTreeMap<(PathBuf, NodeId), [bool; 2]>);
 impl Evidence {
     pub(super) fn record(&mut self, origin: Origin, reason: Reason, path: &Path) {
         // Errno values are details, not additional buckets. Keep the same
@@ -137,9 +139,8 @@ impl Evidence {
         status
     }
 
-    pub(super) fn alias(&mut self, path: PathBuf, before: Option<&Mounts>) {
-        self.sample(&path, before, Origin::InitialMounts);
-        self.1.push(path);
+    pub(super) fn alias(&mut self, path: PathBuf, node: NodeId, round: usize) {
+        self.1.entry((path, node)).or_default()[round] = true;
     }
 
     pub(super) fn sample(&mut self, root: &Path, table: Option<&Mounts>, phase: Origin) {
@@ -158,14 +159,29 @@ impl Evidence {
         before: Option<&Mounts>,
         after: Option<&Mounts>,
     ) {
-        for alias in std::mem::take(&mut self.1) {
-            self.finish_one(&alias, before, after);
+        for ((alias, _), applicable) in std::mem::take(&mut self.1) {
+            if applicable[0] {
+                self.sample(&alias, before, Origin::InitialMounts);
+            }
+            if applicable[1] {
+                self.sample(&alias, after, Origin::FinalMounts);
+            }
+            if applicable == [true, true] {
+                self.compare_enclosing_mounts(&alias, before, after);
+            } else {
+                self.record(Origin::MountComparison, Reason::MountCoverage, &alias);
+            }
         }
-        self.finish_one(root, before, after);
+        self.sample(root, after, Origin::FinalMounts);
+        self.compare_enclosing_mounts(root, before, after);
     }
 
-    fn finish_one(&mut self, root: &Path, before: Option<&Mounts>, after: Option<&Mounts>) {
-        self.sample(root, after, Origin::FinalMounts);
+    fn compare_enclosing_mounts(
+        &mut self,
+        root: &Path,
+        before: Option<&Mounts>,
+        after: Option<&Mounts>,
+    ) {
         if let (Some(a), Some(b)) = (before, after)
             && !a.is_empty()
             && !b.is_empty()

@@ -33,6 +33,8 @@ struct Fixture {
     denied: Option<PathBuf>,
     recheck_boundary: bool,
     final_unavailable: bool,
+    alias_bindings: [Result<&'static str, Reason>; 2],
+    alias_calls: AtomicUsize,
     locations: Option<Locations>,
     registry: Option<RegistryContext>,
 }
@@ -48,6 +50,8 @@ impl Fixture {
             denied: None,
             recheck_boundary: false,
             final_unavailable: false,
+            alias_bindings: [Ok(ALIAS), Ok(ALIAS)],
+            alias_calls: AtomicUsize::new(0),
             locations: None,
             registry: None,
         };
@@ -155,7 +159,13 @@ impl Fixture {
 }
 impl FileObserver for Fixture {
     fn root_binding(&self, path: &Path, _: &dyn Fn() -> bool) -> Result<RootBinding, Reason> {
-        let entry = self.dirs.get(path).ok_or(Reason::Missing)?.meta;
+        let endpoint = if path == Path::new(ALIAS) {
+            let round = self.alias_calls.fetch_add(1, Ordering::Relaxed);
+            Path::new(self.alias_bindings[round].clone()?)
+        } else {
+            path
+        };
+        let entry = self.dirs.get(endpoint).ok_or(Reason::Missing)?.meta;
         let parents = path
             .ancestors()
             .skip(1)
@@ -1208,6 +1218,237 @@ pub(super) fn check_replay(
 
 fn protection(u: &Unit) -> Q {
     check(u, Requirement::Policy(Precondition::NoProtectedDescendants)).state
+}
+
+const ALIAS: &str = "/alternate";
+const UNIT: &str = "/project/target";
+const DEBUG: &str = "/project/target/debug";
+
+fn rebound_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    let mut separate = f.dirs[Path::new("/project")].clone();
+    separate.meta.ino = 120;
+    separate.children.clear();
+    f.dirs.insert(ALIAS.into(), separate);
+    f
+}
+
+fn rebound_plan(f: &Fixture) -> Arc<Plan<'static>> {
+    f.forest(
+        &["/project", ALIAS],
+        &[
+            ("/project", RootStatus::Scanned, "/project"),
+            (ALIAS, RootStatus::Scanned, ALIAS),
+        ],
+        &[],
+    )
+}
+
+fn finding(unit: &Unit, origin: Origin, reason: Reason) -> &Finding {
+    unit.findings
+        .iter()
+        .find(|f| f.origin == origin && f.reason == reason)
+        .unwrap_or_else(|| panic!("missing {origin:?} / {reason:?}: {:?}", unit.findings))
+}
+
+fn competing(unit: &Unit) {
+    finding(unit, Origin::RootContext, Reason::CompetingObservation);
+    assert_eq!(unit.root_context.status, RootContextStatus::Changed);
+    assert_ne!(protection(unit), Q::Satisfied);
+    assert!(unit.needs_new_plan);
+}
+
+#[test]
+fn r2a_protection_survives_rebinding() {
+    for (bindings, registry_and_namespace_gap) in [
+        ([Ok(UNIT), Ok(DEBUG)], false),
+        ([Ok(DEBUG), Ok(UNIT)], false),
+        ([Ok(UNIT), Ok(UNIT)], false),
+        ([Ok(UNIT), Err(Reason::RootUnresolved)], false),
+        ([Ok(UNIT), Ok(DEBUG)], true),
+    ] {
+        let mut f = rebound_fixture();
+        f.locations = Some(Locations {
+            home: b"/fixture".to_vec(),
+            targets: vec![(
+                "ai.codex.home",
+                b"/alternate/debug".to_vec(),
+                crate::targets::Source::Env,
+            )],
+        });
+        let meta = *f.file();
+        f.dirs
+            .get_mut(Path::new(DEBUG))
+            .unwrap()
+            .children
+            .insert(b"auth.json".to_vec(), meta);
+        let plan = rebound_plan(&f);
+        f.alias_bindings = bindings.clone();
+        if registry_and_namespace_gap {
+            f.registry = Some(RegistryContext::from(Locations::default()));
+            f.dirs.get_mut(Path::new(DEBUG)).unwrap().partial =
+                Some((Reason::IncompleteWalk, DEBUG.into()));
+            f.mounts.insert("/alternate/new-mount".into(), [1, 1]);
+        }
+        let u = run(&request(&plan), &f, &Inventory::default());
+        assert_eq!(f.alias_calls.load(Ordering::Relaxed), 2);
+        competing(&u);
+        let protected = check(
+            &u,
+            Requirement::Policy(Precondition::NoProtectedDescendants),
+        );
+        assert_eq!(protected.state, Q::Unsatisfied, "{bindings:?}: {u:?}");
+        assert_eq!(protected.reason, Reason::ProtectedDescendant);
+        assert_eq!(
+            finding(&u, Origin::Replay, Reason::ProtectedDescendant).count,
+            1,
+            "{bindings:?}"
+        );
+        if bindings[1].is_err() {
+            finding(&u, Origin::RootContext, Reason::RootUnresolved);
+        }
+        if registry_and_namespace_gap {
+            assert_eq!(u.registry, RegistryStatus::Incomplete);
+            finding(&u, Origin::Registry, Reason::UnobservedContext);
+            finding(&u, Origin::Listing, Reason::IncompleteWalk);
+            finding(&u, Origin::InitialMounts, Reason::Boundary);
+            assert_eq!(
+                check(&u, Requirement::Policy(Precondition::ObservationComplete)).state,
+                Q::Indeterminate
+            );
+            assert_eq!(
+                check(&u, Requirement::FilesystemBoundaryAbsent).state,
+                Q::Unsatisfied
+            );
+        }
+    }
+}
+
+#[test]
+fn r2a_mount_samples_follow_confirmed_scope() {
+    for (bindings, first, last, expected) in [
+        (
+            [Ok(UNIT), Ok(UNIT)],
+            "/alternate",
+            "",
+            Some(Origin::InitialMounts),
+        ),
+        (
+            [Ok(DEBUG), Ok(DEBUG)],
+            "",
+            "/alternate/nested",
+            Some(Origin::FinalMounts),
+        ),
+        (
+            [Ok(UNIT), Ok(DEBUG)],
+            "/alternate/only",
+            "",
+            Some(Origin::InitialMounts),
+        ),
+        (
+            [Ok(UNIT), Err(Reason::RootUnresolved)],
+            "/alternate/only",
+            "",
+            Some(Origin::InitialMounts),
+        ),
+        ([Ok(ALIAS), Ok(UNIT)], "/alternate/historical", "", None),
+        ([Ok(UNIT), Ok(ALIAS)], "", "/alternate/later", None),
+        (
+            [Err(Reason::RootUnresolved), Ok(UNIT)],
+            "",
+            "/alternate/final",
+            Some(Origin::FinalMounts),
+        ),
+        ([Ok(UNIT), Ok(UNIT)], "/alternate-sibling/mount", "", None),
+        (
+            [Ok("/project"), Ok("/project")],
+            "/alternate/sibling/mount",
+            "",
+            None,
+        ),
+        (
+            [Ok("/project"), Ok("/project")],
+            "",
+            "/alternate/target/child",
+            Some(Origin::FinalMounts),
+        ),
+    ] {
+        let mut f = rebound_fixture();
+        let plan = rebound_plan(&f);
+        f.alias_bindings = bindings.clone();
+        let mut end = f.mounts.clone();
+        if !first.is_empty() {
+            f.mounts.insert(first.into(), [1, 1]);
+        }
+        if !last.is_empty() {
+            end.insert(last.into(), [1, 1]);
+        }
+        f.next_mounts = Some(end);
+        let u = run(&request(&plan), &f, &Inventory::default());
+        assert_eq!(f.alias_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(f.mount_calls.load(Ordering::Relaxed), 2);
+        competing(&u);
+        let boundary = check(&u, Requirement::FilesystemBoundaryAbsent);
+        if let Some(origin) = expected {
+            assert_eq!(boundary.state, Q::Unsatisfied, "{bindings:?}: {u:?}");
+            assert_eq!(boundary.reason, Reason::Boundary);
+            let expected_path = if origin == Origin::InitialMounts {
+                first
+            } else {
+                last
+            };
+            assert_eq!(
+                finding(&u, origin, Reason::Boundary).path,
+                Path::new(expected_path)
+            );
+        } else {
+            assert!(
+                !u.findings.iter().any(|f| f.reason == Reason::Boundary),
+                "{u:?}"
+            );
+            let one_sided = bindings.contains(&Ok(ALIAS));
+            assert_eq!(
+                boundary.state,
+                if one_sided {
+                    Q::Indeterminate
+                } else {
+                    Q::Satisfied
+                },
+                "{u:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn r2a_enclosing_mount_changes_and_missing_samples() {
+    for unavailable in [false, true] {
+        let mut f = rebound_fixture();
+        let plan = rebound_plan(&f);
+        f.alias_bindings = [Ok("/project"), Ok("/project")];
+        f.mounts.insert(ALIAS.into(), [1, 1]);
+        let mut end = f.mounts.clone();
+        end.insert(ALIAS.into(), [1, 2]);
+        f.next_mounts = Some(end);
+        if unavailable {
+            f.final_unavailable = true;
+            f.mounts.insert("/alternate/target/debug".into(), [1, 1]);
+        }
+        let u = run(&request(&plan), &f, &Inventory::default());
+        competing(&u);
+        let boundary = check(&u, Requirement::FilesystemBoundaryAbsent);
+        if unavailable {
+            finding(&u, Origin::FinalMounts, Reason::MountCoverage);
+            finding(&u, Origin::InitialMounts, Reason::Boundary);
+            assert_eq!(boundary.state, Q::Unsatisfied);
+        } else {
+            let change = finding(&u, Origin::MountComparison, Reason::MountChanged);
+            assert_eq!(change.path, Path::new(ALIAS));
+            assert_eq!(boundary.state, Q::Indeterminate);
+            assert_eq!(boundary.reason, Reason::MountChanged);
+            assert!(!u.findings.iter().any(|f| f.reason == Reason::Boundary));
+        }
+    }
 }
 
 #[test]

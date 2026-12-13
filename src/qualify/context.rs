@@ -1,8 +1,8 @@
 //! Reviewed indices describe what to check. No scan reference survives a native call.
-use super::{FileObserver, Mounts, Origin, Reason, Unit, evidence::Evidence, filesystem::object};
+use super::{FileObserver, Origin, Reason, Unit, evidence::Evidence, filesystem::object};
 use crate::{
     classify::{Effective, Via},
-    plan::{Observation, UnitAssessment},
+    plan::{Observation, Plan, UnitAssessment},
     platform::{FileId, Kind, Meta},
     policy::{Assessment, Reason as PolicyReason, Role},
     storage::{
@@ -13,6 +13,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Weak;
 use std::time::Duration;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -93,8 +94,8 @@ struct Probe {
     matched: bool,
     absent: bool,
     verified_parents: Option<Vec<AllocId>>,
-    // An observed new spelling may supply protection, never affirmative evidence.
-    rebound: Option<(NodeId, AllocId)>,
+    // One strongly bound directory per round. Either can supply protection.
+    confirmed: [Option<NodeId>; 2],
 }
 
 impl Probe {
@@ -106,7 +107,7 @@ impl Probe {
             matched: true,
             absent: false,
             verified_parents: None,
-            rebound: None,
+            confirmed: [None; 2],
         }
     }
 }
@@ -123,7 +124,6 @@ pub(super) struct Scope {
     // Traversal identity detects potential competition even on inode reuse.
     selected: BTreeMap<FileId, NodeId>,
     ancestors: BTreeMap<FileId, NodeId>,
-    aliases: BTreeSet<PathBuf>,
     changed: BTreeSet<NodeId>,
 }
 
@@ -161,6 +161,7 @@ impl Scope {
             .map(|&n| (scan.node(n).file_id(), n))
             .collect();
         let mut watched = BTreeSet::from([unit.path.clone()]);
+        let mut aliases = BTreeSet::new();
         for &id in &scope.needed {
             if stop() {
                 return None;
@@ -185,10 +186,10 @@ impl Scope {
                     if let Ok(rest) = unit.path.strip_prefix(original) {
                         let alternate = path.join(rest);
                         watched.insert(alternate.clone());
-                        scope.aliases.insert(alternate);
+                        aliases.insert(alternate);
                     }
                 } else if contains(scan, root, e.node) {
-                    scope.aliases.insert(path);
+                    aliases.insert(path);
                 }
             }
         }
@@ -249,7 +250,7 @@ impl Scope {
                 // path, or introduce a logical descendant, stays restrictive.
                 let overlap = watched.iter().any(|p| p.starts_with(path))
                     || path.starts_with(&unit.path)
-                    || scope.aliases.iter().any(|p| path.starts_with(p));
+                    || aliases.iter().any(|p| path.starts_with(p));
                 let collision = r.node.is_some_and(|id| {
                     let n = scan.node(id);
                     n.is_dir()
@@ -427,15 +428,11 @@ impl Scope {
         fs: &dyn FileObserver,
         unit: &mut Unit,
         evidence: &mut Evidence,
-        mounts: Option<&Mounts>,
+        (weak, root): (&Weak<Plan<'static>>, NodeId),
         final_pass: bool,
         stop: &dyn Fn() -> bool,
     ) {
-        if !final_pass {
-            for path in &self.aliases {
-                evidence.alias(path.clone(), mounts);
-            }
-        }
+        let round = usize::from(final_pass);
         let mut outside = BTreeSet::new();
         for probe in &mut self.probes {
             if stop() {
@@ -443,24 +440,45 @@ impl Scope {
             }
             let path = &probe.path;
             let result = fs.root_binding(path, stop);
+            let mut competes = false;
             if let Ok(binding) = &result {
                 let id = binding.entry.id();
+                let selected = self.selected.get(&id);
                 if binding.entry.kind == Kind::Dir
-                    && let Some(&old) = self.selected.get(&id).or_else(|| self.ancestors.get(&id))
+                    && let Some(&old) = selected.or_else(|| self.ancestors.get(&id))
                 {
                     let key = object(&binding.entry);
-                    if !key.weak() && probe.expected.is_none_or(|e| e.0 != key) {
-                        probe.rebound = Some((old, key));
-                        if probe.expected.is_some() {
-                            evidence.record(
-                                Origin::RootContext,
-                                Reason::CompetingObservation,
-                                path,
-                            );
+                    competes = !key.weak() && probe.expected.is_none_or(|e| e.0 != key);
+                    if !key.weak()
+                        && binding.strong_parents(path)
+                        && let Some(plan) = weak.upgrade()
+                        && plan.scan().node(old).object_id() == Some(key)
+                    {
+                        probe.confirmed[round] = Some(old);
+                        let scan = plan.scan();
+                        let footprint = if selected.is_some() {
+                            Some(path.clone())
+                        } else if contains(scan, old, root) {
+                            let original = scan.node(old).path();
+                            unit.path
+                                .strip_prefix(original)
+                                .ok()
+                                .map(|suffix| path.join(suffix))
+                        } else {
+                            None
+                        };
+                        if let Some(footprint) = footprint {
+                            if footprint != unit.path {
+                                evidence.alias(footprint, old, round);
+                            }
+                        } else if competes {
+                            // A binding above an attachment need not establish
+                            // a spelling of the unit through that attachment.
+                            evidence.record(Origin::MountComparison, Reason::MountCoverage, path);
                         }
                     }
                     if binding.entry.mount_point {
-                        if self.selected.contains_key(&id) {
+                        if selected.is_some() && probe.confirmed[round].is_some() {
                             evidence.record(Origin::DirectoryStatus, Reason::Boundary, path);
                         } else if self.edges.iter().any(|a| a.tree == old) {
                             evidence.record(
@@ -472,10 +490,24 @@ impl Scope {
                     }
                 }
             }
+            if probe.confirmed[round].is_none()
+                && let Some((key, Kind::Dir, _)) = probe.expected
+            {
+                let id = FileId {
+                    dev: key.dev,
+                    ino: key.ino,
+                };
+                if self.selected.contains_key(&id) || self.ancestors.contains_key(&id) {
+                    evidence.record(Origin::MountComparison, Reason::MountCoverage, path);
+                }
+            }
             let mut fail = |reason| {
                 probe.matched = false;
                 evidence.record(Origin::RootContext, reason, path);
             };
+            if competes {
+                fail(Reason::CompetingObservation);
+            }
             match (result, probe.expected) {
                 (Ok(binding), Some((old, kind, parent))) => {
                     let current = object(&binding.entry);
@@ -510,11 +542,12 @@ impl Scope {
                         .parent_ids()
                         .any(|id| self.selected.contains_key(&id));
                     if inside
-                        || probe.rebound.is_some()
                         || (binding.entry.kind == Kind::Dir
                             && outside.contains(&binding.entry.id()))
                     {
-                        fail(Reason::CompetingObservation);
+                        if !competes {
+                            fail(Reason::CompetingObservation);
+                        }
                     } else if binding.entry.btime == 0 || !binding.strong_parents(path) {
                         fail(Reason::RootUnresolved);
                     }
@@ -537,42 +570,46 @@ impl Scope {
 
     pub(super) fn records(
         &mut self,
-        scan: &ScanResult,
         evidence: &mut Evidence,
         path: &Path,
         stop: &dyn Fn() -> bool,
-    ) -> Option<Vec<RootRecord>> {
+    ) -> Option<(Vec<RootRecord>, Vec<RootRecord>)> {
         let mut invalid = BTreeSet::new();
         let mut out = Vec::new();
+        let mut alternatives = Vec::new();
         for p in &self.probes {
             if stop() {
                 return None;
             }
-            // One confirmed sample can still expose protection after drift.
-            // The failure in the other sample independently bars a match.
-            if p.expected.is_some() && p.verified_parents.is_none() {
+            if p.expected.is_some_and(|(_, kind, _)| {
+                p.verified_parents.is_none() || (kind == Kind::Dir && !p.matched)
+            }) {
                 invalid.extend(p.records.iter().copied());
             }
-            if let Some((old, key)) = p.rebound
-                && scan.node(old).object_id() == Some(key)
-                && let Some(&id) = self.mapped.get(&old)
-            {
-                let Some(mut record) = p
-                    .records
-                    .first()
-                    .and_then(|&i| scan.roots().get(i))
-                    .cloned()
-                else {
+            // Anchor-only probes can detect competition. Roots of a replay
+            // still come from reviewed request spellings.
+            if p.matched || p.records.is_empty() {
+                continue;
+            }
+            for (round, old) in p.confirmed.into_iter().enumerate() {
+                let Some(old) = old.filter(|&old| round == 0 || p.confirmed[0] != Some(old)) else {
                     continue;
                 };
-                record.status = if self.trees.contains(&old) {
+                let Some(&node) = self.mapped.get(&old) else {
+                    continue;
+                };
+                let status = if self.trees.contains(&old) {
                     RootStatus::Duplicate
                 } else {
                     RootStatus::Covered
                 };
-                record.node = Some(id);
-                record.issue = None;
-                out.push(record);
+                alternatives.push(RootRecord {
+                    requested: p.path.clone(),
+                    path: Some(p.path.clone()),
+                    status,
+                    node: Some(node),
+                    issue: None,
+                });
             }
         }
         for (i, mut record) in self.records.drain(..) {
@@ -596,7 +633,7 @@ impl Scope {
             record.issue = None;
             out.push(record);
         }
-        Some(out)
+        Some((out, alternatives))
     }
 
     pub(super) fn corresponds(&self, live: &ScanResult, stop: &dyn Fn() -> bool) -> bool {

@@ -49,9 +49,9 @@ fixed. For each candidate Sweep uses the following evidence.
    One listing can bind several requests at the same spelling. Independently
    check other resolved spellings before and after traversal. Require strong
    endpoint identity and kind, stable strong parent walks and, for a file,
-   the same observed parent and raw entry name. Include alternate unit
-   spellings in both mount samples. Never follow a symbolic link or infer
-   correspondence from case or Unicode equivalence.
+   the same observed parent and raw entry name. Check alternate unit
+   spellings against the applicable mount samples. Never follow a symbolic
+   link or infer correspondence from case or Unicode equivalence.
 4. Omit an unrelated request only after checking its reviewed relationships,
    possible overlap with the dependency paths and both live samples.
    A separate endpoint must not coincide with a relevant directory, name
@@ -86,6 +86,10 @@ context alone establishes no policy requirement. Affirmative absence of
 protected descendants requires complete membership, root and registry
 correspondence and equivalent policy replay. A known protected descendant,
 conflict or drift is retained even when a different check is incomplete.
+If a spelling changes binding, replay distinct strongly matched bindings
+individually with the canonical classifier and assessor. Each such replay
+can establish protection and competition. Only the reviewed projection can
+confirm correspondence.
 See the [dependency inventory and controls](research/multi-root-qualification.md).
 
 ### Registry comparison
@@ -132,6 +136,17 @@ unit or its descendants by raw path components. For example, a mount under
 ordinary context. An ancestor mount appearing, disappearing or changing fsid
 leaves coverage uncertain. Churn elsewhere has no effect. Matching never
 adds a path to the walk or to the selection.
+
+For an alternate spelling, use the mount sample from the same round as
+its confirmed binding. An alias of the unit or a selected descendant covers
+that spelling and paths beneath it. An alias of an ancestor covers the unit's
+stored suffix when the reviewed tree establishes that suffix. An ancestor
+binding across an attachment can leave the alternate route unresolved.
+When a spelling changes binding, each confirmed scope keeps its own
+sample. A later binding cannot make an earlier mount applicable. Compare
+enclosing mounts when both rounds establish the same scope. A missing
+sample or a one-sided scope leaves coverage incomplete. The probes and the
+mount tables bracket the inspection and can observe separate instants.
 
 Either sample, a directory mount flag or a parent/child device transition
 can disprove boundary absence. This includes same-device mounts, newly
