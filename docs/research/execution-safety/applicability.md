@@ -38,14 +38,22 @@ No cleanup operation was run. This supplements E4. It establishes no
 Darwin layout frequency, OS semantics, population rate or regeneration
 guarantee.
 
-The reader captures names and no-follow metadata twice, builds an arena
-with `ScanBuilder`, runs the real classifier, shared plan and selection,
-and replays the second capture through `Request::inspect` for potential
-units. It models a single project root, clear mount status, equivalent
+The original reader captured names and no-follow metadata twice, built an arena
+with `ScanBuilder`, ran the real classifier, shared plan and selection,
+and replayed the second capture through `Request::inspect` for potential
+units. It modeled a single project root, clear mount status, equivalent
 empty location registry and a quiet inventory. These are **injected
 controls**. Neither the Darwin scanner nor live OS visibility, owner or
 registry checks ran here. See [E5](experiments.md#e5--qualification-coverage)
-for actual Darwin replay constraints.
+for the original Darwin replay constraints.
+
+Under [7a.R1](../../qualification.md#registry-comparison), the reader
+independently resolves a synthetic home with no environment overrides
+and simulated absent configuration files at review and inspection.
+The stable control requires an equivalent registry. Withholding the
+live observation must yield an incomplete registry and indeterminate
+protected-descendant absence. These remain injected controls. The tables
+below retain the [original run](https://github.com/ziflex/sweep/tree/980ec94902134ff4c0736e792eb406194fb30fad/tests).
 
 ## Observations
 

@@ -9,11 +9,13 @@ use std::os::unix::fs::{MetadataExt, symlink};
 use std::process::Command;
 use std::sync::Arc;
 use sweep::{
-    classify::{Locations, classify},
+    classify::{RegistryContext, classify_registry},
     plan::{Plan, QualificationState as Q, Requirement, Status},
-    platform::darwin::{Backend, Darwin, live::Live},
+    platform::darwin::{Backend, Darwin, config, live::Live},
     policy::Precondition as P,
-    qualify::{Coverage, Index, Outcome, ProcessObserver, Request, ResourceUse},
+    qualify::{
+        Coverage, Index, Outcome, ProcessObserver, Reason, RegistryStatus, Request, ResourceUse,
+    },
     scanner::{CancelToken, Engine, ScanOptions},
     targets,
 };
@@ -252,8 +254,28 @@ impl ProcessObserver for NoInventory {
 #[allow(clippy::disallowed_methods)]
 fn qualification_contexts() {
     const MODE: &str = "SWEEP_RESEARCH_CONTEXT";
-    let Ok(mode) = std::env::var(MODE) else {
-        for mode in ["fixed", "default-brew"] {
+    const CASES: &[&str] = &[
+        "home",
+        "project",
+        "npm",
+        "go",
+        "both",
+        "env-change",
+        "tool",
+        "disjoint",
+        "covered",
+        "duplicate",
+        "bare",
+        "unrelated",
+        "after-review",
+        "special",
+        "protected",
+        "sibling",
+        "user-brew",
+    ];
+    let Ok(case) = std::env::var(MODE) else {
+        for &case in CASES {
+            let tmp = scratch();
             let mut child = Command::new(std::env::current_exe().unwrap());
             child
                 .args([
@@ -263,184 +285,193 @@ fn qualification_contexts() {
                     "--nocapture",
                 ])
                 .env_clear()
-                .env("TMPDIR", std::env::temp_dir())
-                .env(MODE, mode);
-            if mode == "fixed" {
+                .env("TMPDIR", tmp.path())
+                .env("HOME", tmp.path().join("home"))
+                .current_dir(tmp.path())
+                .env(MODE, case);
+            if case != "user-brew" {
                 child.env("HOMEBREW_CACHE", "/fixture/brew");
             }
-            assert!(child.status().unwrap().success());
+            assert!(child.status().unwrap().success(), "{case}");
         }
         return;
     };
+    let case = case.as_str();
+    assert!(CASES.contains(&case));
     assert!(std::env::vars_os().all(|(k, _)| {
-        [MODE, "TMPDIR", "HOMEBREW_CACHE", "__CF_USER_TEXT_ENCODING"]
-            .iter()
-            .any(|s| k == *s)
-    }));
-    let cases = if mode == "fixed" {
-        &[
-            "home",
-            "project",
-            "npm",
-            "go",
-            "both",
-            "env-change",
-            "tool",
-            "disjoint",
-            "covered",
-            "duplicate",
-            "bare",
-            "unrelated",
-            "after-review",
-            "special",
-            "protected",
-            "sibling",
-        ][..]
-    } else {
-        &["default-brew"][..]
-    };
-    for &case in cases {
-        let tmp = scratch();
-        let home = tmp.path();
-        let project = home.join("work/project");
-        let target = project.join("target");
-        fs::create_dir_all(target.join("debug")).unwrap();
-        fs::create_dir(home.join("other")).unwrap();
-        if matches!(case, "unrelated" | "after-review") {
-            // Both cases also pass a simple cache signature check.
-            fs::write(
-                project.join("Cargo.toml"),
-                b"[package]\nname=\"lab\"\nversion=\"0.1.0\"\n[lib]\npath=\"lib.rs\"\n",
-            )
-            .unwrap();
-            fs::write(project.join("lib.rs"), b"").unwrap();
-            fs::write(
-                target.join("CACHEDIR.TAG"),
-                b"Signature: 8a477f597d28d172789f06886806bc55\n",
-            )
-            .unwrap();
-        } else {
-            fs::write(project.join("Cargo.toml"), b"").unwrap();
-            fs::write(target.join("CACHEDIR.TAG"), b"").unwrap();
-        }
-        fs::write(target.join("debug/out"), b"x").unwrap();
-        if matches!(case, "go" | "both") {
-            let go = home.join("Library/Application Support/go");
-            fs::create_dir_all(&go).unwrap();
-            fs::write(go.join("env"), b"GOCACHE=/fixture/cache\n").unwrap();
-        }
-        if matches!(case, "npm" | "both") {
-            fs::write(home.join(".npmrc"), b"cache=/fixture/cache\n").unwrap();
-        }
-        match case {
-            "unrelated" => fs::write(target.join("personal-notes"), b"x").unwrap(),
-            "special" => symlink("debug/out", target.join("link")).unwrap(),
-            "protected" => fs::write(target.join("auth.json"), b"").unwrap(),
-            _ => (),
-        }
-        let get = |key: &str| match (case, key) {
-            ("env-change", "GOCACHE") => Some("/fixture/previous".to_owned()),
-            ("protected", "CODEX_HOME") => Some(target.to_string_lossy().into_owned()),
-            _ => targets::system_getenv(key),
-        };
-        // Model an absent system brew.env at discovery. Never open host configuration.
-        let mut resolved = targets::resolve(&targets::Env {
-            home: home.to_owned(),
-            getenv: &get,
-            read_file: &|p| {
-                if p.starts_with(home) {
-                    targets::system_read_file(p)
-                } else {
-                    None
-                }
-            },
-            probe: None,
-        });
-        if case == "tool" {
-            resolved
-                .iter_mut()
-                .find(|t| t.id == "pkg.npm")
-                .unwrap()
-                .source = targets::Source::Tool;
-        }
-        let locations = Locations::from_targets(home, &resolved);
-        let roots = match case {
-            "project" => vec![project.clone()],
-            "disjoint" => vec![project.clone(), home.join("other")],
-            "covered" => vec![home.to_owned(), project.clone()],
-            "duplicate" => vec![project.clone(), project.clone()],
-            "bare" => vec![target.clone()],
-            _ => vec![home.to_owned()],
-        };
-        let scan = Arc::new(
-            Engine::new(Darwin::new(Backend::Bulk), 2)
-                .scan(&ScanOptions::new(roots), &CancelToken::new(), None)
-                .unwrap(),
-        );
-        let labels = classify(&scan, &locations, 0, &|| false).unwrap();
-        let plan = Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap());
-        let mut selection = plan.selection();
-        for c in plan
-            .candidates()
-            .iter()
-            .filter(|c| c.status() == Status::Potential)
-        {
-            selection.select(&plan, c.id()).unwrap();
-        }
-        let count = selection.ids(&plan).unwrap().count();
-        println!("{case} potential={count}");
-        if matches!(case, "bare" | "protected") {
-            assert_eq!(count, 0);
-            continue;
-        }
-        assert_eq!(count, 1);
-        let req = Request::new(&plan, &selection, 1).unwrap();
-        match case {
-            "after-review" => fs::write(target.join("personal-notes"), b"x").unwrap(),
-            "sibling" => fs::write(home.join("new"), b"x").unwrap(),
-            _ => (),
-        }
-        let report = req.inspect(&Live, &NoInventory, &|| false, &|_| {});
-        let unit = &report.units()[0];
-        let state = |req| {
-            unit.checks
-                .iter()
-                .find(|c| c.requirement == req)
-                .unwrap()
-                .state
-        };
-        let nonprocess = [
-            Requirement::Policy(P::IdentityRevalidated),
-            Requirement::Policy(P::ObservationComplete),
-            Requirement::FilesystemBoundaryAbsent,
-            Requirement::Policy(P::NoProtectedDescendants),
+        [
+            MODE,
+            "HOME",
+            "TMPDIR",
+            "HOMEBREW_CACHE",
+            "__CF_USER_TEXT_ENCODING",
         ]
-        .map(state);
-        println!(
-            "{case} {nonprocess:?} {:?} {:?}",
-            unit.outcome,
-            unit.findings.iter().map(|f| &f.reason).collect::<Vec<_>>()
-        );
-        assert_eq!(state(Requirement::NoActiveWriter), Q::Indeterminate);
-        assert_eq!(state(Requirement::Policy(P::AppStopped)), Q::Indeterminate);
-        let expected = match case {
-            "home" | "project" | "unrelated" => [Q::Satisfied; 4],
-            "after-review" | "sibling" => [
-                Q::Indeterminate,
-                Q::Unsatisfied,
-                Q::Indeterminate,
-                Q::Indeterminate,
-            ],
-            _ => [Q::Satisfied, Q::Satisfied, Q::Satisfied, Q::Indeterminate],
-        };
-        assert_eq!(nonprocess, expected);
-        assert_eq!(
-            unit.outcome,
-            if matches!(case, "after-review" | "sibling" | "env-change") {
-                Outcome::Blocked
-            } else {
-                Outcome::Insufficient
-            }
-        );
+        .iter()
+        .any(|s| k == *s)
+    }));
+    let tmp = std::env::current_dir().unwrap();
+    assert!(tmp.starts_with("/private/tmp"));
+    assert_eq!(tmp, std::env::temp_dir());
+    let home = &tmp.join("home");
+    assert_eq!(std::env::var_os("HOME").unwrap(), home.as_os_str());
+    fs::create_dir(home).unwrap();
+    if case == "user-brew" {
+        // A winning user key keeps both native passes away from host /etc.
+        fs::create_dir(home.join(".homebrew")).unwrap();
+        fs::write(
+            home.join(".homebrew/brew.env"),
+            b"HOMEBREW_CACHE=/fixture/brew\n",
+        )
+        .unwrap();
     }
+    let project = home.join("work/project");
+    let target = project.join("target");
+    fs::create_dir_all(target.join("debug")).unwrap();
+    fs::create_dir(home.join("other")).unwrap();
+    if matches!(case, "unrelated" | "after-review") {
+        // Both cases also pass a simple cache signature check.
+        fs::write(
+            project.join("Cargo.toml"),
+            b"[package]\nname=\"lab\"\nversion=\"0.1.0\"\n[lib]\npath=\"lib.rs\"\n",
+        )
+        .unwrap();
+        fs::write(project.join("lib.rs"), b"").unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+    } else {
+        fs::write(project.join("Cargo.toml"), b"").unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), b"").unwrap();
+    }
+    fs::write(target.join("debug/out"), b"x").unwrap();
+    if matches!(case, "go" | "both") {
+        let go = home.join("Library/Application Support/go");
+        fs::create_dir_all(&go).unwrap();
+        fs::write(go.join("env"), b"GOCACHE=/fixture/cache\n").unwrap();
+    }
+    if matches!(case, "npm" | "both") {
+        fs::write(home.join(".npmrc"), b"cache=/fixture/cache\n").unwrap();
+    }
+    match case {
+        "unrelated" => fs::write(target.join("personal-notes"), b"x").unwrap(),
+        "special" => symlink("debug/out", target.join("link")).unwrap(),
+        "protected" => fs::write(target.join("auth.json"), b"").unwrap(),
+        _ => (),
+    }
+    let resolved = targets::resolve_observed(
+        home.to_owned(),
+        &|key| match (case, key) {
+            ("env-change", "GOCACHE") => Some("/fixture/previous".into()),
+            ("protected", "CODEX_HOME") => Some(target.as_os_str().to_owned()),
+            _ => std::env::var_os(key),
+        },
+        &config::discover,
+        (case == "tool").then_some(
+            &(|name: &str, _: &[&str]| (name == "npm").then(|| "/fixture/tool".into()))
+                as &targets::ProbeFn<'_>,
+        ),
+        &|| false,
+    );
+    let registry = Arc::new(RegistryContext::from(&resolved));
+    let roots = match case {
+        "project" => vec![project.clone()],
+        "disjoint" => vec![project.clone(), home.join("other")],
+        "covered" => vec![home.to_owned(), project.clone()],
+        "duplicate" => vec![project.clone(), project.clone()],
+        "bare" => vec![target.clone()],
+        _ => vec![home.to_owned()],
+    };
+    let scan = Arc::new(
+        Engine::new(Darwin::new(Backend::Bulk), 2)
+            .scan(&ScanOptions::new(roots), &CancelToken::new(), None)
+            .unwrap(),
+    );
+    let labels = classify_registry(&scan, registry, 0, &|| false).unwrap();
+    let plan = Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap());
+    let mut selection = plan.selection();
+    for c in plan
+        .candidates()
+        .iter()
+        .filter(|c| c.status() == Status::Potential)
+    {
+        selection.select(&plan, c.id()).unwrap();
+    }
+    let count = selection.ids(&plan).unwrap().count();
+    println!("{case} potential={count}");
+    if matches!(case, "bare" | "protected") {
+        assert_eq!(count, 0);
+        return;
+    }
+    assert_eq!(count, 1);
+    let req = Request::new(&plan, &selection, 1).unwrap();
+    match case {
+        "after-review" => fs::write(target.join("personal-notes"), b"x").unwrap(),
+        "sibling" => fs::write(home.join("new"), b"x").unwrap(),
+        _ => (),
+    }
+    let report = req.inspect(&Live, &NoInventory, &|| false, &|_| {});
+    let unit = &report.units()[0];
+    let state = |req| {
+        unit.checks
+            .iter()
+            .find(|c| c.requirement == req)
+            .unwrap()
+            .state
+    };
+    let nonprocess = [
+        Requirement::Policy(P::IdentityRevalidated),
+        Requirement::Policy(P::ObservationComplete),
+        Requirement::FilesystemBoundaryAbsent,
+        Requirement::Policy(P::NoProtectedDescendants),
+    ]
+    .map(state);
+    println!(
+        "{case} {nonprocess:?} {:?} {:?} {:?}",
+        unit.registry,
+        unit.outcome,
+        unit.findings.iter().map(|f| &f.reason).collect::<Vec<_>>()
+    );
+    assert_eq!(state(Requirement::NoActiveWriter), Q::Indeterminate);
+    assert_eq!(state(Requirement::Policy(P::AppStopped)), Q::Indeterminate);
+    match case {
+        "tool" => {
+            assert_eq!(unit.registry, RegistryStatus::Incomplete);
+            assert!(
+                unit.findings
+                    .iter()
+                    .any(|f| f.reason == Reason::ToolContext)
+            );
+        }
+        "env-change" => {
+            assert_eq!(unit.registry, RegistryStatus::Changed);
+            assert!(unit.needs_new_plan);
+            assert!(
+                unit.findings
+                    .iter()
+                    .any(|f| f.reason == Reason::PolicyChanged)
+            );
+        }
+        _ => assert_eq!(unit.registry, RegistryStatus::Equivalent),
+    }
+    let expected = match case {
+        "home" | "project" | "unrelated" | "npm" | "go" | "both" | "user-brew" => [Q::Satisfied; 4],
+        "after-review" | "sibling" => [
+            Q::Indeterminate,
+            Q::Unsatisfied,
+            Q::Indeterminate,
+            Q::Indeterminate,
+        ],
+        _ => [Q::Satisfied, Q::Satisfied, Q::Satisfied, Q::Indeterminate],
+    };
+    assert_eq!(nonprocess, expected);
+    assert_eq!(
+        unit.outcome,
+        if matches!(case, "after-review" | "sibling" | "env-change") {
+            Outcome::Blocked
+        } else {
+            Outcome::Insufficient
+        }
+    );
 }

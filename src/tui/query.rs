@@ -11,7 +11,7 @@
 
 use super::listing::sort_keyed;
 use super::state::{Measure, Sort, TypeFilter, contains_folded, fold};
-use crate::classify::{Analysis, Locations};
+use crate::classify::{Analysis, RegistryContext};
 use crate::platform::Kind;
 use crate::storage::{AllocId, LinkGroup, Node, NodeId, ScanResult};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
@@ -70,7 +70,7 @@ pub struct SelectionSpec {
 /// Classifies the whole result against the resolved registered locations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassifySpec {
-    pub locations: Arc<Locations>,
+    pub locations: Arc<RegistryContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,9 +383,11 @@ pub fn execute(q: &Query, cancelled: &dyn Fn() -> bool) -> Option<Output> {
         Spec::Files(s) => largest_files(&q.result, s, cancelled).map(Output::Files),
         Spec::Selection(s) => selection(&q.result, s, cancelled).map(Output::Selection),
         // Built from `q.result` itself, so the only failure is cancellation.
-        Spec::Classify(s) => Analysis::compute(&q.result, &s.locations, q.generation, cancelled)
-            .ok()
-            .map(|a| Output::Classified(AnalysisHandle(Arc::new(a)))),
+        Spec::Classify(s) => {
+            Analysis::compute_registry(&q.result, s.locations.clone(), q.generation, cancelled)
+                .ok()
+                .map(|a| Output::Classified(AnalysisHandle(Arc::new(a))))
+        }
     }
 }
 

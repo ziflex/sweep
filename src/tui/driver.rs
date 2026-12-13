@@ -15,7 +15,7 @@
 //! bounded(1) latest-wins (a slow UI sees the newest snapshot, never a
 //! backlog).
 
-use crate::classify::Locations;
+use crate::classify::RegistryContext;
 use crate::platform::{FsError, Provider, Volume};
 use crate::report::RootLabel;
 use crate::scanner::{CancelToken, Engine, Exclude, Progress, ScanError, ScanOptions};
@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Environment lookup, configuration reader and probe for target discovery.
-pub type GetEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-pub type ReadFile = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+pub type GetEnv = Arc<dyn Fn(&str) -> Option<std::ffi::OsString> + Send + Sync>;
+pub type ReadFile = Arc<targets::ReadConfig<'static>>;
 pub type Probe = Arc<targets::ProbeFn<'static>>;
 /// `statfs` of the volume holding a path.
 pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
@@ -98,7 +98,7 @@ pub enum DriverEvent {
         labels: Arc<Vec<RootLabel>>,
         /// Registered locations resolved for this generation (classification
         /// input); empty when discovery failed for an explicit scan.
-        locations: Arc<Locations>,
+        locations: Arc<RegistryContext>,
     },
     /// No result: discovery was interrupted or the scan could not run.
     Failed {
@@ -276,7 +276,7 @@ fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start, 
             return out.send(failed("interrupted during target discovery".into(), true));
         }
         (Scope::Paths(p), Ok((_, _, locs))) => (p.clone(), Vec::new(), locs),
-        (Scope::Paths(p), Err(_)) => (p.clone(), Vec::new(), Locations::default()),
+        (Scope::Paths(p), Err(_)) => (p.clone(), Vec::new(), RegistryContext::default()),
         (Scope::Defaults, Ok((roots, labels, locs))) => (roots, labels, locs),
         (Scope::Defaults, Err(e)) => return out.send(failed(e.to_string(), false)),
     };
@@ -357,7 +357,7 @@ fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start, 
     }
 }
 
-type Discovered = (Vec<PathBuf>, Vec<RootLabel>, Locations);
+type Discovered = (Vec<PathBuf>, Vec<RootLabel>, RegistryContext);
 
 fn discover<P: Provider>(
     engine: &Engine<P>,
@@ -368,15 +368,14 @@ fn discover<P: Provider>(
     let getenv = env.getenv.clone();
     let read_file = env.read_file.clone();
     let probe = s.request.probe.then(|| env.probe.clone());
-    let ts = engine.run_blocking(&s.cancel, move || {
-        targets::resolve(&targets::Env {
-            home,
-            getenv: &*getenv,
-            read_file: &*read_file,
-            probe: probe.as_deref(),
+    let cancel = s.cancel.clone();
+    let resolved = engine.run_blocking(&s.cancel, move || {
+        targets::resolve_observed(home, &*getenv, &*read_file, probe.as_deref(), &|| {
+            cancel.is_cancelled()
         })
     })?;
-    let locations = Locations::from_targets(&env.home, &ts);
+    let locations = RegistryContext::from(&resolved);
+    let ts = resolved.targets;
     let (roots, labels) = ts
         .into_iter()
         .map(|t| {

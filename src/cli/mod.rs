@@ -43,9 +43,9 @@ pub struct Version {
 pub type ProviderFactory<'a, P> = dyn Fn(Option<&str>) -> Result<P, String> + 'a;
 
 /// Environment lookup (shared with target discovery on the worker pool).
-pub type GetEnv = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-/// Configuration file reader (see [`targets::system_read_file`]).
-pub type ReadFile = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+pub type GetEnv = Arc<dyn Fn(&str) -> Option<std::ffi::OsString> + Send + Sync>;
+/// Configuration file reader (see [`targets::ReadConfig`]).
+pub type ReadFile = Arc<targets::ReadConfig<'static>>;
 /// Tool query runner, used only with `--probe`.
 pub type Probe = Arc<ProbeFn<'static>>;
 /// Volume of a path (`statfs`); shared because the explorer looks volumes
@@ -520,20 +520,17 @@ impl<P: Provider> Deps<'_, P> {
         &self,
         engine: &Engine<P>,
         probe: bool,
-    ) -> Result<Vec<targets::Target>, Fail> {
+    ) -> Result<targets::Resolution, Fail> {
         let home = self.home.clone();
         let getenv = self.getenv.clone();
         let read_file = self.read_file.clone();
         let probe_fn = probe.then(|| self.probe.clone());
+        let cancel = self.cancel.clone();
         engine
             .run_blocking(&self.cancel, move || {
-                let env = targets::Env {
-                    home,
-                    getenv: &*getenv,
-                    read_file: &*read_file,
-                    probe: probe_fn.as_deref(),
-                };
-                targets::resolve(&env)
+                targets::resolve_observed(home, &*getenv, &*read_file, probe_fn.as_deref(), &|| {
+                    cancel.is_cancelled()
+                })
             })
             .map_err(|e| match e {
                 ScanError::Interrupted => Fail::Exit(
@@ -715,7 +712,10 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
         // Every default target is a root: whether it exists is decided by
         // root resolution inside the (cancellable) scan, not by a separate
         // synchronous check. Missing ones are reported as not present.
-        for t in d.resolve_targets(&engine, a.common.probe.enabled())? {
+        for t in d
+            .resolve_targets(&engine, a.common.probe.enabled())?
+            .targets
+        {
             roots.push(t.path.clone());
             labels.push(RootLabel {
                 id: t.id.into(),
@@ -785,7 +785,7 @@ fn scan<P: Provider>(
     opts.cross_devices = t.cross_devices;
     let cancel = d.cancel.clone();
     let res = if d.progress && !t.no_progress {
-        let width = progress::terminal_width(&*d.getenv);
+        let width = progress::terminal_width(&|k| (d.getenv)(k).and_then(|v| v.into_string().ok()));
         let mut p = progress::Printer::new(&mut *d.stderr, d.home.clone(), width);
         let mut cb = |s: &scanner::Progress| p.update(s);
         let r = engine.scan(&opts, &cancel, Some(&mut cb));
@@ -942,7 +942,7 @@ fn run_artifacts<P: Provider>(
     t: &Traversal,
     paths: &[PathBuf],
 ) -> Res {
-    use crate::classify::{self, Ecosystem, GroupBy, Locations, Selector, Summary};
+    use crate::classify::{self, Ecosystem, GroupBy, RegistryContext, Selector, Summary};
     let mut plan = validate(&t.input, &t.sort, a.top)?;
     let min_size = match a.min_size {
         Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
@@ -971,12 +971,12 @@ fn run_artifacts<P: Provider>(
     // as a tool's home.
     let targets = d.resolve_targets(&engine, t.probe.enabled())?;
     let res = scan(d, &engine, roots, &plan, &t.input)?;
-    let locs = Locations::from_targets(&d.home, &targets);
+    let locs = Arc::new(RegistryContext::from(&targets));
     let cancel = d.cancel.clone();
     let stop = || cancel.is_cancelled();
     let t0 = Instant::now();
     let interrupted = || Fail::Exit(EXIT_INTERRUPTED, "interrupted during classification".into());
-    let cls = classify::classify(&res, &locs, 0, &stop).ok_or_else(interrupted)?;
+    let cls = classify::classify_registry(&res, locs, 0, &stop).ok_or_else(interrupted)?;
     let sum = Summary::compute(&res, &cls, &stop).map_err(|e| match e {
         classify::ComputeError::Cancelled => interrupted(),
         e => Fail::Exit(EXIT_ERROR, e.to_string()),
@@ -1020,7 +1020,7 @@ fn run_plan<P: Provider>(
     min_size: Option<&str>,
     top: i64,
 ) -> Res {
-    use crate::classify::{Locations, classify};
+    use crate::classify::{RegistryContext, classify_registry};
     use crate::plan::{Error, Plan};
 
     let mut traversal = validate(input, "allocated", top)?;
@@ -1055,8 +1055,8 @@ fn run_plan<P: Provider>(
         Error::Cancelled | Error::InterruptedScan => interrupted(),
         other => Fail::Exit(EXIT_ERROR, other.to_string()),
     };
-    let locs = Locations::from_targets(&d.home, &resolved);
-    let classification = classify(&res, &locs, 0, &stop).ok_or_else(interrupted)?;
+    let locs = Arc::new(RegistryContext::from(&resolved));
+    let classification = classify_registry(&res, locs, 0, &stop).ok_or_else(interrupted)?;
     let plan = Plan::build(&res, &classification, &stop).map_err(plan_error)?;
     let opts = report::PlanOptions {
         top: top as usize,
@@ -1074,7 +1074,7 @@ fn run_plan<P: Provider>(
 fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) -> Res {
     let provider = (d.provider)(None).map_err(Fail::Usage)?;
     let engine = Engine::new(provider, scanner::default_workers());
-    let ts = d.resolve_targets(&engine, probe.enabled())?;
+    let ts = d.resolve_targets(&engine, probe.enabled())?.targets;
     // Presence is root resolution without traversal, on the pool, so a
     // hung mount cannot block cancellation.
     let paths: Vec<PathBuf> = ts.iter().map(|t| t.path.clone()).collect();

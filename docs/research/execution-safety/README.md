@@ -40,7 +40,7 @@ The following revisions supersede **research recommendations only**.
 | Can Sweep exclude active and future writers? | [7a.1](../cleanup-qualification.md#task-7a1-complete-native-workflow) detected known use but could not establish shutdown. [E4](experiments.md#e4--cargo-contention) found profile-specific contention. Whole-directory Cargo cleanup can skip the locks. |
 | Can the kernel restrict deletion to a previously checked object? | [E1–E3](experiments.md) found effective busy and link-count controls. A closed replacement still disappeared with all four flags. An open directory FD also remained usable after relocation. |
 | Does an empty listing constrain directory removal? | On this APFS build, ordinary late content stopped removal. A newly added one-byte `._late` file disappeared along with its directory. Even a held FD and a surviving hard link failed to protect the corresponding child names. See [the AppleDouble case](native-contracts.md#directory-removal). |
-| Would a narrower policy be usable? | In 17 designed cases, 15 reached inspection and only three passed the four non-process checks. One of those included unrelated data. Even the small Cargo fixture had multiply linked files. Population prevalence remains unknown. |
+| Would a narrower policy be usable? | In the original E5 run, 15 of 17 designed cases reached inspection and only three passed the four non-process checks. One of those included unrelated data. Even the small Cargo fixture had multiply linked files. Population prevalence remains unknown. |
 
 The last two namespace failures are independent. A compare-and-remove
 primitive for a final name alone would still leave the directory's
@@ -61,8 +61,36 @@ staging, recovery promise or guaranteed space release. Keeping directories
 would change the unit and still leave file replacement exposed.
 
 Reconsider only on new evidence for dedicated purpose and effect-time
-protection, followed by a real passing Darwin example. Improving registry
-replay alone could help review but cannot resolve those blockers.
+protection, followed by a real passing Darwin example. Registry replay
+improves review but cannot resolve those blockers.
+
+## Verification after 7a.R1
+
+The [original fixtures](https://github.com/ziflex/sweep/tree/980ec94902134ff4c0736e792eb406194fb30fad/tests)
+reproduce the historical methods in [E1–E5](experiments.md) and
+[E6](applicability.md). The current fixtures use the
+[7a.R1 registry contract](../../qualification.md#registry-comparison).
+The results below are separate from those measurements.
+
+On Darwin, each scenario now runs in a child with its own synthetic
+home. The supervisor in [E5](experiments.md#reproduction-and-isolation)
+ran 17 cases and 15 reached inspection. Seven passed all four non-process
+checks, including the unrelated file. Stable npm, Go and combined settings
+now matched. A user Homebrew file also matched. Its winning key keeps
+both passes away from host configuration, so this case replaces the
+historical default Homebrew lookup and does not retest it.
+
+Tool provenance remained incomplete. Environment drift blocked the unit
+and required a new plan. All three multiple-root cases had equivalent
+registries and still lacked sufficient policy context. Neither process
+requirement was satisfied in any inspected case.
+
+The E6 reader compiled for Linux x86-64. The Docker environment exposed
+additional network interfaces, so the isolation check stopped the run
+before any layout trials. A separate temporary macOS test exercised
+the reader on one synthetic target. The equivalent and missing registry
+controls, injected process associations and metadata changes passed.
+The ten-layout results remain historical.
 
 ## Reading guide
 

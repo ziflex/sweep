@@ -1,5 +1,8 @@
 # Performance
 
+See [Miri qualification](miri.md) and its [CI.1 measurements](research/ci1-miri.md)
+for interpreter costs and runner time. The benchmarks below measure the product.
+
 ## Setup
 
 | | |
@@ -903,3 +906,64 @@ and representative path capacity respectively. The small difference reflects
 path length. These counts exclude fixed unit and check fields, process hits
 and temporary traversal memory. The permanent order and saturation regressions
 verify the bound without timing thresholds.
+
+## Registry reconstruction
+
+Local macOS 26.7.3 arm64, Rust 1.100.1, test profile, disposable home,
+six small Cargo projects under one root. Run
+`cargo test --locked --test registry -- --nocapture`. The baseline used
+the same fixtures with the original location and observer interfaces at
+`6dfeede`, restricting discovery reads to the fixture home. Each cell
+shows **registry / whole request** median microseconds over 11 repetitions
+for **1 · 3 · 6** selected units in that order. The registry measurement
+times a separate loop of N reconstructions. Request timing includes its own
+reconstructions, native filesystem checks and policy replay, with process
+inventory injected as unavailable to isolate the cost. No timing threshold
+is asserted.
+
+| Fixture | File observations/unit, before → after | Live bytes/unit after | Before (µs) | After (µs) |
+|---|---|---|---|---|
+| absent | 2 → 2 | 0 | 123/984 · 391/3072 · 775/5974 | 227/1134 · 679/3383 · 1378/6883 |
+| npm | 2 → 2 | 39 | 127/1002 · 366/3097 · 748/6019 | 251/1157 · 751/3594 · 1461/6924 |
+| go | 2 → 2 | 42 | 155/1071 · 449/3134 · 896/6244 | 308/1198 · 943/3705 · 1832/7289 |
+| both | 2 → 2 | 81 | 154/1063 · 441/2916 · 910/6134 | 336/1228 · 971/3647 · 1933/7163 |
+| large | 2 → 2 | 1048576 | 127/997 · 352/2834 · 706/5918 | 467/1359 · 1271/3962 · 2509/8030 |
+| shadow | 1 → 0 | 0 | 99/984 · 280/2756 · 556/5600 | 100/974 · 288/3022 · 583/5736 |
+| brew | 4 → 3 | 30 | 166/1064 · 511/3180 · 975/6164 | 326/1244 · 954/3559 · 1890/7046 |
+
+Counts are logical calls to the file observer from the fixture dependencies,
+including absent files. Each new observation binds twice on success.
+Before, all live reads were metadata only. Multiply calls and bytes by
+the number of units per request. For example, six combined units take
+12 observations and 486 bytes. All cases fix Homebrew by environment
+except **brew**, which supplies the user file. **Shadow** disables Go
+and fixes both npm keys by environment. **Large** pads npm with a comment
+to the read limit. The original policy check was indeterminate for every
+case except **absent**. All seven now establish equivalent registry and
+policy evidence. All remain insufficient overall.
+
+The `bounded_fixture_observations` counters measured peak raw buffer
+capacities of 0, 65, 1,048,577 and 0 bytes for absent, 64-byte, limit
+and fully shadowed npm files respectively. Only one file buffer is live.
+Parsed paths, transient bindings and allocations are additional. Median
+whole child peak RSS from three fresh `/usr/bin/time -l` runs per case
+was 5,242,880 → 5,373,952 bytes for absence, 5,242,880 → 5,455,872
+for both and 6,242,304 → 7,274,496 for the limit. These peaks include
+startup, discovery, scanning and repeated requests. They are indicative,
+not allocator bounds. At most two configuration descriptors overlap by
+construction. The complete native workflow counted four descriptors both
+before and after inspection.
+
+With real process inventory, one six-unit stable npm run took 1,096.21 ms
+(1,086.45 ms inventory), and one with six active associations took
+899.47 ms (892.01 ms inventory). Cancellation during inventory took
+7.43 ms from request start. These are individual observations with
+variable process populations. A deterministic cancellation after
+descriptor verification prevented the content read. A gated observer
+also left exploration and shutdown responsive. A blocked syscall has no
+latency bound.
+
+A fixture changes npm between units one and two. The first retains the
+match and the remaining five report drift. Reusing one answer for all six
+would lose that observation interval. Reconstruct per candidate and share
+only the immutable reviewed context. See the [native controls](research/cleanup-qualification.md#task-7ar1-registry-reconstruction).

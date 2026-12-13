@@ -133,29 +133,26 @@ new child, **reject C**. The proposed amendments are insufficient today.
 
 ## Practical replay limits
 
-[Live registry reconstruction](../../../src/platform/darwin/live.rs)
-checks presence without opening configuration. [Projection](../../../src/qualify/filesystem.rs)
-requires a single original requested root and independent registry
-equivalence. It compares even immediate siblings along the lineage.
-A stable single home root can work given reproducible context. A narrower
-project root reduces sibling exposure but does not remove registry
-dependencies. No change to presentation limits can fix either problem.
+[7a.R1](../cleanup-qualification.md#task-7ar1-registry-reconstruction)
+added independent, passive registry reconstruction for each inspected unit.
+[Projection](../../../src/qualify/filesystem.rs) still requires a single
+original requested root and compares immediate siblings along the lineage.
+A narrower project root reduces sibling exposure but retains the registry
+dependencies.
 
-- [Target resolution](../../../src/targets/config.rs) consults the npm
-  user file, applicable Go file and unshadowed Homebrew files. Darwin's
-  `/etc` alias can obstruct the metadata-only walk even with no user file.
-  A probe-derived location cannot be silently replaced by a default.
-  E5 found zero complete replays in four configuration cases and three
-  stable multi-root cases. These scenarios cannot estimate failure
-  rates in the developer population.
-- [Bounded config reads](../../../src/targets/file.rs) already enforce
-  regular-file identity, nonblocking open, a byte limit and UTF-8. They
-  follow config symlinks intentionally and discovery collapses errors to
-  fallback. They do not independently prove unchanged bytes through
-  replay. A separate reviewed observer could preserve typed absence,
-  rejection and drift, reproduce only applicable keys and compare effective
-  locations without retaining secrets. It must address linked configs,
-  concurrent in-place changes and privacy before reading any new data.
+- [Registry comparison](../../qualification.md#registry-comparison) checks
+  effective locations, provenance and applicable dependencies. Supported
+  npm, Go and Homebrew settings can now match. A known change blocks the
+  unit. Tool-derived locations and unresolved reads leave gaps even if
+  fallback paths agree.
+- [Bounded configuration reads](../../targets.md#configuration-read-contract)
+  support linked configuration files, including the standard Darwin
+  `/etc` arrangement. Each pass verifies its own bindings. Metadata cannot
+  establish continuous byte stability.
+- [Original E5](experiments.md#e5--qualification-coverage) found zero
+  complete replays in four configuration cases and three stable multi-root
+  cases. See the [separate rerun](README.md#verification-after-7ar1)
+  for the revised controls. Neither sample estimates population rates.
 - A proposed narrower projection must account for every scanner-established
   alias, root status, attachment, opaque ancestor, marker, relevant sibling
   and registered location. Prove equivalence to full classification and

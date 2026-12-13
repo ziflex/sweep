@@ -353,6 +353,16 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
                 u.outcome,
                 u.entries
             ));
+            use crate::qualify::RegistryStatus;
+            match u.registry {
+                RegistryStatus::Equivalent => {
+                    live.push("  Registered locations and sources matched".into())
+                }
+                RegistryStatus::Changed => {
+                    live.push("  Registered location or source changed".into())
+                }
+                RegistryStatus::Unobserved | RegistryStatus::Incomplete => (),
+            }
             if !u.examined {
                 live.push("  No filesystem observations reported".into())
             }

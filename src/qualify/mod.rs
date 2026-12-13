@@ -3,6 +3,8 @@
 
 mod evidence;
 mod filesystem;
+mod registry;
+pub use registry::RegistryStatus;
 pub mod process;
 #[cfg(test)]
 mod tests;
@@ -125,6 +127,12 @@ pub enum Reason {
     DirectoryChanged,
     Unreadable(i32),
     UnobservedContext,
+    ConfigInaccessible,
+    ConfigRejected,
+    ConfigBinding,
+    ConfigChanged,
+    Environment,
+    ToolContext,
     PolicyChanged,
     ProtectedDescendant,
     SpecialEntry,
@@ -158,6 +166,12 @@ impl std::fmt::Display for Reason {
             Self::DirectoryChanged => "directory changed during inspection",
             Self::Unreadable(errno) => return write!(f, "read failed (errno {errno})"),
             Self::UnobservedContext => "project or registry context incomplete",
+            Self::ConfigInaccessible => "applicable configuration inaccessible",
+            Self::ConfigRejected => "configuration or location setting unsupported",
+            Self::ConfigBinding => "configuration binding unresolved",
+            Self::ConfigChanged => "configuration changed during observation",
+            Self::Environment => "environment input unresolved",
+            Self::ToolContext => "tool-derived location cannot be reproduced passively",
             Self::PolicyChanged => "reviewed policy evidence changed",
             Self::ProtectedDescendant => "protected content detected",
             Self::SpecialEntry => "special entry requires further review",
@@ -194,6 +208,7 @@ pub struct Unit {
     pub findings: Vec<Finding>,
     pub entries: usize,
     pub examined: bool,
+    pub registry: RegistryStatus,
     pub needs_new_plan: bool,
     pub access_time_differences: usize,
     pub uses: Vec<ResourceUse>,
@@ -310,6 +325,7 @@ impl Request {
                 findings: Vec::new(),
                 entries: 0,
                 examined: false,
+                registry: RegistryStatus::Unobserved,
                 needs_new_plan: false,
                 access_time_differences: 0,
                 uses: Vec::new(),

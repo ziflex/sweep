@@ -73,8 +73,9 @@ merge or delete it from here.
     thread. A `done`/`Complete` progress snapshot means the immutable result
     already exists.
 14. **Safe configuration reads.** Configuration files go through
-    `targets::read_config`: regular files only (checked before opening and on
-    the descriptor), non-blocking open, size-limited with rejection rather than
+    the shared `targets::file` reader (see docs/targets.md). Require regular
+    files (checked before opening and on the descriptor), non-blocking
+    open, size limits with rejection rather than
     truncation, valid UTF-8, never executed.
 15. **One terminal owner.** Only the explorer's UI thread owns the terminal,
     through `tui::terminal::Session`: every terminal change is recorded before
@@ -198,13 +199,17 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
-| Miri (portable modules) | `cargo +nightly miri test --lib -- storage report::units platform::attrbuf classify:: policy:: plan:: qualify:: tui::review::` |
+| Miri (portable library) | `python3 scripts/miri.py` ([qualification and inventory](docs/miri.md)) |
 | Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
 | Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
 
 ## Verification requirements before a change is done
 
 * fmt, clippy `-D warnings`, all tests and the release build pass locally.
+* For each new or renamed portable library test, review its invariant and
+  update the exact ID in `scripts/miri.txt`. Run `python3 scripts/miri.py --check`
+  to compare with Linux Miri discovery. Keep full native workloads and
+  explain native-only coverage in the inventory.
 * New behaviour has tests that use `tempfile` or `MemFs`. Tests must not read
   the developer's real data or depend on installed tools; `tests/darwin.rs`
   creates its own fixtures (the only exceptions are the `#[ignore]` qualification

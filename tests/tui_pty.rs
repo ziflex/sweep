@@ -182,6 +182,7 @@ fn sweep(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_sweep"));
     c.env_clear()
         .env("HOME", home)
+        .env("HOMEBREW_CACHE", home.join("brew"))
         .env("PATH", "/usr/bin:/bin")
         .env("TERM", "xterm-256color")
         .current_dir(home);
@@ -549,7 +550,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
     let env = DriverEnv {
         home: PathBuf::from("/home/u"),
         getenv: Arc::new(|_: &str| None),
-        read_file: Arc::new(|_: &Path| None),
+        read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
         probe: Arc::new(|_: &str, _: &[&str]| None),
         volume_of: Arc::new(|_: &Path| {
             Err(sweep::platform::FsError::os(
@@ -574,10 +575,19 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
                 std::time::Instant::now(),
             )?;
             if case == "qualify-cancel" {
-                rt.set_inspector(sweep::tui::live::Inspect(Arc::new(|_, _, progress| {
+                rt.set_inspector(sweep::tui::live::Inspect(Arc::new(|_, stop, progress| {
                     progress(sweep::qualify::Progress::Processes);
-                    // Simulate a non-interruptible kernel call in this isolated child.
-                    std::thread::park();
+                    let _ = sweep::targets::resolve_observed(
+                        "/fixture".into(),
+                        &|_| None,
+                        &|_, _| {
+                            // Simulate a non-interruptible configuration call in this child.
+                            std::thread::park();
+                            Err(sweep::targets::ConfigError::Cancelled)
+                        },
+                        None,
+                        stop,
+                    );
                     Err("fixture released".into())
                 })));
             }

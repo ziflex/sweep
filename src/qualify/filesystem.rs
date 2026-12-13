@@ -29,11 +29,7 @@ pub struct Directory {
 pub trait FileObserver: Send + Sync {
     fn mounts(&self) -> Result<Mounts, i32>;
     /// Original registered locations can only support affirmative policy replay when independently reproduced.
-    fn live_locations(
-        &self,
-        _expected: &crate::classify::Locations,
-        _stop: &dyn Fn() -> bool,
-    ) -> Option<crate::classify::Locations> {
+    fn live_registry(&self, _stop: &dyn Fn() -> bool) -> Option<crate::classify::RegistryContext> {
         None
     }
     fn directory(
@@ -126,7 +122,8 @@ pub(super) fn inspect(
     let mut policy_time = Duration::ZERO;
     let mut replayed = false;
     let result = (|| -> Result<(), Failure> {
-        let expired = || (Reason::Superseded, unit.path.clone());
+        let subject = unit.path.clone();
+        let expired = || (Reason::Superseded, subject.clone());
         let plan = weak.upgrade().ok_or_else(expired)?;
         let scan = plan.scan();
         let c = plan.candidate(&unit.id).map_err(|_| expired())?;
@@ -161,15 +158,14 @@ pub(super) fn inspect(
             })
             .collect();
         drop(plan);
-        let fresh = fs.live_locations(&locs, stop);
-        let complete_context = single_scope && fresh.as_ref() == Some(locs.as_ref());
-        let registry_changed = fresh.as_ref().is_some_and(|l| l != locs.as_ref());
-        if registry_changed {
-            observed.record(Origin::Registry, Reason::PolicyChanged, &unit.path);
-        } else if !complete_context {
+        // Legacy classifications carry no original observation contract.
+        // Never resolve the host registry for those synthetic or missing inputs.
+        let fresh = locs.evidence.as_ref().and_then(|_| fs.live_registry(stop));
+        let replay_locations = super::registry::compare(&locs, fresh, unit, observed);
+        let complete_context = single_scope && unit.registry == super::RegistryStatus::Equivalent;
+        if !single_scope {
             observed.record(Origin::Registry, Reason::UnobservedContext, &unit.path);
         }
-        let replay_locations = fresh.as_ref().unwrap_or(&locs);
         // Recreate every observed ancestor binding for each walk. A moved
         // directory must never validate its path through a replacement parent.
         let bindings_for = |id| {
@@ -384,8 +380,6 @@ pub(super) fn inspect(
             issue: None,
         }];
         let scoped = live.finish(roots, Default::default());
-        let labels = classify(&scoped, replay_locations, 0, stop)
-            .ok_or_else(|| (Reason::Cancelled, unit.path.clone()))?;
         let Some(live_root) =
             crate::storage::locate::find(&scoped, unit.path.as_os_str().as_bytes())
         else {
@@ -395,43 +389,52 @@ pub(super) fn inspect(
         let registry = crate::policy::Registry::builtin()
             .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
         let tools = crate::policy::ToolContext::default();
-        let assessor = crate::policy::Assessor::new(&scoped, &labels, &registry, &tools, stop)
-            .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
-        let assessment = assessor.assess(live_root);
-        let effective = labels
-            .effective(&scoped, live_root)
-            .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
-        let same_rules = effective
-            .primary
-            .into_iter()
-            .chain(effective.also)
-            .map(|e| {
-                (
-                    e.rule,
-                    e.confidence,
-                    e.provenance,
-                    matches!(e.via, crate::classify::Via::Direct),
-                )
-            })
-            .eq(expected_rules);
-        let equivalent = same_rules && UnitAssessment::from(&assessment) == expected_assessment;
-        if assessment.disposition == Disposition::Protected {
-            let example = assessment.reasons.iter().find_map(|reason| match reason {
-                crate::policy::Reason::Descendants {
-                    strictest: Disposition::Protected,
-                    example,
-                    ..
-                } => Some(scoped.node(*example).path()),
-                _ => None,
-            });
-            observed.record(
-                Origin::Replay,
-                Reason::ProtectedDescendant,
-                example.as_deref().unwrap_or(&unit.path),
-            );
-        }
-        if !equivalent && complete_context && !incomplete {
-            observed.record(Origin::Replay, Reason::PolicyChanged, &unit.path);
+        // The confirmed live subset may omit a previously registered location.
+        // Also retain restrictive results under the reviewed context in that
+        // case. Only complete live evidence can confirm correspondence.
+        let fallback = (replay_locations.targets.len() < locs.locations.targets.len())
+            .then_some(&locs.locations);
+        for locations in std::iter::once(&replay_locations).chain(fallback) {
+            let labels = classify(&scoped, locations, 0, stop)
+                .ok_or_else(|| (Reason::Cancelled, unit.path.clone()))?;
+            let assessor = crate::policy::Assessor::new(&scoped, &labels, &registry, &tools, stop)
+                .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
+            let assessment = assessor.assess(live_root);
+            let effective = labels
+                .effective(&scoped, live_root)
+                .map_err(|_| (Reason::InspectionFailed, unit.path.clone()))?;
+            let same_rules = effective
+                .primary
+                .into_iter()
+                .chain(effective.also)
+                .map(|e| {
+                    (
+                        e.rule,
+                        e.confidence,
+                        e.provenance,
+                        matches!(e.via, crate::classify::Via::Direct),
+                    )
+                })
+                .eq(expected_rules.iter().copied());
+            let equivalent = same_rules && UnitAssessment::from(&assessment) == expected_assessment;
+            if assessment.disposition == Disposition::Protected {
+                let example = assessment.reasons.iter().find_map(|reason| match reason {
+                    crate::policy::Reason::Descendants {
+                        strictest: Disposition::Protected,
+                        example,
+                        ..
+                    } => Some(scoped.node(*example).path()),
+                    _ => None,
+                });
+                observed.record(
+                    Origin::Replay,
+                    Reason::ProtectedDescendant,
+                    example.as_deref().unwrap_or(&unit.path),
+                );
+            }
+            if !equivalent && complete_context && !incomplete {
+                observed.record(Origin::Replay, Reason::PolicyChanged, &unit.path);
+            }
         }
         replayed = true;
         policy_time = t.elapsed();

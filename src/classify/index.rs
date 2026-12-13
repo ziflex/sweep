@@ -245,7 +245,7 @@ pub struct BuildStats {
 /// same result.
 #[derive(Debug, Clone)]
 pub struct Classification {
-    pub(crate) locations: std::sync::Arc<super::Locations>,
+    pub(crate) locations: std::sync::Arc<super::RegistryContext>,
     /// The result it was built from (the only identity that counts).
     scan: ScanIdentity,
     generation: u64,

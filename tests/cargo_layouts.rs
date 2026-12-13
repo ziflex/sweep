@@ -10,15 +10,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use sweep::{
-    classify::{Locations, classify},
+    classify::{RegistryContext, classify_registry},
     plan::{Plan, QualificationState as Q, Requirement, Status},
     platform::{Kind, Meta},
     policy::Precondition,
     qualify::{
         Coverage, Directory, FileObserver, Index, Mounts, Outcome, ProcessObserver, Reason,
-        Request, ResourceUse, Source, process::Use,
+        RegistryStatus, Request, ResourceUse, Source, process::Use,
     },
     storage::{AllocId, ChildSpec, NodeId, RootRecord, RootStatus, ScanBuilder, State},
+    targets::{ConfigRead, resolve_observed},
 };
 
 fn metadata(path: &Path) -> Meta {
@@ -51,6 +52,19 @@ fn key(m: Meta) -> AllocId {
         ino: m.ino,
         btime: m.btime,
     }
+}
+
+// Resolve the same synthetic inputs afresh for each pass. No host settings
+// or reviewed answers are available to the live observer.
+fn registry(stop: &dyn Fn() -> bool) -> RegistryContext {
+    let resolved = resolve_observed(
+        "/lab/home".into(),
+        &|_| None,
+        &|_, _| Ok(ConfigRead::absent()),
+        None,
+        stop,
+    );
+    RegistryContext::from(&resolved)
 }
 
 #[derive(Clone, Default)]
@@ -130,7 +144,7 @@ impl Replay {
             }],
             Default::default(),
         ));
-        let labels = classify(&scan, &Locations::default(), 0, &|| false).unwrap();
+        let labels = classify_registry(&scan, Arc::new(registry(&|| false)), 0, &|| false).unwrap();
         Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap())
     }
 }
@@ -141,8 +155,8 @@ impl FileObserver for Replay {
     fn mounts(&self) -> Result<Mounts, i32> {
         Ok(Mounts::from([("/".into(), [1, 1])]))
     }
-    fn live_locations(&self, expected: &Locations, _: &dyn Fn() -> bool) -> Option<Locations> {
-        (!self.missing_context).then(|| expected.clone())
+    fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<RegistryContext> {
+        (!self.missing_context).then(|| registry(stop))
     }
     fn directory(
         &self,
@@ -243,7 +257,15 @@ fn controls(request: &Request, stable: &Replay, target: &Path) {
     }
     let mut gap = stable.clone();
     gap.missing_context = true;
-    assert!(inspect(&gap).units()[0].checks.iter().any(|c| c.requirement
+    let report = inspect(&gap);
+    let unit = &report.units()[0];
+    assert_eq!(unit.registry, RegistryStatus::Incomplete);
+    assert!(
+        unit.findings
+            .iter()
+            .any(|f| f.reason == Reason::UnobservedContext)
+    );
+    assert!(unit.checks.iter().any(|c| c.requirement
         == Requirement::Policy(Precondition::NoProtectedDescendants)
         && c.state == Q::Indeterminate));
     for reason in [
@@ -387,6 +409,7 @@ fn cargo_layouts() {
         let report = request.inspect(&fresh, &fresh, &|| false, &|_| {});
         let unit = &report.units()[0];
         assert_eq!(unit.outcome, Outcome::Insufficient);
+        assert_eq!(unit.registry, RegistryStatus::Equivalent);
         assert_eq!(unit.checks.len(), 6);
         for c in &unit.checks {
             assert_eq!(

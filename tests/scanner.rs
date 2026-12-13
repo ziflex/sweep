@@ -1497,3 +1497,40 @@ fn live_mount_findings_are_independent_of_scan_workers_and_cross_devices() {
         assert_eq!(fs.stats.open_now.load(Ordering::SeqCst), 0);
     }
 }
+
+#[test]
+fn cancelled_registry_read_releases_worker_without_observing_more_files() {
+    use sweep::targets::{ConfigRead, resolve_observed};
+    let engine = Engine::new(sample_fs(), 1);
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let (enter, entered) = crossbeam_channel::bounded(1);
+    let (release, gate) = crossbeam_channel::bounded(0);
+    let (done, result) = crossbeam_channel::bounded(1);
+    let t = token.clone();
+    let waiter = std::thread::spawn(move || {
+        entered.recv().unwrap();
+        t.cancel();
+    });
+    let task = engine.run_blocking(&token, move || {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let _ = resolve_observed(
+            "/fixture".into(),
+            &|_| None,
+            &|_, _| {
+                assert_eq!(calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed), 0);
+                enter.send(()).unwrap();
+                gate.recv().unwrap();
+                Ok(ConfigRead::absent())
+            },
+            None,
+            &|| stop.is_cancelled(),
+        );
+        done.send(calls.into_inner()).unwrap();
+    });
+    assert!(matches!(task, Err(ScanError::Interrupted)));
+    waiter.join().unwrap();
+    release.send(()).unwrap();
+    assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    assert!(run_with(&engine, &opts(&["/data"])).complete());
+}

@@ -38,12 +38,16 @@ independent gates before investing in execution.
 
 ## 2. Focused read-only work
 
-Each row is a separate reviewable prerequisite for the coverage it claims.
+[7a.R1](../cleanup-qualification.md#task-7ar1-registry-reconstruction)
+addressed registry replay for read-only qualification. Retain its
+[comparison rules](../../qualification.md#registry-comparison) and negative
+controls. A matching registry alone cannot establish root coverage.
+
+Each remaining row is a separate reviewable prerequisite for the coverage it claims.
 Some could improve read-only Review even if execution is deferred.
 
 | Task | Deliverable | Acceptance controls |
 |---|---|---|
-| Registry replay | Preserve typed discovery outcomes, provenance and applicable config dependencies. Review privacy before any additional bounded reads. | Absent, present, inaccessible, aliased, changed, FIFO, oversized, invalid UTF-8, shadowed and tool-derived inputs. No content in diagnostics. No fallback interpreted as verified absence. |
 | Root context | Derive exact required ancestors, siblings, registry evidence and attachment closure with `storage::locate`. | Differential comparison to full classifier and assessor across root order, aliases, disjoint, covered, duplicate, unexamined, nested, protected and competing trees. Unknown correspondence still blocks. |
 | Owner and volume evidence | Read and bind UID, permissions, ACL effects, file flags, local APFS identity, mount and sharing limitations separately from scan measurements. | Temp fixtures plus injected denied, absent and contradictory fields, same-device boundaries and drift. No ownership or mount manipulation on a host. |
 | Process coverage | Distinguish unavailable, denied, lost, incomplete, saturated, unstable, weak and known use with bounded data. | Controlled child plus deterministic injected cases. Preserve positive associations and privacy. Never infer absence from quiet coverage. |

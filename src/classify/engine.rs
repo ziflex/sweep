@@ -34,6 +34,29 @@ pub struct Locations {
     pub targets: Vec<(&'static str, Vec<u8>, Source)>,
 }
 
+/// Resolved classification inputs with their original dependency evidence.
+/// Bare Locations remain useful for standalone classification but lack proof.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegistryContext {
+    pub(crate) locations: Locations,
+    pub(crate) evidence: Option<crate::targets::Evidence>,
+}
+impl From<&crate::targets::Resolution> for RegistryContext {
+    fn from(r: &crate::targets::Resolution) -> Self {
+        Self {
+            locations: Locations::from_targets(&r.home, &r.targets),
+            evidence: Some(r.evidence.clone()),
+        }
+    }
+}
+impl From<Locations> for RegistryContext {
+    fn from(locations: Locations) -> Self {
+        Self {
+            locations,
+            evidence: None,
+        }
+    }
+}
 impl Locations {
     pub fn from_targets(home: &Path, targets: &[Target]) -> Locations {
         Locations {
@@ -486,6 +509,22 @@ pub fn classify(
     generation: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Classification> {
+    classify_registry(
+        res,
+        std::sync::Arc::new(locs.clone().into()),
+        generation,
+        cancelled,
+    )
+}
+
+/// Retain the exact registry context used to build this classification.
+pub fn classify_registry(
+    res: &ScanResult,
+    context: std::sync::Arc<RegistryContext>,
+    generation: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Classification> {
+    let locs = &context.locations;
     let t0 = Instant::now();
     let c = Compiled::new();
     let mut raw: Vec<Raw> = Vec::new();
@@ -626,7 +665,7 @@ pub fn classify(
         alts,
         stats,
     );
-    classification.locations = std::sync::Arc::new(locs.clone());
+    classification.locations = context;
     Some(classification)
 }
 

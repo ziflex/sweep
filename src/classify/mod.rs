@@ -25,7 +25,7 @@ pub mod rules;
 pub mod summary;
 
 pub use analysis::Analysis;
-pub use engine::{Locations, classify, find_node};
+pub use engine::{Locations, RegistryContext, classify, classify_registry, find_node};
 pub use index::{BuildStats, Classification, Effective, Evidence, IndexMemory, Label, Tag, Via};
 pub use model::{
     Basis, Confidence, Ecosystem, Evid, Expect, Kind, Layer, Marker, Place, Provenance, Rule,

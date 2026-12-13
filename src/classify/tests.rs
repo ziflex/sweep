@@ -890,15 +890,41 @@ fn cancellation_returns_nothing() {
     for i in 0..5_000 {
         fx.file(format!("d{i}/f").as_bytes(), 1);
     }
-    let res = fx.build();
-    assert!(classify(&res, &locations(), 1, &|| true).is_none());
-    let c = classify(&res, &locations(), 1, &|| false).unwrap();
+    check_cancellation(&fx.build());
+}
+
+#[test]
+fn cancellation_at_first_walk_checkpoint() {
+    let mut fx = Fx::new(HOME);
+    // The walk processes leaves inline. Root + 4094 leaves puts the first
+    // queued directory at visit 4096, with another still on the stack.
+    for i in 0..4094 {
+        fx.dir(format!("d{i}").as_bytes());
+    }
+    fx.file(b"pending/a", 1).file(b"remaining/b", 1);
+    check_cancellation(&fx.build());
+}
+
+fn check_cancellation(res: &ScanResult) {
+    assert!(classify(res, &locations(), 1, &|| true).is_none());
+    let c = classify(res, &locations(), 1, &cancel_never).unwrap();
+    assert!(c.build_stats().directories >= 4096);
+
+    // Guard against accidentally moving the cancellation to a later phase.
+    let mut visits = 0;
+    let walk = summary::walk(res, &c, &|| true, |_, _| {
+        visits += 1;
+        true
+    });
+    assert_eq!(walk.err(), Some(ComputeError::Cancelled));
+    assert_eq!(visits, 4096);
+    assert!(visits < res.len());
     assert_eq!(
-        Summary::compute(&res, &c, &|| true).err(),
+        Summary::compute(res, &c, &|| true).err(),
         Some(ComputeError::Cancelled)
     );
     assert_eq!(
-        unclassified_locations(&res, &c, 0, &|| true).err(),
+        unclassified_locations(res, &c, 0, &|| true).err(),
         Some(ComputeError::Cancelled)
     );
 }

@@ -253,8 +253,9 @@ layout experiments. E6 is portable supporting evidence only.
 
 **Read-only prerequisites — pending maintainer approval**
 
-- **Current and evidence.** E5 had eight unresolved context cases without
-  injected drift or special entries. E2/E3 and E6 show independent barriers.
+- **Current and evidence.** Original E5 had eight unresolved context cases
+  without injected drift or special entries. [7a.R1](README.md#verification-after-7ar1)
+  improved configuration replay. E2/E3 and E6 show independent barriers.
 - **Alternatives.** Stop, improve context alone or prioritize fundamental
   feasibility with independently useful observer work.
 - **Recommend.** Follow the [ordered gates](implementation-plan.md).

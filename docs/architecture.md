@@ -346,6 +346,26 @@ symlinks, FIFOs, NFD names, > one buffer of entries) and on `/usr`,
 safe, bounds-checked Rust in `platform::attrbuf`, tested on synthetic and
 truncated buffers on every platform (and under Miri in CI).
 
+### Registry observations
+
+`targets::resolve_observed` runs the static definitions in
+`targets/registry.rs` once over captured inputs and the supported parsers.
+`Resolution` pairs ordinary target values with per-target dependency evidence
+in registry order. `classify::RegistryContext` shares the locations and this
+evidence immutably through classification and the plan. Only the values
+feed the rules. Neither the scanner nor the policy assessor reads a file
+for resolution. Classification from bare `Locations` remains available
+without evidence of original discovery.
+
+Discovery runs on the existing engine pool. Live reconstruction uses the
+separate qualification worker once per candidate, without a probe, expected
+locations or a cross-unit cache. The Darwin configuration observer holds at
+most one parent and one file descriptor at once and releases both before
+replay. Only this reader resolves configuration links. Namespace checks
+and scanner traversal retain their no-follow contract. See the
+[read and privacy limits](targets.md#configuration-read-contract) and
+[comparison rules](qualification.md#registry-comparison).
+
 ### Classification (`classify`)
 
 A pure function of two inputs: the immutable `ScanResult` and the resolved
@@ -378,7 +398,8 @@ it. Grouped accounting keeps entry-oriented figures
 (exclusive, by effective confidence, with their contributors) apart from
 root-oriented ones (inclusive, computed per selector).
 Behaviour, evidence and the rule inventory: [classification.md](classification.md).
-The module has no `unsafe` and no OS code, so it is covered by Miri in CI.
+Miri covers the portable engine, index and accounting. Ordinary tests also
+verify documentation inventories and the full cancellation workload.
 
 ### Cleanup policy (`policy`)
 
@@ -666,6 +687,16 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
+
+### Interpreter qualification
+
+[Portable qualification](miri.md) checks the exact Linux library inventory
+against both Miri discovery and the passing ordinary Linux suite. Miri
+exercises portable representation, ownership, synchronization and
+state transitions, including the parser's borrowed buffer boundary.
+Darwin calls still require native fixtures and the macOS sanitizer gate.
+Selection belongs to verification tooling and introduces no product
+configuration or runtime dependencies.
 
 ## Technology decisions
 
