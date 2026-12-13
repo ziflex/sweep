@@ -2,95 +2,103 @@
 
 [Admission](admission.md) · [Race windows](race-inventory.md) · [Outcomes](outcomes.md)
 
-Design for review only. No production state, command, wire format,
-persistent record or permission is introduced. The accepted
-[request](../../../src/qualify/mod.rs) has a unique stamp, scan and
-plan identities and caller revision. Report paths, timestamps and JSON
-are unsuitable substitutes.
-
 ## Scope and lifetime
 
-Selection expresses interest. Qualification supplies evidence for a
-particular request. A future explicit local confirmation would cover
-one reviewed operation after admission, subject to revalidation.
-Do not present a confirmable action while the required protection or
-evidence is unavailable.
+This describes a future local interactive operation. There is no new
+command, JSON field, permission in policy or serializable grant. The
+existing [request](../../../src/qualify/mod.rs) accepts only nonempty
+potential whole Cargo selections. Its report records an interval and
+owns no descriptors. Never relax that constructor to accept arbitrary
+nodes or consume a historical report as authority.
 
-Bind all of the following together in the owning process.
+| Phase | Required transition |
+|---|---|
+| Select | The user opens explicit review of one manual selection or one potential Cargo handle. Refuse an empty, mixed, overlapping, multiple or foreign selection. Do not silently narrow ordinary Review. |
+| Prepare | Bind the owning session, `ScanIdentity` and selection revision in both modes. Add the exact `NodeId` for manual, or `PlanIdentity` and opaque `CandidateId` for Cargo. Mint a distinct process-local attempt identity. Freeze the complete ordered manifest and reserve resources. |
+| Qualify | Bind a unique qualification request to the attempt and gather fresh evidence. Require every applicable condition, including each prior maintainer decision. Refuse a competing operation. A blocker, expired owner or failed reservation prevents confirmation. |
+| Await confirmation | Display mode, exact escaped names and ancestry, all members regardless of filters, operation, irreversible loss, incomplete visibility, versioned risks, possible partial results and unknown physical savings. For Cargo include workspace, profiles, purpose, lifecycle, disruption and rebuild cost. Default to decline. |
+| Authorize | Only a distinct explicit confirmation of that still-current display creates a one-use grant. Bind the attempt and request identities, scope, findings, intervals, ruleset, profile, policy and contract versions, ordered effects, evidence dependencies and disclosed consequences. No edits to the binding. |
+| Consume | Transfer immediately by ownership to the idle serial executor. No copy, persistence, waiting queue, second consumer, retry or resume. A failed transfer burns the grant. |
+| Revalidate | After consumption, before changing anything, independently rerun all applicable evidence for the entire manifest. Check cancellation, parent chain, identity, exact membership, links, effective rights, policy, registry, mounts, capabilities and fresh process coverage. Bind the new pass to the consumed attempt. Require unchanged scope and approved evidence classes. |
+| Execute | Dispatch only frozen steps satisfying the checks below. Each must meet its [outcome standard](outcomes.md#what-the-record-must-distinguish) before another step. |
+| Finish | Publish the per-entry record and terminal outcome. Retire the attempt and mark the snapshot historical for execution. Any further action requires fresh review. |
 
-- Exact scan and plan instances, selection revision and set of opaque
-  candidate handles, distinct request identity, current profile and
-  policy versions. Re-selecting the same handles after an edit is new work.
-- One operation type, proposed as direct whole-unit removal. Include
-  the exact manifest, protected scope, ancestry and consequences for
-  **all** selected units, independent of filters. Neither a relocated
-  object nor an additional entry can become a new operand.
-- [Independent purpose](purpose.md), exact link groups, retained and
-  changing metadata, effect limits, registry and owner evidence, versioned
-  activity and gap rules, and collection intervals. Keep the reviewed
-  baseline immutable even as confirmed effects change the remainder.
-- Show every affected project, profile and workspace, permanent removal,
-  possible interruption of consumers, lost build progress, recomputation,
-  possible partial results and unknown physical release. State each approved
-  residual risk separately. Acknowledging downtime cannot waive a scope,
-  data or use veto. A file-only or staging operation needs different
-  evidence and a different decision.
-
-Allow one immediate handoff to revalidation. No queue, retry, background
-resume, export, time-based freshness promise or reusable authorization.
-A grant expires when consumed, cancelled, superseded, abandoned, suspended
-before handoff, or separated from its live session. Any edit, rescan
-attempt, request replacement, scope drift, changed consequence, newly
-applicable finding or lost evidence retires it. Raw timing and unrelated
-process counts may differ without changing the evidence class. Rebuild
-the binding on every new attempt. A failed rescan retaining historical
-Review state never restores a grant.
-
-## Transitions
-
-| From | Required event or evidence | To |
-|---|---|---|
-| Review | Freeze exact handles, operation and manifest against current plan. Verify resource budget. | Prepared |
-| Prepared | Independently qualify all candidates for this proposal. Every applicable gate passes and no competing operation owns the scope. | Awaiting authorization |
-| Awaiting authorization | Owner explicitly accepts the displayed, still-current scope, consequences and approved limitations. | Authorized |
-| Authorized | Consume once immediately in the owning session. Compare binding and check cancellation before any effect. | Revalidating |
-| Revalidating | Obtain fresh evidence across the entire selection. Bind parents, entries, policy, use, boundaries and continuing control. Match what was reviewed. | Executing |
-| Executing | Before each next step compare remaining membership, ancestry, name, object, policy anchors, storage and control. Re-screen each later unit. | Executing only on success |
-| Executing | Every reviewed effect confirmed, all required postchecks accounted for and no unresolved effects. | Completed |
-| Any active state | Mandatory contradiction, insufficient evidence or stale binding before effects. | Blocked |
-| Any active state | Decline, cancellation or abandonment before effects. | Cancelled |
-| Any active state | Operational failure before effects with zero effects established. | Failed |
-| Executing | Stop with some confirmed effects and remaining or unverified work. Preserve the trigger separately. | Partially completed |
-| Any issued call | Effect cannot be resolved, including loss of the result. | Outcome uncertain, retaining known progress |
-
-All terminal states consume the attempt. A late cancellation after the last
-verified effect cannot undo completion. Record its timing. Cancellation
-while a call is outstanding means stop requested until the result is known.
-Loss of the process itself may leave no report. A future session cannot
-claim it observed an uncertain transition in the previous process.
+Invalidate on any selection edit, even if undone, **any** rescan attempt,
+plan or request replacement, changed mode, changed consequences, detected
+drift, new veto, worse applicable gaps, cancellation, suspension, abandonment
+or session loss. Reject stale confirmation input, including queued input
+from an earlier display. A failed or cancelled rescan may retain browsing
+state but cannot revive a grant. A mode switch always starts a new review. Compare coverage by cause and class. Unrelated PID totals
+and interval timing can vary. Required object comparison fields stay pinned. Require immediate handoff and a fresh
+pass even after a short review. No expiry interval guarantees freshness.
 
 ## Execution discipline
 
-Propose one serial owner and one outstanding effect. Validate the whole
-selection before the first change. Process disjoint units in deterministic
-raw path order and manifest members in deterministic child-before-parent
-order. Keep only the active directory chain, verified unit parent and
-bounded temporary descriptors. Preflight the maximum depth, descriptor
-budget, manifest size and result slots across the selection. A failed
-reservation blocks before the first effect. No path-based fallback at
-depth limits. Preserve the terminal owner's independent restoration path.
+Reserve manifest bytes, entry and depth limits, outcome slots and descriptor
+headroom before confirmation and recheck availability after consumption.
+[Budget](native-contracts.md#resource-budget) the active chain, verified
+parent, next descriptor, enumerator and platform overhead. Refuse an
+unqualified depth, cost or capacity. Do not fall back to path traversal.
 
-A read-only qualification can continue inspecting verified siblings to
-collect findings. For execution, skipping one entry violates whole-unit
-expectations. Skipping just its unit would retain progress elsewhere but
-might miss a common mount, parent, process or registry change. **Stop the
-entire selection** at the first contradiction, evidence gap, cancellation
-or error. No best effort, automatic restart or narrowing an authorization
-to a conveniently passing subset.
+Use one iterative postorder, siblings sorted by stored bytes. Rewalk from
+the trusted anchor, rebind the affected ancestry and compare the exact
+expected remainder, current policy dependencies and applicable rights,
+mounts, links, capabilities and activity before each call. Check a file
+without retaining a self-conflicting open file descriptor. For directories
+require verified empty remainder immediately before their own call.
+The single-file operation has one post-confirmation process pass before
+its final checks. Release inspection handles or account for each one.
+Repeat any required comparison disturbed by opening or closing handles. For initial tree trials repeat before each further
+effect, releasing or accounting for inspection references. Measure cost
+before proposing any less frequent schedule.
 
-Before dispatch record the exact outstanding step. Cancellation during the
-call prevents further dispatch. Hold ownership until its return can be
-recorded or explicitly classified as lost. A blocked native call has no
-promised completion time. UI exit and terminal restoration cannot manufacture
-a cancellation result. Discarding late observations is unsuitable here.
-This is a prerequisite for future design review.
+Serialize cancellation and dispatch at the owner. Check the live attempt,
+reserve the exact outstanding slot and check cancellation at the dispatch
+boundary. Cancellation winning before dispatch leaves the step unattempted.
+Once dispatched, record stop requested until the call resolves or the
+result is lost. No further effects after a contradiction, required gap,
+error, disputed result or cancellation. Reconcile read-only where possible.
+A late cancellation after the last verified result cannot undo completion.
+
+## Executor boundary
+
+- **Direction.** The interactive controller requests a pure review from
+  existing storage, classification, policy and planning data. A future
+  portable operation owner consumes this immutable review, explicit
+  cancellation, current read-only observations and a unique grant. Return
+  bounded progress and one final [outcome record](outcomes.md). Lower
+  layers never import execution. Preserve `platform::Provider` and the
+  [qualification worker](../../../src/tui/live.rs) as read-only.
+- **Reuse.** Factor shared observation and comparison logic behind the
+  existing Cargo request and a separate manual review input. Reuse
+  `storage::locate`, `LinkGroup`, registry reconstruction, classifier and
+  assessor. Keep manual figures in existing [selection accounting](../../../src/tui/query.rs).
+  Cargo plan accounting starts at a directory's children. Passing a file
+  as a pretend Cargo root would omit the file itself.
+- **Darwin.** One private adapter owns verified directory descriptors,
+  no-follow single-component walks, fresh platform evidence and one
+  outstanding effect. Accept only an internally bound parent, checked
+  raw basename, expected kind, identity and operation. Reject empty, dot,
+  dot-dot, NUL, slash or absolute operands. Fix the reviewed flag set
+  internally. Require no-follow, beneath, busy and unique guards for
+  ordinary files. Directory semantics additionally require the approved
+  directory contract. Return native result and observations separately.
+  Never expose a general path remover, recursive helper or tool command.
+- **Results.** One bounded worker owns an active attempt. Reject competing
+  submissions. Drop stale *presentation* updates by attempt and sequence.
+  Do not use the inspector's replaceable mailbox for issued results. Keep
+  a reserved terminal result for the originating attempt until consumed
+  or session loss. On disconnect, panic or exit request cancellation and
+  inhibit later dispatch. Preserve known progress and uncertainty wherever
+  the owner survives. The UI alone restores the terminal through existing
+  [shutdown rules](../../architecture.md#runtime-shutdown-contract).
+  Never wait indefinitely for a kernel call or claim that quitting undid it.
+
+**D13 requires its own diff and approval.** Inventory the exact Darwin
+function, permitted descriptor-relative call, flags, callers and failure
+paths. Review one localized lint allowance and equally narrow source guard
+matching, with no module exemption. Audit unsafe operations and inventory
+if needed. Require [guard tests](../../../tests/readonly.rs) rejecting
+aliases, raw calls, sibling calls on the same line, other adapters,
+delegation and new callers. Keep all other Clippy prohibitions, purity,
+no-follow and observer tests. No exception is proposed for merge here.

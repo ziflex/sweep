@@ -2,58 +2,83 @@
 
 [Lifecycle](authorization.md) · [Storage accounting](../../accounting.md#cleanup-planning-estimates)
 
-Proposed contract only. An operation changes individual names. Success on
-one call neither commits a tree nor restores any earlier entry on failure.
+Proposed contract only. Each step has three independent facts. Record
+dispatch and return, what the evidence establishes about the effect, and
+the most recent observation of the reviewed binding. Successful native
+return never proves which historical object was affected.
 
 ## What the record must distinguish
 
-Keep the original unit and entry identity, raw parent/name, planned
-operation, sequence and last verified evidence. Record **attempt**, **effect**
-and **subsequent observation** independently. Preserve the first stop cause
-and any further diagnostic uncertainty. A count of failed calls cannot
-substitute for this record.
+Reserve one slot per reviewed entry with its original parent, raw name,
+identity, operation, sequence and last evidence. Keep the first stop cause
+and subsequent diagnostics. Distinguish two completion standards selected
+**before** confirmation.
 
-| Observation | Report | Do not infer |
+- **Confirmed removal** requires an independently established constraint
+  on binding, location and implicit effects through a successful call and
+  the required reconciliation. This is the strict Cargo comparator.
+- **Observed completion** under D09b requires all practical prechecks,
+  successful return and a complete matching postcheck of the intended
+  name's absence, parent, ancestry, expected membership, relevant links
+  and protection context, with no conflicting observation. Report “call
+  succeeded, reviewed name observed absent, object at removal unproven”.
+  Never count it as confirmed object removal. This distinction matters
+  even for a routine pass. Without explicit acceptance of each applicable
+  uncertainty a practical operation cannot start.
+
+**E3 variant, analysis only.** The original [E3](experiments.md#e3--binding-relocation-and-interruption)
+moved the first object aside in the same directory. A full postcheck could
+notice the extra sibling. If an editor instead replaces the old file by
+moving a closed file in from outside the compared parent, removing that
+replacement can leave precisely the expected name set. Parent change times
+cannot distinguish those events from Sweep's own changes. This alternative
+history was not an experimental observation.
+
+| Attempt and observations | Effect record | Status of reviewed entry |
 |---|---|---|
-| Reviewed binding protected through a successful call | Confirmed removal of that reviewed name | Last allocation reference, future absence or physical bytes released |
-| Call returned success without proven binding or implicit-effect control | Successful native return, affected identity or scope uncertain | Reviewed object removed, no collateral change |
-| Name still present and strongly matches on reconciliation | Remains at stated observation | Continuous presence through a gap |
-| Different kind, identity, links or unexpected metadata | Changed, include expected and observed facts | Replacement is a new authorized target |
-| Already missing before an attempt | Missing when checked, unattempted by Sweep | Sweep removed it |
-| New name, including recreation after success | Unexpected entry and relation to original parent if observed | Membership of the reviewed set |
-| Failed call | Operation and error, known effects and unresolved consequences | No prior effects or guaranteed intact directory |
-| Cancelled or stopped before dispatch | Unattempted with reason for each outstanding reviewed entry | Still present without checking |
-| In-flight result lost, unreadable remainder or crash | Outcome or current state unknown at the appropriate scope | Failure, rollback, continued presence or successful release |
+| Never dispatched, including a veto, cancellation or earlier failure | Unattempted, with reason | Present, absent, changed or unknown only as subsequently observed |
+| Native success meeting the selected standard | Confirmed or observed completion, separately counted | Absent when checked. No guarantee of continued absence. |
+| Known failure with established non-effect | Failed, operation and error | Preserve last observation. A missing name before dispatch never counts as Sweep progress. |
+| Error with possible side effects, missing return, incomplete required postcheck, contradiction or unexplained delta | Uncertain, retaining any known return, failure and independently established effects | Explicitly identify changed, relocated, replaced, still present, absent and unexamined entries |
+| Arrival or recreation, including after a recorded completion | Separate discrepancy. Preserve prior evidence and stop any outstanding sequence. | Never substitute the arrival for the original or add an authorized slot |
 
-Reconcile every original entry once as unattempted, issued with a known
-result, or issued with result unknown. Separately identify confirmed,
-contradicted and unknown effects. Include changed and new observations
-without increasing the authorized count. Bound new-name diagnostics,
-retain total observations and omitted-detail counts where possible, and
-explicitly mark incomplete enumeration. Reserve space for original entries
-before dispatch. A truncated report cannot claim exhaustive reconciliation.
+Each surviving report reconciles every original slot once. **Unattempted**
+is a dispatch fact. **Remaining** means a reviewed binding strongly
+matched at the stated reconciliation time. Report both axes, including
+unknown remainder. Reconcile only through independently verified bindings.
+Never follow a moved object or traverse a substitute for reporting. Bound extra-name diagnostics and state omitted counts
+or unavailable coverage. Never infer absence from a partial enumeration.
+
+**Terminal precedence.** Any unresolved issued step makes the outcome
+uncertain, with known progress retained. Otherwise an interrupted sequence
+with some completed effects is partial. With no completed effects report
+blocked, cancelled or failed by first cause. A complete sequence needs
+every step at the selected standard, complete postchecks and no outstanding
+discrepancy. Label observed completion distinctly. A crash can leave no
+report at all. Never infer causation from a later scan.
 
 ## Accounting for Sweep's own changes
 
 Retain an immutable original manifest and a separate expected remainder.
-Subtract only confirmed, authorized effects. Removal can change the
-parent's membership and change fields, directory sizes and the link count
+Subtract only reviewed names meeting the chosen completion standard.
+Removal can change the parent's membership and change fields, directory
+sizes and the link count
 or change time of other names. The [internal-group proposal](purpose.md#internal-link-contract)
 supersedes the initial shared-file veto only where every decrement is
 protected. Keep a per-group count across directory boundaries. Never
-subtract on a disputed return. After a confirmed change rebind affected
+subtract on a disputed return. For each postcheck rebind affected
 ancestors, check the parent's exact set difference and the surviving
 group's identities, sizes, modes, modification times and decremented counts.
 Only refresh the affected parent membership, size and change fields and
 the affected group's change time where the qualified platform contract
 explains them. Unrelated fields and members stay pinned. A timestamp
-coincidence cannot attribute a concurrent write. If causation or the
-remaining observations are uncertain, stop without adopting the new tree.
+coincidence cannot attribute a concurrent write. Any unexplained change
+beyond the approved standard stops the operation without adopting the new tree.
 
 Keep the original classification decision and its reviewed supporting
 facts. Do not reclassify a half-removed directory and grant new authority
 from what remains. For example, disappearance of the last corroborating
-tag must be a planned and confirmed step under the original manifest.
+tag must be a planned step meeting the selected standard under the original manifest.
 An unplanned disappearance or inability to preserve evidence blocks
 continuation. Revalidate external policy anchors, registry inputs and
 unaffected units. An expected parent change in one unit can invalidate a
@@ -72,13 +97,14 @@ an unseen arrival from the return value alone.
 No rollback, durable audit history, saved token or recovery promise.
 After a partial result, uncertainty or interruption, keep known observations
 where available. Any further work starts with a fresh scan, classification,
-plan, selection, applicable qualification and explicit confirmation.
+plan where applicable, selection, live qualification and explicit confirmation.
 A partially processed unit may no longer qualify at all. Never expand
 the operation to finish the residue. A crash can destroy this account.
 A later scan cannot reconstruct causation.
 
-Use [selection accounting](../../planning.md#measurements-and-qualification)
-only as a labelled pre-operation estimate. A hard link elsewhere preserves
+Use [manual selection figures](../../tui.md#selection-contract) for snapshot
+measurements and [Cargo estimates](../../planning.md#measurements-and-qualification)
+only before operation. A hard link elsewhere preserves
 an allocation, even if the reviewed name is gone. An open reference can
 keep an unlinked object alive. APFS clones and snapshots can retain extents.
 Compression, filesystem metadata and concurrent allocations obscure

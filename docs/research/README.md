@@ -1,6 +1,6 @@
 # Storage research
 
-[Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the pending maintainer decisions. Sweep remains read-only.
+[Task 7b.0 — Native deletion for V1](execution-safety/README.md) proposes manual file and directory cleanup, assesses intelligent Cargo cleanup and lists pending maintainer decisions. Sweep remains read-only.
 
 ## Task 4
 

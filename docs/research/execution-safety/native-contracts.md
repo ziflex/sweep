@@ -112,7 +112,7 @@ A same-filesystem name transition and crash-durable multi-step recovery
 are different promises. See [staging](alternatives.md#staging-and-recovery).
 
 In Apple's removefile 85.100.6,
-[removefileat](https://github.com/apple-oss-distributions/removefile/blob/ff74f69107ce34faea8a8cfd831debd7de5f759d/removefile.c#L255-L300) reconstructs a path with
+[removefileat](https://github.com/apple-oss-distributions/removefile/blob/ff74f69107ce34faea8a8cfd831debd7de5f759d/removefile.c#L255-L297) reconstructs a path with
 `F_GETPATH` and invokes the path-based routine. Its
 [walker](https://github.com/apple-oss-distributions/removefile/blob/ff74f69107ce34faea8a8cfd831debd7de5f759d/removefile_tree_walker.c) processes a traversal's current
 entries. Callback and cancellation facilities do not restrict the kernel
@@ -124,6 +124,10 @@ ambiguous interruption, never repeat a name-based call just because the
 old result is missing. [Outcomes](outcomes.md) specifies reconciliation.
 
 ## Minimum contract for a direct operation
+
+This section records the strict 7a.D.1 comparator. The [manual proposal](race-inventory.md)
+retains the checks and distinguishes the residual harms that would need
+individual approval to operate without these guarantees.
 
 The portable requirements are exact reviewed effects, preserved purpose,
 checked boundaries and an honest account. The following mechanisms and
@@ -155,6 +159,8 @@ privilege, production lock or permission change is part of the proposal.
 | Remove a reviewed empty directory | Ordinary extra content may force refusal | Compare exact empty remainder immediately beforehand. Preserve possible collateral effects even on failure. | E2 bypasses ordinary nonempty refusal. A final-name comparison alone would still miss implicit children. |
 | Retain every directory | Eliminates the E2 directory call entirely | Detect leftover structure and file drift | E3 still applies to files. Requires new operation, unit policy and accounting, with partial residue visible to builds. |
 
+### File companion check
+
 File-only operations also need a separate side-effect review. In the
 published [VFS removal wrappers](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/kpi_vfs.c#L4328-L4392),
 with AppleDouble support and without native extended attributes, successful
@@ -162,6 +168,21 @@ removal can invoke [companion-file removal](https://github.com/apple-oss-distrib
 for a regular `._<name>` sibling. This distinct conditional source path
 was **not** observed in E2 and makes no claim about activation on APFS.
 Omitting directory calls only eliminates that particular child-removal path.
+
+For a manual file, investigate one narrower restriction. The macOS 27.2
+SDK `sys/attr.h` describes `VOL_CAP_INT_EXTENDED_ATTR` as native extended
+attribute support. In this pinned XNU revision the [mount code](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/vfs_syscalls.c#L1859-L1867)
+tests both the valid and capability bits when setting `MNTK_EXTENDED_ATTRS`.
+The [removal wrapper](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/kpi_vfs.c#L4339-L4354)
+tests [the parent's mount flag](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/kpi_vfs.c#L140-L141)
+before removing companions. Require valid, positive volume evidence
+on the actual bound storage, applicable semantics
+for the supported build and independent sibling controls. This source
+relationship alone cannot certify the running kernel, a mount transition
+or the separate directory helper. The [focused trial](implementation-plan.md#focused-evidence)
+must resolve applicability or block the file proposal.
+
+### Strict preservation
 
 A sufficient mechanism could constrain *just the affected bindings* during
 each effect, with continued proof of purpose and exact remainder between
@@ -172,7 +193,8 @@ only the final name, refreshing a listing, polling events or verifying a
 successful return cannot meet that criterion. No applicable supported
 combination was established. If no independent constraint is available,
 direct removal requires accepting possible permanent unrelated loss.
-Recommend against it.
+The 7a.D.1 recommendation against accepting that exposure for Cargo
+stands. [D06](decisions.md#d06) evaluates individual manual exposures.
 
 ### Resource budget
 

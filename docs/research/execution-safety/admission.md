@@ -1,14 +1,144 @@
-# Admission for one reviewed Cargo unit
+# Selecting and qualifying a V1 operation
 
-[Threat model](threat-model.md) · [Pending decisions](decisions.md) · [Authorization](authorization.md)
+[Contract](README.md) · [Pending decisions](decisions.md) · [Authorization](authorization.md)
 
-**Proposed C, pending D01–D13. No demonstrated admission.**
-Change the *question* about activity to what was observed and what could
-be missed. Change the purpose test to whether loss of the whole unit
-is justified. Keep the effect restricted to the exact reviewed bindings.
-Neither change grants permission to remove an unreviewed object.
+## Eligibility matrix
 
-## Current requirements and proposed treatment
+“Candidate” means worth qualifying under the proposal. **No row enables
+execution today.** Apply every relevant row. One veto rejects the whole
+request before confirmation. Later discovery stops all remaining effects.
+
+| Reviewed subject or condition | Manual | Intelligent Cargo | Reason and route to wider support |
+|---|---|---|---|
+| One ordinary regular file, strong identity, one link, no use detected | First candidate | Never a separate unit | The user can value this file without a producer history. A recommendation needs a qualified independent unit and policy. |
+| Empty ordinary directory | Hold for D06d and D08b | Only as part of the whole operation, same hold | E2 defeats an empty check. Need an applicable constraint on implicit child effects or a separate acceptance of that loss. |
+| Nonempty ordinary directory | Desired under D08c, including its root | Only the complete recognized artifact | Review every name, even hidden entries. Need the empty-directory gate, every member gate, bounded postorder and validated self-changes. |
+| Recognized Cargo output or an enclosed member | Exclude from the initial manual scope | Review the potential whole unit only | Prevent a mode switch from bypassing the unit, use or configuration restrictions. Revisit manual treatment only with an independent boundary and consequences review. |
+| Closed internal hard-link group | Defer | Blocks execution pending D05c | Need [group closure and every decrement](purpose.md#internal-link-contract). Reject the entire tree up front if the first nonfinal step is unsupported. |
+| External, cross-unit, split, unseen, weak or inconsistent links | Reject | Reject | Other names can survive or change. Need complete alias evidence and an independently defined shared operation. Combining selections confers no closure. |
+| Symlink, socket, FIFO, device or unknown kind | Reject, including links themselves | Reject whole unit | Referent, endpoint and service effects differ. Require separate kind-specific contracts. Never follow a link. |
+| Protected or retained object, ancestor coverage, descendant or attached tree | Veto | Veto | Preserve restrictive policy even with weak labels. Only a separate evidence-backed policy change could alter it. |
+| Known coordinated, companion, conflicting, ambiguous, unsupported managed or unresolved artifact | Veto | Veto | User intent cannot supply coordination or resolve policy scope. Require independent qualification of the missing obligations. |
+| Incomplete, changing, skipped or excluded member, missing historical ancestry or parent | Reject | Reject | Rescan with all dependencies observed. Never fill a historical hole with a current walk. Independent verified unrelated gaps may remain. |
+| Duplicate request or verified alias of one entry | One effect after exact reconciliation | Same | Preserve all spellings as evidence. Conflicting bindings, competing materializations and unresolved alias chains require a fresh unambiguous review. |
+| Overlap, multiple independent selections or mixed modes | Reject the batch | Same for execution | Start with one top-level selection. A multi-unit contract needs joint preflight, interference and partial-result tests. Existing multi-unit Review remains available. |
+| Selected mount, crossing, unstable or missing volume evidence | Reject | Reject | Include same-device mounts and both alias samples. Require separately qualified topology and capability evidence. No `--cross-devices` exception. |
+| Wrong owner, shared writable ancestry, unknown ACL or unsupported storage | Reject | Reject | Require [deployment evidence](native-contracts.md#deployment-envelope) throughout. No privilege, permission or flag changes. |
+| Known use, disputed association, failed inventory or impermissible gap | Reject | Reject | Require fresh evidence under the mode's approved predicates. Never dismiss a positive because coverage is partial. |
+
+## Manual review
+
+A storage selection can supply a suggestion for an explicit new review.
+Bind the actual entry, never a path, aggregate row, implicit ancestor or
+filtered subset. Refuse multiple marks before presentation can suppress
+overlap. A directory review must expose the full lossless manifest, counts,
+hidden entries and ordinary contents of unknown value. Confirm the whole
+tree explicitly. There is no implicit “all future contents” option.
+
+For the first witness use a private ordinary working directory under the
+verified user's home. Select a child with its parent scanned. Exclude the
+home itself, system or volume roots, managed and synchronized locations.
+Verify home against the account independently of environment strings. Require
+the relevant context from home through the parent, including applicable
+locations, project markers, immediate sibling evidence, aliases and
+attachments. Missing protection context blocks even if the file is a
+standalone scan root. A narrower scan must demonstrate equivalent coverage
+or require a wider scan. Freshly verify system ancestry above that scope.
+
+Use the [ordinary assessor](../../policy.md#resolution) and classifier over
+the original and live context. For this initial manual case allow lack of
+an artifact assessment **only** for plain unclassified entries without
+applicable artifact, enclosing, companion, coordination or protective
+constraints. `Reason::Unclassified` with `Boundary::NoPolicy` retains unknown
+consequences, an unresolved policy unit and unsupported capability. Its manual scope comes
+from the selected namespace entry and complete manifest. Do not convert
+that assessment to native. A labelled object with an unknown policy, a
+missing input, opaque context or a conflicting observation is a different
+case and blocks. Check every member and restrictive context independently.
+A file in a registered protected Downloads location fails this test even
+when the user selected it. A personal file in an unclassified working
+directory can be explicitly chosen, with irreversible loss disclosed.
+
+## Shared evidence
+
+Use one immutable scan and the [three existing identities](../../architecture.md#three-identities).
+Add the exact parent and raw component for each effect, including directories.
+Require strong `Node::object_id` with birth time, exact stored spelling, kind,
+size, allocation, mode, change and modification times, and applicable link
+counts. Cross-check `LinkGroup` and weak peers. Missing fields block. Atime
+alone can change on inspection. No byte equality or authorship follows.
+Preserve [manual selection accounting](../../tui.md#selection-contract)
+and the [Cargo estimate limits](../../accounting.md#cleanup-planning-estimates).
+
+Reuse [registry comparison](../../qualification.md#registry-comparison),
+[root context](../../qualification.md#root-context-equivalence) and mount
+consolidation. Recheck every dependency and compare typed policy evidence.
+Retain positive restrictions from all applicable bindings even on failed
+replay. A stable enclosing mount may be context. A mount at or inside the
+selection never is. The current [projection](../../../src/qualify/filesystem.rs)
+starts from a Cargo directory. A file needs the parent's listing and
+exact child binding. Prove the manual projection against a full reference
+before trusting it. A successful Cargo projection supplies no such proof.
+
+## Deployment checks
+
+For the proposed manual file, apply the [owner and volume checks](native-contracts.md#deployment-envelope)
+to the verified home, mutable chain, parent and leaf. Establish the volume
+type and identity, mount options, ownership enforcement, available rights,
+effective ACLs, flags, native attribute support and required call semantics.
+Use passive registry and classification evidence for protected and cloud
+locations. Reject a provider or shared-storage indication, a dataless
+object, external modification rights, known export or sync activity and
+any missing or uninterpretable mandatory input. Never enable extra access.
+
+These observations cannot inventory arbitrary background synchronization
+or previously granted access. D07c asks whether to assume a private
+workstation with no undisclosed sharing, **after** the checks above. This
+is a separate permanent-loss exposure. Without that decision require
+independent exclusion. Neither owner consent nor a quiet process screen
+can establish it. Apply the stricter comparator to Cargo.
+
+## Activity for manual review
+
+Use the [known-use veto](#exact-c-amendments-for-discussion) for every
+selected object, alias and relevant parent resource. Include other Sweep
+sessions. Exempt only individually verified inspection references. A
+parent's pathname alone shows no use. A known relevant directory handle
+or working directory does. A weak hit or a hit lost during PID identity
+validation blocks as uncertainty, without attributing it to a new process.
+
+Require two bounded, nonempty process lists bracketing the resource pass,
+a check of PID and start time, and attempts at descriptors, working
+directories and vnode mappings. Fail on missing or malformed inventory,
+saturation, unsupported classes, unexplained gaps, cancellation or no
+complete non-Sweep observation of each class. Record failures privately by
+class and cause. Never use a coverage percentage, UID or application name
+as clearance. Current [aggregate counters](../../../src/qualify/process.rs)
+cannot implement this distinction.
+
+Under **D03b only**, consider a manual screen complete despite individually
+accounted access denials, vanished processes, descriptor turnover and new
+PIDs without a possible match. Preserve the affected classes as limitations
+even on completion. Every relevant client could be hidden. This requires
+separate D02 and D06 decisions on the harm it could cause. Repeat before
+confirmation and after consumption, stop on a newly affected class or
+cause, and act on new positives before every step. Never poll for a pass.
+A directory extension needs its own validated rescreen interval and cost
+limit. Until approved, unlocalized gaps block. No such exception applies
+to Cargo.
+
+## Intelligent Cargo review
+
+The following **7a.D.1 alternative C** remains a stricter, unapproved
+comparator for Cargo. Preserve the current requirements and [purpose
+evidence](purpose.md#candidate-rule), including actual target and build
+locations, applicable tool release, workspace and profile scope, lifecycle
+and continued exclusive use. The [Cargo Book](https://doc.rust-lang.org/cargo/reference/build-cache.html)
+allows split layouts. Current passive registry replay does not establish
+Cargo invocation history. Unknown configuration, membership or external
+effects block. Never infer continuity from a tag or user confirmation.
+
+### Current requirements and proposed treatment
 
 The [policy table](../../../src/policy/table.rs), [planner](../../../src/plan/mod.rs)
 and [qualifier](../../../src/qualify/mod.rs) still govern Review. A retains
@@ -50,6 +180,9 @@ CLI, JSON, policy or plan is made here.
    No bypass, escalation, reduced flags, path retries or salvage of a subset.
 
 ## Exact C amendments for discussion
+
+These are prospective **Cargo-only** amendments. The manual screen shares
+the known-use rules below and has its own pending D03b gap decision.
 
 **No relevant use observed.** Index every selected object including
 directories and aliases by strong identity. Include applicable project and
@@ -114,6 +247,9 @@ independently but cannot bound the potential loss to build progress.
 
 ### Timing and residual risk
 
+The earlier C comparison included later units. The [V1 proposal](authorization.md#execution-discipline)
+limits execution to one root and specifies stricter tree rescreening.
+
 Screen before confirmation, again immediately after it for the entire
 selection, and before each later unit. Release temporary unit descriptors
 before rescreening. At every effect revalidate the affected bindings,
@@ -135,10 +271,10 @@ new child, **reject C**. The proposed amendments are insufficient today.
 
 [7a.R1](../cleanup-qualification.md#task-7ar1-registry-reconstruction)
 added independent, passive registry reconstruction for each inspected unit.
-[Projection](../../../src/qualify/filesystem.rs) still requires a single
-original requested root and compares immediate siblings along the lineage.
-A narrower project root reduces sibling exposure but retains the registry
-dependencies.
+[7a.R2 and R2a](../multi-root-qualification.md) support multiple independently
+verified roots, including exact incoming attachments at
+observed excluded representations. A gap below an exclusion still blocks.
+A narrower project root retains registry and immediate sibling dependencies.
 
 - [Registry comparison](../../qualification.md#registry-comparison) checks
   effective locations, provenance and applicable dependencies. Supported
@@ -152,7 +288,8 @@ dependencies.
 - [Original E5](experiments.md#e5--qualification-coverage) found zero
   complete replays in four configuration cases and three stable multi-root
   cases. See the [separate rerun](README.md#verification-after-7ar1)
-  for the revised controls. Neither sample estimates population rates.
+  and [R2 results](README.md#verification-after-7ar2) for revised controls.
+  None of these samples estimates population rates.
 - A proposed narrower projection must account for every scanner-established
   alias, root status, attachment, opaque ancestor, marker, relevant sibling
   and registered location. Prove equivalence to full classification and

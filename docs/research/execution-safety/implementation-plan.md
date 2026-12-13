@@ -1,85 +1,105 @@
-# Sequence after maintainer review
+# Evidence gates and implementation backlog
 
-[Decisions](decisions.md) · [Proposed admission](admission.md)
+[Recommendation](README.md) · [Pending decisions](decisions.md) · [Executor boundary](authorization.md#executor-boundary)
 
-These are proposals for separate tasks. No implementation or risk is
-approved by this research. A negative feasibility answer is a useful
-completion condition. Do not begin Task 7b from a documentation merge.
+All work below is prospective. The documentation PR authorizes no
+implementation, guard exception, destructive trial or release. A negative
+answer closes the affected investigation until a materially new assumption
+or mechanism is proposed.
 
-## 1. Resolve feasibility first
+## Ordered backlog
 
-**Current verdict — no-go.** Do not schedule an executor to discover
-whether its essential guarantees are possible. Reopen on a concrete
-new source of evidence or a newly qualified mechanism. Test these
-independent gates before investing in execution.
+1. **Agree on the file contract.** Resolve M01–M03, D01–D04, D05a and the
+   single-link restriction, D06a–c and e–g, D07a–c, D08a, D09–D10 and D12 for
+   one file. Rejecting a necessary exposure without a substitute stops
+   the file track. Record which decisions remain specific to directories
+   and Cargo. Require separate authority to begin engineering.
+2. **Establish native feasibility.** Run the focused applicability checks
+   below under separate research approval. Stop on inconclusive deployment
+   evidence or a screen that cannot pass. Reuse 7a.R1 registry and
+   7a.R2/R2a topology evidence for Cargo. Prove the manual parent and
+   protection dependencies independently.
+3. **Implement read-only preparation and pure transitions first.** Qualify
+   the single-file review without changing Cargo requests. Exercise P1–P4
+   below, then show a genuine native admission with no invented evidence.
+   Set measured descriptor, time, depth, entry and memory limits. Validate
+   refusal at the limits before scheduling an executor.
+4. **Review D13 independently.** Require the exact proposed exception,
+   call graph, negative guard tests and explicit implementation approval.
+   Only then build the serial single-file adapter and complete N1–N4 on
+   the approved deployment. An ordinary positive with untouched controls
+   is the minimum witness. A synthetic pass or clean refusal cannot replace it.
+5. **Integrate explicit interaction.** Require U1–U2 and a packaged A1
+   witness for each offered operation. Preserve analysis as the default,
+   existing CLI and JSON semantics, terminal ownership and all CI gates.
+6. **Decide directory scope.** Resolve D06d and D08b before empty
+   directories. Revisit all per-effect exposures for trees. Require D08c,
+   N5–N6, partial results and measured cost bounds before populated trees.
+   If either capability fails, return D08d to maintainers. Do not equate
+   file feasibility with release readiness. Requalify the final packaged
+   scope alongside [V1.R0's other gates](https://github.com/ziflex/sweep/blob/1102234502b9dbc9e646bb1444dadca8fcafd355/docs/research/v1-r0/README.md).
+7. **Independent Cargo track.** Reopen D05b–c and D11 only with new
+   applicable evidence. Require directory gates, C1 and separate policy,
+   qualification, compatibility and user-interface review. Otherwise
+   retain today's read-only Review. No dependency from manual feasibility.
 
-1. **Purpose (D05).** Demonstrate dedicated whole-unit use and continuity
-   without proving byte-for-byte reproduction. Require positive evidence
-   available to Sweep on an ordinary installation. Distinguish the
-   [modified control](applicability.md#observations), E5 personal file,
-   arbitrary script output and independently meaningful nested project.
-   If the only distinction is knowledge held by the experimenter, stop.
-2. **Effect limits (D06–D08).** Identify supported deployment-specific
-   prevention of wrong final names, moved ancestry, boundary redirection
-   and implicit effects. Challenge with E1–E3 including open and linked
-   late children. If the design only detects loss afterward, stop.
-   Omitting directories must go back for a different product decision.
-3. **Internal sharing (D05–D06).** Demonstrate the [group transition](purpose.md#internal-link-contract)
-   with a genuine internal pair and a last-link guard. Reject split,
-   external, same-count exchanged and incomplete groups. Require protection
-   during nonfinal calls. Otherwise block those units and show a genuine
-   qualifying single-link alternative or stop.
-4. **Concurrency (D02–D04).** For C demonstrate bounded collection with
-   applicable gaps identified, positive use retained and explainable
-   residual harms limited to established output and consumer disruption.
-   Compare the zero-gap and broader cases in [admission](admission.md).
-   For A separately demonstrate complete exclusion. Stop if accepting
-   an unseen writer would also accept unrelated loss.
+## Focused evidence
 
-## 2. Focused read-only work
+These are bounded questions left by E1–E6. No rerun of an equivalent flag,
+lock or layout survey is needed.
 
-[7a.R1](../cleanup-qualification.md#task-7ar1-registry-reconstruction)
-addressed registry replay for read-only qualification. Retain its
-[comparison rules](../../qualification.md#registry-comparison) and negative
-controls. A matching registry alone cannot establish root coverage.
-
-Each remaining row is a separate reviewable prerequisite for the coverage it claims.
-Some could improve read-only Review even if execution is deferred.
-
-| Task | Deliverable | Acceptance controls |
+| Question | Smallest materially different check | Stop condition |
 |---|---|---|
-| Root context | Derive exact required ancestors, siblings, registry evidence and attachment closure with `storage::locate`. | Differential comparison to full classifier and assessor across root order, aliases, disjoint, covered, duplicate, unexamined, nested, protected and competing trees. Unknown correspondence still blocks. |
-| Owner and volume evidence | Read and bind UID, permissions, ACL effects, file flags, local APFS identity, mount and sharing limitations separately from scan measurements. | Temp fixtures plus injected denied, absent and contradictory fields, same-device boundaries and drift. No ownership or mount manipulation on a host. |
-| Process coverage | Distinguish unavailable, denied, lost, incomplete, saturated, unstable, weak and known use with bounded data. | Controlled child plus deterministic injected cases. Preserve positive associations and privacy. Never infer absence from quiet coverage. |
-| Link feasibility | Validate observed closure and model confirmed decrements without touching user data. | Compare [E4](experiments.md) and [E6](applicability.md) with split layouts, external aliases, link growth, disappearance and mixed birth evidence. Keep allocation estimates separate. |
+| Can an ordinary file be removed without implicit sibling effects? | On one proposed arm64 macOS/APFS build verify [native handling](native-contracts.md#file-companion-check), volume capability validity and documented behavior. In an isolated research fixture compare a plain closed file with an otherwise identical file beside an ordinary `._<name>` sentinel. Independently census both parents and sentinel identities before and after the guarded file call. This isolated API control probes a file sibling. Product admission must refuse an observed unreviewed companion before dispatch. | A missing capability, unsupported semantics, unexplained delta or missing deployment correspondence blocks file admission under D06c. Sentinel survival alone cannot prove a contract. Never introduce a sidecar to a user directory. |
+| Can D07 and the manual screen pass together? | One bounded read-only pass before and after simulated confirmation in a disposable local account home with native owner, ACL, flags, provider, registry, volume and process observations. Pair with a held writer and a controlled denied resource. Record class gaps, actual vetoes and timings. | Require one real eligible case and both controls evaluated under the stated rules. Injected coverage may test logic only. If privacy, storage or process exclusions cannot be checked, stop and identify the missing field. No retry until quiet. |
+| Can a directory call exclude unseen effects? | First require a new supported constraint applicable to the E2 helper, including late open and linked children. Only then challenge that constraint at a gated empty-to-call transition on the claimed build. | No candidate constraint means no experiment. Keep D06d blocked unless the maintainer separately reopens the loss decision. |
+| Is the bounded approach useful? | Measure one file, one empty directory and a two-level reviewed tree where admitted. Model the limit and one beyond it. Measure active descriptors, peak memory, inventory passes, remainder visits, latency and cancellation. | Reject before dispatch if reservation fails. A full comparison per step can be quadratic. With N effects, per-effect inventories can cost N + 1 passes including review. [7a.1 timings](../../performance.md#task-7a1-native-inventory) are a cost warning, never an executor benchmark. |
+| Can Cargo distinguish use and preserve links? | Require a specific independent source of continuous purpose before testing one clean build against the same-length pre-review overwrite. Separately require a supported nonfinal link constraint before testing a closed pair and an external exchange. | No source or mechanism means stop. No extra layout count can resolve those questions. |
 
-Retain 7a.1's regression map, phase independence, selection bindings,
-worker bounds, cancellation and terminal ownership. Recheck the scenario
-matrix with an unchanged negative control for each expanded capability.
-Classify a narrower projection as equivalent only on established evidence.
+## Qualification matrix
 
-## 3. Return for an explicit go/no-go decision
+For every native effect use an **independent fixture oracle** to compare
+the complete before/after namespace, identities, surviving link counts and
+unselected sentinel contents. Include sibling and outside-selection controls
+inside the isolated fixture. Never use the executor's own report as the
+only oracle. Compare the [strict and practical expectations](race-inventory.md#manual-workloads)
+for identical workloads. A lost substitute fails strict preservation even
+if the practical observer cannot distinguish it. Record any such loss
+explicitly. An unexpected loss in a positive or pre-dispatch veto control
+fails qualification.
 
-On a qualified Darwin configuration reproduce at least one genuine Cargo
-unit end to end with production-available evidence and negative controls
-for every gate. Include isolated debug, release, workspace and split layouts,
-realistic registry context, active use and incomplete coverage. Repeat the
-[E6](applicability.md) comparisons on APFS before making native claims.
-No Linux observation, injected clean registry or container isolation can
-stand in for this demonstration. Record support limits and unresolved gaps.
-Resolve D01–D13 explicitly. A rejection or missing prerequisite keeps
-execution unavailable unless an alternative clears the same obligations.
-If policy changes are chosen, review them separately with compatibility,
-evidence and requirement-version tests. No weakening of unrelated rules.
-Specify supported OS builds, resource bounds and operational limitations
-before executor review.
+| Layer and ID | Scenario | Required evidence |
+|---|---|---|
+| Pure P1 | Full forest versus manual scope, same-path replacement, raw bytes, aliases, duplicate and covered roots, excluded ancestry, separately attached protected descendant, competing materialization, reordered observations | Same restrictive facts across worker and root order. One operand per reviewed entry. Missing context never produces eligibility. |
+| Pure P2 | Weak birth time, missing fields, ordinary unknown contents versus labelled unknown policy, protected or retained members, companion and sharing indicators, unreported sync in the model, links exchanged at equal count, special objects, same-device mounts and one-sided alias samples | Correct per-mode veto or evidence gap with no promotion. Preserve positive contradictions even alongside incomplete registry or inspection. |
+| Pure P3 | Known use mixed with denials, unavailable inventory, saturation, lost processes, weak or unstable hits, blind spots by class, new writer, changing ACL and provider status | Fail closed outside the approved screen. Known use always vetoes. Quiet evidence never establishes absence. No unrelated process details retained. |
+| Pure P4 | Every lifecycle edge, edit then restore, stale or foreign handle, replay, twice-consumed grant, cancellation before, during and after each step, lost result, partial failure, late events and exhausted budgets | One owner, at most one call outstanding, zero later dispatches after stop, bounded records, reconciled slots and separate remainder. Use deterministic gates, no sleeps. |
+| Native N1 | Review and confirm one unclassified, closed single-link trace export beside an unselected export, using both scanner backends in separate fixtures | Genuine removal, unchanged neighbors and parent binding, retained analysis figures, accurate observed-completion label. No injected clearance. |
+| Native N2 | Change identity, spelling, parent, membership, configuration, rights or protection before preflight and again before dispatch. Include symlink and hard-link substitution. | No call on detected drift. Preserve both original and substitute. Pair with E3's late case in the model. Never credit exact identity from a successful return alone. |
+| Native N3 | Held reader, writer, mapped file and relevant cwd, plus blocked inventory, known boundary and incomplete enumeration | Zero effects on veto. Use [existing native controls](../cleanup-qualification.md#task-7a1-complete-native-workflow) for resource behavior. Inject unsupported mount and ACL states separately without host changes. |
+| Native N4 | Gated cancellation immediately before dispatch and after issue, lost reply, failed call, recreated name and disconnect | Compare actual fixture state with each surviving report. No retry or inference from later absence, no leaked descriptors or subsequent work. |
+| Native N5 | If admitted, remove a genuine empty directory beside a retained one. Pair with an ordinary late child and the new D06d control. | Root alone disappears in the stable case. No enrollment of arrivals. Account for possible implicit effects even on error. |
+| Native N6 | If admitted, remove a populated two-level tree with nested empty and hidden entries. Repeat with a changed sibling after the first effect and with an unsupported last directory known initially. | Exact child-before-parent effects including root on success. Stop with precise residue mid-run. Zero dispatch on initial blocker. |
+| Native C1 | If reopened, use a real offline Cargo build with ordinary output on Darwin. Include a closed pair where claimed. Contrast split, external, modified, unrelated and nested controls. | Require one genuine complete unit removed under production evidence and preserved project and workspace controls. Reject every counterexample. An injected quiet observer or E6 Linux replay cannot qualify it. |
+| UI U1 | Harness with filters, hidden names, escaped control bytes, small viewport, changed review, stale input, declined confirmation and failed or cancelled rescan | Exact unambiguous scope and warnings, distinct positive confirmation, no action by default or on stale state. |
+| UI U2 | PTY with gated worker, signals, disconnect, panic, blocked return and obsolete progress | Bounded shutdown and terminal restoration. Keep issued outcomes separate from replaceable observations. No false cancellation or success. |
+| Package A1 | Exact signed candidate and archive digest on each claimed build, fresh account and disposable data. Repeat N1 and each supported N5, N6 or C1 through the real interaction, plus refusal, interruption and ordinary report paths. | Record package identity, platform, actual effects and terminal recovery. Analysis and redirected commands never dispatch. No release claim from a source or test build. |
 
-Only a separately authorized Task 7b could then design the private
-executor exception, exact grant handoff and interruption handling.
-First test the proposed transitions and outcome accounting against a
-deterministic model with no filesystem effects. Require cancellation at
-every edge, stale and foreign handles, conflicting discoveries, process
-loss, directory side effects, mixed-unit failures and bounded resource
-exhaustion. Independently review the smallest native operation boundary
-and guard tests before any opt-in disposable native trials. No default
-execution, delegating command, persistent grant or automatic continuation.
+## Isolation for future trials
+
+Use an explicit opt-in supervisor derived from the [Darwin isolation contract](experiments.md#reproduction-and-isolation).
+Create fresh fixtures in a disposable account or VM. Enforce writes only
+inside the disposable boundary, with independent outside-selection
+sentinels inside it. Verify the restriction before any effect. Disable
+network and credential-store access, clear inherited configuration, use
+fresh home, temp and tool directories, supervise process groups and bound
+resources and deadlines. A blocked syscall may outlast cancellation.
+Failure to establish isolation invalidates the run. Never use a real
+project, cache or system location, or a redirected home alone.
+
+If building a Cargo fixture, the supervisor alone performs the offline
+dependency-free build. Sweep never runs a cleanup command. Keep pure
+fault injection separate from native observations. Record exact versions,
+evidence gaps, expected and actual effects, and failures without private
+paths or contents. Keep destructive trials outside ordinary test discovery
+and CI execution unless separately reviewed.
