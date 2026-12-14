@@ -99,7 +99,9 @@ merge or delete it from here.
     them as errors, and the session keeps their messages for after
     restoration. Every exit path drops the runtime (`Runtime::shutdown`:
     cancel, invalidate, close, ignore late read events) before the guard.
-    A dispatched Sweep retains its result outside this guard until displayed.
+    A dispatched Sweep retains its result outside this guard until displayed
+    or for at most the bounded shutdown wait; an unreported native call is
+    reported as an unknown outcome, never as cancelled or without effect.
     Never join a thread that may be blocked in a kernel call, and never
     spin on a disconnected channel.
 16. **Selections and sharing follow identity.** A selection survives a rescan

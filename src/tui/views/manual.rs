@@ -136,7 +136,7 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                         s.refresh.clone().unwrap_or_default()
                     };
                     let hint = if s.refreshing {
-                        "x stop refresh · q quit"
+                        "x stop · Ctrl+C twice or q quits"
                     } else if a.data.is_none() && a.scanner_lost {
                         "Restart Sweep · q quit"
                     } else if a.data.is_none() {

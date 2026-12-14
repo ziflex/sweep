@@ -17,7 +17,9 @@ command, flag, public executor, Trash, backup or undo. See
 2. The confirmation opens on **Cancel**. A deliberate focus change and
    a subsequent Enter on **Delete permanently** are required. Input
    received before the corresponding frame was drawn cannot activate
-   either step. Resize disarms the choice. Bracketed paste, repeat
+   either step. A focus key received before that frame resets focus to
+   **Cancel** instead of being dropped. Resize disarms the choice.
+   Bracketed paste, repeat
    events and undersized frames cannot authorize. These are safeguards
    for normal terminal use. A party controlling terminal input can
    act as the user.
@@ -152,8 +154,14 @@ Every dispatched outcome clears ordinary and Review state and triggers
 a fresh scan of the same request if the session remains active. The old
 scan is retained only with the last report. Failed or cancelled refresh
 leaves the report available and measurements unavailable. On early exit
-the session restores the terminal before waiting for an outstanding
-result and printing its summary. A stalled syscall can delay exit.
+the session restores the terminal, requests cancellation and waits at
+most 5 seconds for an outstanding result before printing its summary.
+Cancellation stops further steps but cannot recall a native call already
+in progress. Without a report in time, the summary states that the
+outcome is unknown and that deletion may have occurred, and the process
+exits without joining the worker. A further signal during that wait
+forces the exit at once, after bounded terminal restoration, with the
+same summary (or the real one if it has arrived).
 
 A new scan supplies new [measurements](accounting.md). Surviving links,
 open references, snapshots and shared extents can keep storage allocated.

@@ -470,6 +470,7 @@ execute::tests::whole_request_veto_and_cooperative_stop
 
 A manual-confirmation Confirm only after visible deliberate choice and preserve indeterminate effects independently of counts.
 tui::sweep::tests::confirmation_needs_two_rendered_states
+tui::sweep::tests::early_focus_keys_disarm_delete
 tui::sweep::tests::first_call_uncertainty_is_not_no_effect
 
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
@@ -483,3 +484,9 @@ tui::sweep::tests::shutdown_retains_inflight_receipt_without_joining
 tui::sweep::tests::validation_failure_partial_uncertain_and_worker_panic
 tui::sweep::tests::refresh_failure_retry_and_surviving_ancestor
 tui::sweep::tests::successful_refresh_and_screens
+tui::sweep::tests::second_ctrl_c_during_refresh_quits
+tui::sweep::tests::too_small_terminal_names_the_way_out
+tui::sweep::tests::shutdown_wait_times_out_as_unknown
+tui::sweep::tests::repeated_interrupt_forces_exit_once
+tui::sweep::tests::signal_during_shutdown_wait_forces_exit
+tui::sweep::tests::forced_exit_prefers_an_arrived_report

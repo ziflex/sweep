@@ -124,12 +124,24 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
         } else {
             ""
         };
+        // During Sweep `q` cancels instead of quitting, so the exit hint
+        // depends on the page. It has its own line: a narrow first line
+        // cannot cut it off.
+        let exit = match app.sweep.page {
+            super::sweep::Page::Closed | super::sweep::Page::Report => "q quits",
+            super::sweep::Page::Confirm | super::sweep::Page::Blocked => "Esc returns",
+            super::sweep::Page::Running | super::sweep::Page::Preparing => "",
+        };
         let msg = format!(
             "{prefix}Terminal too small ({}×{}); need at least {MIN_WIDTH}×{MIN_HEIGHT}.",
             area.width, area.height
         );
+        let w = area.width as usize;
         f.render_widget(
-            Paragraph::new(text::fit(&msg, area.width as usize).into_owned()),
+            Paragraph::new(vec![
+                Line::from(text::fit(&msg, w).into_owned()),
+                Line::from(text::fit(exit, w).into_owned()),
+            ]),
             area,
         );
         return;

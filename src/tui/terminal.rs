@@ -47,6 +47,7 @@
 //! terminal stays in raw mode on the alternate screen; `reset` or
 //! `stty sane` fixes it).
 
+use crossbeam_channel::{Receiver, Sender, bounded};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{Hide, MoveTo};
@@ -442,9 +443,32 @@ impl Session {
 /// Where the binary finds the active session for emergency restoration.
 /// Holds at most one session; the lock is held only to clone or replace the
 /// `Arc`, never across I/O.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TuiSlot {
     current: Mutex<SlotState>,
+    /// Disconnects when a signal forces exit during a Sweep shutdown.
+    forced: Receiver<()>,
+    /// Disconnects once a summary claimed by the session was written.
+    delivered: Receiver<()>,
+    /// Upper bound of the shutdown wait for a dispatched Sweep.
+    sweep_wait: Duration,
+}
+
+impl Default for TuiSlot {
+    fn default() -> Self {
+        let (force, forced) = bounded(0);
+        let (deliver, delivered) = bounded(0);
+        TuiSlot {
+            current: Mutex::new(SlotState {
+                force: Some(force),
+                deliver: Some(deliver),
+                ..SlotState::default()
+            }),
+            forced,
+            delivered,
+            sweep_wait: super::sweep::SHUTDOWN_WAIT,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -452,14 +476,39 @@ struct SlotState {
     session: Option<Arc<Session>>,
     sweep: Option<super::sweep::Retained>,
     stopping: bool,
+    /// The session ended and waits (bounded) for the Sweep report.
+    shutting_down: bool,
+    /// Someone took responsibility for printing the Sweep summary.
+    claimed: bool,
+    force: Option<Sender<()>>,
+    deliver: Option<Sender<()>>,
     /// Set by the emergency path: no session may register afterwards (it
     /// would change the terminal while the process is exiting).
     closed: bool,
 }
 
+/// What the binary's signal handler must do next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Signal {
+    /// Let the session end on its own (the cancellation is enough).
+    Continue,
+    /// Terminal restoration was attempted (bounded): print the summary, if
+    /// any, and exit now.
+    Exit(Option<String>),
+}
+
 impl TuiSlot {
     pub fn new() -> Arc<TuiSlot> {
         Arc::new(TuiSlot::default())
+    }
+
+    /// A slot with a different Sweep shutdown wait (tests).
+    #[doc(hidden)]
+    pub fn with_sweep_wait(wait: Duration) -> Arc<TuiSlot> {
+        Arc::new(TuiSlot {
+            sweep_wait: wait,
+            ..TuiSlot::default()
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, SlotState> {
@@ -492,11 +541,72 @@ impl TuiSlot {
         self.state().sweep = None;
     }
 
+    /// Called once the session has ended and the terminal is restored.
+    /// Waits at most the shutdown bound (or until a signal forces exit) for
+    /// an outstanding Sweep. Returns the summary this caller must print and
+    /// then confirm with [`TuiSlot::sweep_delivered`].
     pub(super) fn finish_sweep(&self) -> Option<String> {
-        let receipt = self.state().sweep.as_ref()?.clone();
-        let summary = receipt.finish();
-        self.sweep_presented();
+        let receipt = self.begin_shutdown()?;
+        self.await_sweep(&receipt)
+    }
+
+    pub(super) fn begin_shutdown(&self) -> Option<super::sweep::Retained> {
+        let mut state = self.state();
+        if state.claimed {
+            return None;
+        }
+        let receipt = state.sweep.clone()?;
+        state.shutting_down = true;
+        Some(receipt)
+    }
+
+    pub(super) fn await_sweep(&self, receipt: &super::sweep::Retained) -> Option<String> {
+        let summary = receipt.finish_within(self.sweep_wait, &self.forced);
+        let mut state = self.state();
+        if state.claimed {
+            return None;
+        }
+        state.claimed = true;
+        state.sweep = None;
         Some(summary)
+    }
+
+    /// The summary returned by [`TuiSlot::finish_sweep`] was written.
+    pub fn sweep_delivered(&self) {
+        self.state().deliver = None;
+    }
+
+    /// The binary's signal handler. The first signal cancels and lets the
+    /// session end; a further one, or any signal while shutdown waits for
+    /// a Sweep report, restores the terminal (bounded) and asks for an
+    /// immediate exit with the summary nobody else will print.
+    pub fn on_signal(&self, repeated: bool) -> Signal {
+        let pending = self.interrupt_sweep();
+        let shutting_down = self.state().shutting_down;
+        if !repeated && !(pending && shutting_down) {
+            return Signal::Continue;
+        }
+        let _ = self.emergency_restore();
+        let (receipt, printing) = {
+            let mut state = self.state();
+            // Wakes a shutdown wait at once; it then finds the claim taken.
+            state.force = None;
+            if state.claimed {
+                (None, state.deliver.is_some())
+            } else {
+                let receipt = state.sweep.take();
+                state.claimed = receipt.is_some();
+                (receipt, false)
+            }
+        };
+        if printing {
+            // The session claimed the summary first: let it finish writing.
+            let _ = self.delivered.recv_timeout(RESTORE_WAIT);
+        }
+        Signal::Exit(receipt.map(|r| {
+            r.try_report()
+                .unwrap_or_else(super::sweep::unreported_summary)
+        }))
     }
 
     /// Registers `s` before it changes the terminal; refused after an

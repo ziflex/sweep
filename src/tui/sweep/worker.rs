@@ -6,23 +6,43 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 pub(in crate::tui) type Factory =
     Arc<dyn Fn() -> Result<Box<dyn engine::Backend>, engine::Error> + Send + Sync>;
 
+/// How long shutdown waits for a dispatched Sweep to report. Cancellation
+/// stops further steps, but a native call in progress cannot be recalled.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub(in crate::tui) struct Retained {
     pub cancel: CancelToken,
     report: Receiver<Arc<Record>>,
 }
 impl Retained {
-    pub(in crate::tui) fn finish(&self) -> String {
-        self.cancel.cancel();
-        loop {
-            match self.report.recv_timeout(Duration::from_millis(200)) {
-                Ok(r) => return r.summary(),
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    return Record::lost().summary();
-                }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-            }
+    /// The report if it has already arrived (or was lost), never waiting.
+    pub(in crate::tui) fn try_report(&self) -> Option<String> {
+        match self.report.try_recv() {
+            Ok(r) => Some(r.summary()),
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Record::lost().summary()),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
         }
+    }
+
+    /// Requests cancellation and waits at most `wait`, or until `force`
+    /// disconnects, for the report. Never joins the worker: it may be
+    /// blocked in a native call.
+    pub(in crate::tui) fn finish_within(&self, wait: Duration, force: &Receiver<()>) -> String {
+        self.cancel.cancel();
+        if let Some(summary) = self.try_report() {
+            return summary;
+        }
+        crossbeam_channel::select! {
+            recv(self.report) -> r => {
+                return r.map_or_else(|_| Record::lost().summary(), |r| r.summary());
+            },
+            recv(force) -> _ => {},
+            recv(crossbeam_channel::after(wait)) -> _ => {},
+        }
+        // A report that raced the deadline still wins over "unknown".
+        self.try_report()
+            .unwrap_or_else(|| Record::unreported().summary())
     }
 }
 

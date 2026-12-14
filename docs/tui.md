@@ -225,7 +225,8 @@ protection stops preparation with a reason. There is no override. Read the
    advisory. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
 3. **Choose.** Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
    confirmation. To permanently delete, use → or Tab to focus **Delete
-   permanently**, then press Enter after the new focus appears. A resize
+   permanently**, then press Enter after the new focus appears. ← or Tab
+   pressed before that frame resets focus to **Cancel**. A resize
    resets the choice. There is no Trash, backup or undo.
 4. **Follow progress.** The worker validates the full request again and
    checks each operation before removal. The current path and counts are
@@ -241,7 +242,7 @@ protection stops preparation with a reason. There is no override. Read the
    partial. The report never claims a number of bytes freed.
 6. **Return to the scan.** Every dispatched outcome clears ordinary and
    Review selections and starts a fresh scan of the same scope. The report
-   stays visible. `x` or Ctrl+C stops refresh. On failure or cancellation,
+   stays visible. `x` or Ctrl+C stops refresh; Ctrl+C again quits. On failure or cancellation,
    old measurements remain hidden. Press `r` to retry, or restart if the
    scanner stopped. Incomplete new measurements show lower bounds.
    After refresh, Enter or Esc returns to a surviving directory or ancestor
@@ -478,7 +479,8 @@ size filter. None of them is "reclaimable" space (see
   | initialisation fails part-way | the steps already taken are undone | `sweep: …`, exit 1 |
   | first SIGINT / SIGTERM / SIGHUP | normal teardown | exit 130 |
   | second signal without a pending Sweep report | `emergency_restore` from the `ctrlc` thread — waits (bounded) for a restoration or terminal operation in progress — then exit | exit 130 |
-  | signal with a pending Sweep report | cancellation and restoration, emergency restoration on repeat | wait for the outcome and print the summary to stderr |
+  | first signal with a pending Sweep report | cancellation and restoration; shutdown waits at most 5 s for the report | real summary, or *Outcome unknown*, on stderr; exit 130 |
+  | further signal with a pending Sweep report, or any signal during that wait | `emergency_restore` (bounded), then the handler prints the summary nobody else will print | real summary or *Outcome unknown*; exit 130 at once |
   | second signal while a terminal write is blocked, no pending report | after the bounded wait: attributes restored, no sequence written (it would queue behind the blocked write), *Failed* | exit 130; `reset` may be needed |
   | writing the restore sequences fails | attributes still restored; *Failed*, not retried | `sweep: the terminal may not be fully restored …` after the explorer returns |
   | SIGKILL, SIGSTOP | not recoverable | `reset` / `stty sane` |
@@ -508,10 +510,12 @@ size filter. None of them is "reclaimable" space (see
   from other processes (SIGINT, SIGTERM, SIGHUP) go through the existing
   `ctrlc` handler, which runs on its own thread (not in signal context): the
   first ends the session with status 130. A second requests emergency
-  restoration and forces exit unless a dispatched Sweep still owes a
-  result. For a signal, terminal error or unwind before the report frame,
-  the session requests a stop, restores the terminal and waits for a final
-  summary. A stuck native call can delay exit indefinitely.
+  restoration and forces exit. For a signal, terminal error or unwind
+  before the report frame, the session requests a stop, restores the
+  terminal and waits at most 5 seconds (`tui::sweep::SHUTDOWN_WAIT`) for a
+  final summary. If none arrives, the summary says the outcome is unknown
+  and deletion may have occurred; the worker is not joined. Any signal
+  during that wait forces the exit at once.
   With standard error redirected
   (`sweep explore ~ 2>errors.log`) the escape sequences still go to the
   terminal and the log receives none (`tests/tui_pty.rs`). No other signal handler is installed (crossterm only

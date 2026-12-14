@@ -647,6 +647,8 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
     // session can be reported now.
     if let Some(summary) = &outcome.sweep_summary {
         let _ = writeln!(d.stderr, "{summary}");
+        let _ = d.stderr.flush();
+        d.tui.sweep_delivered();
     }
     for m in &outcome.diagnostics {
         let _ = writeln!(d.stderr, "sweep: recovered internal error: {m}");

@@ -77,6 +77,40 @@ fn confirmation_needs_two_rendered_states() {
 }
 
 #[test]
+fn early_focus_keys_disarm_delete() {
+    let press = |code| Msg::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    for back in [
+        &[KeyCode::Left][..],
+        &[KeyCode::Tab, KeyCode::Tab],
+        &[KeyCode::BackTab],
+    ] {
+        let mut a = App::new(config(), Instant::now());
+        a.sweep.page = Page::Confirm;
+        a.sweep_drawn((80, 24), a.clock);
+        let armed_at = a.clock + Duration::from_millis(1);
+        a.sweep_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert!(a.sweep.delete && !a.sweep.drawn);
+        // Typed before the frame showing Delete focused: never dropped.
+        for &code in back {
+            assert!(a.accept_sweep_input(a.clock, &press(code)));
+            a.sweep_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        assert!(!a.sweep.delete, "{back:?}");
+        a.sweep_drawn((80, 24), armed_at);
+        let enter = press(KeyCode::Enter);
+        assert!(a.accept_sweep_input(armed_at + Duration::from_millis(1), &enter));
+        a.sweep_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(a.sweep.action, Some(Action::Discard)), "{back:?}");
+    }
+    // An early move towards Delete stays ignored.
+    let mut a = App::new(config(), Instant::now());
+    a.sweep.page = Page::Confirm;
+    assert!(!a.accept_sweep_input(a.clock, &press(KeyCode::Right)));
+    a.sweep_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert!(!a.sweep.delete);
+}
+
+#[test]
 fn first_call_uncertainty_is_not_no_effect() {
     let mut b = ScanBuilder::new();
     let meta = Meta {
@@ -371,6 +405,43 @@ fn cancelled_refresh_never_reinstalls_old_measurements() {
 }
 
 #[test]
+fn second_ctrl_c_during_refresh_quits() {
+    let Case { mut t, fs, .. } = case(Behavior::Remove, false);
+    let mut gate = fs.gate_resolve("/r");
+    prompt(&mut t);
+    accept(&mut t);
+    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    gate.entered.recv_timeout(WAIT).unwrap();
+    t.key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(t.app().phase, Phase::Cancelling);
+    assert!(t.app().exit.is_none());
+    // `x` again only repeats the stop request.
+    t.chars("x");
+    assert!(t.app().exit.is_none());
+    t.key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(t.app().exit, Some(crate::tui::EXIT_INTERRUPTED));
+    gate.release();
+}
+
+#[test]
+fn too_small_terminal_names_the_way_out() {
+    let Case { mut t, calls, .. } = case(Behavior::Remove, false);
+    t.resize(39, 9);
+    assert!(t.render().contains("q quits"));
+    t.resize(100, 18);
+    prompt(&mut t);
+    t.resize(39, 9);
+    let screen = t.render();
+    assert!(
+        screen.contains("Esc returns") && !screen.contains("q quits"),
+        "{screen}"
+    );
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().sweep.page, Page::Closed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn nested_classification_is_advisory_and_paths_are_escaped() {
     let Case {
         mut t, fs, calls, ..
@@ -443,7 +514,9 @@ fn shutdown_retains_inflight_receipt_without_joining() {
         release,
         ..
     } = case(Behavior::Remove, true);
-    let slot = TuiSlot::new();
+    // Longer than the product bound: the report arrives because the gate
+    // is released, never because a deadline happened to be generous.
+    let slot = TuiSlot::with_sweep_wait(WAIT);
     t.rt.manual.slot = Some(slot.clone());
     prompt(&mut t);
     accept(&mut t);
@@ -460,6 +533,143 @@ fn shutdown_retains_inflight_receipt_without_joining() {
         exited
             .recv_timeout(WAIT)
             .is_err_and(|e| e == crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+}
+
+struct Held {
+    slot: Arc<TuiSlot>,
+    release: Sender<()>,
+    exited: Receiver<()>,
+    calls: Arc<AtomicUsize>,
+}
+
+/// A confirmed Sweep inside its first native call while the explorer has
+/// already shut down: the situation the shutdown wait is about.
+fn held_after_shutdown(wait: Duration) -> Held {
+    let Case {
+        mut t,
+        entered,
+        release,
+        calls,
+        ..
+    } = case(Behavior::Remove, true);
+    let slot = TuiSlot::with_sweep_wait(wait);
+    t.rt.manual.slot = Some(slot.clone());
+    prompt(&mut t);
+    accept(&mut t);
+    entered.recv_timeout(WAIT).unwrap();
+    let exited = t.rt.manual.exited.clone();
+    t.send(Msg::Signal);
+    t.rt.shutdown();
+    drop(t);
+    Held {
+        slot,
+        release,
+        exited,
+        calls,
+    }
+}
+
+impl Held {
+    /// The held call returns; cancellation dispatches nothing after it and
+    /// the worker ends on its own.
+    fn release(self) {
+        self.release.send(()).unwrap();
+        assert!(
+            self.exited
+                .recv_timeout(WAIT)
+                .is_err_and(|e| e == crossbeam_channel::RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(self.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+fn assert_unknown(summary: &str) {
+    assert!(summary.starts_with("Sweep · Outcome unknown"), "{summary}");
+    assert!(
+        summary.contains("may still complete") && summary.contains("Deletion may have occurred"),
+        "{summary}"
+    );
+    for claim in [
+        "Cancelled",
+        "confirmed removed",
+        "no deletion",
+        "No deletion",
+        "not deleted",
+        "Rejected",
+    ] {
+        assert!(!summary.contains(claim), "{claim}: {summary}");
+    }
+}
+
+#[test]
+fn shutdown_wait_times_out_as_unknown() {
+    let held = held_after_shutdown(Duration::ZERO);
+    assert_unknown(&held.slot.finish_sweep().unwrap());
+    // Not joined: the worker is still inside the native call.
+    assert_eq!(
+        held.exited.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Empty)
+    );
+    assert!(held.slot.finish_sweep().is_none());
+    held.release();
+}
+
+#[test]
+fn repeated_interrupt_forces_exit_once() {
+    use crate::tui::terminal::Signal;
+    let held = held_after_shutdown(Duration::from_secs(3600));
+    // The first signal only cancels: the session ends on its own.
+    assert_eq!(held.slot.on_signal(false), Signal::Continue);
+    let Signal::Exit(Some(summary)) = held.slot.on_signal(true) else {
+        panic!("a repeated signal must force exit with the summary")
+    };
+    assert_unknown(&summary);
+    // Nobody prints it a second time.
+    assert!(held.slot.finish_sweep().is_none());
+    assert_eq!(held.slot.on_signal(true), Signal::Exit(None));
+    held.release();
+}
+
+#[test]
+fn signal_during_shutdown_wait_forces_exit() {
+    use crate::tui::terminal::Signal;
+    let held = held_after_shutdown(Duration::from_secs(3600));
+    let receipt = held.slot.begin_shutdown().unwrap();
+    let (tx, waited) = bounded(1);
+    let slot = held.slot.clone();
+    std::thread::spawn(move || tx.send(slot.await_sweep(&receipt)));
+    let Signal::Exit(Some(summary)) = held.slot.on_signal(false) else {
+        panic!("a signal during the shutdown wait must force exit")
+    };
+    assert_unknown(&summary);
+    // The bounded wait wakes at once and leaves printing to the handler.
+    assert_eq!(waited.recv_timeout(WAIT).unwrap(), None);
+    held.release();
+}
+
+#[test]
+fn forced_exit_prefers_an_arrived_report() {
+    use crate::tui::terminal::Signal;
+    let Case {
+        mut t,
+        entered,
+        release,
+        ..
+    } = case(Behavior::Remove, true);
+    let slot = TuiSlot::with_sweep_wait(Duration::from_secs(3600));
+    t.rt.manual.slot = Some(slot.clone());
+    prompt(&mut t);
+    accept(&mut t);
+    entered.recv_timeout(WAIT).unwrap();
+    release.send(()).unwrap();
+    finished(&mut t);
+    let Signal::Exit(Some(summary)) = slot.on_signal(true) else {
+        panic!("the arrived report must be printed")
+    };
+    assert!(
+        summary.contains("Completed") && summary.contains("3 confirmed removed"),
+        "{summary}"
     );
 }
 

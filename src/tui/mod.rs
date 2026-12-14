@@ -444,7 +444,8 @@ pub fn run_with_runtime(
 ) -> Outcome {
     // The ordinary runtime can discard late read results. A dispatched
     // Sweep retains a second receipt outside the terminal guard, even
-    // during unwinding. Restore the terminal before waiting for it.
+    // during unwinding. Restore the terminal before waiting for it; the
+    // wait is bounded (`sweep::SHUTDOWN_WAIT`) and never joins the worker.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_session(make_runtime, out, session.clone(), slot.clone(), signals)
     }));
@@ -452,6 +453,7 @@ pub fn run_with_runtime(
     let result = result.unwrap_or_else(|payload| {
         if let Some(summary) = &sweep_summary {
             let _ = writeln!(std::io::stderr(), "{summary}");
+            slot.sweep_delivered();
         }
         std::panic::resume_unwind(payload)
     });

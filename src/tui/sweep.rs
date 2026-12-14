@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod worker;
-pub(super) use worker::{Controller, Retained};
+pub(super) use worker::{Controller, Retained, SHUTDOWN_WAIT};
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +52,11 @@ pub(super) struct Preview {
     pub total: usize,
     pub stats: Stats,
     pub warnings: Vec<String>,
+}
+
+/// Summary for a dispatched Sweep whose report did not arrive before exit.
+pub(super) fn unreported_summary() -> String {
+    Record::unreported().summary()
 }
 
 fn path(scan: &ScanResult, id: NodeId) -> String {
@@ -238,6 +243,18 @@ impl Record {
             report: None,
         }
     }
+    /// No report arrived before exit. A dispatched native call cannot be
+    /// recalled: never describe it as cancelled or as without effect.
+    pub(super) fn unreported() -> Self {
+        Self {
+            outcome: "Outcome unknown",
+            counts: "No report before exit".into(),
+            detail: "A dispatched native call may still complete. Deletion may have occurred. \
+                     Cancellation was requested. Rescan to inspect."
+                .into(),
+            report: None,
+        }
+    }
     pub(super) fn summary(&self) -> String {
         let mut summary = format!("Sweep · {} · {}", self.outcome, self.counts);
         if !self.detail.is_empty() {
@@ -318,14 +335,13 @@ impl App {
         }
     }
     // A key queued before the prompt or changed focus reached the
-    // terminal must not select or activate the destructive button.
+    // terminal must not select or activate the destructive button. Keys
+    // that can move focus away from it always pass: `sweep_key` turns an
+    // early one into a reset to Cancel instead of dropping it.
     pub(super) fn accept_sweep_input(&self, at: Instant, msg: &super::Msg) -> bool {
         if self.sweep.page == Page::Confirm
             && let super::Msg::Key(k) = msg
-            && matches!(
-                k.code,
-                KeyCode::Enter | KeyCode::Right | KeyCode::Left | KeyCode::Tab | KeyCode::BackTab
-            )
+            && matches!(k.code, KeyCode::Enter | KeyCode::Right)
         {
             return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
         }
@@ -424,6 +440,11 @@ impl App {
             Page::Confirm => {
                 if cancel {
                     self.discard_preview();
+                } else if matches!(k.code, Left | Tab | BackTab) && !(press && self.sweep.drawn) {
+                    // Received before the current focus was drawn: the user
+                    // may be backing out. Disarm rather than ignore it.
+                    self.sweep.delete = false;
+                    self.sweep.drawn = false;
                 } else if press && self.sweep.drawn {
                     match k.code {
                         Left | Right | Tab | BackTab => {
@@ -454,6 +475,9 @@ impl App {
                     if self.phase != Phase::Cancelling {
                         self.effects.push(super::app::Effect::Cancel);
                         self.phase = Phase::Cancelling;
+                    } else if ctrl_c {
+                        // As elsewhere in the explorer: Ctrl+C again quits.
+                        self.quit(super::EXIT_INTERRUPTED);
                     }
                 } else if (self.sweep.drawn
                     || self.size.0 < super::views::MIN_WIDTH

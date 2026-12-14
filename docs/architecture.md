@@ -581,10 +581,13 @@ unavailable until retry. Details and captures are in
 * `TuiSlot` (created by `main`, shared with the `ctrlc` handler) holds the
   active session; a second termination signal calls `emergency_restore`
   (which returns only once restoration completed or failed, or after the
-  bounded wait). Forced exit 130 is suppressed while a Sweep result
-  is outstanding. The handler closes admission and requests cancellation
-  under the same slot lock used to register the result receiver before
-  dispatch. `ctrlc` runs its handler on a dedicated thread.
+  bounded wait). `TuiSlot::on_signal` decides the handler's next step:
+  the first signal cancels; a repeated one, or any signal while shutdown
+  waits for a Sweep report, restores (bounded) and forces exit 130 with
+  the summary nobody else has claimed. The handler closes admission and
+  requests cancellation under the same slot lock used to register the
+  result receiver before dispatch. `ctrlc` runs its handler on a
+  dedicated thread.
 
 #### Runtime shutdown contract
 
@@ -604,10 +607,14 @@ reverse order: runtime (cancels), input (joined; 200 ms poll), guard
 Shutdown also cancels manual work and closes its mailbox. A second
 receiver in `TuiSlot` retains an outstanding execution report until
 the UI draws the report at usable dimensions. On early exit or unwinding,
-the terminal guard restores first. The session then waits in 200 ms
-intervals for the result or disconnection and returns a summary for
-stderr. A stuck native call can delay process exit indefinitely. The
-terminal restoration wait itself remains bounded.
+the terminal guard restores first. The session then requests
+cancellation and waits (one `select!`, no polling) for the result,
+disconnection, a forcing signal or `SHUTDOWN_WAIT` (5 s), and returns a
+summary for stderr. On timeout or force the summary reports the outcome
+as unknown; the worker, possibly inside a native call, is never joined.
+Exactly one of the session and the signal handler claims the summary;
+the handler waits (bounded by `RESTORE_WAIT`) for a claimed summary to be
+written before exiting.
 
 No thread that may be blocked in a kernel call is joined; the driver and
 query threads expose an `exited` receiver whose sender lives in the thread,

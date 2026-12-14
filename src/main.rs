@@ -33,8 +33,12 @@ fn run() -> i32 {
     // even if a read is stuck in the kernel (for example on a hung network
     // mount). In the explorer the terminal is in raw mode, so Ctrl+C arrives
     // as a key, not a signal; signals sent by other processes end the
-    // explorer (first) or request emergency restoration (second). Never
-    // force an exit while a dispatched Sweep still owes a report.
+    // explorer (first) or force an exit after emergency restoration
+    // (second). After the explorer ends, shutdown waits at most
+    // `tui::sweep::SHUTDOWN_WAIT` for a dispatched Sweep to report; any
+    // signal during that wait forces the exit too. A forced exit prints the
+    // Sweep summary nobody else will print: the outcome of a native call
+    // still in progress is reported as unknown, never as cancelled.
     // `ctrlc` runs this handler on its own thread, not in signal context, so
     // restoring (a short lock, a write to the terminal descriptor, termios)
     // is allowed here. A restoration already claimed by the explorer is
@@ -47,13 +51,15 @@ fn run() -> i32 {
     let tui = sweep::tui::TuiSlot::new();
     let slot = tui.clone();
     let _ = ctrlc::set_handler(move || {
-        let pending = slot.interrupt_sweep();
         token.cancel();
-        if hits.fetch_add(1, Ordering::SeqCst) > 0 {
-            let _ = slot.emergency_restore();
-            if !pending {
-                std::process::exit(cli::EXIT_INTERRUPTED);
+        let repeated = hits.fetch_add(1, Ordering::SeqCst) > 0;
+        if let sweep::tui::terminal::Signal::Exit(summary) = slot.on_signal(repeated) {
+            if let Some(summary) = summary {
+                let mut err = std::io::stderr();
+                let _ = writeln!(err, "{summary}");
+                let _ = err.flush();
             }
+            std::process::exit(cli::EXIT_INTERRUPTED);
         }
     });
 
