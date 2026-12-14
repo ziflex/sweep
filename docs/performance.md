@@ -1081,3 +1081,40 @@ Cancellation was requested synchronously at the progress callback after
 1,000 removals. Return took 1.46–1.92 µs (median 1.75 µs). All three
 trials retained the other 1,000 files. This measures a cooperative
 checkpoint only. It gives no latency bound for a blocked syscall or UI.
+
+## Interactive Sweep
+
+Task 7b.R2 draft, Apple silicon, macOS 26.7.3, Rust 1.100.1, local APFS.
+Reproduce on a supported host with
+`cargo test --locked --release --lib execute::fixtures::measure_interactive -- --exact --ignored --nocapture`.
+The [confined native fixture](execution.md#reproduction) drives the
+explorer through `Harness` with two scanner workers and bulk metadata.
+Each trial selects one directory, checks the separate sibling and verifies
+the operation outcome. The initial scan and user dwell time are excluded.
+These local observations include concurrent Miri load.
+
+| Shape | Planned | Preview (ms) | Confirmation frame (µs) | Dispatch to report (ms) | Refresh (ms) |
+|---|---:|---:|---:|---:|---:|
+| Wide, 10,000 files | 10,002 | 162.14 | 75.36 | 832.73 | 0.28 |
+| Nested, 100 × 100 files under four levels | 10,105 | 173.57 | 75.38 | 832.42 | 0.30 |
+| Wide, cancel on first observed removal phase | 10,002 | 160.38 | 75.84 | 160.00 | 10.67 |
+
+Each cell is a median over three fresh trees. Preview includes
+normalization and read-only protection checks. Frame time averages
+100 renders to the 120×24 text backend per trial, including copying the
+screen. It excludes terminal I/O. Dispatch timing starts after the Enter
+event and includes fresh validation, removal and receipt by the UI. For
+the two complete shapes it ranged from 827.73–841.52 ms and
+813.19–839.76 ms respectively. Refresh measures receipt of the new scan
+after the report. The completed trees have only the root and sibling
+left. A cancelled operation leaves most of the tree to scan again.
+Background volume and classification completion are outside that time.
+
+The cancellation trial sent `x` when the UI first observed the removing
+phase. From returning from that key handler to receiving the outcome took
+25.75–26.88 µs (median 26.04 µs). The precise stop index depends on
+scheduling. This gives no guarantee for a blocked call. Process descriptors
+counted via `/dev/fd` were 4 before preview and 4 after settling in all
+nine trials. No peak descriptor measurement was made here. The process
+high-water RSS reached 16,220,160 bytes including fixture construction,
+the scan, retained evidence, the harness and preceding trials.

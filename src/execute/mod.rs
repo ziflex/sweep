@@ -1,5 +1,5 @@
-//! Private, one-shot manual removal. Only the fixture harness can grant a
-//! request in R1. See docs/execution.md for the limits of live validation.
+//! Private, one-shot manual removal with explicit interactive confirmation.
+//! See docs/execution.md for the limits of live validation.
 #![forbid(unsafe_code)]
 
 use crate::platform::{ErrClass, Kind};
@@ -27,6 +27,7 @@ pub(crate) enum Error {
     Cancelled,
     Io(i32),
     Uncertain,
+    Internal,
 }
 
 pub(crate) fn check(cancel: &CancelToken) -> Result<(), Error> {
@@ -40,14 +41,14 @@ pub(crate) fn check(cancel: &CancelToken) -> Result<(), Error> {
 /// Captured by the selection owner, while node ids still belong to its scan.
 /// Never import an arbitrary list of numbers from another view or the wire.
 #[derive(Debug, PartialEq, Eq)]
-struct Selection {
+pub(crate) struct Selection {
     scan: ScanIdentity,
     revision: u64,
     ids: BTreeSet<NodeId>,
 }
 
 impl Selection {
-    fn capture(scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> Self {
+    pub(crate) fn capture(scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> Self {
         Self {
             scan: scan.identity().clone(),
             revision,
@@ -57,21 +58,25 @@ impl Selection {
 }
 
 #[derive(Debug)]
-struct Request {
+pub(crate) struct Request {
     scan: Arc<ScanResult>,
     selected: Selection,
     roots: Vec<NodeId>,
     order: Vec<NodeId>,
 }
 
-// The constructor belongs to a separate module. In a product build even
-// request preparation has no way to mint a grant.
+// The production constructor consumes both the reviewed request and the
+// UI's single-use decision. Neither a preview nor a selection is authority.
 mod authority {
     use super::Request;
 
     pub(super) struct AuthorizedRequest(Request);
 
     impl AuthorizedRequest {
+        pub(super) fn interactive(request: Request, _decision: crate::tui::Affirmed) -> Self {
+            Self(request)
+        }
+
         #[cfg(test)]
         pub(super) fn fixture(request: Request) -> Self {
             Self(request)
@@ -85,10 +90,35 @@ mod authority {
 use authority::AuthorizedRequest;
 
 impl Request {
+    pub(crate) fn scan(&self) -> &Arc<ScanResult> {
+        &self.scan
+    }
+    pub(crate) fn roots(&self) -> &[NodeId] {
+        &self.roots
+    }
+    pub(crate) fn order(&self) -> &[NodeId] {
+        &self.order
+    }
+    pub(crate) fn matches(&self, scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> bool {
+        &self.selected.scan == scan.identity()
+            && self.selected.revision == revision
+            && &self.selected.ids == ids
+    }
+
+    #[cfg(test)]
     fn prepare(
         scan: Arc<ScanResult>,
         selected: Selection,
         cancel: &CancelToken,
+    ) -> Result<Self, Error> {
+        Self::prepare_with(scan, selected, cancel, |_| {})
+    }
+
+    pub(crate) fn prepare_with(
+        scan: Arc<ScanResult>,
+        selected: Selection,
+        cancel: &CancelToken,
+        mut visiting: impl FnMut(NodeId),
     ) -> Result<Self, Error> {
         check(cancel)?;
         if &selected.scan != scan.identity()
@@ -139,6 +169,7 @@ impl Request {
         let mut stack = Vec::new();
         let mut effective = Vec::new();
         for id in roots {
+            visiting(id);
             let root = scan.node(id);
             let path = root.path();
             if !path.is_absolute() || path.file_name().is_none() || protected(&path) {
@@ -168,6 +199,7 @@ impl Request {
                     order.push(n);
                     continue;
                 }
+                visiting(n);
                 validate(node)?;
                 if node.is_dir() {
                     if !dirs.insert(node.file_id()) {
@@ -187,6 +219,7 @@ impl Request {
                 if let locate::Anchor::At(a) | locate::Anchor::Below(a) = attachment.anchor
                     && dirs.contains(&scan.node(a).file_id())
                 {
+                    visiting(a);
                     return Err(Error::Changed);
                 }
             }
@@ -282,37 +315,40 @@ pub(crate) struct Attempt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(crate) enum Phase {
     Validating,
     Removing,
     Finished,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Progress {
-    phase: Phase,
-    current: Option<NodeId>,
-    checked: usize,
-    removed: usize,
-    total: usize,
+pub(crate) struct Progress {
+    pub(crate) phase: Phase,
+    pub(crate) current: Option<NodeId>,
+    pub(crate) checked: usize,
+    pub(crate) removed: usize,
+    pub(crate) total: usize,
 }
 
 #[derive(Debug)]
-struct Report {
-    request: Request,
+pub(crate) struct Report {
+    pub(crate) request: Request,
     // The first N entries in inclusive postorder were attempted. The
     // remainder is unattempted, never presumed still present.
-    attempts: Vec<Attempt>,
-    stopped: Option<(Option<NodeId>, Error)>,
-    removed: usize,
+    pub(crate) attempts: Vec<Attempt>,
+    pub(crate) stopped: Option<(Option<NodeId>, Error)>,
+    pub(crate) removed: usize,
+    // A panic inside apply can prevent the adapter from returning an
+    // observation. Never count this entry as definitely unattempted.
+    pub(crate) interrupted_step: Option<NodeId>,
 }
 
 impl Report {
-    fn partial(&self) -> bool {
+    pub(crate) fn partial(&self) -> bool {
         self.removed != 0 && self.stopped.is_some()
     }
-    fn unattempted(&self) -> &[NodeId] {
-        &self.request.order[self.attempts.len()..]
+    pub(crate) fn unattempted(&self) -> &[NodeId] {
+        &self.request.order[self.attempts.len() + usize::from(self.interrupted_step.is_some())..]
     }
 }
 
@@ -340,42 +376,91 @@ pub(crate) trait Backend {
     fn apply(&mut self, step: Step<'_>, cancel: &CancelToken) -> Result<Attempt, Error>;
 }
 
+// Preview and execution each use a new backend. Never retain live
+// validation evidence across a user interaction.
+pub(crate) fn inspect(
+    request: &Request,
+    backend: &mut dyn Backend,
+    cancel: &CancelToken,
+    state: &mut Progress,
+    progress: &mut impl FnMut(Progress),
+) -> Result<(), Error> {
+    for &id in request.order.iter().rev() {
+        state.current = Some(id);
+        progress(*state);
+        check(cancel)?;
+        backend.inspect(&request.scan, request.scan.node(id), cancel)?;
+        state.checked += 1;
+    }
+    Ok(())
+}
+
+impl Progress {
+    pub(crate) fn new(request: &Request) -> Self {
+        Self {
+            phase: Phase::Validating,
+            current: None,
+            checked: 0,
+            removed: 0,
+            total: request.order.len(),
+        }
+    }
+}
+
+pub(crate) fn confirmed(
+    request: Request,
+    decision: crate::tui::Affirmed,
+    current: &Selection,
+    backend: Result<Box<dyn Backend>, Error>,
+    cancel: &CancelToken,
+    progress: impl FnMut(Progress),
+) -> Report {
+    let grant = AuthorizedRequest::interactive(request, decision);
+    match backend {
+        Ok(mut backend) => run(grant, current, &mut *backend, cancel, progress),
+        Err(reason) => Report {
+            request: grant.consume(),
+            attempts: Vec::new(),
+            removed: 0,
+            stopped: Some((None, reason)),
+            interrupted_step: None,
+        },
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", not(test)))]
+pub(crate) fn native() -> Result<Box<dyn Backend>, Error> {
+    Ok(Box::new(crate::platform::darwin::removal::Native::new()?))
+}
+
 fn run(
     grant: AuthorizedRequest,
     current: &Selection,
-    backend: &mut impl Backend,
+    backend: &mut dyn Backend,
     cancel: &CancelToken,
     mut progress: impl FnMut(Progress),
 ) -> Report {
     let request = grant.consume();
     let total = request.order.len();
     let mut attempts = Vec::with_capacity(total);
-    let mut state = Progress {
-        phase: Phase::Validating,
-        current: None,
-        checked: 0,
-        removed: 0,
-        total,
-    };
-    let result = (|| {
+    let mut state = Progress::new(&request);
+    let mut interrupted_step = None;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if &request.selected != current {
             return Err(Error::Stale);
         }
         check(cancel)?;
         let scan = &request.scan;
-        for &id in request.order.iter().rev() {
-            state.current = Some(id);
-            progress(state);
-            check(cancel)?;
-            backend.inspect(scan, scan.node(id), cancel)?;
-            state.checked += 1;
-        }
+        inspect(&request, backend, cancel, &mut state, &mut progress)?;
         state.phase = Phase::Removing;
         for &id in &request.order {
             state.current = Some(id);
             progress(state);
             check(cancel)?;
-            let attempt = backend.apply(Step { scan, id }, cancel)?;
+            interrupted_step = Some(id);
+            let attempt = backend.apply(Step { scan, id }, cancel);
+            interrupted_step = None;
+            let attempt = attempt?;
             attempts.push(attempt);
             attempt.call.map_err(Error::Io)?;
             if let Some(reason) = attempt.uncertainty {
@@ -387,8 +472,10 @@ fn run(
             state.removed += 1;
         }
         Ok(())
-    })();
+    }))
+    .unwrap_or(Err(Error::Internal));
     let report = Report {
+        interrupted_step,
         request,
         attempts,
         removed: state.removed,

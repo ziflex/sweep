@@ -1,0 +1,389 @@
+//! One serial worker, one outstanding job. Progress may be overwritten.
+//! Completion has a separate channel and survives terminal teardown.
+use super::*;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+pub(in crate::tui) type Factory =
+    Arc<dyn Fn() -> Result<Box<dyn engine::Backend>, engine::Error> + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub(in crate::tui) struct Retained {
+    pub cancel: CancelToken,
+    report: Receiver<Arc<Record>>,
+}
+impl Retained {
+    pub(in crate::tui) fn finish(&self) -> String {
+        self.cancel.cancel();
+        loop {
+            match self.report.recv_timeout(Duration::from_millis(200)) {
+                Ok(r) => return r.summary(),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    return Record::lost().summary();
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+    }
+}
+
+enum Work {
+    Prepare(
+        Arc<ScanResult>,
+        engine::Selection,
+        Option<Arc<Analysis>>,
+        u16,
+    ),
+    Commit(
+        engine::Request,
+        engine::Selection,
+        Affirmed,
+        Sender<Arc<Record>>,
+    ),
+}
+struct Job {
+    work: Work,
+    cancel: CancelToken,
+    progress: Sender<Snapshot>,
+    stale: Receiver<Snapshot>,
+    done: Sender<Reply>,
+}
+#[derive(Debug)]
+pub(in crate::tui) enum Reply {
+    Ready(engine::Request, Arc<Preview>, u16, Vec<String>),
+    Blocked(String),
+    Finished(Arc<Record>),
+}
+#[derive(Debug)]
+pub(in crate::tui) struct Snapshot {
+    phase: &'static str,
+    id: Option<NodeId>,
+    counts: String,
+}
+
+fn serve(job: Job, factory: &Factory) {
+    let Job {
+        work,
+        cancel,
+        progress,
+        stale,
+        done,
+    } = job;
+    let mut last = None;
+    let mut send = |phase: &'static str, id, counts: &dyn Fn() -> String| {
+        let now = Instant::now();
+        if last.is_some_and(|(name, time)| {
+            phase == name && now.duration_since(time) < Duration::from_millis(100)
+        }) {
+            return;
+        }
+        last = Some((phase, now));
+        let _ = stale.try_recv();
+        let _ = progress.try_send(Snapshot {
+            phase,
+            id,
+            counts: counts(),
+        });
+    };
+    let reply = match work {
+        Work::Prepare(scan, selection, analysis, width) => {
+            let mut current = None;
+            let result = (|| {
+                let req = engine::Request::prepare_with(scan.clone(), selection, &cancel, |id| {
+                    current = Some(id);
+                    send("Preparing selection", Some(id), &String::new);
+                })?;
+                current = None;
+                send("Checking protections", None, &String::new);
+                engine::check(&cancel)?;
+                let mut backend = factory()?;
+                let mut state = engine::Progress::new(&req);
+                engine::inspect(&req, &mut *backend, &cancel, &mut state, &mut |p| {
+                    current = p.current;
+                    send("Checking protections", p.current, &|| {
+                        format!("{} / {} checked", p.checked, p.total)
+                    });
+                })?;
+                current = None;
+                send("Preparing confirmation", None, &String::new);
+                let display = preview(&req, analysis.as_deref(), &cancel)?;
+                // Wrapping all selected paths can also be expensive.
+                let lines = super::super::views::preview_lines(&display, width);
+                Ok::<_, engine::Error>(Reply::Ready(req, Arc::new(display), width, lines))
+            })();
+            result.unwrap_or_else(|e| {
+                Reply::Blocked(match current {
+                    Some(id) => format!("{} · {}", reason(e), path(&scan, id)),
+                    None => reason(e),
+                })
+            })
+        }
+        Work::Commit(req, selection, decision, retained) => {
+            let native = engine::check(&cancel).and_then(|_| factory());
+            let report = engine::confirmed(req, decision, &selection, native, &cancel, |p| {
+                let phase = match p.phase {
+                    engine::Phase::Validating => "Validating",
+                    engine::Phase::Removing => "Deleting permanently",
+                    engine::Phase::Finished => "Finishing report",
+                };
+                send(phase, p.current, &|| {
+                    format!(
+                        "{} / {} validated · {} / {} removed",
+                        p.checked, p.total, p.removed, p.total
+                    )
+                });
+            });
+            let record = Arc::new(Record::new(report));
+            let _ = retained.try_send(record.clone());
+            Reply::Finished(record)
+        }
+    };
+    let _ = done.try_send(reply);
+}
+
+pub(in crate::tui) struct Controller {
+    pub slot: Option<Arc<TuiSlot>>,
+    factory: Option<Factory>,
+    jobs: Option<Sender<Job>>,
+    pending: Option<engine::Request>,
+    cancel: Option<CancelToken>,
+    pub done: Receiver<Reply>,
+    pub progress: Receiver<Snapshot>,
+    #[cfg(test)]
+    pub exited: Receiver<()>,
+}
+impl std::fmt::Debug for Controller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SweepWorker")
+            .field("active", &self.cancel.is_some())
+            .finish_non_exhaustive()
+    }
+}
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            slot: None,
+            factory: None,
+            jobs: None,
+            pending: None,
+            cancel: None,
+            done: never(),
+            progress: never(),
+            #[cfg(test)]
+            exited: never(),
+        }
+    }
+}
+
+impl Controller {
+    fn start(&mut self, work: Work, cancel: CancelToken) -> Result<(), String> {
+        if self.cancel.is_some() {
+            return Err("Sweep already active".into());
+        }
+        if self.jobs.is_none() {
+            let factory = self.factory.clone().ok_or("Sweep unavailable")?;
+            let (tx, rx) = bounded(1);
+            #[cfg(test)]
+            let (alive, exited) = bounded::<()>(0);
+            std::thread::Builder::new()
+                .name("sweep-manual".into())
+                .spawn(move || {
+                    #[cfg(test)]
+                    let _alive = alive;
+                    for job in rx {
+                        // A panic disconnects only this job's completion channel.
+                        let _ = catch_unwind(AssertUnwindSafe(|| serve(job, &factory)));
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            #[cfg(test)]
+            {
+                self.exited = exited;
+            }
+            self.jobs = Some(tx);
+        }
+        let (progress, stale) = bounded(1);
+        let (done, reply) = bounded(1);
+        let job = Job {
+            work,
+            cancel: cancel.clone(),
+            progress,
+            stale: stale.clone(),
+            done,
+        };
+        self.jobs
+            .as_ref()
+            .ok_or("Sweep worker stopped")?
+            .try_send(job)
+            .map_err(|_| "Sweep worker unavailable")?;
+        self.cancel = Some(cancel);
+        self.done = reply;
+        self.progress = stale;
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        if let Some(token) = self.cancel.take() {
+            token.cancel();
+        }
+        self.done = never();
+        self.progress = never();
+        self.pending = None;
+    }
+    pub(in crate::tui) fn close(&mut self) {
+        self.reset();
+        self.jobs = None;
+    }
+}
+
+impl Runtime {
+    #[cfg(all(not(test), target_os = "macos", target_arch = "aarch64"))]
+    pub(in crate::tui) fn enable_native<P: crate::platform::Provider>(&mut self) {
+        use std::any::TypeId;
+        if TypeId::of::<P>() == TypeId::of::<crate::platform::darwin::Darwin>() {
+            self.manual.factory = Some(Arc::new(engine::native));
+            self.app.sweep.available = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_sweep(&mut self, factory: Factory) {
+        self.manual.factory = Some(factory);
+        self.app.sweep.available = true;
+    }
+
+    pub(in crate::tui) fn apply_sweep(&mut self) {
+        if self.closed {
+            return;
+        }
+        let Some(action) = self.app.sweep.action.take() else {
+            return;
+        };
+        if let Err(message) = self.try_sweep(action) {
+            self.manual.reset();
+            self.app.sweep.page = Page::Blocked;
+            self.app.sweep.message = message;
+            self.app.sweep.preview = None;
+            self.app.sweep_resize();
+        }
+    }
+
+    fn try_sweep(&mut self, action: Action) -> Result<(), String> {
+        let a = &self.app;
+        let m = &mut self.manual;
+        match action {
+            Action::Discard => m.reset(),
+            Action::Cancel => {
+                if let Some(c) = &m.cancel {
+                    c.cancel()
+                }
+            }
+            action => {
+                let Some(d) = &a.data else {
+                    return Err(reason(engine::Error::Stale));
+                };
+                let r = &d.result;
+                if a.sweep.binding.as_ref() != Some(&(r.identity().clone(), a.sweep.revision))
+                    || a.phase != Phase::Browsing
+                    || a.scanner_lost
+                {
+                    return Err(reason(engine::Error::Stale));
+                }
+                let selected = engine::Selection::capture(r, a.sweep.revision, &a.selection.set);
+                let cancel = CancelToken::new();
+                if let Action::Commit(decision) = action {
+                    let req = m
+                        .pending
+                        .take()
+                        .filter(|req| req.matches(r, a.sweep.revision, &a.selection.set))
+                        .ok_or_else(|| reason(engine::Error::Stale))?;
+                    let (tx, report) = bounded(1);
+                    if let Some(slot) = &m.slot
+                        && !slot.retain_sweep(Retained {
+                            cancel: cancel.clone(),
+                            report,
+                        })
+                    {
+                        return Err("Session is closing".into());
+                    }
+                    if let Err(e) = m.start(Work::Commit(req, selected, decision, tx), cancel) {
+                        if let Some(slot) = &m.slot {
+                            slot.sweep_presented();
+                        }
+                        return Err(e);
+                    }
+                } else {
+                    m.start(
+                        Work::Prepare(r.clone(), selected, d.analysis.ready().cloned(), a.size.0),
+                        cancel,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::tui) fn sweep_snapshot(
+        &mut self,
+        update: Result<Snapshot, crossbeam_channel::RecvError>,
+    ) {
+        let Ok(p) = update else {
+            self.manual.progress = never();
+            return;
+        };
+        let current =
+            p.id.zip(self.app.result())
+                .map(|(id, r)| path(r, id))
+                .unwrap_or_default();
+        let s = &mut self.app.sweep;
+        s.progress = p.phase.into();
+        s.counts = p.counts;
+        s.current = current;
+    }
+    pub(in crate::tui) fn sweep_reply(
+        &mut self,
+        reply: Result<Reply, crossbeam_channel::RecvError>,
+    ) {
+        self.manual.reset();
+        if self.app.sweep.page == Page::Running {
+            self.app.swept(match reply {
+                Ok(Reply::Finished(record)) => record,
+                _ => Arc::new(Record::lost()),
+            });
+            self.apply_effects();
+        } else if self.app.sweep.page == Page::Preparing {
+            if self.app.sweep.cancelling {
+                self.app.discard_preview();
+                self.app.message = Some("Sweep cancelled · no deletion requested".into());
+                self.apply_sweep();
+                return;
+            }
+            let a = &mut self.app;
+            let s = &mut a.sweep;
+            match reply {
+                Ok(Reply::Ready(req, preview, width, lines))
+                    if a.data
+                        .as_ref()
+                        .is_some_and(|d| req.matches(&d.result, s.revision, &a.selection.set)) =>
+                {
+                    self.manual.pending = Some(req);
+                    s.preview = Some(preview);
+                    s.page = Page::Confirm;
+                    s.drawn = false;
+                    if a.size.0 == width {
+                        s.lines = lines;
+                        return;
+                    }
+                }
+                other => {
+                    s.page = Page::Blocked;
+                    s.message = match other {
+                        Ok(Reply::Blocked(msg)) => msg,
+                        Ok(_) => reason(engine::Error::Stale),
+                        Err(_) => "Preparation worker failed".into(),
+                    };
+                }
+            }
+            self.app.sweep_resize();
+        }
+    }
+}

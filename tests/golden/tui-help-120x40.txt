@@ -17,6 +17,8 @@
           │ g / u              artifacts view: change the grouping / where unclassified storage sits (Enter  │
           │opens a group, Esc goes back)                                                                     │
           │ Space              select / unselect (any list); - removes in the selection view                 │
+          │ W                  Sweep selected entries · review before permanent deletion (outside Review)    │
+          │ V                  last Sweep report (outside Review)                                            │
           │ U                  clear the selection (asks first)                                              │
           │ i                  details of the highlighted entry (panel on wide terminals)                    │
           │ I                  focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list  │
@@ -34,7 +36,5 @@
           │ f / c              review: minimum measured size / clear path, size and diagnostic filters; /    │
           │filters paths                                                                                     │
           │ q                  quit (closes a dialog first)                                                  │
-          │ Esc                close a dialog or leave an input                                              │
-          │                                                                                                  │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close

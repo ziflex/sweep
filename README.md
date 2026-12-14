@@ -1,14 +1,16 @@
 # sweep
 
-A **read-only** storage analyzer for developer machines. `sweep` shows where
+A storage analyzer for developer machines. `sweep` shows where
 disk space goes — caches, build artifacts, package-manager stores, Xcode data,
 AI-tool state, large files — with honest accounting and explicit statements
 about what it could not see.
 
-> **Status: read-only Rust release.** `sweep` measures, classifies and reports
-> potential Cargo cleanup units for review. All commands and explorer
-> interactions are read-only. Primary platform: **macOS on Apple silicon**;
-> other Unix systems build and run the tests, but scanning is macOS-only for now.
+> **Draft feature in this checkout.** Manual Sweep permanently deletes
+> selected entries after interactive confirmation on Apple silicon Macs
+> with writable local APFS. The integrated version remains read-only.
+> Building this branch enables the draft. Reports, planning and Cargo Review
+> stay read-only in both versions. Other Unix systems run the portable tests.
+> Native scanning currently requires macOS.
 
 ## Install
 
@@ -88,10 +90,26 @@ navigation with size bars, three measures (`m`: allocated, logical, unique),
 sorting (`s`/`S`), filters (`/`, `f`), whole-scan search (`F`), largest files
 (`3`), entry details with the classification evidence (`i`), label
 column and filters, an artifacts view (`6`) and a selection (Space) whose totals never double
-count. Ctrl+C stops a running scan and lets you browse what was found; `r`
-rescans; `?` shows every key. Selecting marks candidates only — nothing is
-ever deleted. Details, keymap and the selection contract:
-[docs/tui.md](docs/tui.md).
+count. Ctrl+C stops a running scan and lets you browse what was found.
+`r` rescans and `?` shows the keymap.
+
+**Manual Sweep (draft)**
+
+1. Press Space to mark files, symlinks or directories. Use `4` to inspect
+   the selection. Filters never limit the contents of a selected directory.
+2. Press `W` outside Cargo Review to check the selection and read the
+   permanent-deletion warning. **Cancel** has focus. Enter or Esc cancels.
+3. To proceed, focus **Delete permanently** with → or Tab, then press
+   Enter. There is no Trash, undo or rollback. A symlink target stays outside
+   the operation unless selected independently.
+4. Watch validation and removal. `x` requests a stop after the current
+   call. Check the report even if you cancelled. Enter returns to the new
+   measurements after refresh. `V` reopens the last report outside Review.
+
+See the [screens and controls](docs/tui.md#manual-sweep) and
+[protections and remaining risks](docs/execution.md). Concurrent changes
+can cause unexpected permanent loss. Snapshot sizes cannot predict space
+released.
 
 ### Artifact classification
 
@@ -124,6 +142,15 @@ links and leave unresolved cases explicit. Build and writer activity,
 live identity, and live contents still require qualification. See
 [docs/planning.md](docs/planning.md).
 
+In the terminal explorer, **7 Review** (or `p` from an artifact or its details)
+opens read-only cleanup review. Prepare once, inspect candidates and blockers,
+select exact units and see selection-local allocation estimates. `D` explains
+diagnostics, `V` shows the full selected-unit summary, and Esc returns to
+exploration. `x` cancels preparation. In the summary, `L` starts read-only
+[live inspection](docs/qualification.md). Review has no deletion action. A completed rescan clears review selection.
+Cancelling a rescan keeps the original scan and review.
+See [review usage and keybindings](docs/tui.md#interactive-cleanup-review-task-6).
+
 ### What the numbers mean
 
 * **Allocated** — what the filesystem reports as allocated (`st_blocks`), the
@@ -154,7 +181,8 @@ be read. An unreadable directory is never presented as empty.
   reported and the scan continues.
 * Ctrl+C stops a scan with exit status 130. Scan reports can show the partial
   result. The planning command publishes a plan only after it finishes.
-  A second Ctrl+C terminates immediately.
+  For noninteractive reports a second Ctrl+C terminates immediately.
+  In manual Sweep, Ctrl+C requests cancellation and preserves the outcome.
 * Diagnostics and progress go to stderr; `--json` output on stdout is always a
   single clean document ([schema](docs/json-output.md)).
 
@@ -191,13 +219,3 @@ ziflex/sweep#1.
 ## License
 
 See [LICENSE](LICENSE).
-
-In the terminal explorer, **7 Review** (or `p` from an artifact or its details)
-opens read-only cleanup review. Prepare once, inspect candidates and blockers,
-select exact units and see selection-local allocation estimates. `D` explains
-diagnostics, `V` shows the full selected-unit summary, and Esc returns to
-exploration. `x` cancels preparation. In the summary, `L` starts read-only
-[live inspection](docs/qualification.md). There is no delete command or
-destructive explorer action. A completed rescan clears review selection.
-Cancelling a rescan keeps the original scan and review.
-See [review usage and keybindings](docs/tui.md#interactive-cleanup-review-task-6).

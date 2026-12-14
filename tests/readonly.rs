@@ -161,6 +161,15 @@ fn product_sources_use_no_mutating_filesystem_api() {
             Some(i) => &code[..i],
             None => &code[..],
         };
+        // Exactly one private bridge may import the executor. No TUI
+        // module can name the native adapter or the grant.
+        let code = if rel == "src/tui/sweep.rs" {
+            let bridge = "use crate::execute as engine;";
+            assert_eq!(code.matches(bridge).count(), 1);
+            code.replacen(bridge, "", 1)
+        } else {
+            code.to_owned()
+        };
         if !rel.starts_with("src/execute/") && rel != ADAPTER {
             for forbidden in [
                 "execute::",
@@ -172,7 +181,7 @@ fn product_sources_use_no_mutating_filesystem_api() {
                 assert!(!code.contains(forbidden), "{rel} reaches {forbidden}");
             }
         }
-        let code = reviewed(&rel, code);
+        let code = reviewed(&rel, &code);
         for (n, line) in code.lines().enumerate() {
             for pat in FORBIDDEN {
                 if contains_api(line, pat) {

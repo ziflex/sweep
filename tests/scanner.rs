@@ -1414,6 +1414,38 @@ fn cancelling_a_followup_scan_cannot_change_the_original_immutable_result() {
 }
 
 #[test]
+fn cancelled_refresh_then_retry_measures_survivors_and_keeps_old_evidence() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/unlinked", 4096, 4096)
+        .link("/r/unlinked", "/r/keep")
+        .file("/r/sub/removed", 25, 50);
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let o = opts(&["/r"]);
+    let reviewed = engine.scan(&o, &CancelToken::new(), None).unwrap();
+    let measured = reviewed.totals();
+    fs.remove("/r/unlinked");
+    fs.remove("/r/sub/removed");
+    fs.set_nlink("/r/keep", 1);
+    let mut gate = fs.gate("/r/sub");
+    let job = engine.spawn_scan(o.clone());
+    gate.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    job.cancel();
+    let interrupted = job.join().unwrap();
+    assert!(interrupted.info().interrupted);
+    gate.release();
+
+    let current = engine.scan(&o, &CancelToken::new(), None).unwrap();
+    assert!(!current.info().interrupted);
+    assert_ne!(current.identity(), interrupted.identity());
+    assert_ne!(current.identity(), reviewed.identity());
+    assert_eq!(reviewed.totals(), measured);
+    assert_eq!(current.totals().logical, 4096);
+    assert_eq!(current.totals().unique, 4096);
+    assert_eq!(stats(&reviewed, "/r/sub/removed").logical, 25);
+    assert_eq!(current.node(find(&current, "/r/sub")).child_count(), 0);
+}
+
+#[test]
 fn live_mount_findings_are_independent_of_scan_workers_and_cross_devices() {
     use std::sync::atomic::Ordering;
     use sweep::{

@@ -4,10 +4,10 @@ Guidance for people and coding agents working on `sweep`.
 
 ## What this project is
 
-A read-only storage analyzer for developer machines (macOS arm64 first),
-written in Rust. It measures, classifies and reports potential cleanup units
-for review. Review can inspect selected Cargo units live. The private manual executor has
-no production authorization issuer. See [docs/execution.md](docs/execution.md)
+A storage analyzer for developer machines (macOS arm64 first), written in
+Rust. Reports, planning, Cargo Review and live inspection stay read-only.
+This draft adds permanent removal only for an explicitly confirmed ordinary
+explorer selection. See [docs/execution.md](docs/execution.md)
 before changing it.
 Read [docs/architecture.md](docs/architecture.md) before changing the scanner,
 the storage model or the platform layer.
@@ -24,16 +24,19 @@ merge or delete it from here.
    never perform filesystem I/O, start threads or sort while rendering.
 2. **Scan once, explore many times.** Exploration works on the in-memory arena;
    depth/top/min-size are *presentation* options and must never truncate a scan.
-3. **Read-only public surface.** All commands, the explorer, analysis,
-   discovery, planning and qualification leave inspected storage unchanged. `platform::Provider` has no mutating
+3. **Read-only by default.** Analysis, reports, selection, discovery,
+   planning, qualification and Cargo Review leave storage unchanged. `platform::Provider` has no mutating
    method; `clippy.toml` `disallowed-methods` (denied in `Cargo.toml`) rejects
    every mutating `std::fs`/`rustix` call at compile time, and directories are
    opened `O_RDONLY | O_DIRECTORY`. Tests and examples that build fixtures carry
    a narrowly scoped `#[allow(clippy::disallowed_methods)]`. The sole product
    exception is the single descriptor-relative dispatch in the private Darwin
    removal adapter. Require a consumed executor step, keep the source guard
-   and test effects only in a verified disposable sandbox. Production grant
-   issuance and any additional mutation require explicit review.
+   and test effects only in a verified disposable sandbox. Only `tui::sweep` may bridge
+   an explicit, rendered confirmation to the private one-shot issuer.
+   Recheck scan identity, selection revision and exact membership. Preserve
+   outstanding results across terminal teardown. Never reuse a grant or
+   present stale measurements if the mandatory refresh fails.
 4. **Explicit uncertainty.** Unreadable, cancelled or skipped data has a
    `State` and counts in `Stats`; totals of incomplete subtrees are lower
    bounds. Never turn "could not read" into zero or "empty".
@@ -95,9 +98,10 @@ merge or delete it from here.
     into the interface; background threads catch their panics and report
     them as errors, and the session keeps their messages for after
     restoration. Every exit path drops the runtime (`Runtime::shutdown`:
-    cancel, invalidate, close, ignore late events) before the guard; never
-    join a thread that may be blocked in a kernel call, and never spin on a
-    disconnected channel.
+    cancel, invalidate, close, ignore late read events) before the guard.
+    A dispatched Sweep retains its result outside this guard until displayed.
+    Never join a thread that may be blocked in a kernel call, and never
+    spin on a disconnected channel.
 16. **Selections and sharing follow identity.** A selection survives a rescan
     only where the same path still names the same object (kind, allocation
     identity, parent); it is never transferred to a renamed entry or another

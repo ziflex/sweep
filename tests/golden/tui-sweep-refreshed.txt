@@ -1,0 +1,18 @@
+ sweep  1  Explorer  3  4  5  6  7                                          allocated · sort size ↓
+ /r
+         Size                 % Type  Label            Name                         Items Modified
+          1 B ██████████ 100.0% file                   keep                               2024-01-02
+
+
+
+
+
+
+
+
+
+
+
+
+
+ W Sweep selected · V report · ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · …

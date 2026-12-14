@@ -510,3 +510,192 @@ fn direct_roots_and_whole_selection_preflight() {
         },
     );
 }
+
+fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
+    use crate::tui::{Config, DriverEnv, Harness, ScanRequest, Scope, state::Measure};
+    let cfg = Config {
+        request: ScanRequest {
+            scope: Scope::Paths(vec![home.to_owned()]),
+            exclude: Default::default(),
+            exclude_raw: Vec::new(),
+            cross_devices: false,
+            probe: false,
+        },
+        measure: Measure::Allocated,
+        min_size: 0,
+        home: home.to_owned(),
+        now: std::time::SystemTime::UNIX_EPOCH,
+        color: false,
+    };
+    let env = DriverEnv {
+        home: home.to_owned(),
+        getenv: Arc::new(|_| None),
+        read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
+        probe: Arc::new(|_, _| panic!("unexpected probe")),
+        volume_of: Arc::new(crate::platform::darwin::volume_of),
+    };
+    let mut t = Harness::new(Engine::new(Darwin::new(reader), 2), cfg, env, 120, 24);
+    let account = home.to_owned();
+    // Only the account lookup is synthetic. The same interactive grant,
+    // scan driver, operation checks and native adapter run in the child.
+    t.rt.fixture_sweep(Arc::new(move || {
+        Ok(Box::new(Native::fixture(account.clone())?))
+    }));
+    assert!(t.settle());
+    t
+}
+
+fn mark(t: &mut crate::tui::Harness, path: &Path) {
+    let r = t.app().result().unwrap();
+    let id = r.entry_points().find(path.as_os_str().as_bytes()).unwrap();
+    t.rt.app.goto(id);
+    assert_eq!(t.app().highlighted(), Some(id));
+    t.chars(" ");
+}
+fn confirm(t: &mut crate::tui::Harness) {
+    use ratatui::crossterm::event::KeyCode;
+    assert!(t.render().contains("[ Cancel ]"));
+    t.key(KeyCode::Right);
+    assert!(t.render().contains("[ Delete permanently ]"));
+    t.key(KeyCode::Enter);
+}
+const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[test]
+fn interactive_native_sweep() {
+    supervise("execute::fixtures::interactive_native_sweep", |base| {
+        use ratatui::crossterm::event::KeyCode;
+        for reader in [Reader::Bulk, Reader::Fstatat] {
+            let tmp = tempfile::tempdir_in(base).unwrap();
+            let home = tmp.path();
+            let keep = home.join("survivor");
+            let other = home.join("unselected");
+            let tree = home.join("folder");
+            let leaf = tree.join("nested/.hidden");
+            let link = home.join("link");
+            let hard = home.join("hard");
+            let ordinary = home.join("file");
+            fs::create_dir_all(leaf.parent().unwrap()).unwrap();
+            for name in [&keep, &other, &leaf, &ordinary] {
+                fs::write(name, b"original").unwrap();
+            }
+            symlink(&keep, &link).unwrap();
+            fs::hard_link(&other, &hard).unwrap();
+            let ids = [&keep, &other].map(|p| fs::symlink_metadata(p).unwrap().ino());
+            let mut t = explorer(home, reader);
+            let before = t.app().result().unwrap().identity().clone();
+            let selected = [&tree, &leaf, &ordinary, &link, &hard];
+            for p in selected {
+                mark(&mut t, p);
+            }
+            t.chars("4W");
+            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+            let screen = t.render();
+            assert!(screen.contains("6 entries") && screen.contains("4 roots"));
+            t.key(KeyCode::Enter);
+            for p in selected {
+                assert!(fs::symlink_metadata(p).is_ok());
+            }
+            // Mutation after the preview must stop the entire operation.
+            t.chars("W");
+            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+            fs::write(&ordinary, b"changed since review").unwrap();
+            confirm(&mut t);
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+            assert!(t.render().contains("Rejected before mutation"));
+            for p in selected {
+                assert!(fs::symlink_metadata(p).is_ok());
+            }
+            assert!(t.settle());
+            t.key(KeyCode::Esc);
+            for p in selected {
+                mark(&mut t, p);
+            }
+            t.chars("W");
+            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+            confirm(&mut t);
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+            assert!(t.settle());
+            let screen = t.render();
+            assert!(screen.contains("6 confirmed removed") && screen.contains("Completed"));
+            assert!(t.app().selection.set.is_empty());
+            let now = t.app().result().unwrap();
+            assert_ne!(now.identity(), &before);
+            assert_eq!(now.len(), 3);
+            assert_eq!(fs::read_dir(home).unwrap().count(), 2);
+            for p in selected {
+                assert_eq!(
+                    fs::symlink_metadata(p).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            }
+            for (p, id) in [&keep, &other].into_iter().zip(ids) {
+                assert_eq!(fs::symlink_metadata(p).unwrap().ino(), id);
+                assert_eq!(fs::read(p).unwrap(), b"original");
+            }
+            assert_eq!(fs::symlink_metadata(&other).unwrap().nlink(), 1);
+        }
+    });
+}
+
+#[test]
+#[ignore = "release timing in an independently confined child"]
+fn measure_interactive() {
+    supervise("execute::fixtures::measure_interactive", |base| {
+        use std::time::Instant;
+        for (shape, width, depth, dirs) in [
+            ("wide", 10000, 0, 1),
+            ("nested", 100, 4, 100),
+            ("cancel", 10000, 0, 1),
+        ] {
+            for trial in 1..=3 {
+                let temp = tempfile::tempdir_in(base).unwrap();
+                let home = temp.path();
+                let tree = large(home, width, depth, dirs);
+                let sibling = home.join("control");
+                fs::write(&sibling, b"untouched").unwrap();
+                let mut t = explorer(home, Reader::Bulk);
+                mark(&mut t, &tree);
+                let total = t.app().result().unwrap().len() - 2;
+                let fds = || fs::read_dir("/dev/fd").unwrap().count();
+                let initial = fds();
+                let begin = Instant::now();
+                t.chars("W");
+                assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+                let prepare = begin.elapsed();
+                let start = Instant::now();
+                for _ in 0..100 {
+                    std::hint::black_box(t.render());
+                }
+                let frame = start.elapsed() / 100;
+                confirm(&mut t);
+                let start = Instant::now();
+                if shape == "cancel" {
+                    assert!(t.pump_until(UI_WAIT, |a| a.sweep_removing()));
+                    t.chars("x");
+                }
+                let stop = Instant::now();
+                assert!(t.pump_until(UI_WAIT, |a| a.sweep_reported()));
+                let latency = stop.elapsed();
+                let elapsed = start.elapsed();
+                assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+                let refresh = start.elapsed() - elapsed;
+                let screen = t.render();
+                if shape == "cancel" {
+                    assert!(screen.contains("cancelled") || screen.contains("Cancelled"));
+                    assert!(tree.exists());
+                } else {
+                    assert!(screen.contains("Completed") && !tree.exists());
+                }
+                assert_eq!(fs::read(&sibling).unwrap(), b"untouched");
+                assert!(t.settle());
+                let after = fds();
+                assert!(after <= initial);
+                println!(
+                    "{shape} {trial} planned={total} preview={prepare:?} frame={frame:?} execution={elapsed:?} refresh={refresh:?} since_stop={latency:?} fds={initial}/{after} rss_bytes={}",
+                    crate::platform::darwin::removal::peak_rss()
+                );
+            }
+        }
+    });
+}

@@ -1,10 +1,11 @@
 # Architecture
 
-All public `sweep` workflows are **read-only**. The tool
-scans, accounts, classifies, reports and lets the user explore the result
-interactively. It reports potential cleanup units for review and can inspect selected Cargo
-units live. The [private manual executor](execution.md) has no production
-authorization issuer. Only confined tests exercise native removal.
+Analysis, discovery, classification, reports, ordinary marking, planning
+and Cargo Review (including live inspection) are read-only. The 7b.R2
+draft adds one exception to exploration. A user can explicitly confirm
+permanent removal of a reviewed ordinary selection through the
+[private manual executor](execution.md). This branch is separate from
+the integrated read-only version.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
 the Go prototype (ziflex/sweep#1, commit `2d31372`), whose design this document
@@ -48,7 +49,7 @@ through `tui::Harness` on ratatui's `TestBackend`).
 |---|---|---|
 | `platform` | Define how the scanner reads a filesystem: `resolve_root`, `lstat`, `open_dir(path, expected identity)` → `DirReader::read_batch` | contain OS code; expose any mutating operation |
 | `platform::darwin` | Implement the provider and native observers with read-only system calls | expose removal through a provider or observer |
-| `execute` and `platform::darwin::removal` | Consume an authorized manual request and apply verified serial steps | mint production grants, infer authority, follow links, modify permissions or delegate |
+| `execute` and `platform::darwin::removal` | Consume an authorized manual request and apply verified serial steps | infer authority, accept a public grant, follow links, modify permissions or delegate |
 | `scanner` | Build the tree concurrently under fixed bounds; honour cancellation | decide what is "junk"; print anything |
 | `storage` | Hold the tree, aggregate it, answer queries; resolve a path to an entry (`storage::locate`, the only path-to-node contract) | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
@@ -56,7 +57,8 @@ through `tui::Harness` on ratatui's `TestBackend`).
 | `policy` | State the consequences (disposition, impacts) and prerequisites (preconditions) of removing a classified entry, with typed reasons | access the filesystem, processes or Git; authorize anything; bind to a kind instead of a rule id; be reached from `classify` |
 | `plan` | Use sparse policy assessments to report whole units, handle review selections and estimate observed allocations | probe, qualify live requirements, start processes, mutate inspected storage or provide an execution surface |
 | `report` | Turn a `ScanResult` into a view model and render it | scan, or truncate the scan |
-| `tui` | Explore one `ScanResult` at a time: navigation, sorting, filters, search, selection accounting, rescans by generation | compute sizes other than from `stats()`; do I/O while rendering; modify anything |
+| `tui` | Explore one `ScanResult` at a time: navigation, sorting, filters, search, selection accounting, rescans by generation | compute sizes other than from `stats()` or do I/O while rendering |
+| `tui::sweep` | Present an ordinary selection, consume one confirmed request on its worker and retain the report through refresh | accept Review handles or arbitrary paths, call a mutation primitive or supersede a running operation |
 | `cli` | Parse flags, run the pipeline, map outcomes to exit codes | contain accounting logic |
 
 ## Ownership and lifecycle
@@ -285,12 +287,15 @@ agree with the resolved parent in a private table per materialized tree,
 nearest parent first. Gaps stay unavailable. The 88-byte arena record,
 overlap rules, aggregation and report formats are unchanged.
 
-The private executor shares the immutable scan. A test-only constructor
-issues the one-shot request. The native adapter accepts a single consumed
-step. It holds at most a parent, child and enumeration descriptor, with
-no descriptor stack. The executor runs synchronously on its caller. It
-owns the result of an in-flight call even after cancellation. The scanner's
-abandonable pool jobs cannot provide that contract. See [execution](execution.md).
+The private executor shares the immutable scan. `Request::prepare_with`
+owns normalization and operation order. Preview uses that exact request
+and sums stored statistics for its disjoint roots. Each entry remains
+a namespace operation even if its allocation is shared. The private
+`authority` module consumes the request and an interactive decision.
+The native adapter accepts one consumed step. It holds at most a parent,
+a child and an enumeration descriptor. The synchronous driver owns the
+result even after cancellation. Abandonable scanner jobs cannot provide
+this guarantee. See [execution](execution.md).
 
 ### Identity-verified reads (`platform::darwin`)
 
@@ -481,6 +486,8 @@ main thread: crossbeam select! over ──┬─ input thread (crossterm poll/re
                                       ├─ query thread: search / largest files /
                                       │    selection accounting / classification
                                       │    (cancellable, latest-wins per kind)
+                                      ├─ live Review inspection (read-only)
+                                      ├─ manual Sweep (one job, sampled progress, result)
                                       └─ process signal token (ctrlc handler)
 ```
 
@@ -489,6 +496,36 @@ driver event carries a generation; events of replaced generations are
 ignored. The engine and its pool live for the whole session, so rescans reuse
 the same bounded workers. Rendering reads precomputed rows only. Details:
 [tui.md](tui.md).
+
+#### Interactive Sweep (draft)
+
+The native terminal session enables manual Sweep for the Darwin provider
+on macOS arm64. A constructed runtime, public harness or other provider
+has no native factory. Fixture injection is compiled only for tests.
+`App` holds display state and a private transition. The runtime keeps
+the non-cloneable request. It checks the scan identity, membership
+revision and exact marked set at handoff. Selection changes and scan
+replacement discard preparation. A fresh backend repeats all live checks
+after confirmation. The source guard confines the executor import to
+`tui::sweep` and the single mutation statement to the Darwin adapter.
+
+One lazy serial worker takes one job at a time on a capacity-one channel.
+It prepares the request, checks protections, summarizes existing labels
+and wraps preview paths off the UI thread. On confirmation it executes
+the same order. Progress has one replaceable slot, sampled every 100 ms
+within a phase. A separate capacity-one channel carries the result.
+The UI renders visible report entries from immutable evidence. No worker
+writes to the terminal. A disconnect during execution yields an uncertain
+outcome. Cancellation never starts replacement work over a running call.
+
+Each dispatched result retires the measurement, clears both selections,
+invalidates queries and uses the existing scan driver to refresh the same
+scope. The report retains the old immutable arena for diagnostics only.
+A fresh generation installs a single new measurement. Navigation uses
+raw path and reconciliation fingerprints for a surviving directory and
+row, falling back to an ancestor or Overview. Failures leave measurements
+unavailable until retry. Details and captures are in
+[manual Sweep](tui.md#manual-sweep).
 
 #### Terminal ownership
 
@@ -544,8 +581,10 @@ the same bounded workers. Rendering reads precomputed rows only. Details:
 * `TuiSlot` (created by `main`, shared with the `ctrlc` handler) holds the
   active session; a second termination signal calls `emergency_restore`
   (which returns only once restoration completed or failed, or after the
-  bounded wait) and exits 130. `ctrlc` runs its handler on a dedicated
-  thread, so this is ordinary Rust code, not signal-handler code.
+  bounded wait). Forced exit 130 is suppressed while a Sweep result
+  is outstanding. The handler closes admission and requests cancellation
+  under the same slot lock used to register the result receiver before
+  dispatch. `ctrlc` runs its handler on a dedicated thread.
 
 #### Runtime shutdown contract
 
@@ -561,6 +600,14 @@ reverse order: runtime (cancels), input (joined; 200 ms poll), guard
 3. drop the command sender and swap the driver's receivers for `never()`;
 4. mark the runtime closed: `handle` and `apply_effects` ignore anything
    that still arrives.
+
+Shutdown also cancels manual work and closes its mailbox. A second
+receiver in `TuiSlot` retains an outstanding execution report until
+the UI draws the report at usable dimensions. On early exit or unwinding,
+the terminal guard restores first. The session then waits in 200 ms
+intervals for the result or disconnection and returns a summary for
+stderr. A stuck native call can delay process exit indefinitely. The
+terminal restoration wait itself remains bounded.
 
 No thread that may be blocked in a kernel call is joined; the driver and
 query threads expose an `exited` receiver whose sender lives in the thread,
@@ -728,7 +775,7 @@ configuration or runtime dependencies.
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
 | JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
-| Signals | `ctrlc` (SIGINT/SIGTERM/SIGHUP) | first cancels, second exits 130 (restoring the terminal first when the explorer is active) |
+| Signals | `ctrlc` (SIGINT/SIGTERM/SIGHUP) | first cancels, second requests emergency restoration and exits 130 unless a Sweep result is outstanding |
 | Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). crossterm's `events` feature adds `mio` and `signal-hook` for SIGWINCH only, which does not conflict with `ctrlc` |
 | Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |
 | Licences | `deny.toml` additionally allows `Zlib` | required by `foldhash`, pulled in through `hashbrown` by ratatui's layout solver (`kasuari`) and cache (`lru`); permissive, OSI-approved |
@@ -744,8 +791,8 @@ configuration or runtime dependencies.
   `Engine::spawn_scan` per generation; navigates the immutable `ScanResult`
   with `node`, `children`, `child`, `stats`, `path_bytes`; sorting and
   filtering live in `tui::listing`, exactly as `report::build_scan` keeps
-  them out of storage. Future interactive review can use plan-bound IDs and
-  selections.
+  them out of storage. Cargo Review uses plan-bound IDs and selections. Manual Sweep uses
+  ordinary storage selection only.
 * **Classification** is a pure function over node metadata plus the `targets`
   registry; it produces labels and leaves storage unchanged.
 * **Cleanup policy (implemented, library only)** consumes the scan, the

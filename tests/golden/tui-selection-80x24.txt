@@ -1,5 +1,5 @@
  sweep  1  2  3  Selection  5  6  7                     allocated · sort path ↑
- Selected entries: candidates only, nothing on disk is changed
+ Selected entries · Sweep unavailable
  1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · …
  Unique within the selection 420.0 MB · 300.0 MB also linked from outside it (1…
 
@@ -21,4 +21,4 @@
 
 
  ● 1 selected · 420.0 MB allocated
- Enter go to · Space/- remove · U clear all · i/I details · ? help
+ W Sweep unavailable · Enter go to · Space/- remove · U clear all · i/I details…

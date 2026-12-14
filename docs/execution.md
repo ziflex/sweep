@@ -1,10 +1,35 @@
-# Manual removal · Task 7b.R1
+# Manual removal · Tasks 7b.R1 and 7b.R2
 
-**All shipped interactions are read-only.** The internal engine permanently
-removes explicitly reviewed namespace entries on writable local APFS on
-Apple silicon. Only tests can issue an authorized request. Production
-confirmation, dispatch from the explorer and refresh belong to 7b.R2 and
-require maintainer review of the protections and residual risks below.
+**Draft, pending maintainer approval.** The integrated version is read-only.
+[7b.R1](https://github.com/ziflex/sweep/pull/15) provides the private native
+engine. This stacked draft enables permanent deletion in the interactive
+explorer on Apple silicon with writable local APFS. It adds no destructive
+command, flag, public executor, Trash, backup or undo. See
+[controls and screenshots](tui.md#manual-sweep).
+
+## Confirmation boundary
+
+1. `W` captures the ordinary marked set from the installed result outside
+   Review. The worker prepares one request and performs read-only preflight
+   with the same hard protections as execution. A veto gives a diagnostic
+   and no confirmation option. The displayed totals use stored logical
+   and per-path allocated bytes of the effective roots.
+2. The confirmation opens on **Cancel**. A deliberate focus change and
+   a subsequent Enter on **Delete permanently** are required. Input
+   received before the corresponding frame was drawn cannot activate
+   either step. Resize disarms the choice. Bracketed paste, repeat
+   events and undersized frames cannot authorize. These are safeguards
+   for normal terminal use. A party controlling terminal input can
+   act as the user.
+3. The private session controller takes the pending request once. It
+   checks its scan identity, revision and exact set against the current
+   result and selection. Confirmation has no reusable representation.
+   The UI blocks changes until completion. Neither preparing nor
+   cancelling the preview issues an operation.
+4. The worker obtains fresh account and filesystem evidence. The executor
+   checks the captured selection again and repeats full validation before
+   issuing any removal step. One consumed step permits one descriptor-relative
+   call. Nothing discovered during validation expands the reviewed scope.
 
 ## What a request means
 
@@ -27,13 +52,9 @@ can stand independently of an unrelated unreadable tree. No new entry
 can enter the operation from a live listing.
 
 The private authority module owns the only constructor of a non-cloneable
-`AuthorizedRequest`. Its issuer is compiled for tests only. The synchronous
-driver consumes the request, verifies the current scan, revision and
-membership, validates the entire operation and only then issues one
-consumable step at a time. No path argument, serializable authorization,
-command, key binding or public API exists. The future confirmation owner
-must pass the currently installed selection and discard stale grants.
-It must retain the worker's report until any in-flight call returns.
+`AuthorizedRequest`. Production issuance consumes the exact request and
+the explorer's private decision. A separate test-only constructor supports
+engine fixtures. Neither the UI decision nor the grant is serializable.
 
 [Classification](classification.md) and [policy](policy.md) describe
 consequences. A personal-data or application label does not veto manual
@@ -56,6 +77,17 @@ The same checks cover recursive descendants. Ordinary items in Downloads,
 Documents, Desktop and working directories remain eligible. Normal OS
 permissions decide access. There is no additional per-file ownership
 requirement, privilege elevation, permission repair or delegation.
+
+**R2 protection review.** Retain all R1 checks. A user can select an
+ordinary file in a project, an individual hard link, a symlink or an entire
+complete build directory. Selecting an enclosing home, a protected system
+location or a tree containing unsupported entries blocks the whole
+selection. A writable shared directory can contain files owned by someone
+else. Local APFS can also host synced data, application state and private
+documents. Neither a successful check nor an absent label implies that
+deletion is advisable. There is no process exclusion or synchronization
+with another machine. Maintainers still need to accept these boundaries
+and the residual risks before integration.
 
 ## Operation and cost
 
@@ -108,6 +140,21 @@ unattempted. A failed or uncertain call can follow successful removals.
 Completion means all calls succeeded and the observed names were absent
 with consistent parent checks at those times.
 
+The report distinguishes rejection during validation, cancellation, a
+failed call, an uncertain effect, a confirmed prefix with a stop, and
+full completion. A failed call can have an uncertain effect as well.
+A successful call followed by an inconclusive observation may have
+deleted the entry even when the confirmed count is zero. A panic inside
+a step preserves the prefix and marks that step uncertain. Loss of the
+entire report is itself uncertain. No automatic retry follows.
+
+Every dispatched outcome clears ordinary and Review state and triggers
+a fresh scan of the same request if the session remains active. The old
+scan is retained only with the last report. Failed or cancelled refresh
+leaves the report available and measurements unavailable. On early exit
+the session restores the terminal before waiting for an outstanding
+result and printing its summary. A stalled syscall can delay exit.
+
 A new scan supplies new [measurements](accounting.md). Surviving links,
 open references, snapshots and shared extents can keep storage allocated.
 No byte savings are inferred from removal. A crash can lose this in-memory
@@ -145,4 +192,13 @@ Failure to launch or establish containment fails the test. Never rerun the
 operation without confinement. The portable driver tests use a synthetic
 arena and injected outcomes under [Miri](miri.md).
 
-See [performance](performance.md#manual-removal) for the release trials.
+`execute::fixtures::interactive_native_sweep` runs the real explorer
+runtime, both Darwin metadata backends and the interactive issuer inside
+this same isolation. It verifies a default cancellation, a change after
+preview, overlapping marks, an ordinary file, hidden content, a symlink,
+a hard link and refresh. It checks the remaining names, identities,
+contents and link count on disk independently of scanner output. Run
+`cargo test --locked --lib tui::sweep::` for deterministic controls
+including a pseudoterminal child with a gated simulated call.
+
+See [performance](performance.md#interactive-sweep) for release trials.

@@ -556,6 +556,7 @@ pub struct App {
     pub files: FilesState,
     pub search: SearchState,
     pub selection: SelectionState,
+    pub(super) sweep: super::sweep::Sweep,
     pub artifacts: ArtifactsState,
     pub review: super::review::Review,
     cancelled_rescan: bool,
@@ -618,6 +619,7 @@ impl App {
             },
             search: SearchState::default(),
             selection: SelectionState::default(),
+            sweep: Default::default(),
             artifacts: ArtifactsState::default(),
             review: super::review::Review::default(),
             cancelled_rescan: false,
@@ -675,13 +677,14 @@ impl App {
         self.clock = now;
         match msg {
             Msg::Key(k) => {
-                if k.kind != KeyEventKind::Release {
+                if k.kind != KeyEventKind::Release && !self.sweep_key(k) {
                     self.key(k);
                 }
             }
             Msg::Paste(s) => self.paste(&s),
             Msg::Resize(w, h) => {
                 self.size = (w, h);
+                self.sweep_resize();
                 self.clamp_all();
             }
             Msg::Tick => {}
@@ -741,7 +744,7 @@ impl App {
         }
     }
 
-    fn dismiss_details(&mut self) {
+    pub(super) fn dismiss_details(&mut self) {
         if self.mode == Mode::Details {
             self.mode = Mode::Normal;
         }
@@ -777,6 +780,11 @@ impl App {
                     return;
                 }
                 self.scanner_lost = true;
+                self.discard_preview();
+                if self.sweep.refreshing {
+                    self.refresh_failed("Scanner stopped. Restart Sweep");
+                    return;
+                }
                 let msg = "the scanner stopped unexpectedly; rescans are unavailable".to_string();
                 if self.data.is_some() {
                     if self.phase.scanning() {
@@ -814,12 +822,13 @@ impl App {
         }
     }
 
-    fn quit(&mut self, code: i32) {
+    pub(super) fn quit(&mut self, code: i32) {
         self.exit = Some(code);
         self.effects.push(Effect::Quit(code));
     }
 
-    fn start_scan(&mut self, request: Arc<ScanRequest>) {
+    pub(super) fn start_scan(&mut self, request: Arc<ScanRequest>) {
+        self.discard_preview();
         self.invalidate_live();
         self.cancel_review_preparation();
         self.cancelled_rescan = false;
@@ -857,7 +866,16 @@ impl App {
                 locations,
                 ..
             } if self.phase.scanning() => {
-                if self.data.is_some() && (self.cancelled_rescan || result.info().interrupted) {
+                if self.sweep.refreshing {
+                    if self.phase == Phase::Cancelling || result.info().interrupted {
+                        self.refresh_failed("Refresh cancelled");
+                    } else {
+                        self.load(result, labels, locations);
+                        self.refreshed();
+                    }
+                } else if self.data.is_some()
+                    && (self.cancelled_rescan || result.info().interrupted)
+                {
                     self.retain_rescan(None);
                 } else {
                     self.load(result, labels, locations);
@@ -868,7 +886,13 @@ impl App {
                 interrupted,
                 ..
             } if self.phase.scanning() => {
-                if self.data.is_some() {
+                if self.sweep.refreshing {
+                    self.refresh_failed(if interrupted {
+                        "Refresh cancelled"
+                    } else {
+                        &message
+                    });
+                } else if self.data.is_some() {
                     self.retain_rescan(
                         (!self.cancelled_rescan && !interrupted).then_some(message.as_str()),
                     );
@@ -914,6 +938,8 @@ impl App {
         labels: Arc<Vec<RootLabel>>,
         locations: Arc<RegistryContext>,
     ) {
+        self.discard_preview();
+        self.sweep.revision += 1;
         let carried = self.data.as_ref().map(|old| {
             let r = &old.result;
             let sel = reconcile::capture(r, self.selection.set.iter().copied());
@@ -1831,7 +1857,7 @@ impl App {
         }
     }
 
-    fn explorer_row(&self) -> Option<NodeId> {
+    pub(super) fn explorer_row(&self) -> Option<NodeId> {
         self.explorer
             .listing
             .as_ref()
@@ -2036,7 +2062,7 @@ impl App {
         }
     }
 
-    fn root_row_for(&mut self, dir: NodeId) {
+    pub(super) fn root_row_for(&mut self, dir: NodeId) {
         let Some(d) = self.data.as_ref() else { return };
         let res = &d.result;
         let mut cur = Some(dir);
@@ -2316,6 +2342,8 @@ impl App {
     /// Recomputes the selection list, synchronous totals and requests the
     /// selection-local accounting.
     fn selection_changed(&mut self) {
+        self.sweep.revision += 1;
+        self.discard_preview();
         let Some(res) = self.result().cloned() else {
             return;
         };

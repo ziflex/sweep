@@ -1,0 +1,18 @@
+ Sweep report
+ Partially completed · cancelled
+ 1 confirmed removed · 0 failed calls · 0 uncertain · 2 unattempted
+ Cancellation requested · /r/build/output
+ Operation order
+ removed  /r/build/.hidden
+ unattempted  /r/build/output
+ unattempted  /r/build
+
+
+
+
+
+
+
+ ↑↓ scroll · 1 / 6
+ Measurements refreshed
+ Enter / Esc return · q quit

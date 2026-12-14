@@ -23,7 +23,6 @@ pub mod config;
 pub mod live;
 pub mod processes;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod removal;
 mod volumes;
 

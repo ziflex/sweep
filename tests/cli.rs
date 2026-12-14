@@ -348,7 +348,8 @@ fn usage_errors() {
     }
     // Help goes to stdout with status 0.
     assert_eq!(e.run(&["--help"]), 0);
-    assert!(e.out.contains("never modifies or deletes anything"));
+    assert!(e.out.contains("Reports are read-only"));
+    assert!(e.out.contains("explicitly confirmed"));
 }
 
 #[test]

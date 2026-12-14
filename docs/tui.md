@@ -1,10 +1,10 @@
 # Interactive explorer (`sweep explore`)
 
-A keyboard-driven terminal explorer over one scan result, in the spirit of
-`ncdu`: scan once, then navigate, sort, filter, search, inspect and select
-without touching the filesystem again. It is **read-only** like the rest of
-`sweep`: selecting entries marks candidates for later work and changes
-nothing on disk.
+The keyboard-driven explorer uses one immutable result to navigate, sort,
+filter, search, inspect and mark entries. Marking changes nothing on disk.
+This draft adds [manual Sweep](#manual-sweep), a permanent deletion action
+with explicit confirmation. The integrated version remains read-only.
+Cargo Review is separate and cannot delete anything.
 
 ```bash
 sweep                         # on a terminal: explore the default targets
@@ -81,7 +81,7 @@ selected directory; the second hard link is marked `(link)`.
 ```
 
 ```text
- Selected entries: candidates only, nothing on disk is changed
+ Selected entries · W reviews permanent deletion
  1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · allocated 420.0 MB (per path)
  Unique within the selection 420.0 MB · 300.0 MB also linked from outside it (1 file)
 ```
@@ -188,6 +188,8 @@ result.
 | `i` | details of the highlighted entry (side panel from 120 columns, otherwise a modal); again closes the panel |
 | `I` | open the details panel if needed and focus it, so the movement keys scroll it (a modal is always focused) |
 | in details: ↑/k ↓/j · PgUp PgDn ^U ^D · Home/g End/G · Esc | scroll a line · a page · to the top / end · return focus to the list (panel) or close (modal) |
+| `W` outside Review | prepare a manual Sweep of ordinary marks (draft) |
+| `V` outside Review | reopen the latest Sweep report in this session |
 | `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
 | `r` / `R` | rescan the same locations / rescan only the highlighted directory (asks first when something is selected) |
 | Ctrl+C | stop an initial scan and browse its partial result; cancel a rescan and keep the original; again, or when idle: quit |
@@ -198,7 +200,70 @@ Text inputs (`/`, `F`, `t`, the filter form's size field) capture every
 printable key, so typing `q`, `j` or `r` there never navigates, quits or
 rescans. Pasted text (bracketed paste) goes into the active input as one line
 with control characters removed; outside an input it is ignored, so a paste
-can never run commands. No key deletes, moves, opens or writes anything.
+can never run commands. The manual confirmation also ignores paste.
+
+## Manual Sweep
+
+This draft supports the native Apple silicon explorer on writable local
+APFS with ordinary account permissions. Other providers and unsupported
+architectures show **Sweep unavailable**. On the native explorer, an
+unsupported volume, account, object, incomplete selection or detected hard
+protection stops preparation with a reason. There is no override. Read the
+[full protection table and filesystem risks](execution.md) before use.
+
+1. **Mark ordinary entries.** Press Space in the explorer or another
+   ordinary entry list. Open `4` to check the selection. Space or `-`
+   there removes a mark. Marking a directory includes all its reviewed
+   children, even hidden and filtered entries. Nested marks count once.
+   Selecting a symbolic link includes only that link. Different hard
+   links are separate names.
+2. **Review.** Press uppercase `W` outside Review. Read the effective
+   roots, operation count, logical bytes, allocated bytes per path and
+   warnings. These are snapshot figures. Released space is unknown.
+   Classification shows representative direct and inherited labels,
+   or an unavailable warning if analysis was unfinished. Labels are
+   advisory. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
+3. **Choose.** Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
+   confirmation. To permanently delete, use → or Tab to focus **Delete
+   permanently**, then press Enter after the new focus appears. A resize
+   resets the choice. There is no Trash, backup or undo.
+4. **Follow progress.** The worker validates the full request again and
+   checks each operation before removal. The current path and counts are
+   sampled. Short operations may finish between frames. During preparation,
+   validation or deletion, `x`, Esc, `q` or Ctrl+C requests cancellation.
+   A native call in progress can finish. Further presses cannot start a
+   second operation or force the current one to disappear.
+5. **Read the outcome.** The report lists entries in operation order and
+   distinguishes confirmed removals, failed calls, uncertain effects and
+   unattempted entries. A failed call may also have an uncertain effect.
+   Even with zero confirmed removals, a successful call with an unclear
+   result may have deleted an entry. A stop after any confirmed removal is
+   partial. The report never claims a number of bytes freed.
+6. **Return to the scan.** Every dispatched outcome clears ordinary and
+   Review selections and starts a fresh scan of the same scope. The report
+   stays visible. `x` or Ctrl+C stops refresh. On failure or cancellation,
+   old measurements remain hidden. Press `r` to retry, or restart if the
+   scanner stopped. Incomplete new measurements show lower bounds.
+   After refresh, Enter or Esc returns to a surviving directory or ancestor
+   where possible. `V` outside Review recalls the latest report. `q` on
+   the report exits. The report lives in memory for this session only.
+
+### Screenshots
+
+These monochrome captures render the text of the tested 100×18
+`TestBackend` frames using synthetic paths. See the
+[40×10 confirmation](screens/sweep-narrow.png) for a narrow terminal.
+The native filesystem checks use separate confined fixtures.
+
+![Confirmation with Cancel focused](screens/sweep-confirm.png)
+
+![Sampled progress while removing a hidden entry](screens/sweep-progress.png)
+
+![Cancellation after a confirmed removal](screens/sweep-partial.png)
+
+![Completed operation and successful refresh](screens/sweep-report.png)
+
+![Explorer after returning to the surviving directory](screens/sweep-refreshed.png)
 
 ## Lifecycle
 
@@ -217,7 +282,8 @@ links counted per path), reads in flight and queued, errors, elapsed time,
 the current path and stalled reads ("waiting Ns on …", e.g. a privacy
 prompt or a slow volume). There is **no percentage**: the size of the tree
 is unknown until it has been read. During a rescan the previous result stays
-browsable and the progress appears in the status line.
+browsable and the progress appears in the status line. The mandatory
+refresh after a manual Sweep always retires the old measurement.
 
 An interrupted or incomplete result is labelled `PARTIAL: interrupted` /
 `INCOMPLETE` in the header, and every affected figure carries `≥`.
@@ -372,8 +438,8 @@ size filter. None of them is "reclaimable" space (see
   invisible to a file walk.
 * On rescan the selection is carried only where the same path still names
   the same object (see reconciliation).
-* Selecting never touches the filesystem; there is no delete, trash or
-  cleanup action.
+* Selecting only changes session state. See [manual Sweep](#manual-sweep)
+  for the distinct confirmation and execution steps.
 
 ## Terminal safety and signals
 
@@ -392,9 +458,9 @@ size filter. None of them is "reclaimable" space (see
   after completion emits nothing. The claim closes the session: an
   initialisation step or a frame that has not started is refused, and one
   already in flight finishes before the undo sequences are written, so
-  nothing the explorer writes lands after restoration. Waits for other
-  threads are bounded (1 s): an emergency exit is never held up
-  indefinitely by another thread.
+  nothing the explorer writes lands after restoration. Terminal restoration
+  waits for other threads for at most one second. Waiting for an outstanding
+  manual result happens separately after restoration.
 * **Who restores.** `TerminalGuard` (RAII) on return, on every error path,
   while unwinding and after a partially completed initialisation; the panic
   hook only for a panic **on the owner thread** (restore, then the previous
@@ -411,8 +477,9 @@ size filter. None of them is "reclaimable" space (see
   | terminal write / draw / input error | restored by the guard | `sweep: …`, exit 1 |
   | initialisation fails part-way | the steps already taken are undone | `sweep: …`, exit 1 |
   | first SIGINT / SIGTERM / SIGHUP | normal teardown | exit 130 |
-  | second signal (UI thread may be stuck) | `emergency_restore` from the `ctrlc` thread — waits (bounded) for a restoration or terminal operation in progress — then exit | exit 130 |
-  | second signal while a terminal write is blocked | after the bounded wait: attributes restored, no sequence written (it would queue behind the blocked write), *Failed* | exit 130; `reset` may be needed |
+  | second signal without a pending Sweep report | `emergency_restore` from the `ctrlc` thread — waits (bounded) for a restoration or terminal operation in progress — then exit | exit 130 |
+  | signal with a pending Sweep report | cancellation and restoration, emergency restoration on repeat | wait for the outcome and print the summary to stderr |
+  | second signal while a terminal write is blocked, no pending report | after the bounded wait: attributes restored, no sequence written (it would queue behind the blocked write), *Failed* | exit 130; `reset` may be needed |
   | writing the restore sequences fails | attributes still restored; *Failed*, not retried | `sweep: the terminal may not be fully restored …` after the explorer returns |
   | SIGKILL, SIGSTOP | not recoverable | `reset` / `stty sane` |
 
@@ -440,9 +507,12 @@ size filter. None of them is "reclaimable" space (see
 * In raw mode Ctrl+C is a key (handled by the phase table above). Signals
   from other processes (SIGINT, SIGTERM, SIGHUP) go through the existing
   `ctrlc` handler, which runs on its own thread (not in signal context): the
-  first ends the session cleanly with exit status 130; a second one restores
-  the terminal through the registered session and exits 130 immediately,
-  even if the UI thread is stuck. With standard error redirected
+  first ends the session with status 130. A second requests emergency
+  restoration and forces exit unless a dispatched Sweep still owes a
+  result. For a signal, terminal error or unwind before the report frame,
+  the session requests a stop, restores the terminal and waits for a final
+  summary. A stuck native call can delay exit indefinitely.
+  With standard error redirected
   (`sweep explore ~ 2>errors.log`) the escape sequences still go to the
   terminal and the log receives none (`tests/tui_pty.rs`). No other signal handler is installed (crossterm only
   watches SIGWINCH for resizes).

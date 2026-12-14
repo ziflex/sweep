@@ -27,4 +27,4 @@
 
 
 
- ↑↓ move · Enter go to · Space select · Esc back · m measure · i/I details · ? help
+ W Sweep unavailable · ↑↓ move · Enter go to · Space select · Esc back · m measure · i/I details · ? help

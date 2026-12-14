@@ -467,3 +467,19 @@ execute::tests::exact_namespace_and_postorder
 execute::tests::foreign_empty_stale_and_revised_selections
 execute::tests::refuse_unreviewed_descendants_and_mounts
 execute::tests::whole_request_veto_and_cooperative_stop
+
+A manual-confirmation Confirm only after visible deliberate choice and preserve indeterminate effects independently of counts.
+tui::sweep::tests::confirmation_needs_two_rendered_states
+tui::sweep::tests::first_call_uncertainty_is_not_no_effect
+
+native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
+tui::sweep::tests::cancelled_stale_and_unsupported_never_dispatch
+tui::sweep::tests::review_is_separate_and_protections_cannot_be_confirmed
+tui::sweep::tests::stop_before_or_after_confirmation_during_preflight
+tui::sweep::tests::cancelled_refresh_never_reinstalls_old_measurements
+tui::sweep::tests::nested_classification_is_advisory_and_paths_are_escaped
+tui::sweep::tests::gated_call_retains_result_and_blocks_conflicts
+tui::sweep::tests::shutdown_retains_inflight_receipt_without_joining
+tui::sweep::tests::validation_failure_partial_uncertain_and_worker_panic
+tui::sweep::tests::refresh_failure_retry_and_surviving_ancestor
+tui::sweep::tests::successful_refresh_and_screens

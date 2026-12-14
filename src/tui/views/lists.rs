@@ -229,7 +229,11 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
     f.render_widget(
         Paragraph::new(Span::styled(
             text::fit(
-                " Selected entries: candidates only, nothing on disk is changed",
+                if app.sweep.available {
+                    " Selected entries · W reviews permanent deletion"
+                } else {
+                    " Selected entries · Sweep unavailable"
+                },
                 context.width as usize,
             )
             .into_owned(),

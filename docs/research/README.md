@@ -1,7 +1,9 @@
 # Storage research
 
 [Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the pending maintainer decisions. Its proposals are historical.
-[Task 7b.R1](../execution.md) documents the private manual engine. Public workflows remain read-only.
+[Tasks 7b.R1 and 7b.R2](../execution.md) document the private engine and
+the draft interactive manual workflow. The earlier admission proposals
+are superseded. Cargo Review remains read-only.
 
 ## Task 4
 

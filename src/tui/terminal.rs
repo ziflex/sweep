@@ -450,6 +450,8 @@ pub struct TuiSlot {
 #[derive(Debug, Default)]
 struct SlotState {
     session: Option<Arc<Session>>,
+    sweep: Option<super::sweep::Retained>,
+    stopping: bool,
     /// Set by the emergency path: no session may register afterwards (it
     /// would change the terminal while the process is exiting).
     closed: bool,
@@ -462,6 +464,39 @@ impl TuiSlot {
 
     fn state(&self) -> MutexGuard<'_, SlotState> {
         self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn retain_sweep(&self, receipt: super::sweep::Retained) -> bool {
+        let mut state = self.state();
+        if state.stopping || state.closed || state.sweep.is_some() {
+            return false;
+        }
+        state.sweep = Some(receipt);
+        true
+    }
+
+    /// Signal-handler handshake. Close admission before deciding whether
+    /// forced exit would abandon an outstanding native result.
+    pub fn interrupt_sweep(&self) -> bool {
+        let mut state = self.state();
+        state.stopping = true;
+        if let Some(receipt) = &state.sweep {
+            receipt.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn sweep_presented(&self) {
+        self.state().sweep = None;
+    }
+
+    pub(super) fn finish_sweep(&self) -> Option<String> {
+        let receipt = self.state().sweep.as_ref()?.clone();
+        let summary = receipt.finish();
+        self.sweep_presented();
+        Some(summary)
     }
 
     /// Registers `s` before it changes the terminal; refused after an

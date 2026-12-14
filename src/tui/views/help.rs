@@ -48,6 +48,11 @@ pub const KEYS: &[(&str, &str)] = &[
         "Space",
         "select / unselect (any list); - removes in the selection view",
     ),
+    (
+        "W",
+        "Sweep selected entries · review before permanent deletion (outside Review)",
+    ),
+    ("V", "last Sweep report (outside Review)"),
     ("U", "clear the selection (asks first)"),
     (
         "i",
@@ -105,7 +110,7 @@ const NOTES: &[&str] = &[
     "≥ marks a lower bound: something below could not be read (or the scan was interrupted). Unreadable is never shown as empty.",
     "Selection marks candidates only. Totals never double count: entries inside a selected directory (+) are included once, and 'unique within the selection' counts each shared allocation once.",
     "Labels (Label column, details, artifacts view) say what an entry appears to be and why; ~ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything may be deleted.",
-    "sweep never modifies, moves or deletes anything. Navigation never rescans; r does.",
+    "Only an explicitly confirmed manual Sweep permanently deletes entries. Cargo Review stays read-only.",
 ];
 
 pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) {
