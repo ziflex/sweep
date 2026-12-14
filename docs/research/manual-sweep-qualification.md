@@ -2,9 +2,9 @@
 
 This review covers [R1](https://github.com/ziflex/sweep/pull/15) at
 `c6b1572aa7ae`, [R2](https://github.com/ziflex/sweep/pull/16) at
-`cc1526ff3381`, the R3 implementation `3e21deedecd6` and the R3a
-lifecycle corrections on top of `64be066ce7cb`. R2 includes the
-input and shutdown corrections after `a72f1c8`. The
+`cc1526ff3381`, the R3 implementation `3e21deedecd6`, the R3a
+lifecycle corrections at `756d82c813a1` and the R3b resize correction.
+R2 includes the input and shutdown corrections after `a72f1c8`. The
 [manual execution contract](../execution.md) governs this review.
 
 **Recommendation — integrate the three changes together once maintainers
@@ -78,8 +78,43 @@ to browsing with the same marks and revision. A fresh `W` reaches
 confirmation on the same worker and Esc dismisses it. The serial worker
 and mailbox are unchanged.
 
-Run `cargo test --locked --lib tui::sweep::tests:: -- --skip pty::release::`
-on macOS to repeat the 29 focused cases. The [production release
+## R3b stable report navigation
+
+**Defect and cause.** The report used its first visible row as the
+inspection position. Enlarging the viewport near the end moved that row
+earlier to fill the page and overwrote the saved position. In an isolated
+copy of `756d82c813a1` with the resize regressions, returning to 40×10
+after 120×30 showed item 1 of 18 instead of 14. A 120×100 expansion
+also lost the inspected continuation of a Unicode path at item 6 of 27
+and returned to the summary.
+
+**Correction.** Keep the logical item and byte offset in escaped text
+separate from the temporary first visible row. Resize derives the page
+from that saved position. A navigation key moves from the visible page
+and saves its result. New and reopened reports start at the summary.
+The change stays within report display state. Confirmation, execution,
+cancellation, refresh and filesystem protections are unchanged.
+
+**Regression evidence.** Both cases passed with the correction.
+`report_resize_preserves_the_last_page_until_navigation` compares the
+full frame after three size round trips, checks unrelated input and
+verifies that Up moves from item 10 to 9 on an enlarged page. Shrinking
+keeps item 9. Home and a new report both reset the position.
+`narrow_report_exposes_every_continuation` checks each wrapped row,
+including wide characters and escaped control bytes. It repeats the
+round trip through three intermediate sizes, including a terminal below
+the minimum size, then moves one row within the path and verifies that
+the new continuation survives another resize.
+
+**Work bound.** `navigation_is_bounded_by_the_viewport` counts formatting
+calls on a virtual million-item report. Reflow in the middle needs zero
+calls. With nine visible rows and one path per row, filling the last page
+needs at most nine calls and rendering it brings the total to at most
+18. Individual visited paths are still wrapped in full. No report-wide
+row index or traversal is needed.
+
+Run `cargo test --locked --lib tui::sweep:: -- --skip pty::release::`
+on macOS for the 32 focused cases. The [production release
 checks](../execution.md#production-release-on-a-pseudoterminal) separately
 exercise real filesystem effects inside the disposable sandbox.
 
@@ -109,6 +144,15 @@ No unresolved functional blocker was reproduced on the tested host.
 Maintainer acceptance of permanent removal and the documented residual
 risks remains open. Verify the final PR checks before merging. The
 cancelled macOS jobs on R2 do not provide passing evidence.
+
+R3b passed formatting, strict all-target Clippy, 703 ordinary tests,
+seven benchmark smoke targets, Darwin long qualification, all 23 explorer
+PTY cases, the release build, five confined functional release cases and
+640 ASan tests on Apple silicon. Cargo Deny passed with the existing
+duplicate `syn` warning. Five selector controls passed and discovery
+matched 393 library IDs. The additional runtime test is native. All 317
+selected Miri IDs match R3a exactly. See [PR #17](https://github.com/ziflex/sweep/pull/17)
+for final interpreter and hosted results.
 
 R3a local checks on Apple silicon passed formatting, strict all-target
 Clippy, 702 ordinary tests, seven benchmark smoke targets, Darwin long

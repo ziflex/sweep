@@ -514,10 +514,12 @@ It prepares the request, checks protections, summarizes existing labels
 and wraps preview paths off the UI thread. On confirmation it executes
 the same order. Progress has one replaceable slot, sampled every 100 ms
 within a phase. A separate capacity-one channel carries the result.
-The report cursor stores a logical item and byte offset in its escaped
-display text. Rendering and navigation wrap only the items needed for
-the current viewport or move. End works backwards from the final item.
-A resize reflows around the anchor and keeps the last page filled. No worker
+The report stores the last navigation position as a logical item and
+byte offset in its escaped display text. A separate viewport position
+can move earlier on resize to fill the last page. Only navigation from
+that visible page replaces the saved position. Opening a report resets
+both positions. Rendering and navigation wrap only the items needed for
+the viewport or move. End works backwards from the final item. No worker
 writes to the terminal. A disconnect during execution yields an uncertain
 outcome. Cancellation never starts replacement work over a running call.
 

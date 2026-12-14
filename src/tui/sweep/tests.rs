@@ -923,11 +923,36 @@ fn narrow_report_exposes_every_continuation() {
         .collect();
     assert!(expected.len() > 20);
     assert!(expected.concat().contains("tail\\x1b\\u202e"));
+    let continuation = expected
+        .iter()
+        .position(|row| row.contains("tail"))
+        .unwrap();
+    assert!(continuation > 0 && continuation + 5 <= expected.len());
     for start in 0..=expected.len() - 5 {
         let frame = t.render();
         assert!(!frame.contains('\x1b') && !frame.contains('\u{202e}'));
         for (line, value) in frame.lines().skip(2).take(5).zip(&expected[start..]) {
             assert_eq!(line.trim_end(), format!(" {value}").trim_end());
+        }
+        if start == continuation {
+            for (w, h) in [(80, 14), (39, 9), (53, 12)] {
+                t.resize(120, 100);
+                assert!(t.render().contains("0 confirmed removed"));
+                t.resize(w, h);
+                t.render();
+                t.resize(40, 10);
+                assert_eq!(t.render(), frame);
+            }
+            // A new continuation in the same item must replace the byte
+            // anchor even though the logical item number hasn't changed.
+            t.key(KeyCode::Up);
+            let previous = t.render();
+            assert_ne!(previous, frame);
+            t.resize(120, 100);
+            t.resize(40, 10);
+            assert_eq!(t.render(), previous);
+            t.key(KeyCode::Down);
+            assert_eq!(t.render(), frame);
         }
         t.key(KeyCode::Down);
     }
@@ -952,6 +977,53 @@ fn narrow_report_exposes_every_continuation() {
     t.key(KeyCode::Enter);
     t.chars("V");
     assert_eq!(t.render(), first);
+}
+
+#[test]
+fn report_resize_preserves_the_last_page_until_navigation() {
+    let Case { mut t, fs, .. } = case(Behavior::Fail(0), false);
+    for i in 0..12 {
+        fs.file(&format!("/r/build/{i:03}.txt"), 10, 10);
+    }
+    t.chars("ry");
+    assert!(t.settle());
+    prompt(&mut t);
+    accept(&mut t);
+    finished(&mut t);
+    t.resize(40, 10);
+    let first = t.render();
+    t.key(KeyCode::End);
+    let last = t.render();
+    assert!(last.contains("scroll · 14 / 18"));
+    for (w, h) in [(120, 30), (40, 30), (80, 35)] {
+        t.resize(w, h);
+        assert!(t.render().contains("scroll · 1 / 18"));
+        t.chars("z"); // Unrelated input must not adopt the temporary top.
+        t.resize(40, 10);
+        assert_eq!(t.render(), last);
+    }
+
+    // Move from the visible top of the enlarged last page.
+    t.resize(40, 14);
+    assert!(t.render().contains("scroll · 10 / 18"));
+    t.key(KeyCode::Up);
+    assert!(t.render().contains("scroll · 9 / 18"));
+    t.resize(40, 10);
+    assert!(t.render().contains("scroll · 9 / 18"));
+    t.resize(120, 30);
+    t.key(KeyCode::Home);
+    t.resize(40, 10);
+    assert_eq!(t.render(), first);
+
+    // The first call failed, so the same tree can produce a fresh report.
+    t.key(KeyCode::End);
+    assert_eq!(t.render(), last);
+    t.key(KeyCode::Enter);
+    t.chars("g ");
+    prompt(&mut t);
+    accept(&mut t);
+    finished(&mut t);
+    assert!(t.render().contains("15 confirmed removed"));
 }
 
 #[test]

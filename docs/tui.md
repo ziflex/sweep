@@ -248,8 +248,11 @@ protection stops preparation with a reason. There is no override. Read the
    partial. Use ↑/↓ or `j`/`k` to read each wrapped row of a long path.
    PgUp/PgDn move a screenful. Home/End or `g`/`G` show the first or
    last page. The footer counts logical items, including the summary and
-   heading. Several rows can belong to one item. The report never claims
-   a number of bytes freed.
+   heading. Several rows can belong to one item. Enlarging the terminal
+   may show earlier rows to fill the last page. Returning to the original
+   size restores your position, including within a wrapped path. Scrolling
+   sets a new position from the visible page. Reopening the report starts
+   at the summary. The report never claims a number of bytes freed.
 6. **Return to the scan.** Every dispatched outcome clears ordinary and
    Review selections and starts a fresh scan of the same scope. The report
    stays visible. `x` or Ctrl+C stops refresh; Ctrl+C again quits. On failure or cancellation,

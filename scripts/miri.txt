@@ -494,6 +494,7 @@ tui::sweep::tests::repeated_interrupt_forces_exit_once
 tui::sweep::tests::signal_during_shutdown_wait_forces_exit
 tui::sweep::tests::forced_exit_prefers_an_arrived_report
 tui::sweep::tests::narrow_report_exposes_every_continuation
+tui::sweep::tests::report_resize_preserves_the_last_page_until_navigation
 tui::sweep::tests::repeated_reports_release_previous_arenas_and_reuse_worker
 
 A report-navigation Check bidirectional viewport indexing and escaped byte anchors across width changes without a terminal.

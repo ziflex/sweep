@@ -66,12 +66,15 @@ impl<F: Fn(usize) -> String> Rows<F> {
             Scroll::Home => return Position::default(),
             Scroll::End => return self.end(),
             Scroll::Up(n) => return self.before(pos, n),
-            Scroll::Down(0) => pos, // Preserve the original byte across repeated reflows.
             Scroll::Down(n) => match self.from(pos).nth(n) {
                 Some((at, _)) => at,
                 None => return self.end(),
             },
         };
+        self.clamp_top(target)
+    }
+
+    fn clamp_top(&self, target: Position) -> Position {
         // A logical item occupies at least one row. Only inspect the tail
         // if there might be fewer than a screenful of rows left.
         if self.len.saturating_sub(target.item) < self.height {
@@ -109,7 +112,7 @@ impl Sweep {
 
     pub(super) fn reflow_report(&mut self, size: (u16, u16)) {
         if size.0 >= views::MIN_WIDTH && size.1 >= views::MIN_HEIGHT {
-            let top = self.layout(size).seek(self.report_top, Scroll::Down(0));
+            let top = self.layout(size).clamp_top(self.report_anchor);
             self.report_top = top;
         }
     }
@@ -123,6 +126,7 @@ impl Sweep {
             scroll_action(k, layout.height).map(|action| layout.seek(self.report_top, action))
         };
         if let Some(top) = next {
+            self.report_anchor = top;
             self.report_top = top;
         }
     }
@@ -135,7 +139,7 @@ mod tests {
     #[test]
     fn navigation_is_bounded_by_the_viewport() {
         let calls = std::cell::Cell::new(0);
-        let rows = Rows {
+        let mut rows = Rows {
             len: 1_000_000,
             width: 38,
             height: 5,
@@ -154,6 +158,23 @@ mod tests {
         assert_eq!(rows.seek(prev, Scroll::Down(rows.height)), last);
         assert_eq!(rows.seek(prev, Scroll::Home), first);
         assert_eq!(rows.seek(first, Scroll::Up(1)), first);
+        assert!(calls.get() <= 2 * rows.height);
+
+        // An enlarged viewport fits one whole path per row. Reflow in
+        // the middle needs no text and filling the tail costs one page.
+        rows.width = 400;
+        rows.height = 9;
+        calls.set(0);
+        let middle = Position {
+            item: rows.len / 2,
+            byte: 0,
+        };
+        assert_eq!(rows.clamp_top(middle), middle);
+        assert_eq!(calls.get(), 0);
+        let top = rows.clamp_top(last);
+        assert_eq!(top.item, rows.len - rows.height);
+        assert!(calls.get() <= rows.height);
+        assert_eq!(rows.from(top).take(rows.height).count(), rows.height);
         assert!(calls.get() <= 2 * rows.height);
     }
 

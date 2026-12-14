@@ -304,6 +304,9 @@ pub(super) struct Sweep {
     pub cancelling: bool,
     pub delete: bool,
     pub scroll: usize,
+    // Only navigation changes the anchor. Reflow can temporarily move
+    // report_top above it to fill the last page.
+    report_anchor: rows::Position,
     pub report_top: rows::Position,
     pub lines: Vec<String>,
     pub refresh: Option<String>,
@@ -428,13 +431,7 @@ impl App {
                 }
                 match k.code {
                     Char('W') => self.begin_sweep(),
-                    Char('V') if self.sweep.record.is_some() => {
-                        self.sweep.page = Page::Report;
-                        self.sweep.report_top = Default::default();
-                        self.sweep_resize();
-                        self.sweep.scroll = 0;
-                        self.sweep.drawn = false;
-                    }
+                    Char('V') if self.sweep.record.is_some() => self.open_report(),
                     _ => return false,
                 }
             }
@@ -544,13 +541,17 @@ impl App {
         self.sweep.refresh = None;
         self.start_scan(self.request.clone());
     }
-    fn swept(&mut self, record: Arc<Record>) {
-        self.sweep.record = Some(record);
+
+    fn open_report(&mut self) {
         self.sweep.page = Page::Report;
+        self.sweep.report_anchor = Default::default();
         self.sweep.report_top = Default::default();
         self.sweep_resize();
-        self.sweep.drawn = false;
-        self.sweep.scroll = 0;
+    }
+
+    fn swept(&mut self, record: Arc<Record>) {
+        self.sweep.record = Some(record);
+        self.open_report();
         self.sweep.preview = None;
         self.sweep.binding = None;
         self.sweep.cancelling = false;
