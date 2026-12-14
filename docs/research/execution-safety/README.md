@@ -1,21 +1,24 @@
-# Task 7b.0 — Native deletion for Sweep V1
+# Task 7b.0a — Native deletion feasibility and practical reach
 
-**CONDITIONAL GO for manual regular-file deletion.** Pursue one explicitly
-selected, closed, singly linked file in a private local APFS directory.
-This is the smallest useful test of V1 feasibility. [E1](experiments.md#e1--name-removal)
-demonstrated the native effect. No experiment has demonstrated the proposed
-review, live admission, confirmation and effect together. A practical contract
-still exposes the user to permanent loss of a replacement file. If that
-exposure is unacceptable, the evaluated mechanisms give **NO-GO** even for
-one file.
+**No operation is ready to implement.** A plain file can be removed in
+a controlled example. Whether an ordinary workstation can meet the
+proposed checks together remains unproven. The [reviewed 7b.0 proposal](https://github.com/ziflex/sweep/tree/3630425452ea74c02d5a80e417bc1b38b91a4d24/docs/research/execution-safety)
+remains the baseline. The verdicts below address feasibility under that
+contract. They convey no execution or release authority.
 
-**Hold directory deletion for a separate decision.** A directory checked
-empty can still lose an unreviewed child. This also affects the final step
-of every populated tree. Prefer supporting both, but withhold both under
-the currently demonstrated semantics. A file-only product leaves directory
-structures behind and cannot clean a selected tree. Maintainers must decide
-whether that limitation is acceptable for release. Never turn a directory
-request into a request for its files.
+| Question | Verdict | Decisive evidence and next gate |
+|---|---|---|
+| Can one manual file serve as a feasibility witness? | **CONDITIONAL GO** for continued investigation | [E1](experiments.md#e1--name-removal) demonstrated a guarded closed-file effect. [D06c](native-contracts.md#deployment-correspondence) lacks applicable sibling exclusion and [admission](manual-feasibility.md) lacks a genuine combined pass. Stop short of implementation. Strict effect-time identity still fails E3. |
+| Does the current contract establish useful manual cleanup beyond that witness? | **NO-GO** under present restrictions | [Protected locations, missing parent context and the single-mark limit](race-inventory.md#representative-selections) exclude common tasks. Evaluate a bounded same-parent set of ordinary files next, with fresh joint checks and [measured limits](native-contracts.md#scaling-the-operation). |
+| Can Sweep remove empty and populated directories as reviewed? | **NO-GO** for both | [E2 and the mechanism review](native-contracts.md#can-another-directory-operation-avoid-e2) leave an unreviewed child at risk even at the last step. Keep directories a V1 objective. Never convert a directory request into file operations. |
+
+**Research status, 2026-12-13.** Source review and in-memory fixtures
+completed. [Tart provisioning](manual-feasibility.md#isolation-record)
+awaits separate approval. Neither the guest nor a fallback account was
+created. No new native companion or admission trial ran. The
+[next step](implementation-plan.md#ordered-backlog) is deployment evidence
+and isolated read-only admission research. All [decisions](decisions.md)
+remain pending. One passing file would settle neither user reach nor D08d.
 
 **Keep intelligent Cargo Review read-only.** No genuine unit has cleared
 purpose, link, activity and effect requirements. Cargo is independent of
@@ -66,7 +69,7 @@ No decision here authorizes implementation, an individual deletion or release.
 
 ## Evidence and scope
 
-Assessed against [integrated main](https://github.com/ziflex/sweep/commit/f66f5182ba6736234152a425879ccd08775b486b)
+The 7b.0 proposal was assessed against [integrated main](https://github.com/ziflex/sweep/commit/f66f5182ba6736234152a425879ccd08775b486b)
 on 2026-12-13. [PR #13's readiness assessment](https://github.com/ziflex/sweep/blob/1102234502b9dbc9e646bb1444dadca8fcafd355/docs/research/v1-r0/README.md)
 assumed execution could wait. The new V1 requirement supersedes that
 assumption. Its diagnostics and distribution findings remain separate
@@ -78,7 +81,9 @@ assessed Cargo under stronger preservation requirements. Its no-go stands
 for that case. The manual proposal changes the responsibility for valuing
 reviewed content and explicitly identifies what a practical last check can
 miss. The following comparisons and the [workload analysis](race-inventory.md#manual-workloads)
-reuse existing evidence. No new deletion or layout experiment ran.
+reuse existing evidence. 7b.0a adds separate [portable selections](race-inventory.md#representative-selections)
+and [cost measurements](native-contracts.md#scaling-the-operation).
+No new deletion or Cargo layout experiment ran.
 
 ## What changed since 7a.D
 
@@ -176,6 +181,7 @@ neither simulate atomic observation nor repeat E5.
 | What is in scope and which assumptions are checkable? | [Threat and failure model](threat-model.md) |
 | What do the alternatives buy? | [Coordination, precedents and decision matrix](alternatives.md) |
 | Which guarantees exist at the OS boundary? | [Native contracts](native-contracts.md) and [race inventory](race-inventory.md) |
+| What did 7b.0a actually test? | [Admission and isolation record](manual-feasibility.md) · [Workloads](race-inventory.md#representative-selections) · [Measurements and projections](native-contracts.md#scaling-the-operation) |
 | Which entries qualify by mode? | [Eligibility matrix](admission.md#eligibility-matrix) · [Cargo purpose and internal links](purpose.md) |
 | Which transitions need fresh evidence? | [Authorization](authorization.md) and [partial outcomes](outcomes.md) |
 | How can the observations be reproduced? | [Darwin E1–E5](experiments.md) · [Cargo layouts and controls E6](applicability.md) |

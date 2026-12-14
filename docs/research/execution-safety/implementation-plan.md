@@ -2,23 +2,25 @@
 
 [Recommendation](README.md) · [Pending decisions](decisions.md) · [Executor boundary](authorization.md#executor-boundary)
 
-All work below is prospective. The documentation PR authorizes no
-implementation, guard exception, destructive trial or release. A negative
-answer closes the affected investigation until a materially new assumption
-or mechanism is proposed.
-
 ## Ordered backlog
 
-1. **Agree on the file contract.** Resolve M01–M03, D01–D04, D05a and the
-   single-link restriction, D06a–c and e–g, D07a–c, D08a, D09–D10 and D12 for
-   one file. Rejecting a necessary exposure without a substitute stops
-   the file track. Record which decisions remain specific to directories
-   and Cargo. Require separate authority to begin engineering.
-2. **Establish native feasibility.** Run the focused applicability checks
-   below under separate research approval. Stop on inconclusive deployment
-   evidence or a screen that cannot pass. Reuse 7a.R1 registry and
-   7a.R2/R2a topology evidence for Cargo. Prove the manual parent and
-   protection dependencies independently.
+1. **Close the evidence gaps first.** The [7b.0a findings](README.md)
+   leave two independent tracks. Seek applicable build or supported
+   contract evidence for [D06c](native-contracts.md#deployment-correspondence).
+   Separately authorize [Tart provisioning and isolation verification](manual-feasibility.md#isolation-record),
+   then the bounded [read-only admission study](manual-feasibility.md#read-only-admission-protocol).
+   That study can identify independent blockers even if D06c stays open.
+   Require separate approval for the paired destructive API controls.
+   Stop the affected track on inadequate isolation, semantics or observations.
+   No production risk acceptance is required to investigate.
+2. **Review the evidence and decide the file contract.** Require applicable
+   companion exclusion, matched controls and a combined admission using
+   production-available evidence over the same review and revalidation
+   intervals. Neither interval is an atomic snapshot.
+   Requalify any physical deployment independently. Decide M01–M03, D01–D04,
+   D05a and D05c's single-link scope, D06a–c and e–g, D07a–c, D08a, D09–D10
+   and D12 for one file. Rejection of a necessary exposure without an
+   alternative stops the file track. Obtain separate engineering approval.
 3. **Implement read-only preparation and pure transitions first.** Qualify
    the single-file review without changing Cargo requests. Exercise P1–P4
    below, then show a genuine native admission with no invented evidence.
@@ -32,13 +34,18 @@ or mechanism is proposed.
 5. **Integrate explicit interaction.** Require U1–U2 and a packaged A1
    witness for each offered operation. Preserve analysis as the default,
    existing CLI and JSON semantics, terminal ownership and all CI gates.
-6. **Decide directory scope.** Resolve D06d and D08b before empty
+6. **Assess wider manual reach separately.** The [same-parent proposal](race-inventory.md#smallest-useful-extension)
+   needs a new scope review, independent protection and interference checks,
+   measured bounds, initial veto and partial-stop controls. Include one
+   changed sibling and one interrupted batch. A single-file result cannot
+   establish these properties.
+7. **Decide directory scope.** Resolve D06d and D08b before empty
    directories. Revisit all per-effect exposures for trees. Require D08c,
    N5–N6, partial results and measured cost bounds before populated trees.
    If either capability fails, return D08d to maintainers. Do not equate
    file feasibility with release readiness. Requalify the final packaged
    scope alongside [V1.R0's other gates](https://github.com/ziflex/sweep/blob/1102234502b9dbc9e646bb1444dadca8fcafd355/docs/research/v1-r0/README.md).
-7. **Independent Cargo track.** Reopen D05b–c and D11 only with new
+8. **Independent Cargo track.** Reopen D05b–c and D11 only with new
    applicable evidence. Require directory gates, C1 and separate policy,
    qualification, compatibility and user-interface review. Otherwise
    retain today's read-only Review. No dependency from manual feasibility.
@@ -88,7 +95,9 @@ fails qualification.
 ## Isolation for future trials
 
 Use an explicit opt-in supervisor derived from the [Darwin isolation contract](experiments.md#reproduction-and-isolation).
-Create fresh fixtures in a disposable account or VM. Enforce writes only
+For 7b.0a use [disposable Tart clones](manual-feasibility.md#isolation-record)
+first. Require separate approval and independent evidence for any local
+account fallback. If neither qualifies, report the blocker. Enforce writes only
 inside the disposable boundary, with independent outside-selection
 sentinels inside it. Verify the restriction before any effect. Disable
 network and credential-store access, clear inherited configuration, use

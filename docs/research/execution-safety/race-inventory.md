@@ -25,6 +25,76 @@ automation, services, another cleaner and mistakes remain in scope. E2 and
 E3 need no hostile actor. The lifetime of a race window gives neither its
 probability nor an upper bound on the value lost.
 
+## Representative selections
+
+**7b.0a portable observations.** An external scratch driver used the
+[policy integration fixture pattern](../../../tests/policy.rs) at the
+[reviewed commit](https://github.com/ziflex/sweep/commit/3630425452ea74c02d5a80e417bc1b38b91a4d24).
+It scanned a synthetic home with `Engine<MemFs>`, resolved locations with
+no probes or configuration and only `CARGO_HOME=mixed/sub` (absolute under
+that home), classified the scan and ran the built-in assessor with unknown
+tool versions and `Plan::build`. All 54 entries gave equal state, link
+count, path-normalized assessment and candidate status with one and eight
+workers. Cross-scan comparison used the referenced paths because arena
+IDs are scan-local.
+No actual file contents, manual grant, live registry replay or native
+clearance were involved.
+
+The columns identify **why** a restriction applies. Harm includes known
+independent vetoes. Native covers missing effect or observation guarantees.
+Initial limits simplify engineering. Policy identifies obligations that
+need explicit manual-mode review. A dash adds no separate restriction.
+Every file still needs [the common screen](manual-feasibility.md#can-the-checks-pass-together)
+and D06a–c, e–g. No row enables execution.
+
+| Selection and observed snapshot | Harm | Native | Initial limit | Policy and proposed manual reach |
+|---|---|---|---|---|
+| One 1 GiB `scratch/a` beside two peers, unclassified, unknown, unsupported | Preserve neighbors, veto use and drift | Companion exclusion and combined admission unproven | One private parent and one choice | M01–M02 would let the owner value ordinary contents. First witness only. |
+| `scratch/{a,b,c}` and separately `other/d`, all ordinary single links | One failure may follow irreversible partial loss | Shared parent deltas and cross-parent independence need proof | Multiple marks refused under M03 | Same-parent batch is the smallest useful extension. Defer distinct parents. |
+| `Downloads/a`, `Documents/a`, `Desktop/a` all inherited protected. `elsewhere/Downloads/a` unclassified | Personal data can be a sole copy | Missing ancestry cannot clear the location | A single mark would still fail in each protected location | [Personal-data policy](../../../src/policy/table.rs#L309-L330) independently vetoes. A different manual treatment needs separate policy review. A basename confers no status. |
+| `Library/CloudStorage/provider/a` protected | Loss can propagate to peers | Undisclosed provider activity remains possible | — | Known cloud location veto survives manual intent and D07c. |
+| Empty directory and `flat` with two ordinary files, all unclassified | Late unreviewed child loss | D06d blocks the root in both cases | File-first sequencing | No intelligent label is needed to encounter E2. Refuse before touching either file. |
+| `deep` containing `.hidden`, `sub/x` and `sub/empty`, five unclassified entries including root | Omitted hidden content and partial results | Three directory effects each face E2 | Depth and entry budgets unqualified | Require full tree under D08b–c. No file-only reinterpretation. |
+| `mixed` with ordinary `a`, symlink `alias` to the scratch file and registered `sub/credentials.toml` | Protected descendant dominated the directory. Link is independently unsupported. | No link-kind contract | — | Reject all of this tree. The unrelated unreadable `block/sub` also made `block` incomplete, a separate veto. |
+| `pair/a` and `pair/b` hard-linked, both reported shared. `duo/x` and `duo/._x` both unclassified | Surviving aliases or unintended sibling loss | No nonfinal count guard. D06c unresolved. | Single-link witness | Selecting both links cannot repair D05c. Classification alone misses the sidecar obligation. Refuse the observed companion. |
+| `project/target` with `Cargo.toml` beside it, `CACHEDIR.TAG` and `debug/out` inside | Partial unit and active build disruption | E2 and Cargo purpose and use gaps | Initial manual exclusion | Whole target was the sole potential Cargo unit. Its output was conditional, unsupported and within that unit. No promotion through manual mode. |
+| `.npm/_cacache/x` and `.codex/sessions/a.jsonl` | Unbounded effects or history loss | Missing coordination cannot be inferred | — | Cache root conditional and unsupported with unknown version, sessions retained and blocked. Revisit managed artifacts only under independently established consequences. |
+
+To reproduce the shape, create the listed paths with implicit parents.
+Use 1 GiB logical and allocated metadata for the scratch and other exports, location
+examples, npm cache entry, Cargo output, hard-link and companion-base files. Other regular
+entries use one logical byte and 4 KiB allocation. Add a hidden-by-denial
+leaf under `block/sub` and fail that directory open with `EPERM`. The
+incomplete branch remains in the observation. The whole home is not a
+positive fixture. Other controls use the same synthetic registry.
+
+**Narrow-root control.** Scanning each file alone with one worker kept
+Downloads protected through location context. The Cargo output became
+unclassified, indistinguishable by disposition and boundary from standalone
+`scratch/a`. All three lack the required scanned parent. This falsifies
+a manual shortcut based only on a leaf's unclassified result. A narrower
+projection needs a differential comparison with the full context.
+
+### Smallest useful extension
+
+Propose a bounded set of explicitly marked, distinct, closed, singly
+linked ordinary files in **one** verified private parent. This covers
+several completed exports without repeated prompts. It excludes common
+protected folders and managed output, so its population reach is unknown.
+First demonstrate a genuine single admission, then compare three marks
+with an untouched fourth sibling and a changed second operand. Require a
+separate M03 and D08 scope decision, D02b and D07c reassessment, all D06
+answers for this scope and D09 partial-result review. No single-file
+acceptance transfers.
+
+Require one frozen display and joint preflight. Reject the whole set on
+an initial veto, overlap, unresolved alias, budget breach or dependency
+conflict. Recheck every remaining name and unselected sibling, allow only
+[explained parent changes](outcomes.md#accounting-for-sweeps-own-changes)
+and stop on the first discrepancy. Account for completed, uncertain and
+unattempted steps separately. Never silently shrink a selection. Measure
+the [cost](native-contracts.md#scaling-the-operation) before choosing a cap.
+
 ## Effects and limits
 
 **Prevent** means a supported constraint applies at the effect. **Detect**

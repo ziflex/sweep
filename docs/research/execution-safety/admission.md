@@ -26,6 +26,19 @@ request before confirmation. Later discovery stops all remaining effects.
 | Wrong owner, shared writable ancestry, unknown ACL or unsupported storage | Reject | Reject | Require [deployment evidence](native-contracts.md#deployment-envelope) throughout. No privilege, permission or flag changes. |
 | Known use, disputed association, failed inventory or impermissible gap | Reject | Reject | Require fresh evidence under the mode's approved predicates. Never dismiss a positive because coverage is partial. |
 
+## Which limits could change?
+
+The [7b.0a selections](race-inventory.md#representative-selections)
+separate four questions. Preserve independent vetoes such as known use,
+protected context, weak identity or changed membership for the proposed
+product. File companions, multiple links, supported storage and directory
+effects need new native evidence. Limiting the first trial to one mark
+under one parent simplifies investigation. The longer-term selection
+limit is undecided. Private storage remains an independent D07
+requirement. Intelligent whole-unit purpose and boundaries require
+independent manual design before any managed artifact can be included.
+A convenient location never cancels an applicable protection.
+
 ## Manual review
 
 A storage selection can supply a suggestion for an explicit new review.
@@ -116,16 +129,27 @@ class and cause. Never use a coverage percentage, UID or application name
 as clearance. Current [aggregate counters](../../../src/qualify/process.rs)
 cannot implement this distinction.
 
-Under **D03b only**, consider a manual screen complete despite individually
-accounted access denials, vanished processes, descriptor turnover and new
-PIDs without a possible match. Preserve the affected classes as limitations
-even on completion. Every relevant client could be hidden. This requires
-separate D02 and D06 decisions on the harm it could cause. Repeat before
-confirmation and after consumption, stop on a newly affected class or
-cause, and act on new positives before every step. Never poll for a pass.
-A directory extension needs its own validated rescreen interval and cost
-limit. Until approved, unlocalized gaps block. No such exception applies
-to Cargo.
+Apply the following [D03 distinction](decisions.md#d03) to each gap.
+
+| Observation | Treatment |
+|---|---|
+| Validated use or a weak, ambiguous or subsequently lost possible hit | Veto known use. Block unresolved association even when other resources are fully observed. |
+| No selected hit in the examined resources | Record the interval and its limitations. A denied query or unobserved PID may hide the only relevant user. |
+| Independent evidence rules out association for this specific gap | Document how it covers all affected resources, including aliases and inherited handles. Exempt only the proved irrelevant gap under a reviewed rule. |
+
+**D03b sensitivity analysis, manual only.** Separately model tolerating
+individually accounted access denials, vanished processes, descriptor
+turnover and new PIDs with no observed association. They remain possible
+associations. This would accept exposure to hidden clients even if every
+class also has a complete non-Sweep sample. Require D02 and D06 answers.
+Unexplained gaps, failed D03a conditions and lost positives still block.
+[Current data](manual-feasibility.md#activity-evidence) cannot evaluate
+the exception. Keep unlocalized gaps blocking.
+
+Repeat before confirmation, after consumption and before each further
+effect under the [manual schedule](authorization.md#execution-discipline).
+Stop on a new veto or newly affected class or cause. Never poll for a pass.
+No manual exception applies to Cargo.
 
 ## Intelligent Cargo review
 
@@ -247,11 +271,11 @@ independently but cannot bound the potential loss to build progress.
 
 ### Timing and residual risk
 
-The earlier C comparison included later units. The [V1 proposal](authorization.md#execution-discipline)
-limits execution to one root and specifies stricter tree rescreening.
-
-Screen before confirmation, again immediately after it for the entire
-selection, and before each later unit. Release temporary unit descriptors
+For **historical Cargo C only**, U units cost U + 1 inventories on a
+completed nonempty run. Screen before confirmation, again immediately
+after it for the entire selection, and before each later unit. The
+[manual schedule and current Review](native-contracts.md#scaling-the-operation)
+have different counts. Release temporary unit descriptors
 before rescreening. At every effect revalidate the affected bindings,
 remaining membership, applicable coordination and newly available findings.
 Compare evidence classes and exact scope, never raw unrelated PID counts.

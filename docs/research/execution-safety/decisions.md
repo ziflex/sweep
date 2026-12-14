@@ -17,6 +17,22 @@ and [R1 through R2a](README.md#verification-after-7ar1). Implementation
 tests below are future obligations. Dependencies identify which other
 answers a proposal needs to operate.
 
+## Task 7b.0a disposition
+
+**All choices remain pending**, including every lettered part. Research
+approval concerns how to investigate a risk. It cannot accept that risk
+for users. The [7b.0 register](https://github.com/ziflex/sweep/blob/3630425452ea74c02d5a80e417bc1b38b91a4d24/docs/research/execution-safety/decisions.md)
+remains the historical proposal.
+
+| Decisions | New evidence and question still requiring a maintainer |
+|---|---|
+| M01–M03, D05a, D08a | [Narrow-root controls](race-inventory.md#representative-selections) rule out leaf-only admission. Decide the manual boundary and explicit membership. A later same-parent batch needs its own scope decision. |
+| D01–D04, D07 | [Observation gaps](manual-feasibility.md) prevent a combined positive. Decide the deployment assumptions, consumer and edit losses and any precisely described blind spots separately. |
+| D06a–g | Keep each harm separate. D06c lacks applicable exclusion. D06d has an observed counterexample. Neither is addressed by tolerating process gaps. |
+| D08b–d, D09–D10 | Keep directories a V1 objective. Decide any release consequence explicitly. A batch would also need one-use handoff, partial-effect consent and a result standard for every step. |
+| D05b–c, D11a–b | Keep Cargo requirements and link controls. A manual workload supplies no evidence of producer continuity or writer absence. |
+| D12–D13 | Decide evidence sufficiency before any separately proposed guard exception. Guest observations cannot qualify a physical installation alone. |
+
 ## M01
 
 **Who values the contents?** Today [policy](../../policy.md#resolution)
@@ -109,9 +125,11 @@ were partial. Even complete sampling cannot cover future activity.
   in either mode. Reject missing inventory, saturation, malformed data,
   unsupported classes and unresolved associations. Prefer this over
   treating quiet results, percentages or a busy flag as clearance.
-- **D03b.** Compare zero gaps, demonstrably irrelevant gaps and specifically
-  recorded blind spots. For manual use propose the enumerated exception
-  only with D02 and D06 answers. It could conceal every relevant client.
+- **D03b.** Compare zero gaps, independently excluded associations and
+  [recorded blind spots](admission.md#activity-for-manual-review).
+  Even with zero observed matches, a denied query can conceal a match.
+  Tolerating these manual gaps needs D02 and D06 answers. It could conceal every
+  relevant client.
   For Cargo retain strict predicates, with only proven irrelevance worth
   considering under D11.
 - **Evidence and consequence.** Capture bounded per-class reasons and
@@ -177,7 +195,7 @@ All rows depend on D01, D05a, D07 and D09.
 |---|---|---|
 | D06a · Final name | Consider manual single-file operation with immediate identity and spelling checks plus required guards. A closed substitute can still be lost permanently. | Demonstrate early drift veto and model undetected loss using the [E3 variant](outcomes.md#what-the-record-must-distinguish). Otherwise no file removal or tree containing files. |
 | D06b · Location | Retain and rewalk every parent. Separately decide whether to accept acting in a relocated directory, potentially outside review. | Check moved, recreated and aliased parents at every edge. If original reachability must persist through the call, hold all operations. |
-| D06c · File companion | Require qualified exclusion of implicit sibling removal. Recommend against accepting loss of an adjacent file. | Require build-specific source or contract and sibling controls under [native handling](native-contracts.md#file-companion-check). Without these hold file operations and affected trees. |
+| D06c · File companion | Require qualified exclusion of implicit sibling removal. Recommend against accepting loss of an adjacent file. | Require build-specific source or contract and sibling controls under [deployment correspondence](native-contracts.md#deployment-correspondence). Hold files and affected trees pending both. Check sibling effects of directory operations independently. |
 | D06d · Implicit child | Reject the E2 exposure by default, even for empty directories. Explicit acceptance would include losing unseen open or linked personal data. | Establish applicable prevention or reopen that harm independently. Otherwise withhold **all** directory removal, including whole Cargo. |
 | D06e · Aliases | For a single name consider residual transient alias activity despite required unique refusal. An unexpected surviving copy or an alias write can escape detection. Reject nonfinal link exposure. | Verify actual sets, count drift, constant-count exchange and supported guards. Require D02b for edits. Otherwise withhold the affected file or group. |
 | D06f · Mounts | Consider only undetected transient change after stable checks on qualified local storage. Reachability or protection can change beneath the reviewed path. | Test both rounds, alias scopes and disappearing same-device boundaries. If continuous stability is required, withhold deployment pending proof. |
@@ -216,8 +234,10 @@ a second namespace and its own relocation risks. No staging, delayed
 work, recursive helper or fallback to a passing subset.
 
 - **D08a.** Use a single ordinary manual file as first witness. Require
-  the applicable [file decisions](implementation-plan.md#ordered-backlog)
-  and demonstrate E1's successful case within the complete [native scenario](implementation-plan.md#qualification-matrix). Rejection removes the minimum proposed witness.
+  applicable [production decisions](implementation-plan.md#ordered-backlog)
+  for a product operation and demonstrate E1's successful case within the
+  complete [native scenario](implementation-plan.md#qualification-matrix).
+  This minimum witness sets no release scope or permanent one-file limit.
 - **D08b.** Hold an empty directory for independent D06d resolution and
   a real positive with unchanged neighbors. A late child can be more
   valuable than the entire reviewed directory. Rejection also holds D08c.

@@ -7,11 +7,12 @@ expected parent, stored name, kind and object identity and removes only
 that binding.** The search covered the installed macOS 27.2 SDK headers
 and manuals for open, stat, fcntl, unlink, rmdir, rename and removefile,
 and the [XNU syscall inventory](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/syscalls.master).
-The evaluated machine runs 26.7.3. Apple's published XNU
+The original E1–E3 machine ran 26.7.3. Apple's published XNU
 [12377.1.9](https://github.com/apple-oss-distributions/xnu/commit/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea)
 predates the host kernel and differs from its exact build. Results below
 distinguish documented interfaces, that implementation and observations.
-No private API or APFS implementation assumption is a prerequisite.
+The [7b.0a comparison](#deployment-correspondence) adds a second published
+revision. No private API or APFS implementation assumption is a prerequisite.
 
 ## Binding the object and its location
 
@@ -53,7 +54,7 @@ alias and creation of a replacement name are distinct events.
 | Control | What it can establish | Limit |
 |---|---|---|
 | `AT_NODELETEBUSY` | Documented busy-file refusal for open descriptors. [E1](experiments.md#e1--name-removal) also observed refusals for three mappings after FD closure. | A closed replacement passed. An open directory was removable. No guarantee about every mapping or a writer's next action. A self-held file FD can interfere. |
-| `AT_UNIQUE` | SDK 27.2 `sys/fcntl.h` and `unlink.2` describe rejection of multiple links. The host returned `ENOTCAPABLE` on two links. | Earlier published XNU's accepted flag mask lacks this bit. Verify deployment support separately. A single-linked substitute passes. |
+| `AT_UNIQUE` | SDK 27.2 `sys/fcntl.h` and `unlink.2` describe rejection of multiple links. The host returned `ENOTCAPABLE` on two links. | XNU 12377.1.9 lacks this bit in the mask. [12377.121.6](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_syscalls.c#L6757-L6793) accepts it. Verify deployment support separately. A single-linked substitute passes. |
 | All four file controls | Together rejected open regular files and a multiply linked regular file in the fixture. | [E3](experiments.md) removed a closed regular substitute even while the original was held. Do not retry without a required flag on unsupported systems. |
 
 No combination here provides compare-and-remove. Enumerating again can
@@ -79,6 +80,36 @@ disappeared, even when open or linked elsewhere. No user-space callback
 intervened. A directory error also cannot generally certify zero effects
 if earlier child effects were possible. A successful return cannot certify
 that only reviewed entries were affected.
+
+### Can another directory operation avoid E2?
+
+**7b.0a, NO-GO for both empty and populated directories.** The obstacle
+is an extra operation inside the kernel. In XNU 12377.121.6 both
+[`rmdir`](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_syscalls.c#L10895-L10900)
+and [directory `unlinkat`](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_syscalls.c#L6782-L6793)
+enter the same routine. The [nonempty branch](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_syscalls.c#L10797-L10819)
+does not consult native extended-attribute support. Suspension happens
+[inside the helper](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_subr.c#L11541-L11575),
+after the last possible caller check. It can accept [names by prefix](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_subr.c#L11628-L11648)
+and [issue fresh child unlinks](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_subr.c#L11703-L11718)
+without inheriting the caller's busy or uniqueness controls. The
+[directory wrappers](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/kpi_vfs.c#L5205-L5258)
+also have a separate conditional **sibling** effect on success.
+Resolving D06c would leave D06d open.
+
+| Different mechanism considered | Why the complete requested effect is still missing |
+|---|---|
+| Rename an empty replacement over the selected directory | [Nonempty destination refusal](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/man/man2/rename.2#L330-L333) would help with an arrival, but success leaves a replacement directory at the reviewed name. Removing that last directory reintroduces E2. Creating the replacement adds an unreviewed operation. |
+| [Exclusive relocation or atomic exchange](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/man/man2/rename.2#L129-L148) into private staging | Neither compares the reviewed source. Existing references can survive relocation. An exchange leaves another binding, and eventual removal still needs exclusion of new children. [Recovery](alternatives.md#staging-and-recovery) would be a different product contract. |
+| Continuous exclusive control over creation and existing references | This would change the assumption materially. [Coordination and leases](alternatives.md#a--strict-exclusion) do not establish it for ordinary personal trees. A disposable VM's isolation cannot be assumed on a workstation. |
+| Library traversal or retaining parents | Callbacks cannot veto kernel-internal effects. SDK 27.2 `removefile.h` offers traversal and keep-parent options. Neither supplies an exact, empty-only removal of the root. |
+
+The reviewed [syscall inventory](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/kern/syscalls.master),
+SDK 27.2 public flags and these contracts yielded no supported constraint
+on every implicit effect. No E2 repeat. Reopen only with such a constraint
+or a separate decision on the actual harm, including unseen open or linked
+children. Require D08b before D08c and refer missing directory scope to
+D08d. Do not translate a tree into file requests.
 
 ## Filesystem and ownership
 
@@ -165,9 +196,9 @@ File-only operations also need a separate side-effect review. In the
 published [VFS removal wrappers](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/kpi_vfs.c#L4328-L4392),
 with AppleDouble support and without native extended attributes, successful
 removal can invoke [companion-file removal](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/kpi_vfs.c#L5207-L5305)
-for a regular `._<name>` sibling. This distinct conditional source path
-was **not** observed in E2 and makes no claim about activation on APFS.
-Omitting directory calls only eliminates that particular child-removal path.
+for a regular `._<name>` sibling. E2 observed child loss consistent with
+the directory helper. It supplied no evidence of this distinct sibling effect
+on APFS. Omitting directory calls eliminates only the child-removal path.
 
 For a manual file, investigate one narrower restriction. The macOS 27.2
 SDK `sys/attr.h` describes `VOL_CAP_INT_EXTENDED_ATTR` as native extended
@@ -181,6 +212,32 @@ for the supported build and independent sibling controls. This source
 relationship alone cannot certify the running kernel, a mount transition
 or the separate directory helper. The [focused trial](implementation-plan.md#focused-evidence)
 must resolve applicability or block the file proposal.
+
+### Deployment correspondence
+
+**7b.0a, D06c unresolved.** The proposed physical reference is arm64 macOS
+26.7.3 (25G342), Darwin 25.6.0, XNU 12377.161.15.701.48, SDK 27.2.
+These are host version receipts from `sw_vers`, `uname` and `xcrun`.
+There is no guest build or qualified target volume. On 2026-12-13
+`git ls-remote --tags` on [Apple's XNU repository](https://github.com/apple-oss-distributions/xnu/tags)
+returned six 12377 releases ending in 1.9, 41.6, 61.12, 81.4, 101.15
+and 121.6. None matched the reference kernel. Keep the original pin
+above and compare [12377.121.6](https://github.com/apple-oss-distributions/xnu/commit/ac9718fb1af618d5ce8678d0dc6e8a58f252216f)
+as separate source evidence.
+
+| Evidence | What it establishes and where the inference stops |
+|---|---|
+| Documented volume interface | [Validity and capability](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/man/man2/getattrlist.2#L1425-L1437) must both be set for [native extended attributes](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/man/man2/getattrlist.2#L1729-L1732). The [SDK-compatible bit](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/sys/attr.h#L391-L399) is `0x4000` in the interfaces word. This describes a feature. The [unlink contract](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/man/man2/unlink.2#L81-L135) makes no companion exclusion promise for that bit. |
+| Mount initialization | [Both bits](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_syscalls.c#L1908-L1914) can set the internal flag. [Filesystem registration](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_syscalls.c#L1935-L1937) can set it independently, also in [the original pin](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/vfs/vfs_syscalls.c#L1886-L1888). Missing bits cannot prove activation of the helper. The [reported capabilities](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_attrlist.c#L1596-L1629) do not attest to the private mount flag throughout an operation. |
+| Guarded file dispatch | The newer [flag mask](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_syscalls.c#L6757-L6793) accepts all four guards. [Unique lookup](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/vfs_syscalls.c#L6458-L6464) and the [regular and compound removal paths](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/kpi_vfs.c#L5984-L5991) are distinct from sibling protection. |
+| Conditional sibling effect | With AppleDouble compiled in, [both success paths](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/kpi_vfs.c#L4418-L4471) test the [parent mount](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/kpi_vfs.c#L146-L147). Native handling suppresses this particular helper in this revision. Otherwise it can [look up a regular prefixed sibling](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/kpi_vfs.c#L5294-L5326) and [remove it with zero flags](https://github.com/apple-oss-distributions/xnu/blob/ac9718fb1af618d5ce8678d0dc6e8a58f252216f/bsd/vfs/kpi_vfs.c#L5368-L5378). The forced path needs no proof of AppleDouble contents. The outer result does not report the sibling outcome. |
+
+This explains a conditional source path. Neither the reviewed public
+interfaces nor these sources establish its exclusion across the shipping
+kernel and APFS implementation. Stop file qualification here. The
+[paired controls and deployment record](manual-feasibility.md#file-controls)
+remain outstanding. Even perfect sentinel survival on one guest would
+leave the build and physical deployment questions open.
 
 ### Strict preservation
 
@@ -207,12 +264,83 @@ byte, count or available-descriptor limit breach before the first effect.
 Bound a fresh listing by the expected count plus one and never enqueue
 arrivals. A late resource failure stops with partial accounting.
 
-A full remainder comparison per step can cost O(N²) entry visits,
-plus O(NH) ancestry checks, even if ordinary traversal is linear. Repeated
-sorting and byte comparisons add cost. There are U + 1 selection inventory
-rounds under [C](admission.md#timing-and-residual-risk) for a complete
-nonempty run. At the retained 7a.1 scale a single inventory took about
-0.69 s. No executor throughput or safe numeric deployment caps have been
-measured. Require measured caps and worst-case rejection tests before
-implementation. Faster incremental checks would need a demonstrated
-equivalence argument.
+### Scaling the operation
+
+**7b.0a measurements.** A temporary Rust 1.100.1 release driver used the
+unchanged scanner on arm64 macOS 26.7.3. These are portable in-memory
+workloads. Seven fixed repetitions per shape, one worker, no warm-up
+discarded. Time from `Engine::scan` through classification, assessor
+construction and assessment of every node. Fixtures, engine, registry and
+locations were prepared outside the timer. Every result was complete
+and every assessment unclassified. Bytes are
+[`ScanResult::memory_usage().total()`](../../../src/storage/result.rs#L555-L569),
+excluding the fixture, assessor, process inventory and any executor.
+
+| Synthetic entries below one fixed home | Median µs | Range µs | Retained scan bytes |
+|---|---:|---:|---:|
+| 1 file | 63 | 59–291 | 663 |
+| 3 files | 64 | 59–76 | 849 |
+| 100 files | 92 | 82–126 | 9,870 |
+| 1,000 files | 348 | 342–523 | 93,570 |
+| 3 files plus 1,000 unselected siblings | 365 | 351–409 | 93,849 |
+| One empty directory | 73 | 63–98 | 659 |
+| One directory with 99 files | 103 | 94–113 | 9,866 |
+| 99 nested directories ending in one file | 2,118 | 1,971–2,554 | 18,690 |
+| One directory with 999 files | 442 | 429–476 | 93,566 |
+
+Recreate with `MemFs` under synthetic `/h`, one `d` per directory level,
+zero-based `f0000` names with 1 GiB logical and allocated metadata,
+`u0000` peers with one byte and 4 KiB allocated. Use home defaults
+without configuration or probes, unknown tool versions and a single home
+root. Time the full scan including the home. The 100-entry chain took
+about 21 times the wide tree's median under this provider. Path handling
+and scheduling contribute. These timings predict neither Darwin I/O nor
+manual admission. No physical space was inferred from synthetic sizes.
+
+**Inventory schedules.** Count one bracketed pass over all indexed
+operands as one inventory. Both PID lists belong to that pass. For a
+completed nonempty operation, U counts selected units and N counts
+explicit calls including directory roots.
+
+| Contract | Inventory count | Reason |
+|---|---:|---|
+| [Current read-only Review](../../qualification.md#process-coverage) | 1 per inspection | Shared across units, with independent filesystem and registry work. No confirmation or effects. |
+| [Historical Cargo C](admission.md#timing-and-residual-risk) | U + 1 | Review, post-confirmation for the first unit, then each later unit. Other checks still run per effect. |
+| [Manual proposal](authorization.md#execution-discipline), including modeled batch or tree | N + 1 | Review, post-confirmation covering the first effect, then each further effect. One file takes two. |
+| N separate single-file operations | 2N | Fresh review and confirmation for every file. |
+
+**Model only.** Use the [historical stable debug Cargo inventory](../../performance.md#task-7a1-native-inventory)
+of 691.55 ms as a sensitivity input. It had partial coverage. Multiply
+by N + 1 without assuming a usable pass or a constant real-world rate.
+The time column excludes all other work. Visits count one complete
+pre-effect remaining-set comparison each time, N(N + 1)/2, before
+postchecks, unselected context, review and any extra preflight.
+
+| N | Manual inventories | Inventory seconds | Remaining-entry visits |
+|---:|---:|---:|---:|
+| 1 | 2 | 1.38 | 1 |
+| 3 | 4 | 2.77 | 6 |
+| 5 (two files and three directories) | 6 | 4.15 | 15 |
+| 100 | 101 | 69.85 | 5,050 |
+| 1,000 | 1,001 | 692.24 | 500,500 |
+
+A full post-effect comparison adds N(N − 1)/2 remaining visits.
+Rechecking S unchanged siblings per step adds NS per comparison round.
+Three selections with 1,000 siblings already add 3,000 pre-effect visits.
+Deep trees can add O(NH) ancestry checks. Repeated byte comparisons,
+sorting, mount sampling, registry reads and classification add independent
+costs. Large logical size alone does not multiply metadata visits.
+
+Keep one serial operation and reserve a measured ceiling on entries,
+context bytes, depth, time, memory and descriptors. At each ceiling L test
+L and L + 1 including a wide parent. Refuse the latter before any effect,
+and account for late exhaustion as partial or uncertain. No numeric cap
+has been qualified. The [historical RSS, returned descriptor counts and
+cancelled pass](../../performance.md#task-7a1-native-inventory) do not
+measure a manual peak or bound an in-flight system call.
+
+| Bounded alternative | Evidence required before reducing work |
+|---|---|
+| One index across the selection within each pass | Compare selected objects, aliases, relevant parents, inspection references and retained vetoes to independent per-entry results under churn and diagnostic limits. No reuse between passes. |
+| Share parent enumeration and registry reconstruction within one observation | Prove identical restrictions, provenance, partial failures, attachment and mount coverage against full replay, including changes between sibling checks. Rebind after self-changes. |
+| Incremental remainder or less frequent inventories | Require independent continuous coverage or demonstrated equivalence through missed changes, dropped events, alias exchange and brief use. Absent that evidence retain complete checks and limit scope. A time budget alone supplies no freshness guarantee. |

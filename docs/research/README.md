@@ -1,6 +1,9 @@
 # Storage research
 
-[Task 7b.0 — Native deletion for V1](execution-safety/README.md) proposes manual file and directory cleanup, assesses intelligent Cargo cleanup and lists pending maintainer decisions. Sweep remains read-only.
+[Task 7b.0a — Native deletion feasibility and practical reach](execution-safety/README.md)
+evaluates the 7b.0 proposal against native contracts, manual workloads
+and observation costs. Native trials and all production decisions remain
+pending. Sweep remains read-only.
 
 ## Task 4
 

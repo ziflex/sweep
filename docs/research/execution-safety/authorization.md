@@ -2,6 +2,16 @@
 
 [Admission](admission.md) · [Race windows](race-inventory.md) · [Outcomes](outcomes.md)
 
+## Research and production authority
+
+Maintainers can authorize a bounded investigation while every production
+risk remains pending. Provisioning, read-only native study and destructive
+fixture controls each need their own scope and [isolation evidence](manual-feasibility.md#isolation-record).
+A simulated confirmation cannot create a grant. The following lifecycle
+applies only to a separately approved product. Neither successful research
+nor a user's confirmation substitutes for design, implementation, D13
+guard or release decisions.
+
 ## Scope and lifetime
 
 This describes a future local interactive operation. There is no new
@@ -46,11 +56,12 @@ expected remainder, current policy dependencies and applicable rights,
 mounts, links, capabilities and activity before each call. Check a file
 without retaining a self-conflicting open file descriptor. For directories
 require verified empty remainder immediately before their own call.
-The single-file operation has one post-confirmation process pass before
-its final checks. Release inspection handles or account for each one.
-Repeat any required comparison disturbed by opening or closing handles. For initial tree trials repeat before each further
-effect, releasing or accounting for inspection references. Measure cost
-before proposing any less frequent schedule.
+For N explicit manual effects the [modeled schedule](native-contracts.md#scaling-the-operation)
+is one review inventory and one before each effect, N + 1 in a complete
+run. Post-consumption revalidation supplies the first of those N passes.
+One file therefore needs two in total. Release inspection handles or
+account for each one and repeat disturbed comparisons. No later unit or
+batch is enabled by this model.
 
 Serialize cancellation and dispatch at the owner. Check the live attempt,
 reserve the exact outstanding slot and check cancellation at the dispatch
