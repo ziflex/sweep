@@ -2,7 +2,7 @@
 
 [Decision record](decisions.md) · [Evidence](experiments.md) · [API limits](native-contracts.md)
 
-**Prefer C for a conditional design and F for current use.** The
+**7a.D.1 Cargo comparison.** Prefer C for a conditional Cargo design and F for current use. The [manual V1 proposal](README.md) evaluates a separately selected entry. F alone cannot satisfy V1. The
 [fixture comparison](applicability.md#applying-the-alternatives) leaves
 no demonstrated executable unit. Direct removal avoids a second namespace
 and persistent recovery obligations. Neither convenience nor deferral

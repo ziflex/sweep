@@ -1,6 +1,9 @@
 # Storage research
 
-[Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the pending maintainer decisions. Sweep remains read-only.
+[Task 7b.0a — Native deletion feasibility and practical reach](execution-safety/README.md)
+evaluates the 7b.0 proposal against native contracts, manual workloads
+and observation costs. Native trials and all production decisions remain
+pending. Sweep remains read-only.
 
 ## Task 4
 

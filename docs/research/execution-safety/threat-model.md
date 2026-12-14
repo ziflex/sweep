@@ -2,6 +2,12 @@
 
 [Recommendation](README.md) · [Admission](admission.md) · [Race inventory](race-inventory.md)
 
+This is the 7a.D.1 Cargo comparator. For V1 use the [manual scope](admission.md#manual-review)
+and [effect-by-effect comparison](race-inventory.md#effects-and-limits).
+The same ordinary actors apply to a private file or working directory.
+An owner's decision about reviewed contents replaces the Cargo purpose
+test only in manual mode.
+
 This proposal concerns an explicitly selected whole `rust.target` unit on a
 developer's Mac. [Policy](../../policy.md#resolution) states consequences,
 [planning](../../planning.md#profile-and-scope) determines eligibility for
