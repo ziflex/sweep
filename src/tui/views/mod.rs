@@ -118,7 +118,11 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             app.sweep.page,
             super::sweep::Page::Running | super::sweep::Page::Preparing
         ) {
-            "x cancel Sweep · "
+            if app.sweep.cancelling {
+                "Cancellation requested · "
+            } else {
+                "x cancel Sweep · "
+            }
         } else if app.view == View::Review {
             "READ-ONLY REVIEW · "
         } else {
@@ -130,7 +134,13 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
         let exit = match app.sweep.page {
             super::sweep::Page::Closed | super::sweep::Page::Report => "q quits",
             super::sweep::Page::Confirm | super::sweep::Page::Blocked => "Esc returns",
-            super::sweep::Page::Running | super::sweep::Page::Preparing => "",
+            super::sweep::Page::Running | super::sweep::Page::Preparing => {
+                if app.sweep.cancelling {
+                    "Ctrl+C quits"
+                } else {
+                    "Ctrl+C cancels"
+                }
+            }
         };
         let msg = format!(
             "{prefix}Terminal too small ({}×{}); need at least {MIN_WIDTH}×{MIN_HEIGHT}.",

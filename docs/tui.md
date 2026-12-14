@@ -189,6 +189,7 @@ result.
 | `I` | open the details panel if needed and focus it, so the movement keys scroll it (a modal is always focused) |
 | in details: ↑/k ↓/j · PgUp PgDn ^U ^D · Home/g End/G · Esc | scroll a line · a page · to the top / end · return focus to the list (panel) or close (modal) |
 | `W` outside Review | prepare a manual Sweep of ordinary marks (draft) |
+| `x` or Ctrl+C during manual Sweep preparation or execution | request cancellation. Press Ctrl+C while cancelling to quit |
 | `V` outside Review | reopen the latest Sweep report in this session |
 | `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
 | `r` / `R` | rescan the same locations / rescan only the highlighted directory (asks first when something is selected) |
@@ -231,9 +232,14 @@ protection stops preparation with a reason. There is no override. Read the
 4. **Follow progress.** The worker validates the full request again and
    checks each operation before removal. The current path and counts are
    sampled. Short operations may finish between frames. During preparation,
-   validation or deletion, `x`, Esc, `q` or Ctrl+C requests cancellation.
-   A native call in progress can finish. Further presses cannot start a
-   second operation or force the current one to disappear.
+   validation or deletion, `x`, Esc, `q`, `n` or Ctrl+C requests cancellation.
+   While **Cancellation requested** is visible, press Ctrl+C to quit
+   with status 130. This works whichever key requested cancellation.
+   Repeating the other stop keys leaves the session open. During preparation,
+   wait for **Sweep cancelled** before starting another preview with `W`.
+   Preparation alone produces no execution report. A dispatched native call
+   can still finish. On early exit the terminal is restored before the
+   [bounded wait for the report](#terminal-safety-and-signals).
 5. **Read the outcome.** The report lists entries in operation order and
    distinguishes confirmed removals, failed calls, uncertain effects and
    unattempted entries. A failed call may also have an uncertain effect.
@@ -512,14 +518,18 @@ size filter. None of them is "reclaimable" space (see
   message.
 * Entering the explorer never queries the terminal (no cursor-position
   request), so terminals that do not answer queries work.
-* In raw mode Ctrl+C is a key (handled by the phase table above). Signals
+* In raw mode Ctrl+C is a key. During manual preparation and execution,
+  only press events count for Ctrl+C. Explicit repeat and release events
+  are ignored. A terminal sending repeated raw Ctrl+C bytes cannot tell
+  Sweep whether the key was held or pressed twice. Signals
   from other processes (SIGINT, SIGTERM, SIGHUP) go through the existing
   `ctrlc` handler, which runs on its own thread (not in signal context): the
   first ends the session with status 130. A second requests emergency
-  restoration and forces exit. For a signal, terminal error or unwind
-  before the report frame, the session requests a stop, restores the
-  terminal and waits at most 5 seconds (`tui::sweep::SHUTDOWN_WAIT`) for a
-  final summary. If none arrives, the summary says the outcome is unknown
+  restoration and forces exit. For a keyboard quit, signal, terminal error
+  or unwind after dispatch but before the report frame, the session requests
+  a stop, restores the terminal and waits at most 5 seconds
+  (`tui::sweep::SHUTDOWN_WAIT`) for a final summary. If none arrives,
+  the summary says the outcome is unknown
   and deletion may have occurred; the worker is not joined. Any signal
   during that wait forces the exit at once.
   With standard error redirected

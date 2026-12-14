@@ -1414,6 +1414,34 @@ fn cancelling_a_followup_scan_cannot_change_the_original_immutable_result() {
 }
 
 #[test]
+fn repeated_cancellation_during_a_blocked_refresh_preserves_the_reviewed_scan() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/sub/keep", 12, 4096).file("/r/gone", 10, 4096);
+    let engine = Arc::new(Engine::new(fs.clone(), 1));
+    let options = opts(&["/r"]);
+    let reviewed = engine.scan(&options, &CancelToken::new(), None).unwrap();
+    let original = reviewed.totals();
+    fs.remove("/r/gone");
+    let mut gate = fs.gate("/r/sub");
+    let refresh = engine.spawn_scan(options.clone());
+    gate.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    refresh.cancel();
+    refresh.cancel();
+    let partial = refresh.join().unwrap();
+    assert!(partial.info().interrupted);
+    assert_ne!(partial.identity(), reviewed.identity());
+    assert_eq!(
+        partial.node(find(&partial, "/r/sub")).state(),
+        State::NotScanned
+    );
+    gate.release();
+    let fresh = engine.scan(&options, &CancelToken::new(), None).unwrap();
+    assert_eq!(fresh.totals().logical, 12);
+    assert_eq!(reviewed.totals(), original);
+    assert_eq!(stats(&reviewed, "/r/gone").logical, 10);
+}
+
+#[test]
 fn cancelled_refresh_then_retry_measures_survivors_and_keeps_old_evidence() {
     let fs = Arc::new(MemFs::new());
     fs.file("/r/unlinked", 4096, 4096)

@@ -182,7 +182,10 @@ be read. An unreadable directory is never presented as empty.
 * Ctrl+C stops a scan with exit status 130. Scan reports can show the partial
   result. The planning command publishes a plan only after it finishes.
   For noninteractive reports a second Ctrl+C terminates immediately.
-  In manual Sweep, Ctrl+C requests cancellation and preserves the outcome.
+  During manual Sweep preparation or execution, Ctrl+C requests cancellation.
+  Press Ctrl+C while cancellation is pending to quit. After restoring the
+  terminal, Sweep waits up to five seconds for a dispatched operation's
+  report and warns if the outcome is unknown.
 * Diagnostics and progress go to stderr; `--json` output on stdout is always a
   single clean document ([schema](docs/json-output.md)).
 

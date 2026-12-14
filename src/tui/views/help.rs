@@ -53,6 +53,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "Sweep selected entries · review before permanent deletion (outside Review)",
     ),
     ("V", "last Sweep report (outside Review)"),
+    (
+        "x / Ctrl+C",
+        "cancel active Sweep · Ctrl+C while cancelling quits",
+    ),
     ("U", "clear the selection (asks first)"),
     (
         "i",

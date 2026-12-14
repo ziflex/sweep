@@ -15,4 +15,4 @@
 
 
  A running call can still finish.
- x / Esc / Ctrl+C / q · cancel
+ x / Esc / q / n / Ctrl+C · cancel

@@ -19,6 +19,7 @@
           │ Space              select / unselect (any list); - removes in the selection view                 │
           │ W                  Sweep selected entries · review before permanent deletion (outside Review)    │
           │ V                  last Sweep report (outside Review)                                            │
+          │ x / Ctrl+C         cancel active Sweep · Ctrl+C while cancelling quits                           │
           │ U                  clear the selection (asks first)                                              │
           │ i                  details of the highlighted entry (panel on wide terminals)                    │
           │ I                  focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list  │
@@ -35,6 +36,5 @@
           │ o / [ ]            review: original observation location / switch observations in focused details│
           │ f / c              review: minimum measured size / clear path, size and diagnostic filters; /    │
           │filters paths                                                                                     │
-          │ q                  quit (closes a dialog first)                                                  │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close

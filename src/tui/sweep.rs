@@ -439,7 +439,14 @@ impl App {
                 }
             }
             Page::Preparing | Page::Running => {
-                if (cancel || k.code == Char('x')) && !self.sweep.cancelling {
+                // In raw mode Ctrl+C is keyboard input. Exit through the
+                // session so restoration still precedes the bounded wait.
+                if ctrl_c && k.kind != KeyEventKind::Press {
+                    return true;
+                }
+                if ctrl_c && self.sweep.cancelling {
+                    self.quit(super::EXIT_INTERRUPTED);
+                } else if (cancel || k.code == Char('x')) && !self.sweep.cancelling {
                     self.sweep.cancelling = true;
                     self.sweep.action = Some(Action::Cancel);
                 }

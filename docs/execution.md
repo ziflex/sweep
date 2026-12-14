@@ -1,4 +1,4 @@
-# Manual removal · Tasks 7b.R1–R3
+# Manual removal · Tasks 7b.R1–R3a
 
 **Draft, pending maintainer approval.** The integrated version is read-only.
 [7b.R1](https://github.com/ziflex/sweep/pull/15) provides the private native
@@ -145,6 +145,13 @@ Cancellation is cooperative between checks, listing reads and dispatches.
 A running syscall can finish. The driver records its return and reconciles
 that attempt before it stops issuing work.
 
+During preparation or execution, `x`, Esc, `n`, `q` or the first Ctrl+C
+requests a stop. A Ctrl+C press while cancellation is pending ends the
+session with status 130. Other stop keys cannot escalate. This uses the
+ordinary session exit path. Keyboard input leaves the operating-system
+signal handler's escalation state untouched. An outstanding preparation
+blocks another preview until it replies and has no execution receipt.
+
 The report retains the request and original order, one native result or
 errno per attempted operation, the subsequent observation (absent, still
 matching, changed or unknown), uncertainty and the first stop with its
@@ -173,12 +180,12 @@ scan is retained for the last report. A deleted explicit root appears as
 missing in a fresh, incomplete result, even when all requested roots have
 gone. Surviving independent roots remain usable. Failed or cancelled refresh
 leaves the report available and measurements unavailable. On early exit
-the runtime requests cancellation. After terminal restoration the session waits at
-most 5 seconds for an outstanding result before printing its summary.
+the runtime requests cancellation. After terminal restoration the session waits
+at most 5 seconds for an outstanding result before printing its summary.
 Cancellation stops further steps but cannot recall a native call already
 in progress. Without a report in time, the summary states that the
 outcome is unknown and that deletion may have occurred, and the process
-exits without joining the worker. A further signal during that wait
+exits without joining the worker. Any termination signal during that wait
 forces the exit at once, after bounded terminal restoration, with the
 same summary (or the real one if it has arrived).
 
@@ -226,7 +233,9 @@ preview, overlapping marks, an ordinary file, hidden content, a symlink,
 a hard link and refresh. It checks the remaining names, identities,
 contents and link count on disk independently of scanner output. Run
 `cargo test --locked --lib tui::sweep::` for deterministic controls
-including a pseudoterminal child with a gated simulated call.
+including pseudoterminal children with a gated simulated call. The keyboard
+cases send two raw Ctrl+C bytes through the master, with the cancellation
+frame between them. Separate cases exercise the signal handler.
 
 ### Production release on a pseudoterminal
 

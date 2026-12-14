@@ -84,9 +84,9 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
             rows.push(line("A running call can still finish.", t.warn()));
             rows.push(line(
                 if s.cancelling {
-                    "Cancellation requested · waiting"
+                    "Cancellation requested · Ctrl+C quits"
                 } else {
-                    "x / Esc / Ctrl+C / q · cancel"
+                    "x / Esc / q / n / Ctrl+C · cancel"
                 },
                 t.bold(),
             ));

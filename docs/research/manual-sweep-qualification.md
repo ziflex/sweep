@@ -2,7 +2,8 @@
 
 This review covers [R1](https://github.com/ziflex/sweep/pull/15) at
 `c6b1572aa7ae`, [R2](https://github.com/ziflex/sweep/pull/16) at
-`cc1526ff3381` and the R3 implementation `3e21deedecd6`. R2 includes the
+`cc1526ff3381`, the R3 implementation `3e21deedecd6` and the R3a
+lifecycle corrections on top of `64be066ce7cb`. R2 includes the
 input and shutdown corrections after `a72f1c8`. The
 [manual execution contract](../execution.md) governs this review.
 
@@ -46,6 +47,42 @@ system location was selected for a destructive trial.
   focused. Tab and BackTab now require a current timestamp to arm. Early
   keys can still move away from Delete.
 
+## R3a interactive lifecycle
+
+**F1 — reproduced and fixed.** With the simulated first removal held,
+`ctrl_c_escalates_only_on_press_while_cancelling` reproduced the missing
+exit on the R3 handler. Two Ctrl+C presses left the exit status unset.
+The first press now cancels and the next press during cancellation exits
+with status 130. The same test covers preparation, an initial `x`, explicit
+repeat and release events, small screens and shutdown while the worker
+remains held. Exiting during preparation produces no execution summary.
+
+The two `keyboard_ctrl_c_restores_then_reports*` cases use a real PTY
+and a simulated removal. The parent waits for entry into the call, sends
+byte `0x03`, waits for **Ctrl+C quits**, then sends `0x03` again. No
+signal initiates either stop. Both children restored terminal modes,
+cursor, bracketed paste and alternate screen before reporting once and
+exiting 130. Releasing the gate on the restoration claim yielded one
+confirmed removal through the ordinary five-second wait. Keeping it
+closed through a test-only zero deadline yielded **Outcome unknown** and
+the warning that deletion may have occurred. Separate signal escalation
+and forced-exit tests still pass. Terminals that encode key auto-repeat
+as ordinary press bytes cannot communicate the distinction.
+
+**F2 — not reproduced.** `rapid_prepare_cancel_keeps_one_outstanding_job`
+passed on the original handler and worker. The test holds the first
+preflight after `W`, then delivers Esc, `W`, Esc, `W`. The same job's
+completion channel remains installed throughout cancellation. No preview,
+worker-unavailable error or deletion appears. Releasing the gate returns
+to browsing with the same marks and revision. A fresh `W` reaches
+confirmation on the same worker and Esc dismisses it. The serial worker
+and mailbox are unchanged.
+
+Run `cargo test --locked --lib tui::sweep::tests:: -- --skip pty::release::`
+on macOS to repeat the 29 focused cases. The [production release
+checks](../execution.md#production-release-on-a-pseudoterminal) separately
+exercise real filesystem effects inside the disposable sandbox.
+
 ## Remaining limitations
 
 The [documented races](../execution.md#residual-risks-requiring-approval)
@@ -73,7 +110,17 @@ Maintainer acceptance of permanent removal and the documented residual
 risks remains open. Verify the final PR checks before merging. The
 cancelled macOS jobs on R2 do not provide passing evidence.
 
-Local checks on Apple silicon passed formatting, strict all-target Clippy,
+R3a local checks on Apple silicon passed formatting, strict all-target
+Clippy, 702 ordinary tests, seven benchmark smoke targets, Darwin long
+qualification, all 23 explorer PTY cases, the release build and all five
+confined functional release cases. The ASan selection passed 639 tests.
+Cargo Deny passed with the existing duplicate `syn` warning. The two
+new gated library tests are native. Five Miri selector controls passed.
+Discovery matched 392 IDs with the same 317 selected for Miri. See the
+[draft PR](https://github.com/ziflex/sweep/pull/17) for final revision
+and CI evidence. The R3 performance campaign was not repeated.
+
+The earlier R3 checks on Apple silicon passed formatting, strict all-target Clippy,
 697 ordinary tests across top-level suites, all seven benchmark smoke
 targets, release build, the ignored Darwin test and all 23 existing PTY
 cases including bare launch. The six additional release tests include

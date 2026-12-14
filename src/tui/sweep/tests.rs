@@ -335,28 +335,82 @@ fn review_is_separate_and_protections_cannot_be_confirmed() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+fn gated_preflight(preparing: bool) -> Case {
+    let mut c = case(Behavior::Remove, false);
+    let (tx, entered) = bounded(1);
+    let (release, rx) = bounded(1);
+    c.entered = entered;
+    c.release = release;
+    let fs = c.fs.clone();
+    let calls = c.calls.clone();
+    let opens = AtomicUsize::new(0);
+    c.t.rt.fixture_sweep(Arc::new(move || {
+        if opens.fetch_add(1, Ordering::SeqCst) == usize::from(!preparing) {
+            tx.send(()).unwrap();
+            rx.recv_timeout(WAIT).unwrap();
+        }
+        Ok(Box::new(Fake {
+            fs: fs.clone(),
+            calls: calls.clone(),
+            behavior: Behavior::Remove,
+            gate: None,
+        }))
+    }));
+    c
+}
+
+#[test]
+fn rapid_prepare_cancel_keeps_one_outstanding_job() {
+    let Case {
+        mut t,
+        entered,
+        release,
+        calls,
+        ..
+    } = gated_preflight(true);
+    let marks = t.app().selection.set.clone();
+    let revision = t.app().sweep.revision;
+    t.chars("W");
+    entered.recv_timeout(WAIT).unwrap();
+    let worker = t.rt.manual.exited.clone();
+    let job = t.rt.manual.done.clone();
+    for key in [
+        KeyCode::Esc,
+        KeyCode::Char('W'),
+        KeyCode::Esc,
+        KeyCode::Char('W'),
+    ] {
+        t.key(key);
+        assert_eq!(t.app().sweep.page, Page::Preparing);
+        assert!(t.app().sweep.cancelling);
+        assert!(t.rt.manual.done.same_channel(&job));
+        assert!(t.app().sweep.preview.is_none());
+        assert!(t.app().exit.is_none());
+    }
+    assert!(t.render().contains("Cancellation requested"));
+    release.send(()).unwrap();
+    assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Closed));
+    assert!(t.render().contains("Sweep cancelled"));
+    assert_eq!(t.app().selection.set, marks);
+    assert_eq!(t.app().sweep.revision, revision);
+    assert!(t.app().sweep.record.is_none());
+    prompt(&mut t);
+    assert!(t.rt.manual.exited.same_channel(&worker));
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().sweep.page, Page::Closed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn stop_before_or_after_confirmation_during_preflight() {
     for preparing in [true, false] {
         let Case {
-            mut t, calls, fs, ..
-        } = case(Behavior::Remove, false);
-        let (tx, entered) = bounded(1);
-        let (release, rx) = bounded(1);
-        let counter = calls.clone();
-        let opens = AtomicUsize::new(0);
-        t.rt.fixture_sweep(Arc::new(move || {
-            if (opens.fetch_add(1, Ordering::SeqCst) == 0) == preparing {
-                tx.send(()).unwrap();
-                rx.recv_timeout(WAIT).unwrap();
-            }
-            Ok(Box::new(Fake {
-                fs: fs.clone(),
-                calls: counter.clone(),
-                behavior: Behavior::Remove,
-                gate: None,
-            }))
-        }));
+            mut t,
+            entered,
+            release,
+            calls,
+            ..
+        } = gated_preflight(preparing);
         if preparing {
             t.chars("W");
         } else {
@@ -504,6 +558,79 @@ fn gated_call_retains_result_and_blocks_conflicts() {
     capture("partial", &result);
     t.chars("q");
     assert_eq!(t.app().exit, Some(0));
+}
+
+#[test]
+fn ctrl_c_escalates_only_on_press_while_cancelling() {
+    for preparing in [false, true] {
+        for cancel_with_x in [false, true] {
+            let Case {
+                mut t,
+                entered,
+                release,
+                calls,
+                ..
+            } = if preparing {
+                gated_preflight(true)
+            } else {
+                case(Behavior::Remove, true)
+            };
+            let slot = TuiSlot::with_sweep_wait(Duration::ZERO);
+            t.rt.manual.slot = Some(slot.clone());
+            if preparing {
+                t.chars("W");
+            } else {
+                prompt(&mut t);
+                accept(&mut t);
+            }
+            entered.recv_timeout(WAIT).unwrap();
+            let exited = t.rt.manual.exited.clone();
+            let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            t.resize(39, 9);
+            assert!(t.render().contains("Ctrl+C cancels"));
+            t.resize(40, 10);
+            let repeat = KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..ctrl_c
+            };
+            if cancel_with_x {
+                t.send(Msg::Key(repeat));
+                assert!(!t.app().sweep.cancelling);
+                t.chars("x");
+            } else {
+                t.send(Msg::Key(ctrl_c));
+            }
+            assert!(t.app().sweep.cancelling);
+            assert!(t.render().contains("Cancellation requested · Ctrl+C quits"));
+            t.resize(39, 9);
+            assert!(t.render().contains("Ctrl+C quits"));
+            t.chars("xxqn");
+            t.key(KeyCode::Esc);
+            t.send(Msg::Key(repeat));
+            t.send(Msg::Key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..ctrl_c
+            }));
+            assert!(t.app().exit.is_none());
+            t.send(Msg::Key(ctrl_c));
+            assert_eq!(t.app().exit, Some(crate::tui::EXIT_INTERRUPTED));
+            drop(t);
+            assert_eq!(
+                exited.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Empty)
+            );
+            if !preparing {
+                assert_unknown(&slot.finish_sweep().unwrap());
+            }
+            assert!(slot.finish_sweep().is_none());
+            release.send(()).unwrap();
+            assert_eq!(
+                exited.recv_timeout(WAIT),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(!preparing));
+        }
+    }
 }
 
 #[test]

@@ -607,7 +607,10 @@ reverse order: runtime (cancels), input (joined; 200 ms poll), guard
 4. mark the runtime closed: `handle` and `apply_effects` ignore anything
    that still arrives.
 
-Shutdown also cancels manual work and closes its mailbox. A second
+In raw mode the first Ctrl+C during manual preparation or execution
+requests cancellation. A Ctrl+C press while cancellation is pending
+requests ordinary interrupted exit, independently of the signal handler.
+Shutdown cancels manual work and closes its mailbox. A second
 receiver in `TuiSlot` retains an outstanding execution report until
 the UI draws the report at usable dimensions. On early exit or unwinding,
 the terminal guard restores first. The session then requests
