@@ -1046,3 +1046,38 @@ In a separate all-target run with native inventory, six quiet units took
 (1,492 ms inventory), and a cancelled request returned after 26 ms.
 These individual observations had different process populations and
 incomplete coverage. See the [fixture scope](research/multi-root-qualification.md).
+
+## Manual removal
+
+Task 7b.R1, Apple silicon, macOS 26.7.3, local APFS, Rust 1.100.1.
+The [private executor](execution.md) ran inside the same confined child as
+the native regressions. Reproduce with
+`cargo test --locked --release --lib execute::fixtures::measure_native -- --exact --ignored --nocapture`.
+Each trial builds a fresh disposable tree with one-byte files and a
+separate control. The harness checks the control and expected residue
+independently. No developer data is a target.
+
+Three trials per shape, medians in milliseconds. The timer starts after
+the scan and request preparation. Validation includes fixture home
+binding. Effects include per-entry rebinding, native dispatch and
+postchecks. Throughput uses total elapsed time. Phase medians need not
+sum to the elapsed median.
+
+| Shape | Removed | Validation | Effects | Elapsed (range) | Entries/s | Peak RSS, bytes | Sampled FDs, baseline/peak |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Wide, 10,000 files in one directory | 10,002 | 158.62 | 629.55 | 784.20 (760.07–795.59) | 12,754 | 10,452,992 | 4/7 |
+| Nested, 100 directories of 100 files below four levels | 10,105 | 169.67 | 652.34 | 823.34 (798.18–857.69) | 12,273 | 11,239,424 | 4/7 |
+| Deep, 100 levels and 100 files | 202 | 10.05 | 18.54 | 28.48 (28.46–29.16) | 7,092 | 11,567,104 | 4/6 |
+| Cancel halfway through 2,000 files | 1,000 | 31.32 | 63.56 | 94.88 (94.85–95.39) | 10,539 | 11,616,256 | 4/5 |
+
+The process high-water mark from `getrusage` includes fixture setup,
+scan and earlier trials in that child. The 1 ms descriptor sampler includes
+its own enumeration and can miss short peaks. Descriptor counts returned
+to baseline. Each removal repeats no-follow binding and postchecks.
+This stage dominates elapsed time. Deep paths add lookup work, while the
+wide case avoids repeated parent listings.
+
+Cancellation was requested synchronously at the progress callback after
+1,000 removals. Return took 1.46–1.92 µs (median 1.75 µs). All three
+trials retained the other 1,000 files. This measures a cooperative
+checkpoint only. It gives no latency bound for a blocked syscall or UI.

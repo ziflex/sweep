@@ -459,3 +459,11 @@ targets::tests::registry_shadowing_and_derived_dependencies
 targets::tests::observation_gaps_are_typed_and_local
 qualify::tests::registry_provenance_and_historical_fallback
 qualify::tests::registry_gap_keeps_drift_protection_and_mount_evidence
+
+A manual-removal Exercise scan binding, namespace normalization, postorder, single-use step dispatch and partial outcome accounting without native calls.
+execute::tests::component_and_protection_boundaries
+execute::tests::distinguish_failure_and_uncertain_success
+execute::tests::exact_namespace_and_postorder
+execute::tests::foreign_empty_stale_and_revised_selections
+execute::tests::refuse_unreviewed_descendants_and_mounts
+execute::tests::whole_request_veto_and_cooperative_stop

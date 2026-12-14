@@ -1,9 +1,10 @@
 # Architecture
 
-`sweep` measures where storage goes. This release is **strictly read-only**: it
+All public `sweep` workflows are **read-only**. The tool
 scans, accounts, classifies, reports and lets the user explore the result
 interactively. It reports potential cleanup units for review and can inspect selected Cargo
-units live. Authorization and execution remain future work.
+units live. The [private manual executor](execution.md) has no production
+authorization issuer. Only confined tests exercise native removal.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
 the Go prototype (ziflex/sweep#1, commit `2d31372`), whose design this document
@@ -26,6 +27,7 @@ src/classify/               artifact classification: rules, engine, per-scan ind
 src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code, library only)
 src/plan/                   snapshot cleanup candidates, review selection and allocation estimates
 src/qualify/                plan-bound live evidence and scoped classifier/policy replay
+src/execute/                private scan-bound manual requests, serial execution and outcomes
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
 src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader
@@ -45,7 +47,8 @@ through `tui::Harness` on ratatui's `TestBackend`).
 | Component | Responsibility | Must not |
 |---|---|---|
 | `platform` | Define how the scanner reads a filesystem: `resolve_root`, `lstat`, `open_dir(path, expected identity)` → `DirReader::read_batch` | contain OS code; expose any mutating operation |
-| `platform::darwin` | Implement it with read-only system calls | do anything but read |
+| `platform::darwin` | Implement the provider and native observers with read-only system calls | expose removal through a provider or observer |
+| `execute` and `platform::darwin::removal` | Consume an authorized manual request and apply verified serial steps | mint production grants, infer authority, follow links, modify permissions or delegate |
 | `scanner` | Build the tree concurrently under fixed bounds; honour cancellation | decide what is "junk"; print anything |
 | `storage` | Hold the tree, aggregate it, answer queries; resolve a path to an entry (`storage::locate`, the only path-to-node contract) | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
@@ -273,6 +276,21 @@ Point and child-tag lookups return `ComputeError::Mismatch` before reading
 a foreign node or visiting children. The explorer installs a classification
 only if it belongs to the result it displays; the CLI report and the summary refuse a mismatch
 (`ComputeError::Mismatch`). The identity is process-local.
+
+### Root ancestry and manual removal
+
+Root resolution already examines each ancestor for overlap. Retain the
+directory birth times with those identities. Store complete chains that
+agree with the resolved parent in a private table per materialized tree,
+nearest parent first. Gaps stay unavailable. The 88-byte arena record,
+overlap rules, aggregation and report formats are unchanged.
+
+The private executor shares the immutable scan. A test-only constructor
+issues the one-shot request. The native adapter accepts a single consumed
+step. It holds at most a parent, child and enumeration descriptor, with
+no descriptor stack. The executor runs synchronously on its caller. It
+owns the result of an in-flight call even after cancellation. The scanner's
+abandonable pool jobs cannot provide that contract. See [execution](execution.md).
 
 ### Identity-verified reads (`platform::darwin`)
 
@@ -684,6 +702,9 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 | `platform/darwin/live.rs` | `fcntl(F_GETPATH)`, `fgetattrlist`, `fsid_t` representation conversion | An owned directory fd stays open for the call. Fixed native buffers have the documented alignment and capacity. Check the returned length, bit and spelling. Darwin fsid consists of two 32-bit words. |
 | `platform/darwin/processes.rs` | `proc_listpids`, `proc_pidinfo` (records and FD list), `proc_pidfdinfo`, `MaybeUninit::assume_init` | Byte capacities bound each write. Fixed records use matching integer-only C layouts and zero-initialized storage. Accept full records or whole array elements only. No pointer outlives the call. |
 | `platform/darwin/processes.rs` (test child and observer) | `mmap`, one volatile byte read, `munmap`, `fcntl(F_SETLK/F_GETLK)` | Own 4096-byte fixture files. Check each mapping and keep it valid through the read. Unmap each once. The child locks its fixture and the observer queries the conflict using its own fd and a native flock buffer. |
+| `platform/darwin/removal.rs` | `getpwuid_r`, account record field and `CStr::from_ptr` | Check the result pointer and status before borrowing the account home from the live buffer. |
+| `platform/darwin/removal.rs` | `fcntl(F_GETPATH)`, `getattrlistat`, `fsid_t` conversion | Live directory fd and terminated component, fixed output buffers with checked lengths, two Darwin 32-bit words. |
+| `platform/darwin/removal.rs` (fixture only) | `mkfifo`, `getrusage`, `assume_init` | Fresh sandbox name and full writable record, initialized only after success. |
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
@@ -715,7 +736,7 @@ configuration or runtime dependencies.
 | Errors | `thiserror` | |
 | In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
 | Not adopted | `tracing` (the explorer reports through its own state; no log consumer), `loom` (the shared protocols are channels plus atomic flags; scan state transitions happen on the coordinator thread and explorer state on the UI thread — nothing custom to model) | |
-| Read-only guard | clippy `disallowed-methods` (every mutating `std::fs`, `rustix::fs`, `libc` call) denied for all code; fixture-creating tests/examples opt out explicitly at file level | replaces Go's `internal/guard` |
+| Read-only guard | clippy `disallowed-methods` (every mutating `std::fs`, `rustix::fs`, `libc` call) denied by default with one statement exception in the private Darwin executor and explicit fixture-only allowances | replaces Go's `internal/guard` |
 
 ## How future components consume the data
 

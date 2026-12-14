@@ -104,6 +104,7 @@ pub struct ScanBuilder {
     dev_index: HashMap<u64, u16>,
     pub(crate) issues: Vec<(NodeId, Issue)>,
     pub(crate) trees: Vec<NodeId>,
+    pub(crate) root_parents: HashMap<NodeId, Box<[super::AllocId]>>,
     /// An entry with the mount flag or in state `other_filesystem` was
     /// added: `finish` must look for filesystem boundaries (so must it when
     /// more than one device was interned). Lets a scan without any skip

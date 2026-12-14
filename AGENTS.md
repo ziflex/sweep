@@ -6,7 +6,9 @@ Guidance for people and coding agents working on `sweep`.
 
 A read-only storage analyzer for developer machines (macOS arm64 first),
 written in Rust. It measures, classifies and reports potential cleanup units
-for review. Review can inspect selected Cargo units live. Cleanup execution is future work.
+for review. Review can inspect selected Cargo units live. The private manual executor has
+no production authorization issuer. See [docs/execution.md](docs/execution.md)
+before changing it.
 Read [docs/architecture.md](docs/architecture.md) before changing the scanner,
 the storage model or the platform layer.
 
@@ -22,13 +24,16 @@ merge or delete it from here.
    never perform filesystem I/O, start threads or sort while rendering.
 2. **Scan once, explore many times.** Exploration works on the in-memory arena;
    depth/top/min-size are *presentation* options and must never truncate a scan.
-3. **Read-only.** Nothing in this repository may create, modify, move or delete
-   files in the inspected filesystem. `platform::Provider` has no mutating
+3. **Read-only public surface.** All commands, the explorer, analysis,
+   discovery, planning and qualification leave inspected storage unchanged. `platform::Provider` has no mutating
    method; `clippy.toml` `disallowed-methods` (denied in `Cargo.toml`) rejects
    every mutating `std::fs`/`rustix` call at compile time, and directories are
    opened `O_RDONLY | O_DIRECTORY`. Tests and examples that build fixtures carry
-   a narrowly scoped `#[allow(clippy::disallowed_methods)]`. Adding any mutation
-   to the product is a separate, explicitly reviewed feature.
+   a narrowly scoped `#[allow(clippy::disallowed_methods)]`. The sole product
+   exception is the single descriptor-relative dispatch in the private Darwin
+   removal adapter. Require a consumed executor step, keep the source guard
+   and test effects only in a verified disposable sandbox. Production grant
+   issuance and any additional mutation require explicit review.
 4. **Explicit uncertainty.** Unreadable, cancelled or skipped data has a
    `State` and counts in `Stats`; totals of incomplete subtrees are lower
    bounds. Never turn "could not read" into zero or "empty".

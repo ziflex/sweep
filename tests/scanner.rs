@@ -1641,3 +1641,20 @@ fn blocked_root_probe_does_not_retain_the_reviewed_forest() {
         assert!(plan.selection().select(&plan, candidate.id()).is_err());
     }
 }
+
+#[test]
+fn direct_root_ancestry_preserves_namespace_and_missing_parent_observations() {
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/base/a", 9, 512).link("/base/a", "/base/b");
+        let r = run(fs, &["/base/b", "/base/a", "/base/a"], workers);
+        assert_eq!(r.trees().len(), 2);
+        assert_eq!(r.roots()[2].status, RootStatus::Duplicate);
+        assert_eq!(r.totals().unique, 512);
+        let fs = MemFs::new();
+        fs.file("/base/a", 9, 512).fail_lstat("/base", libc::EACCES);
+        let r = run(fs, &["/base/a"], workers);
+        assert_eq!(r.roots()[0].status, RootStatus::Scanned);
+        assert_eq!(r.totals().unique, 512);
+    }
+}

@@ -32,7 +32,7 @@ struct RootState {
     answered: bool,
     resolved: Option<Resolved>,
     error: Option<FsError>,
-    ancestors: Vec<FileId>,
+    ancestors: Vec<(FileId, i64)>,
     dup_of: Option<usize>,
     status: Option<RootStatus>,
     node: Option<NodeId>,
@@ -396,7 +396,7 @@ impl<'a> Coordinator<'a> {
             let inside_other = r
                 .ancestors
                 .iter()
-                .any(|a| Some(*a) != own && primary_dirs.contains(a));
+                .any(|(a, _)| Some(*a) != own && primary_dirs.contains(a));
             if !inside_other {
                 self.add_root_tree(idx)?;
                 continue;
@@ -431,6 +431,24 @@ impl<'a> Coordinator<'a> {
         let id = self
             .b
             .add_tree(res.path.as_os_str().as_encoded_bytes(), &m, state)?;
+        // A tree root has no arena parent. Retain only a complete, consistent
+        // chain from resolution, never fill gaps with a later observation.
+        let parents = &self.roots[idx].ancestors;
+        if parents.len() == res.path.ancestors().skip(1).count()
+            && parents.first().map(|(id, _)| *id) == res.parent
+        {
+            self.b.root_parents.insert(
+                id,
+                parents
+                    .iter()
+                    .map(|(file, btime)| crate::storage::AllocId {
+                        dev: file.dev,
+                        ino: file.ino,
+                        btime: *btime,
+                    })
+                    .collect(),
+            );
+        }
         if m.kind == Kind::Dir {
             self.visited.insert(m.id());
             self.frontier.push(Pending {
@@ -470,7 +488,7 @@ impl<'a> Coordinator<'a> {
             !self.roots[idx]
                 .ancestors
                 .iter()
-                .any(|a| Some(*a) != own && unbound.contains(a))
+                .any(|(a, _)| Some(*a) != own && unbound.contains(a))
         };
         let mut seeds: Vec<usize> = self
             .nested_dirs

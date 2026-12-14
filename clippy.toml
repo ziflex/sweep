@@ -1,7 +1,7 @@
 # Read-only guard (replaces the Go prototype's internal/guard test).
-# Nothing in this crate may create, modify, move or delete files. Any call below
-# fails `cargo clippy -- -D warnings`. A future cleanup feature must add a
-# narrowly scoped, reviewed `#[allow(clippy::disallowed_methods)]`.
+# Deny every call below. The private Darwin removal adapter allows only
+# its single authorized dispatch statement. tests/readonly.rs checks the
+# exact call site and the absence of entry points in read-only components.
 disallowed-methods = [
   { path = "std::fs::remove_file", reason = "sweep is read-only" },
   { path = "std::fs::remove_dir", reason = "sweep is read-only" },

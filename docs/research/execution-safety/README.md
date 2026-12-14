@@ -1,6 +1,10 @@
 # Task 7a.D.1 — Practical native execution contract
 
-**Keep Sweep read-only. Do not start Task 7b.** Direct serial removal
+**Historical recommendation.** The [7b.R1 manual contract](../../execution.md)
+supersedes these proposals for manual deletion. The native observations
+and Cargo-specific questions below retain their original scope.
+
+The recommendation at the time was to keep Sweep read-only and defer 7b. Direct serial removal
 remains the preferred operation if it can be qualified. No tested
 contract admits a genuine whole Cargo unit on an ordinary Mac with the
 proposed protection against unrelated loss. All [D01–D13](decisions.md)

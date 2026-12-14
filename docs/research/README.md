@@ -1,6 +1,7 @@
 # Storage research
 
-[Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the pending maintainer decisions. Sweep remains read-only.
+[Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the pending maintainer decisions. Its proposals are historical.
+[Task 7b.R1](../execution.md) documents the private manual engine. Public workflows remain read-only.
 
 ## Task 4
 

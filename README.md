@@ -6,8 +6,8 @@ AI-tool state, large files — with honest accounting and explicit statements
 about what it could not see.
 
 > **Status: read-only Rust release.** `sweep` measures, classifies and reports
-> potential Cargo cleanup units for review. It never modifies, moves or deletes
-> anything. Primary platform: **macOS on Apple silicon**;
+> potential Cargo cleanup units for review. All commands and explorer
+> interactions are read-only. Primary platform: **macOS on Apple silicon**;
 > other Unix systems build and run the tests, but scanning is macOS-only for now.
 
 ## Install
@@ -196,7 +196,8 @@ In the terminal explorer, **7 Review** (or `p` from an artifact or its details)
 opens read-only cleanup review. Prepare once, inspect candidates and blockers,
 select exact units and see selection-local allocation estimates. `D` explains
 diagnostics, `V` shows the full selected-unit summary, and Esc returns to
-exploration. `x` cancels preparation. Review performs no cleanup; live
-qualification and native execution remain future work. A completed rescan clears
-review selection; cancelling a rescan keeps the original scan and review.
+exploration. `x` cancels preparation. In the summary, `L` starts read-only
+[live inspection](docs/qualification.md). There is no delete command or
+destructive explorer action. A completed rescan clears review selection.
+Cancelling a rescan keeps the original scan and review.
 See [review usage and keybindings](docs/tui.md#interactive-cleanup-review-task-6).
