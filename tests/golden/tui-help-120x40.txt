@@ -3,8 +3,10 @@
  1 selecte│ ↑/k ↓/j            move                                                                          │
  Unique wi│ PgUp PgDn ^U ^D    page                                                                          │
           │ Home/g End/G       first / last                                                                  │
-         S│ Enter → l          open directory · go to an entry's location · details of a file                │Modified
-*    420.0│ ← h Backspace      parent directory (from a top-level location: overview)                        │2024-01-02
+         S│ q                  quit (closes a dialog first)                                                  │Modified
+*    420.0│ Esc                close a dialog or leave an input                                              │2024-01-02
+          │ Enter → l          open directory · go to an entry's location · details of a file                │
+          │ ← h Backspace      parent directory (from a top-level location: overview)                        │
           │ [ ]                previous / next requested location                                            │
           │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
           │ m                  measure: allocated → logical → unique                                         │
@@ -34,7 +36,5 @@
           │clear review selection                                                                            │
           │ x / p              cancel Review preparation / prepare or retry a failed list · Esc returns      │
           │ o / [ ]            review: original observation location / switch observations in focused details│
-          │ f / c              review: minimum measured size / clear path, size and diagnostic filters; /    │
-          │filters paths                                                                                     │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close

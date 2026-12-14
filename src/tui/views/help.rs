@@ -12,6 +12,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("↑/k ↓/j", "move"),
     ("PgUp PgDn ^U ^D", "page"),
     ("Home/g End/G", "first / last"),
+    ("q", "quit (closes a dialog first)"),
+    ("Esc", "close a dialog or leave an input"),
     (
         "Enter → l",
         "open directory · go to an entry's location · details of a file",
@@ -102,8 +104,6 @@ pub const KEYS: &[(&str, &str)] = &[
         "f / c",
         "review: minimum measured size / clear path, size and diagnostic filters; / filters paths",
     ),
-    ("q", "quit (closes a dialog first)"),
-    ("Esc", "close a dialog or leave an input"),
 ];
 
 const NOTES: &[&str] = &[

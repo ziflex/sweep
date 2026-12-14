@@ -26,6 +26,94 @@ fn binary() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/sweep")
 }
 
+/// Split a Makefile-style dependency line, honouring backslash escapes.
+fn dep_paths(line: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => cur.extend(chars.next()),
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    paths.push(PathBuf::from(std::mem::take(&mut cur)));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        paths.push(PathBuf::from(cur));
+    }
+    paths
+}
+
+/// A leftover release build would qualify code that is not under test.
+/// Refuse an executable older than any input in Cargo's dependency file
+/// for it, or one that does not embed this test binary's commit. Checked
+/// without executing the binary outside the sandbox.
+fn fresh_binary() -> PathBuf {
+    const REBUILD: &str = "run cargo build --locked --release in the default target directory";
+    let sweep = binary();
+    let built = fs::symlink_metadata(&sweep)
+        .unwrap_or_else(|e| panic!("{}: {e}; {REBUILD}", sweep.display()));
+    assert!(built.is_file(), "{} is not a file", sweep.display());
+    let built = built.modified().unwrap();
+    let info = fs::read_to_string(sweep.with_extension("d"))
+        .unwrap_or_else(|e| panic!("dependency file for {}: {e}; {REBUILD}", sweep.display()));
+    let rule = info.lines().next().unwrap_or_default();
+    let mut paths = dep_paths(rule).into_iter();
+    let target = paths.next().unwrap_or_default();
+    assert!(
+        target.as_os_str().to_string_lossy().ends_with(':'),
+        "malformed dependency file for {}",
+        sweep.display()
+    );
+    let inputs: Vec<_> = paths.collect();
+    assert!(
+        !inputs.is_empty(),
+        "no inputs recorded for {}",
+        sweep.display()
+    );
+    for input in inputs {
+        let changed = fs::symlink_metadata(&input)
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|e| panic!("{}: {e}; {REBUILD}", input.display()));
+        assert!(
+            changed <= built,
+            "{} changed after {} was built; {REBUILD}",
+            input.display(),
+            sweep.display()
+        );
+    }
+    let commit = env!("SWEEP_BUILD_COMMIT");
+    if !commit.is_empty() {
+        let bytes = fs::read(&sweep).unwrap();
+        assert!(
+            bytes.windows(commit.len()).any(|w| w == commit.as_bytes()),
+            "{} was not built from commit {commit}; {REBUILD}",
+            sweep.display()
+        );
+    }
+    sweep
+}
+
+#[test]
+fn dependency_rule_honours_escapes() {
+    let paths = dep_paths(r"/t/a\ b/sweep: /s/main.rs /s/with\ space.rs  /s/x\\y.rs");
+    assert_eq!(
+        paths,
+        [
+            "/t/a b/sweep:",
+            "/s/main.rs",
+            "/s/with space.rs",
+            r"/s/x\y.rs"
+        ]
+        .map(PathBuf::from)
+    );
+    assert!(dep_paths("").is_empty());
+}
+
 #[test]
 #[ignore = "sandboxed launcher, invoked by the release PTY supervisor"]
 fn launch() {
@@ -111,8 +199,7 @@ impl Lab {
         let before = tcgetattr(&p.slave).unwrap();
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         let exe = std::env::current_exe().unwrap();
-        let sweep = binary();
-        assert!(fs::symlink_metadata(&sweep).unwrap().is_file());
+        let sweep = fresh_binary();
         // Grant the account directory itself for the production identity
         // check. Never use it as a root or grant access to its descendants.
         let home = fs::canonicalize(std::env::home_dir().unwrap()).unwrap();

@@ -1,4 +1,4 @@
-# Manual removal · Tasks 7b.R1–R3a
+# Manual removal · Tasks 7b.R1–R3b
 
 **Draft, pending maintainer approval.** The integrated version is read-only.
 [7b.R1](https://github.com/ziflex/sweep/pull/15) provides the private native
@@ -250,6 +250,11 @@ cargo test --locked --lib tui::sweep::tests::pty::release::smoke -- --ignored --
 cargo test --locked --lib tui::sweep::tests::pty::release:: -- --ignored --skip launch --skip measure --test-threads=1
 cargo test --locked --lib tui::sweep::tests::pty::release::measure -- --ignored --exact --nocapture
 ```
+
+Before each session the supervisor refuses a release executable that is
+older than any input in Cargo's dependency file for it, or that does not
+embed the commit of the test binary. It checks this without running the
+executable outside the sandbox. Rebuild rather than reuse a leftover build.
 
 The supervisor builds fresh fixtures and a sibling sentinel in a private
 temporary lab. It accepts no target paths. The sandbox starts a launcher
