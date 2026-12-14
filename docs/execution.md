@@ -1,8 +1,11 @@
-# Manual removal · Tasks 7b.R1 and 7b.R2
+# Manual removal · Tasks 7b.R1–R3
 
 **Draft, pending maintainer approval.** The integrated version is read-only.
 [7b.R1](https://github.com/ziflex/sweep/pull/15) provides the private native
-engine. This stacked draft enables permanent deletion in the interactive
+engine. [7b.R2](https://github.com/ziflex/sweep/pull/16) connects it to the
+explorer. [R3 acceptance](research/manual-sweep-qualification.md) records
+the fixes, production checks and integration recommendation for the stack.
+This draft enables permanent deletion in the interactive
 explorer on Apple silicon with writable local APFS. It adds no destructive
 command, flag, public executor, Trash, backup or undo. See
 [controls and screenshots](tui.md#manual-sweep).
@@ -15,14 +18,14 @@ command, flag, public executor, Trash, backup or undo. See
    and no confirmation option. The displayed totals use stored logical
    and per-path allocated bytes of the effective roots.
 2. The confirmation opens on **Cancel**. A deliberate focus change and
-   a subsequent Enter on **Delete permanently** are required. Input
-   received before the corresponding frame was drawn cannot activate
-   either step. A focus key received before that frame resets focus to
-   **Cancel** instead of being dropped. Resize disarms the choice.
-   Bracketed paste, repeat
-   events and undersized frames cannot authorize. These are safeguards
-   for normal terminal use. A party controlling terminal input can
-   act as the user.
+   a subsequent Enter on **Delete permanently** are required. The input
+   thread timestamps events when it reads them. Right, Tab or BackTab can
+   arm deletion only after the prompt frame. Enter must follow the frame
+   showing the new focus. An early Left or toggle can still disarm Delete.
+   Resize resets the choice. Bracketed paste, explicit repeat events and
+   undersized frames cannot authorize. The timestamp does not establish
+   when a person typed bytes still buffered in a terminal. A party
+   controlling terminal input can act as the user.
 3. The private session controller takes the pending request once. It
    checks its scan identity, revision and exact set against the current
    result and selection. Confirmation has no reusable representation.
@@ -80,7 +83,7 @@ Documents, Desktop and working directories remain eligible. Normal OS
 permissions decide access. There is no additional per-file ownership
 requirement, privilege elevation, permission repair or delegation.
 
-**R2 protection review.** Retain all R1 checks. A user can select an
+**R3 protection review.** Retain all R1 checks. A user can select an
 ordinary file in a project, an individual hard link, a symlink or an entire
 complete build directory. Selecting an enclosing home, a protected system
 location or a tree containing unsupported entries blocks the whole
@@ -90,6 +93,15 @@ documents. Neither a successful check nor an absent label implies that
 deletion is advisable. There is no process exclusion or synchronization
 with another machine. Maintainers still need to accept these boundaries
 and the residual risks before integration.
+
+The blanket protection of `/private/var` also excludes per-user temporary
+caches under `/private/var/folders`. The whole-request veto on special
+objects can block an otherwise ordinary directory containing a socket.
+Both are conservative usability costs. Selecting individual supported
+siblings remains possible outside protected trees. A successful preview
+checks identity and structure but cannot promise that the OS will allow
+every operation. For example, a readable, non-writable module directory
+can stop execution after earlier entries were removed.
 
 ## Operation and cost
 
@@ -150,11 +162,18 @@ deleted the entry even when the confirmed count is zero. A panic inside
 a step preserves the prefix and marks that step uncertain. Loss of the
 entire report is itself uncertain. No automatic retry follows.
 
+The report scrolls one wrapped display row at a time. The position counts
+logical items (summary, optional detail, heading and operations), so it
+can stay the same for several rows of one path. Home and End show the first
+and last page. Navigation formats only the required entries.
+
 Every dispatched outcome clears ordinary and Review state and triggers
 a fresh scan of the same request if the session remains active. The old
-scan is retained only with the last report. Failed or cancelled refresh
+scan is retained for the last report. A deleted explicit root appears as
+missing in a fresh, incomplete result, even when all requested roots have
+gone. Surviving independent roots remain usable. Failed or cancelled refresh
 leaves the report available and measurements unavailable. On early exit
-the session restores the terminal, requests cancellation and waits at
+the runtime requests cancellation. After terminal restoration the session waits at
 most 5 seconds for an outstanding result before printing its summary.
 Cancellation stops further steps but cannot recall a native call already
 in progress. Without a report in time, the summary states that the
@@ -209,4 +228,33 @@ contents and link count on disk independently of scanner output. Run
 `cargo test --locked --lib tui::sweep::` for deterministic controls
 including a pseudoterminal child with a gated simulated call.
 
-See [performance](performance.md#interactive-sweep) for release trials.
+### Production release on a pseudoterminal
+
+Run from the checkout on macOS arm64 under an ordinary account with a
+writable local APFS temporary directory. Use the default Cargo target
+directory. The first test is the short CI check. The next test command
+runs all five functional cases. The last runs the larger disposable trials.
+
+```sh
+cargo build --locked --release
+cargo test --locked --lib tui::sweep::tests::pty::release::smoke -- --ignored --exact
+cargo test --locked --lib tui::sweep::tests::pty::release:: -- --ignored --skip launch --skip measure --test-threads=1
+cargo test --locked --lib tui::sweep::tests::pty::release::measure -- --ignored --exact --nocapture
+```
+
+The supervisor builds fresh fixtures and a sibling sentinel in a private
+temporary lab. It accepts no target paths. The sandbox starts a launcher
+on a PTY. That process must observe denial of an outside create and an
+outside write-open, then demonstrate an inside write. It then replaces
+itself with the production release binary under the same sandbox. Regular
+filesystem writes are confined to the writable child. Terminal data and
+control use the named PTY. The profile permits user database lookup and
+read access to the account directory itself for the production home check.
+Environment-based discovery uses a synthetic home. The real account home
+is never a scan root. No probes or fixture grants enter the executable.
+
+The supervisor reads the current terminal screen, checks the filesystem
+independently and verifies the sentinel and terminal restoration. A failed
+sandbox, probe or account check fails qualification. Do not retry with a
+broader write grant. See [R3 measurements](performance.md#integrated-manual-sweep)
+for the timing method and limits.

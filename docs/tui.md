@@ -239,12 +239,18 @@ protection stops preparation with a reason. There is no override. Read the
    unattempted entries. A failed call may also have an uncertain effect.
    Even with zero confirmed removals, a successful call with an unclear
    result may have deleted an entry. A stop after any confirmed removal is
-   partial. The report never claims a number of bytes freed.
+   partial. Use ↑/↓ or `j`/`k` to read each wrapped row of a long path.
+   PgUp/PgDn move a screenful. Home/End or `g`/`G` show the first or
+   last page. The footer counts logical items, including the summary and
+   heading. Several rows can belong to one item. The report never claims
+   a number of bytes freed.
 6. **Return to the scan.** Every dispatched outcome clears ordinary and
    Review selections and starts a fresh scan of the same scope. The report
    stays visible. `x` or Ctrl+C stops refresh; Ctrl+C again quits. On failure or cancellation,
    old measurements remain hidden. Press `r` to retry, or restart if the
    scanner stopped. Incomplete new measurements show lower bounds.
+   A deleted explicit root is marked missing in Overview. Other requested
+   roots remain available even when the refreshed total is incomplete.
    After refresh, Enter or Esc returns to a surviving directory or ancestor
    where possible. `V` outside Review recalls the latest report. `q` on
    the report exits. The report lives in memory for this session only.
