@@ -17,6 +17,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod rows;
 mod worker;
 pub(super) use worker::{Controller, Retained, SHUTDOWN_WAIT};
 #[cfg(test)]
@@ -303,6 +304,7 @@ pub(super) struct Sweep {
     pub cancelling: bool,
     pub delete: bool,
     pub scroll: usize,
+    pub report_top: rows::Position,
     pub lines: Vec<String>,
     pub refresh: Option<String>,
     pub refreshing: bool,
@@ -341,9 +343,17 @@ impl App {
     pub(super) fn accept_sweep_input(&self, at: Instant, msg: &super::Msg) -> bool {
         if self.sweep.page == Page::Confirm
             && let super::Msg::Key(k) = msg
-            && matches!(k.code, KeyCode::Enter | KeyCode::Right)
         {
-            return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
+            let current = self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
+            return match k.code {
+                KeyCode::Enter | KeyCode::Right => current,
+                // The focus might have been drawn while this key waited
+                // in the input queue. Only a fresh toggle can arm Delete.
+                KeyCode::Tab | KeyCode::BackTab if self.sweep.drawn && !self.sweep.delete => {
+                    current
+                }
+                _ => true,
+            };
         }
         true
     }
@@ -352,6 +362,9 @@ impl App {
         self.sweep.delete = false;
         self.sweep.scroll = 0;
         self.sweep.lines = super::views::sweep_lines(&self.sweep, self.size);
+        if self.sweep.page == Page::Report {
+            self.sweep.reflow_report(self.size);
+        }
     }
     pub(super) fn discard_preview(&mut self) {
         let s = &mut self.sweep;
@@ -417,6 +430,7 @@ impl App {
                     Char('W') => self.begin_sweep(),
                     Char('V') if self.sweep.record.is_some() => {
                         self.sweep.page = Page::Report;
+                        self.sweep.report_top = Default::default();
                         self.sweep_resize();
                         self.sweep.scroll = 0;
                         self.sweep.drawn = false;
@@ -507,15 +521,14 @@ impl App {
 
     fn scroll_sweep(&mut self, k: &KeyEvent) {
         let s = &mut self.sweep;
-        let len = s.lines.len()
-            + if s.page == Page::Report {
-                s.record.as_ref().map_or(0, |r| r.len())
-            } else {
-                0
-            };
-        let h = self.size.1.saturating_sub(6) as usize;
-        if let Some(i) = super::app::scroll_key(k, s.scroll, h, len.saturating_sub(1)) {
-            s.scroll = i;
+        if s.page == Page::Report {
+            s.scroll_report(self.size, k);
+        } else {
+            let h = self.size.1.saturating_sub(6) as usize;
+            if let Some(i) = super::app::scroll_key(k, s.scroll, h, s.lines.len().saturating_sub(1))
+            {
+                s.scroll = i;
+            }
         }
     }
 
@@ -527,6 +540,7 @@ impl App {
     fn swept(&mut self, record: Arc<Record>) {
         self.sweep.record = Some(record);
         self.sweep.page = Page::Report;
+        self.sweep.report_top = Default::default();
         self.sweep_resize();
         self.sweep.drawn = false;
         self.sweep.scroll = 0;

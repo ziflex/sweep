@@ -333,6 +333,40 @@ impl ProcessObserver for Processes {
     }
 }
 
+/// Sample only the supervised PTY child. A short or saturated result is
+/// missing evidence, never a zero or a descriptor upper bound.
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn child_usage(pid: u32) -> Result<(u64, usize, i32), i32> {
+    let pid = i32::try_from(pid).map_err(|_| libc::EOVERFLOW)?;
+    let info: libc::proc_taskinfo = info(pid, libc::PROC_PIDTASKINFO, 0)?;
+    let mut fds = [libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    }; 512];
+    let bytes = size_of_val(&fds) as i32;
+    // SAFETY: The kernel writes at most bytes to this live, aligned proc_fdinfo array.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            bytes,
+        )
+    };
+    if n <= 0 {
+        return Err(errno());
+    }
+    if n >= bytes || !(n as usize).is_multiple_of(size_of::<libc::proc_fdinfo>()) {
+        return Err(libc::EOVERFLOW);
+    }
+    Ok((
+        info.pti_resident_size,
+        n as usize / size_of::<libc::proc_fdinfo>(),
+        info.pti_threadnum,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)] // Isolated fixture files only.

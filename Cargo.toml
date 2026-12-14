@@ -35,6 +35,9 @@ unicode-width = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 ctrlc = { version = "3", features = ["termination"] }
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+vt100 = "0.16"
+
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3"

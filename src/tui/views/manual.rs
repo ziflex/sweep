@@ -10,9 +10,9 @@ pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
         Page::Blocked => wrap(&s.message),
         Page::Report => {
             let Some(r) = &s.record else { return vec![] };
-            let mut lines = wrap(&r.counts);
+            let mut lines = vec![r.counts.clone()];
             if !r.detail.is_empty() {
-                lines.extend(wrap(&r.detail));
+                lines.push(r.detail.clone());
             }
             lines.push("Operation order".into());
             lines
@@ -163,28 +163,26 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
             ));
             rows.push(line(&subtitle, t.bold()));
             let limit = h - 3;
-            for i in s.scroll..len {
-                if rows.len() >= limit {
-                    break;
-                }
-                if let Some(v) = header.get(i) {
-                    rows.push(line(v, t.plain()));
-                    continue;
-                }
-                let n = i - header.len();
-                let value = s.record.as_ref().and_then(|r| r.entry(n));
-                if let Some(v) = value {
-                    for part in details::wrap(&v, w - 2) {
-                        if rows.len() == limit {
-                            break;
-                        }
-                        rows.push(line(&part, t.plain()));
-                    }
-                }
-            }
+            let position = if s.page == Page::Report {
+                rows.extend(
+                    s.report_rows((area.width, area.height))
+                        .into_iter()
+                        .map(|part| line(&part, t.plain())),
+                );
+                s.report_top.item
+            } else {
+                rows.extend(
+                    header
+                        .iter()
+                        .skip(s.scroll)
+                        .take(limit - 2)
+                        .map(|v| line(v, t.plain())),
+                );
+                s.scroll
+            };
             rows.resize(limit, Line::default());
             rows.push(line(
-                &format!("↑↓ scroll · {} / {}", (s.scroll + 1).min(len), len),
+                &format!("↑↓ scroll · {} / {}", (position + 1).min(len), len),
                 t.dim(),
             ));
             let style = if s.page == Page::Confirm && s.delete {

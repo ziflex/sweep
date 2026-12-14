@@ -770,3 +770,143 @@ fn successful_refresh_and_screens() {
 #[cfg(target_os = "macos")]
 #[path = "../../../tests/support/manual_pty.rs"]
 mod pty;
+
+#[test]
+fn narrow_report_exposes_every_continuation() {
+    let Case { mut t, fs, .. } = case(Behavior::Reject, false);
+    let long = format!(
+        "/r/build/{}tail\x1b\u{202e}",
+        "very-long-深い-name/".repeat(20)
+    );
+    fs.file(&long, 10, 10);
+    t.chars("ry");
+    assert!(t.settle());
+    prompt(&mut t);
+    accept(&mut t);
+    finished(&mut t);
+    t.resize(40, 10);
+    let s = &t.app().sweep;
+    let record = s.record.as_ref().unwrap();
+    let expected: Vec<_> = s
+        .lines
+        .iter()
+        .cloned()
+        .chain((0..record.len()).map(|i| record.entry(i).unwrap()))
+        .flat_map(|text| crate::tui::views::details::wrap(&text, 38))
+        .collect();
+    assert!(expected.len() > 20);
+    assert!(expected.concat().contains("tail\\x1b\\u202e"));
+    for start in 0..=expected.len() - 5 {
+        let frame = t.render();
+        assert!(!frame.contains('\x1b') && !frame.contains('\u{202e}'));
+        for (line, value) in frame.lines().skip(2).take(5).zip(&expected[start..]) {
+            assert_eq!(line.trim_end(), format!(" {value}").trim_end());
+        }
+        t.key(KeyCode::Down);
+    }
+    let last = t.render();
+    t.chars("G");
+    assert_eq!(t.render(), last);
+    t.key(KeyCode::Home);
+    t.key(KeyCode::PageDown);
+    let anchor = t.render();
+    t.resize(39, 9);
+    assert!(t.render().contains("too small"));
+    t.resize(80, 14);
+    t.render();
+    t.resize(40, 10);
+    assert_eq!(t.render(), anchor);
+    t.key(KeyCode::PageUp);
+    let first = t.render();
+    t.chars("kg");
+    assert_eq!(t.render(), first);
+    t.key(KeyCode::End);
+    assert_eq!(t.render(), last);
+    t.key(KeyCode::Enter);
+    t.chars("V");
+    assert_eq!(t.render(), first);
+}
+
+#[test]
+fn repeated_reports_release_previous_arenas_and_reuse_worker() {
+    let Case { mut t, fs, .. } = case(Behavior::Remove, false);
+    for i in 0..20 {
+        fs.file(&format!("/r/unit{i:02}"), 2, 2);
+    }
+    t.chars("ry");
+    assert!(t.settle());
+    let mut retired = Vec::new();
+    let mut reports = Vec::new();
+    let mut worker: Option<Receiver<()>> = None;
+    for i in 0..=20 {
+        if i != 0 {
+            let id = t
+                .app()
+                .result()
+                .unwrap()
+                .entry_points()
+                .find(format!("/r/unit{:02}", i - 1).as_bytes())
+                .unwrap();
+            t.rt.app.goto(id);
+            t.chars(" ");
+        }
+        let scan = Arc::downgrade(t.app().result().unwrap());
+        prompt(&mut t);
+        let exited = t.rt.manual.exited.clone();
+        assert!(
+            worker
+                .get_or_insert_with(|| exited.clone())
+                .same_channel(&exited)
+        );
+        accept(&mut t);
+        finished(&mut t);
+        assert!(scan.upgrade().is_some());
+        assert!(
+            retired
+                .iter()
+                .all(|old: &std::sync::Weak<ScanResult>| old.upgrade().is_none())
+        );
+        assert!(
+            reports
+                .iter()
+                .all(|old: &std::sync::Weak<Record>| old.upgrade().is_none())
+        );
+        retired.push(scan);
+        reports.push(Arc::downgrade(t.app().sweep.record.as_ref().unwrap()));
+        assert!(t.app().selection.set.is_empty());
+        t.render();
+        t.key(KeyCode::Enter);
+    }
+    assert_eq!(t.app().result().unwrap().totals().logical, 1);
+    drop(t);
+    assert_eq!(
+        worker.unwrap().recv_timeout(WAIT),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+    );
+    assert!(reports.iter().all(|old| old.upgrade().is_none()));
+    assert!(retired.iter().all(|old| old.upgrade().is_none()));
+}
+
+#[test]
+fn queued_tab_cannot_arm_a_newly_drawn_prompt() {
+    for code in [KeyCode::Tab, KeyCode::BackTab] {
+        for focused in [false, true] {
+            let mut a = App::new(config(), Instant::now());
+            let before = a.clock;
+            a.sweep.page = Page::Confirm;
+            a.sweep.delete = focused;
+            let drawn = before + Duration::from_millis(1);
+            a.sweep_drawn((80, 24), drawn);
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            // The input thread read this before the frame, but the UI
+            // dequeues it only after the frame was committed.
+            if a.accept_sweep_input(before, &Msg::Key(key)) {
+                a.sweep_key(key);
+            }
+            assert!(!a.sweep.delete, "{code:?}, previously focused={focused}");
+            a.sweep_drawn((80, 24), drawn);
+            a.sweep_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(a.sweep.action, Some(Action::Discard)));
+        }
+    }
+}

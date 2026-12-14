@@ -192,3 +192,7 @@ fn second_interrupt_forces_exit_after_restoration() {
     assert_eq!(status.code(), Some(crate::tui::EXIT_INTERRUPTED));
     assert!(contains(&pty.seen, b"Deletion may have occurred"));
 }
+
+#[cfg(target_arch = "aarch64")]
+#[path = "release_pty.rs"]
+mod release;

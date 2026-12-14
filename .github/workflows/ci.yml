@@ -50,6 +50,11 @@ jobs:
         run: cargo test --locked --benches
       - name: Release build
         run: cargo build --locked --release
+      - name: Confined manual Sweep (production release binary on a PTY)
+        run: |
+          cargo test --locked --lib tui::sweep::tests::pty::release::smoke -- --ignored --exact | tee "$RUNNER_TEMP/sweep-pty.log"
+          grep -F 'test tui::sweep::tests::pty::release::smoke ... ok' "$RUNNER_TEMP/sweep-pty.log"
+        shell: bash
       - name: CLI smoke
         run: |
           set -u

@@ -1,7 +1,7 @@
 # Architecture
 
 Analysis, discovery, classification, reports, ordinary marking, planning
-and Cargo Review (including live inspection) are read-only. The 7b.R2
+and Cargo Review (including live inspection) are read-only. The 7b.R3
 draft adds one exception to exploration. A user can explicitly confirm
 permanent removal of a reviewed ordinary selection through the
 [private manual executor](execution.md). This branch is separate from
@@ -514,7 +514,10 @@ It prepares the request, checks protections, summarizes existing labels
 and wraps preview paths off the UI thread. On confirmation it executes
 the same order. Progress has one replaceable slot, sampled every 100 ms
 within a phase. A separate capacity-one channel carries the result.
-The UI renders visible report entries from immutable evidence. No worker
+The report cursor stores a logical item and byte offset in its escaped
+display text. Rendering and navigation wrap only the items needed for
+the current viewport or move. End works backwards from the final item.
+A resize reflows around the anchor and keeps the last page filled. No worker
 writes to the terminal. A disconnect during execution yields an uncertain
 outcome. Cancellation never starts replacement work over a running call.
 
@@ -755,6 +758,7 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 | `platform/darwin/volumes.rs` (3) | `getfsstat` count; `getfsstat` fill; `Vec::set_len` | buffer capacity ≥ byte size passed; length set to the count the kernel filled (≤ capacity); `statfs` is plain data |
 | `platform/darwin/live.rs` | `fcntl(F_GETPATH)`, `fgetattrlist`, `fsid_t` representation conversion | An owned directory fd stays open for the call. Fixed native buffers have the documented alignment and capacity. Check the returned length, bit and spelling. Darwin fsid consists of two 32-bit words. |
 | `platform/darwin/processes.rs` | `proc_listpids`, `proc_pidinfo` (records and FD list), `proc_pidfdinfo`, `MaybeUninit::assume_init` | Byte capacities bound each write. Fixed records use matching integer-only C layouts and zero-initialized storage. Accept full records or whole array elements only. No pointer outlives the call. |
+| Darwin process sampler (release PTY tests only) | proc_pidinfo task and descriptor samples | The supervisor samples its own child. Require a full task record and whole descriptor records within a fixed array. Reject saturated samples. |
 | `platform/darwin/processes.rs` (test child and observer) | `mmap`, one volatile byte read, `munmap`, `fcntl(F_SETLK/F_GETLK)` | Own 4096-byte fixture files. Check each mapping and keep it valid through the read. Unmap each once. The child locks its fixture and the observer queries the conflict using its own fd and a native flock buffer. |
 | `platform/darwin/removal.rs` | `getpwuid_r`, account record field and `CStr::from_ptr` | Check the result pointer and status before borrowing the account home from the live buffer. |
 | `platform/darwin/removal.rs` | `fcntl(F_GETPATH)`, `getattrlistat`, `fsid_t` conversion | Live directory fd and terminated component, fixed output buffers with checked lengths, two Darwin 32-bit words. |
@@ -786,7 +790,7 @@ configuration or runtime dependencies.
 | Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). crossterm's `events` feature adds `mio` and `signal-hook` for SIGWINCH only, which does not conflict with `ctrlc` |
 | Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |
 | Licences | `deny.toml` additionally allows `Zlib` | required by `foldhash`, pulled in through `hashbrown` by ratatui's layout solver (`kasuari`) and cache (`lru`); permissive, OSI-approved |
-| Pseudoterminal tests | `rustix` dev-features `pty`, `termios` | safe API; no new crate |
+| Pseudoterminal tests | `rustix` dev-features `pty`, `termios` | safe PTY API. The Apple silicon tests use `vt100` to reconstruct the current screen from fragmented cursor updates. Matching an old prompt anywhere in the byte stream could authorize a test step on the wrong frame. |
 | Errors | `thiserror` | |
 | In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
 | Not adopted | `tracing` (the explorer reports through its own state; no log consumer), `loom` (the shared protocols are channels plus atomic flags; scan state transitions happen on the coordinator thread and explorer state on the UI thread — nothing custom to model) | |

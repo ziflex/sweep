@@ -55,20 +55,36 @@ fn selection_note(carried: usize, r: &reconcile::Reconciled) -> String {
     )
 }
 
-/// New offset for a scrolling key (line, page, first, last), or `None`.
-pub(super) fn scroll_key(k: &KeyEvent, cur: usize, page: usize, max: usize) -> Option<usize> {
+pub(super) enum Scroll {
+    Up(usize),
+    Down(usize),
+    Home,
+    End,
+}
+
+pub(super) fn scroll_action(k: &KeyEvent, page: usize) -> Option<Scroll> {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let page = page.max(1);
-    let to = match k.code {
-        KeyCode::Up | KeyCode::Char('k') if !ctrl => cur.saturating_sub(1),
-        KeyCode::Down | KeyCode::Char('j') if !ctrl => cur + 1,
-        KeyCode::PageUp => cur.saturating_sub(page),
-        KeyCode::Char('u') if ctrl => cur.saturating_sub(page),
-        KeyCode::PageDown => cur + page,
-        KeyCode::Char('d') if ctrl => cur + page,
-        KeyCode::Home | KeyCode::Char('g') if !ctrl => 0,
-        KeyCode::End | KeyCode::Char('G') if !ctrl => max,
+    Some(match k.code {
+        KeyCode::Up | KeyCode::Char('k') if !ctrl => Scroll::Up(1),
+        KeyCode::Down | KeyCode::Char('j') if !ctrl => Scroll::Down(1),
+        KeyCode::PageUp => Scroll::Up(page),
+        KeyCode::Char('u') if ctrl => Scroll::Up(page),
+        KeyCode::PageDown => Scroll::Down(page),
+        KeyCode::Char('d') if ctrl => Scroll::Down(page),
+        KeyCode::Home | KeyCode::Char('g') if !ctrl => Scroll::Home,
+        KeyCode::End | KeyCode::Char('G') if !ctrl => Scroll::End,
         _ => return None,
+    })
+}
+
+/// New offset for a scrolling key (line, page, first, last), or None.
+pub(super) fn scroll_key(k: &KeyEvent, cur: usize, page: usize, max: usize) -> Option<usize> {
+    let to = match scroll_action(k, page)? {
+        Scroll::Up(n) => cur.saturating_sub(n),
+        Scroll::Down(n) => cur.saturating_add(n),
+        Scroll::Home => 0,
+        Scroll::End => max,
     };
     Some(to.min(max))
 }
