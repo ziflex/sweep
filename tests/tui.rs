@@ -493,6 +493,12 @@ fn rescan_reconciles_selection_and_position_by_path() {
     assert!(msg.contains("1 kept · 1 dropped: path gone"), "{msg}");
     assert_eq!(t.app().explorer.dir, Some(node(&t, "/r/apps")));
     assert_eq!(highlighted_path(&t), here);
+    t.key(KeyCode::Left);
+    assert_mark(&t.render(), "apps/", "- ");
+    fs.remove("/r/apps/big.bin");
+    t.chars("ry");
+    assert!(t.settle());
+    assert_mark(&t.render(), "apps/", "  ");
 }
 
 #[test]
@@ -576,6 +582,92 @@ fn largest_files_lists_every_hard_link() {
     assert!(t.settle());
     let rows = t.app().files.list.rows.clone().unwrap();
     assert_eq!(rows.rows.len(), 2);
+}
+
+fn assert_mark(screen: &str, name: &str, prefix: &str) {
+    let line = screen
+        .lines()
+        .find(|line| line.split_whitespace().any(|cell| cell == name))
+        .unwrap_or_else(|| panic!("missing {name} in {screen}"));
+    assert!(
+        line.starts_with(prefix),
+        "expected {prefix:?} on {line:?}\n{screen}"
+    );
+}
+
+#[test]
+fn overview_marks_the_folder_until_its_last_selection_is_removed() {
+    let fs = Arc::new(MemFs::new());
+    fs.mkdir_all("/r/.gradle/caches")
+        .mkdir_all("/r/.gradle/.tmp")
+        .mkdir_all("/r/.gradle-old")
+        .file("/r/.gradle/caches/data", 9000, 12288)
+        .file("/r/.gradle/.tmp/part", 10, 4096);
+    let mut t = ready(&fs, &["/r/.gradle", "/r/.gradle-old"], 80, 24);
+    t.key(KeyCode::Enter);
+    t.chars("  ");
+    let screen = t.render();
+    assert_mark(&screen, "caches/", "* ");
+    assert_mark(&screen, ".tmp/", "* ");
+    t.key(KeyCode::Left);
+    assert_eq!(t.app().view, View::Overview);
+    let screen = theme_text(&mut t);
+    assert_mark(&screen, "/r/.gradle", "- ");
+    assert_mark(&screen, "/r/.gradle-old", "  ");
+    assert!(screen.contains("2 in this folder"), "{screen}");
+    assert_eq!(t.app().selection.totals.selected, 2);
+    let gradle = node(&t, "/r/.gradle");
+    assert!(!t.app().is_selected(gradle));
+    assert!(
+        sweep::tui::views::details::fields(t.app(), gradle)
+            .contains(&("Selection", "2 selected inside".into()))
+    );
+
+    t.chars("j k"); // Select the other location and return to .gradle.
+    let screen = t.render();
+    assert!(screen.contains("3 selected"), "{screen}");
+    assert!(screen.contains("2 in this folder"), "{screen}");
+    t.chars("j k"); // Unmark the other location.
+
+    t.chars("4-1");
+    let screen = t.render();
+    assert_mark(&screen, "/r/.gradle", "- ");
+    assert!(screen.contains("1 in this folder"), "{screen}");
+    t.chars("4-1");
+    assert_mark(&t.render(), "/r/.gradle", "  ");
+}
+
+#[test]
+fn selection_marks_follow_the_tree_and_preserve_inclusion_and_warnings() {
+    let fs = fixture();
+    fs.mkdir_all("/r/cache/blocked");
+    fs.fail_open("/r/cache/blocked", libc::EACCES);
+    let mut t = ready(&fs, &["/r"], 80, 24);
+    t.chars("Fdeep.log");
+    assert!(t.settle());
+    t.key(KeyCode::Enter);
+    t.chars(" 2"); // Mark the search hit and return to the explorer.
+    let screen = t.render();
+    assert_mark(&screen, "cache/", "-!");
+    assert_mark(&screen, "apps/", "  ");
+    t.key(KeyCode::Enter);
+    assert_mark(&t.render(), "nested/", "- ");
+    t.key(KeyCode::Left);
+    t.key(KeyCode::Left);
+    t.resize(40, 10);
+    let screen = theme_text(&mut t);
+    assert_mark(&screen, "/r", "-!");
+    assert!(screen.contains("1 selected · 8.2 KB allocated"), "{screen}");
+
+    t.chars(" "); // Select the root as well.
+    assert_mark(&t.render(), "/r", "*!");
+    t.key(KeyCode::Enter);
+    assert_mark(&t.render(), "cache/", "+!");
+    assert_eq!(t.app().selection.totals.nested, 1);
+    t.chars("1 2"); // Unmark the root, keeping the search hit.
+    assert_mark(&t.render(), "cache/", "-!");
+    t.chars("4Uy2");
+    assert_mark(&t.render(), "cache/", " !");
 }
 
 #[test]

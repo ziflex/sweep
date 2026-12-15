@@ -63,10 +63,20 @@ An empty `NO_COLOR` has no effect. Theme names are lowercase. Unset or empty
 fall back to Terminal.
 Theme selection leaves reports, JSON and terminal detection unchanged.
 
-The focus band tracks the cursor. A `*` marks a selected entry and a `+`
-marks an entry inside a selected directory. A `!` signals incomplete data
-or errors. The colors of usage bars convey size only. Manual Sweep still
-opens on **Cancel** and Review stays read-only.
+The focus band tracks the cursor. The first column shows selection status.
+
+| Mark | Meaning |
+|---|---|
+| `*` | You selected this entry. |
+| `+` | A selected folder includes this entry. |
+| `-` | This folder contains selected entries. The folder itself stays unselected. |
+
+Follow `-` from Overview through Explorer to find your selections. When you
+highlight a folder marked `-`, the status line shows how many entries you
+selected inside it if space allows. Press **i** to see the count in Details.
+A `!` in the next column signals incomplete data or errors. The colors of
+usage bars convey size only. Manual Sweep still opens on **Cancel** and
+Review stays read-only.
 
 ![Midnight and Paper at 40×10 with target selected and node_modules focused](screens/theme-narrow.png)
 
@@ -505,6 +515,9 @@ size filter. None of them is "reclaimable" space (see
 * **Effective roots** are selected entries with no selected ancestor.
   Selected descendants of a selected directory are marked `*` but counted
   through the ancestor; unselected descendants show `+` ("included").
+* A `-` appears on each enclosing directory that is neither selected nor
+  included. Its count covers all explicit marks below it, even nested or
+  filtered ones. These indicators leave the selection and its totals unchanged.
 * **Logical / allocated** totals sum the effective roots' subtree stats.
   Nothing is counted twice through nesting. Allocated counts hard links per
   path, like `du` and like the explorer.
@@ -679,7 +692,8 @@ identity seen under several paths or with `nlink > 1`; 2% of the files
 here). The explorer adds one `NodeId` (4 bytes)
 per listed row (390 KiB for the 100k-entry directory), per search or
 largest-files match, and per selected entry, plus a cursor per visited
-directory; selection-local accounting keeps a transient hash map of the
+directory. The selection keeps a count per distinct ancestor of a marked
+entry. Selection-local accounting keeps a transient hash map of the
 selection's identities that have a link group.
 
 **Idle.** Release binary in a 160×50 pseudoterminal on a 2,000-entry
