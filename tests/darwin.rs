@@ -10,8 +10,8 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use sweep::platform::darwin::{Backend, Darwin};
 use sweep::platform::{ErrClass, FileId, FsError, Kind, Meta, Provider, Resolved};
 use sweep::scanner::{CancelToken, Engine, ScanOptions};
@@ -275,6 +275,18 @@ impl Provider for Hooked {
 
 #[test]
 fn descriptors_bounded_by_workers() {
+    // The runner executes the other tests in this binary concurrently, and
+    // their fixtures and scans hold descriptors too. Isolate the census.
+    const CHILD: &str = "SWEEP_DARWIN_FD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "descriptors_bounded_by_workers", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let (_d, root) = tmp();
     for d in 0..40 {
         let dir = root.join(format!("d{d}"));
@@ -287,9 +299,13 @@ fn descriptors_bounded_by_workers() {
     let base = fd_count();
     let peak = Arc::new(AtomicUsize::new(0));
     let pk = peak.clone();
+    // Workers sample concurrently. Each listing of /dev/fd holds a
+    // descriptor of its own, so take one census at a time.
+    let census = Mutex::new(());
     let hooked = Hooked {
         inner: Darwin::default(),
         hook: Box::new(move |_| {
+            let _only = census.lock().unwrap();
             pk.fetch_max(fd_count(), Ordering::SeqCst);
         }),
     };
