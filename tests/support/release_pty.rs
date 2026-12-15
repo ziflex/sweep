@@ -679,7 +679,16 @@ fn stopped_operations() {
     lab.run("one", |s| {
         s.key(b" ", "1 selected");
         s.key(b"W", "Sweep blocked");
-        s.wait("Only files, directories and symbolic links");
+        // The socket path and reason share one logical row. A long
+        // fixture prefix can wrap the explanation across terminal rows.
+        let blocked = s.until("unsupported socket and blocked controls", |screen| {
+            let text = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.contains(
+                "/batch/socket · Only files, directories and symbolic links are supported",
+            ) && text.contains("Esc / Enter return")
+        });
+        assert!(blocked.contains("1 selected · 1 blocked · 0 remaining"));
+        assert!(!blocked.contains("Review remaining") && !blocked.contains("Delete"));
         s.key(b"\r", "W Sweep selected");
     });
     assert_eq!(fs::read_dir(&tree).unwrap().count(), 4);
