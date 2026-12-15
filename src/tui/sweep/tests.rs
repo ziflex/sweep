@@ -143,9 +143,7 @@ fn first_call_uncertainty_is_not_no_effect() {
     let r = Arc::new(b.finish(vec![], ScanInfo::default()));
     for failed in [false, true] {
         let selected = engine::Selection::capture(&r, 1, &[id].into());
-        let request =
-            engine::Request::prepare_with(r.clone(), selected, &CancelToken::new(), |_| {})
-                .unwrap();
+        let request = engine::Request::prepare(r.clone(), selected, &CancelToken::new()).unwrap();
         let record = Record::new(engine::Report {
             request,
             attempts: vec![engine::Attempt {
@@ -188,9 +186,9 @@ impl engine::Backend for Fake {
         _: &ScanResult,
         _: crate::storage::Node<'_>,
         _: &CancelToken,
-    ) -> Result<(), engine::Error> {
+    ) -> Result<(), engine::InspectionFailure> {
         if matches!(self.behavior, Behavior::Reject) {
-            Err(engine::Error::Changed)
+            Err(engine::Error::Changed.into())
         } else {
             Ok(())
         }
@@ -276,11 +274,11 @@ fn prompt(t: &mut Harness) {
         "{:?}",
         t.app().sweep
     );
-    assert!(t.render().contains("[ Cancel ]"));
+    assert!(t.render().contains("[ Cancel ]    Delete"));
 }
 fn accept(t: &mut Harness) {
     t.key(KeyCode::Right);
-    assert!(t.render().contains("[ Delete permanently ]"));
+    assert!(t.render().contains("Cancel    [ Delete ]"));
     t.key(KeyCode::Enter);
 }
 fn finished(t: &mut Harness) {
@@ -344,7 +342,7 @@ fn blocked_descendant_keeps_marks_and_locates_the_selected_folder() {
     assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Blocked));
     let screen = t.render();
     for label in [
-        "27 selected · Nothing deleted",
+        "27 selected · 1 blocked · 26 remaining",
         "permission denied",
         "Selected folder · /r/cache",
         "Blocked entry · /r/cache/sub/metadata.json",
@@ -353,9 +351,12 @@ fn blocked_descendant_keeps_marks_and_locates_the_selected_folder() {
     ] {
         assert!(screen.contains(label), "{label}\n{screen}");
     }
-    assert!(!screen.contains("Delete permanently"));
+    assert!(!screen.contains("[ Delete ]") && !screen.contains("[ Cancel ]"));
     t.resize(40, 10);
-    assert!(t.render().contains("27 selected · Nothing deleted"));
+    assert!(
+        t.render()
+            .contains("27 selected · 1 blocked · 26 remaining")
+    );
     t.key(KeyCode::End);
     assert!(t.render().contains("metadata.json"));
     t.chars("4");
@@ -1382,3 +1383,4 @@ fn queued_tab_cannot_arm_a_newly_drawn_prompt() {
         }
     }
 }
+mod remaining;

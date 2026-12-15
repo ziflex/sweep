@@ -4,10 +4,8 @@ use crate::report::format_bytes;
 use crate::tui::sweep::{Outcome, Page, Preview, ReportState, Sweep};
 
 pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
-    let w = usize::from(size.0.saturating_sub(2)).max(1);
-    let wrap = |value: &str| details::wrap(value, w);
     match s.page {
-        Page::Blocked => s.blocked.iter().flat_map(|item| wrap(item)).collect(),
+        Page::Blocked => s.blocked.clone(),
         Page::Report => {
             let Some(r) = &s.record else { return vec![] };
             let mut lines = vec![r.counts.clone()];
@@ -186,13 +184,13 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
         }
         Page::Blocked | Page::Confirm => {
             let header = &s.lines;
-            let len = header.len();
+            let len = s.page_len();
             let (title, subtitle, action, hint) =
                 if let Some(p) = s.preview.as_ref().filter(|_| s.page == Page::Confirm) {
                     let (cancel, delete) = if s.delete {
-                        (" Cancel", "[ Delete permanently ]")
+                        ("Cancel", "[ Delete ]")
                     } else {
-                        ("[ Cancel ]", "Delete permanently")
+                        ("[ Cancel ]", "Delete")
                     };
                     let buttons = if t.retro() {
                         Line::from(vec![
@@ -234,10 +232,20 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                     )
                 } else {
                     (
-                        "Sweep blocked",
-                        format!("{} selected · Nothing deleted", a.selection.set.len()),
-                        super::hints_line(t, " |4| Selection · |r| rescan", w, t.mark(), None),
-                        " |Esc| / |Enter| return",
+                        "Nothing deleted · Sweep blocked",
+                        s.blocked_counts.clone(),
+                        super::hints_line(
+                            t,
+                            if s.can_reduce() {
+                                " |s| Review remaining · |4| Selection"
+                            } else {
+                                " |4| Selection"
+                            },
+                            w,
+                            t.mark(),
+                            None,
+                        ),
+                        " |r| rescan · |Esc| / |Enter| return",
                     )
                 };
             rows.push(line(title, t.error()));
@@ -251,25 +259,44 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
             };
             rows.push(line(&subtitle, subtitle_style));
             let limit = h - 3;
-            rows.extend(header.iter().skip(s.scroll).take(limit - 2).map(|v| {
-                line(
-                    v,
-                    if t.retro() && s.page == Page::Blocked {
-                        t.warn()
-                    } else {
-                        t.plain()
-                    },
-                )
-            }));
-            let position = s.scroll;
+            let position = if s.paged() {
+                rows.extend(
+                    s.report_rows((area.width, area.height))
+                        .into_iter()
+                        .map(|part| {
+                            line(
+                                &part,
+                                if t.retro() && s.page == Page::Blocked {
+                                    t.warn()
+                                } else {
+                                    t.plain()
+                                },
+                            )
+                        }),
+                );
+                s.report_top.item
+            } else {
+                rows.extend(
+                    header
+                        .iter()
+                        .skip(s.scroll)
+                        .take(limit - 2)
+                        .map(|v| line(v, t.plain())),
+                );
+                s.scroll
+            };
             rows.resize(limit, Line::default());
-            rows.push(super::hints_line(
-                t,
-                &format!(" |↑↓| scroll · {} / {}", (position + 1).min(len), len),
-                w,
-                t.dim(),
-                None,
-            ));
+            let mut hint_scroll = format!(" |↑↓| scroll · {} / {}", (position + 1).min(len), len);
+            let skipped = s.skipped_count();
+            if skipped > 0 {
+                hint_scroll.push_str(&format!(" · {skipped} skipped"));
+                // Keep the exclusion count visible even with large row
+                // numbers. The two emphasis delimiters take no cells.
+                if hint_scroll.chars().count() > w + 2 {
+                    hint_scroll = format!(" |↑↓| scroll · {skipped} skipped");
+                }
+            }
+            rows.push(super::hints_line(t, &hint_scroll, w, t.dim(), None));
             rows.push(action);
             let danger = (s.page == Page::Confirm && s.delete).then_some("Enter");
             rows.push(super::hints_line(t, hint, w, t.bold(), danger));

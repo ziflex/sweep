@@ -1,0 +1,24 @@
+ PERMANENT DELETION · NO UNDO
+ 32 entries · 16 roots · 0 warnings
+ Skipped groups · 1
+ Skipped folder · /r/app/git-shadow
+   Blocked entry · /r/app/git-shadow/index · Entry changed. Rescan before
+ retrying.
+ Snapshot · 160 B logical · 65.5 KB allocated per path
+ Space released is unknown.
+ Selected roots · includes hidden items
+ directory + contents  /r/app/item-00
+ directory + contents  /r/app/item-01
+ directory + contents  /r/app/item-02
+ directory + contents  /r/app/item-03
+ directory + contents  /r/app/item-04
+ directory + contents  /r/app/item-05
+ directory + contents  /r/app/item-06
+ directory + contents  /r/app/item-07
+ directory + contents  /r/app/item-08
+ directory + contents  /r/app/item-09
+ directory + contents  /r/app/item-10
+ directory + contents  /r/app/item-11
+ ↑↓ scroll · 1 / 23 · 1 skipped
+ [ Cancel ]    Delete
+ ← → choose · Enter · Esc cancel

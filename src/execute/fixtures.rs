@@ -318,7 +318,16 @@ fn permission_and_unsupported_object() {
             let pipe = base.join("pipe");
             crate::platform::darwin::removal::fifo(&pipe);
             let s = scan(&[base], Reader::Bulk, 1);
-            assert_eq!(request(&s, &[&pipe]).unwrap_err(), Error::Unsupported);
+            let entries = s.entry_points();
+            let id = entries.find(pipe.as_os_str().as_bytes()).unwrap();
+            let marks = Selection::capture(&s, 1, &[id].into());
+            let result =
+                Request::prepare_with(s.clone(), marks, &CancelToken::new(), |_| {}, |_| Ok(()));
+            let Ok(Preparation::Blocked(blocked)) = result else {
+                panic!("FIFO approved: {result:?}")
+            };
+            assert_eq!(blocked.groups[0].findings[0].error, Error::Unsupported);
+            assert!(blocked.remaining.is_empty());
             assert!(pipe.try_exists().unwrap());
 
             let a = base.join("a");
@@ -554,12 +563,131 @@ fn mark(t: &mut crate::tui::Harness, path: &Path) {
 }
 fn confirm(t: &mut crate::tui::Harness) {
     use ratatui::crossterm::event::KeyCode;
-    assert!(t.render().contains("[ Cancel ]"));
+    assert!(t.render().contains("[ Cancel ]    Delete"));
     t.key(KeyCode::Right);
-    assert!(t.render().contains("[ Delete permanently ]"));
+    assert!(t.render().contains("Cancel    [ Delete ]"));
     t.key(KeyCode::Enter);
 }
 const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[test]
+fn interactive_changed_ancestor() {
+    supervise("execute::fixtures::interactive_changed_ancestor", |home| {
+        let outer = home.join("outer");
+        let parent = outer.join("parent");
+        let mark_path = parent.join("file");
+        let other = home.join("other");
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(&mark_path, b"original").unwrap();
+        fs::write(&other, b"independent").unwrap();
+        let mut t = explorer(home, Reader::Bulk);
+        t.resize(220, 24);
+        mark(&mut t, &mark_path);
+        mark(&mut t, &other);
+
+        // The file and immediate parent retain their identities. Only the
+        // check higher in the recorded ancestry can locate the replacement.
+        let moved = home.join("moved");
+        fs::rename(&outer, &moved).unwrap();
+        fs::create_dir(&outer).unwrap();
+        fs::rename(moved.join("parent"), &parent).unwrap();
+        t.chars("W");
+        assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+        let screen = t.render();
+        assert!(
+            screen.contains("1 blocked · 1 remaining")
+                && screen.contains(&format!(
+                    "Directory check · {} · Directory or spelling changed",
+                    outer.display()
+                ))
+                && !screen.contains("Entry changed"),
+            "{screen}"
+        );
+        t.chars("s");
+        assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+        assert!(t.render().contains("[ Cancel ]    Delete"));
+        t.key(ratatui::crossterm::event::KeyCode::Enter);
+        assert_eq!(t.app().selection.set.len(), 2);
+        assert_eq!(fs::read(mark_path).unwrap(), b"original");
+        assert_eq!(fs::read(other).unwrap(), b"independent");
+    });
+}
+
+#[test]
+fn interactive_review_remaining() {
+    supervise("execute::fixtures::interactive_review_remaining", |base| {
+        use ratatui::crossterm::event::KeyCode;
+        for reader in [Reader::Bulk, Reader::Fstatat] {
+            let tmp = tempfile::tempdir_in(base).unwrap();
+            let home = tmp.path();
+            let blocked = home.join("git-shadow");
+            let nested = blocked.join("nested");
+            let changed = nested.join("index");
+            let hidden = blocked.join(".hidden");
+            let other = home.join("git-shadow-copy");
+            let target = other.join("output");
+            let sentinel = home.join("unselected");
+            fs::create_dir_all(&nested).unwrap();
+            fs::create_dir(&other).unwrap();
+            for p in [&changed, &hidden, &target, &sentinel] {
+                fs::write(p, b"original").unwrap();
+            }
+            let survivors = [&blocked, &nested, &changed, &hidden, &sentinel];
+            let identity = |p: &Path| {
+                let m = fs::symlink_metadata(p).unwrap();
+                (m.dev(), m.ino())
+            };
+            let original = survivors.map(|p| identity(p));
+            let mut t = explorer(home, reader);
+            let before = t.app().result().unwrap().identity().clone();
+            for p in [&blocked, &nested, &hidden, &other] {
+                mark(&mut t, p);
+            }
+            fs::write(&changed, b"changed after scan").unwrap();
+            t.chars("W");
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+            let screen = t.render();
+            assert!(
+                screen.contains("1 blocked · 1 remaining") && screen.contains("nested/index"),
+                "{screen}"
+            );
+            t.chars("s");
+            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+            let screen = t.render();
+            assert!(
+                screen.contains("2 entries · 1 root")
+                    && screen.contains("Skipped groups")
+                    && screen.contains("Skipped folder")
+                    && !screen.contains("Selected folder"),
+                "{screen}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            confirm(&mut t);
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+            assert!(t.settle());
+            let screen = t.render();
+            assert!(
+                screen.contains("2 confirmed removed")
+                    && screen.contains("git-shadow-copy/output")
+                    && screen.contains("Skipped groups")
+                    && screen.contains("Skipped folder")
+                    && screen.contains("nested/index"),
+                "{screen}"
+            );
+            assert!(!other.try_exists().unwrap());
+            assert_eq!(original, survivors.map(|p| identity(p)));
+            assert_eq!(fs::read(&changed).unwrap(), b"changed after scan");
+            for p in [&hidden, &sentinel] {
+                assert_eq!(fs::read(p).unwrap(), b"original");
+            }
+            assert_ne!(t.app().result().unwrap().identity(), &before);
+            assert!(t.app().selection.set.is_empty());
+            t.key(KeyCode::Esc);
+            t.chars("V");
+            assert!(t.render().contains("Skipped groups"));
+        }
+    });
+}
 
 #[test]
 fn interactive_native_sweep() {

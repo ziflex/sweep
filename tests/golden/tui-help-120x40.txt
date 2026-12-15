@@ -20,6 +20,7 @@
           │                    opens a group, Esc goes back)                                                 │
           │ Space              mark ordinary entries · - removes marks in Selection                          │
           │ W                  Sweep selected entries · review before permanent deletion (outside Review)    │
+          │ s when blocked     review remaining · skip blocked folders and all marks inside                  │
           │ V                  last Sweep report (outside Review)                                            │
           │ In report          after refresh, 1 Overview · Enter/Esc back · q quit                           │
           │ x / r              in report, stop refresh / retry after cancellation or failure                 │
@@ -35,6 +36,5 @@
           │ Space / A          Review: select one / all matching potential units, including offscreen        │
           │ V summary          Review the full selection, including hidden units                             │
           │ L inspect          Run live checks from the Review summary (read-only)                           │
-          │ x cancel           Stop live inspection or Review preparation                                    │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close

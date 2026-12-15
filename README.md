@@ -110,12 +110,15 @@ Cargo Review selections and live observations cannot start it.
    A symlink mark covers the link itself. Nested marks count once.
 2. Outside Review, press `W` for a read-only preview. Check the effective
    roots, operation count and warnings. Hard protections can block the
-   whole selection. **Cancel** starts focused. Enter or Esc cancels.
+   whole selection. If **Nothing deleted** offers `s` **Review remaining**,
+   press it to skip whole blocked groups, including marks inside them.
+   Review the exclusions and the freshly checked remainder. **Cancel**
+   starts focused. Enter or Esc cancels and restores the original marks.
 3. **Deletion bypasses Trash. There is no backup, rollback or undo.**
    Read the [protections](docs/execution.md#hard-protections) and
    [filesystem risks](docs/execution.md#residual-risks). Concurrent changes
-   can cause unexpected loss. To proceed, use → or Tab to focus **Delete
-   permanently**, wait for that focus to appear, then press Enter.
+   can cause unexpected loss. To proceed, use → or Tab to focus
+   **Delete**, wait for that focus to appear, then press Enter.
    Resizing resets the choice.
 4. Press `x` to request a stop. A running call may still finish. Read the
    report for confirmed removals, failures, uncertain effects and unattempted

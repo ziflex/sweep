@@ -54,6 +54,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "W",
         "Sweep selected entries · review before permanent deletion (outside Review)",
     ),
+    (
+        "s when blocked",
+        "review remaining · skip blocked folders and all marks inside",
+    ),
     ("V", "last Sweep report (outside Review)"),
     (
         "In report",
