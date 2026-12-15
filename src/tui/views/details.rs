@@ -391,12 +391,7 @@ fn render(
     if below > 0 {
         counts.push_str(&format!("↓{below} more "));
     }
-    let title = if focused {
-        " Details ".to_string()
-    } else {
-        format!(" Details {counts}")
-    };
-    let block = Block::bordered().title(title);
+    let block = Block::bordered().title(" Details ");
     let block = if focused && !modal {
         block.border_style(if t.retro() { t.accent() } else { t.mark() })
     } else {

@@ -141,14 +141,17 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             && !app.review.clear_confirm
             && app.review.input.is_none()
             && let Some(d) = review::layout_for_app(app).details
-            && (d.modal || app.review.focused)
         {
             let remaining = app
                 .review
                 .detail_cache
                 .len()
                 .saturating_sub(app.review.scroll + d.inner.height as usize);
-            position = Some(format!("{remaining} below"));
+            position = Some(if d.modal || app.review.focused {
+                format!("{remaining} below")
+            } else {
+                format!("Details · {remaining} below")
+            });
         }
     } else {
         let (main, panel) = if app.details && app.details_as_panel() && app.highlighted().is_some()
@@ -172,8 +175,12 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
         }
         if let (Some(p), Some(id)) = (panel, app.highlighted()) {
             let counts = details::render_panel(f, app, t, p, id);
-            if app.mode == Mode::Normal && app.details_focus {
-                position = counts;
+            if app.mode == Mode::Normal {
+                position = if app.details_focus {
+                    counts
+                } else {
+                    counts.map(|n| format!("Details · {n}"))
+                };
             }
         }
     }

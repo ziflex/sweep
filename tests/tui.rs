@@ -1868,6 +1868,15 @@ fn details_panel_focus_scrolls_instead_of_moving() {
     golden("details-panel-focused-120x14", &t.render());
     t.key(KeyCode::Esc);
     assert!(t.app().details && !t.app().details_focus);
+    let listing = t.render();
+    assert!(
+        listing
+            .lines()
+            .nth(12)
+            .unwrap()
+            .ends_with("Details · ↑1 ↓10 more")
+    );
+    assert!(footer_keys(&mut t).contains("↑↓ move"));
     t.key(KeyCode::Char('j'));
     assert_ne!(highlighted_path(&t), before, "unfocused: j moves");
     assert_eq!(t.app().details_scroll, 0, "a new entry starts at the top");
@@ -3763,6 +3772,14 @@ fn t6a_details_and_summary_scroll_by_their_visible_height() {
         t.app().review.detail_cache.len().saturating_sub(24)
     );
     t.key(KeyCode::Esc); // unfocus the wide details
+    assert!(
+        t.render()
+            .lines()
+            .nth(28)
+            .unwrap()
+            .ends_with("Details · 0 below")
+    );
+    assert!(footer_keys(&mut t).contains("↑↓ move"));
     t.key(KeyCode::Esc); // close the details
     t.key(KeyCode::Char('A'));
     assert!(t.settle());

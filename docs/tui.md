@@ -210,9 +210,10 @@ Details are a side panel from 120 columns, a modal below.
 Details scroll (`tests/golden/tui-details-scroll-{top,end}-40x12.txt`,
 `tui-details-panel-focused-120x14.txt`): fields are wrapped to the width with
 a hanging indent after the 15-column label (wide characters are never
-split). When Details has focus, the status row shows how many lines are
-hidden above and below. Skipped entries say "not measured (skipped by policy …)" instead of a
-size; unreadable and not-scanned entries keep their state, never zero.
+split). The status row shows how many lines are hidden above and below.
+When you return focus to the list, the count stays labeled **Details**.
+Skipped entries say "not measured (skipped by policy …)". Unreadable and
+not-scanned entries keep their state, never zero.
 
 ```text
  s┌ Details ─────────────────────────┐↓
