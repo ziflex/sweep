@@ -37,8 +37,8 @@ def proofs(out, review, c, mono, save):
         for j, n in enumerate((16, 24, 32, 48)):
             put(small, icon(n, surface), (64+j*96, y+64))
             label(small, (51+j*96, y+112), str(n), ink, 17, mono=True)
-        for j, n in enumerate((16, 24, 32)):
-            put(small, icon(n, surface), (466+j*130, y+80), 96//n)
+        for j, n in enumerate((16, 24, 32, 48)):
+            put(small, icon(n, surface), (435+j*100, y+80), 96//n)
     save(small, review / 'small-sizes.png')
 
     sheet = Image.new('RGB', (1600, 2000), night)

@@ -40,9 +40,9 @@ Use “Sweep” for the logo, “Sweep home” for a link to the homepage and em
 
 Leave at least **one p stem** outside the canvas on each side, 6 native units or 12 px at 2×. The gold square shows this distance. Align to the canvas center, including the dust. Keep the original bristle-to-descender alignment. The stacked drawing centers the broom’s visual weight above the word with a separate gap. Fixed square files already include their own padding.
 
-![Brooms at 16, 24, 32 and 48 actual pixels, then the first three enlarged to 96 pixels, on midnight and white](review/small-sizes.png)
+![Brooms at 16, 24, 32 and 48 actual pixels, then all four enlarged to 96 pixels, on midnight and white](review/small-sizes.png)
 
-If the full form cannot fit at 1×, switch to a square broom. Minimum **16 × 16**. The first four drawings are size-specific. At 16 and 24 the larger band and open tuft tips carry the shape. At 32 the band regains a reflected stripe, at 48 the dust returns. Glints wait for the full broom. Use the exact files in `exports/icons/` at 16, 24, 32, 48, 64, 96, 128, 180, 192, 256, 512 or 1024 px. Both surface sets have transparent corners.
+If the full form cannot fit at 1×, switch to a square broom. Minimum **16 × 16**. The 16, 24, 32 and 48 px drawings share a handle angle, band position and four sweeping tips. At 32 and 48 px the silhouette fills the same proportion of the square, with 2 and 3 px margins respectively. The 16 and 24 px grids simplify the shading. Icons through 128 px omit dust and glints. The full illustration returns at 180 px. Use the exact files in `exports/icons/` at 16, 24, 32, 48, 64, 96, 128, 180, 192, 256, 512 or 1024 px. Both surface sets have transparent corners.
 
 ## Color and print
 
@@ -79,7 +79,7 @@ Hand-drawn from the supplied Sweep concept B, upper right. A working unit is abo
 
 In `ziflex/sweep` under `assets/brand/source/`, edit `sweep.svg` at native scale. Its style block owns the named colors. Edit the first e and its depth once. The second instances use local references. The hidden ink group supplies the solid broom. Keep the named groups, solid classes and absolute integer M, H, V, Z commands (one command per coordinate step). Avoid editor optimizations that rename groups or convert steps to curves.
 
-The four `broom-<size>.txt` masters use one character per pixel. A dot is transparent. L/G/H/A/U are glint, gold, honey, amber and umber. I/M/J/T are ice, mint, jade and teal. The exporter remaps these on light surfaces.
+The four `broom-<size>.txt` masters use one character per pixel. A dot is transparent. L/G/H/A/U are glint, gold, honey, amber and umber. I/M/J/T are ice, mint, jade and teal. The exporter remaps these on light surfaces. Check the four silhouettes at 96 px side by side after editing. The 64 and 128 px icons use the 32 px drawing. The 96 px icon uses the 48 px drawing.
 
 From the repository root, use Python 3.12.14 with Pillow 13.0.0, ReportLab 4.4.9 and DejaVu Sans + Sans Mono 2.37 (regular and bold). Set `DEJAVU_DIR` if the fonts are outside `/usr/share/fonts/truetype/dejavu`.
 

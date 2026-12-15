@@ -4,7 +4,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
-from PIL import Image, ImageColor
+from PIL import Image, ImageChops, ImageColor, ImageDraw
 
 sys.dont_write_bytecode = True
 from export import COLORS, ICONS, OUT, ROOT, SIZES, SURFACES, icon, layers, raster
@@ -56,9 +56,26 @@ for form, size in SIZES.items():
                 expected = native.resize((size[0]*k, size[1]*k), Image.Resampling.NEAREST)
                 check_png(f'{base}-{k}x.png', expected)
 
+def silhouette(mark):
+    # All four optical grids should read as one connected broom, without loose dust.
+    alpha = mark.getchannel('A')
+    rest = alpha.copy()
+    ImageDraw.floodfill(rest, (mark.width // 2, mark.height // 2), 0)
+    assert rest.getbbox() is None, mark.size
+    return alpha.resize((96, 96), Image.Resampling.NEAREST)
+
+
 for surface in SURFACES:
     for n in ICONS:
         check_png(OUT / f'icons/sweep-broom-{surface}-{n}px.png', icon(n, surface))
+
+    # At a common integer scale, allow more rounding in the two smallest grids.
+    anchor = silhouette(icon(32, surface))
+    for n, minimum in ((16, 0.80), (24, 0.80), (48, 0.90)):
+        candidate = silhouette(icon(n, surface))
+        intersection = ImageChops.darker(anchor, candidate).histogram()[255]
+        union = ImageChops.lighter(anchor, candidate).histogram()[255]
+        assert intersection / union >= minimum, (surface, n, 'check silhouette against 32 px')
 
 with Image.open(OUT / 'icons/favicon.ico') as ico:
     assert ico.ico.sizes() == {(16, 16), (32, 32), (48, 48)}
