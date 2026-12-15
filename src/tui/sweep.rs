@@ -11,9 +11,10 @@ use super::{
 use crate::classify::Analysis;
 use crate::execute as engine;
 use crate::scanner::CancelToken;
-use crate::storage::{NodeId, ScanIdentity, ScanResult, Stats};
+use crate::storage::{NodeId, ScanResult, Stats};
 use crossbeam_channel::{Receiver, Sender, bounded, never};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -188,8 +189,81 @@ fn blocked_reason(scan: &ScanResult, err: engine::Error, current: Option<NodeId>
     "Could not verify the entry or its parent. Rescan before retrying.".into()
 }
 
+// Store node references, not expanded paths for an entire failed subtree.
+// Only the visible rows need escaped names, even after refresh.
+#[derive(Debug, Clone)]
+pub(super) struct Diagnostics {
+    scan: Arc<ScanResult>,
+    groups: Vec<engine::BlockedGroup>,
+    index: Vec<(usize, Option<usize>)>,
+}
+impl Diagnostics {
+    fn new(scan: Arc<ScanResult>, groups: Vec<engine::BlockedGroup>) -> Self {
+        let mut index = Vec::new();
+        for (i, g) in groups.iter().enumerate() {
+            index.push((i, None));
+            index.extend((0..g.findings.len()).map(|j| (i, Some(j))));
+        }
+        Self {
+            scan,
+            groups,
+            index,
+        }
+    }
+    fn row(&self, i: usize) -> Option<String> {
+        let &(group, j) = self.index.get(i)?;
+        let g = &self.groups[group];
+        let Some(j) = j else {
+            return Some(format!(
+                "{} · {}",
+                if self.scan.node(g.root).is_dir() {
+                    "Selected folder"
+                } else {
+                    "Blocked entry"
+                },
+                path(&self.scan, g.root)
+            ));
+        };
+        let f = &g.findings[j];
+        let mut value = if g.root == f.node {
+            String::from("  ")
+        } else {
+            format!("  Blocked entry · {} · ", path(&self.scan, f.node))
+        };
+        if f.source == engine::CheckSource::Parent {
+            value.push_str(if f.node == g.root && !f.unchecked_contents {
+                "Enclosing directory check failed · "
+            } else {
+                "Directory binding failed · "
+            });
+        }
+        if f.source != engine::CheckSource::Snapshot {
+            value.push_str(&match f.error {
+                engine::Error::Io(e) if e == libc::ENOENT => {
+                    "Entry or parent no longer found. Rescan.".into()
+                }
+                engine::Error::Io(_) => {
+                    format!("Could not read entry or parent · {}", reason(f.error))
+                }
+                engine::Error::Protected => "Protected location or home directory".into(),
+                engine::Error::Changed if f.source == engine::CheckSource::Entry => {
+                    "Entry changed. Rescan before retrying.".into()
+                }
+                _ => reason(f.error),
+            });
+        } else {
+            value.push_str(&blocked_reason(&self.scan, f.error, Some(f.node)));
+        }
+        if f.unchecked_contents {
+            value.push_str(" · Contents not fully checked.");
+        }
+        Some(value)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Record {
+    skipped: Option<Arc<Diagnostics>>,
     pub outcome: &'static str,
     pub counts: String,
     pub detail: String,
@@ -262,6 +336,7 @@ impl Record {
             detail.push_str(" · native result unknown, deletion may have occurred");
         }
         Self {
+            skipped: None,
             outcome,
             counts,
             detail,
@@ -270,6 +345,7 @@ impl Record {
     }
     fn lost() -> Self {
         Self {
+            skipped: None,
             outcome: "Uncertain effect",
             counts: "Worker stopped without a report".into(),
             detail: "Deletion may have occurred. Inspect the refreshed scan.".into(),
@@ -280,6 +356,7 @@ impl Record {
     /// recalled: never describe it as cancelled or as without effect.
     pub(super) fn unreported() -> Self {
         Self {
+            skipped: None,
             outcome: "Outcome unknown",
             counts: "No report before exit".into(),
             detail: "A dispatched native call may still complete. Deletion may have occurred. \
@@ -287,6 +364,14 @@ impl Record {
                 .into(),
             report: None,
         }
+    }
+    fn with_skipped(mut self, skipped: Option<Arc<Diagnostics>>) -> Self {
+        if let Some(list) = &skipped {
+            self.counts
+                .push_str(&format!(" · {} skipped", list.groups.len()));
+        }
+        self.skipped = skipped;
+        self
     }
     pub(super) fn summary(&self) -> String {
         let mut summary = format!("Sweep · {} · {}", self.outcome, self.counts);
@@ -298,8 +383,21 @@ impl Record {
     }
     pub(super) fn len(&self) -> usize {
         self.report.as_ref().map_or(0, |r| r.request.order().len())
+            + self.skipped.as_ref().map_or(0, |s| 1 + s.index.len())
     }
     pub(super) fn entry(&self, i: usize) -> Option<String> {
+        let operations = self.report.as_ref().map_or(0, |r| r.request.order().len());
+        if i >= operations {
+            let list = self.skipped.as_ref()?;
+            return if i == operations {
+                Some(format!(
+                    "Skipped groups · {} · outside this request",
+                    list.groups.len()
+                ))
+            } else {
+                list.row(i - operations - 1)
+            };
+        }
         let r = self.report.as_ref()?;
         let id = *r.request.order().get(i)?;
         let state = if i < r.removed {
@@ -330,7 +428,11 @@ pub(super) struct Sweep {
     pub preview: Option<Arc<Preview>>,
     pub record: Option<Arc<Record>>,
     pub blocked: Vec<String>,
-    blocked_root: Option<NodeId>,
+    pub blocked_counts: String,
+    blocked_groups: Option<Diagnostics>,
+    remaining: Option<BTreeSet<NodeId>>,
+    skipped: Option<Arc<Diagnostics>>,
+    original: Option<BTreeSet<NodeId>>,
     pub progress: String,
     pub counts: String,
     pub current: String,
@@ -345,7 +447,7 @@ pub(super) struct Sweep {
     pub refresh: Option<String>,
     pub refreshing: bool,
     pub revision: u64,
-    binding: Option<(ScanIdentity, u64)>,
+    binding: Option<Arc<engine::Selection>>,
     drawn: bool,
     visible_since: Option<Instant>,
     action: Option<Action>,
@@ -377,6 +479,11 @@ impl App {
     // that can move focus away from it always pass: `sweep_key` turns an
     // early one into a reset to Cancel instead of dropping it.
     pub(super) fn accept_sweep_input(&self, at: Instant, msg: &super::Msg) -> bool {
+        if self.sweep.page == Page::Blocked
+            && matches!(msg,super::Msg::Key(k) if k.code==KeyCode::Char('s'))
+        {
+            return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
+        }
         if self.sweep.page == Page::Confirm
             && let super::Msg::Key(k) = msg
         {
@@ -398,49 +505,115 @@ impl App {
         self.sweep.delete = false;
         self.sweep.scroll = 0;
         self.sweep.lines = super::views::sweep_lines(&self.sweep, self.size);
-        if self.sweep.page == Page::Report {
+        if self.sweep.paged() {
             self.sweep.reflow_report(self.size);
         }
     }
+    fn sweep_matches(&self) -> bool {
+        self.result().is_some_and(|r| {
+            self.sweep
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.matches(r, self.sweep.revision, &self.selection.set))
+        })
+    }
+
     pub(super) fn discard_preview(&mut self) {
+        if !matches!(
+            self.sweep.page,
+            Page::Confirm | Page::Preparing | Page::Blocked
+        ) {
+            return;
+        }
+        let restore = self.sweep_matches();
         let s = &mut self.sweep;
-        if matches!(s.page, Page::Confirm | Page::Preparing | Page::Blocked) {
-            s.page = Page::Closed;
-            s.binding = None;
-            s.preview = None;
-            s.blocked.clear();
-            s.blocked_root = None;
-            s.lines.clear();
-            s.action = Some(Action::Discard);
+        s.page = Page::Closed;
+        s.binding = None;
+        s.preview = None;
+        s.blocked.clear();
+        s.blocked_groups = None;
+        s.remaining = None;
+        s.skipped = None;
+        s.lines.clear();
+        s.action = Some(Action::Discard);
+        if let Some(original) = s.original.take().filter(|_| restore) {
+            self.selection.set = original;
+            self.selection_changed();
         }
     }
-    fn block_sweep(&mut self, message: String, current: Option<NodeId>) {
-        let mut details = vec![message];
-        let mut root = None;
-        if let Some(id) = current
-            && let Some(scan) = self.result()
-            && self.sweep.binding.as_ref() == Some(&(scan.identity().clone(), self.sweep.revision))
-        {
-            // Nested marks are covered by the outermost selected directory.
-            let mut cursor = Some(id);
-            while let Some(n) = cursor {
-                if self.is_selected(n) {
-                    root = Some(n);
-                }
-                cursor = scan.node(n).parent();
-            }
-            if let Some(folder) = root.filter(|&n| n != id) {
-                details.push(format!("Selected folder · {}", path(scan, folder)));
-            }
-            details.push(format!("Blocked entry · {}", path(scan, id)));
-        }
+
+    fn block_sweep(
+        &mut self,
+        message: String,
+        groups: Option<(Diagnostics, BTreeSet<NodeId>, usize)>,
+    ) {
         let s = &mut self.sweep;
         s.page = Page::Blocked;
-        s.scroll = 0;
         s.preview = None;
-        s.blocked = details;
-        s.blocked_root = root;
+        s.remaining = None;
+        s.blocked_groups = None;
+        let marks = self.selection.set.len();
+        s.blocked_counts = format!("{marks} selected · Entire request blocked");
+        s.blocked = vec![message];
+        if let Some((details, remaining, left)) = groups {
+            let count = details.groups.len();
+            let roots = count + left;
+            s.blocked.clear();
+            let counts = format!("{count} blocked · {left} remaining");
+            let summary = format!("{marks} selected · {counts}");
+            if marks == roots && summary.chars().count() <= 38 {
+                s.blocked_counts = summary;
+            } else {
+                s.blocked_counts = format!("{marks} marks · {roots} top-level items");
+                s.blocked.push(counts);
+            }
+            if left > 0 && !remaining.is_empty() {
+                s.blocked
+                    .push("Review skips whole blocked folders and all marks inside them.".into());
+                s.remaining = Some(remaining);
+            } else {
+                s.blocked
+                    .push("All items blocked. Nothing to review.".into());
+            }
+            s.blocked_groups = Some(details);
+        } else {
+            s.blocked
+                .push("Cannot isolate a remaining selection.".into());
+        }
+        s.report_anchor = Default::default();
+        s.report_top = Default::default();
         self.sweep_resize();
+    }
+
+    fn review_remaining(&mut self) {
+        if !self.sweep.drawn || self.sweep.remaining.is_none() {
+            return;
+        }
+        if !self.sweep_matches() || self.scanner_lost || self.phase != Phase::Browsing {
+            self.block_sweep(reason(engine::Error::Stale), None);
+            return;
+        }
+        let s = &mut self.sweep;
+        let (Some(ids), Some(mut blocked)) = (s.remaining.take(), s.blocked_groups.take()) else {
+            return;
+        };
+        let original = s
+            .original
+            .take()
+            .unwrap_or_else(|| self.selection.set.clone());
+        if let Some(old) = s.skipped.take() {
+            let old = Arc::unwrap_or_clone(old);
+            blocked.groups.extend(old.groups);
+            blocked
+                .groups
+                .sort_by_cached_key(|g| locate::path_of(&blocked.scan, g.root));
+        }
+        let skipped = Diagnostics::new(blocked.scan, blocked.groups);
+        self.selection.set = ids;
+        self.selection_changed();
+        self.sweep.original = Some(original);
+        self.sweep.skipped = Some(Arc::new(skipped));
+        self.begin_sweep();
     }
     fn begin_sweep(&mut self) {
         let error = if !self.sweep.available {
@@ -465,7 +638,13 @@ impl App {
         };
         self.dismiss_details();
         let s = &mut self.sweep;
-        s.binding = Some((scan.identity().clone(), s.revision));
+        s.binding = Some(Arc::new(engine::Selection::capture(
+            &scan,
+            s.revision,
+            &self.selection.set,
+        )));
+        s.report_anchor = Default::default();
+        s.report_top = Default::default();
         s.page = Page::Preparing;
         s.cancelling = false;
         s.drawn = false;
@@ -514,14 +693,24 @@ impl App {
             Page::Blocked => {
                 if cancel || k.code == Enter {
                     self.discard_preview();
+                } else if press && k.code == Char('s') {
+                    self.review_remaining();
                 } else if press && matches!(k.code, Char('4' | 'r')) {
+                    let focus = self
+                        .sweep
+                        .blocked_groups
+                        .as_ref()
+                        .or(self.sweep.skipped.as_deref())
+                        .and_then(|d| d.groups.first())
+                        .map(|g| g.root)
+                        .filter(|_| self.sweep_matches());
+                    self.discard_preview();
                     if k.code == Char('4')
-                        && let Some(root) = self.sweep.blocked_root
+                        && let Some(root) = focus
                         && let Some(i) = self.selection.rows.iter().position(|&id| id == root)
                     {
                         self.selection.cursor.index = i;
                     }
-                    self.discard_preview();
                     // Normal handling keeps the row visible or asks to rescan.
                     return false;
                 } else {
@@ -598,7 +787,7 @@ impl App {
 
     fn scroll_sweep(&mut self, k: &KeyEvent) {
         let s = &mut self.sweep;
-        if s.page == Page::Report {
+        if s.paged() {
             s.scroll_report(self.size, k);
         } else {
             let h = self.size.1.saturating_sub(6) as usize;
@@ -623,6 +812,8 @@ impl App {
     }
 
     fn swept(&mut self, record: Arc<Record>) {
+        self.sweep.original = None;
+        self.sweep.skipped = None;
         self.sweep.record = Some(record);
         self.open_report();
         self.sweep.preview = None;
@@ -711,6 +902,9 @@ impl App {
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 impl App {
+    pub(crate) fn sweep_blocked(&self) -> bool {
+        self.sweep.page == Page::Blocked
+    }
     pub(crate) fn confirming_sweep(&self) -> bool {
         self.sweep.page == Page::Confirm
     }

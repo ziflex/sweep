@@ -20,6 +20,7 @@
           │                    opens a group, Esc goes back)                                                 │
           │ Space              mark ordinary entries · - removes marks in Selection                          │
           │ W                  Sweep selected entries · review before permanent deletion (outside Review)    │
+          │ s when blocked     review remaining · skip blocked folders and all marks inside                  │
           │ V                  last Sweep report (outside Review)                                            │
           │ x / Ctrl+C         cancel active Sweep · Ctrl+C while cancelling quits                           │
           │ U                  clear the selection (asks first)                                              │
@@ -35,6 +36,5 @@
           │ L inspect          Run live checks from the Review summary (read-only)                           │
           │ x cancel           Stop live inspection or Review preparation                                    │
           │ v / D              Review category / full-plan diagnostics                                       │
-          │ U / p              Clear Review selection / prepare or retry a failed list                       │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close

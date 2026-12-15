@@ -14,5 +14,5 @@
 
 
  ↑↓ scroll · 1 / 5
- [ Cancel ]    Delete permanently
+ [ Cancel ]    Delete
  ← → choose · Enter · Esc cancel

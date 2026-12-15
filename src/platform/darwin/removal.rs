@@ -1,7 +1,8 @@
 //! The only native mutation boundary. No arbitrary path or recursive primitive.
 use super::{live::mount_status, meta_from_stat};
 use crate::execute::{
-    Attempt, Backend, Error, Observation, Step, check, component, parent_id, protected,
+    Attempt, Backend, CheckSource, Error, InspectionFailure, Observation, Step, check, component,
+    parent_id, protected,
 };
 use crate::platform::{Meta, attrbuf};
 use crate::scanner::CancelToken;
@@ -195,6 +196,7 @@ impl Native {
         scan: &ScanResult,
         n: Node<'_>,
         removing: bool,
+        source: &mut CheckSource,
         cancel: &CancelToken,
     ) -> Result<Binding, Error> {
         let path = n.path();
@@ -209,6 +211,7 @@ impl Native {
             return Err(Error::Protected);
         }
         let name = CString::new(raw).map_err(|_| Error::Changed)?;
+        *source = CheckSource::Parent;
         let expected = parent_id(scan, n)?;
         check(cancel)?;
         let fd = directory(parent)?;
@@ -231,9 +234,9 @@ impl Native {
         }
         if !removing && !self.parents.contains_key(&expected) {
             verify_chain(scan, n, parent, cancel)?;
-            self.parents.insert(expected, current);
         }
         check(cancel)?;
+        *source = CheckSource::Entry;
         spelling(&fd, &name)?;
         check(cancel)?;
         let m = entry(&fd, &name)?;
@@ -286,7 +289,6 @@ impl Native {
             if stamp(stat(&child)?, vol) != expected_dir {
                 return Err(Error::Changed);
             }
-            self.parents.insert(object(m), expected_dir);
         } else {
             let removed = self.decrements.get(&object(m)).copied().unwrap_or_default();
             if m.size != n.logical()
@@ -299,12 +301,14 @@ impl Native {
             }
         }
         check(cancel)?;
+        *source = CheckSource::Parent;
         verify_path(&fd, parent)?;
         check(cancel)?;
         if stamp(stat(&fd)?, vol) != current {
             return Err(Error::Changed);
         }
         check(cancel)?;
+        *source = CheckSource::Entry;
         let last = entry(&fd, &name)?;
         if object(last) != object(m)
             || last.kind != m.kind
@@ -313,6 +317,14 @@ impl Native {
             || last.size != m.size
         {
             return Err(Error::Changed);
+        }
+        // A failed inspection must leave no partially verified parent
+        // stamp for a later sibling in the same read-only pass.
+        if !removing {
+            self.parents.insert(expected, current);
+            if n.is_dir() {
+                self.parents.insert(object(m), stamp(m, vol));
+            }
         }
         Ok(Binding {
             fd,
@@ -417,13 +429,16 @@ impl Backend for Native {
         scan: &ScanResult,
         n: Node<'_>,
         cancel: &CancelToken,
-    ) -> Result<(), Error> {
-        self.bind(scan, n, false, cancel).map(drop)
+    ) -> Result<(), InspectionFailure> {
+        let mut source = CheckSource::Entry;
+        self.bind(scan, n, false, &mut source, cancel)
+            .map(drop)
+            .map_err(|error| InspectionFailure { source, error })
     }
 
     fn apply(&mut self, step: Step<'_>, cancel: &CancelToken) -> Result<Attempt, Error> {
         let (scan, n) = step.entry();
-        let b = self.bind(scan, n, true, cancel)?;
+        let b = self.bind(scan, n, true, &mut CheckSource::Entry, cancel)?;
         let flags = if n.is_dir() {
             AtFlags::REMOVEDIR
         } else {

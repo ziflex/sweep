@@ -2360,7 +2360,7 @@ impl App {
 
     /// Recomputes the selection list, synchronous totals and requests the
     /// selection-local accounting.
-    fn selection_changed(&mut self) {
+    pub(super) fn selection_changed(&mut self) {
         self.sweep.revision += 1;
         self.discard_preview();
         let Some(res) = self.result().cloned() else {

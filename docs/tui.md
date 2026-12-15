@@ -275,6 +275,7 @@ result.
 | `I` | open the details panel if needed and focus it, so the movement keys scroll it (a modal is always focused) |
 | in details: ↑/k ↓/j · PgUp PgDn ^U ^D · Home/g End/G · Esc | scroll a line · a page · to the top / end · return focus to the list (panel) or close (modal) |
 | `W` outside Review | prepare a manual Sweep of ordinary marks |
+| `s` on a blocked Sweep, when offered | skip entire blocked groups and review the remainder |
 | `x` or Ctrl+C during manual Sweep preparation or execution | request cancellation. Press Ctrl+C while cancelling to quit |
 | `V` outside Review | reopen the latest Sweep report in this session |
 | `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
@@ -311,18 +312,29 @@ protection stops preparation with a reason. There is no override. Read the
    or an unavailable warning if analysis was unfinished. Labels are
    advisory. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
 
-   **If Sweep is blocked**, nothing was deleted and your marks remain.
-   One entry can block the whole selection, including a file inside a
-   marked folder. Press `4` to open Selection. When Sweep can identify
-   the affected mark, it highlights that entry or the outermost marked
-   folder containing it. Use `-` to unmark it if you want to review the
-   rest. Nested marks remain selected independently. Or press `r` on the
-   blocked screen to confirm a rescan. Check which marks survived the
-   rescan, then press `W` for a fresh review. Esc or Enter simply returns.
+   **Nothing deleted** means the selection failed a check. Read the
+   reasons under each affected top-level item. The counts distinguish
+   explicit marks from top-level items when a folder covers other marks.
+   If a directory check failed, some children may be unexamined.
+
+   - **`s` Review remaining** skips each whole blocked folder and every
+     mark inside it, including hidden or filtered entries. It opens a fresh
+     read-only check of the other groups. Read **Skipped groups** first,
+     then scroll through the updated totals, included roots and warnings.
+     If another group fails, review it explicitly with `s` again. Earlier
+     exclusions stay visible. The shortcut is unavailable if nothing
+     remains or Sweep cannot isolate the failure.
+   - **`4` Selection** restores the original marks and highlights the first
+     affected mark when known. Manually removing a folder mark with `-`
+     leaves its separately marked children selected.
+   - **`r` Rescan** restores the marks before asking for confirmation.
+     Check which marks survived and press `W` for a new review. Esc or
+     Enter on the blocked screen returns to the original marks.
 
 3. **Choose.** There is no Trash, backup or undo. Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
-   confirmation. To permanently delete, use → or Tab to focus **Delete
-   permanently**, then press Enter after the new focus appears. ← or Tab
+   confirmation. Cancelling a reduced review before dispatch restores
+   the original marks on the same scan. To permanently delete, use → or
+   Tab to focus **Delete**, then press Enter after the new focus appears. ← or Tab
    pressed before that frame resets focus to **Cancel**. A resize
    resets the choice.
 4. **Follow progress.** The worker validates the full request again and
@@ -338,7 +350,8 @@ protection stops preparation with a reason. There is no override. Read the
    [bounded wait for the report](#terminal-safety-and-signals).
 5. **Read the outcome.** The report lists entries in operation order and
    distinguishes confirmed removals, failed calls, uncertain effects and
-   unattempted entries. A failed call may also have an uncertain effect.
+   unattempted entries. Skipped groups appear separately in the report
+   and its `V` replay. They were outside the operation list. A failed call may also have an uncertain effect.
    Even with zero confirmed removals, a successful call with an unclear
    result may have deleted an entry. A stop after any confirmed removal is
    partial. Use ↑/↓ or `j`/`k` to read each wrapped row of a long path.
@@ -362,10 +375,14 @@ protection stops preparation with a reason. There is no override. Read the
 
 ### Screenshots
 
-These monochrome captures render the text of the tested 100×18
+These monochrome captures render the text of tested 80×24 and 100×18
 `TestBackend` frames using synthetic paths. See the
 [40×10 confirmation](screens/sweep-narrow.png) for a narrow terminal.
 The native filesystem checks use separate confined fixtures.
+
+![Blocked Sweep with one failed group](screens/sweep-blocked.png)
+
+![Review remaining with the skipped group above the updated totals](screens/sweep-remaining.png)
 
 ![Confirmation with Cancel focused](screens/sweep-confirm.png)
 

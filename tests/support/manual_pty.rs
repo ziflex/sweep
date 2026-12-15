@@ -162,19 +162,37 @@ fn run_child(test: &str, mode: Mode, marker: &[u8]) -> (Pty, Termios, ExitStatus
     let child = command.spawn().unwrap();
     pty.wait_for(b"first.bin");
     pty.send(b" W");
-    pty.wait_for(b"Delete permanently");
-    // An inert scroll proves the prompt frame was committed. Ratatui
-    // emits only changed cells, so the footer can be fragmented.
-    pty.seen.clear();
-    pty.send(b"G");
-    pty.wait_for(b"\x1b[3;2H");
-    pty.seen.clear();
+    // Ratatui writes cell diffs. Check the entire action row on the
+    // reconstructed screen, including focus, across successive frames.
+    let mut parser = vt100::Parser::new(22, 100, 0);
+    parser.process(&pty.seen);
+    let mut wait = |pty: &mut Pty, buttons: &str, position: &str| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let screen = parser.screen().contents();
+            if screen
+                .lines()
+                .nth(20)
+                .is_some_and(|row| row.trim() == buttons)
+                && screen.contains(position)
+            {
+                break;
+            }
+            let data = pty
+                .rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|_| panic!("missing {buttons} {position} in {screen}"));
+            parser.process(&data);
+            pty.seen.extend(data);
+        }
+    };
+    wait(&mut pty, "[ Cancel ]    Delete", "scroll · 1 /");
+    pty.send(b"j");
+    wait(&mut pty, "[ Cancel ]    Delete", "scroll · 2 /");
     pty.send(b"\x1b[C");
-    pty.wait_for(b"Delete permanently ]");
-    // Synchronize with a further frame, not a partial focus write.
-    pty.seen.clear();
-    pty.send(b"g");
-    pty.wait_for(b"\x1b[3;2H");
+    wait(&mut pty, "Cancel    [ Delete ]", "scroll · 2 /");
+    pty.send(b"k");
+    wait(&mut pty, "Cancel    [ Delete ]", "scroll · 1 /");
     pty.send(b"\r");
     if let Some((_dir, socket)) = ready {
         assert_eq!(socket.recv(&mut [0]).unwrap(), 1);

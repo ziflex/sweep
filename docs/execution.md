@@ -14,7 +14,7 @@ read-only. See the [controls and screenshots](tui.md#manual-sweep) and
    and no confirmation option. The displayed totals use stored logical
    and per-path allocated bytes of the effective roots.
 2. The confirmation opens on **Cancel**. A deliberate focus change and
-   a subsequent Enter on **Delete permanently** are required. The input
+   a subsequent Enter on **Delete** are required. The input
    thread timestamps events when it reads them. Right, Tab or BackTab can
    arm deletion only after the prompt frame. Enter must follow the frame
    showing the new focus. An early Left or toggle can still disarm Delete.
@@ -31,6 +31,36 @@ read-only. See the [controls and screenshots](tui.md#manual-sweep) and
    checks the captured selection again and repeats full validation before
    issuing any removal step. One consumed step permits one descriptor-relative
    call. Nothing discovered during validation expands the reviewed scope.
+
+## Read-only blocker collection
+
+The serial worker walks the selected scopes in scan order, using the same
+snapshot checks and native inspection as ordinary preflight. Each outermost
+mark owns its explicitly marked descendants. A blocker record identifies
+that group, the failed check, the known entry or directory and any incomplete
+coverage. Progress is sampled separately and never determines membership.
+Snapshot evidence remains available below a failed binding. Live checks
+stop at that binding and continue on independently verifiable branches.
+A directory mismatch alone does not identify a changed child.
+
+A completed pass can return either a request or grouped diagnostics. Only
+the latter can offer **Review remaining**, and only with both blocked and
+independent groups. Account or backend initialization failure, interruption,
+cancellation, invalid state, worker loss or ambiguous overlap prevents
+any split. A blocked result carries no executable request.
+
+Pressing `s` replaces ordinary marks with the remaining explicit marks
+through the normal revision and accounting update. A fresh worker job
+constructs a new backend and checks that exact selection together. Each
+additional exclusion requires another explicit `s`. Skipped groups stay
+visible above the reduced review. Cancelling or leaving for Selection or
+Rescan restores the original marks with a new revision only if the same
+scan, revision and reduced membership still match. A newer edit wins.
+
+After confirmation the executor stops at the first failure, including
+during full revalidation. There is no skip or retry during execution.
+Skipped groups and their reasons are displayed separately from operation
+results, including in `V`. They never count as failed or unattempted.
 
 ## What a request means
 
@@ -82,16 +112,17 @@ requirement, privilege elevation, permission repair or delegation.
 **R3 protection review.** Retain all R1 checks. A user can select an
 ordinary file in a project, an individual hard link, a symlink or an entire
 complete build directory. Selecting an enclosing home, a protected system
-location or a tree containing unsupported entries blocks the whole
-selection. A writable shared directory can contain files owned by someone
+location or a tree containing unsupported entries blocks confirmation of
+that selection. A fresh review can omit the entire affected group.
+A writable shared directory can contain files owned by someone
 else. Local APFS can also host synced data, application state and private
 documents. Neither a successful check nor an absent label implies that
 deletion is advisable. There is no process exclusion or synchronization
 with another machine. Review the [residual risks](#residual-risks) before confirming.
 
 The blanket protection of `/private/var` also excludes per-user temporary
-caches under `/private/var/folders`. The whole-request veto on special
-objects can block an otherwise ordinary directory containing a socket.
+caches under `/private/var/folders`. The veto on special objects can block
+an otherwise ordinary directory containing a socket.
 Both are conservative usability costs. Selecting individual supported
 siblings remains possible outside protected trees. A successful preview
 checks identity and structure but cannot promise that the OS will allow
@@ -226,7 +257,11 @@ runtime, both Darwin metadata backends and the interactive issuer inside
 this same isolation. It verifies a default cancellation, a change after
 preview, overlapping marks, an ordinary file, hidden content, a symlink,
 a hard link and refresh. It checks the remaining names, identities,
-contents and link count on disk independently of scanner output. Run
+contents and link count on disk independently of scanner output.
+`execute::fixtures::interactive_review_remaining` uses both readers in the
+same sandbox, changes a nested file after scanning and checks that only the
+reviewed sibling is removed. It verifies the skipped entries, sentinel,
+report replay and refreshed scan. Run
 `cargo test --locked --lib tui::sweep::` for deterministic controls
 including pseudoterminal children with a gated simulated call. The keyboard
 cases send two raw Ctrl+C bytes through the master, with the cancellation

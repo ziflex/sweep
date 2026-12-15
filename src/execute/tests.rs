@@ -149,12 +149,17 @@ struct Fake {
     veto: Option<Error>,
 }
 impl Backend for Fake {
-    fn inspect(&mut self, _: &ScanResult, _: Node<'_>, _: &CancelToken) -> Result<(), Error> {
+    fn inspect(
+        &mut self,
+        _: &ScanResult,
+        _: Node<'_>,
+        _: &CancelToken,
+    ) -> Result<(), InspectionFailure> {
         self.inspected += 1;
         if self.inspected == 4
             && let Some(reason) = self.veto
         {
-            return Err(reason);
+            return Err(reason.into());
         }
         Ok(())
     }
@@ -293,4 +298,161 @@ fn distinguish_failure_and_uncertain_success() {
             ))
         );
     }
+}
+
+#[test]
+fn preview_scopes_failures_by_origin_and_stops_at_unverified_parent() {
+    let scan = tree(Kind::File, State::Scanned, false);
+    let cancel = CancelToken::new();
+    let mut checked = vec![];
+    let result = Request::prepare_with(
+        scan.clone(),
+        selection(&scan),
+        &cancel,
+        |_| {},
+        |n| {
+            checked.push(n.id());
+            if n.id() == NodeId(3) {
+                Err(InspectionFailure {
+                    source: CheckSource::Parent,
+                    error: Error::Changed,
+                })
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap();
+    let Preparation::Blocked(blocked) = result else {
+        panic!("incomplete tree approved")
+    };
+    assert_eq!(checked, [NodeId(1), NodeId(3), NodeId(2)]);
+    assert_eq!(blocked.groups.len(), 1);
+    let group = &blocked.groups[0];
+    assert_eq!(group.root, NodeId(1));
+    assert_eq!(group.findings.len(), 1);
+    assert_eq!(group.findings[0].node, group.root);
+    assert!(group.findings[0].unchecked_contents);
+    assert_eq!(blocked.remaining, [NodeId(2)].into());
+    for cause in [
+        Error::Internal,
+        Error::Cancelled,
+        Error::Stale,
+        Error::Io(libc::EBADF),
+    ] {
+        let result = Request::prepare_with(
+            scan.clone(),
+            selection(&scan),
+            &cancel,
+            |_| {},
+            |n| {
+                if n.id() == NodeId(2) {
+                    Err(cause.into())
+                } else {
+                    Err(Error::Protected.into())
+                }
+            },
+        );
+        assert_eq!(result.unwrap_err(), cause);
+    }
+    let result = Request::prepare_with(
+        scan.clone(),
+        selection(&scan),
+        &cancel,
+        |_| {},
+        |n| {
+            if n.id() == NodeId(2) {
+                cancel.cancel();
+            }
+            Err(Error::Changed.into())
+        },
+    );
+    assert_eq!(result.unwrap_err(), Error::Cancelled);
+}
+
+#[test]
+fn attachment_inside_blocked_scope_forbids_any_partition() {
+    let mut b = ScanBuilder::new();
+    let dir = Meta {
+        kind: Kind::Dir,
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        ..Meta::default()
+    };
+    let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+    let folder = b
+        .add_children(
+            root,
+            [
+                ChildSpec {
+                    name: b"gap",
+                    kind: Kind::Dir,
+                    meta: Some(&Meta { ino: 2, ..dir }),
+                    state: State::Excluded,
+                },
+                ChildSpec {
+                    name: b"other",
+                    kind: Kind::Dir,
+                    meta: Some(&Meta { ino: 3, ..dir }),
+                    state: State::Scanned,
+                },
+            ],
+        )
+        .unwrap();
+    let nested = b
+        .add_tree(
+            b"/fixture/gap/independent",
+            &Meta { ino: 4, ..dir },
+            State::Scanned,
+        )
+        .unwrap();
+    let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+    let marks = Selection::capture(&scan, 1, &[folder, NodeId(2), nested].into());
+    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}, |_| Ok(()));
+    assert_eq!(result.unwrap_err(), Error::Changed);
+
+    // An already-visited alias and a marked file under the directory's
+    // other spelling are not independent, even in one arena tree.
+    let mut b = ScanBuilder::new();
+    let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+    let same = Meta { ino: 2, ..dir };
+    let alias = b
+        .add_children(
+            root,
+            [
+                ChildSpec {
+                    name: b"alias",
+                    kind: Kind::Dir,
+                    meta: Some(&same),
+                    state: State::AlreadyVisited,
+                },
+                ChildSpec {
+                    name: b"original",
+                    kind: Kind::Dir,
+                    meta: Some(&same),
+                    state: State::Scanned,
+                },
+            ],
+        )
+        .unwrap();
+    let child = b
+        .add_children(
+            NodeId(2),
+            [ChildSpec {
+                name: b"child",
+                kind: Kind::File,
+                meta: Some(&Meta {
+                    kind: Kind::File,
+                    ino: 3,
+                    ..dir
+                }),
+                state: State::Scanned,
+            }],
+        )
+        .unwrap();
+    let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+    let marks = Selection::capture(&scan, 1, &[alias, child].into());
+    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}, |_| Ok(()));
+    assert_eq!(result.unwrap_err(), Error::Changed);
 }

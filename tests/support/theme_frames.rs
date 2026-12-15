@@ -201,21 +201,21 @@ fn explorer_and_confirmation() {
     t.resize(80, 14);
     let [_, _, dark, light] = frames(&mut t, "confirm");
     for (b, danger) in [(&dark, Rgb(255, 151, 143)), (&light, Rgb(179, 27, 52))] {
-        assert!(screen_text(b).contains("[ Cancel ]    Delete permanently"));
+        assert!(screen_text(b).contains("[ Cancel ]    Delete"));
         assert_eq!(b[(1, 0)].fg, danger);
         assert_eq!(b[(15, 12)].fg, danger);
         assert_ne!(b[(2, 12)].bg, b[(15, 12)].bg);
     }
     t.key(KeyCode::Right);
     for b in &frames(&mut t, "delete")[2..] {
-        assert!(screen_text(b).contains("[ Delete permanently ]"));
+        assert!(screen_text(b).contains("Cancel    [ Delete ]"));
         assert_eq!(b[(15, 12)].fg, Rgb(255, 188, 190));
         assert_eq!(b[(14, 13)].symbol(), "E");
         assert_eq!(b[(14, 13)].fg, b[(1, 0)].fg);
         assert_ne!(b[(2, 12)].bg, b[(15, 12)].bg);
     }
     t.resize(40, 10);
-    assert!(screen_text(&frames(&mut t, "")[2]).contains("[ Cancel ]"));
+    assert!(screen_text(&frames(&mut t, "")[2]).contains("[ Cancel ]    Delete"));
     t.key(KeyCode::Esc);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     t.resize(80, 24);

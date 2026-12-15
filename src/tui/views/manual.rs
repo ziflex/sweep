@@ -4,10 +4,8 @@ use crate::report::format_bytes;
 use crate::tui::sweep::{Page, Preview, Sweep};
 
 pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
-    let w = usize::from(size.0.saturating_sub(2)).max(1);
-    let wrap = |value: &str| details::wrap(value, w);
     match s.page {
-        Page::Blocked => s.blocked.iter().flat_map(|item| wrap(item)).collect(),
+        Page::Blocked => s.blocked.clone(),
         Page::Report => {
             let Some(r) = &s.record else { return vec![] };
             let mut lines = vec![r.counts.clone()];
@@ -100,19 +98,14 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
         }
         Page::Blocked | Page::Confirm | Page::Report => {
             let header = &s.lines;
-            let len = header.len()
-                + if s.page == Page::Report {
-                    s.record.as_ref().map_or(0, |r| r.len())
-                } else {
-                    0
-                };
+            let len = s.page_len();
             let refresh;
             let (title, subtitle, action, hint) =
                 if let Some(p) = s.preview.as_ref().filter(|_| s.page == Page::Confirm) {
                     let (cancel, delete) = if s.delete {
-                        (" Cancel", "[ Delete permanently ]")
+                        ("Cancel", "[ Delete ]")
                     } else {
-                        ("[ Cancel ]", "Delete permanently")
+                        ("[ Cancel ]", "Delete")
                     };
                     let buttons = if t.retro() {
                         Line::from(vec![
@@ -190,10 +183,20 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                     )
                 } else {
                     (
-                        "Sweep blocked",
-                        format!("{} selected · Nothing deleted", a.selection.set.len()),
-                        super::hints_line(t, " |4| Selection · |r| rescan", w, t.mark(), None),
-                        " |Esc| / |Enter| return",
+                        "Nothing deleted · Sweep blocked",
+                        s.blocked_counts.clone(),
+                        super::hints_line(
+                            t,
+                            if s.can_reduce() {
+                                " |s| Review remaining · |4| Selection"
+                            } else {
+                                " |4| Selection"
+                            },
+                            w,
+                            t.mark(),
+                            None,
+                        ),
+                        " |r| rescan · |Esc| / |Enter| return",
                     )
                 };
             rows.push(line(
@@ -220,30 +223,45 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
             };
             rows.push(line(&subtitle, subtitle_style));
             let limit = h - 3;
-            let position = if s.page == Page::Report {
+            let position = if s.paged() {
                 rows.extend(
                     s.report_rows((area.width, area.height))
                         .into_iter()
-                        .map(|part| line(&part, t.plain())),
+                        .map(|part| {
+                            line(
+                                &part,
+                                if t.retro() && s.page == Page::Blocked {
+                                    t.warn()
+                                } else {
+                                    t.plain()
+                                },
+                            )
+                        }),
                 );
                 s.report_top.item
             } else {
-                rows.extend(header.iter().skip(s.scroll).take(limit - 2).map(|v| {
-                    line(
-                        v,
-                        if t.retro() && s.page == Page::Blocked {
-                            t.warn()
-                        } else {
-                            t.plain()
-                        },
-                    )
-                }));
+                rows.extend(
+                    header
+                        .iter()
+                        .skip(s.scroll)
+                        .take(limit - 2)
+                        .map(|v| line(v, t.plain())),
+                );
                 s.scroll
             };
             rows.resize(limit, Line::default());
             rows.push(super::hints_line(
                 t,
-                &format!(" |↑↓| scroll · {} / {}", (position + 1).min(len), len),
+                &format!(
+                    " |↑↓| scroll · {} / {}{}",
+                    (position + 1).min(len),
+                    len,
+                    if s.skipped_count() > 0 {
+                        format!(" · {} skipped", s.skipped_count())
+                    } else {
+                        String::new()
+                    }
+                ),
                 w,
                 t.dim(),
                 None,

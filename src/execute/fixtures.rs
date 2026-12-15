@@ -554,12 +554,84 @@ fn mark(t: &mut crate::tui::Harness, path: &Path) {
 }
 fn confirm(t: &mut crate::tui::Harness) {
     use ratatui::crossterm::event::KeyCode;
-    assert!(t.render().contains("[ Cancel ]"));
+    assert!(t.render().contains("[ Cancel ]    Delete"));
     t.key(KeyCode::Right);
-    assert!(t.render().contains("[ Delete permanently ]"));
+    assert!(t.render().contains("Cancel    [ Delete ]"));
     t.key(KeyCode::Enter);
 }
 const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[test]
+fn interactive_review_remaining() {
+    supervise("execute::fixtures::interactive_review_remaining", |base| {
+        use ratatui::crossterm::event::KeyCode;
+        for reader in [Reader::Bulk, Reader::Fstatat] {
+            let tmp = tempfile::tempdir_in(base).unwrap();
+            let home = tmp.path();
+            let blocked = home.join("git-shadow");
+            let nested = blocked.join("nested");
+            let changed = nested.join("index");
+            let hidden = blocked.join(".hidden");
+            let other = home.join("git-shadow-copy");
+            let target = other.join("output");
+            let sentinel = home.join("unselected");
+            fs::create_dir_all(&nested).unwrap();
+            fs::create_dir(&other).unwrap();
+            for p in [&changed, &hidden, &target, &sentinel] {
+                fs::write(p, b"original").unwrap();
+            }
+            let survivors = [&blocked, &nested, &changed, &hidden, &sentinel];
+            let identity = |p: &Path| {
+                let m = fs::symlink_metadata(p).unwrap();
+                (m.dev(), m.ino())
+            };
+            let original = survivors.map(|p| identity(p));
+            let mut t = explorer(home, reader);
+            let before = t.app().result().unwrap().identity().clone();
+            for p in [&blocked, &nested, &hidden, &other] {
+                mark(&mut t, p);
+            }
+            fs::write(&changed, b"changed after scan").unwrap();
+            t.chars("W");
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+            let screen = t.render();
+            assert!(
+                screen.contains("1 blocked · 1 remaining") && screen.contains("nested/index"),
+                "{screen}"
+            );
+            t.chars("s");
+            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+            let screen = t.render();
+            assert!(
+                screen.contains("2 entries · 1 root") && screen.contains("Skipped groups"),
+                "{screen}"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            confirm(&mut t);
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+            assert!(t.settle());
+            let screen = t.render();
+            assert!(
+                screen.contains("2 confirmed removed")
+                    && screen.contains("git-shadow-copy/output")
+                    && screen.contains("Skipped groups")
+                    && screen.contains("nested/index"),
+                "{screen}"
+            );
+            assert!(!other.try_exists().unwrap());
+            assert_eq!(original, survivors.map(|p| identity(p)));
+            assert_eq!(fs::read(&changed).unwrap(), b"changed after scan");
+            for p in [&hidden, &sentinel] {
+                assert_eq!(fs::read(p).unwrap(), b"original");
+            }
+            assert_ne!(t.app().result().unwrap().identity(), &before);
+            assert!(t.app().selection.set.is_empty());
+            t.key(KeyCode::Esc);
+            t.chars("V");
+            assert!(t.render().contains("Skipped groups"));
+        }
+    });
+}
 
 #[test]
 fn interactive_native_sweep() {
