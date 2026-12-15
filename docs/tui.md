@@ -7,8 +7,10 @@ confirmation. Rescans and live inspections make new observations.
 Cargo Review is separate and cannot delete anything.
 
 ```bash
-sweep                         # on a terminal: explore the default targets
-sweep explore                 # same, explicitly
+sweep                         # explore the default targets in Midnight
+sweep --no-theme              # use your terminal’s background and colors
+sweep explore                 # explicitly explore the default targets
+sweep explore --no-theme ~/Developer
 sweep explore ~/Developer ~/.cache
 sweep explore ~/Library/Caches --sort logical --min-size 10MB
 sweep explore . --exclude node_modules --workers 4
@@ -35,9 +37,9 @@ Options shared with `scan`: `--exclude`, `--cross-devices`, `--workers`,
 
 ## Themes
 
-The explorer starts with **Terminal**, which uses your terminal's background
-and ANSI palette. Set `SWEEP_THEME` before starting either bare interactive
-`sweep` or `sweep explore`. The setting lasts for the session.
+Interactive `sweep` and `sweep explore` start in **Midnight** by default.
+Use `--no-theme` to keep your terminal’s own background and ANSI palette
+for one launch. This overrides `SWEEP_THEME` for that session.
 
 ```sh
 SWEEP_THEME=midnight sweep explore .
@@ -49,14 +51,16 @@ NO_COLOR=1 sweep explore .
 
 **Midnight** pairs mint and gold with a dark canvas. **Paper** uses pine
 and umber on a warm light canvas. Both need truecolor (24-bit RGB) support
-throughout the terminal session, including any multiplexer. Sweep never
-queries or changes the terminal palette. Unset `SWEEP_THEME` or choose
-`terminal` to return to your usual colors.
+throughout the terminal session, including any multiplexer. If support is
+limited, use `--no-theme` or set `export SWEEP_THEME=terminal` in your shell
+profile to keep **Terminal** as your default. Sweep ignores `COLORTERM`
+when choosing a theme and never queries or changes the terminal palette.
 
-A nonempty `NO_COLOR`, including `0`, overrides every theme and selects
+A nonempty `NO_COLOR`, including `0`, overrides even `--no-theme` and selects
 **Mono**. Mono keeps reverse video and emphasis without requesting colors.
-An empty `NO_COLOR` has no effect. Theme names are lowercase. Unset, empty,
-unrecognized or non-Unicode theme values fall back to Terminal silently.
+An empty `NO_COLOR` has no effect. Theme names are lowercase. Unset or empty
+`SWEEP_THEME` selects Midnight. Unknown or non-Unicode values silently
+fall back to Terminal.
 Theme selection leaves reports, JSON and terminal detection unchanged.
 
 The focus band tracks the cursor. A `*` marks a selected entry and a `+`

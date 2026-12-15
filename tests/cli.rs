@@ -478,6 +478,8 @@ fn explore_without_a_terminal_fails_cleanly() {
     for args in [
         &["explore"][..],
         &["explore", "~/proj"],
+        &["explore", "--no-theme", "~/proj"],
+        &["explore", "~/proj", "--no-theme"],
         &["explore", "--workers", "2"],
     ] {
         assert_eq!(e.run(args), 1, "{args:?}");
@@ -494,6 +496,7 @@ fn explore_validates_options_first() {
     assert_eq!(e.run(&["explore", "--follow-symlinks"]), 2);
     assert!(e.err.contains("never followed"), "{}", e.err);
     assert_eq!(e.run(&["explore", "--workers", "-1"]), 2);
+    assert_eq!(e.run(&["explore", "--no-theme", "--workers", "-1"]), 2);
     assert_eq!(e.run(&["explore", "--sort", "bogus"]), 2);
     assert_eq!(e.run(&["explore", "--min-size", "lots"]), 2);
     assert_eq!(e.run(&["explore", "--exclude", "["]), 2);
@@ -505,11 +508,58 @@ fn explore_validates_options_first() {
 #[test]
 fn bare_sweep_without_a_terminal_prints_the_report() {
     let mut e = Env::new();
-    assert_eq!(e.run(&[]), 0, "{}", e.err);
-    assert!(e.out.contains("macOS caches"), "{}", e.out);
-    assert!(!e.out.contains('\x1b'));
-    assert_eq!(e.run(&["--json"]), 0);
-    let _ = e.json();
+    // Only the start time and elapsed time vary between scans of this fixture.
+    let mut report = |flags: &[&str]| {
+        assert_eq!(e.run(flags), 0, "{}", e.err);
+        assert!(e.out.contains("macOS caches"), "{}", e.out);
+        assert!(!e.out.contains('\x1b') && !e.err.contains('\x1b'));
+        let (count, rest) = e.out.split_once(" entries in ").unwrap();
+        let (_, status_and_body) = rest.split_once(" (").unwrap();
+        let text = (count.to_owned(), status_and_body.to_owned(), e.err.clone());
+
+        assert_eq!(e.run(&[flags, &["--json"]].concat()), 0, "{}", e.err);
+        assert!(!e.out.contains('\x1b') && !e.err.contains('\x1b'));
+        let mut json = e.json();
+        assert_eq!(json["kind"], "scan");
+        let scan = json["scan"].as_object_mut().unwrap();
+        scan.remove("started_at");
+        scan.remove("duration_ms");
+        (text, json, e.err.clone())
+    };
+    assert_eq!(report(&[]), report(&["--no-theme"]));
+}
+
+#[test]
+fn no_theme_is_only_available_at_the_root_and_in_explore() {
+    let mut e = Env::new();
+    for (args, example) in [
+        (&["--help"][..], "sweep --no-theme"),
+        (
+            &["explore", "--help"],
+            "sweep explore --no-theme ~/Developer",
+        ),
+    ] {
+        assert_eq!(e.run(args), 0);
+        assert!(e.err.is_empty());
+        assert!(
+            e.out
+                .contains("Use your terminal’s colors instead of Sweep’s theme.")
+        );
+        assert!(e.out.contains(example));
+    }
+    for cmd in [
+        "scan",
+        "files",
+        "artifacts",
+        "plan",
+        "targets",
+        "disk",
+        "version",
+    ] {
+        assert_eq!(e.run(&[cmd, "--help"]), 0);
+        assert!(!e.out.contains("--no-theme"), "{cmd}");
+        assert_eq!(e.run(&[cmd, "--no-theme"]), 2, "{cmd}");
+    }
 }
 
 #[test]

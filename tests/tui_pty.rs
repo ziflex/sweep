@@ -17,8 +17,8 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use sweep::tui::Session;
 use sweep::tui::terminal::{Await, LEAVE_ALT, PASTE_OFF, Phase, Restoration, SHOW_CURSOR};
+use sweep::tui::{Session, Theme};
 
 include!("support/pty.rs");
 
@@ -64,7 +64,11 @@ fn explore_draws_and_q_restores_the_terminal() {
     // Exercise production wiring without marking anything for removal.
     #[cfg(target_arch = "aarch64")]
     {
-        pty.wait_for(b"W Sweep selected");
+        // Midnight styles the W separately, so the hint spans ANSI sequences.
+        pty.wait_for(b"Sweep selected");
+        let mut parser = vt100::Parser::new(30, 100, 0);
+        parser.process(&pty.seen);
+        assert!(parser.screen().contents().contains("W Sweep selected"));
         pty.send(b"W");
         pty.wait_for(b"Space selects entries");
     }
@@ -129,36 +133,59 @@ fn sigterm_restores_the_terminal_and_exits_130() {
     assert_restored(&pty, &before);
 }
 
-#[test]
-fn explicit_themes_only_colour_interactive_output() {
-    let (_d, h) = home();
-    for (theme, no_color, background) in [
-        ("midnight", "", Some("48;2;11;9;40")),
-        ("paper", "", Some("48;2;255;249;239")),
-        ("midnight", "0", None),
-        ("mono", "", None),
-    ] {
-        let mut pty = Pty::open(80, 24);
-        let before = tcgetattr(&pty.slave).unwrap();
-        let child = sweep(&h)
-            .env("SWEEP_THEME", theme)
-            .env("NO_COLOR", no_color)
-            .args(["explore", "proj"])
-            .stdin(pty.stdio())
-            .stdout(pty.stdio())
-            .stderr(pty.stdio())
-            .spawn()
-            .unwrap();
-        pty.wait_for(b"big.bin");
-        pty.send(b"q");
-        assert!(wait_exit(child).success());
-        pty.drain();
-        assert_restored(&pty, &before);
-        if let Some(rgb) = background {
-            assert!(contains(&pty.seen, rgb.as_bytes()), "{theme}");
-        } else {
-            assert!(!contains(&pty.seen, b"38;") && !contains(&pty.seen, b"48;"));
+fn assert_launch_theme(cmd: &mut Command, ready: &[u8], expected: Theme) {
+    let mut pty = Pty::open(80, 24);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = cmd
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_for(ENTER_ALT);
+    pty.wait_for(ready);
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+    let has = |seq: &[u8]| contains(&pty.seen, seq);
+    match expected {
+        Theme::Midnight => assert!(has(b"48;2;11;9;40"), "{cmd:?}"),
+        Theme::Paper => assert!(has(b"48;2;255;249;239"), "{cmd:?}"),
+        Theme::Terminal => {
+            // ANSI foreground (bar or warning), with the terminal's own background.
+            assert!(has(b"38;5;"), "{cmd:?}");
+            assert!(!has(b"38;2;") && !has(b"48;"), "{cmd:?}");
         }
+        Theme::Mono => assert!(!has(b"38;") && !has(b"48;"), "{cmd:?}"),
+    }
+}
+
+#[test]
+fn explore_uses_midnight_by_default_and_respects_overrides() {
+    let (_d, h) = home();
+    let plain = &["explore", "proj"][..];
+    let before = &["explore", "--no-theme", "proj"][..];
+    let after = &["explore", "proj", "--no-theme"][..];
+    for (args, theme, no_color, expected) in [
+        (plain, None, None, Theme::Midnight),
+        (before, None, None, Theme::Terminal),
+        (after, Some("paper"), None, Theme::Terminal),
+        (plain, Some("terminal"), None, Theme::Terminal),
+        (plain, Some("midnight"), Some(""), Theme::Midnight),
+        (plain, Some("paper"), None, Theme::Paper),
+        (plain, Some("mono"), None, Theme::Mono),
+        (plain, Some("midnight"), Some("0"), Theme::Mono),
+        (before, Some("paper"), Some("1"), Theme::Mono),
+    ] {
+        let mut cmd = sweep(&h);
+        if let Some(value) = theme {
+            cmd.env("SWEEP_THEME", value);
+        }
+        if let Some(value) = no_color {
+            cmd.env("NO_COLOR", value);
+        }
+        assert_launch_theme(cmd.args(args), b"big.bin", expected);
     }
 }
 
@@ -192,16 +219,18 @@ fn terminal_capabilities_control_report_progress_and_exploration() {
     let d = tempfile::tempdir_in("/private/tmp").unwrap();
     let h = d.path();
     std::fs::create_dir_all(h.join("Library/Caches/app")).unwrap();
-    let check = restricted_defaults(h, "dumb")
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert!(check.status.success());
-    let j: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
-    assert_eq!(j["issues"]["by_class"]["operation_not_permitted"], 4);
-    assert_eq!(j["scan"]["complete"], false);
+    for args in [&["--json"][..], &["--no-theme", "--json"]] {
+        let check = restricted_defaults(h, "dumb").args(args).output().unwrap();
+        assert!(check.status.success());
+        assert!(!check.stdout.contains(&0x1b));
+        let j: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+        assert_eq!(j["issues"]["by_class"]["operation_not_permitted"], 4);
+        assert_eq!(j["scan"]["complete"], false);
+    }
     for (term, args, progress, code) in [
         ("dumb", &[][..], false, 0),
+        ("dumb", &["--no-theme"], false, 0),
+        ("dumb", &["explore", "--no-theme", "."], false, 1),
         ("dumb", &["scan", "."], false, 0),
         ("dumb", &["explore", "."], false, 1),
         ("xterm", &["scan", "."], true, 0),
@@ -232,24 +261,28 @@ fn terminal_capabilities_control_report_progress_and_exploration() {
         assert_eq!(contains(&p.seen, b"\x1b[K"), progress, "{term} {args:?}");
         assert_eq!(p.seen.contains(&0x1b), progress);
     }
-    let mut p = Pty::open(100, 30);
-    let before = tcgetattr(&p.slave).unwrap();
-    let child = restricted_defaults(h, "xterm")
-        .stdin(p.stdio())
-        .stdout(p.stdio())
-        .stderr(p.stdio())
-        .spawn()
-        .unwrap();
-    p.wait_for(ENTER_ALT);
-    p.wait_for(b" sweep ");
-    p.send(b"q");
-    assert_eq!(wait_exit(child).code(), Some(0));
-    p.drain();
-    assert_restored(&p, &before);
+    assert_launch_theme(
+        &mut restricted_defaults(h, "xterm"),
+        b" sweep ",
+        Theme::Midnight,
+    );
+    for paper in [false, true] {
+        let mut cmd = restricted_defaults(h, "xterm");
+        if paper {
+            cmd.env("SWEEP_THEME", "paper");
+        }
+        // Wait for the confined scan's warning so Terminal can be distinguished from Mono.
+        assert_launch_theme(cmd.arg("--no-theme"), b"38;5;", Theme::Terminal);
+    }
 
-    for term in ["xterm", "dumb"] {
+    for (term, args) in [
+        ("xterm", &[][..]),
+        ("xterm", &["--no-theme"]),
+        ("dumb", &[]),
+    ] {
         let mut p = Pty::open(100, 30);
         let out = restricted_defaults(h, term)
+            .args(args)
             .stdin(p.stdio())
             .stdout(Stdio::piped())
             .stderr(p.stdio())
@@ -273,7 +306,6 @@ fn bare_sweep_on_a_terminal_opens_the_explorer() {
     let mut pty = Pty::open(120, 40);
     let before = tcgetattr(&pty.slave).unwrap();
     let child = sweep(&h)
-        .env("SWEEP_THEME", "midnight")
         .stdin(pty.stdio())
         .stdout(pty.stdio())
         .stderr(pty.stdio())
