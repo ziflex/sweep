@@ -70,7 +70,7 @@ struct Job {
 #[derive(Debug)]
 pub(in crate::tui) enum Reply {
     Ready(engine::Request, Arc<Preview>, u16, Vec<String>),
-    Blocked(String),
+    Blocked(String, Option<NodeId>),
     Finished(Arc<Record>),
 }
 #[derive(Debug)]
@@ -130,12 +130,7 @@ fn serve(job: Job, factory: &Factory) {
                 let lines = super::super::views::preview_lines(&display, width);
                 Ok::<_, engine::Error>(Reply::Ready(req, Arc::new(display), width, lines))
             })();
-            result.unwrap_or_else(|e| {
-                Reply::Blocked(match current {
-                    Some(id) => format!("{} · {}", reason(e), path(&scan, id)),
-                    None => reason(e),
-                })
-            })
+            result.unwrap_or_else(|e| Reply::Blocked(blocked_reason(&scan, e, current), current))
         }
         Work::Commit(req, selection, decision, retained) => {
             let native = engine::check(&cancel).and_then(|_| factory());
@@ -280,10 +275,7 @@ impl Runtime {
         };
         if let Err(message) = self.try_sweep(action) {
             self.manual.reset();
-            self.app.sweep.page = Page::Blocked;
-            self.app.sweep.message = message;
-            self.app.sweep.preview = None;
-            self.app.sweep_resize();
+            self.app.block_sweep(message, None);
         }
     }
 
@@ -394,14 +386,9 @@ impl Runtime {
                         return;
                     }
                 }
-                other => {
-                    s.page = Page::Blocked;
-                    s.message = match other {
-                        Ok(Reply::Blocked(msg)) => msg,
-                        Ok(_) => reason(engine::Error::Stale),
-                        Err(_) => "Preparation worker failed".into(),
-                    };
-                }
+                Ok(Reply::Blocked(message, current)) => return a.block_sweep(message, current),
+                Ok(_) => return a.block_sweep(reason(engine::Error::Stale), None),
+                Err(_) => return a.block_sweep("Preparation worker failed".into(), None),
             }
             self.app.sweep_resize();
         }

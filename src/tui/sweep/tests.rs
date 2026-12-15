@@ -328,6 +328,79 @@ fn cancelled_stale_and_unsupported_never_dispatch() {
 }
 
 #[test]
+fn blocked_descendant_keeps_marks_and_locates_the_selected_folder() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/cache/data", 8192, 8192)
+        .file("/r/cache/sub/metadata.json", 1, 1)
+        .fail_lstat("/r/cache/sub/metadata.json", libc::EACCES);
+    for i in 0..26 {
+        fs.file(&format!("/r/a-{i}"), 1, 1);
+    }
+    let Case { mut t, calls, .. } = fixture_case(fs, Behavior::Remove, false);
+    t.chars(&" ".repeat(26));
+    let marks = t.app().selection.set.clone();
+    assert_eq!(marks.len(), 27);
+    t.chars("W");
+    assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Blocked));
+    let screen = t.render();
+    for label in [
+        "27 selected · Nothing deleted",
+        "permission denied",
+        "Selected folder · /r/cache",
+        "Blocked entry · /r/cache/sub/metadata.json",
+        "4 Selection",
+        "r rescan",
+    ] {
+        assert!(screen.contains(label), "{label}\n{screen}");
+    }
+    assert!(!screen.contains("Delete permanently"));
+    t.resize(40, 10);
+    assert!(t.render().contains("27 selected · Nothing deleted"));
+    t.key(KeyCode::End);
+    assert!(t.render().contains("metadata.json"));
+    t.chars("4");
+    assert_eq!(t.app().view, View::Selection);
+    assert_eq!(t.app().selection.set, marks);
+    let folder = t.app().highlighted().unwrap();
+    assert_eq!(path(t.app().result().unwrap(), folder), "/r/cache");
+    t.chars("-");
+    assert!(!t.app().is_selected(folder));
+    t.resize(100, 18);
+    prompt(&mut t);
+    assert_eq!(t.app().sweep.preview.as_ref().unwrap().total, 26);
+    t.key(KeyCode::Esc);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn blocked_identity_rescan_requires_confirmation_and_reconciles_marks() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/unknown", 32, 32)
+        .set_btime("/r/unknown", 0)
+        .file("/r/other", 1, 1);
+    let Case { mut t, calls, .. } = fixture_case(fs, Behavior::Remove, false);
+    t.chars(" W");
+    assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Blocked));
+    let screen = t.render();
+    assert!(
+        screen.contains("file creation time unavailable"),
+        "{screen}"
+    );
+    assert!(screen.contains("Blocked entry · /r/unknown"));
+    assert!(!screen.contains("Selected folder"));
+    t.chars("r");
+    assert_eq!(t.app().sweep.page, Page::Closed);
+    assert!(matches!(t.app().mode, Mode::Confirm(_)));
+    assert_eq!(t.app().selection.set.len(), 2);
+    t.chars("y");
+    assert!(t.settle());
+    assert_eq!(t.app().selection.set.len(), 1);
+    assert_eq!(t.app().selection.dropped[0].path, b"/r/unknown");
+    assert_eq!(t.app().sweep.page, Page::Closed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn review_is_separate_and_protections_cannot_be_confirmed() {
     let Case { mut t, calls, .. } = case(Behavior::Remove, false);
     t.chars("7W");

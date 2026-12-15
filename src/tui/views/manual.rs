@@ -7,7 +7,7 @@ pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
     let w = usize::from(size.0.saturating_sub(2)).max(1);
     let wrap = |value: &str| details::wrap(value, w);
     match s.page {
-        Page::Blocked => wrap(&s.message),
+        Page::Blocked => s.blocked.iter().flat_map(|item| wrap(item)).collect(),
         Page::Report => {
             let Some(r) = &s.record else { return vec![] };
             let mut lines = vec![r.counts.clone()];
@@ -191,11 +191,8 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                 } else {
                     (
                         "Sweep blocked",
-                        "No deletion requested".into(),
-                        line(
-                            "Review the selection before retrying",
-                            if t.retro() { t.warn() } else { t.mark() },
-                        ),
+                        format!("{} selected · Nothing deleted", a.selection.set.len()),
+                        super::hints_line(t, " |4| Selection · |r| rescan", w, t.mark(), None),
                         " |Esc| / |Enter| return",
                     )
                 };

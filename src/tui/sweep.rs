@@ -156,6 +156,38 @@ fn reason(err: engine::Error) -> String {
     .into()
 }
 
+/// Explain the failed check using only evidence from the reviewed scan.
+fn blocked_reason(scan: &ScanResult, err: engine::Error, current: Option<NodeId>) -> String {
+    use crate::{platform::ErrClass, storage::State};
+    if err != engine::Error::Incomplete {
+        return reason(err);
+    }
+    if scan.info().interrupted {
+        return "The scan was interrupted. Rescan before retrying.".into();
+    }
+    let Some(id) = current else {
+        return reason(err);
+    };
+    let node = scan.node(id);
+    if let Some(issue) = node
+        .issues()
+        .iter()
+        .find(|i| i.class() != ErrClass::SymlinkNotFollowed)
+    {
+        return format!("Incomplete scan · {}", issue.err.reason());
+    }
+    if node.state() != State::Scanned {
+        return format!(
+            "Incomplete scan · {}",
+            super::app::state_label(node.state())
+        );
+    }
+    if node.object_id().is_some_and(|id| id.weak()) {
+        return "Could not verify identity · file creation time unavailable".into();
+    }
+    "Could not verify the entry or its parent. Rescan before retrying.".into()
+}
+
 #[derive(Debug)]
 pub(super) struct Record {
     pub outcome: &'static str,
@@ -297,7 +329,8 @@ pub(super) struct Sweep {
     pub available: bool,
     pub preview: Option<Arc<Preview>>,
     pub record: Option<Arc<Record>>,
-    pub message: String,
+    pub blocked: Vec<String>,
+    blocked_root: Option<NodeId>,
     pub progress: String,
     pub counts: String,
     pub current: String,
@@ -375,9 +408,39 @@ impl App {
             s.page = Page::Closed;
             s.binding = None;
             s.preview = None;
+            s.blocked.clear();
+            s.blocked_root = None;
             s.lines.clear();
             s.action = Some(Action::Discard);
         }
+    }
+    fn block_sweep(&mut self, message: String, current: Option<NodeId>) {
+        let mut details = vec![message];
+        let mut root = None;
+        if let Some(id) = current
+            && let Some(scan) = self.result()
+            && self.sweep.binding.as_ref() == Some(&(scan.identity().clone(), self.sweep.revision))
+        {
+            // Nested marks are covered by the outermost selected directory.
+            let mut cursor = Some(id);
+            while let Some(n) = cursor {
+                if self.is_selected(n) {
+                    root = Some(n);
+                }
+                cursor = scan.node(n).parent();
+            }
+            if let Some(folder) = root.filter(|&n| n != id) {
+                details.push(format!("Selected folder · {}", path(scan, folder)));
+            }
+            details.push(format!("Blocked entry · {}", path(scan, id)));
+        }
+        let s = &mut self.sweep;
+        s.page = Page::Blocked;
+        s.scroll = 0;
+        s.preview = None;
+        s.blocked = details;
+        s.blocked_root = root;
+        self.sweep_resize();
     }
     fn begin_sweep(&mut self) {
         let error = if !self.sweep.available {
@@ -451,6 +514,16 @@ impl App {
             Page::Blocked => {
                 if cancel || k.code == Enter {
                     self.discard_preview();
+                } else if press && matches!(k.code, Char('4' | 'r')) {
+                    if k.code == Char('4')
+                        && let Some(root) = self.sweep.blocked_root
+                        && let Some(i) = self.selection.rows.iter().position(|&id| id == root)
+                    {
+                        self.selection.cursor.index = i;
+                    }
+                    self.discard_preview();
+                    // Normal handling keeps the row visible or asks to rescan.
+                    return false;
                 } else {
                     self.scroll_sweep(&k);
                 }

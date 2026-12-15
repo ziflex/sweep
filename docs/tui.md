@@ -310,6 +310,16 @@ protection stops preparation with a reason. There is no override. Read the
    Classification shows representative direct and inherited labels,
    or an unavailable warning if analysis was unfinished. Labels are
    advisory. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
+
+   **If Sweep is blocked**, nothing was deleted and your marks remain.
+   One entry can block the whole selection, including a file inside a
+   marked folder. Press `4` to open Selection. When Sweep can identify
+   the affected mark, it highlights that entry or the outermost marked
+   folder containing it. Use `-` to unmark it if you want to review the
+   rest. Nested marks remain selected independently. Or press `r` on the
+   blocked screen to confirm a rescan. Check which marks survived the
+   rescan, then press `W` for a fresh review. Esc or Enter simply returns.
+
 3. **Choose.** There is no Trash, backup or undo. Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
    confirmation. To permanently delete, use → or Tab to focus **Delete
    permanently**, then press Enter after the new focus appears. ← or Tab
