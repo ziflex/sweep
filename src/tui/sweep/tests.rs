@@ -9,6 +9,9 @@ use crate::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
+#[path = "../../../tests/support/theme_frames.rs"]
+mod themes;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 fn config() -> Config {
@@ -24,7 +27,7 @@ fn config() -> Config {
         min_size: 0,
         home: "/home/test".into(),
         now: UNIX_EPOCH,
-        color: false,
+        theme: crate::tui::Theme::Mono,
     }
 }
 
@@ -236,6 +239,10 @@ fn case(behavior: Behavior, block: bool) -> Case {
     fs.file("/r/build/.hidden", 20, 4096)
         .file("/r/build/output", 4096, 8192)
         .file("/r/keep", 1, 1);
+    fixture_case(fs, behavior, block)
+}
+
+fn fixture_case(fs: Arc<MemFs>, behavior: Behavior, block: bool) -> Case {
     let mut t = Harness::new(Engine::new(fs.clone(), 2), config(), env(), 100, 18);
     assert!(t.settle());
     let calls = Arc::new(AtomicUsize::new(0));

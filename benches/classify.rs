@@ -500,7 +500,7 @@ fn explorer(res: &Arc<ScanResult>, locs: &Locations) -> App {
         min_size: 0,
         home: PathBuf::from("/home/u"),
         now: std::time::UNIX_EPOCH + Duration::from_secs(1_700_100_000),
-        color: true,
+        theme: sweep::tui::Theme::Terminal,
     };
     let mut a = App::new(cfg, Instant::now());
     a.update(Msg::Resize(200, 60), Instant::now());

@@ -14,14 +14,16 @@ pub(super) use manual::{preview_lines, sweep_lines};
 mod overview;
 mod progress;
 pub mod review;
+mod theme;
+pub use theme::Theme;
 
 use super::app::{App, Confirm, InputKind, Mode, Phase, View};
 use super::text;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 
 /// Smallest usable terminal.
 pub const MIN_WIDTH: u16 = 40;
@@ -29,60 +31,6 @@ pub const MIN_HEIGHT: u16 = 10;
 
 /// Width from which details are a side panel.
 pub const PANEL_WIDTH: u16 = 46;
-
-/// Restrained styling that works on light and dark themes: emphasis by
-/// reverse video, bold and dim; colour only for warnings and marks, and
-/// none at all with `NO_COLOR`.
-#[derive(Debug, Clone, Copy)]
-pub struct Theme {
-    color: bool,
-}
-
-impl Theme {
-    pub fn new(color: bool) -> Theme {
-        Theme { color }
-    }
-    pub fn plain(self) -> Style {
-        Style::new()
-    }
-    pub fn dim(self) -> Style {
-        Style::new().add_modifier(Modifier::DIM)
-    }
-    pub fn bold(self) -> Style {
-        Style::new().add_modifier(Modifier::BOLD)
-    }
-    pub fn cursor(self) -> Style {
-        Style::new().add_modifier(Modifier::REVERSED)
-    }
-    pub fn warn(self) -> Style {
-        if self.color {
-            Style::new().fg(Color::Yellow)
-        } else {
-            Style::new().add_modifier(Modifier::BOLD)
-        }
-    }
-    pub fn error(self) -> Style {
-        if self.color {
-            Style::new().fg(Color::Red)
-        } else {
-            Style::new().add_modifier(Modifier::BOLD)
-        }
-    }
-    pub fn mark(self) -> Style {
-        if self.color {
-            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().add_modifier(Modifier::BOLD)
-        }
-    }
-    pub fn bar(self) -> Style {
-        if self.color {
-            Style::new().fg(Color::Blue)
-        } else {
-            Style::new()
-        }
-    }
-}
 
 pub(super) fn body_rect(area: Rect) -> Rect {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
@@ -112,7 +60,8 @@ pub(super) fn list_rows_for(app: &App, view: View) -> usize {
 /// Draws the whole screen.
 pub fn render(f: &mut Frame<'_>, app: &App) {
     let area = f.area();
-    let t = Theme::new(app.color);
+    let t = app.theme;
+    t.paint(f, area);
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         let prefix = if matches!(
             app.sweep.page,
@@ -149,8 +98,14 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
         let w = area.width as usize;
         f.render_widget(
             Paragraph::new(vec![
-                Line::from(text::fit(&msg, w).into_owned()),
-                Line::from(text::fit(exit, w).into_owned()),
+                Line::styled(
+                    text::fit(&msg, w).into_owned(),
+                    if t.retro() { t.warn() } else { t.plain() },
+                ),
+                Line::styled(
+                    text::fit(exit, w).into_owned(),
+                    if t.retro() { t.accent() } else { t.plain() },
+                ),
             ]),
             area,
         );
@@ -198,9 +153,12 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
     }
     f.render_widget(Paragraph::new(status_line(app, t, w as usize)), status);
     f.render_widget(
-        Paragraph::new(Span::styled(
-            text::fit(&hints_text(app), w as usize).into_owned(),
+        Paragraph::new(hints_line(
+            t,
+            &hints_markup(app),
+            w as usize,
             t.dim(),
+            Some("W"),
         )),
         hints,
     );
@@ -228,7 +186,7 @@ fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
     } else {
         " sweep "
     };
-    let mut spans = vec![Span::styled(brand, t.cursor())];
+    let mut spans = vec![Span::styled(brand, t.badge())];
     let right = format!(
         " {} · sort {} ",
         if app.view == View::Review {
@@ -262,12 +220,40 @@ fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
             break;
         }
         used += lw;
-        let style = if *v == app.view { t.bold() } else { t.dim() };
+        let style = if *v == app.view { t.accent() } else { t.dim() };
         spans.push(Span::styled(label, style));
     }
     spans.push(Span::raw(" ".repeat(room - used)));
     spans.push(Span::styled(right, t.dim()));
     Line::from(spans)
+}
+
+// Draw into spare cells only after wrapping and clipping. The extra
+// column on the left keeps the mark clear of a wide glyph's trailing cell.
+fn broom(f: &mut Frame<'_>, t: Theme, area: Rect, swing: bool) {
+    if !t.retro() || area.width < 64 || area.height < 5 {
+        return;
+    }
+    let x = area.right() - 12;
+    let y = area.top();
+    let buf = f.buffer_mut();
+    if (y..y + 5).any(|j| (x - 2..area.right()).any(|i| buf[(i, j)].symbol() != " ")) {
+        return;
+    }
+    let bristles = if swing {
+        ["    ▄███", " ▀ ▀▀▀ ▀"]
+    } else {
+        ["   ▄███", " ▀▀▀ ▀"]
+    };
+    for (dy, cells, style) in [
+        (0, "        ▄▀", t.mark()),
+        (1, "      ▄▀", t.mark()),
+        (2, "    ▀██▄", t.bar()),
+        (3, bristles[0], t.mark()),
+        (4, bristles[1], t.mark()),
+    ] {
+        buf.set_string(x, y + dy, cells, style);
+    }
 }
 
 /// Context-dependent tag for result completeness.
@@ -308,14 +294,38 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
     {
         return Line::from(Span::styled(
             text::fit(&format!(" {message}"), w).into_owned(),
-            t.warn(),
+            if t.retro()
+                && (message.starts_with("Error: ") || message.starts_with("Rescan failed ·"))
+            {
+                t.error()
+            } else {
+                t.warn()
+            },
         ));
     }
     if app.view == View::Review {
-        return Line::from(Span::styled(
-            text::fit(&review::status(app), w).into_owned(),
-            t.mark(),
-        ));
+        let status = review::status(app);
+        if !t.retro() || app.review.input.is_some() {
+            return Line::styled(
+                text::fit(&status, w).into_owned(),
+                if t.retro() { t.accent() } else { t.mark() },
+            );
+        }
+        let (count, tail) = status.split_at(status.find(" · ").unwrap_or(status.len()));
+        return fitted(
+            vec![
+                Span::styled(count.to_owned(), t.mark()),
+                Span::styled(
+                    tail.to_owned(),
+                    if app.review.accounting_error.is_some() {
+                        t.error()
+                    } else {
+                        t.plain()
+                    },
+                ),
+            ],
+            w,
+        );
     }
     let mut parts: Vec<String> = Vec::new();
     if app.view == View::Explorer {
@@ -364,80 +374,147 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         }
     }
     let s = &app.selection.totals;
-    if s.selected > 0 {
-        parts.push(format!(
-            "● {} selected · {}{} allocated",
-            s.selected,
-            if s.lower_bound { "≥ " } else { "" },
-            crate::report::format_bytes(s.allocated)
+    let mut spans = Vec::new();
+    if !parts.is_empty() {
+        spans.push(Span::styled(
+            format!(" {}", parts.join("   ")),
+            if t.retro() { t.dim() } else { t.mark() },
         ));
     }
-    if parts.is_empty() {
-        return Line::default();
+    if s.selected > 0 {
+        let gap = if spans.is_empty() { " " } else { "   " };
+        spans.push(Span::styled(
+            format!("{gap}● {} selected", s.selected),
+            t.mark(),
+        ));
+        spans.push(Span::styled(
+            format!(
+                " · {}{} allocated",
+                if s.lower_bound { "≥ " } else { "" },
+                crate::report::format_bytes(s.allocated)
+            ),
+            if !t.retro() {
+                t.mark()
+            } else if s.lower_bound {
+                t.warn()
+            } else {
+                t.plain()
+            },
+        ));
     }
-    Line::from(Span::styled(
-        text::fit(&format!(" {}", parts.join("   ")), w).into_owned(),
-        t.mark(),
-    ))
+    fitted(spans, w)
 }
 
-fn hints_text(app: &App) -> String {
+// Fit the complete visible string once. A style boundary must never move
+// the ellipsis or change which keys fit.
+fn fitted(mut spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    let std::borrow::Cow::Owned(visible) = text::fit(&text, width) else {
+        return Line::from(spans);
+    };
+    let Some(prefix) = visible.strip_suffix('…') else {
+        return Line::default();
+    };
+    let mut left = prefix.len();
+    for (i, span) in spans.iter_mut().enumerate() {
+        if left <= span.content.len() {
+            span.content.to_mut().truncate(left);
+            span.content.to_mut().push('…');
+            spans.truncate(i + 1);
+            break;
+        }
+        left -= span.content.len();
+    }
+    Line::from(spans)
+}
+
+// Only static UI hints use |key| markup. User input and paths never pass
+// through this function.
+fn hints_line(
+    t: Theme,
+    hints: &str,
+    width: usize,
+    baseline: Style,
+    danger: Option<&str>,
+) -> Line<'static> {
+    if !t.retro() {
+        let plain = hints.replace('|', "");
+        return Line::styled(text::fit(&plain, width).into_owned(), baseline);
+    }
+    let spans = hints
+        .split('|')
+        .enumerate()
+        .map(|(i, s)| {
+            let style = if i % 2 == 0 {
+                t.dim()
+            } else if Some(s) == danger {
+                t.error()
+            } else {
+                t.accent()
+            };
+            Span::styled(s.to_owned(), style)
+        })
+        .collect();
+    fitted(spans, width)
+}
+
+fn hints_markup(app: &App) -> String {
     let h = match &app.mode {
         Mode::Input {
             kind: InputKind::Search,
             ..
         } => {
-            " type to search · ^T type · ^N name/path · >100MB min size · ↑↓ move · Enter done · Esc leave"
+            " type to search · |^T| type · |^N| name/path · >100MB min size · |↑↓| move · |Enter| done · |Esc| leave"
         }
         Mode::Input {
             kind: InputKind::Threshold,
             ..
-        } => " size such as 500MB, 1.5GB or 0 for all · Enter apply · Esc cancel",
-        Mode::Input { .. } => " type to filter · ↑↓ move · Enter keep · Esc clear",
+        } => " size such as 500MB, 1.5GB or 0 for all · |Enter| apply · |Esc| cancel",
+        Mode::Input { .. } => " type to filter · |↑↓| move · |Enter| keep · |Esc| clear",
         Mode::Filter { .. } => {
-            " ↑↓ field · Space change · type a size · ^R reset · Esc/Enter close"
+            " |↑↓| field · |Space| change · type a size · |^R| reset · |Esc/Enter| close"
         }
-        Mode::Confirm(_) => " y confirm · n cancel",
-        Mode::Help { .. } => " ↑↓ scroll · Esc close",
-        Mode::Details => " ↑↓ scroll · PgUp/PgDn page · g/G top/end · Esc close",
-        Mode::Dropped { .. } => " ↑↓ scroll · Esc close",
+        Mode::Confirm(_) => " |y| confirm · |n| cancel",
+        Mode::Help { .. } => " |↑↓| scroll · |Esc| close",
+        Mode::Details => " |↑↓| scroll · |PgUp/PgDn| page · |g/G| top/end · |Esc| close",
+        Mode::Dropped { .. } => " |↑↓| scroll · |Esc| close",
         Mode::Normal if app.view != View::Review && app.details_focus => {
-            " details: ↑↓ scroll · PgUp/PgDn page · g/G top/end · Esc back to the list · i close"
+            " details: |↑↓| scroll · |PgUp/PgDn| page · |g/G| top/end · |Esc| back to the list · |i| close"
         }
         Mode::Normal => {
             if app.data.is_none() {
                 return match app.phase {
-                    Phase::Failed(_) => " r scan again · q quit".into(),
-                    _ => " Ctrl+C stop and browse what was found · q quit".into(),
+                    Phase::Failed(_) => " |r| scan again · |q| quit".into(),
+                    _ => " |Ctrl+C| stop and browse what was found · |q| quit".into(),
                 };
             }
             match app.view {
-                View::Review => review::hints(app),
+                View::Review => review::hint_markup(app),
                 View::Overview => {
-                    " ↑↓ move · Enter open · Tab views · m measure · i/I details · F search · r rescan · ? help · q quit"
+                    " |↑↓| move · |Enter| open · |Tab| views · |m| measure · |i/I| details · |F| search · |r| rescan · |?| help · |q| quit"
                 }
                 View::Explorer => {
-                    " ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I details · F search · ? help · q quit"
+                    " |↑↓| move · |Enter| open · |←| up · |Space| select · |s/S| sort · |m| measure · |/| filter · |f| filters · |i/I| details · |F| search · |?| help · |q| quit"
                 }
                 View::Files => {
-                    " ↑↓ move · Enter go to · Space select · t threshold · / filter · s/S sort · m measure · i/I details · ? help"
+                    " |↑↓| move · |Enter| go to · |Space| select · |t| threshold · |/| filter · |s/S| sort · |m| measure · |i/I| details · |?| help"
                 }
                 View::Search => {
-                    " / edit query · Enter go to · Space select · s/S sort · i/I details · ? help"
+                    " |/| edit query · |Enter| go to · |Space| select · |s/S| sort · |i/I| details · |?| help"
                 }
                 View::Artifacts => match app.artifacts.mode {
                     crate::tui::app::ArtMode::Groups => {
-                        " ↑↓ move · Enter artifacts of the group · g grouping · u unclassified · m measure · i/I details · ? help"
+                        " |↑↓| move · |Enter| artifacts of the group · |g| grouping · |u| unclassified · |m| measure · |i/I| details · |?| help"
                     }
                     _ => {
-                        " ↑↓ move · Enter go to · Space select · Esc back · m measure · i/I details · ? help"
+                        " |↑↓| move · |Enter| go to · |Space| select · |Esc| back · |m| measure · |i/I| details · |?| help"
                     }
                 },
                 View::Selection => {
                     if app.selection.dropped.is_empty() {
-                        " Enter go to · Space/- remove · U clear all · i/I details · ? help"
+                        " |Enter| go to · |Space/-| remove · |U| clear all · |i/I| details · |?| help"
                     } else {
-                        " Enter go to · Space/- remove · U clear all · D dropped by rescan · i/I details · ? help"
+                        " |Enter| go to · |Space/-| remove · |U| clear all · |D| dropped by rescan · |i/I| details · |?| help"
                     }
                 }
             }
@@ -451,10 +528,10 @@ fn hints_text(app: &App) -> String {
         let sweep = if !app.sweep.available {
             "W Sweep unavailable"
         } else {
-            "W Sweep selected"
+            "|W| Sweep selected"
         };
         let report = if app.sweep.record.is_some() {
-            " · V report"
+            " · |V| report"
         } else {
             ""
         };
@@ -493,7 +570,7 @@ fn dropped(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) {
     if below > 0 {
         title.push_str(&format!("↓{below} more "));
     }
-    f.render_widget(Clear, r);
+    t.clear(f, r);
     f.render_widget(
         Paragraph::new(lines)
             .wrap(ratatui::widgets::Wrap { trim: false })
@@ -514,8 +591,8 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
     )
 }
 
-fn modal(f: &mut Frame<'_>, area: Rect, title: &str, lines: Vec<Line<'static>>) {
-    f.render_widget(Clear, area);
+fn modal(f: &mut Frame<'_>, t: Theme, area: Rect, title: &str, lines: Vec<Line<'static>>) {
+    t.clear(f, area);
     f.render_widget(
         Paragraph::new(lines).block(Block::bordered().title(format!(" {title} "))),
         area,
@@ -582,7 +659,7 @@ fn filter_form(
         .into_owned(),
         if error.is_some() { t.error() } else { t.dim() },
     )));
-    modal(f, r, "Filters", lines);
+    modal(f, t, r, "Filters", lines);
 }
 
 fn confirm(f: &mut Frame<'_>, t: Theme, area: Rect, c: &Confirm) {
@@ -606,7 +683,13 @@ fn confirm(f: &mut Frame<'_>, t: Theme, area: Rect, c: &Confirm) {
         .flat_map(|message| details::wrap(message, width.saturating_sub(3) as usize))
         .map(|line| Line::from(format!(" {line}")))
         .collect();
-    lines.push(Line::from(Span::styled(" y yes · n no", t.dim())));
+    lines.push(hints_line(
+        t,
+        " |y| yes · |n| no",
+        width as usize,
+        t.dim(),
+        None,
+    ));
     let rect = centered(area, width, lines.len() as u16 + 2);
-    modal(f, rect, title, lines);
+    modal(f, t, rect, title, lines);
 }

@@ -10,7 +10,7 @@ use crate::tui::text;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 
 fn time(ns: i64, now: i64) -> String {
     if ns == 0 {
@@ -362,7 +362,7 @@ pub fn viewport(app: &App) -> Option<(usize, usize)> {
 /// Number of display lines of the details of `id` in the current viewport.
 pub fn line_count(app: &App, id: NodeId) -> Option<(usize, usize)> {
     let (w, h) = viewport(app)?;
-    Some((wrapped(app, Theme::new(false), id, w).len(), h))
+    Some((wrapped(app, app.theme, id, w).len(), h))
 }
 
 fn render(f: &mut Frame<'_>, app: &App, t: Theme, r: Rect, id: NodeId, modal: bool) {
@@ -390,12 +390,12 @@ fn render(f: &mut Frame<'_>, app: &App, t: Theme, r: Rect, id: NodeId, modal: bo
     }
     let block = Block::bordered().title(title);
     let block = if focused && !modal {
-        block.border_style(t.mark())
+        block.border_style(if t.retro() { t.accent() } else { t.mark() })
     } else {
         block
     };
     let lines: Vec<Line<'static>> = all.into_iter().skip(top).take(h).collect();
-    f.render_widget(Clear, r);
+    t.clear(f, r);
     f.render_widget(Paragraph::new(lines).block(block), r);
 }
 

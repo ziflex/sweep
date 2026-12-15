@@ -174,12 +174,17 @@ pub(super) fn entry_line(
         State::AlreadyVisited => "visited".to_string(),
         _ => text::size(v, incomplete),
     };
+    let row = t.row(cursor);
     let mut spans = vec![
-        Span::styled(mark.to_string(), t.mark()),
-        Span::styled(warn.to_string(), t.warn()),
+        Span::styled(mark.to_string(), row.mark),
+        Span::styled(warn.to_string(), row.warning),
         Span::styled(
             format!("{} ", text::rpad(&size, SIZE_W)),
-            if state.skipped() { t.dim() } else { t.plain() },
+            if state.skipped() {
+                row.secondary
+            } else {
+                t.plain()
+            },
         ),
     ];
     if cols.bar > 0 {
@@ -190,26 +195,26 @@ pub(super) fn entry_line(
         };
         spans.push(Span::styled(
             format!("{} ", text::bar(frac, cols.bar)),
-            t.bar(),
+            row.bar,
         ));
     }
     if cols.pct {
         spans.push(Span::styled(
             format!("{} ", text::rpad(&text::percent(v, base), 6)),
-            t.dim(),
+            row.secondary,
         ));
     }
     if cols.kind {
         spans.push(Span::styled(
             format!("{} ", text::pad(kind_label(n.kind()), 5)),
-            t.dim(),
+            row.secondary,
         ));
     }
     if cols.label > 0 {
         let (cell, direct) = tag_cell(app, id).unwrap_or_default();
         spans.push(Span::styled(
             format!("{} ", text::pad(&text::fit(&cell, cols.label), cols.label)),
-            if direct { t.plain() } else { t.dim() },
+            if direct { t.plain() } else { row.secondary },
         ));
     }
     let nw = cols.name_width(w);
@@ -230,11 +235,10 @@ pub(super) fn entry_line(
                 text::rpad(&items, 9),
                 text::pad(&text::date(n.mtime_ns()), 10)
             ),
-            t.dim(),
+            row.secondary,
         ));
     }
-    let line = Line::from(spans);
-    if cursor { line.style(t.cursor()) } else { line }
+    row.finish(Line::from(spans), w)
 }
 
 pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
@@ -265,7 +269,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(format!(" {}", text::fit_left(&crumb, room)), t.bold()),
-            Span::styled(input, t.mark()),
+            Span::styled(input, if t.retro() { t.accent() } else { t.mark() }),
             Span::styled(tag, t.warn()),
         ])),
         context,
@@ -305,7 +309,17 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             _ if l.hidden > 0 => format!(" ({} entries hidden by filters; c clears)", l.hidden),
             _ => " (empty directory)".to_string(),
         };
-        f.render_widget(Paragraph::new(Span::styled(msg, t.dim())), list);
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                msg,
+                if t.retro() && dir.is_some_and(|n| n.state() == State::Unreadable) {
+                    t.error()
+                } else {
+                    t.dim()
+                },
+            )),
+            list,
+        );
         return;
     }
     let c = app.explorer.cursor;

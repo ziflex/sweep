@@ -61,7 +61,14 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         },
     };
     f.render_widget(
-        Paragraph::new(Span::styled(text::fit(&title, w).into_owned(), t.bold())),
+        Paragraph::new(Span::styled(
+            text::fit(&title, w).into_owned(),
+            if t.retro() && matches!(app.phase, Phase::Failed(_)) {
+                t.error()
+            } else {
+                t.bold()
+            },
+        )),
         context,
     );
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -103,7 +110,12 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
                 format_ucount(p.queued as u64)
             ),
         ));
-        lines.push(kv("Errors", format_ucount(p.errors)));
+        let errors = kv("Errors", format_ucount(p.errors));
+        lines.push(if t.retro() && p.errors > 0 {
+            errors.style(t.error())
+        } else {
+            errors
+        });
         if let Some(c) = &p.current {
             lines.push(kv(
                 "Current",
@@ -135,4 +147,15 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         t.dim(),
     )));
     f.render_widget(Paragraph::new(lines), body);
+    // Reuse the session clock. Frequent progress snapshots can preempt
+    // the timeout, so sample the same two-tick phase on existing draws.
+    if matches!(
+        app.phase,
+        Phase::Scanning(crate::scanner::Phase::Resolving | crate::scanner::Phase::Traversing)
+    ) && app.progress.as_ref().is_none_or(|p| p.stalled.is_empty())
+        && app.mode == super::Mode::Normal
+    {
+        let frame = app.elapsed().as_millis() / (2 * crate::tui::TICK.as_millis());
+        super::broom(f, t, body, frame % 2 == 1);
+    }
 }

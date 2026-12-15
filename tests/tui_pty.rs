@@ -129,6 +129,39 @@ fn sigterm_restores_the_terminal_and_exits_130() {
     assert_restored(&pty, &before);
 }
 
+#[test]
+fn explicit_themes_only_colour_interactive_output() {
+    let (_d, h) = home();
+    for (theme, no_color, background) in [
+        ("midnight", "", Some("48;2;11;9;40")),
+        ("paper", "", Some("48;2;255;249;239")),
+        ("midnight", "0", None),
+        ("mono", "", None),
+    ] {
+        let mut pty = Pty::open(80, 24);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let child = sweep(&h)
+            .env("SWEEP_THEME", theme)
+            .env("NO_COLOR", no_color)
+            .args(["explore", "proj"])
+            .stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(pty.stdio())
+            .spawn()
+            .unwrap();
+        pty.wait_for(b"big.bin");
+        pty.send(b"q");
+        assert!(wait_exit(child).success());
+        pty.drain();
+        assert_restored(&pty, &before);
+        if let Some(rgb) = background {
+            assert!(contains(&pty.seen, rgb.as_bytes()), "{theme}");
+        } else {
+            assert!(!contains(&pty.seen, b"38;") && !contains(&pty.seen, b"48;"));
+        }
+    }
+}
+
 /// Ignored by default: bare `sweep` scans the default targets, and some of
 /// them are system locations (`/Library/Caches`, `/opt/homebrew`, ...) that
 /// a fake `HOME` cannot redirect. Metadata only; it quits after the first
@@ -140,6 +173,7 @@ fn bare_sweep_on_a_terminal_opens_the_explorer() {
     let mut pty = Pty::open(120, 40);
     let before = tcgetattr(&pty.slave).unwrap();
     let child = sweep(&h)
+        .env("SWEEP_THEME", "midnight")
         .stdin(pty.stdio())
         .stdout(pty.stdio())
         .stderr(pty.stdio())
@@ -147,6 +181,7 @@ fn bare_sweep_on_a_terminal_opens_the_explorer() {
         .unwrap();
     pty.wait_for(ENTER_ALT);
     pty.wait_for(b" sweep ");
+    pty.wait_for(b"48;2;11;9;40");
     pty.send(b"q");
     let status = wait_exit(child);
     pty.drain();
@@ -181,6 +216,7 @@ fn piped_output_never_gets_escape_sequences() {
         &["scan", "--json", "proj"],
     ] {
         let out = sweep(&h)
+            .env("SWEEP_THEME", "paper")
             .args(args)
             .stdin(pty.stdio())
             .stderr(Stdio::piped())
@@ -193,6 +229,7 @@ fn piped_output_never_gets_escape_sequences() {
     }
 
     let out = sweep(&h)
+        .env("SWEEP_THEME", "paper")
         .args(["explore", "proj"])
         .stdin(pty.stdio())
         .stderr(Stdio::piped())
@@ -398,7 +435,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         min_size: 0,
         home: PathBuf::from("/home/u"),
         now: std::time::SystemTime::now(),
-        color: false,
+        theme: sweep::tui::Theme::Mono,
     };
     let env = DriverEnv {
         home: PathBuf::from("/home/u"),

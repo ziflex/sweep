@@ -33,9 +33,59 @@ Options shared with `scan`: `--exclude`, `--cross-devices`, `--workers`,
 `--probe`; `--sort allocated|logical` sets the initial measure and
 `--min-size` the initial explorer filter.
 
+## Themes
+
+The explorer starts with **Terminal**, which uses your terminal's background
+and ANSI palette. Set `SWEEP_THEME` before starting either bare interactive
+`sweep` or `sweep explore`. The setting lasts for the session.
+
+```sh
+SWEEP_THEME=midnight sweep explore .
+SWEEP_THEME=paper sweep explore .
+SWEEP_THEME=terminal sweep explore .
+SWEEP_THEME=mono sweep explore .
+NO_COLOR=1 sweep explore .
+```
+
+**Midnight** pairs mint and gold with a dark canvas. **Paper** uses pine
+and umber on a warm light canvas. Both need truecolor (24-bit RGB) support
+throughout the terminal session, including any multiplexer. Sweep never
+queries or changes the terminal palette. Unset `SWEEP_THEME` or choose
+`terminal` to return to your usual colors.
+
+A nonempty `NO_COLOR`, including `0`, overrides every theme and selects
+**Mono**. Mono keeps reverse video and emphasis without requesting colors.
+An empty `NO_COLOR` has no effect. Theme names are lowercase. Unset, empty,
+unrecognized or non-Unicode theme values fall back to Terminal silently.
+Theme selection leaves reports, JSON and terminal detection unchanged.
+
+The focus band tracks the cursor. A `*` marks a selected entry and a `+`
+marks an entry inside a selected directory. A `!` signals incomplete data
+or errors. The colors of usage bars convey size only. Manual Sweep still
+opens on **Cancel** and Review stays read-only.
+
+![Midnight and Paper at 40×10 with target selected and node_modules focused](screens/theme-narrow.png)
+
+| Compare | Look for |
+|---|---|
+| [Explorer at 80×24](screens/theme-explorer.png) | The badge, active view, fractional bars and selection total |
+| [Marked and incomplete](screens/theme-focused.png) | The cursor on a row with both `*` and `!` and a lower-bound size |
+| [Help](screens/theme-help.png) | Highlighted keys and a small broom in spare space |
+| [Cancel focused](screens/theme-confirm.png) · [Delete focused](screens/theme-delete.png) | The active choice and the effect of Enter |
+| [Terminal and Mono](screens/theme-terminal.png) | The same view using a sample terminal palette and reverse video |
+
+These are Ratatui `TestBackend` frames from one synthetic fixture, typeset
+in a fixed grid. The captions sit outside the terminal. Actual fonts, ANSI
+colors and dimming vary. The retro themes also show a two-frame broom when
+there is room during an active initial scan. It conveys no progress estimate.
+
+To inspect the original cell data, run
+`SWEEP_CAPTURE_THEMES=1 cargo test --locked --lib tui::sweep::tests::themes::explorer_and_confirmation -- --exact --nocapture`.
+The test prints each captured frame as JSON after the `FRAME` marker.
+
 ## Screens
 
-Captures are the golden renders from `tests/golden/tui-*.txt` (colour
+The text examples below are the golden renders from `tests/golden/tui-*.txt` (colour
 removed; `<t>` replaces wall-clock durations).
 
 Explorer (120×40, trimmed): selection mark, size (`≥` for lower bounds), bar

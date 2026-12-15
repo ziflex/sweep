@@ -41,7 +41,7 @@ fn config(roots: &[&str]) -> Config {
         min_size: 0,
         home: PathBuf::from("/home/u"),
         now,
-        color: false,
+        theme: sweep::tui::Theme::Mono,
     }
 }
 

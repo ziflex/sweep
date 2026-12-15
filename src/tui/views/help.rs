@@ -5,7 +5,7 @@ use crate::tui::app::App;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph, Wrap};
 
 /// The key map (also documented in docs/tui.md).
 pub const KEYS: &[(&str, &str)] = &[
@@ -123,8 +123,22 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll:
         .iter()
         .map(|(k, v)| {
             Line::from(vec![
-                Span::styled(format!(" {k:<18} "), t.bold()),
-                Span::raw((*v).to_string()),
+                Span::styled(
+                    format!(" {k:<18} "),
+                    if t.retro() && *k == "W" {
+                        t.error()
+                    } else {
+                        t.accent()
+                    },
+                ),
+                Span::styled(
+                    *v,
+                    if t.retro() && *k == "W" {
+                        t.error()
+                    } else {
+                        t.plain()
+                    },
+                ),
             ])
         })
         .collect();
@@ -139,7 +153,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll:
             || " Help · Esc closes · ↑↓ scroll ".into(),
             |progress| format!(" Help · {progress} "),
         );
-    f.render_widget(Clear, r);
+    t.clear(f, r);
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -147,4 +161,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll:
             .block(Block::bordered().title(title)),
         r,
     );
+    if scroll == 0 {
+        super::broom(f, t, Block::bordered().inner(r), false);
+    }
 }
