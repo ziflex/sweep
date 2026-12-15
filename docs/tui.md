@@ -277,6 +277,9 @@ result.
 | `W` outside Review | prepare a manual Sweep of ordinary marks |
 | `x` or Ctrl+C during manual Sweep preparation or execution | request cancellation. Press Ctrl+C while cancelling to quit |
 | `V` outside Review | reopen the latest Sweep report in this session |
+| `1` in a refreshed Sweep report | open Overview from any scroll position |
+| Enter or Esc in a refreshed Sweep report | return to the restored location or the view that opened the report |
+| `x` / `r` in the Sweep report | stop the refresh / retry a cancelled or failed refresh when offered |
 | `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
 | `r` / `R` | rescan the same locations / rescan only the highlighted directory (asks first when something is selected) |
 | Ctrl+C | stop an initial scan and browse its partial result; cancel a rescan and keep the original; again, or when idle: quit |
@@ -343,22 +346,31 @@ protection stops preparation with a reason. There is no override. Read the
    result may have deleted an entry. A stop after any confirmed removal is
    partial. Use ↑/↓ or `j`/`k` to read each wrapped row of a long path.
    PgUp/PgDn move a screenful. Home/End or `g`/`G` show the first or
-   last page. The footer counts logical items, including the summary and
+   last page. The title counts logical items, including the summary and
    heading. Several rows can belong to one item. Enlarging the terminal
    may show earlier rows to fill the last page. Returning to the original
    size restores your position, including within a wrapped path. Scrolling
    sets a new position from the visible page. Reopening the report starts
    at the summary. The report never claims a number of bytes freed.
-6. **Return to the scan.** Every dispatched outcome clears ordinary and
-   Review selections and starts a fresh scan of the same scope. The report
-   stays visible. `x` or Ctrl+C stops refresh; Ctrl+C again quits. On failure or cancellation,
-   old measurements remain hidden. Press `r` to retry, or restart if the
-   scanner stopped. Incomplete new measurements show lower bounds.
-   A deleted explicit root is marked missing in Overview. Other requested
-   roots remain available even when the refreshed total is incomplete.
-   After refresh, Enter or Esc returns to a surviving directory or ancestor
-   where possible. `V` outside Review recalls the latest report. `q` on
-   the report exits. The report lives in memory for this session only.
+6. **Wait for new measurements.** Every dispatched outcome clears ordinary
+   and Review selections and starts a fresh scan of the same scope.
+   **Removal complete** describes a successful removal. The footer shows
+   the separate refresh phase and elapsed time. You can scroll while you
+   wait. Press `x` or Ctrl+C to stop the refresh. This cannot undo removal.
+   Ctrl+C again quits. If the refresh stops or fails, browsing stays
+   unavailable. Press `r` to retry the scan, or restart Sweep if the scanner
+   stopped. Press `q` to quit from the report.
+7. **Select more entries.** The report stays open after refresh. Once
+   **1 Overview** appears, press `1` from any position to choose a location.
+   Open it with Enter and use Space to mark entries. Enter or Esc on the
+   report instead returns to the surviving directory, its nearest surviving
+   ancestor or Overview. Earlier key presses do not carry over. Incomplete
+   measurements show lower bounds. Overview marks a deleted explicit root
+   missing and keeps other requested roots available.
+
+Outside Review, press `V` to reopen the latest report in this session.
+Enter or Esc returns to the view you opened it from. `1` opens Overview.
+Both routes keep any new marks.
 
 ### Screenshots
 
@@ -371,9 +383,36 @@ The native filesystem checks use separate confined fixtures.
 
 ![Sampled progress while removing a hidden entry](screens/sweep-progress.png)
 
-![Cancellation after a confirmed removal](screens/sweep-partial.png)
+The [partial report](../tests/golden/tui-sweep-partial.txt) and
+[successful report](../tests/golden/tui-sweep-report.txt) show the full
+operation summary. Here is the last page of a longer report at 40×10
+while the refresh runs and after it finishes.
 
-![Completed operation and successful refresh](screens/sweep-report.png)
+```text
+ Sweep report · ↑↓ scroll · 59 / 63
+ Removal complete
+ removed  /r/build/056.o
+ removed  /r/build/057.o
+ removed  /r/build/058.o
+ removed  /r/build/059.o
+ removed  /r/build
+ Refreshing · scanning · 17s
+ Overview available after refresh
+ x Stop refresh · q Quit · Ctrl+C twice
+```
+
+```text
+ Sweep report · ↑↓ scroll · 59 / 63
+ Removal complete
+ removed  /r/build/056.o
+ removed  /r/build/057.o
+ removed  /r/build/058.o
+ removed  /r/build/059.o
+ removed  /r/build
+ Measurements refreshed
+ In Explorer, press Space to select
+ 1 Overview · Enter/Esc back · q quit
+```
 
 ![Explorer after returning to the surviving directory](screens/sweep-refreshed.png)
 

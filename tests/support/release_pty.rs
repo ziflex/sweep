@@ -385,6 +385,8 @@ fn smoke() {
         s.key(b"\r", "W Sweep selected");
         s.wait("keep");
         s.key(b"V", "4 confirmed removed");
+        s.wait("1 Overview · Enter/Esc back · q quit");
+        s.key(b"1", "Requested locations");
     });
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     assert!(!tree.try_exists().unwrap());
@@ -480,7 +482,8 @@ fn trial(s: &mut Session, tree: &Path, shape: &str, count: usize, trial: usize) 
         }
     } else {
         assert!(
-            screen.contains(&format!("{count} confirmed removed")) && screen.contains("Completed"),
+            screen.contains(&format!("{count} confirmed removed"))
+                && screen.contains("Removal complete"),
             "{screen}"
         );
         assert!(!tree.try_exists().unwrap());

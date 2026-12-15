@@ -1,7 +1,7 @@
 //! Manual confirmation and report. Only visible rows need path formatting.
 use super::{App, Frame, Line, Paragraph, Rect, Span, Theme, details, text};
 use crate::report::format_bytes;
-use crate::tui::sweep::{Page, Preview, Sweep};
+use crate::tui::sweep::{Outcome, Page, Preview, ReportState, Sweep};
 
 pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
     let w = usize::from(size.0.saturating_sub(2)).max(1);
@@ -98,15 +98,95 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                 None,
             ));
         }
-        Page::Blocked | Page::Confirm | Page::Report => {
+        Page::Report => {
+            let Some(record) = &s.record else { return };
+            let count = s.lines.len() + record.len();
+            let position = format!("{} / {count}", (s.report_top.item + 1).min(count));
+            let mut title = format!("Sweep report · ↑↓ scroll · {position}");
+            if text::width(&title) >= w {
+                title = format!("Sweep report · {position}");
+            }
+            rows.push(line(&title, t.cursor()));
+            // In retro themes only a complete removal escapes warning colors.
+            let style = match record.outcome {
+                Outcome::Completed => t.bold(),
+                _ if !t.retro() => t.bold(),
+                Outcome::Cancelled => t.warn(),
+                _ => t.error(),
+            };
+            rows.push(line(record.outcome.label(), style));
+            rows.extend(
+                s.report_rows((area.width, area.height))
+                    .into_iter()
+                    .map(|part| line(&part, t.plain())),
+            );
+            rows.resize(h - 3, Line::default());
+
+            let (status, style, guidance, hint) = match a.report_state() {
+                ReportState::Refreshing => {
+                    let phase = match a.phase {
+                        super::Phase::Discovering => "discovering",
+                        super::Phase::Scanning(crate::scanner::Phase::Resolving) => "resolving",
+                        _ => a.phase.label(),
+                    };
+                    (
+                        format!("Refreshing · {phase} · {:.0}s", a.elapsed().as_secs_f64()),
+                        t.dim(),
+                        "Overview available after refresh",
+                        " |x| Stop refresh · |q| Quit · |Ctrl+C| twice",
+                    )
+                }
+                ReportState::Stopping => (
+                    format!("Stopping refresh · {:.0}s", a.elapsed().as_secs_f64()),
+                    t.warn(),
+                    "Browsing unavailable",
+                    " |q| or |Ctrl+C| Quit",
+                ),
+                ReportState::Ready => {
+                    let (status, style, guidance) = if a.data.as_ref().is_some_and(|d| d.complete())
+                    {
+                        (
+                            "Measurements refreshed",
+                            t.plain(),
+                            "In Explorer, press Space to select",
+                        )
+                    } else {
+                        (
+                            "Refreshed · incomplete measurements",
+                            t.warn(),
+                            "≥ marks lower bounds",
+                        )
+                    };
+                    (
+                        status.into(),
+                        style,
+                        guidance,
+                        " |1| Overview · |Enter/Esc| back · |q| quit",
+                    )
+                }
+                ReportState::Retry => (
+                    match &a.phase {
+                        super::Phase::Failed(reason) => reason.clone(),
+                        _ => "Refresh failed".into(),
+                    },
+                    t.error(),
+                    "Browsing unavailable",
+                    " |r| Retry refresh · |q| Quit",
+                ),
+                ReportState::ScannerStopped => (
+                    "Scanner stopped".into(),
+                    t.error(),
+                    "Browsing unavailable",
+                    " Restart Sweep · |q| Quit",
+                ),
+            };
+            rows.push(line(&status, if t.retro() { style } else { t.mark() }));
+            rows.push(line(guidance, t.plain()));
+            rows.push(super::hints_line(t, hint, w, t.bold(), None));
+        }
+        Page::Blocked | Page::Confirm => {
             let header = &s.lines;
-            let len = header.len()
-                + if s.page == Page::Report {
-                    s.record.as_ref().map_or(0, |r| r.len())
-                } else {
-                    0
-                };
-            let refresh;
+            let len = header.len();
             let (title, subtitle, action, hint) =
                 if let Some(p) = s.preview.as_ref().filter(|_| s.page == Page::Confirm) {
                     let (cancel, delete) = if s.delete {
@@ -152,42 +232,6 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                         buttons,
                         " |← →| choose · |Enter| · |Esc| cancel",
                     )
-                } else if let Some(r) = s.record.as_ref().filter(|_| s.page == Page::Report) {
-                    refresh = if s.refreshing {
-                        format!(
-                            "Refreshing · {} · {:.0}s",
-                            a.phase.label(),
-                            a.elapsed().as_secs_f64()
-                        )
-                    } else {
-                        s.refresh.clone().unwrap_or_default()
-                    };
-                    let hint = if s.refreshing {
-                        " |x| stop · |Ctrl+C| twice or |q| quits"
-                    } else if a.data.is_none() && a.scanner_lost {
-                        " Restart Sweep · |q| quit"
-                    } else if a.data.is_none() {
-                        " |r| retry refresh · |q| quit"
-                    } else {
-                        " |Enter| / |Esc| return · |q| quit"
-                    };
-                    let style = if !t.retro() {
-                        t.mark()
-                    } else if s.refreshing {
-                        t.dim()
-                    } else if a.data.is_none() {
-                        t.error()
-                    } else if a.data.as_ref().is_some_and(|d| !d.complete()) {
-                        t.warn()
-                    } else {
-                        t.plain()
-                    };
-                    (
-                        "Sweep report",
-                        r.outcome.into(),
-                        line(&refresh, style),
-                        hint,
-                    )
                 } else {
                     (
                         "Sweep blocked",
@@ -196,50 +240,28 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                         " |Esc| / |Enter| return",
                     )
                 };
-            rows.push(line(
-                title,
-                if s.page == Page::Report {
-                    t.cursor()
-                } else {
-                    t.error()
-                },
-            ));
+            rows.push(line(title, t.error()));
             let subtitle_style = if t.retro()
                 && s.page == Page::Confirm
                 && s.preview.as_ref().is_some_and(|p| !p.warnings.is_empty())
             {
                 t.bold().patch(t.warn())
-            } else if t.retro() && s.page == Page::Report && subtitle != "Completed" {
-                if subtitle == "Cancelled" {
-                    t.warn()
-                } else {
-                    t.error()
-                }
             } else {
                 t.bold()
             };
             rows.push(line(&subtitle, subtitle_style));
             let limit = h - 3;
-            let position = if s.page == Page::Report {
-                rows.extend(
-                    s.report_rows((area.width, area.height))
-                        .into_iter()
-                        .map(|part| line(&part, t.plain())),
-                );
-                s.report_top.item
-            } else {
-                rows.extend(header.iter().skip(s.scroll).take(limit - 2).map(|v| {
-                    line(
-                        v,
-                        if t.retro() && s.page == Page::Blocked {
-                            t.warn()
-                        } else {
-                            t.plain()
-                        },
-                    )
-                }));
-                s.scroll
-            };
+            rows.extend(header.iter().skip(s.scroll).take(limit - 2).map(|v| {
+                line(
+                    v,
+                    if t.retro() && s.page == Page::Blocked {
+                        t.warn()
+                    } else {
+                        t.plain()
+                    },
+                )
+            }));
+            let position = s.scroll;
             rows.resize(limit, Line::default());
             rows.push(super::hints_line(
                 t,

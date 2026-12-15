@@ -56,6 +56,14 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("V", "last Sweep report (outside Review)"),
     (
+        "In report",
+        "after refresh, 1 Overview · Enter/Esc back · q quit",
+    ),
+    (
+        "x / r",
+        "in report, stop refresh / retry after cancellation or failure",
+    ),
+    (
         "x / Ctrl+C",
         "cancel active Sweep · Ctrl+C while cancelling quits",
     ),
