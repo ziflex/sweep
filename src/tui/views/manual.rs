@@ -66,7 +66,11 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                 } else {
                     " Sweep · permanent deletion "
                 },
-                t.cursor(),
+                if t.retro() && s.page == Page::Running {
+                    t.cursor().patch(t.row(true).error)
+                } else {
+                    t.cursor()
+                },
             ));
             rows.push(line(&s.progress, t.bold()));
             rows.extend(
@@ -82,13 +86,16 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
             rows.truncate(h - 2);
             rows.resize(h - 2, Line::default());
             rows.push(line("A running call can still finish.", t.warn()));
-            rows.push(line(
+            rows.push(super::hints_line(
+                t,
                 if s.cancelling {
-                    "Cancellation requested · Ctrl+C quits"
+                    " Cancellation requested · |Ctrl+C| quits"
                 } else {
-                    "x / Esc / q / n / Ctrl+C · cancel"
+                    " |x| / |Esc| / |q| / |n| / |Ctrl+C| · cancel"
                 },
+                w,
                 t.bold(),
+                None,
             ));
         }
         Page::Blocked | Page::Confirm | Page::Report => {
@@ -102,10 +109,30 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
             let refresh;
             let (title, subtitle, action, hint) =
                 if let Some(p) = s.preview.as_ref().filter(|_| s.page == Page::Confirm) {
-                    let buttons = if s.delete {
-                        " Cancel    [ Delete permanently ]"
+                    let (cancel, delete) = if s.delete {
+                        (" Cancel", "[ Delete permanently ]")
                     } else {
-                        "[ Cancel ]    Delete permanently"
+                        ("[ Cancel ]", "Delete permanently")
+                    };
+                    let buttons = if t.retro() {
+                        Line::from(vec![
+                            Span::raw(" "),
+                            Span::styled(cancel, if s.delete { t.plain() } else { t.cursor() }),
+                            Span::raw("    "),
+                            Span::styled(
+                                delete,
+                                if s.delete {
+                                    t.cursor().patch(t.row(true).error)
+                                } else {
+                                    t.error()
+                                },
+                            ),
+                        ])
+                    } else {
+                        line(
+                            &format!("{cancel}    {delete}"),
+                            if s.delete { t.error() } else { t.mark() },
+                        )
                     };
                     (
                         "PERMANENT DELETION · NO UNDO",
@@ -123,7 +150,7 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                             }
                         ),
                         buttons,
-                        "← → choose · Enter · Esc cancel",
+                        " |← →| choose · |Enter| · |Esc| cancel",
                     )
                 } else if let Some(r) = s.record.as_ref().filter(|_| s.page == Page::Report) {
                     refresh = if s.refreshing {
@@ -136,21 +163,40 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                         s.refresh.clone().unwrap_or_default()
                     };
                     let hint = if s.refreshing {
-                        "x stop · Ctrl+C twice or q quits"
+                        " |x| stop · |Ctrl+C| twice or |q| quits"
                     } else if a.data.is_none() && a.scanner_lost {
-                        "Restart Sweep · q quit"
+                        " Restart Sweep · |q| quit"
                     } else if a.data.is_none() {
-                        "r retry refresh · q quit"
+                        " |r| retry refresh · |q| quit"
                     } else {
-                        "Enter / Esc return · q quit"
+                        " |Enter| / |Esc| return · |q| quit"
                     };
-                    ("Sweep report", r.outcome.into(), refresh.as_str(), hint)
+                    let style = if !t.retro() {
+                        t.mark()
+                    } else if s.refreshing {
+                        t.dim()
+                    } else if a.data.is_none() {
+                        t.error()
+                    } else if a.data.as_ref().is_some_and(|d| !d.complete()) {
+                        t.warn()
+                    } else {
+                        t.plain()
+                    };
+                    (
+                        "Sweep report",
+                        r.outcome.into(),
+                        line(&refresh, style),
+                        hint,
+                    )
                 } else {
                     (
                         "Sweep blocked",
                         "No deletion requested".into(),
-                        "Review the selection before retrying",
-                        "Esc / Enter return",
+                        line(
+                            "Review the selection before retrying",
+                            if t.retro() { t.warn() } else { t.mark() },
+                        ),
+                        " |Esc| / |Enter| return",
                     )
                 };
             rows.push(line(
@@ -161,7 +207,21 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                     t.error()
                 },
             ));
-            rows.push(line(&subtitle, t.bold()));
+            let subtitle_style = if t.retro()
+                && s.page == Page::Confirm
+                && s.preview.as_ref().is_some_and(|p| !p.warnings.is_empty())
+            {
+                t.bold().patch(t.warn())
+            } else if t.retro() && s.page == Page::Report && subtitle != "Completed" {
+                if subtitle == "Cancelled" {
+                    t.warn()
+                } else {
+                    t.error()
+                }
+            } else {
+                t.bold()
+            };
+            rows.push(line(&subtitle, subtitle_style));
             let limit = h - 3;
             let position = if s.page == Page::Report {
                 rows.extend(
@@ -171,27 +231,29 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                 );
                 s.report_top.item
             } else {
-                rows.extend(
-                    header
-                        .iter()
-                        .skip(s.scroll)
-                        .take(limit - 2)
-                        .map(|v| line(v, t.plain())),
-                );
+                rows.extend(header.iter().skip(s.scroll).take(limit - 2).map(|v| {
+                    line(
+                        v,
+                        if t.retro() && s.page == Page::Blocked {
+                            t.warn()
+                        } else {
+                            t.plain()
+                        },
+                    )
+                }));
                 s.scroll
             };
             rows.resize(limit, Line::default());
-            rows.push(line(
-                &format!("↑↓ scroll · {} / {}", (position + 1).min(len), len),
+            rows.push(super::hints_line(
+                t,
+                &format!(" |↑↓| scroll · {} / {}", (position + 1).min(len), len),
+                w,
                 t.dim(),
+                None,
             ));
-            let style = if s.page == Page::Confirm && s.delete {
-                t.error()
-            } else {
-                t.mark()
-            };
-            rows.push(line(action, style));
-            rows.push(line(hint, t.bold()));
+            rows.push(action);
+            let danger = (s.page == Page::Confirm && s.delete).then_some("Enter");
+            rows.push(super::hints_line(t, hint, w, t.bold(), danger));
         }
     }
     f.render_widget(Paragraph::new(rows), area);

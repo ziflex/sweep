@@ -188,7 +188,7 @@ fn app(res: &Arc<ScanResult>) -> App {
         min_size: 0,
         home: PathBuf::from("/home/u"),
         now: UNIX_EPOCH + Duration::from_secs(1_700_100_000),
-        color: true,
+        theme: sweep::tui::Theme::Terminal,
     };
     let mut a = App::new(cfg, Instant::now());
     a.update(Msg::Resize(200, 60), Instant::now());
@@ -756,7 +756,7 @@ fn review(c: &mut Criterion) {
         min_size: 0,
         home: "/r".into(),
         now: UNIX_EPOCH,
-        color: false,
+        theme: sweep::tui::Theme::Mono,
     };
     let mut h = Harness::new(Engine::new(fs, 4), cfg, env, 200, 60);
     assert!(h.settle());

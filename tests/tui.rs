@@ -41,7 +41,7 @@ fn config(roots: &[&str]) -> Config {
         min_size: 0,
         home: PathBuf::from("/home/u"),
         now,
-        color: false,
+        theme: sweep::tui::Theme::Mono,
     }
 }
 
@@ -688,11 +688,28 @@ fn hostile_names_render_safely_and_distinctly() {
     assert_eq!(nfc, "\\xc3\\xa9");
 }
 
+// Compare the same state across palettes, away from the optional Help artwork.
+fn theme_text(t: &mut Harness) -> String {
+    use sweep::tui::Theme;
+    let original = t.app().theme;
+    let expected = t.render();
+    for theme in [Theme::Terminal, Theme::Mono, Theme::Midnight, Theme::Paper] {
+        t.rt.app.theme = theme;
+        assert_eq!(t.render(), expected, "{theme:?}");
+    }
+    t.rt.app.theme = original;
+    expected
+}
+
 #[test]
 fn narrow_help_scrolls_through_review_to_the_last_instruction_and_back() {
     let mut t = ready(&fixture(), &["/r"], 40, 10);
     t.chars("?");
-    let first = t.render();
+    let first = theme_text(&mut t);
+    t.key(KeyCode::PageDown);
+    assert_ne!(first, theme_text(&mut t));
+    t.key(KeyCode::PageUp);
+    assert_eq!(first, theme_text(&mut t));
     assert!(first.contains("quit") && first.contains("Esc"), "{first}");
     let mut screens = String::new();
     let mut previous = first.clone();
@@ -718,12 +735,12 @@ fn narrow_help_scrolls_through_review_to_the_last_instruction_and_back() {
     t.key(KeyCode::Up);
     assert_ne!(previous, t.render(), "no overscroll at the bottom");
     t.key(KeyCode::End);
-    assert_eq!(previous, t.render());
+    assert_eq!(previous, theme_text(&mut t));
     t.resize(120, 30);
-    assert!(t.render().contains("Review stays read-only."));
+    assert!(theme_text(&mut t).contains("Review stays read-only."));
     t.resize(40, 10);
     t.key(KeyCode::Home);
-    assert_eq!(first, t.render());
+    assert_eq!(first, theme_text(&mut t));
     t.key(KeyCode::Esc);
     assert_eq!(t.app().mode, Mode::Normal);
 }
@@ -2408,7 +2425,7 @@ fn review_candidate_paths_survive_resize_and_details_with_an_unknown_bound() {
     let selection = review.selection.clone();
     let revision = review.revision;
     let check = |t: &mut Harness, width| {
-        let screen = t.render();
+        let screen = theme_text(t);
         let rows = review_candidate_rows(&screen, width);
         assert_eq!(rows.len(), 2, "{screen}");
         assert!(
@@ -2475,7 +2492,7 @@ fn review_candidate_paths_keep_wide_escaped_project_suffixes() {
     open_review(&mut t);
     for width in [95, 40, 120] {
         t.resize(width, 30);
-        let screen = t.render();
+        let screen = theme_text(&mut t);
         let rows = review_candidate_rows(&screen, usize::from(width));
         assert_eq!(rows.len(), 2, "{screen}");
         for (row, project) in rows.iter().zip(["海\\n東", "海\\n西"]) {
@@ -2494,7 +2511,7 @@ fn review_candidate_unavailable_estimate_is_distinct_from_zero() {
     open_review(&mut t);
     t.chars("vv");
     assert!(t.settle());
-    let screen = t.render();
+    let screen = theme_text(&mut t);
     let row = screen
         .lines()
         .find(|line| line.starts_with("  blocked "))

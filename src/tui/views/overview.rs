@@ -203,8 +203,22 @@ fn row_line(
                 note.unwrap_or_default(),
                 detail
             );
-            let line = Line::from(Span::styled(text::fit(&s, w).into_owned(), t.warn()));
-            if cursor { line.style(t.cursor()) } else { line }
+            let styles = t.row(cursor);
+            let fitted = text::fit(&s, w);
+            let line = if t.retro() {
+                let status = if row.status == RootStatus::Inaccessible {
+                    styles.error
+                } else {
+                    styles.warning
+                };
+                Line::from(vec![
+                    Span::styled(mark.to_string(), styles.mark),
+                    Span::styled(fitted[1..].to_owned(), status),
+                ])
+            } else {
+                Line::from(Span::styled(fitted.into_owned(), t.warn()))
+            };
+            styles.finish(line, w)
         }
     }
 }

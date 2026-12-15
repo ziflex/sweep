@@ -9,8 +9,8 @@ use crate::tui::text;
 use ratatui::{
     Frame,
     layout::{Margin, Rect},
-    text::Line,
-    widgets::{Block, Clear, Paragraph},
+    text::{Line, Span},
+    widgets::{Block, Paragraph},
 };
 
 pub(in crate::tui) struct Layout {
@@ -88,6 +88,7 @@ pub fn estimate(e: Option<Estimate>) -> String {
 /// One visible candidate row before the page layout is known.
 struct RowCells {
     selected: bool,
+    blocked: bool,
     status: &'static str,
     measured: String,
     profile: &'static str,
@@ -108,6 +109,7 @@ impl RowCells {
         };
         RowCells {
             selected,
+            blocked: c.status() == crate::plan::Status::Blocked,
             status: c.status().as_str(),
             measured,
             profile: c.profile().map_or("outside profile", |p| p.as_str()),
@@ -177,22 +179,21 @@ fn row_layout<'a>(rows: impl IntoIterator<Item = &'a RowCells>, width: usize) ->
     }
 }
 
-fn candidate_row(r: &RowCells, l: &RowLayout, width: usize) -> String {
-    let mut row = format!(
-        "{} {} {} ",
-        if r.selected { '*' } else { ' ' },
-        text::pad(r.status, l.status),
-        text::rpad(&r.measured, l.measured)
-    );
+// Mark, status and the rest stay separate for styling. Joined, they are
+// the row text in every theme.
+fn candidate_row(r: &RowCells, l: &RowLayout, width: usize) -> (&'static str, String, String) {
+    let mark = if r.selected { "*" } else { " " };
+    let status = format!(" {} ", text::pad(r.status, l.status));
+    let mut rest = format!("{} ", text::rpad(&r.measured, l.measured));
     if let Some(cells) = l.profile {
-        row.push_str(&text::pad(r.profile, cells));
+        rest.push_str(&text::pad(r.profile, cells));
     }
     if let Some((full, cells)) = l.allocation {
-        row.push_str(&text::pad(if full { &r.full } else { &r.short }, cells));
+        rest.push_str(&text::pad(if full { &r.full } else { &r.short }, cells));
     }
-    let room = width.saturating_sub(text::width(&row));
-    row.push_str(&text::fit_left(&r.path, room));
-    row
+    let room = width.saturating_sub(text::width(mark) + text::width(&status) + text::width(&rest));
+    rest.push_str(&text::fit_left(&r.path, room));
+    (mark, status, rest)
 }
 
 fn applicability(a: Applicability) -> String {
@@ -594,20 +595,20 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
     }
     wrap(lines, width)
 }
-pub fn hints(app: &App) -> &'static str {
+pub(super) fn hint_markup(app: &App) -> &'static str {
     if app.review.page == Page::Summary && app.review.input.is_none() {
-        return " L inspect live selection · x cancel · ↑↓ scroll · Esc back";
+        return " |L| inspect live selection · |x| cancel · |↑↓| scroll · |Esc| back";
     }
     if app.review.input.is_some() {
-        return " type filter · Enter apply · Esc cancel · controls are never commands";
+        return " type filter · |Enter| apply · |Esc| cancel · controls are never commands";
     }
     if app.review.clear_confirm {
-        return " Clear the review selection? y yes · n cancel (nothing on disk changes)";
+        return " Clear the review selection? |y| yes · |n| cancel (nothing on disk changes)";
     }
     if app.review.inspect && (app.review.focused || !app.details_as_panel()) {
-        return " ↑↓ scroll · PgUp/PgDn page · [/] observation · Esc back · o location";
+        return " |↑↓| scroll · |PgUp/PgDn| page · |[/]| observation · |Esc| back · |o| location";
     }
-    " ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare/retry · x cancel · Esc back · ? help"
+    " |↑↓| move · |Enter| inspect · |Space| select · |A| add matching · |v| category · |D| diagnostics · |V| summary · |p| prepare/retry · |x| cancel · |Esc| back · |?| help"
 }
 pub fn status(app: &App) -> String {
     let r = &app.review;
@@ -660,7 +661,8 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
         )
     };
     f.render_widget(
-        Paragraph::new(text::fit(&heading, context.width as usize).into_owned()),
+        Paragraph::new(text::fit(&heading, context.width as usize).into_owned())
+            .style(if t.retro() { t.bold() } else { t.plain() }),
         context,
     );
     let message = match &r.preparation {
@@ -682,7 +684,15 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
     };
     if let Some(message) = message {
         f.render_widget(
-            Paragraph::new(message).wrap(ratatui::widgets::Wrap { trim: false }),
+            Paragraph::new(message)
+                .style(
+                    if t.retro() && matches!(r.preparation, Preparation::Failed(_)) {
+                        t.error()
+                    } else {
+                        t.plain()
+                    },
+                )
+                .wrap(ratatui::widgets::Wrap { trim: false }),
             body,
         );
         return;
@@ -705,10 +715,16 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                 .collect()
         };
         f.render_widget(
-            Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+            Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()).style(
+                if t.retro() && r.accounting_error.is_some() {
+                    t.error()
+                } else {
+                    t.plain()
+                },
+            ),
             layout.rows,
         );
-        render_clear_confirmation(f, app, body);
+        render_clear_confirmation(f, app, t, body);
         return;
     }
     let width = layout.rows.width as usize;
@@ -718,7 +734,11 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
         count.potential, count.blocked, count.excluded, count.unsupported
     );
     f.render_widget(
-        Paragraph::new(text::fit(&counts, width).into_owned()),
+        Paragraph::new(text::fit(&counts, width).into_owned()).style(if t.retro() {
+            t.dim()
+        } else {
+            t.plain()
+        }),
         layout.heading,
     );
     if r.page == Page::Diagnostics {
@@ -730,24 +750,28 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                     .skip(r.cursor.offset)
                     .take(layout.rows.height as usize)
                     .map(|(i, d)| {
-                        Line::styled(
-                            text::fit(
-                                &format!(
-                                    "{} [{}] {} — {} candidates / {} observations",
-                                    d.profile.map_or("other", |p| p.as_str()),
-                                    d.status.as_str(),
-                                    d.reason.label(),
-                                    d.candidate_count,
-                                    d.observation_count
-                                ),
-                                width,
-                            )
-                            .into_owned(),
-                            if i == r.cursor.index {
-                                t.cursor()
-                            } else {
-                                t.plain()
-                            },
+                        let row = t.row(i == r.cursor.index);
+                        row.finish(
+                            Line::from(Span::styled(
+                                text::fit(
+                                    &format!(
+                                        "{} [{}] {} — {} candidates / {} observations",
+                                        d.profile.map_or("other", |p| p.as_str()),
+                                        d.status.as_str(),
+                                        d.reason.label(),
+                                        d.candidate_count,
+                                        d.observation_count
+                                    ),
+                                    width,
+                                )
+                                .into_owned(),
+                                if t.retro() && d.status == crate::plan::Status::Blocked {
+                                    row.warning
+                                } else {
+                                    t.plain()
+                                },
+                            )),
+                            width,
                         )
                     })
                     .collect::<Vec<_>>();
@@ -766,10 +790,13 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
     } else {
         let mut lines = Vec::new();
         if let Some(error) = r.rows_failure() {
-            lines.push(Line::from(format!(
-                "List failed: {} · p retries",
-                text::display(error.as_bytes())
-            )));
+            lines.push(Line::styled(
+                format!(
+                    "List failed: {} · p retries",
+                    text::display(error.as_bytes())
+                ),
+                if t.retro() { t.error() } else { t.plain() },
+            ));
         } else if let (Some(rows), Some(p)) = (r.presented_rows(), &r.plan) {
             let visible: Vec<(usize, RowCells)> = rows
                 .rows
@@ -789,16 +816,33 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                 .collect();
             let columns = row_layout(visible.iter().map(|(_, cells)| cells), width);
             for (i, cells) in &visible {
-                lines.push(Line::styled(
-                    candidate_row(cells, &columns, width),
-                    if *i == r.cursor.index {
-                        t.cursor()
-                    } else if cells.selected {
-                        t.mark()
-                    } else {
-                        t.plain()
-                    },
-                ));
+                let focused = *i == r.cursor.index;
+                let styles = t.row(focused);
+                let (marker, status, rest) = candidate_row(cells, &columns, width);
+                let line = if t.retro() {
+                    Line::from(vec![
+                        Span::styled(marker, styles.mark),
+                        Span::styled(
+                            status,
+                            if cells.blocked {
+                                styles.warning
+                            } else {
+                                styles.secondary
+                            },
+                        ),
+                        Span::raw(rest),
+                    ])
+                } else {
+                    Line::from(Span::styled(
+                        format!("{marker}{status}{rest}"),
+                        if cells.selected && !focused {
+                            t.mark()
+                        } else {
+                            t.plain()
+                        },
+                    ))
+                };
+                lines.push(styles.finish(line, width));
             }
             if rows.rows.is_empty() {
                 lines.push(Line::from(
@@ -828,22 +872,27 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
             .map(Line::from)
             .collect::<Vec<_>>();
         let remaining = r.detail_cache.len().saturating_sub(r.scroll + height);
-        f.render_widget(Clear, area);
+        t.clear(f, area);
         f.render_widget(
             Paragraph::new(lines).block(
                 Block::bordered()
+                    .border_style(if t.retro() && (detail.modal || r.focused) {
+                        t.accent()
+                    } else {
+                        t.plain()
+                    })
                     .title(format!(" Review details · {} below · Esc back ", remaining)),
             ),
             area,
         );
     }
-    render_clear_confirmation(f, app, body);
+    render_clear_confirmation(f, app, t, body);
 }
 
-fn render_clear_confirmation(f: &mut Frame<'_>, app: &App, body: Rect) {
+fn render_clear_confirmation(f: &mut Frame<'_>, app: &App, t: Theme, body: Rect) {
     if app.review.clear_confirm {
         let area = centered(body, 60, 5);
-        f.render_widget(Clear, area);
+        t.clear(f, area);
         f.render_widget(
             Paragraph::new(
                 "Clear the entire review selection?\nNothing on disk changes. y yes · n cancel",

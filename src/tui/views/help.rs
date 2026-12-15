@@ -5,7 +5,7 @@ use crate::tui::app::App;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 
 /// The key map (also documented in docs/tui.md).
 pub const KEYS: &[(&str, &str)] = &[
@@ -130,6 +130,7 @@ fn rows(t: Theme, width: u16) -> Vec<Line<'static>> {
     let inner = usize::from(width.min(100).saturating_sub(2));
     let mut lines = Vec::new();
     for &(key, value) in KEYS {
+        let danger = t.retro() && key == "W";
         let column = if inner < 60 { 10 } else { 18 };
         let prefix = format!(" {key:<column$} ");
         let indent = super::text::width(&prefix);
@@ -143,8 +144,8 @@ fn rows(t: Theme, width: u16) -> Vec<Line<'static>> {
                 " ".repeat(indent)
             };
             lines.push(Line::from(vec![
-                Span::styled(label, t.bold()),
-                Span::raw(part),
+                Span::styled(label, if danger { t.error() } else { t.accent() }),
+                Span::styled(part, if danger { t.error() } else { t.plain() }),
             ]));
         }
     }
@@ -159,10 +160,7 @@ fn rows(t: Theme, width: u16) -> Vec<Line<'static>> {
 
 pub(in crate::tui) fn bounds((w, h): (u16, u16)) -> (usize, usize) {
     let height = usize::from(h.saturating_sub(4));
-    (
-        height,
-        rows(Theme::new(false), w).len().saturating_sub(height),
-    )
+    (height, rows(Theme::Mono, w).len().saturating_sub(height))
 }
 
 pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) {
@@ -174,10 +172,13 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll:
             || " Help · Esc closes · ↑↓ scroll ".into(),
             |progress| format!(" Help · {progress} "),
         );
-    f.render_widget(Clear, r);
+    t.clear(f, r);
     f.render_widget(
         Paragraph::new(lines.into_iter().skip(scroll).collect::<Vec<_>>())
             .block(Block::bordered().title(title)),
         r,
     );
+    if scroll == 0 {
+        super::broom(f, t, Block::bordered().inner(r), false);
+    }
 }

@@ -525,7 +525,7 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
         min_size: 0,
         home: home.to_owned(),
         now: std::time::SystemTime::UNIX_EPOCH,
-        color: false,
+        theme: crate::tui::Theme::Mono,
     };
     let env = DriverEnv {
         home: home.to_owned(),

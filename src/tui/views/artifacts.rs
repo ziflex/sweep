@@ -23,7 +23,15 @@ fn conf_short(c: Confidence) -> &'static str {
     }
 }
 
-fn notice(f: &mut Frame<'_>, t: Theme, context: Rect, body: Rect, ctx: String, msg: &str) {
+fn notice(
+    f: &mut Frame<'_>,
+    t: Theme,
+    context: Rect,
+    body: Rect,
+    ctx: String,
+    msg: &str,
+    failed: bool,
+) {
     f.render_widget(
         Paragraph::new(Span::styled(
             text::fit(&ctx, context.width as usize).into_owned(),
@@ -34,7 +42,11 @@ fn notice(f: &mut Frame<'_>, t: Theme, context: Rect, body: Rect, ctx: String, m
     f.render_widget(
         Paragraph::new(Span::styled(
             text::fit(&format!(" {msg}"), body.width as usize).into_owned(),
-            t.dim(),
+            if t.retro() && failed {
+                t.error()
+            } else {
+                t.dim()
+            },
         )),
         body,
     );
@@ -52,6 +64,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
                 body,
                 " Artifacts".into(),
                 "classifying the scan… (the other views work meanwhile)",
+                false,
             );
         }
         AnalysisState::Failed(e) => {
@@ -62,6 +75,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
                 body,
                 " Artifacts · classification failed".into(),
                 &format!("{e}; the other views are not affected"),
+                true,
             );
         }
     };
@@ -154,12 +168,9 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         .iter()
         .enumerate()
         .map(|(i, row)| {
-            let line = row_line(app, &an, t, (c.offset + i, *row), total, w);
-            if c.offset + i == c.index {
-                line.style(t.cursor())
-            } else {
-                line
-            }
+            let styles = t.row(c.offset + i == c.index);
+            let line = row_line(app, &an, &styles, (c.offset + i, *row), total, w);
+            styles.finish(line, w)
         })
         .collect();
     f.render_widget(Paragraph::new(lines), list);
@@ -168,11 +179,12 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
 fn row_line(
     app: &App,
     an: &crate::classify::Analysis,
-    t: Theme,
+    styles: &super::theme::Row,
     (idx, row): (usize, ArtRow),
     total: u64,
     w: usize,
 ) -> Line<'static> {
+    let t = app.theme;
     let m = app.measure;
     let st = &app.artifacts;
     match row {
@@ -192,14 +204,14 @@ fn row_line(
                 ),
                 Span::styled(
                     format!("{} ", text::rpad(&text::percent(v, total), 6)),
-                    t.dim(),
+                    styles.secondary,
                 ),
                 Span::styled(
                     format!(
                         "{} ",
                         text::rpad(&crate::report::format_ucount(g.contributors), 9)
                     ),
-                    t.dim(),
+                    styles.secondary,
                 ),
                 Span::styled(text::fit(&label, rest).into_owned(), t.bold()),
             ])
@@ -215,16 +227,16 @@ fn row_line(
                 ),
                 Span::styled(
                     format!("{} ", text::rpad(&text::percent(v, total), 6)),
-                    t.dim(),
+                    styles.secondary,
                 ),
-                Span::styled(format!("{} ", text::rpad("", 9)), t.dim()),
+                Span::styled(format!("{} ", text::rpad("", 9)), styles.secondary),
                 Span::styled(
                     text::fit(
                         "unclassified: no label describes it (Enter: where it sits)",
                         w.saturating_sub(31).max(4),
                     )
                     .into_owned(),
-                    t.dim(),
+                    styles.secondary,
                 ),
             ])
         }
@@ -246,10 +258,10 @@ fn row_line(
                 .saturating_sub(2 + 11 + 1 + 11 + 1 + 10 + 1 + 18 + 1)
                 .max(4);
             Line::from(vec![
-                Span::styled(sel_mark(app, r.node).to_string(), t.mark()),
+                Span::styled(sel_mark(app, r.node).to_string(), styles.mark),
                 Span::styled(
                     if r.inclusive.complete() { " " } else { "!" }.to_string(),
-                    t.warn(),
+                    styles.warning,
                 ),
                 Span::styled(
                     format!(
@@ -263,11 +275,11 @@ fn row_line(
                         "{} ",
                         text::rpad(&text::size(v, !r.inclusive.complete()), 11)
                     ),
-                    t.dim(),
+                    styles.secondary,
                 ),
                 Span::styled(
                     format!("{} ", text::pad(conf_short(r.confidence), 10)),
-                    t.dim(),
+                    styles.secondary,
                 ),
                 Span::styled(
                     format!(
@@ -306,8 +318,11 @@ fn row_line(
             let incomplete = !u.inclusive.complete();
             let nw = w.saturating_sub(2 + 12 + 1 + 11 + 1).max(4);
             Line::from(vec![
-                Span::styled(sel_mark(app, u.node).to_string(), t.mark()),
-                Span::styled(if incomplete { "!" } else { " " }.to_string(), t.warn()),
+                Span::styled(sel_mark(app, u.node).to_string(), styles.mark),
+                Span::styled(
+                    if incomplete { "!" } else { " " }.to_string(),
+                    styles.warning,
+                ),
                 Span::styled(
                     format!(
                         "{} ",
@@ -320,7 +335,7 @@ fn row_line(
                         "{} ",
                         text::rpad(&text::size(m.of(&u.inclusive), incomplete), 11)
                     ),
-                    t.dim(),
+                    styles.secondary,
                 ),
                 Span::styled(text::fit_left(&path, nw).into_owned(), t.plain()),
             ])
