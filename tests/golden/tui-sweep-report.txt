@@ -1,5 +1,5 @@
- Sweep report
- Completed
+ Sweep report · ↑↓ scroll · 1 / 5
+ Removal complete
  3 confirmed removed · 0 failed calls · 0 uncertain · 0 unattempted
  Operation order
  removed  /r/build/.hidden
@@ -13,6 +13,6 @@
 
 
 
- ↑↓ scroll · 1 / 5
  Measurements refreshed
- Enter / Esc return · q quit
+ In Explorer, press Space to select
+ 1 Overview · Enter/Esc back · q quit

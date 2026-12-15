@@ -48,6 +48,15 @@ pub(super) enum Page {
     Report,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReportState {
+    Refreshing,
+    Stopping,
+    Ready,
+    Retry,
+    ScannerStopped,
+}
+
 #[derive(Debug)]
 pub(super) struct Preview {
     pub roots: Vec<String>,
@@ -272,10 +281,40 @@ impl Diagnostics {
     }
 }
 
+/// Outcome of one dispatched Sweep. `label` is its only wording: the
+/// report and the exit summary both use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Completed,
+    PartiallyUncertain,
+    Uncertain,
+    PartiallyCancelled,
+    PartiallyStopped,
+    Cancelled,
+    Rejected,
+    Failed,
+    Unknown,
+}
+impl Outcome {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "Removal complete",
+            Self::PartiallyUncertain => "Partially completed · uncertain effect",
+            Self::Uncertain => "Uncertain effect",
+            Self::PartiallyCancelled => "Partially completed · cancelled",
+            Self::PartiallyStopped => "Partially completed · stopped",
+            Self::Cancelled => "Cancelled",
+            Self::Rejected => "Rejected before mutation",
+            Self::Failed => "Failed",
+            Self::Unknown => "Outcome unknown",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Record {
     skipped: Option<Arc<Diagnostics>>,
-    pub outcome: &'static str,
+    pub outcome: Outcome,
     pub counts: String,
     pub detail: String,
     report: Option<engine::Report>,
@@ -295,25 +334,25 @@ impl Record {
         let cancelled = matches!(r.stopped, Some((_, engine::Error::Cancelled)));
         let outcome = if uncertain {
             if r.partial() {
-                "Partially completed · uncertain effect"
+                Outcome::PartiallyUncertain
             } else {
-                "Uncertain effect"
+                Outcome::Uncertain
             }
         } else if r.stopped.is_none() {
-            "Completed"
+            Outcome::Completed
         } else if r.partial() {
             if cancelled {
-                "Partially completed · cancelled"
+                Outcome::PartiallyCancelled
             } else {
-                "Partially completed · stopped"
+                Outcome::PartiallyStopped
             }
         } else if cancelled {
-            "Cancelled"
+            Outcome::Cancelled
         } else if r.attempts.is_empty() && !matches!(r.stopped, Some((_, engine::Error::Internal)))
         {
-            "Rejected before mutation"
+            Outcome::Rejected
         } else {
-            "Failed"
+            Outcome::Failed
         };
         let counts = format!(
             "{} confirmed removed · {} failed calls · {} uncertain · {} unattempted",
@@ -357,7 +396,7 @@ impl Record {
     fn lost() -> Self {
         Self {
             skipped: None,
-            outcome: "Uncertain effect",
+            outcome: Outcome::Uncertain,
             counts: "Worker stopped without a report".into(),
             detail: "Deletion may have occurred. Inspect the refreshed scan.".into(),
             report: None,
@@ -368,7 +407,7 @@ impl Record {
     pub(super) fn unreported() -> Self {
         Self {
             skipped: None,
-            outcome: "Outcome unknown",
+            outcome: Outcome::Unknown,
             counts: "No report before exit".into(),
             detail: "A dispatched native call may still complete. Deletion may have occurred. \
                      Cancellation was requested. Rescan to inspect."
@@ -385,7 +424,7 @@ impl Record {
         self
     }
     pub(super) fn summary(&self) -> String {
-        let mut summary = format!("Sweep · {} · {}", self.outcome, self.counts);
+        let mut summary = format!("Sweep · {} · {}", self.outcome.label(), self.counts);
         if !self.detail.is_empty() {
             summary.push_str(" · ");
             summary.push_str(&self.detail);
@@ -455,7 +494,6 @@ pub(super) struct Sweep {
     report_anchor: rows::Position,
     pub report_top: rows::Position,
     pub lines: Vec<String>,
-    pub refresh: Option<String>,
     pub refreshing: bool,
     pub revision: u64,
     binding: Option<Arc<engine::Selection>>,
@@ -473,9 +511,29 @@ struct Navigation {
 }
 
 impl App {
+    pub(super) fn report_state(&self) -> ReportState {
+        if self.sweep.refreshing {
+            if self.phase == Phase::Cancelling {
+                ReportState::Stopping
+            } else {
+                ReportState::Refreshing
+            }
+        } else if self.data.is_some() {
+            ReportState::Ready
+        } else if self.scanner_lost {
+            ReportState::ScannerStopped
+        } else {
+            ReportState::Retry
+        }
+    }
+
     pub(super) fn sweep_drawn(&mut self, size: (u16, u16), at: Instant) {
+        let waiting = self.sweep.page == Page::Report && self.report_state() != ReportState::Ready;
         let s = &mut self.sweep;
-        if !s.drawn {
+        // A waiting frame counts for quit, but cannot enable navigation.
+        if waiting {
+            s.visible_since = None;
+        } else if !s.drawn || s.visible_since.is_none() {
             s.visible_since = Some(at);
         }
         s.drawn = size == self.size
@@ -485,16 +543,26 @@ impl App {
             s.delete = false;
         }
     }
-    // A key queued before the prompt or changed focus reached the
-    // terminal must not select or activate the destructive button. Keys
-    // that can move focus away from it always pass: `sweep_key` turns an
-    // early one into a reset to Cancel instead of dropping it.
+    // The runtime drains a batch of queued keys after each state change. A
+    // key stamped before the current frame reached the terminal must not act
+    // on what that frame shows.
     pub(super) fn accept_sweep_input(&self, at: Instant, msg: &super::Msg) -> bool {
         if self.sweep.page == Page::Blocked
             && matches!(msg, super::Msg::Key(k) if k.code == KeyCode::Char('s'))
         {
             return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
         }
+        // Navigate only after the refreshed report controls were drawn.
+        if self.sweep.page == Page::Report
+            && let super::Msg::Key(k) = msg
+            && matches!(k.code, KeyCode::Char('1') | KeyCode::Enter | KeyCode::Esc)
+        {
+            return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
+        }
+        // A key queued before the prompt or changed focus reached the
+        // terminal must not select or activate the destructive button. Keys
+        // that can move focus away from it always pass: `sweep_key` turns an
+        // early one into a reset to Cancel instead of dropping it.
         if self.sweep.page == Page::Confirm
             && let super::Msg::Key(k) = msg
         {
@@ -762,8 +830,11 @@ impl App {
                 }
             }
             Page::Report => {
-                if self.sweep.refreshing && (ctrl_c || k.code == Char('x')) {
-                    if self.phase != Phase::Cancelling {
+                let state = self.report_state();
+                if matches!(state, ReportState::Refreshing | ReportState::Stopping)
+                    && (ctrl_c || k.code == Char('x'))
+                {
+                    if state == ReportState::Refreshing {
                         self.effects.push(super::app::Effect::Cancel);
                         self.phase = Phase::Cancelling;
                     } else if ctrl_c {
@@ -776,18 +847,18 @@ impl App {
                     && (k.code == Char('q') || ctrl_c)
                 {
                     self.quit(if ctrl_c { super::EXIT_INTERRUPTED } else { 0 });
-                } else if !self.sweep.refreshing
-                    && k.code == Char('r')
-                    && self.data.is_none()
-                    && !self.scanner_lost
-                {
+                } else if state == ReportState::Retry && k.code == Char('r') {
                     self.start_refresh();
-                } else if self.sweep.drawn
-                    && !self.sweep.refreshing
-                    && self.data.is_some()
-                    && matches!(k.code, Esc | Enter)
+                } else if state == ReportState::Ready
+                    && press
+                    && self.sweep.drawn
+                    && self.sweep.visible_since.is_some()
+                    && matches!(k.code, Char('1') | Esc | Enter)
                 {
                     self.sweep.page = Page::Closed;
+                    if k.code == Char('1') {
+                        self.switch_view(View::Overview);
+                    }
                 } else {
                     self.scroll_sweep(&k);
                 }
@@ -811,7 +882,6 @@ impl App {
 
     fn start_refresh(&mut self) {
         self.sweep.refreshing = true;
-        self.sweep.refresh = None;
         self.start_scan(self.request.clone());
     }
 
@@ -874,7 +944,6 @@ impl App {
     }
     pub(super) fn refresh_failed(&mut self, msg: &str) {
         self.sweep.refreshing = false;
-        self.sweep.refresh = Some(format!("Measurements unavailable · {msg}"));
         self.phase = Phase::Failed(msg.into());
     }
     pub(super) fn refreshed(&mut self) {
@@ -882,11 +951,7 @@ impl App {
             return;
         };
         self.sweep.refreshing = false;
-        self.sweep.refresh = Some(if self.data.as_ref().is_some_and(|d| d.complete()) {
-            "Measurements refreshed".into()
-        } else {
-            "Refreshed · incomplete measurements (lower bounds)".into()
-        });
+        self.sweep.visible_since = None;
         let Some(nav) = self.sweep.navigation.take() else {
             return;
         };

@@ -124,10 +124,11 @@ Cargo Review selections and live observations cannot start it.
    report for confirmed removals, failures, uncertain effects and unattempted
    entries. A stop can leave partial changes. An uncertain result can mean an entry was deleted even with zero confirmed removals.
 5. Every dispatched outcome clears both selections and starts a fresh scan
-   if the session stays open. After refresh, Enter or Esc returns to the
-   new measurements. Failed or cancelled refresh leaves measurements
-   unavailable. Retry with `r`. Outside Review, `V` reopens the latest
-   report in this session.
+   if the session stays open. Wait for the report to show **1 Overview**.
+   Press `1` to choose another location, or Enter or Esc to go back.
+   If refresh fails or you stop it, browsing stays unavailable. Press
+   `r` to retry when offered. Restart Sweep if the scanner stopped.
+   Outside Review, `V` reopens the latest report in this session.
 
 See the [manual Sweep walkthrough](docs/tui.md#manual-sweep) for screens,
 cancellation and shutdown behavior.

@@ -22,6 +22,8 @@
           │ W                  Sweep selected entries · review before permanent deletion (outside Review)    │
           │ s when blocked     review remaining · skip blocked folders and all marks inside                  │
           │ V                  last Sweep report (outside Review)                                            │
+          │ In report          after refresh, 1 Overview · Enter/Esc back · q quit                           │
+          │ x / r              in report, stop refresh / retry after cancellation or failure                 │
           │ x / Ctrl+C         cancel active Sweep · Ctrl+C while cancelling quits                           │
           │ U                  clear the selection (asks first)                                              │
           │ i                  details of the highlighted entry (panel on wide terminals)                    │
@@ -34,7 +36,5 @@
           │ Space / A          Review: select one / all matching potential units, including offscreen        │
           │ V summary          Review the full selection, including hidden units                             │
           │ L inspect          Run live checks from the Review summary (read-only)                           │
-          │ x cancel           Stop live inspection or Review preparation                                    │
-          │ v / D              Review category / full-plan diagnostics                                       │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close
