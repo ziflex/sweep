@@ -30,12 +30,17 @@ the pin. Cargo normally installs into `~/.cargo/bin`. See the
 ## First exploration
 
 Choose a small project directory and run these commands there. The first
-prints a report. The second opens a keyboard-driven view of a new scan.
+prints a report. The second opens a keyboard-driven view in Midnight.
 
 ```sh
 sweep scan . --depth 1 --top 10
 sweep explore .
 ```
+
+Run `sweep explore --no-theme .` or `sweep --no-theme` to use your
+terminal’s background and ANSI colors. If your terminal or multiplexer
+lacks truecolor support, use `export SWEEP_THEME=terminal` to make that
+choice stick. See [themes](docs/tui.md#themes) for Paper and Mono.
 
 Use the arrows and Enter to explore. Press `i` for details, Esc to go back
 and `q` to quit. No marks or confirmation are needed. Bare `sweep` explores

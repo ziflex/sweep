@@ -42,8 +42,15 @@ The explorer's optional [manual Sweep](tui.md#manual-sweep) requires
 ordinary marks and a separate confirmation. Reports, Review and live
 inspection have no removal command.
 
+Both interactive launch forms use Midnight by default. To use your terminal’s
+colors for one session, run `sweep --no-theme` or add `--no-theme` to
+`sweep explore`. For terminals or multiplexers without truecolor, use
+`export SWEEP_THEME=terminal`. See [themes](tui.md#themes) for all choices
+and how `NO_COLOR` takes precedence.
+
 ```sh
 sweep explore ~/Developer ~/Projects
+sweep explore --no-theme ~/Developer
 sweep scan ~/Developer --depth 2 --top 20 --sort logical
 sweep scan ~/Developer --exclude node_modules --exclude '*.log'
 sweep files ~/Developer --min-size 64MiB --top 30
@@ -62,6 +69,7 @@ Unreadable locations can leave an incomplete report even on exit 0.
 
 | Option | Commands | Effect |
 | --- | --- | --- |
+| `--no-theme` | bare sweep, explore | Use your terminal’s colors instead of Sweep’s theme. Has no effect on reports. |
 | `--json` | scan, files, artifacts, plan, targets, disk | Emit [schema v1](json-output.md) on stdout. Bare `sweep --json` uses scan. |
 | `--exclude GLOB` | scan, explore, files, artifacts, plan | Skip matching entries during traversal. Repeat for more patterns. |
 | `--cross-devices` | Same five | Enter other filesystems. Review still checks boundaries. |

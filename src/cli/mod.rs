@@ -96,13 +96,15 @@ impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
 const WORKER_HELP: &str =
     "Maximum concurrent directory reads (0 = automatic, available CPUs clamped to 1–8)";
 
+const NO_THEME_HELP: &str = "Use your terminal’s colors instead of Sweep’s theme.";
+
 const LONG_ABOUT: &str =
     "sweep measures where storage goes on macOS. Reports are read-only. Only an explicitly confirmed interactive Sweep permanently deletes selected entries.
 
-Without arguments, on an interactive terminal, it opens the explorer on the
-well-known default targets (caches, logs, package managers, Xcode, AI tool
-data, ...); when output is redirected, or with report options such as --json
-or --depth, it prints the report instead (same as 'sweep scan').
+On an interactive terminal, sweep opens the explorer on the default targets
+(caches, logs, package managers, Xcode, AI tool data, ...). Midnight is the
+default theme. When output is redirected, or with report options such as
+--json or --depth, it prints the report instead (same as 'sweep scan').
 'sweep explore PATH...' explores directories you name; 'sweep scan PATH...'
 reports on them.";
 
@@ -111,12 +113,18 @@ reports on them.";
     name = "sweep",
     about = "Storage analysis and interactive cleanup for developer machines",
     long_about = LONG_ABOUT,
+    after_help = "Examples:
+  sweep
+  sweep --no-theme
+  sweep --json",
     disable_version_flag = true,
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
+    #[arg(long, help = NO_THEME_HELP)]
+    no_theme: bool,
     #[command(flatten)]
     scan: ScanArgs,
 }
@@ -127,6 +135,7 @@ enum Cmd {
     #[command(after_help = "Examples:
   sweep explore
   sweep explore ~/Developer
+  sweep explore --no-theme ~/Developer
   sweep explore ~/Developer ~/.codex ~/.claude
   sweep explore ~ --workers 8 --exclude node_modules
 
@@ -309,6 +318,8 @@ struct ScanInput {
 
 #[derive(Debug, Args)]
 struct ExploreArgs {
+    #[arg(long, help = NO_THEME_HELP)]
+    no_theme: bool,
     /// Initial measure: allocated or logical (m switches, including unique)
     #[arg(long, default_value = "allocated")]
     sort: String,
@@ -335,6 +346,7 @@ struct ExploreArgs {
 
 /// Explorer settings shared by `sweep explore` and bare `sweep`.
 struct Launch<'x> {
+    no_theme: bool,
     sort: &'x str,
     min_size: Option<&'x str>,
     exclude: &'x [String],
@@ -401,6 +413,7 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
             run_explore(
                 d,
                 &Launch {
+                    no_theme: cli.no_theme,
                     sort: &a.common.sort,
                     min_size: a.min_size.as_deref(),
                     exclude: &a.common.input.exclude,
@@ -417,6 +430,7 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
         Some(Cmd::Explore { args, paths }) => run_explore(
             d,
             &Launch {
+                no_theme: args.no_theme,
                 sort: &args.sort,
                 min_size: args.min_size.as_deref(),
                 exclude: &args.exclude,
@@ -580,13 +594,16 @@ fn report_requested(a: &ScanArgs, m: &clap::ArgMatches) -> bool {
 /// Message for `sweep explore` without a capable terminal.
 pub const EXPLORE_NEEDS_TERMINAL: &str = "'explore' needs an interactive terminal (stdin and stdout must be a TTY and TERM must not be dumb); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output";
 
-fn explorer_theme(getenv: &GetEnv) -> crate::tui::Theme {
+fn explorer_theme(getenv: &GetEnv, no_theme: bool) -> crate::tui::Theme {
     use crate::tui::Theme;
     if getenv("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         return Theme::Mono;
     }
-    match getenv("SWEEP_THEME").as_deref().and_then(|s| s.to_str()) {
-        Some("midnight") => Theme::Midnight,
+    if no_theme {
+        return Theme::Terminal;
+    }
+    match getenv("SWEEP_THEME").unwrap_or_default().to_str() {
+        Some("" | "midnight") => Theme::Midnight,
         Some("paper") => Theme::Paper,
         Some("mono") => Theme::Mono,
         _ => Theme::Terminal,
@@ -638,7 +655,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         min_size,
         home: d.home.clone(),
         now: d.now,
-        theme: explorer_theme(&d.getenv),
+        theme: explorer_theme(&d.getenv, l.no_theme),
     };
     let env = crate::tui::DriverEnv {
         home: d.home.clone(),
@@ -1219,8 +1236,8 @@ mod tests {
         use crate::tui::Theme::*;
         use std::os::unix::ffi::OsStringExt;
         for (raw, expected) in [
-            (None, Terminal),
-            (Some(OsString::new()), Terminal),
+            (None, Midnight),
+            (Some(OsString::new()), Midnight),
             (Some("terminal".into()), Terminal),
             (Some("midnight".into()), Midnight),
             (Some("paper".into()), Paper),
@@ -1238,8 +1255,14 @@ mod tests {
                 });
                 let forced = no_color.is_some_and(|v| !v.is_empty());
                 assert_eq!(
-                    explorer_theme(&getenv),
-                    if forced { Mono } else { expected }
+                    explorer_theme(&getenv, false),
+                    if forced { Mono } else { expected },
+                    "{raw:?} {no_color:?}"
+                );
+                assert_eq!(
+                    explorer_theme(&getenv, true),
+                    if forced { Mono } else { Terminal },
+                    "--no-theme {raw:?} {no_color:?}"
                 );
             }
         }
@@ -1261,6 +1284,7 @@ mod tests {
     fn report_only_options_select_the_report() {
         for args in [
             &[][..],
+            &["--no-theme"],
             &["--exclude", "x"],
             &["--workers", "2"],
             &["--probe"],
@@ -1275,6 +1299,8 @@ mod tests {
             &["--top", "10"],
         ] {
             assert!(requested(args), "{args:?} selects the report");
+            let flagged = [&["--no-theme"][..], args].concat();
+            assert!(requested(&flagged), "{flagged:?} selects the report");
         }
     }
 }
