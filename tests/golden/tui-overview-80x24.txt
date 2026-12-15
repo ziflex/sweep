@@ -21,4 +21,4 @@
 
 
 
- W Sweep unavailable · ↑↓ move · Enter open · Tab views · m measure · i/I detai…
+ ↑↓ move · Enter open · Space select · Tab views · m measure · ? help · q quit

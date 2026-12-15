@@ -53,6 +53,17 @@ fn luminance(c: Color) -> f64 {
     0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 }
 
+// Locate the first cell of a label on its required row. The layout can
+// compact earlier groups or change their order without losing style coverage.
+fn label<'a>(b: &'a Buffer, y: u16, needle: &str) -> &'a ratatui::buffer::Cell {
+    let text = screen_text(b);
+    let row = text.lines().nth(y as usize).unwrap();
+    let (before, _) = row
+        .split_once(needle)
+        .unwrap_or_else(|| panic!("{needle:?} missing from row {y}: {row}"));
+    &b[(crate::tui::text::width(before) as u16, y)]
+}
+
 fn inspect(theme: Theme, b: &Buffer) {
     for (i, cell) in b.content.iter().enumerate() {
         if theme == Theme::Mono {
@@ -108,7 +119,7 @@ fn frames(t: &mut Harness, name: &str) -> [Buffer; 4] {
             if name == "help" && matches!(theme, Theme::Midnight | Theme::Paper) {
                 let mut plain = b.clone();
                 // Only the ten spare cells on the first five Help rows may change.
-                for y in 2..7 {
+                for y in 1..6 {
                     for x in 67..77 {
                         plain[(x, y)].set_symbol(" ");
                     }
@@ -138,7 +149,8 @@ fn explorer_and_confirmation() {
                 .modifier
                 .contains(Modifier::REVERSED | Modifier::DIM)
         );
-        assert!(b[(1, 23)].modifier.contains(Modifier::DIM));
+        assert!(label(b, 23, "↑↓").modifier.contains(Modifier::BOLD));
+        assert!(label(b, 23, "move").modifier.contains(Modifier::DIM));
         assert!(b[(0, 3)].modifier.contains(Modifier::BOLD));
     }
     assert_eq!(terminal[(0, 3)].fg, Cyan);
@@ -182,9 +194,8 @@ fn explorer_and_confirmation() {
         assert_eq!(b[(79, 21)].bg, canvas);
         assert_eq!(b[(1, 22)].fg, mark);
         assert_eq!(b[(18, 22)].fg, fg);
-        assert_eq!(b[(20, 23)].symbol(), "↑");
-        assert_eq!(b[(20, 23)].fg, accent);
-        assert_eq!(b[(23, 23)].fg, secondary);
+        assert_eq!(label(b, 23, "↑↓").fg, accent);
+        assert_eq!(label(b, 23, "move").fg, secondary);
         assert!(screen_text(b).contains("名前.txt") && screen_text(b).contains(r"tab\there"));
     }
 
@@ -199,20 +210,43 @@ fn explorer_and_confirmation() {
     assert_eq!(frames(&mut t, "")[2], dark);
     prompt(&mut t);
     t.resize(80, 14);
-    let [_, _, dark, light] = frames(&mut t, "confirm");
+    let [terminal, mono, dark, light] = frames(&mut t, "confirm");
+    for b in [&terminal, &mono] {
+        assert!(label(b, 12, "Cancel").modifier.contains(Modifier::REVERSED));
+        assert!(
+            !label(b, 12, "Delete permanently")
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
     for (b, danger) in [(&dark, Rgb(255, 151, 143)), (&light, Rgb(179, 27, 52))] {
         assert!(screen_text(b).contains("[ Cancel ]    Delete permanently"));
         assert_eq!(b[(1, 0)].fg, danger);
-        assert_eq!(b[(15, 12)].fg, danger);
-        assert_ne!(b[(2, 12)].bg, b[(15, 12)].bg);
+        assert_eq!(label(b, 12, "Delete permanently").fg, danger);
+        assert_ne!(label(b, 13, "Enter").fg, danger);
+        assert_ne!(
+            label(b, 12, "Cancel").bg,
+            label(b, 12, "Delete permanently").bg
+        );
     }
     t.key(KeyCode::Right);
-    for b in &frames(&mut t, "delete")[2..] {
+    let armed = frames(&mut t, "delete");
+    for b in &armed[..2] {
+        assert!(!label(b, 12, "Cancel").modifier.contains(Modifier::REVERSED));
+        assert!(
+            label(b, 12, "Delete permanently")
+                .modifier
+                .contains(Modifier::REVERSED)
+        );
+    }
+    for b in &armed[2..] {
         assert!(screen_text(b).contains("[ Delete permanently ]"));
-        assert_eq!(b[(15, 12)].fg, Rgb(255, 188, 190));
-        assert_eq!(b[(14, 13)].symbol(), "E");
-        assert_eq!(b[(14, 13)].fg, b[(1, 0)].fg);
-        assert_ne!(b[(2, 12)].bg, b[(15, 12)].bg);
+        assert_eq!(label(b, 12, "Delete permanently").fg, Rgb(255, 188, 190));
+        assert_eq!(label(b, 13, "Enter").fg, b[(1, 0)].fg);
+        assert_ne!(
+            label(b, 12, "Cancel").bg,
+            label(b, 12, "Delete permanently").bg
+        );
     }
     t.resize(40, 10);
     assert!(screen_text(&frames(&mut t, "")[2]).contains("[ Cancel ]"));

@@ -84,19 +84,30 @@ fn list_area(body: Rect, skip: u16) -> Rect {
 
 pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
     let fs = &app.files;
+    let w = context.width as usize;
     let ctx = match (&app.mode, &fs.text_input) {
         (
             Mode::Input {
                 kind: InputKind::Threshold,
-                error,
+                ..
             },
             Some(input),
-        ) => format!(
-            " Threshold ({}): {}▏ {}",
-            app.measure.label(),
-            text::display(input.as_bytes()),
-            error.as_deref().unwrap_or("e.g. 500MB, 1.5GB, 0 for all")
-        ),
+        ) => {
+            let field = super::editor(&format!(" Threshold ({}): ", app.measure.label()), input, w);
+            let example = " e.g. 500MB, 1.5GB, 0 for all";
+            if text::width(&field) + example.len() <= w {
+                format!("{field}{example}")
+            } else {
+                field
+            }
+        }
+        (
+            Mode::Input {
+                kind: InputKind::Local,
+                ..
+            },
+            _,
+        ) => super::editor(" Filter: ", &fs.text, w),
         _ => {
             let mut s = format!(
                 " Regular files ≥ {} ({})",
@@ -117,19 +128,8 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
                 )),
                 _ => {}
             }
-            let editing = matches!(
-                app.mode,
-                Mode::Input {
-                    kind: InputKind::Local,
-                    ..
-                }
-            );
-            if editing || !fs.text.is_empty() {
-                s.push_str(&format!(
-                    "  / {}{}",
-                    text::display(fs.text.as_bytes()),
-                    if editing { "▏" } else { "" }
-                ));
+            if !fs.text.is_empty() {
+                s.push_str(&format!("  / {}", text::display(fs.text.as_bytes())));
             }
             s
         }
@@ -158,7 +158,7 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
     match &fs.list.rows {
         Some(r) if r.rows.is_empty() => f.render_widget(
             Paragraph::new(Span::styled(
-                " (no regular file at or above the threshold; t changes it)",
+                " (no regular file at or above the threshold)",
                 t.dim(),
             )),
             area,
@@ -177,14 +177,18 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
             ..
         }
     );
-    let mut ctx = format!(
-        " Search {}: {}{}  · type {} · ^N match {}",
-        if s.by_path { "paths" } else { "names" },
-        text::display(s.input.as_bytes()),
-        if editing { "▏" } else { "" },
-        s.kind.label(),
-        if s.by_path { "path" } else { "name" },
-    );
+    let label = if s.by_path {
+        " Search paths: "
+    } else {
+        " Search names: "
+    };
+    let w = context.width as usize;
+    let field = if editing {
+        super::editor(label, &s.input, w)
+    } else {
+        format!("{label}{}", text::display(s.input.as_bytes()))
+    };
+    let mut ctx = format!("{field}  · type {}", s.kind.label());
     if s.min_size > 0 {
         ctx.push_str(&format!(" · ≥ {}", format_bytes(s.min_size)));
     }
@@ -201,6 +205,9 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
             r.elapsed
         )),
         _ => {}
+    }
+    if editing && text::width(&field) >= w.saturating_sub(1) {
+        ctx = field;
     }
     f.render_widget(
         Paragraph::new(Span::styled(
@@ -220,14 +227,13 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
     header(f, t, body, cols, "Path");
     let area = list_area(body, 1);
     match &s.list.rows {
-        Some(r) if r.rows.is_empty() => f.render_widget(
-            Paragraph::new(Span::styled(" (no match)", t.dim())),
-            area,
-        ),
+        Some(r) if r.rows.is_empty() => {
+            f.render_widget(Paragraph::new(Span::styled(" (no match)", t.dim())), area)
+        }
         Some(r) => draw_rows(f, app, t, area, &r.rows, s.list.cursor, cols),
         None => f.render_widget(
             Paragraph::new(Span::styled(
-                " Type to search names in the whole scan (F or / to edit). Nothing is read from disk.",
+                " Type to search names in the whole scan. Nothing is read from disk.",
                 t.dim(),
             )),
             area,
@@ -241,7 +247,7 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
         Paragraph::new(Span::styled(
             text::fit(
                 if app.sweep.available {
-                    " Selected entries · W reviews permanent deletion"
+                    " Selected entries · Sweep permanently deletes after confirmation"
                 } else {
                     " Selected entries · Sweep unavailable"
                 },
@@ -268,12 +274,12 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
     );
     let (line2, line3) = match (&sel.local, sel.pending) {
         _ if tt.selected == 0 => (
-            " Space selects entries in any list; - removes; U clears.".to_string(),
+            " Mark entries in a storage list.".to_string(),
             if sel.dropped.is_empty() {
                 String::new()
             } else {
                 format!(
-                    " {} dropped by the last rescan: D lists them",
+                    " {} dropped by the last rescan",
                     format_ucount(sel.dropped.len() as u64)
                 )
             },
@@ -377,7 +383,7 @@ fn sharing_lines(a: &SelectionAccounting, lb: bool, dropped: usize) -> (String, 
     }
     if dropped > 0 {
         l3.push(format!(
-            "{} dropped by the last rescan: D lists them",
+            "{} dropped by the last rescan",
             format_ucount(dropped as u64)
         ));
     }

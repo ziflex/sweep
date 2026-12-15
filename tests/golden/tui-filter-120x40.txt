@@ -11,6 +11,7 @@
 
 
 
+
                                 ┌ Filters ─────────────────────────────────────────────┐
                                 │ Minimum size (allocated): ▏                          │
                                 │ Type:              all                               │
@@ -19,10 +20,6 @@
                                 │ Ecosystem:         any                               │
                                 │ Role:              any                               │
                                 │ Unclassified only: no                                │
-                                │                                                      │
-                                │ Filters change only what is shown, never totals.     │
-                                │                                                      │
-                                │                                                      │
                                 └──────────────────────────────────────────────────────┘
 
 
@@ -36,5 +33,8 @@
 
 
 
- ● 1 selected · 420.0 MB allocated
- ↑↓ field · Space change · type a size · ^R reset · Esc/Enter close
+
+
+
+ Filters never change totals.
+ ↑↓ field · Enter close · ^R reset · Esc close

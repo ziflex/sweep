@@ -1,5 +1,5 @@
  sweep  1  2  3  4  Search  6  7                        allocated · sort size ↓
- Search names: a▏  · type all · ^N match name · 4 matches · <t>
+ Search names: a▏  · type all · 4 matches · <t>
          Size      % Type  Label            Path
 *    420.0 MB  58.3% dir                    /r/cache/
      300.0 MB  41.7% dir                    /r/apps/
@@ -21,4 +21,4 @@
 
 
  ● 1 selected · 420.0 MB allocated
- type to search · ^T type · ^N name/path · >100MB min size · ↑↓ move · Enter do…
+ ↑↓ move · ^T type · ^N name/path · Enter done · Esc leave

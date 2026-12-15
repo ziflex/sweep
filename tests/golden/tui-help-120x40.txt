@@ -1,11 +1,10 @@
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort path ↑
- Selected ┌ Help · Esc closes · ↑↓ scroll ───────────────────────────────────────────────────────────────────┐
- 1 selecte│ q                  quit (close dialogs first)                                                    │
- Unique wi│ Esc                back or close dialog                                                          │
-          │ ↑/k ↓/j            move                                                                          │
-         S│ PgUp PgDn ^U ^D    page                                                                          │Modified
-*    420.0│ Home/g End/G       first / last                                                                  │2024-01-02
-          │ Enter → l          open directory · go to an entry's location · details of a file                │
+ sweep  1 ┌ Help ────────────────────────────────────────────────────────────────────────────────────────────┐rt path ↑
+ Selected │ q                  quit (close dialogs first)                                                    │
+ 1 selecte│ Esc                back or close dialog                                                          │
+ Unique wi│ ↑/k ↓/j            move                                                                          │
+          │ PgUp PgDn ^U ^D    page                                                                          │
+         S│ Home/g End/G       first / last                                                                  │Modified
+*    420.0│ Enter → l          open directory · go to an entry's location · details of a file                │2024-01-02
           │ ← h Backspace      parent directory (from a top-level location: overview)                        │
           │ [ ]                previous / next requested location                                            │
           │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
@@ -36,5 +35,6 @@
           │ x cancel           Stop live inspection or Review preparation                                    │
           │ v / D              Review category / full-plan diagnostics                                       │
           │ U / p              Clear Review selection / prepare or retry a failed list                       │
- ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
- ↑↓ scroll · Esc close
+          └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ● 1 selected · 420.0 MB allocated
+ ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close

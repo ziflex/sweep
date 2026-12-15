@@ -89,8 +89,8 @@ impl Sweep {
     fn layout(&self, (width, height): (u16, u16)) -> Rows<impl Fn(usize) -> String + '_> {
         Rows {
             len: self.lines.len() + self.record.as_ref().map_or(0, |r| r.len()),
-            width: usize::from(width.saturating_sub(2)).max(1),
-            height: usize::from(height.saturating_sub(5)).max(1),
+            width: views::manual_width(width),
+            height: views::manual_height((width, height)).max(1),
             text: |i| {
                 self.lines
                     .get(i)

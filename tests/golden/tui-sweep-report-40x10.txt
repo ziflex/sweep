@@ -1,0 +1,10 @@
+ Sweep report
+ Completed
+ 3 confirmed removed · 0 failed calls ·
+  0 uncertain · 0 unattempted
+ Operation order
+ removed  /r/build/.hidden
+ removed  /r/build/output
+ removed  /r/build
+ Measurements refreshed            1 / 5
+ ↑↓ scroll · Enter/Esc return · q quit

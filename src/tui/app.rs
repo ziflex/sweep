@@ -50,7 +50,7 @@ fn selection_note(carried: usize, r: &reconcile::Reconciled) -> String {
         }
     }
     format!(
-        "Selection after rescan ({carried} before): {} — D in the selection view lists them",
+        "Selection after rescan ({carried} before): {}",
         parts.join(" · ")
     )
 }
@@ -918,11 +918,6 @@ impl App {
                         (!self.cancelled_rescan && !interrupted).then_some(message.as_str()),
                     );
                 } else {
-                    let message = if interrupted {
-                        format!("{message}; press r to scan again")
-                    } else {
-                        message
-                    };
                     self.phase = Phase::Failed(message);
                 }
             }
@@ -1217,7 +1212,8 @@ impl App {
             self.cancelled_rescan = true;
             self.effects.push(Effect::Cancel);
             self.phase = Phase::Cancelling;
-            self.message = Some("Cancelling rescan: the original scan and review will be retained (Ctrl+C again quits)".into());
+            self.message =
+                Some("Cancelling rescan: the original scan and review will be retained".into());
             return;
         }
         match self.phase {
@@ -1227,8 +1223,7 @@ impl App {
                 self.effects.push(Effect::Cancel);
                 self.phase = Phase::Cancelling;
                 self.last_cancel = Some(self.clock);
-                self.message =
-                    Some("Cancelling: the partial result follows (Ctrl+C again to quit)".into());
+                self.message = Some("Cancelling: the partial result follows".into());
             }
             Phase::Scanning(scanner::Phase::Finalizing)
             | Phase::Scanning(scanner::Phase::Complete) => {
@@ -2835,7 +2830,7 @@ mod tests {
             }),
             Instant::now(),
         );
-        assert!(matches!(&a.phase, Phase::Failed(m) if m.contains("press r")));
+        assert!(matches!(&a.phase, Phase::Failed(m) if m.contains("discovery interrupted")));
         key(&mut a, KeyCode::Char('r'));
         assert_eq!(a.generation, 2);
     }

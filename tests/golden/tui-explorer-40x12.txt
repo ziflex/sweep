@@ -9,4 +9,4 @@
 
 
 
- W Sweep unavailable · ↑↓ move · Enter …
+ ↑↓ move · Enter open · ? help · q quit

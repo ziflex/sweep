@@ -241,7 +241,7 @@ impl Lab {
             parser: vt100::Parser::new(24, 120, 0),
             peak: None,
         };
-        s.wait("W Sweep selected");
+        s.wait("? help");
         assert_ne!(modes(&before), modes(&tcgetattr(&s.p.slave).unwrap()));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&mut s)));
         if let Err(payload) = result {
@@ -286,7 +286,7 @@ impl Session {
         let end = Instant::now() + WAIT * 3;
         loop {
             let screen = self.parser.screen().contents();
-            if cond(&screen) {
+            if self.p.seen.ends_with(b"\x1b[?25l") && cond(&screen) {
                 return screen;
             }
             assert!(Instant::now() < end, "waiting for {description}");
@@ -301,6 +301,9 @@ impl Session {
             };
             if let Ok(chunk) = self.p.rx.recv_timeout(interval) {
                 self.parser.process(&chunk);
+                // Keep only enough tail bytes to recognize a split frame boundary.
+                self.p.seen.extend(chunk);
+                self.p.seen.drain(..self.p.seen.len().saturating_sub(6));
             } else if Instant::now() >= end || self.child.try_wait().unwrap().is_some() {
                 panic!("waiting for {description}:\n{screen}");
             }
@@ -313,11 +316,19 @@ impl Session {
         self.p.send(bytes);
         self.wait(pattern)
     }
-    // Scroll a harmless line and back to synchronize with a subsequent
-    // draw. A read containing the focus text may be only a partial frame.
+    // The first frame may have just reached the PTY. Ask for one more
+    // draw before a time-sensitive key, even when the preview fits.
     fn sync(&mut self) {
-        self.key(b"j", "scroll · 2 /");
-        self.key(b"k", "scroll · 1 /");
+        self.p.seen.clear();
+        self.p.send(b"g");
+        self.until("confirmation redraw", |screen| {
+            let mut rows = screen.lines().rev();
+            rows.next()
+                .is_some_and(|k| k.contains("↑↓ scroll") && k.contains("Esc cancel"))
+                && rows.next().is_some_and(|buttons| {
+                    buttons.contains("Cancel") && buttons.contains("Delete permanently")
+                })
+        });
     }
     fn preview(&mut self, entries: usize) {
         self.key(b"W", "[ Cancel ]");
@@ -367,7 +378,7 @@ fn smoke() {
     lab.run("one", |s| {
         s.key(b" ", "1 selected");
         s.preview(4);
-        s.key(b"\r", "W Sweep selected");
+        s.key(b"\r", "? help");
         assert_eq!(fs::read_dir(&tree).unwrap().count(), 3);
         s.preview(4);
         s.arm();
@@ -376,13 +387,13 @@ fn smoke() {
         s.resize(120, 24);
         s.wait("Protection checks passed");
         s.sync();
-        s.key(b"\r", "W Sweep selected");
+        s.key(b"\r", "? help");
         assert!(tree.is_dir());
         s.preview(4);
         s.arm();
         s.key(b"\r", "4 confirmed removed");
         s.wait("Measurements refreshed");
-        s.key(b"\r", "W Sweep selected");
+        s.key(b"\r", "? help");
         s.wait("keep");
         s.key(b"V", "4 confirmed removed");
     });
@@ -495,7 +506,7 @@ fn trial(s: &mut Session, tree: &Path, shape: &str, count: usize, trial: usize) 
     });
     let jump_us = jump.elapsed().as_micros();
     s.key(b"g", "confirmed removed");
-    s.key(b"\r", "W Sweep selected");
+    s.key(b"\r", "? help");
     let after = child_usage(pid).unwrap();
     let mut peak = s.peak.take().unwrap();
     peak.0 = peak.0.max(after.0);
@@ -570,13 +581,13 @@ fn buffered_input_and_stale_selection() {
         s.p.send(b"\x1b[200~\t\r\x1b[201~");
         s.sync();
         assert!(s.parser.screen().contents().contains("[ Cancel ]"));
-        s.key(b"\r", "W Sweep selected");
+        s.key(b"\r", "? help");
         s.preview(1);
         s.key(b"\x1b[C\r", "[ Delete permanently ]");
         s.sync();
         s.key(b"\x1b[D", "[ Cancel ]");
         s.sync();
-        s.key(b"\r", "W Sweep selected");
+        s.key(b"\r", "? help");
         assert_eq!(fs::read(&file).unwrap(), b"original");
         s.preview(1);
         s.key(b"\t", "[ Delete permanently ]");
@@ -666,7 +677,7 @@ fn stopped_operations() {
         s.key(b" ", "1 selected");
         s.key(b"W", "Sweep blocked");
         s.wait("Only files, directories and symbolic links");
-        s.key(b"\r", "W Sweep selected");
+        s.key(b"\r", "? help");
     });
     assert_eq!(fs::read_dir(&tree).unwrap().count(), 4);
     drop(listener);

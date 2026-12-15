@@ -9,4 +9,4 @@
      420.0 MB /r/cache  (included in /r)
  !           ? /nope  (missing)
 
- W Sweep unavailable · ↑↓ move · Enter …
+ ↑↓ move · Enter open · ? help · q quit

@@ -13,6 +13,6 @@
 
 
 
- ↑↓ scroll · 1 / 5
- Measurements refreshed
- Enter / Esc return · q quit
+
+ Measurements refreshed                                                                        1 / 5
+ ↑↓ scroll · Enter/Esc return · q quit

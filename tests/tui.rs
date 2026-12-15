@@ -359,12 +359,16 @@ fn cancellation_mid_scan_leaves_a_browsable_partial_result() {
         .expect("scan reached the gate");
     assert!(t.pump_until(WAIT, |a| matches!(a.phase, Phase::Scanning(_))));
     let progress = t.render();
+    let keys = footer_keys(&mut t);
+    assert!(keys.contains("Ctrl+C stop") && keys.ends_with("q quit"));
+    assert_eq!(progress.matches("Ctrl+C").count(), 1);
     assert!(progress.contains("scanning") || progress.contains("resolving"));
     assert!(!progress.contains('%'), "no fake percentage:\n{progress}");
 
     // The read stays blocked: cancellation must not wait for it.
     ctrl(&mut t, 'c');
     assert_eq!(t.app().phase, Phase::Cancelling);
+    assert!(footer_keys(&mut t).contains("Ctrl+C quit"));
     assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
     let r = res(&t);
     assert!(r.info().interrupted);
@@ -453,6 +457,7 @@ fn previous_result_stays_browsable_during_a_rescan() {
     t.key(KeyCode::Char('r'));
     gate.entered.recv_timeout(WAIT).unwrap();
     assert!(t.app().phase.scanning());
+    assert!(footer_keys(&mut t).contains("Ctrl+C"));
     assert!(t.app().data.is_some());
     t.key(KeyCode::Down);
     assert_eq!(highlighted_path(&t), "/r/apps");
@@ -793,6 +798,118 @@ fn theme_text(t: &mut Harness) -> String {
     expected
 }
 
+fn footer_keys(t: &mut Harness) -> String {
+    let frame = t.render();
+    let (w, h) = t.app().size;
+    let keys = frame.lines().nth(h as usize - 1).unwrap();
+    assert!(
+        !keys.is_empty() && !keys.contains('…') && !keys.ends_with('·'),
+        "{frame}"
+    );
+    assert!(sweep::tui::text::width(keys) <= w as usize);
+    keys.to_owned()
+}
+
+#[test]
+fn active_view_owns_the_bottom_row() {
+    for (w, h) in [(40, 10), (80, 24), (120, 40)] {
+        let mut t = ready(&fixture(), &["/r"], w, h);
+        t.chars(" ");
+        for view in '1'..='6' {
+            t.key(KeyCode::Char(view));
+            assert!(t.settle());
+            if matches!(t.app().mode, Mode::Input { .. }) {
+                t.key(KeyCode::Esc);
+            }
+            let original = footer_keys(&mut t);
+            assert!(
+                original.ends_with("q quit") && original.contains("? help"),
+                "{view} {original}"
+            );
+            assert!(!original.contains("W Sweep"));
+            t.chars("?");
+            let help = footer_keys(&mut t);
+            assert!(help.contains("↑↓ scroll") && help.ends_with("Esc close"));
+            assert!(!help.contains("q quit") && !help.contains("? help"));
+            t.key(KeyCode::Esc);
+            assert_eq!(footer_keys(&mut t), original);
+        }
+        t.chars("2I");
+        let details = footer_keys(&mut t);
+        assert!(
+            details.contains("↑↓ scroll")
+                && details.contains(if w < 120 { "Esc close" } else { "Esc back" })
+        );
+        assert!(!details.contains("Space") && !details.contains("q quit"));
+        t.key(KeyCode::Esc);
+        assert!(footer_keys(&mut t).contains("q quit"));
+        t.chars("f");
+        let field = footer_keys(&mut t);
+        assert!(field.contains("Enter close") && field.contains("Esc close"));
+        assert!(t.render().contains("Unclassified only:"));
+        t.key(KeyCode::Down);
+        let field = footer_keys(&mut t);
+        assert!(field.contains("Enter change") && !field.contains("Enter close"));
+        t.key(KeyCode::Esc);
+        t.chars("4U");
+        let keys = footer_keys(&mut t);
+        assert!(keys.contains("y/Enter confirm") && keys.ends_with("n/Esc cancel"));
+        assert!(!t.render().contains("y yes"));
+        t.chars("q");
+        assert_eq!(t.app().mode, Mode::Normal);
+        assert!(t.app().exit.is_none());
+    }
+}
+
+#[test]
+fn narrow_inputs_keep_literal_text_and_the_caret() {
+    let mut t = ready(&fixture(), &["/r"], 40, 10);
+    let paste = format!("{}|W|q", "深".repeat(25));
+    for keys in ["/", "3/", "t", "F", "2f", "7/", "f"] {
+        t.chars(keys);
+        t.send(Msg::Paste(paste.clone()));
+        assert!(t.settle());
+        let shown = theme_text(&mut t);
+        assert!(shown.contains("|W|q▏"), "{keys}\n{shown}");
+        let hints = footer_keys(&mut t);
+        assert!(
+            hints.contains("Esc") && !hints.contains("q quit") && !hints.contains("W Sweep"),
+            "{keys}: {hints}"
+        );
+        assert!(t.app().exit.is_none());
+        t.key(KeyCode::Esc);
+    }
+}
+
+#[test]
+fn review_controls_follow_the_visible_page_and_selection() {
+    let mut t = ready(&review_fixture(), &["/r"], 120, 24);
+    open_review(&mut t);
+    let list = footer_keys(&mut t);
+    assert!(list.contains("Enter") && list.contains("Space") && !list.contains("W Sweep"));
+    assert!(!list.contains("x cancel") && !list.contains("p retry"));
+    t.chars("D");
+    let diagnostics = footer_keys(&mut t);
+    assert!(diagnostics.contains("Enter observations") && !diagnostics.contains("Space"));
+    t.key(KeyCode::Esc);
+    t.chars("V");
+    assert!(!footer_keys(&mut t).contains("L inspect"));
+    t.key(KeyCode::Esc);
+    t.chars(" ");
+    assert!(t.settle());
+    t.chars("V");
+    let summary = footer_keys(&mut t);
+    assert!(summary.contains("L inspect") && !summary.contains("x cancel"));
+    t.chars("U");
+    t.resize(40, 10);
+    let frame = t.render();
+    assert!(frame.contains("Nothing on disk changes."));
+    let keys = footer_keys(&mut t);
+    assert!(keys.contains("y/Enter confirm") && !keys.contains("inspect"));
+    t.chars("n");
+    assert!(footer_keys(&mut t).contains("L inspect"));
+}
+
 #[test]
 fn narrow_help_scrolls_through_review_to_the_last_instruction_and_back() {
     let mut t = ready(&fixture(), &["/r"], 40, 10);
@@ -922,6 +1039,16 @@ fn golden_failed_and_progress_screens() {
             .is_some_and(|p| p.phase == scanner::Phase::Traversing)
     }));
     let s = t.render();
+    let generation = t.app().generation;
+    t.send(Msg::Progress(sweep::tui::driver::ProgressEvent {
+        generation,
+        progress: scanner::Progress {
+            phase: scanner::Phase::Finalizing,
+            ..Default::default()
+        },
+    }));
+    let finalizing = footer_keys(&mut t);
+    assert!(finalizing.contains("q quit") && !finalizing.contains("stop"));
     assert!(s.contains("Elapsed"), "{s}");
     assert!(!s.contains('%'));
     gate.release();
@@ -941,6 +1068,9 @@ fn golden_failed_and_progress_screens() {
     }));
     assert!(matches!(t.app().phase, Phase::Failed(_)));
     golden("failed-80x24", &t.render());
+    assert!(footer_keys(&mut t).contains("r scan again"));
+    t.send(Msg::Lost(sweep::tui::Component::Driver));
+    assert!(!footer_keys(&mut t).contains("r scan again"));
     gate.release();
 }
 
@@ -1539,6 +1669,7 @@ fn partial_and_narrower_rescans_explain_what_was_dropped() {
     assert!(matches!(t.app().mode, Mode::Dropped { .. }));
     let screen = t.render();
     assert!(screen.contains("/r/cache/data"), "{screen}");
+    assert!(footer_keys(&mut t).ends_with("Esc close"));
     assert!(screen.contains("outside the rescanned scope"), "{screen}");
     t.key(KeyCode::Esc);
     assert_eq!(t.app().mode, Mode::Normal);
@@ -2272,7 +2403,7 @@ fn live_review_supersession_and_history() {
     t.key(KeyCode::Char('V'));
     let screen = t.render();
     assert!(
-        screen.contains("L inspect") && screen.contains("x cancel"),
+        screen.lines().last().unwrap().contains("L inspect") && !screen.contains("x cancel"),
         "{screen}"
     );
     assert!(entered.try_recv().is_err());
@@ -2282,6 +2413,7 @@ fn live_review_supersession_and_history() {
         == Some("Inspecting process resources")));
     t.resize(120, 30);
     golden("review-live-progress-120x30", &t.render());
+    assert!(footer_keys(&mut t).contains("x cancel"));
     for _ in 0..30 {
         t.key(KeyCode::Char('L'));
     }
@@ -2747,7 +2879,7 @@ fn t6b_leaving_review_after_a_rescan_to_an_empty_listing_restores_navigation() {
     assert_eq!(highlighted_path(&t), "/r/cache/entry");
     t.key(KeyCode::Char('i'));
     assert_eq!(t.app().mode, Mode::Details);
-    assert!(t.render().contains("Details · Esc closes"));
+    assert!(t.render().contains("┌ Details "));
     let original = res(&t);
     t.key(KeyCode::Char('p'));
     assert!(t.settle());
@@ -2761,7 +2893,7 @@ fn t6b_leaving_review_after_a_rescan_to_an_empty_listing_restores_navigation() {
     assert_eq!(t.app().view, View::Explorer);
     assert_eq!(t.app().list_len(), 0);
     assert!(t.app().highlighted().is_none());
-    assert!(!t.render().contains("Details · Esc closes"));
+    assert!(!t.render().contains("┌ Details "));
     assert_eq!(t.app().mode, Mode::Normal);
     assert!(!t.app().details && !t.app().details_focus);
 
@@ -2793,7 +2925,7 @@ fn t6b_a_fallback_highlight_does_not_restore_the_removed_entry_details() {
     );
     assert_eq!(t.app().mode, Mode::Normal);
     assert!(!t.app().details && !t.app().details_focus);
-    assert!(!t.render().contains("Details · Esc closes"));
+    assert!(!t.render().contains("┌ Details "));
 }
 
 #[test]
@@ -2819,7 +2951,7 @@ fn t6b_a_retained_highlight_restores_details_at_the_current_terminal_size() {
     assert_eq!(t.app().mode, Mode::Normal);
     assert!(t.app().details && t.app().details_focus);
     assert!(t.app().details_scroll <= scroll);
-    assert!(t.render().contains("Details · Esc back"));
+    assert!(t.render().lines().last().unwrap().contains("Esc back"));
 
     t.key(KeyCode::Char('p'));
     fs.file("/r/a-smaller-entry", 100, 100);
@@ -2831,7 +2963,7 @@ fn t6b_a_retained_highlight_restores_details_at_the_current_terminal_size() {
     assert_ne!(t.app().highlighted(), old_id);
     assert_eq!(t.app().mode, Mode::Details);
     assert_eq!(t.app().details_scroll, 0);
-    assert!(t.render().contains("Details · Esc closes"));
+    assert!(t.render().contains("┌ Details "));
 
     t.key(KeyCode::Char('p'));
     assert!(t.settle());
@@ -2839,7 +2971,7 @@ fn t6b_a_retained_highlight_restores_details_at_the_current_terminal_size() {
     t.key(KeyCode::Esc);
     assert_eq!(t.app().mode, Mode::Normal);
     t.resize(80, 10);
-    assert!(!t.render().contains("Details · Esc closes"));
+    assert!(!t.render().contains("┌ Details "));
 }
 
 #[test]
@@ -2896,7 +3028,7 @@ fn t6b_a_delayed_files_result_does_not_reopen_details() {
     t.resize(120, 24);
     assert!(!t.render().contains("Details"));
     t.key(KeyCode::Char('I'));
-    assert!(t.render().contains("Details · Esc back"));
+    assert!(t.render().lines().last().unwrap().contains("Esc back"));
 }
 
 #[test]
@@ -2988,8 +3120,10 @@ fn t6_05_06_cancel_retry_failure_and_no_duplicate_preparation() {
     rx.recv_timeout(WAIT).unwrap();
     t.key(KeyCode::Char('7'));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(footer_keys(&mut t).contains("x cancel"));
     t.key(KeyCode::Char('x'));
     assert_eq!(t.app().review.preparation, Preparation::Cancelled);
+    assert!(footer_keys(&mut t).contains("p retry"));
     release.send(()).unwrap();
     t.key(KeyCode::Esc);
     assert_eq!(t.app().view, View::Explorer);
@@ -3668,6 +3802,9 @@ fn t6a_rescan_confirmation_and_review_progress_preserve_the_original() {
     assert!(matches!(t.app().mode, Mode::Confirm(Confirm::Rescan(_))));
     let screen = t.render();
     golden("review-rescan-confirm-40x10", &screen);
+    t.resize(100, 18);
+    golden("review-rescan-confirm-100x18", &t.render());
+    t.resize(40, 10);
     let confirmation = screen
         .replace('│', " ")
         .split_whitespace()
@@ -3677,7 +3814,7 @@ fn t6a_rescan_confirmation_and_review_progress_preserve_the_original() {
         "same object at the same path",
         "plan and estimates",
         "Cancellation or failure",
-        "y yes",
+        "y/Enter confirm",
     ] {
         assert!(confirmation.contains(text), "{confirmation}");
     }
@@ -3704,6 +3841,7 @@ fn t6a_rescan_confirmation_and_review_progress_preserve_the_original() {
         },
     }));
     assert!(t.render().contains("installing scan"));
+    assert!(!footer_keys(&mut t).contains("q quit"));
     assert!(Arc::ptr_eq(&res(&t), &original));
     ctrl(&mut t, 'c');
     assert!(t.render().contains("Cancelling rescan"));

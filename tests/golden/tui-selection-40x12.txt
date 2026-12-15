@@ -9,4 +9,4 @@
 
 
  ● 1 selected · 420.0 MB allocated
- W Sweep unavailable · Enter go to · Sp…
+ ↑↓ move · Enter go to · ? help · q quit

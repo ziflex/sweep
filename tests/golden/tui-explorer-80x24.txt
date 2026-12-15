@@ -21,4 +21,4 @@
 
 
 
- W Sweep unavailable · ↑↓ move · Enter open · ← up · Space select · s/S sort · …
+ ↑↓ move  ← up  Enter open  Space select  / filter  f filters  ? help  q quit

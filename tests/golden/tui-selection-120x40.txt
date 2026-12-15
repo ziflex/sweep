@@ -37,4 +37,4 @@
 
 
  ● 1 selected · 420.0 MB allocated
- W Sweep unavailable · Enter go to · Space/- remove · U clear all · i/I details · ? help
+ ↑↓ move · Enter go to · Space/- unmark · U clear all · m measure · i/I details · F search · r rescan · ? help · q quit

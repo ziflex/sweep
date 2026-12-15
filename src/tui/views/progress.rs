@@ -2,7 +2,7 @@
 //! summary. Shows only what the scanner reports: no percentage, because the
 //! total amount of work is unknown until the scan ends.
 
-use super::Theme;
+use super::{Hint, Theme, hint};
 use crate::report::{format_bytes, format_ucount};
 use crate::tui::app::{App, Phase};
 use crate::tui::text;
@@ -141,11 +141,6 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             )));
         }
     }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "   Nothing is modified. Ctrl+C stops the scan and opens what was found.",
-        t.dim(),
-    )));
     f.render_widget(Paragraph::new(lines), body);
     // Reuse the session clock. Frequent progress snapshots can preempt
     // the timeout, so sample the same two-tick phase on existing draws.
@@ -157,5 +152,33 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
     {
         let frame = app.elapsed().as_millis() / (2 * crate::tui::TICK.as_millis());
         super::broom(f, t, body, frame % 2 == 1);
+    }
+}
+
+pub(super) fn hints(app: &App) -> Vec<Hint> {
+    let mut keys = Vec::new();
+    match app.phase {
+        Phase::Failed(_) if !app.scanner_lost => keys.push(hint("r scan again")),
+        Phase::Discovering => keys.push(hint("Ctrl+C stop discovery")),
+        Phase::Scanning(crate::scanner::Phase::Resolving | crate::scanner::Phase::Traversing) => {
+            keys.push(hint("Ctrl+C stop and browse partial result").compact("Ctrl+C stop scan"))
+        }
+        Phase::Cancelling => keys.push(hint("Ctrl+C quit now")),
+        _ => {}
+    }
+    keys.push(hint("q quit").essential());
+    keys
+}
+
+pub(super) fn rescan_keys(app: &App, keys: &mut Vec<Hint>) {
+    if app.phase.scanning() {
+        keys.push(
+            if app.phase == Phase::Cancelling {
+                hint("Ctrl+C quit now").compact("Ctrl+C quit")
+            } else {
+                hint("Ctrl+C cancel rescan").compact("Ctrl+C stop")
+            }
+            .essential(),
+        );
     }
 }

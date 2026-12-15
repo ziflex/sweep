@@ -109,6 +109,26 @@ impl Pty {
         }
     }
 
+    // Ratatui hides the cursor after the last cell diff on every draw,
+    // even a redraw with unchanged content. Only inspect complete frames.
+    fn wait_screen(&mut self, cols: u16, rows: u16, check: impl Fn(&str) -> bool) {
+        let mut parser = vt100::Parser::new(rows, cols, 0);
+        let mut start = 0;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            parser.process(&self.seen[start..]);
+            start = self.seen.len();
+            if self.seen.ends_with(b"\x1b[?25l") && check(&parser.screen().contents()) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let chunk = self.rx.recv_timeout(left).unwrap_or_else(|e| {
+                panic!("waiting for frame: {e:?}\n{}", parser.screen().contents())
+            });
+            self.seen.extend(chunk);
+        }
+    }
+
     /// Collects whatever arrives until the reader goes quiet for a moment
     /// after the child exited (the slave stays open here).
     fn drain(&mut self) {

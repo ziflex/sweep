@@ -1,5 +1,5 @@
 //! Review renders cached rows and details. No accounting, sorting or I/O.
-use super::{Theme, centered};
+use super::{Hint, Theme, centered, hint, scroll};
 use crate::plan::{Candidate, Estimate, UnitScope};
 use crate::policy::{Applicability, Claim, CleanupUnit, Correspondence};
 use crate::report::{format_bytes, plan as shared};
@@ -578,7 +578,7 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
             q.state.as_str()
         ));
     }
-    lines.push("Selected units (v cycles to the Selected list to inspect or deselect):".into());
+    lines.push("Selected units:".into());
     for id in &a.units {
         if let Ok(c) = handle.0.candidate(id) {
             lines.push(text::display(c.path.as_os_str().as_encoded_bytes()));
@@ -595,32 +595,127 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
     }
     wrap(lines, width)
 }
-pub(super) fn hint_markup(app: &App) -> &'static str {
-    if app.review.page == Page::Summary && app.review.input.is_none() {
-        return " |L| inspect live selection · |x| cancel · |↑↓| scroll · |Esc| back";
+pub(super) fn hints(app: &App) -> Vec<Hint> {
+    let r = &app.review;
+    if let Some(input) = &r.input {
+        return match input {
+            Input::Path => vec![hint("Enter keep"), hint("Esc clear")],
+            Input::Minimum(_) => vec![hint("Enter apply"), hint("Esc cancel")],
+        };
     }
-    if app.review.input.is_some() {
-        return " type filter · |Enter| apply · |Esc| cancel · controls are never commands";
+    if r.clear_confirm {
+        return super::confirm_hints();
     }
-    if app.review.clear_confirm {
-        return " Clear the review selection? |y| yes · |n| cancel (nothing on disk changes)";
+    let mut keys = Vec::new();
+    let back = hint("Esc back").essential();
+    if let Some(detail) = layout_for_app(app).details
+        && (detail.modal || r.focused)
+    {
+        keys.push(scroll());
+        keys.push(hint("PgUp/PgDn page").secondary());
+        if let Some(c) = r.candidate() {
+            if c.observations().nth(1).is_some() {
+                keys.push(hint("[/] observation").compact("[/] prev/next"));
+            }
+            if c.observations().next().is_some() {
+                keys.push(hint("o location"));
+            }
+        }
+        keys.push(back);
+        return keys;
     }
-    if app.review.inspect && (app.review.focused || !app.details_as_panel()) {
-        return " |↑↓| scroll · |PgUp/PgDn| page · |[/]| observation · |Esc| back · |o| location";
+    if r.preparation != Preparation::Available {
+        if matches!(r.preparation, Preparation::Preparing(_)) {
+            keys.push(hint("x cancel preparation").compact("x cancel").essential());
+        } else if !app.phase.scanning() && !app.queries_lost {
+            keys.push(
+                if matches!(
+                    r.preparation,
+                    Preparation::Cancelled | Preparation::Failed(_)
+                ) {
+                    hint("p retry preparation").compact("p retry")
+                } else {
+                    hint("p prepare")
+                }
+                .essential(),
+            );
+        }
+    } else {
+        match r.page {
+            Page::Summary => {
+                keys.push(scroll());
+                if r.selected() > 0 && !app.phase.scanning() {
+                    keys.push(hint("L inspect live selection").compact("L inspect"));
+                }
+            }
+            Page::Diagnostics if !r.is_empty() => {
+                keys.extend([
+                    hint("↑↓ move"),
+                    hint("Enter observations").compact("Enter open"),
+                ]);
+            }
+            Page::Candidates => {
+                if let Some(c) = r.candidate() {
+                    keys.extend([hint("↑↓ move"), hint("Enter inspect").compact("Enter view")]);
+                    if c.status() == crate::plan::Status::Potential {
+                        let selected = r.selection.as_ref().is_some_and(|s| s.contains(c.id()));
+                        keys.push(if selected {
+                            hint("Space unmark")
+                        } else {
+                            hint("Space select").compact("Space mark")
+                        });
+                        if r.rows_pending().is_none() && !selected {
+                            keys.push(hint("A add matching").secondary());
+                        }
+                    }
+                } else if r.presented_rows().is_none()
+                    && r.rows_pending().is_none()
+                    && !app.queries_lost
+                {
+                    keys.push(hint("p retry list").compact("p retry").essential());
+                }
+                keys.extend([
+                    hint("v category").secondary(),
+                    hint("/ path").secondary(),
+                    hint("f minimum").secondary(),
+                ]);
+                if r.spec.min_size > 0 || !r.spec.text.is_empty() || r.spec.diagnostic.is_some() {
+                    keys.push(hint("c clear filters").compact("c clear"));
+                }
+                keys.push(hint("D diagnostics").secondary());
+            }
+            _ => {}
+        }
+        if r.active_live.is_some() && !r.cancelling_live {
+            keys.push(hint("x cancel inspection").compact("x cancel").essential());
+        }
+        if r.page != Page::Summary {
+            keys.push(hint("V summary").secondary());
+        }
+        if r.selected() > 0 {
+            keys.push(hint("U clear").secondary());
+        }
     }
-    " |↑↓| move · |Enter| inspect · |Space| select · |A| add matching · |v| category · |D| diagnostics · |V| summary · |p| prepare/retry · |x| cancel · |Esc| back · |?| help"
+    keys.push(hint("? help"));
+    super::progress::rescan_keys(app, &mut keys);
+    keys.push(back);
+    keys
 }
 pub fn status(app: &App) -> String {
+    status_for_width(app, app.size.0 as usize)
+}
+
+pub(super) fn status_for_width(app: &App, width: usize) -> String {
     let r = &app.review;
     if let Some(Input::Minimum(s)) = &r.input {
-        return format!(
-            "Minimum {} bytes: {}▏",
-            r.spec.measure.label(),
-            text::display(s.as_bytes())
+        return super::editor(
+            &format!("Minimum {} bytes: ", r.spec.measure.label()),
+            s,
+            width,
         );
     }
     if matches!(r.input, Some(Input::Path)) {
-        return format!("Path filter: {}▏", text::display(r.spec.text.as_bytes()));
+        return super::editor("Path filter: ", &r.spec.text, width);
     }
     let shows_candidate_list = r.page == Page::Candidates && (!r.inspect || app.details_as_panel());
     let visibility = if shows_candidate_list && r.rows_pending().is_some() {
@@ -639,10 +734,26 @@ pub fn status(app: &App) -> String {
             estimate(Some(a.totals.estimate))
         })
     };
-    format!(
-        "{} selected · {visibility} · estimated file allocation: {estimate}",
-        r.selected()
-    )
+    let selected = r.selected();
+    let full =
+        format!("{selected} selected · {visibility} · estimated file allocation: {estimate}");
+    if text::width(&full) <= width {
+        return full;
+    }
+    let concise = format!("{selected} selected · {visibility} · {estimate}");
+    if text::width(&concise) <= width {
+        return concise;
+    }
+    let hidden = match visibility.as_str() {
+        "visibility unavailable" => "hidden n/a",
+        "visibility updating" => "updating",
+        other => other,
+    };
+    if width < 34 && !shows_candidate_list {
+        format!("{selected} sel · {estimate}")
+    } else {
+        format!("{selected} sel · {hidden} · {estimate}")
+    }
 }
 pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
     let r = &app.review;
@@ -666,18 +777,12 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
         context,
     );
     let message = match &r.preparation {
-        Preparation::NotPrepared => Some("Press p to prepare a plan for this scan".to_string()),
-        Preparation::Stale => {
-            Some("New scan: review cleared. Press p to prepare a new plan".to_string())
-        }
-        Preparation::Preparing(_) => {
-            Some("Preparing review in background · x cancels · Esc returns to exploration".into())
-        }
-        Preparation::Cancelled => {
-            Some("Preparation cancelled; no partial plan published · p retries".into())
-        }
+        Preparation::NotPrepared => Some("No plan prepared for this scan".to_string()),
+        Preparation::Stale => Some("New scan: review cleared.".to_string()),
+        Preparation::Preparing(_) => Some("Preparing review in background".into()),
+        Preparation::Cancelled => Some("Preparation cancelled; no partial plan published".into()),
         Preparation::Failed(e) => Some(format!(
-            "Preparation failed: {} · p retries",
+            "Preparation failed: {}",
             text::display(e.as_bytes())
         )),
         Preparation::Available => None,
@@ -730,7 +835,7 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
     let width = layout.rows.width as usize;
     let count = r.plan.as_ref().map(|p| p.0.counts()).unwrap_or_default();
     let counts = format!(
-        " Potential {} · blocked {} · excluded {} · unsupported {} (D reasons)",
+        " Potential {} · blocked {} · excluded {} · unsupported {}",
         count.potential, count.blocked, count.excluded, count.unsupported
     );
     f.render_widget(
@@ -778,11 +883,8 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
             f.render_widget(Paragraph::new(lines), layout.rows);
             f.render_widget(
                 Paragraph::new(
-                    text::fit(
-                        " Reasons overlap; counts include filtered rows. Enter opens observations.",
-                        width,
-                    )
-                    .into_owned(),
+                    text::fit(" Reasons overlap; counts include filtered rows.", width)
+                        .into_owned(),
                 ),
                 layout.footer,
             );
@@ -791,10 +893,7 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
         let mut lines = Vec::new();
         if let Some(error) = r.rows_failure() {
             lines.push(Line::styled(
-                format!(
-                    "List failed: {} · p retries",
-                    text::display(error.as_bytes())
-                ),
+                format!("List failed: {}", text::display(error.as_bytes())),
                 if t.retro() { t.error() } else { t.plain() },
             ));
         } else if let (Some(rows), Some(p)) = (r.presented_rows(), &r.plan) {
@@ -845,14 +944,12 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                 lines.push(styles.finish(line, width));
             }
             if rows.rows.is_empty() {
-                lines.push(Line::from(
-                    "No matching candidates · v categories · D diagnostics",
-                ));
+                lines.push(Line::from("No matching candidates"));
             }
         } else if r.rows_pending().is_some() {
             lines.push(Line::from("Preparing candidate list…"));
         } else {
-            lines.push(Line::from("Candidate list unavailable · p retries"));
+            lines.push(Line::from("Candidate list unavailable"));
         }
         let mut paragraph = Paragraph::new(lines);
         if r.rows_failure().is_some() {
@@ -871,7 +968,6 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
             .cloned()
             .map(Line::from)
             .collect::<Vec<_>>();
-        let remaining = r.detail_cache.len().saturating_sub(r.scroll + height);
         t.clear(f, area);
         f.render_widget(
             Paragraph::new(lines).block(
@@ -881,7 +977,7 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                     } else {
                         t.plain()
                     })
-                    .title(format!(" Review details · {} below · Esc back ", remaining)),
+                    .title(" Review details "),
             ),
             area,
         );
@@ -894,11 +990,9 @@ fn render_clear_confirmation(f: &mut Frame<'_>, app: &App, t: Theme, body: Rect)
         let area = centered(body, 60, 5);
         t.clear(f, area);
         f.render_widget(
-            Paragraph::new(
-                "Clear the entire review selection?\nNothing on disk changes. y yes · n cancel",
-            )
-            .wrap(ratatui::widgets::Wrap { trim: false })
-            .block(Block::bordered().title(" Review selection ")),
+            Paragraph::new("Clear the entire review selection?\nNothing on disk changes.")
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(Block::bordered().title(" Review selection ")),
             area,
         );
     }

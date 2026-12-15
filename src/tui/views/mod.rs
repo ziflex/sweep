@@ -7,10 +7,11 @@
 mod artifacts;
 pub mod details;
 mod explorer;
+mod footer;
 pub(super) mod help;
 mod lists;
 mod manual;
-pub(super) use manual::{preview_lines, sweep_lines};
+pub(super) use manual::{manual_height, manual_width, preview_lines, sweep_lines};
 mod overview;
 mod progress;
 pub mod review;
@@ -19,9 +20,9 @@ pub use theme::Theme;
 
 use super::app::{App, Confirm, InputKind, Mode, Phase, View};
 use super::text;
+use footer::{Hint, hint, scroll};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
@@ -36,7 +37,8 @@ pub(super) fn body_rect(area: Rect) -> Rect {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         return Rect::default();
     }
-    Rect::new(area.x, area.y + 2, area.width, area.height - 4)
+    let content = footer::layout(area).content;
+    Rect::new(content.x, content.y + 2, content.width, content.height - 2)
 }
 
 /// List rows for a view (also its page size).
@@ -48,7 +50,7 @@ pub(super) fn list_rows_for(app: &App, view: View) -> usize {
     if view == View::Review {
         return review::layout_for_app(app).rows.height as usize;
     }
-    let body = app.size.1.saturating_sub(4) as usize;
+    let body = body_rect(Rect::new(0, 0, app.size.0, app.size.1)).height as usize;
     let extra = match view {
         View::Overview => overview::HEADER_LINES + 1,
         View::Selection => lists::SELECTION_HEADER_LINES + 1,
@@ -67,7 +69,7 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             super::sweep::Page::Running | super::sweep::Page::Preparing if app.sweep.cancelling => {
                 "Cancellation requested"
             }
-            super::sweep::Page::Running | super::sweep::Page::Preparing => "x cancel Sweep",
+            super::sweep::Page::Running | super::sweep::Page::Preparing => "Sweep in progress",
             super::sweep::Page::Closed if app.view == View::Review => "READ-ONLY REVIEW",
             _ => "",
         };
@@ -94,38 +96,60 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
         };
         let msg = format!("Terminal too small · need {MIN_WIDTH}×{MIN_HEIGHT}");
         let w = area.width as usize;
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::styled(
-                    text::fit(&msg, w).into_owned(),
-                    if t.retro() { t.warn() } else { t.plain() },
-                ),
-                Line::styled(
-                    text::fit(exit, w).into_owned(),
-                    if t.retro() { t.accent() } else { t.plain() },
-                ),
-                Line::from(text::fit(context, w).into_owned()),
-            ]),
-            area,
-        );
+        let exit = if text::width(exit) <= w {
+            exit
+        } else {
+            exit.split(' ').next().unwrap_or_default()
+        };
+        if area.height > 1 {
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::styled(text::fit(&msg, w).into_owned(), t.warn()),
+                    Line::from(text::fit(context, w).into_owned()),
+                ]),
+                Rect {
+                    height: area.height - 1,
+                    ..area
+                },
+            );
+        }
+        if area.height > 0 && text::width(exit) <= w {
+            f.render_widget(
+                Paragraph::new(Line::styled(exit, t.accent())),
+                Rect::new(area.x, area.bottom() - 1, area.width, 1),
+            );
+        }
         return;
     }
     if app.sweep.page != super::sweep::Page::Closed {
         manual::render(f, app, t, area);
         return;
     }
+    let mut position = None;
     let w = area.width;
     let header = Rect::new(area.x, area.y, w, 1);
     let context = Rect::new(area.x, area.y + 1, w, 1);
     let body = body_rect(area);
-    let status = Rect::new(area.x, area.y + area.height - 2, w, 1);
-    let hints = Rect::new(area.x, area.y + area.height - 1, w, 1);
+    let layout = footer::layout(area);
 
     f.render_widget(Paragraph::new(header_line(app, t, w as usize)), header);
     if app.data.is_none() {
         progress::render(f, app, t, context, body);
     } else if app.view == View::Review {
         review::render(f, app, t, context, body);
+        if app.mode == Mode::Normal
+            && !app.review.clear_confirm
+            && app.review.input.is_none()
+            && let Some(d) = review::layout_for_app(app).details
+            && (d.modal || app.review.focused)
+        {
+            let remaining = app
+                .review
+                .detail_cache
+                .len()
+                .saturating_sub(app.review.scroll + d.inner.height as usize);
+            position = Some(format!("{remaining} below"));
+        }
     } else {
         let (main, panel) = if app.details && app.details_as_panel() && app.highlighted().is_some()
         {
@@ -147,36 +171,39 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             View::Review => {}
         }
         if let (Some(p), Some(id)) = (panel, app.highlighted()) {
-            details::render_panel(f, app, t, p, id);
+            let counts = details::render_panel(f, app, t, p, id);
+            if app.mode == Mode::Normal && app.details_focus {
+                position = counts;
+            }
         }
     }
-    f.render_widget(Paragraph::new(status_line(app, t, w as usize)), status);
-    f.render_widget(
-        Paragraph::new(hints_line(
-            t,
-            &hints_markup(app),
-            w as usize,
-            t.dim(),
-            Some("W"),
-        )),
-        hints,
-    );
+    let content = layout.content;
     match &app.mode {
-        Mode::Help { scroll } => help::render(f, app, t, area, *scroll),
+        Mode::Help { scroll } => help::render(f, t, content, *scroll),
         Mode::Details => {
             if let Some(id) = app.highlighted() {
-                details::render_modal(f, app, t, area, id);
+                position = details::render_modal(f, app, t, area, id);
             }
         }
         Mode::Filter {
-            field,
-            min_text,
-            error,
-        } => filter_form(f, app, t, area, *field, min_text, error.as_deref()),
-        Mode::Confirm(c) => confirm(f, t, area, c),
-        Mode::Dropped { scroll } => dropped(f, app, t, area, *scroll),
+            field, min_text, ..
+        } => filter_form(f, app, t, content, *field, min_text),
+        Mode::Confirm(c) => confirm(f, t, content, c),
+        Mode::Dropped { scroll } => position = dropped(f, app, t, content, *scroll),
         Mode::Normal | Mode::Input { .. } => {}
     }
+    let width = usize::from(w);
+    let status = if let Some(position) = position {
+        let room = width.saturating_sub(text::width(&position) + 1);
+        footer::right(status_line(app, t, room), position, width, t)
+    } else {
+        status_line(app, t, width)
+    };
+    f.render_widget(Paragraph::new(status), layout.status);
+    f.render_widget(
+        Paragraph::new(footer::line(t, &hints(app), w as usize)),
+        layout.keys,
+    );
 }
 
 fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
@@ -272,7 +299,7 @@ fn rescan_status(app: &App) -> Option<String> {
         return None;
     }
     Some(if app.phase == Phase::Cancelling {
-        "Cancelling rescan · Ctrl+C again quits".into()
+        "Cancelling rescan · keeping original".into()
     } else if app.view == View::Review {
         let phase = match app.phase {
             Phase::Scanning(crate::scanner::Phase::Complete) => "installing scan",
@@ -288,6 +315,19 @@ fn rescan_status(app: &App) -> Option<String> {
 }
 
 fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
+    if let Mode::Filter { error, .. } = &app.mode {
+        let msg = error.as_deref().unwrap_or("Filters never change totals.");
+        return Line::styled(
+            text::fit(&format!(" {msg}"), w).into_owned(),
+            if error.is_some() { t.error() } else { t.dim() },
+        );
+    }
+    if let Mode::Input {
+        error: Some(error), ..
+    } = &app.mode
+    {
+        return Line::styled(text::fit(error, w).into_owned(), t.error());
+    }
     if (app.view != View::Review || app.review.input.is_none())
         && let Some(message) = rescan_status(app).or_else(|| app.message.clone())
     {
@@ -302,8 +342,14 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
             },
         ));
     }
+    if app.data.is_none() && app.phase.scanning() {
+        if app.progress.as_ref().is_some_and(|p| !p.stalled.is_empty()) && app.size.1 < 15 {
+            return Line::styled(text::fit(&progress::summary(app), w).into_owned(), t.warn());
+        }
+        return Line::styled(" Nothing is modified.", t.dim());
+    }
     if app.view == View::Review {
-        let status = review::status(app);
+        let status = review::status_for_width(app, w);
         if !t.retro() || app.review.input.is_some() {
             return Line::styled(
                 text::fit(&status, w).into_owned(),
@@ -365,7 +411,7 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
             let hidden = app.explorer.listing.as_ref().map_or(0, |l| l.hidden);
             let hv = app.explorer.listing.as_ref().map_or(0, |l| l.hidden_value);
             parts = vec![format!(
-                "filter: {} · {} hidden ({}) · c clears",
+                "filter: {} · {} hidden ({})",
                 parts.join(", "),
                 crate::report::format_ucount(hidden as u64),
                 crate::report::format_bytes(hv)
@@ -407,11 +453,43 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
             }
         }
     }
+    if !parts.is_empty() && spans.iter().map(Span::width).sum::<usize>() > w {
+        let hidden = app.explorer.listing.as_ref().map_or(0, |l| l.hidden);
+        let selection = if s.selected > 0 {
+            format!(
+                " · {} selected · {}",
+                s.selected,
+                text::size(s.allocated, s.lower_bound)
+            )
+        } else {
+            String::new()
+        };
+        let suffix = format!(" {hidden} hidden{selection}");
+        let label = parts[0]
+            .rsplit_once(" · ")
+            .map_or("filter", |(label, _)| label);
+        let room = w.saturating_sub(text::width(&suffix) + 1);
+        return fitted(
+            vec![
+                Span::styled(format!(" {}", text::fit(label, room)), t.dim()),
+                Span::styled(suffix, t.mark()),
+            ],
+            w,
+        );
+    }
+    if s.selected > 0 && spans.iter().map(Span::width).sum::<usize>() > w {
+        let summary = format!(
+            " ● {} selected · {}",
+            s.selected,
+            text::size(s.allocated, s.lower_bound)
+        );
+        return Line::styled(text::fit(&summary, w).into_owned(), t.mark());
+    }
     fitted(spans, w)
 }
 
 // Fit the complete visible string once. A style boundary must never move
-// the ellipsis or change which keys fit.
+// the ellipsis in status text.
 fn fitted(mut spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
     let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
     let std::borrow::Cow::Owned(visible) = text::fit(&text, width) else {
@@ -433,121 +511,9 @@ fn fitted(mut spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-// Only static UI hints use |key| markup. User input and paths never pass
-// through this function.
-fn hints_line(
-    t: Theme,
-    hints: &str,
-    width: usize,
-    baseline: Style,
-    danger: Option<&str>,
-) -> Line<'static> {
-    if !t.retro() {
-        let plain = hints.replace('|', "");
-        return Line::styled(text::fit(&plain, width).into_owned(), baseline);
-    }
-    let spans = hints
-        .split('|')
-        .enumerate()
-        .map(|(i, s)| {
-            let style = if i % 2 == 0 {
-                t.dim()
-            } else if Some(s) == danger {
-                t.error()
-            } else {
-                t.accent()
-            };
-            Span::styled(s.to_owned(), style)
-        })
-        .collect();
-    fitted(spans, width)
-}
-
-fn hints_markup(app: &App) -> String {
-    let h = match &app.mode {
-        Mode::Input {
-            kind: InputKind::Search,
-            ..
-        } => {
-            " type to search · |^T| type · |^N| name/path · >100MB min size · |↑↓| move · |Enter| done · |Esc| leave"
-        }
-        Mode::Input {
-            kind: InputKind::Threshold,
-            ..
-        } => " size such as 500MB, 1.5GB or 0 for all · |Enter| apply · |Esc| cancel",
-        Mode::Input { .. } => " type to filter · |↑↓| move · |Enter| keep · |Esc| clear",
-        Mode::Filter { .. } => {
-            " |↑↓| field · |Space| change · type a size · |^R| reset · |Esc/Enter| close"
-        }
-        Mode::Confirm(_) => " |y| confirm · |n| cancel",
-        Mode::Help { .. } => " |↑↓| scroll · |Esc| close",
-        Mode::Details => " |↑↓| scroll · |PgUp/PgDn| page · |g/G| top/end · |Esc| close",
-        Mode::Dropped { .. } => " |↑↓| scroll · |Esc| close",
-        Mode::Normal if app.view != View::Review && app.details_focus => {
-            " details: |↑↓| scroll · |PgUp/PgDn| page · |g/G| top/end · |Esc| back to the list · |i| close"
-        }
-        Mode::Normal => {
-            if app.data.is_none() {
-                return match app.phase {
-                    Phase::Failed(_) => " |r| scan again · |q| quit".into(),
-                    _ => " |Ctrl+C| stop and browse what was found · |q| quit".into(),
-                };
-            }
-            match app.view {
-                View::Review => review::hint_markup(app),
-                View::Overview => {
-                    " |↑↓| move · |Enter| open · |Tab| views · |m| measure · |i/I| details · |F| search · |r| rescan · |?| help · |q| quit"
-                }
-                View::Explorer => {
-                    " |↑↓| move · |Enter| open · |←| up · |Space| select · |s/S| sort · |m| measure · |/| filter · |f| filters · |i/I| details · |F| search · |?| help · |q| quit"
-                }
-                View::Files => {
-                    " |↑↓| move · |Enter| go to · |Space| select · |t| threshold · |/| filter · |s/S| sort · |m| measure · |i/I| details · |?| help"
-                }
-                View::Search => {
-                    " |/| edit query · |Enter| go to · |Space| select · |s/S| sort · |i/I| details · |?| help"
-                }
-                View::Artifacts => match app.artifacts.mode {
-                    crate::tui::app::ArtMode::Groups => {
-                        " |↑↓| move · |Enter| artifacts of the group · |g| grouping · |u| unclassified · |m| measure · |i/I| details · |?| help"
-                    }
-                    _ => {
-                        " |↑↓| move · |Enter| go to · |Space| select · |Esc| back · |m| measure · |i/I| details · |?| help"
-                    }
-                },
-                View::Selection => {
-                    if app.selection.dropped.is_empty() {
-                        " |Enter| go to · |Space/-| remove · |U| clear all · |i/I| details · |?| help"
-                    } else {
-                        " |Enter| go to · |Space/-| remove · |U| clear all · |D| dropped by rescan · |i/I| details · |?| help"
-                    }
-                }
-            }
-        }
-    };
-    if app.view != View::Review
-        && app.mode == Mode::Normal
-        && !app.details_focus
-        && app.data.is_some()
-    {
-        let sweep = if !app.sweep.available {
-            "W Sweep unavailable"
-        } else {
-            "|W| Sweep selected"
-        };
-        let report = if app.sweep.record.is_some() {
-            " · |V| report"
-        } else {
-            ""
-        };
-        return format!(" {sweep}{report} ·{h}");
-    }
-    h.to_string()
-}
-
 /// The entries the last rescan dropped from the selection, with reasons.
-fn dropped(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) {
-    let r = centered(area, 100, area.height.saturating_sub(2));
+fn dropped(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) -> Option<String> {
+    let r = centered(area, 100, area.height);
     let inner_w = r.width.saturating_sub(2) as usize;
     let h = r.height.saturating_sub(2) as usize;
     let all = &app.selection.dropped;
@@ -568,13 +534,7 @@ fn dropped(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) {
         })
         .collect();
     let below = all.len().saturating_sub(top + h);
-    let mut title = format!(
-        " Dropped from the selection by the last rescan ({}) · Esc closes ",
-        all.len()
-    );
-    if below > 0 {
-        title.push_str(&format!("↓{below} more "));
-    }
+    let title = format!(" Dropped by last rescan ({}) ", all.len());
     t.clear(f, r);
     f.render_widget(
         Paragraph::new(lines)
@@ -582,6 +542,7 @@ fn dropped(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) {
             .block(Block::bordered().title(title)),
         r,
     );
+    (below > 0).then(|| format!("↓{below} more"))
 }
 
 /// A centered rectangle of at most `w`×`h` inside `area`.
@@ -604,21 +565,20 @@ fn modal(f: &mut Frame<'_>, t: Theme, area: Rect, title: &str, lines: Vec<Line<'
     );
 }
 
-fn filter_form(
-    f: &mut Frame<'_>,
-    app: &App,
-    t: Theme,
-    area: Rect,
-    field: usize,
-    min_text: &str,
-    error: Option<&str>,
-) {
+// Keep the insertion point and latest input visible, even after a wide paste.
+fn editor(label: &str, input: &str, width: usize) -> String {
+    let value = text::display(input.as_bytes());
+    let space = width.saturating_sub(text::width(label) + 1);
+    format!("{label}{}▏", text::fit_left(&value, space))
+}
+
+fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, field: usize, min_text: &str) {
     let fl = &app.filter;
     let rows = [
-        format!(
-            "Minimum size ({}): {}▏",
-            app.measure.label(),
-            text::display(min_text.as_bytes())
+        editor(
+            &format!("Minimum size ({}): ", app.measure.label()),
+            min_text,
+            usize::from(area.width.min(56)) - 5,
         ),
         format!("Type:              {}", fl.kind.label()),
         format!(
@@ -642,7 +602,7 @@ fn filter_form(
             if fl.unclassified { "yes" } else { "no" }
         ),
     ];
-    let r = centered(area, 56, 13);
+    let r = centered(area, 56, 9);
     let inner = r.width.saturating_sub(4) as usize;
     let mut lines: Vec<Line<'static>> = rows
         .iter()
@@ -652,19 +612,13 @@ fn filter_form(
             Line::from(Span::styled(text::pad(&format!(" {s}"), inner), st))
         })
         .collect();
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        text::fit(
-            &match error {
-                Some(e) => format!(" {e}"),
-                None => " Filters change only what is shown, never totals.".into(),
-            },
-            inner,
-        )
-        .into_owned(),
-        if error.is_some() { t.error() } else { t.dim() },
-    )));
-    modal(f, t, r, "Filters", lines);
+    if r.height < 9 {
+        lines.insert(0, Line::styled(" Filters", t.bold()));
+        t.clear(f, r);
+        f.render_widget(Paragraph::new(lines), r);
+    } else {
+        modal(f, t, r, "Filters", lines);
+    }
 }
 
 fn confirm(f: &mut Frame<'_>, t: Theme, area: Rect, c: &Confirm) {
@@ -683,18 +637,161 @@ fn confirm(f: &mut Frame<'_>, t: Theme, area: Rect, c: &Confirm) {
         ),
     };
     let width = area.width.min(60);
-    let mut lines: Vec<Line<'static>> = messages
+    let lines: Vec<Line<'static>> = messages
         .iter()
         .flat_map(|message| details::wrap(message, width.saturating_sub(3) as usize))
         .map(|line| Line::from(format!(" {line}")))
         .collect();
-    lines.push(hints_line(
-        t,
-        " |y| yes · |n| no",
-        width as usize,
-        t.dim(),
-        None,
-    ));
     let rect = centered(area, width, lines.len() as u16 + 2);
     modal(f, t, rect, title, lines);
+}
+
+fn hints(app: &App) -> Vec<Hint> {
+    let page = hint("PgUp/PgDn page").secondary();
+    let ends = hint("Home/End first/last").secondary();
+    let close = hint("Esc close").essential();
+    match &app.mode {
+        Mode::Input { kind, .. } => match kind {
+            InputKind::Search => vec![
+                hint("↑↓ move"),
+                hint("^T type").secondary(),
+                hint("^N name/path").secondary(),
+                hint("Enter done"),
+                hint("Esc leave").essential(),
+            ],
+            InputKind::Threshold => vec![hint("Enter apply"), hint("Esc cancel").essential()],
+            InputKind::Local => vec![
+                hint("↑↓ move"),
+                hint("Enter keep"),
+                hint("Esc clear").essential(),
+            ],
+        },
+        Mode::Filter { field, .. } => vec![
+            hint("↑↓ field"),
+            if *field == 0 {
+                hint("Enter close")
+            } else {
+                hint("Space/Enter change").compact("Enter change")
+            },
+            hint("^R reset"),
+            close,
+        ],
+        Mode::Confirm(_) => confirm_hints(),
+        Mode::Help { .. } | Mode::Dropped { .. } | Mode::Details => {
+            vec![scroll(), page, ends, close]
+        }
+        Mode::Normal if app.data.is_none() => progress::hints(app),
+        Mode::Normal if app.view == View::Review => review::hints(app),
+        Mode::Normal if app.details_focus => vec![
+            scroll(),
+            page,
+            ends,
+            hint("i close"),
+            hint("Esc back to list").compact("Esc back").essential(),
+        ],
+        Mode::Normal => browse_hints(app),
+    }
+}
+
+fn confirm_hints() -> Vec<Hint> {
+    vec![hint("y/Enter confirm"), hint("n/Esc cancel").essential()]
+}
+
+fn browse_hints(app: &App) -> Vec<Hint> {
+    use super::app::ArtMode;
+    let mut keys = Vec::new();
+    let entry = app.highlighted().is_some();
+    if app.list_len() > 0 {
+        keys.push(hint("↑↓ move"));
+    }
+    if app.view == View::Explorer {
+        keys.push(hint("← up").secondary());
+    }
+    if app.view == View::Artifacts && app.artifacts.mode == ArtMode::Groups {
+        if app.list_len() > 0 {
+            keys.push(hint("Enter sources").compact("Enter open"));
+        }
+    } else if entry {
+        keys.push(match app.view {
+            View::Explorer | View::Overview => hint("Enter open"),
+            _ => hint("Enter go to"),
+        });
+        keys.push(if app.view == View::Selection {
+            hint("Space/- unmark").compact("- unmark")
+        } else {
+            hint("Space select").compact("Space mark")
+        });
+    }
+    if app.sweep.available
+        && !app.scanner_lost
+        && app.phase == Phase::Browsing
+        && !app.selection.set.is_empty()
+    {
+        keys.push(
+            hint("W Sweep selected")
+                .compact("W Sweep")
+                .essential()
+                .danger(true),
+        );
+    }
+    if app.sweep.record.is_some() {
+        keys.push(hint("V report").essential());
+    }
+    match app.view {
+        View::Explorer => {
+            keys.extend([hint("/ filter").secondary(), hint("f filters").secondary()]);
+            if !app.query.is_empty() || app.filter != super::state::Filter::default() {
+                keys.push(hint("c clear filters").compact("c clear"));
+            }
+        }
+        View::Selection => {
+            if entry {
+                keys.push(hint("U clear all").compact("U clear"));
+            }
+            if !app.selection.dropped.is_empty() {
+                keys.push(hint("D dropped by rescan").compact("D dropped").essential());
+            }
+        }
+        View::Search if !app.queries_lost => {
+            keys.push(hint("/ edit query").compact("/ edit").essential())
+        }
+        View::Files if !app.queries_lost => {
+            keys.extend([hint("t threshold"), hint("/ filter").secondary()]);
+            if !app.files.text.is_empty() {
+                keys.push(hint("c clear filter").compact("c clear"));
+            }
+        }
+        View::Artifacts if app.artifacts.mode == ArtMode::Groups && app.analysis().is_some() => {
+            keys.extend([
+                hint("g grouping").compact("g group"),
+                hint("u unclassified").secondary(),
+            ]);
+        }
+        View::Overview => keys.push(hint("Tab views").secondary()),
+        _ => {}
+    }
+    if app.view == View::Explorer
+        || (!app.queries_lost && matches!(app.view, View::Search | View::Files))
+    {
+        keys.push(hint("s/S sort").secondary());
+    }
+    keys.push(hint("m measure").secondary());
+    if entry {
+        keys.push(hint("i/I details").secondary());
+    }
+    if !app.queries_lost && app.view != View::Search {
+        keys.push(hint("F search").secondary());
+    }
+    if !app.scanner_lost && !app.phase.scanning() {
+        keys.push(hint("r rescan").secondary());
+    }
+    keys.push(hint("? help").essential());
+    if app.details && entry {
+        keys.push(hint("Esc close panel").compact("Esc close").essential());
+    } else if app.view == View::Artifacts && app.artifacts.mode != ArtMode::Groups {
+        keys.push(hint("Esc back").essential());
+    }
+    progress::rescan_keys(app, &mut keys);
+    keys.push(hint("q quit").essential());
+    keys
 }

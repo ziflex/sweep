@@ -1,5 +1,5 @@
  sweep  1  2    allocated · sort size ↓
- Search names: a▏  · type all · ^N matc…
+ Search names: a▏  · type all · 4 match…
          Size Path
 *    420.0 MB /r/cache/
      300.0 MB /r/apps/
@@ -9,4 +9,4 @@
 
 
  ● 1 selected · 420.0 MB allocated
- type to search · ^T type · ^N name/pat…
+ ↑↓ move  ^T type  Enter done  Esc leave
