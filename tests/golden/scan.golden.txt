@@ -22,8 +22,9 @@ Scanned 13 entries in 1.5s (INCOMPLETE - some locations could not be read)
    ≥ 7.0 MB    ≥ 7.0 MB          8  TOTAL (overlapping locations counted once)
    ≥ 7.0 MB                         of which unique (hard links counted once)
 
-Incomplete scan: 1 locations could not be read. Figures marked ≥ are lower bounds, not zero.
-      1  operation not permitted - usually macOS privacy protection; grant Full Disk Access to your terminal to include these
+Incomplete scan. Missing measurements are unknown. Figures marked ≥ are lower bounds.
+  Try a narrower scan first. Sweep never requests elevated privileges.
+      1  operation not permitted (EPERM) - possible sandbox, privacy or other system restriction
       1  path does not exist (or disappeared during the scan)
   e.g. /data/secret: open: operation not permitted
   e.g. /missing: lstat: no such file or directory

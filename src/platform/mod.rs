@@ -112,8 +112,8 @@ pub enum ErrClass {
     Other = 0,
     /// EACCES: classic permission denied.
     Permission = 1,
-    /// EPERM. On macOS this is how privacy protection (TCC / Full Disk
-    /// Access) manifests for an unprivileged process.
+    /// EPERM can reflect sandbox, privacy or other restrictions.
+    /// The errno alone does not establish the cause.
     Privacy = 2,
     /// ENOENT / ENOTDIR on a path that existed when discovered.
     Vanished = 3,

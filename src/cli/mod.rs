@@ -815,8 +815,7 @@ fn finish<P: Provider>(
     if json && !res.complete_with(default_targets) && !interrupted {
         let _ = writeln!(
             d.stderr,
-            "sweep: scan incomplete: {} locations could not be read (see issues in the JSON output)",
-            res.totals().unreadable
+            "sweep: scan incomplete (see issues in the JSON output)"
         );
     }
     if interrupted {
