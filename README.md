@@ -117,7 +117,8 @@ Cargo Review selections and live observations cannot start it.
 3. **Deletion bypasses Trash. There is no backup, rollback or undo.**
    Read the [protections](docs/execution.md#hard-protections) and
    [filesystem risks](docs/execution.md#residual-risks). Concurrent changes
-   can cause unexpected loss. To proceed, use → or Tab to focus **Delete**, wait for that focus to appear, then press Enter.
+   can cause unexpected loss. To proceed, use → or Tab to focus
+   **Delete**, wait for that focus to appear, then press Enter.
    Resizing resets the choice.
 4. Press `x` to request a stop. A running call may still finish. Read the
    report for confirmed removals, failures, uncertain effects and unattempted

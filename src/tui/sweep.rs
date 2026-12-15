@@ -138,6 +138,10 @@ fn preview(
     })
 }
 
+// The blocked counts header must fit the smallest terminal on one line:
+// its width less the padding cell on each side.
+const COUNTS_WIDTH: usize = super::views::MIN_WIDTH as usize - 2;
+
 fn reason(err: engine::Error) -> String {
     use engine::Error::*;
     match err {
@@ -487,7 +491,7 @@ impl App {
     // early one into a reset to Cancel instead of dropping it.
     pub(super) fn accept_sweep_input(&self, at: Instant, msg: &super::Msg) -> bool {
         if self.sweep.page == Page::Blocked
-            && matches!(msg,super::Msg::Key(k) if k.code==KeyCode::Char('s'))
+            && matches!(msg, super::Msg::Key(k) if k.code == KeyCode::Char('s'))
         {
             return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
         }
@@ -568,7 +572,7 @@ impl App {
             s.blocked.clear();
             let counts = format!("{count} blocked · {left} remaining");
             let summary = format!("{marks} selected · {counts}");
-            if marks == roots && summary.chars().count() <= 38 {
+            if marks == roots && summary.chars().count() <= COUNTS_WIDTH {
                 s.blocked_counts = summary;
             } else {
                 s.blocked_counts = format!("{marks} marks · {roots} top-level items");

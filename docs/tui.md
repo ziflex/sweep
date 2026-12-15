@@ -353,7 +353,8 @@ protection stops preparation with a reason. There is no override. Read the
 5. **Read the outcome.** The report lists entries in operation order and
    distinguishes confirmed removals, failed calls, uncertain effects and
    unattempted entries. Skipped groups appear separately in the report
-   and its `V` replay. They were outside the operation list. A failed call may also have an uncertain effect.
+   and its `V` replay. They were outside the operation list. A failed
+   call may also have an uncertain effect.
    Even with zero confirmed removals, a successful call with an unclear
    result may have deleted an entry. A stop after any confirmed removal is
    partial. Use ↑/↓ or `j`/`k` to read each wrapped row of a long path.
