@@ -239,19 +239,21 @@ fn broom(f: &mut Frame<'_>, t: Theme, area: Rect, swing: bool) {
     if (y..y + 5).any(|j| (x - 2..area.right()).any(|i| buf[(i, j)].symbol() != " ")) {
         return;
     }
-    let bristles = if swing {
-        ["    ▄███", " ▀ ▀▀▀ ▀"]
+    let straw = t.mark();
+    let (shift, tufts, tips) = if swing {
+        (1, "▄█▀███", "▀▀▄█")
     } else {
-        ["   ▄███", " ▀▀▀ ▀"]
+        (0, "▄▄▀████", "▀▀▄█▀")
     };
-    for (dy, cells, style) in [
-        (0, "        ▄▀", t.mark()),
-        (1, "      ▄▀", t.mark()),
-        (2, "    ▀██▄", t.bar()),
-        (3, bristles[0], t.mark()),
-        (4, bristles[1], t.mark()),
+    for (dx, dy, cells, style) in [
+        (8, 0, "▄█", straw),
+        (6, 1, "▄█▀", straw),
+        (3, 2, "▄▄", straw),
+        (5, 2, "██▄", t.bar()),
+        (shift, 3, tufts, straw),
+        (2 + shift, 4, tips, straw),
     ] {
-        buf.set_string(x, y + dy, cells, style);
+        buf.set_string(x + dx, y + dy, cells, style);
     }
 }
 
@@ -697,4 +699,49 @@ fn confirm(f: &mut Frame<'_>, t: Theme, area: Rect, c: &Confirm) {
     ));
     let rect = centered(area, width, lines.len() as u16 + 2);
     modal(f, t, rect, title, lines);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn broom_requires_clear_space() {
+        let mut terminal = Terminal::new(TestBackend::new(68, 7)).unwrap();
+        let area = Rect::new(2, 1, 64, 5);
+        let left = area.right() - 12;
+        for (bounds, x, y, text) in [
+            (Rect::new(2, 1, 63, 5), 0, 0, ""),
+            (Rect::new(2, 1, 64, 4), 0, 0, ""),
+            (area, left, 1, "!"), // occupied even where the drawing has a gap
+            (area, left + 6, 5, "!"),
+            (area, area.right() - 1, 4, "!"),
+            (area, left - 2, 3, "界"),
+            (area, left - 1, 4, "界"),
+        ] {
+            let mut f = terminal.get_frame();
+            let buf = f.buffer_mut();
+            buf.reset();
+            buf.set_string(x, y, text, Theme::Paper.error());
+            let before = buf.clone();
+            broom(&mut f, Theme::Paper, bounds, false);
+            assert_eq!(f.buffer_mut(), &before);
+        }
+
+        let mut f = terminal.get_frame();
+        f.buffer_mut().reset();
+        f.buffer_mut()
+            .set_string(left - 4, 3, "界", Theme::Paper.error());
+        let mut expected = f.buffer_mut().clone();
+        broom(&mut f, Theme::Paper, area, true);
+        let actual = f.buffer_mut();
+        assert_ne!(actual, &expected);
+        for y in area.top()..area.bottom() {
+            for x in left..left + 10 {
+                expected[(x, y)] = actual[(x, y)].clone();
+            }
+        }
+        assert_eq!(actual, &expected);
+    }
 }

@@ -360,6 +360,7 @@ tui::text::tests::fitting_respects_wide_characters
 tui::text::tests::home_is_abbreviated_at_boundaries
 tui::text::tests::hostile_names_are_escaped
 tui::views::details::tests::wrap_respects_width_and_never_splits_wide_characters
+tui::views::tests::broom_requires_clear_space
 
 A query-index Traverse path stacks and account for shared and uncertain links in the query layer.
 tui::query::tests::cancelled_queries_return_nothing

@@ -95,6 +95,46 @@ fn capture_cells(name: &str, theme: Theme, b: &Buffer) {
     );
 }
 
+// Independent 10×5 expectations include the negative space between tufts.
+fn check_broom(b: &Buffer, theme: Theme, x: u16, flex: bool) {
+    let [tufts, tips] = if flex {
+        [" ▄█▀███   ", "   ▀▀▄█   "]
+    } else {
+        ["▄▄▀████   ", "  ▀▀▄█▀   "]
+    };
+    let rows = ["        ▄█", "      ▄█▀ ", "   ▄▄██▄  ", tufts, tips];
+    let blank = &b[(x - 1, 2)];
+    assert_eq!(blank.symbol(), " ");
+    for (y, row) in (2..7).zip(rows) {
+        assert_eq!(row.chars().count(), 10);
+        for (i, ch) in (0..10).zip(row.chars()) {
+            let mut expected = blank.clone();
+            if ch != ' ' {
+                let style = if y == 4 && i >= 5 {
+                    theme.bar()
+                } else {
+                    theme.mark()
+                };
+                expected.set_char(ch).set_style(style);
+            }
+            assert_eq!(b[(x + i, y)], expected, "{theme:?} column {i}, row {y}");
+        }
+    }
+}
+
+// These frames have only single-column glyphs. Check what a redraw leaves
+// on the backend as well as what the renderer composed.
+fn redraw(t: &mut Harness) -> Buffer {
+    let b = t.render_buffer().clone();
+    assert_eq!(t.terminal.backend().buffer(), &b);
+    b
+}
+
+fn no_broom(t: &mut Harness) {
+    let b = redraw(t);
+    assert!(!screen_text(&b).contains(['▀', '▄', '█']));
+}
+
 fn frames(t: &mut Harness, name: &str) -> [Buffer; 4] {
     let mut reference = None;
     let original = t.app().theme;
@@ -105,11 +145,14 @@ fn frames(t: &mut Harness, name: &str) -> [Buffer; 4] {
         capture_cells(name, theme, &b);
         let text = screen_text(&b);
         if let Some(expected) = &reference {
-            if name == "help" && matches!(theme, Theme::Midnight | Theme::Paper) {
+            if matches!(name, "help" | "scan-rest" | "scan-flex")
+                && matches!(theme, Theme::Midnight | Theme::Paper)
+            {
+                let left = if name == "help" { 67 } else { 68 };
+                check_broom(&b, theme, left, name == "scan-flex");
                 let mut plain = b.clone();
-                // Only the ten spare cells on the first five Help rows may change.
                 for y in 2..7 {
-                    for x in 67..77 {
+                    for x in left..left + 10 {
                         plain[(x, y)].set_symbol(" ");
                     }
                 }
@@ -192,9 +235,20 @@ fn explorer_and_confirmation() {
     frames(&mut t, "narrow");
     t.resize(80, 24);
     t.chars("?");
-    frames(&mut t, "help");
+    let help = frames(&mut t, "help");
+    let clock = t.app().clock;
+    t.rt.app.update(Msg::Tick, clock + 2 * crate::tui::TICK);
+    t.rt.app.theme = Theme::Paper;
+    assert_eq!(redraw(&mut t), help[3]);
     t.key(KeyCode::Down);
+    no_broom(&mut t);
     frames(&mut t, "");
+    t.key(KeyCode::Home);
+    assert_eq!(redraw(&mut t), help[3]);
+    t.resize(65, 24);
+    no_broom(&mut t);
+    t.resize(80, 24);
+    assert_eq!(redraw(&mut t), help[3]);
     t.key(KeyCode::Esc);
     assert_eq!(frames(&mut t, "")[2], dark);
     prompt(&mut t);
@@ -287,43 +341,74 @@ fn views_and_overlays() {
 
 #[test]
 fn scan_motif_obeys_lifecycle() {
+    use crate::scanner::{Phase as Scan, Progress, Stall};
+    use crate::tui::TICK;
+
     let fs = Arc::new(MemFs::new());
     fs.file("/r/cache/data", 1, 1);
     let mut gate = fs.gate("/r/cache");
     let mut t = Harness::new(Engine::new(fs, 1), config(), env(), 80, 24);
     gate.entered.recv_timeout(WAIT).unwrap();
     let start = t.app().scan_started;
-    for theme in [Theme::Midnight, Theme::Paper] {
-        let a = &mut t.rt.app;
-        a.theme = theme;
-        a.phase = Phase::Scanning(crate::scanner::Phase::Traversing);
-        a.progress = Some(crate::scanner::Progress::default());
-        a.update(Msg::Tick, start);
-        let first = t.render_buffer().clone();
-        inspect(theme, &first);
-        t.rt.app
-            .update(Msg::Tick, start + Duration::from_millis(500));
-        assert_ne!(first[(71, 5)].symbol(), t.render_buffer()[(71, 5)].symbol());
-        t.resize(40, 10);
-        assert!(!t.render().contains('▀'));
+    t.rt.app.phase = Phase::Scanning(Scan::Traversing);
+    t.rt.app.progress = Some(Progress::default());
+    t.rt.app.update(Msg::Tick, start);
+    let rest = frames(&mut t, "scan-rest");
+    t.rt.app.update(Msg::Tick, start + 2 * TICK);
+    let flex = frames(&mut t, "scan-flex");
+    for theme in [Theme::Terminal, Theme::Mono] {
+        t.rt.app.theme = theme;
+        for tick in [0, 2] {
+            t.rt.app.update(Msg::Tick, start + tick * TICK);
+            no_broom(&mut t);
+        }
+    }
+    for (i, theme) in [(2, Theme::Midnight), (3, Theme::Paper)] {
+        t.rt.app.theme = theme;
+        t.rt.app.phase = Phase::Scanning(Scan::Traversing);
+        t.rt.app.progress = Some(Progress::default());
+        for tick in 0..=4 {
+            t.rt.app.update(Msg::Tick, start + tick * TICK);
+            check_broom(&redraw(&mut t), theme, 68, matches!(tick, 2 | 3));
+        }
+        // Same elapsed label at 0 and 500 ms. Only straw tips may move.
+        assert_ne!(flex[i], rest[i]);
+        let mut fixed = flex[i].clone();
+        for y in 5..7 {
+            for x in 68..78 {
+                fixed[(x, y)] = rest[i][(x, y)].clone();
+            }
+        }
+        assert_eq!(fixed, rest[i]);
+
+        t.resize(63, 24);
+        no_broom(&mut t);
         t.resize(80, 24);
-        t.rt.app
-            .progress
-            .as_mut()
-            .unwrap()
-            .stalled
-            .push(crate::scanner::Stall {
-                path: "/r/cache".into(),
-                waiting: Duration::from_secs(10),
-            });
-        assert!(!t.render().contains('▀'));
-        t.rt.app.phase = Phase::Cancelling;
+        t.rt.app.update(Msg::Tick, start + 2 * TICK);
+        assert_eq!(redraw(&mut t), flex[i]);
+        t.rt.app.progress.as_mut().unwrap().stalled.push(Stall {
+            path: "/r/cache".into(),
+            waiting: Duration::from_secs(10),
+        });
+        no_broom(&mut t);
+        // Without counters the explanatory line reaches the drawing margin.
         t.rt.app.progress = None;
-        assert!(!t.render().contains('▀'));
-        t.rt.app.phase = Phase::Failed("synthetic failure".into());
+        no_broom(&mut t);
+        t.rt.app.progress = Some(Progress::default());
+        for phase in [
+            Phase::Discovering,
+            Phase::Scanning(Scan::Finalizing),
+            Phase::Scanning(Scan::Complete),
+            Phase::Cancelling,
+            Phase::Failed("synthetic failure".into()),
+        ] {
+            t.rt.app.phase = Phase::Scanning(Scan::Resolving);
+            check_broom(&redraw(&mut t), theme, 68, true);
+            t.rt.app.phase = phase;
+            no_broom(&mut t);
+        }
         let failed = t.render_buffer();
         inspect(theme, failed);
-        assert!(!screen_text(failed).contains('▀'));
         assert_eq!(failed[(3, 3)].fg, theme.error().fg.unwrap());
     }
     gate.release();
