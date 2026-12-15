@@ -1,23 +1,23 @@
  sweep  1  2  3  Selection  5  6  7                     allocated · sort path ↑
 ┌ Help · Esc closes · ↑↓ scroll ───────────────────────────────────────────────┐
+│ q                  quit (close dialogs first)                                │
+│ Esc                back or close dialog                                      │
 │ ↑/k ↓/j            move                                                      │
 │ PgUp PgDn ^U ^D    page                                                      │
 │ Home/g End/G       first / last                                              │
-│ q                  quit (closes a dialog first)                              │
-│ Esc                close a dialog or leave an input                          │
 │ Enter → l          open directory · go to an entry's location · details of a │
-│file                                                                          │
+│                    file                                                      │
 │ ← h Backspace      parent directory (from a top-level location: overview)    │
 │ [ ]                previous / next requested location                        │
 │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection,      │
-│search, artifacts, review                                                     │
+│                    search, artifacts, review                                 │
 │ m                  measure: allocated → logical → unique                     │
 │ s / S              sort key (size, name, modified, entries, type) / reverse  │
 │ /                  filter the current list by name (live)                    │
 │ f / c              filter form (min size, type, dotfiles, incomplete,        │
-│ecosystem, role, unclassified) / clear filters                                │
+│                    ecosystem, role, unclassified) / clear filters            │
 │ F                  search the whole scan (^T type, ^N name/path, >100MB      │
-│minimum size)                                                                 │
+│                    minimum size)                                             │
 │ t                  largest files: size threshold                             │
 │ g / u              artifacts view: change the grouping / where unclassified  │
 └──────────────────────────────────────────────────────────────────────────────┘

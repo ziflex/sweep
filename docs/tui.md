@@ -148,7 +148,8 @@ Hostile names are quoted and escaped, never interpreted
 ```
 
 Layouts degrade down to 40×10; below that a "terminal too small" message is
-shown. Details are a side panel from 120 columns, a modal below.
+shown. Help scrolls by wrapped rows using ↑/↓, PgUp/PgDn and Home/End.
+Details are a side panel from 120 columns, a modal below.
 
 Details scroll (`tests/golden/tui-details-scroll-{top,end}-40x12.txt`,
 `tui-details-panel-focused-120x14.txt`): fields are wrapped to the width with
@@ -773,6 +774,11 @@ Size thresholds cannot hide uncertain observations as though their size were
 known. Competing observations have no authoritative consolidated measurement;
 their individual measurements and restrictions remain inspectable.
 
+Rows reserve space for the project path before showing the profile and
+file allocation estimate. Long paths keep their ending, including the
+project name before `target` when space permits. Press Enter for the full
+path and estimate details.
+
 Details use the planner's assessment and qualifications: classification and
 provenance, policy evidence and release applicability, scope, effects, impacts,
 requirements and uncertainty. Native capability is neither implementation nor
@@ -807,12 +813,13 @@ Representative synthetic renders: `tests/golden/tui-review-120x30.txt`,
 `tui-review-list-failed-120x30.txt`, and `tui-review-rescan-confirm-40x10.txt`.
 
 ```text
- sweep READ-ONLY  1  2  3  4  5  6  Review
+ sweep READ-ONLY  1  2  3  4  5  6  Review                                                    allocated · sort priority
  READ-ONLY REVIEW · Potential · allocated · priority
  Potential 2 · blocked 1 · excluded 0 · unsupported 0 (D reasons)
-  potential         6.1 KB cargo-build-output   up to 4.1 KB /r/a/target
-  potential         5.1 KB cargo-build-output   up to 3.1 KB /r/b/target
- 2 selected · 0 hidden · release: up to 9.2 KB
+  potential         6.1 KB cargo-build-output   file allocation estimate up to 4.1 KB /r/a/target
+  potential         5.1 KB cargo-build-output   file allocation estimate up to 3.1 KB /r/b/target
+0 selected · 0 hidden · estimated file allocation: up to 0 B
+ ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare/retry · x…
 ```
 
 ## Inspecting a cleanup selection

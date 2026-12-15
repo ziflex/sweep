@@ -7,7 +7,7 @@
 mod artifacts;
 pub mod details;
 mod explorer;
-mod help;
+pub(super) mod help;
 mod lists;
 mod manual;
 pub(super) use manual::{preview_lines, sweep_lines};

@@ -1,6 +1,6 @@
 //! Review renders cached rows and details. No accounting, sorting or I/O.
 use super::{Theme, centered};
-use crate::plan::{Estimate, UnitScope};
+use crate::plan::{Candidate, Estimate, UnitScope};
 use crate::policy::{Applicability, Claim, CleanupUnit, Correspondence};
 use crate::report::{format_bytes, plan as shared};
 use crate::tui::app::App;
@@ -84,6 +84,50 @@ pub fn estimate(e: Option<Estimate>) -> String {
         },
     }
 }
+
+// Keep status separate for styling. The caller reserves the one-cell mark.
+fn candidate_fields(c: &Candidate, measured: &str, path: &str, width: usize) -> (String, String) {
+    let status = c.status().as_str();
+    let padded = format!(" {status:11} ");
+    let mut rest = format!("{measured:>12} ");
+    // Drop padding before losing a project name. The final component
+    // alone is usually just "target".
+    let required = text::width(&padded) + text::width(&rest) + text::width(path);
+    let Some(spare) = width.checked_sub(required) else {
+        let compact = format!(" {status} ");
+        let room = width.saturating_sub(text::width(&compact) + text::width(measured) + 1);
+        return (
+            compact,
+            format!("{measured} {}", text::fit_left(path, room)),
+        );
+    };
+
+    // Add only whole fields. The full bound explanation remains in details.
+    let full = format!("file allocation estimate {} ", estimate(c.estimate));
+    let unknown = "file allocation estimate bound unknown ";
+    let allocation = if text::width(&full) <= spare {
+        full.as_str()
+    } else if c
+        .estimate
+        .is_some_and(|e| e.observed_file_allocation_upper_bound_bytes.is_none())
+        && text::width(unknown) <= spare
+    {
+        unknown
+    } else {
+        ""
+    };
+    let profile = format!(
+        "{:20} ",
+        c.profile().map_or("outside profile", |p| p.as_str())
+    );
+    if text::width(&profile) + text::width(allocation) <= spare {
+        rest.push_str(&profile);
+    }
+    rest.push_str(allocation);
+    rest.push_str(path);
+    (padded, rest)
+}
+
 fn applicability(a: Applicability) -> String {
     match a {
         Applicability::Unknown => "release applicability unknown".into(),
@@ -180,7 +224,7 @@ pub fn build_details(app: &App, width: usize) -> Vec<String> {
         ));
     }
     lines.push(format!(
-        "Release for this unit alone: {}",
+        "Estimated file allocation for this unit alone: {}",
         estimate(c.estimate)
     ));
     let count = c.observations().count();
@@ -297,7 +341,7 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
             format_bytes(t.measured.unique)
         ),
         format!(
-            "Potential observed file-allocation release: {}",
+            "Estimated observed file allocation: {}",
             estimate(Some(t.estimate))
         ),
     ];
@@ -466,7 +510,7 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
             q.state.as_str()
         ));
     }
-    lines.push("Selected units (v cycles to the Selected list for inspection/removal):".into());
+    lines.push("Selected units (v cycles to the Selected list to inspect or deselect):".into());
     for id in &a.units {
         if let Ok(c) = handle.0.candidate(id) {
             lines.push(text::display(c.path.as_os_str().as_encoded_bytes()));
@@ -528,7 +572,7 @@ pub fn status(app: &App) -> String {
         })
     };
     format!(
-        "{} selected · {visibility} · release: {estimate}",
+        "{} selected · {visibility} · estimated file allocation: {estimate}",
         r.selected()
     )
 }
@@ -702,39 +746,25 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                     let focused = i == r.cursor.index;
                     let styles = t.row(focused);
                     let marker = if selected { "*" } else { " " };
-                    let status = format!(" {:11} ", c.status().as_str());
-                    let rest = if width >= 95 {
-                        format!(
-                            "{:>12} {:20} {} {}",
-                            measured,
-                            c.profile().map_or("outside profile", |p| p.as_str()),
-                            estimate(c.estimate),
-                            path
-                        )
-                    } else {
-                        format!("{measured:>12} {path}")
-                    };
+                    let (status, rest) =
+                        candidate_fields(c, &measured, &path, width.saturating_sub(1));
                     let line = if t.retro() {
                         let warning = c.status() == crate::plan::Status::Blocked;
-                        super::fitted(
-                            vec![
-                                Span::styled(marker, styles.mark),
-                                Span::styled(
-                                    status,
-                                    if warning {
-                                        styles.warning
-                                    } else {
-                                        styles.secondary
-                                    },
-                                ),
-                                Span::raw(rest),
-                            ],
-                            width,
-                        )
+                        Line::from(vec![
+                            Span::styled(marker, styles.mark),
+                            Span::styled(
+                                status,
+                                if warning {
+                                    styles.warning
+                                } else {
+                                    styles.secondary
+                                },
+                            ),
+                            Span::raw(rest),
+                        ])
                     } else {
-                        let text = format!("{marker}{status}{rest}");
                         Line::from(Span::styled(
-                            text::fit(&text, width).into_owned(),
+                            format!("{marker}{status}{rest}"),
                             if selected && !focused {
                                 t.mark()
                             } else {

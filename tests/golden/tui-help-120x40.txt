@@ -1,10 +1,10 @@
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort path ↑
  Selected ┌ Help · Esc closes · ↑↓ scroll ───────────────────────────────────────────────────────────────────┐
- 1 selecte│ ↑/k ↓/j            move                                                                          │
- Unique wi│ PgUp PgDn ^U ^D    page                                                                          │
-          │ Home/g End/G       first / last                                                                  │
-         S│ q                  quit (closes a dialog first)                                                  │Modified
-*    420.0│ Esc                close a dialog or leave an input                                              │2024-01-02
+ 1 selecte│ q                  quit (close dialogs first)                                                    │
+ Unique wi│ Esc                back or close dialog                                                          │
+          │ ↑/k ↓/j            move                                                                          │
+         S│ PgUp PgDn ^U ^D    page                                                                          │Modified
+*    420.0│ Home/g End/G       first / last                                                                  │2024-01-02
           │ Enter → l          open directory · go to an entry's location · details of a file                │
           │ ← h Backspace      parent directory (from a top-level location: overview)                        │
           │ [ ]                previous / next requested location                                            │
@@ -13,12 +13,12 @@
           │ s / S              sort key (size, name, modified, entries, type) / reverse                      │
           │ /                  filter the current list by name (live)                                        │
           │ f / c              filter form (min size, type, dotfiles, incomplete, ecosystem, role,           │
-          │unclassified) / clear filters                                                                     │
+          │                    unclassified) / clear filters                                                 │
           │ F                  search the whole scan (^T type, ^N name/path, >100MB minimum size)            │
           │ t                  largest files: size threshold                                                 │
           │ g / u              artifacts view: change the grouping / where unclassified storage sits (Enter  │
-          │opens a group, Esc goes back)                                                                     │
-          │ Space              select / unselect (any list); - removes in the selection view                 │
+          │                    opens a group, Esc goes back)                                                 │
+          │ Space              mark ordinary entries · - removes marks in Selection                          │
           │ W                  Sweep selected entries · review before permanent deletion (outside Review)    │
           │ V                  last Sweep report (outside Review)                                            │
           │ x / Ctrl+C         cancel active Sweep · Ctrl+C while cancelling quits                           │
@@ -28,13 +28,13 @@
           │ D                  selection view: entries the last rescan dropped, and why                      │
           │ r / R              rescan the same locations / highlighted directory · either selection prompts  │
           │ Ctrl+C             stop a scan (initial: partial result; rescan: keep original); again, or idle: │
-          │quit                                                                                              │
-          │ 7 / p              cleanup review / review the highlighted artifact (also in details); never     │
-          │selects it                                                                                        │
-          │ v / D / V          review: category / full-plan diagnostics / complete selected-unit summary     │
-          │ A / U              review: atomically add all matching potential units (including offscreen) /   │
-          │clear review selection                                                                            │
-          │ x / p              cancel Review preparation / prepare or retry a failed list · Esc returns      │
-          │ o / [ ]            review: original observation location / switch observations in focused details│
+          │                    quit                                                                          │
+          │ 7 / p              Review potential Cargo units / inspect highlighted artifact                   │
+          │ Space / A          Review: select one / all matching potential units, including offscreen        │
+          │ V summary          Review the full selection, including hidden units                             │
+          │ L inspect          Run live checks from the Review summary (read-only)                           │
+          │ x cancel           Stop live inspection or Review preparation                                    │
+          │ v / D              Review category / full-plan diagnostics                                       │
+          │ U / p              Clear Review selection / prepare or retry a failed list                       │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close
