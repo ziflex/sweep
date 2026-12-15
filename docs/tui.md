@@ -746,6 +746,11 @@ Size thresholds cannot hide uncertain observations as though their size were
 known. Competing observations have no authoritative consolidated measurement;
 their individual measurements and restrictions remain inspectable.
 
+Rows reserve space for the project path before showing the profile and
+file allocation estimate. Long paths keep their ending, including the
+project name before `target` when space permits. Press Enter for the full
+path and estimate details.
+
 Details use the planner's assessment and qualifications: classification and
 provenance, policy evidence and release applicability, scope, effects, impacts,
 requirements and uncertainty. Native capability is neither implementation nor

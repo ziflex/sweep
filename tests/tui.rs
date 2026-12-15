@@ -2356,6 +2356,140 @@ fn open_review(t: &mut Harness) {
     assert!(t.settle(), "{:?}", t.app().review);
 }
 
+// Check only the list cells. The details panel may repeat the focused path.
+fn review_candidate_rows(screen: &str, width: usize) -> Vec<&str> {
+    screen
+        .lines()
+        .filter(|line| {
+            line.trim_start_matches([' ', '*'])
+                .starts_with("potential ")
+        })
+        .map(|line| {
+            let row = line.split('│').next().unwrap().trim_end();
+            assert!(sweep::tui::text::width(row) <= width, "{row}");
+            row
+        })
+        .collect()
+}
+
+#[test]
+fn review_candidate_paths_survive_resize_and_details_with_an_unknown_bound() {
+    let fs = Arc::new(MemFs::new());
+    for project in ["alpha", "bravo"] {
+        fs.file(&format!("/r/{project}/Cargo.toml"), 1, 0).file(
+            &format!("/r/{project}/target/CACHEDIR.TAG"),
+            0,
+            0,
+        );
+    }
+    fs.file("/r/alpha/target/unknown", 10, 10)
+        .set_nlink("/r/alpha/target/unknown", 2);
+    let mut t = ready(&fs, &["/r"], 94, 30);
+    open_review(&mut t);
+    t.key(KeyCode::Down);
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    let review = &t.app().review;
+    let cursor = review.cursor;
+    let focused = review.candidate().unwrap().id().clone();
+    let selection = review.selection.clone();
+    let revision = review.revision;
+    let check = |t: &mut Harness, width| {
+        let screen = t.render();
+        let rows = review_candidate_rows(&screen, width);
+        assert_eq!(rows.len(), 2, "{screen}");
+        assert!(
+            rows[0].starts_with("  potential") && rows[0].split_whitespace().nth(1) == Some("10")
+        );
+        assert!(
+            rows[1].starts_with("* potential") && rows[1].split_whitespace().nth(2) == Some("0")
+        );
+        assert!(rows[0].ends_with("alpha/target"), "{width}: {rows:?}");
+        assert!(rows[1].ends_with("bravo/target"), "{width}: {rows:?}");
+        if width >= 94 {
+            assert!(
+                rows[0].contains("file allocation estimate bound unknown"),
+                "{width}: {rows:?}"
+            );
+            assert!(
+                rows[1].contains("file allocation estimate up to 0 B"),
+                "{width}: {rows:?}"
+            );
+        }
+        let r = &t.app().review;
+        assert_eq!(r.cursor, cursor);
+        assert_eq!(r.candidate().unwrap().id(), &focused);
+        assert_eq!(r.selection, selection);
+        assert_eq!(r.revision, revision);
+    };
+    for width in [94, 95, 100, 110, 120, 94, 120] {
+        t.resize(width, 30);
+        check(&mut t, usize::from(width));
+    }
+    t.key(KeyCode::Enter);
+    assert!(t.render().contains("Review details"));
+    check(&mut t, 74);
+    t.key(KeyCode::Esc); // Return focus to the list with the panel still open.
+    check(&mut t, 74);
+    t.key(KeyCode::Esc); // Close the panel.
+    check(&mut t, 120);
+    t.key(KeyCode::Up);
+    t.key(KeyCode::Enter);
+    let details = t.app().review.detail_cache.concat();
+    assert!(details.contains("Path: /r/alpha/target"), "{details}");
+    assert!(
+        details.contains("bound unknown (0 B eligible observed)"),
+        "{details}"
+    );
+}
+
+#[test]
+fn review_candidate_paths_keep_wide_escaped_project_suffixes() {
+    let fs = Arc::new(MemFs::new());
+    let prefix = "shared/".repeat(20);
+    for project in ["海\n東", "海\n西"] {
+        let root = format!("/r/{prefix}{project}");
+        fs.file(&format!("{root}/Cargo.toml"), 1, 0).file(
+            &format!("{root}/target/CACHEDIR.TAG"),
+            0,
+            0,
+        );
+    }
+    let mut t = ready(&fs, &["/r"], 95, 30);
+    open_review(&mut t);
+    for width in [95, 40, 120] {
+        t.resize(width, 30);
+        let screen = t.render();
+        let rows = review_candidate_rows(&screen, usize::from(width));
+        assert_eq!(rows.len(), 2, "{screen}");
+        for (row, project) in rows.iter().zip(["海\\n東", "海\\n西"]) {
+            assert!(
+                row.contains('…') && row.ends_with(&format!("{project}/target\"")),
+                "{row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn review_candidate_unavailable_estimate_is_distinct_from_zero() {
+    let mut t = ready(&review_fixture(), &["/r"], 120, 30);
+    open_review(&mut t);
+    t.chars("vv");
+    assert!(t.settle());
+    let screen = t.render();
+    let row = screen
+        .lines()
+        .find(|line| line.starts_with("  blocked "))
+        .unwrap();
+    assert!(row.contains("≥ 0 B"), "{row}");
+    assert!(
+        row.contains("file allocation estimate unavailable"),
+        "{row}"
+    );
+    assert!(row.ends_with("blocked/target"), "{row}");
+}
+
 #[test]
 fn t6_01_to_03_review_is_lazy_reused_and_preserves_explorer_state() {
     use sweep::tui::review::Preparation;

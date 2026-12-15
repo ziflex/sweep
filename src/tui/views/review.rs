@@ -1,6 +1,6 @@
 //! Review renders cached rows and details. No accounting, sorting or I/O.
 use super::{Theme, centered};
-use crate::plan::{Estimate, UnitScope};
+use crate::plan::{Candidate, Estimate, UnitScope};
 use crate::policy::{Applicability, Claim, CleanupUnit, Correspondence};
 use crate::report::{format_bytes, plan as shared};
 use crate::tui::app::App;
@@ -84,6 +84,51 @@ pub fn estimate(e: Option<Estimate>) -> String {
         },
     }
 }
+
+fn candidate_row(
+    c: &Candidate,
+    selected: bool,
+    measured: &str,
+    path: &str,
+    width: usize,
+) -> String {
+    let mark = if selected { '*' } else { ' ' };
+    let status = c.status().as_str();
+    let mut row = format!("{mark} {status:11} {measured:>12} ");
+    // Drop padding before losing a project name. The final component
+    // alone is usually just "target".
+    let Some(spare) = width.checked_sub(text::width(&row) + text::width(path)) else {
+        let compact = format!("{mark} {status} {measured} ");
+        let room = width.saturating_sub(text::width(&compact));
+        return format!("{compact}{}", text::fit_left(path, room));
+    };
+
+    // Add only whole fields. The full bound explanation remains in details.
+    let full = format!("file allocation estimate {} ", estimate(c.estimate));
+    let unknown = "file allocation estimate bound unknown ";
+    let allocation = if text::width(&full) <= spare {
+        full.as_str()
+    } else if c
+        .estimate
+        .is_some_and(|e| e.observed_file_allocation_upper_bound_bytes.is_none())
+        && text::width(unknown) <= spare
+    {
+        unknown
+    } else {
+        ""
+    };
+    let profile = format!(
+        "{:20} ",
+        c.profile().map_or("outside profile", |p| p.as_str())
+    );
+    if text::width(&profile) + text::width(allocation) <= spare {
+        row.push_str(&profile);
+    }
+    row.push_str(allocation);
+    row.push_str(path);
+    row
+}
+
 fn applicability(a: Applicability) -> String {
     match a {
         Applicability::Unknown => "release applicability unknown".into(),
@@ -673,27 +718,8 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                         text::size(r.spec.measure.of(&o.measured), !o.complete)
                     });
                     let path = text::display_path(c.path.as_os_str().as_encoded_bytes(), &app.home);
-                    let row = if width >= 95 {
-                        format!(
-                            "{} {:11} {:>12} {:20} file allocation estimate {} {}",
-                            if selected { "*" } else { " " },
-                            c.status().as_str(),
-                            measured,
-                            c.profile().map_or("outside profile", |p| p.as_str()),
-                            estimate(c.estimate),
-                            path
-                        )
-                    } else {
-                        format!(
-                            "{} {:11} {:>12} {}",
-                            if selected { "*" } else { " " },
-                            c.status().as_str(),
-                            measured,
-                            path
-                        )
-                    };
                     lines.push(Line::styled(
-                        text::fit(&row, width).into_owned(),
+                        candidate_row(c, selected, &measured, &path, width),
                         if i == r.cursor.index {
                             t.cursor()
                         } else if selected {
