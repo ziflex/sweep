@@ -196,7 +196,9 @@ fields identify the interpretation used. See [Planning](planning.md).
   scan's ordinary measurements. `roots` records each requested and resolved
   path with the scanner's root status. Each path object uses
   `{path, path_b64?}`. A skipped entry makes the planning scope incomplete.
-  `issues` follows the scan issue format.
+  `issues` follows the scan issue format. An incomplete JSON plan warns
+  once on stderr. Check `scan_totals.skipped` for skips and `issues` for
+  read failures. A skip alone can leave `issues.total` at zero.
 * `candidates` contains potential, blocked, unsupported, and excluded rows.
   Each row includes a report-local numeric `id`, a lossless path, status,
   selection state, disposition, capability, unit, effects, impacts and

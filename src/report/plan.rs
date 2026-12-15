@@ -405,6 +405,12 @@ pub struct PlanReport {
     estimate_limitation: &'static str,
 }
 
+impl PlanReport {
+    pub(crate) fn complete(&self) -> bool {
+        self.scan.complete
+    }
+}
+
 pub fn build_plan(
     plan: &Plan<'_>,
     selection: &Selection,

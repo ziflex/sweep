@@ -157,6 +157,84 @@ impl std::io::Write for Diagnostics {
 
 const REPORTS: [&str; 4] = ["scan", "files", "artifacts", "plan"];
 const INCOMPLETE: &str = "sweep: scan incomplete (see issues in the JSON output)\n";
+const SKIPPED: &str = "sweep: scan incomplete (see scan_totals.skipped in the JSON output)\n";
+
+#[test]
+fn plan_exclusion_changes_coverage_without_a_read_error() {
+    let fs = MemFs::new();
+    fs.file("/r/read", 10, 10).file("/r/omit", 20, 20);
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["plan", "--json", "/r"]), 0);
+    assert_eq!(e.json()["scan"]["complete"], true);
+    assert!(e.err.is_empty());
+
+    assert_eq!(e.run(&["scan", "--json", "/r", "--exclude", "omit"]), 0);
+    let scan = e.json();
+    assert_eq!(scan["scan"]["complete"], true);
+    assert_eq!(scan["totals"]["skipped"], 1);
+    assert_eq!(scan["totals"]["lower_bound"], false);
+    assert!(e.err.is_empty());
+
+    assert_eq!(e.run(&["plan", "/r", "--exclude", "omit"]), 0);
+    assert!(e.out.contains("Scan scope (incomplete)"));
+    assert!(e.out.contains("0 scan issues, 1 skipped entries"));
+    assert!(e.err.is_empty());
+
+    assert_eq!(e.run(&["plan", "--json", "/r", "--exclude", "omit"]), 0);
+    let plan = e.json();
+    assert_eq!(plan["scan"]["complete"], false);
+    assert_eq!(plan["scan_totals"]["skipped"], 1);
+    assert_eq!(plan["scan_totals"]["lower_bound"], true);
+    assert_eq!(plan["scan_totals"]["logical_bytes"], 10);
+    assert_eq!(plan["scan_totals"]["unreadable"], 0);
+    assert_eq!(plan["issues"]["total"], 0);
+    assert_eq!(e.err, SKIPPED);
+}
+
+#[test]
+fn plan_skipped_mount_warns_without_issues() {
+    let fs = MemFs::new();
+    fs.mount("/r/mnt", 9)
+        .file("/r/mnt/data", 10, 10)
+        .symlink("/link", "/r");
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["plan", "--json", "/r"]), 0);
+    let j = e.json();
+    assert_eq!(j["scan"]["complete"], false);
+    assert_eq!(j["scan_totals"]["skipped"], 1);
+    assert_eq!(j["scan_totals"]["lower_bound"], true);
+    assert_eq!(j["issues"]["total"], 0);
+    assert_eq!(e.err, SKIPPED);
+
+    // The symlink warning does not cause lost coverage.
+    assert_eq!(e.run(&["plan", "--json", "/r", "/link"]), 0);
+    assert_eq!(e.json()["issues"]["by_class"]["warning"], 1);
+    assert_eq!(e.err, SKIPPED);
+}
+
+#[test]
+fn plan_skips_and_denial_share_one_warning() {
+    let fs = MemFs::new();
+    fs.file("/r/omit", 20, 20)
+        .mkdir_all("/r/locked")
+        .fail_open("/r/locked", libc::EACCES);
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["plan", "--json", "/r", "--exclude", "omit"]), 0);
+    let j = e.json();
+    assert_eq!(j["scan"]["complete"], false);
+    assert_eq!(j["scan_totals"]["skipped"], 1);
+    assert_eq!(j["scan_totals"]["unreadable"], 1);
+    assert_eq!(j["scan_totals"]["errors"], 1);
+    assert_eq!(j["issues"]["total"], 1);
+    assert_eq!(
+        j["issues"]["by_class"],
+        serde_json::json!({"permission_denied": 1})
+    );
+    assert_eq!(
+        e.err,
+        "sweep: scan incomplete (see scan_totals.skipped and issues in the JSON output)\n"
+    );
+}
 
 #[test]
 fn report_scope_and_access_diagnostics() {
@@ -328,9 +406,11 @@ fn report_interruption_by_phase() {
             assert!(e.err.contains("partial"));
         } else {
             assert!(e.out.is_empty());
+            assert!(!e.err.contains("scan incomplete"));
             e.cancel_after_scan = true;
             assert_eq!(e.run(&[command, "~/proj", "--json"]), 130);
             assert!(e.out.is_empty());
+            assert!(!e.err.contains("scan incomplete"));
             assert!(
                 e.err.contains(if command == "plan" {
                     "interrupted during planning"
@@ -1423,6 +1503,8 @@ fn plan_default_filters_and_errors_keep_measurement_independent() {
     assert_eq!(excluded["counts"]["potential"], 0);
     assert_eq!(excluded["scan"]["complete"], false);
     assert_eq!(excluded["scan_totals"]["skipped"], 3);
+    assert_eq!(excluded["issues"]["total"], 0);
+    assert_eq!(e.err, SKIPPED);
     assert_eq!(e.run(&["plan", "--json", "/missing"]), 1);
     assert_eq!(e.json()["roots"][0]["status"], "missing");
     for flags in [
