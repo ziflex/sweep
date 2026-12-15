@@ -1,7 +1,8 @@
 //! The only native mutation boundary. No arbitrary path or recursive primitive.
 use super::{live::mount_status, meta_from_stat};
 use crate::execute::{
-    Attempt, Backend, Error, Observation, Step, check, component, parent_id, protected,
+    Attempt, Backend, CheckSource, Error, InspectionFailure, Observation, Step, check, component,
+    parent_id, protected,
 };
 use crate::platform::{Meta, attrbuf};
 use crate::scanner::CancelToken;
@@ -16,6 +17,13 @@ use std::path::{Path, PathBuf};
 
 fn io(e: Errno) -> Error {
     Error::Io(e.raw_os_error())
+}
+fn last_io_error() -> Error {
+    Error::Io(
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO),
+    )
 }
 fn object(m: Meta) -> AllocId {
     AllocId {
@@ -73,9 +81,11 @@ fn verify_path(fd: &OwnedFd, expected: &Path) -> Result<(), Error> {
     let mut bytes = [0u8; libc::MAXPATHLEN as usize];
     // SAFETY: F_GETPATH borrows a live descriptor and a MAXPATHLEN output buffer.
     let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, bytes.as_mut_ptr()) };
-    if rc != 0
-        || CStr::from_bytes_until_nul(&bytes).map(CStr::to_bytes).ok()
-            != Some(expected.as_os_str().as_bytes())
+    if rc != 0 {
+        return Err(last_io_error());
+    }
+    if CStr::from_bytes_until_nul(&bytes).map(CStr::to_bytes).ok()
+        != Some(expected.as_os_str().as_bytes())
     {
         return Err(Error::Changed);
     }
@@ -108,11 +118,7 @@ fn spelling(fd: &OwnedFd, name: &CStr) -> Result<(), Error> {
         )
     };
     if rc != 0 {
-        return Err(Error::Io(
-            std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO),
-        ));
+        return Err(last_io_error());
     }
     let mut out = Vec::with_capacity(1);
     attrbuf::parse(&bytes, 1, &mut out).map_err(|_| Error::Incomplete)?;
@@ -195,6 +201,7 @@ impl Native {
         scan: &ScanResult,
         n: Node<'_>,
         removing: bool,
+        source: &mut CheckSource,
         cancel: &CancelToken,
     ) -> Result<Binding, Error> {
         let path = n.path();
@@ -209,6 +216,7 @@ impl Native {
             return Err(Error::Protected);
         }
         let name = CString::new(raw).map_err(|_| Error::Changed)?;
+        *source = CheckSource::Enclosing(n.parent());
         let expected = parent_id(scan, n)?;
         check(cancel)?;
         let fd = directory(parent)?;
@@ -230,10 +238,10 @@ impl Native {
             return Err(Error::Changed);
         }
         if !removing && !self.parents.contains_key(&expected) {
-            verify_chain(scan, n, parent, cancel)?;
-            self.parents.insert(expected, current);
+            verify_chain(scan, n, parent, source, cancel)?;
         }
         check(cancel)?;
+        *source = CheckSource::Entry;
         spelling(&fd, &name)?;
         check(cancel)?;
         let m = entry(&fd, &name)?;
@@ -286,7 +294,6 @@ impl Native {
             if stamp(stat(&child)?, vol) != expected_dir {
                 return Err(Error::Changed);
             }
-            self.parents.insert(object(m), expected_dir);
         } else {
             let removed = self.decrements.get(&object(m)).copied().unwrap_or_default();
             if m.size != n.logical()
@@ -299,12 +306,14 @@ impl Native {
             }
         }
         check(cancel)?;
+        *source = CheckSource::Enclosing(n.parent());
         verify_path(&fd, parent)?;
         check(cancel)?;
         if stamp(stat(&fd)?, vol) != current {
             return Err(Error::Changed);
         }
         check(cancel)?;
+        *source = CheckSource::Entry;
         let last = entry(&fd, &name)?;
         if object(last) != object(m)
             || last.kind != m.kind
@@ -313,6 +322,14 @@ impl Native {
             || last.size != m.size
         {
             return Err(Error::Changed);
+        }
+        // A failed inspection must leave no partially verified parent
+        // stamp for a later sibling in the same read-only pass.
+        if !removing {
+            self.parents.insert(expected, current);
+            if n.is_dir() {
+                self.parents.insert(object(m), stamp(m, vol));
+            }
         }
         Ok(Binding {
             fd,
@@ -331,11 +348,13 @@ fn verify_chain(
     scan: &ScanResult,
     n: Node<'_>,
     parent: &Path,
+    source: &mut CheckSource,
     cancel: &CancelToken,
 ) -> Result<(), Error> {
     let mut tree = n;
     let mut paths = parent.ancestors();
     while let Some(id) = tree.parent() {
+        *source = CheckSource::Enclosing(Some(id));
         tree = scan.node(id);
         verify_ancestor(
             paths.next(),
@@ -343,6 +362,7 @@ fn verify_chain(
             cancel,
         )?;
     }
+    *source = CheckSource::Enclosing(None);
     let anchors = scan.root_parents(tree.id()).ok_or(Error::Incomplete)?;
     for &expected in anchors {
         verify_ancestor(paths.next(), expected, cancel)?;
@@ -417,13 +437,16 @@ impl Backend for Native {
         scan: &ScanResult,
         n: Node<'_>,
         cancel: &CancelToken,
-    ) -> Result<(), Error> {
-        self.bind(scan, n, false, cancel).map(drop)
+    ) -> Result<(), InspectionFailure> {
+        let mut source = CheckSource::Entry;
+        self.bind(scan, n, false, &mut source, cancel)
+            .map(drop)
+            .map_err(|error| InspectionFailure { source, error })
     }
 
     fn apply(&mut self, step: Step<'_>, cancel: &CancelToken) -> Result<Attempt, Error> {
         let (scan, n) = step.entry();
-        let b = self.bind(scan, n, true, cancel)?;
+        let b = self.bind(scan, n, true, &mut CheckSource::Entry, cancel)?;
         let flags = if n.is_dir() {
             AtFlags::REMOVEDIR
         } else {

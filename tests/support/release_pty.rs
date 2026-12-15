@@ -310,7 +310,16 @@ impl Session {
         }
     }
     fn wait(&mut self, pattern: &str) -> String {
-        self.until(pattern, |s| s.contains(pattern))
+        if matches!(pattern, "[ Cancel ]    Delete" | "Cancel    [ Delete ]") {
+            self.until(pattern, |s| {
+                s.lines()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|row| row.trim() == pattern)
+            })
+        } else {
+            self.until(pattern, |s| s.contains(pattern))
+        }
     }
     fn key(&mut self, bytes: &[u8], pattern: &str) -> String {
         self.p.send(bytes);
@@ -325,13 +334,13 @@ impl Session {
             let mut rows = screen.lines().rev();
             rows.next()
                 .is_some_and(|k| k.contains("↑↓ scroll") && k.contains("Esc cancel"))
-                && rows.next().is_some_and(|buttons| {
-                    buttons.contains("Cancel") && buttons.contains("Delete permanently")
-                })
+                && rows
+                    .next()
+                    .is_some_and(|buttons| buttons.contains("Cancel") && buttons.contains("Delete"))
         });
     }
     fn preview(&mut self, entries: usize) {
-        self.key(b"W", "[ Cancel ]");
+        self.key(b"W", "[ Cancel ]    Delete");
         self.wait(&format!(
             "{entries} {}",
             if entries == 1 { "entry" } else { "entries" }
@@ -339,7 +348,7 @@ impl Session {
         self.sync();
     }
     fn arm(&mut self) {
-        self.key(b"\x1b[C", "[ Delete permanently ]");
+        self.key(b"\x1b[C", "Cancel    [ Delete ]");
         self.sync();
     }
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -383,7 +392,7 @@ fn smoke() {
         s.preview(4);
         s.arm();
         s.resize(40, 10);
-        s.wait("[ Cancel ]");
+        s.wait("[ Cancel ]    Delete");
         s.resize(120, 24);
         s.wait("Protection checks passed");
         s.sync();
@@ -396,6 +405,8 @@ fn smoke() {
         s.key(b"\r", "? help");
         s.wait("keep");
         s.key(b"V", "4 confirmed removed");
+        s.wait("1 Overview · Enter/Esc back · q quit");
+        s.key(b"1", "Requested locations");
     });
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     assert!(!tree.try_exists().unwrap());
@@ -457,7 +468,7 @@ fn trial(s: &mut Session, tree: &Path, shape: &str, count: usize, trial: usize) 
     s.peak = Some(base);
     s.key(b"g ", "1 selected");
     let begin = Instant::now();
-    s.key(b"W", "[ Cancel ]");
+    s.key(b"W", "[ Cancel ]    Delete");
     let preview = begin.elapsed();
     s.wait(&format!("{count} entries"));
     s.sync();
@@ -491,7 +502,8 @@ fn trial(s: &mut Session, tree: &Path, shape: &str, count: usize, trial: usize) 
         }
     } else {
         assert!(
-            screen.contains(&format!("{count} confirmed removed")) && screen.contains("Completed"),
+            screen.contains(&format!("{count} confirmed removed"))
+                && screen.contains("Removal complete"),
             "{screen}"
         );
         assert!(!tree.try_exists().unwrap());
@@ -576,21 +588,26 @@ fn buffered_input_and_stale_selection() {
     fs::write(&file, b"original").unwrap();
     lab.run("one", |s| {
         s.key(b" ", "1 selected");
-        s.key(b"W\x1b[C\r", "[ Cancel ]");
+        s.key(b"W\x1b[C\r", "[ Cancel ]    Delete");
         s.sync();
         s.p.send(b"\x1b[200~\t\r\x1b[201~");
         s.sync();
-        assert!(s.parser.screen().contents().contains("[ Cancel ]"));
+        assert!(
+            s.parser
+                .screen()
+                .contents()
+                .contains("[ Cancel ]    Delete")
+        );
         s.key(b"\r", "? help");
         s.preview(1);
-        s.key(b"\x1b[C\r", "[ Delete permanently ]");
+        s.key(b"\x1b[C\r", "Cancel    [ Delete ]");
         s.sync();
-        s.key(b"\x1b[D", "[ Cancel ]");
+        s.key(b"\x1b[D", "[ Cancel ]    Delete");
         s.sync();
         s.key(b"\r", "? help");
         assert_eq!(fs::read(&file).unwrap(), b"original");
         s.preview(1);
-        s.key(b"\t", "[ Delete permanently ]");
+        s.key(b"\t", "Cancel    [ Delete ]");
         s.sync();
         fs::rename(&file, lab.wd.join("saved")).unwrap();
         fs::write(&file, b"replacement").unwrap();
@@ -676,7 +693,16 @@ fn stopped_operations() {
     lab.run("one", |s| {
         s.key(b" ", "1 selected");
         s.key(b"W", "Sweep blocked");
-        s.wait("Only files, directories and symbolic links");
+        // The socket path and reason share one logical row. A long
+        // fixture prefix can wrap the explanation across terminal rows.
+        let blocked = s.until("unsupported socket and blocked controls", |screen| {
+            let text = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.contains(
+                "/batch/socket · Only files, directories and symbolic links are supported",
+            ) && text.contains("Enter/Esc return")
+        });
+        assert!(blocked.contains("1 selected · 1 blocked · 0 remaining"));
+        assert!(!blocked.contains("Review remaining") && !blocked.contains("Delete"));
         s.key(b"\r", "? help");
     });
     assert_eq!(fs::read_dir(&tree).unwrap().count(), 4);

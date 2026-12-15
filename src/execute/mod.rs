@@ -2,7 +2,7 @@
 //! See docs/execution.md for the limits of live validation.
 #![forbid(unsafe_code)]
 
-use crate::platform::{ErrClass, Kind};
+use crate::platform::{ErrClass, Kind, SysOp};
 use crate::scanner::CancelToken;
 use crate::storage::{AllocId, Node, NodeId, ScanIdentity, ScanResult, State, locate};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -20,6 +20,9 @@ pub(crate) enum Error {
     Stale,
     Incomplete,
     Changed,
+    // Two marks reach one location through different spellings. A rescan
+    // observes the same namespace again; only the selection can resolve it.
+    Overlap,
     Unexpected,
     Protected,
     Boundary,
@@ -40,7 +43,7 @@ pub(crate) fn check(cancel: &CancelToken) -> Result<(), Error> {
 
 /// Captured by the selection owner, while node ids still belong to its scan.
 /// Never import an arbitrary list of numbers from another view or the wire.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Selection {
     scan: ScanIdentity,
     revision: u64,
@@ -48,6 +51,10 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
+    pub(crate) fn matches(&self, scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> bool {
+        &self.scan == scan.identity() && self.revision == revision && &self.ids == ids
+    }
+
     pub(crate) fn capture(scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> Self {
         Self {
             scan: scan.identity().clone(),
@@ -89,6 +96,72 @@ mod authority {
 }
 use authority::AuthorizedRequest;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckSource {
+    Snapshot,
+    Entry,
+    /// None for the recorded ancestry above the materialized tree.
+    Enclosing(Option<NodeId>),
+}
+
+#[derive(Debug)]
+pub(crate) struct InspectionFailure {
+    pub source: CheckSource,
+    pub error: Error,
+}
+impl From<Error> for InspectionFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            source: CheckSource::Entry,
+            error,
+        }
+    }
+}
+impl InspectionFailure {
+    // Invalid worker state and resource exhaustion are not evidence
+    // against the entry that happened to be under inspection.
+    fn local(self) -> Result<Self, Error> {
+        match self.error {
+            Error::Internal
+            | Error::Cancelled
+            | Error::Stale
+            | Error::Empty
+            | Error::Uncertain
+            | Error::Io(libc::EBADF | libc::EMFILE | libc::ENFILE | libc::ENOMEM) => {
+                Err(self.error)
+            }
+            _ => Ok(self),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Finding {
+    pub node: NodeId,
+    pub error: Error,
+    pub source: CheckSource,
+    pub unchecked_contents: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BlockedGroup {
+    pub root: NodeId,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Blockers {
+    pub groups: Vec<BlockedGroup>,
+    pub remaining: BTreeSet<NodeId>,
+    pub remaining_roots: usize,
+}
+
+#[derive(Debug)]
+pub(crate) enum Preparation {
+    Ready(Request),
+    Blocked(Blockers),
+}
+
 impl Request {
     pub(crate) fn scan(&self) -> &Arc<ScanResult> {
         &self.scan
@@ -100,26 +173,33 @@ impl Request {
         &self.order
     }
     pub(crate) fn matches(&self, scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> bool {
-        &self.selected.scan == scan.identity()
-            && self.selected.revision == revision
-            && &self.selected.ids == ids
+        self.selected.matches(scan, revision, ids)
     }
 
     #[cfg(test)]
-    fn prepare(
+    pub(crate) fn prepare(
         scan: Arc<ScanResult>,
         selected: Selection,
         cancel: &CancelToken,
     ) -> Result<Self, Error> {
-        Self::prepare_with(scan, selected, cancel, |_| {})
+        // Tests that expect a partition must inspect `Preparation` itself.
+        match Self::prepare_with(scan, selected, cancel, |_| {}, |_| Ok(()))? {
+            Preparation::Ready(req) => Ok(req),
+            Preparation::Blocked(b) => {
+                panic!("expected a ready request or a request-wide error, got {b:?}")
+            }
+        }
     }
 
+    // Only a complete, conflict-free walk may expose a partition. A
+    // blocked result carries no request and can never become a grant.
     pub(crate) fn prepare_with(
         scan: Arc<ScanResult>,
         selected: Selection,
         cancel: &CancelToken,
         mut visiting: impl FnMut(NodeId),
-    ) -> Result<Self, Error> {
+        mut inspect: impl FnMut(Node<'_>) -> Result<(), InspectionFailure>,
+    ) -> Result<Preparation, Error> {
         check(cancel)?;
         if &selected.scan != scan.identity()
             || selected.ids.iter().any(|id| id.index() >= scan.len())
@@ -133,66 +213,53 @@ impl Request {
             return Err(Error::Incomplete);
         }
 
-        // Memoize shared prefixes. Selecting a chain must not repeatedly walk
-        // every ancestor or materialize every descendant's full path.
-        let mut covered = HashMap::new();
-        let mut roots = Vec::new();
-        let mut chain = Vec::new();
-        for &id in &selected.ids {
-            check(cancel)?;
-            let mut cur = scan.node(id).parent();
-            let mut nested = false;
-            while let Some(p) = cur {
-                check(cancel)?;
-                if selected.ids.contains(&p) {
-                    nested = true;
-                    break;
-                }
-                if let Some(&seen) = covered.get(&p) {
-                    nested = seen;
-                    break;
-                }
-                chain.push(p);
-                cur = scan.node(p).parent();
-            }
-            for p in chain.drain(..) {
-                covered.insert(p, nested);
-            }
-            if !nested {
-                roots.push(id);
-            }
-        }
-        roots.sort_by_cached_key(|&id| locate::path_of(&scan, id));
+        let (roots, covered) = effective_roots(&scan, &selected, cancel)?;
         let mut dirs = HashSet::new();
         let mut names = HashMap::new();
         let mut order = Vec::new();
         let mut stack = Vec::new();
         let mut effective = Vec::new();
+        let mut groups = Vec::new();
+        let mut remaining = BTreeSet::new();
+        let mut marks = Vec::new();
+        // Include invalid nodes when testing attachment conflicts. A gap in
+        // a skipped tree must never promote a separate observation within it.
+        let mut scope = HashSet::new();
         for id in roots {
-            visiting(id);
+            check(cancel)?;
             let root = scan.node(id);
             let path = root.path();
+            let mut veto = None;
             if !path.is_absolute() || path.file_name().is_none() || protected(&path) {
-                return Err(Error::Protected);
-            }
-            // The scanner has already coalesced duplicate and covered roots.
-            // Never conflate distinct hard links by allocation identity.
-            let parent = parent_id(&scan, root)?;
-            let key = (parent, path.file_name().ok_or(Error::Changed)?.to_owned());
-            if let Some(previous) = names.insert(key, id) {
-                let previous = scan.node(previous);
-                if root.is_dir()
-                    || previous.object_id() != root.object_id()
-                    || previous.kind() != root.kind()
-                {
-                    return Err(Error::Changed);
+                veto = Some(Error::Protected);
+            } else {
+                // Without a namespace key a second spelling of this entry
+                // cannot be recognized. That is ambiguous overlap: no split.
+                let parent = parent_id(&scan, root)?;
+                let key = (parent, path.file_name().ok_or(Error::Changed)?.to_owned());
+                if let Some(&previous) = names.get(&key) {
+                    let other = scan.node(previous);
+                    if root.is_dir()
+                        || other.object_id() != root.object_id()
+                        || other.kind() != root.kind()
+                    {
+                        return Err(Error::Changed);
+                    }
+                    validate(root)?;
+                    if remaining.contains(&previous) {
+                        remaining.insert(id);
+                    }
+                    continue;
                 }
-                validate(root)?;
-                continue;
+                names.insert(key, id);
             }
-            effective.push(id);
-            stack.push((id, false));
-            while let Some((n, visited)) = stack.pop() {
+            // Below a protected root, report the root alone. The walk still
+            // records every node for the overlap and panic checks.
+            let vetoed = veto.is_some();
+            let mut findings = Vec::new();
+            let mut failed_parents = HashSet::new();
+            stack.push((id, false, true));
+            while let Some((n, visited, reachable)) = stack.pop() {
                 check(cancel)?;
                 let node = scan.node(n);
                 if visited {
@@ -200,37 +267,195 @@ impl Request {
                     continue;
                 }
                 visiting(n);
-                validate(node)?;
-                if node.is_dir() {
-                    if !dirs.insert(node.file_id()) {
-                        return Err(Error::Changed);
+                if scan.trees().len() > 1 {
+                    scope.insert(n);
+                }
+                if selected.ids.contains(&n) {
+                    marks.push(n);
+                }
+                if node.is_dir() && node.object_id().is_some() && !dirs.insert(node.file_id()) {
+                    return Err(Error::Overlap);
+                }
+                // Snapshot facts remain available below a failed live
+                // binding, but never open a descendant through that binding.
+                let invalid = veto.take().or_else(|| validate(node).err());
+                // A caught provider panic is stored on an ordinary scan
+                // node. It invalidates this pass, even below another veto.
+                if invalid.is_some() && node.issues().iter().any(|i| i.err.sys == SysOp::Internal) {
+                    return Err(Error::Internal);
+                }
+                let mut descend =
+                    reachable && !node.parent().is_some_and(|p| failed_parents.contains(&p));
+                let failure = if let Some(error) = invalid {
+                    Some(InspectionFailure {
+                        source: CheckSource::Snapshot,
+                        error,
+                    })
+                } else if descend {
+                    inspect(node)
+                        .err()
+                        .map(InspectionFailure::local)
+                        .transpose()?
+                } else {
+                    None
+                };
+                if let Some(InspectionFailure { source, error }) = failure {
+                    descend = false;
+                    // A failed enclosing binding is not evidence against
+                    // any particular child. Stop inspecting that directory.
+                    let (affected, unchecked_contents) = match source {
+                        CheckSource::Enclosing(parent) if n != id => {
+                            // Within the group the parent was already bound.
+                            // A failure elsewhere cannot be isolated here.
+                            let p = parent
+                                .filter(|&p| Some(p) == node.parent())
+                                .ok_or(Error::Internal)?;
+                            failed_parents.insert(p);
+                            (p, true)
+                        }
+                        CheckSource::Enclosing(Some(p)) => {
+                            if !std::iter::successors(node.parent(), |&a| scan.node(a).parent())
+                                .any(|a| a == p)
+                            {
+                                return Err(Error::Internal);
+                            }
+                            (p, node.is_dir())
+                        }
+                        _ => (n, node.is_dir()),
+                    };
+                    if !vetoed || n == id {
+                        findings.push(Finding {
+                            node: affected,
+                            error,
+                            source,
+                            unchecked_contents,
+                        });
                     }
-                    stack.push((n, true));
-                    stack.extend(node.children().rev().map(|child| (child, false)));
+                }
+                if node.is_dir() {
+                    stack.push((n, true, false));
+                    stack.extend(node.children().rev().map(|child| (child, false, descend)));
                 } else {
                     order.push(n);
                 }
             }
-        }
-        // A second materialized tree reached through a gap or an alias
-        // must never enlarge an already reviewed recursive operation.
-        if scan.trees().len() > 1 && !dirs.is_empty() {
-            for attachment in locate::attachments_with(&scan, &|| check(cancel))? {
-                if let locate::Anchor::At(a) | locate::Anchor::Below(a) = attachment.anchor
-                    && dirs.contains(&scan.node(a).file_id())
-                {
-                    visiting(a);
-                    return Err(Error::Changed);
-                }
+            if findings.is_empty() {
+                effective.push(id);
+                remaining.extend(marks.drain(..));
+            } else {
+                marks.clear();
+                findings.sort_by_cached_key(|f| locate::path_of(&scan, f.node));
+                groups.push(BlockedGroup { root: id, findings });
             }
         }
-        Ok(Self {
+        check_isolation(&scan, covered, &dirs, &scope, cancel)?;
+        check(cancel)?;
+        if !groups.is_empty() {
+            return Ok(Preparation::Blocked(Blockers {
+                groups,
+                remaining,
+                remaining_roots: effective.len(),
+            }));
+        }
+        if remaining != selected.ids {
+            return Err(Error::Stale);
+        }
+        Ok(Preparation::Ready(Self {
             scan,
             selected,
             roots: effective,
             order,
-        })
+        }))
     }
+}
+
+// Whether each unmarked ancestor is itself covered by a mark.
+type Coverage = HashMap<NodeId, bool>;
+fn effective_roots(
+    scan: &ScanResult,
+    selected: &Selection,
+    cancel: &CancelToken,
+) -> Result<(Vec<NodeId>, Coverage), Error> {
+    // Memoize shared prefixes. Selecting a chain must not repeatedly walk
+    // every ancestor or materialize every descendant's full path.
+    let mut covered = HashMap::new();
+    let mut roots = Vec::new();
+    let mut chain = Vec::new();
+    for &id in &selected.ids {
+        check(cancel)?;
+        let mut cur = scan.node(id).parent();
+        let mut nested = false;
+        while let Some(p) = cur {
+            check(cancel)?;
+            if selected.ids.contains(&p) {
+                nested = true;
+                break;
+            }
+            if let Some(&seen) = covered.get(&p) {
+                nested = seen;
+                break;
+            }
+            chain.push(p);
+            cur = scan.node(p).parent();
+        }
+        for p in chain.drain(..) {
+            covered.insert(p, nested);
+        }
+        if !nested {
+            roots.push(id);
+        }
+    }
+    roots.sort_by_cached_key(|&id| locate::path_of(scan, id));
+    Ok((roots, covered))
+}
+
+fn check_isolation(
+    scan: &ScanResult,
+    covered: Coverage,
+    dirs: &HashSet<crate::platform::FileId>,
+    scope: &HashSet<NodeId>,
+    cancel: &CancelToken,
+) -> Result<(), Error> {
+    // A second spelling may place a mark below a selected directory
+    // without an arena edge between them. Check each shared prefix once,
+    // including the ancestors recorded above materialized tree roots.
+    let mut outer_trees = HashSet::new();
+    for (p, nested) in covered {
+        check(cancel)?;
+        if !nested && scan.node(p).parent().is_none() {
+            outer_trees.insert(p);
+        }
+        if !nested && dirs.contains(&scan.node(p).file_id()) {
+            return Err(Error::Overlap);
+        }
+    }
+    if scan.trees().len() > 1 {
+        for &tree in scan.trees() {
+            check(cancel)?;
+            if !scope.contains(&tree) && !outer_trees.contains(&tree) {
+                continue;
+            }
+            for parent in scan.root_parents(tree).unwrap_or_default() {
+                if dirs.contains(&crate::platform::FileId {
+                    dev: parent.dev,
+                    ino: parent.ino,
+                }) {
+                    return Err(Error::Overlap);
+                }
+            }
+        }
+        for attachment in locate::attachments_with(scan, &|| check(cancel))? {
+            if attachment
+                .representation
+                .is_some_and(|n| scope.contains(&n))
+                || matches!(attachment.anchor, locate::Anchor::At(a) | locate::Anchor::Below(a)
+                        if scope.contains(&a) || dirs.contains(&scan.node(a).file_id()))
+            {
+                return Err(Error::Overlap);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate(n: Node<'_>) -> Result<(), Error> {
@@ -371,7 +596,7 @@ pub(crate) trait Backend {
         scan: &ScanResult,
         n: Node<'_>,
         cancel: &CancelToken,
-    ) -> Result<(), Error>;
+    ) -> Result<(), InspectionFailure>;
     // Err is only for stops before dispatch. Once issued, preserve the return.
     fn apply(&mut self, step: Step<'_>, cancel: &CancelToken) -> Result<Attempt, Error>;
 }
@@ -389,7 +614,9 @@ pub(crate) fn inspect(
         state.current = Some(id);
         progress(*state);
         check(cancel)?;
-        backend.inspect(&request.scan, request.scan.node(id), cancel)?;
+        backend
+            .inspect(&request.scan, request.scan.node(id), cancel)
+            .map_err(|f| f.error)?;
         state.checked += 1;
     }
     Ok(())

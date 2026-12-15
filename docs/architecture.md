@@ -511,7 +511,13 @@ after confirmation. The source guard confines the executor import to
 One lazy serial worker takes one job at a time on a capacity-one channel.
 It prepares the request, checks protections, summarizes existing labels
 and wraps preview paths off the UI thread. On confirmation it executes
-the same order. Progress has one replaceable slot, sampled every 100 ms
+the reviewed order. An unsuccessful read-only preparation returns
+grouped checks or a request-wide failure. A complete partition can start a
+fresh preparation after an explicit selection change. Each preparation
+has its own binding and completion channel. A temporary reduction keeps
+the original marks for guarded cancellation only. The report retains
+skipped groups as diagnostic node references outside operation accounting.
+Progress has one replaceable slot, sampled every 100 ms
 within a phase. A separate capacity-one channel carries the result.
 The report stores the last navigation position as a logical item and
 byte offset in its escaped display text. A separate viewport position

@@ -1,0 +1,10 @@
+ Sweep report
+ Removal complete
+ removed  /r/build/056.o
+ removed  /r/build/057.o
+ removed  /r/build/058.o
+ removed  /r/build/059.o
+ removed  /r/build
+ Overview available after refresh
+ Refreshing · scanning · 17s     59 / 63
+ ↑↓ scroll · x/Ctrl+C stop · q quit

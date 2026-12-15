@@ -1,6 +1,6 @@
 //! Seek by visual rows without measuring every path. A byte anchor in the
 //! escaped text survives reflow, including a temporary undersized frame.
-use super::{KeyEvent, Sweep};
+use super::{KeyEvent, Page, Sweep};
 use crate::tui::{
     app::{Scroll, scroll_action},
     views,
@@ -86,18 +86,64 @@ impl<F: Fn(usize) -> String> Rows<F> {
 }
 
 impl Sweep {
+    pub(in crate::tui) fn paged(&self) -> bool {
+        matches!(self.page, Page::Report | Page::Blocked)
+            || self.page == Page::Confirm && self.skipped.is_some()
+    }
+    pub(in crate::tui) fn can_reduce(&self) -> bool {
+        self.remaining.is_some()
+    }
+    pub(in crate::tui) fn skipped_count(&self) -> usize {
+        self.skipped.as_ref().map_or(0, |s| s.groups.len())
+    }
+    pub(in crate::tui) fn page_len(&self) -> usize {
+        self.lines.len()
+            + match self.page {
+                Page::Report => self.record.as_ref().map_or(0, |r| r.len()),
+                Page::Blocked | Page::Confirm => {
+                    self.blocked_groups.as_ref().map_or(0, |b| b.index.len())
+                        + self.skipped.as_ref().map_or(0, |s| 1 + s.index.len())
+                }
+                _ => 0,
+            }
+    }
+    fn row_text(&self, mut i: usize) -> Option<String> {
+        if self.page != Page::Confirm {
+            if let Some(line) = self.lines.get(i) {
+                return Some(line.clone());
+            }
+            i -= self.lines.len();
+        }
+        if self.page == Page::Report {
+            return self.record.as_ref()?.entry(i);
+        }
+        if let Some(b) = &self.blocked_groups {
+            if i < b.index.len() {
+                return b.row(i);
+            }
+            i -= b.index.len();
+        }
+        if let Some(s) = &self.skipped {
+            if i == 0 {
+                return Some(format!("Skipped groups · {}", s.groups.len()));
+            }
+            i -= 1;
+            if i < s.index.len() {
+                return s.row(i);
+            }
+            i -= s.index.len();
+        }
+        self.lines.get(i).cloned()
+    }
     fn layout(&self, (width, height): (u16, u16)) -> Rows<impl Fn(usize) -> String + '_> {
         Rows {
-            len: self.lines.len() + self.record.as_ref().map_or(0, |r| r.len()),
+            len: self.page_len(),
             width: views::manual_width(width),
-            height: views::manual_height((width, height)).max(1),
-            text: |i| {
-                self.lines
-                    .get(i)
-                    .cloned()
-                    .or_else(|| self.record.as_ref()?.entry(i - self.lines.len()))
-                    .unwrap_or_default()
-            },
+            // The report keeps its guidance on the last body row.
+            height: views::manual_height((width, height))
+                .saturating_sub(usize::from(self.page == Page::Report))
+                .max(1),
+            text: |i| self.row_text(i).unwrap_or_default(),
         }
     }
 

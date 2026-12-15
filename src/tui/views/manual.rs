@@ -2,7 +2,7 @@
 use super::footer::{self, Hint, hint, scroll};
 use super::{App, Frame, Line, Paragraph, Rect, Span, Theme, details, text};
 use crate::report::format_bytes;
-use crate::tui::sweep::{Page, Preview, Sweep};
+use crate::tui::sweep::{Outcome, Page, Preview, ReportState, Sweep};
 
 pub(in crate::tui) fn manual_width(width: u16) -> usize {
     usize::from(width.saturating_sub(2)).max(1)
@@ -13,10 +13,8 @@ pub(in crate::tui) fn manual_height((w, h): (u16, u16)) -> usize {
 }
 
 pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
-    let w = manual_width(size.0);
-    let wrap = |value: &str| details::wrap(value, w);
     match s.page {
-        Page::Blocked => s.blocked.iter().flat_map(|item| wrap(item)).collect(),
+        Page::Blocked => s.blocked.clone(),
         Page::Report => {
             let Some(r) = &s.record else { return vec![] };
             let mut lines = vec![r.counts.clone()];
@@ -60,9 +58,9 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
 
 fn buttons(t: Theme, delete: bool) -> Line<'static> {
     let (cancel, remove) = if delete {
-        (" Cancel", "[ Delete permanently ]")
+        ("Cancel", "[ Delete ]")
     } else {
-        ("[ Cancel ]", "Delete permanently")
+        ("[ Cancel ]", "Delete")
     };
     Line::from(vec![
         Span::raw(" "),
@@ -79,58 +77,85 @@ fn buttons(t: Theme, delete: bool) -> Line<'static> {
     ])
 }
 
-fn report_status(a: &App, t: Theme, room: usize) -> (Line<'static>, Vec<Hint>) {
-    let s = &a.sweep;
+/// Status, guidance and keys follow the refresh. Only a finished refresh
+/// offers navigation (`1`, Enter and Esc).
+fn report_status(a: &App, t: Theme, room: usize) -> (Line<'static>, &'static str, Vec<Hint>) {
     let mut keys = vec![scroll()];
-    let (status, short, style) = if s.refreshing {
-        if a.phase == super::Phase::Cancelling {
-            keys.push(hint("Ctrl+C quit"));
-        } else {
-            keys.push(hint("x/Ctrl+C stop"));
+    let elapsed = a.elapsed().as_secs_f64();
+    let (status, short, style, guidance) = match a.report_state() {
+        ReportState::Refreshing => {
+            keys.push(hint("x/Ctrl+C stop").compact("x stop"));
+            let phase = match a.phase {
+                super::Phase::Discovering => "discovering",
+                super::Phase::Scanning(crate::scanner::Phase::Resolving) => "resolving",
+                _ => a.phase.label(),
+            };
+            (
+                format!("Refreshing · {phase} · {elapsed:.0}s"),
+                format!("Refresh · {phase}"),
+                t.dim(),
+                "Overview available after refresh",
+            )
         }
-        let phase = a.phase.label();
-        (
-            format!("Refreshing · {phase} · {:.0}s", a.elapsed().as_secs_f64()),
-            format!("Refresh · {phase}"),
-            t.dim(),
-        )
-    } else if a.data.is_none() {
-        let short = if a.scanner_lost {
-            "Unavailable · restart Sweep"
-        } else {
+        ReportState::Stopping => (
+            format!("Stopping refresh · {elapsed:.0}s"),
+            "Stopping refresh".into(),
+            t.warn(),
+            "Browsing unavailable",
+        ),
+        ReportState::Ready => {
+            keys.extend([
+                hint("1 Overview").essential(),
+                hint("Enter/Esc back").compact("Esc back"),
+            ]);
+            if a.data.as_ref().is_some_and(|d| d.complete()) {
+                (
+                    "Measurements refreshed".into(),
+                    "Measurements refreshed".into(),
+                    t.plain(),
+                    "In Explorer, press Space to select",
+                )
+            } else {
+                (
+                    "Refreshed · incomplete measurements".into(),
+                    "Incomplete · lower bounds".into(),
+                    t.warn(),
+                    "≥ marks lower bounds",
+                )
+            }
+        }
+        ReportState::Retry => {
             keys.push(hint("r retry refresh").compact("r retry"));
-            if matches!(&a.phase, super::Phase::Failed(message) if message == "Refresh cancelled") {
-                "Refresh cancelled · unavailable"
+            let reason = match &a.phase {
+                super::Phase::Failed(reason) => reason.clone(),
+                _ => "Refresh failed".into(),
+            };
+            let short = if reason.starts_with("Refresh cancelled") {
+                "Refresh cancelled"
             } else {
-                "Refresh failed · unavailable"
-            }
-        };
-        (
-            s.refresh.clone().unwrap_or_default(),
-            short.to_string(),
+                "Refresh failed"
+            };
+            (reason, short.into(), t.error(), "Browsing unavailable")
+        }
+        ReportState::ScannerStopped => (
+            "Scanner stopped · Restart Sweep".into(),
+            "Restart Sweep".into(),
             t.error(),
-        )
-    } else {
-        keys.push(hint("Enter/Esc return"));
-        let incomplete = a.data.as_ref().is_some_and(|d| !d.complete());
-        (
-            s.refresh.clone().unwrap_or_default(),
-            if incomplete {
-                "Incomplete · lower bounds"
-            } else {
-                "Measurements refreshed"
-            }
-            .to_string(),
-            if incomplete { t.warn() } else { t.plain() },
-        )
+            "Browsing unavailable",
+        ),
     };
-    keys.push(hint("q quit").essential());
+    // While stopping, the next Ctrl+C quits instead of stopping again.
+    keys.push(if a.report_state() == ReportState::Stopping {
+        hint("q/Ctrl+C quit").essential()
+    } else {
+        hint("q quit").essential()
+    });
     let value = if text::width(&status) < room {
         status
     } else {
         short
     };
-    (Line::styled(format!(" {value}"), style), keys)
+    (Line::styled(format!(" {value}"), style), guidance, keys)
 }
 
 pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
@@ -171,17 +196,24 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
         return;
     }
 
-    let report = s.page == Page::Report;
-    let len = s.lines.len()
-        + if report {
-            s.record.as_ref().map_or(0, |r| r.len())
-        } else {
-            0
-        };
-    let top = if report { s.report_top.item } else { s.scroll };
+    let paged = s.paged();
+    let len = s.page_len();
+    let top = if paged { s.report_top.item } else { s.scroll };
     let current = top.saturating_add(1).min(len);
-    let wide = format!("{current} / {len}");
+    // Skipped groups stay visible with the position, even when the
+    // position itself has to move to the heading.
+    let skipped = match s.page {
+        Page::Blocked | Page::Confirm => s.skipped_count(),
+        _ => 0,
+    };
+    let suffix = if skipped > 0 {
+        format!(" · {skipped} skipped")
+    } else {
+        String::new()
+    };
+    let wide = format!("{current} / {len}{suffix}");
     let compact = format!("{current}/{len}");
+    let mut guidance = None;
     let (title, subtitle, status, keys) = match s.page {
         Page::Confirm => {
             let Some(p) = &s.preview else { return };
@@ -227,35 +259,39 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
         }
         Page::Report => {
             let Some(r) = &s.record else { return };
-            let (status, keys) = report_status(a, t, w.saturating_sub(compact.len() + 1));
+            let (status, note, keys) = report_status(a, t, w.saturating_sub(compact.len() + 1));
+            guidance = Some(note);
             let style = match r.outcome {
-                "Completed" => t.bold(),
-                "Cancelled" => t.warn(),
+                Outcome::Completed => t.bold(),
+                Outcome::Cancelled => t.warn(),
                 _ => t.error(),
             };
             (
                 line("Sweep report", t.cursor()),
-                line(r.outcome, style),
+                line(r.outcome.label(), style),
                 status,
                 keys,
             )
         }
-        Page::Blocked => (
-            line("Sweep blocked", t.error()),
-            line(
-                &format!("{} selected · Nothing deleted", a.selection.set.len()),
-                t.bold(),
-            ),
-            line("Marks retained", t.mark()),
-            vec![
-                scroll(),
+        Page::Blocked => {
+            let mut keys = vec![scroll()];
+            if s.can_reduce() {
+                keys.push(hint("s Review remaining").compact("s review").essential());
+            }
+            keys.extend([
                 hint("4 Selection").compact("4 marks"),
                 hint("r rescan").compact("r scan"),
                 hint("Enter/Esc return")
                     .compact("Enter/Esc back")
                     .essential(),
-            ],
-        ),
+            ]);
+            (
+                line("Nothing deleted · Sweep blocked", t.error()),
+                line(&s.blocked_counts, t.bold()),
+                line("Marks retained", t.mark()),
+                keys,
+            )
+        }
         _ => return,
     };
     // Reserve the larger button footprint in both focus states. If even
@@ -265,10 +301,14 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
     } else {
         status.width()
     };
-    let (title, status) = if used + wide.len() < w {
+    let fits = |right: &str| used + text::width(right) < w;
+    let (title, status) = if fits(&wide) {
         (title, footer::right(status, wide, w, t))
-    } else if used + compact.len() < w {
-        (title, footer::right(status, compact, w, t))
+    } else if fits(&format!("{compact}{suffix}")) {
+        (
+            title,
+            footer::right(status, format!("{compact}{suffix}"), w, t),
+        )
     } else {
         let heading = if title.width() + compact.len() < w || s.page != Page::Confirm {
             title
@@ -276,31 +316,37 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
             // The confirm heading is longer than either of the others.
             line("DELETE · NO UNDO", t.error())
         };
+        let count = format!("{skipped} skipped");
+        let status = if skipped > 0 && fits(&count) {
+            footer::right(status, count, w, t)
+        } else {
+            status
+        };
         (footer::right(heading, compact, w, t), status)
     };
     f.render_widget(Paragraph::new(vec![title, subtitle]), layout.content);
-    let rows = if report {
+    let style = if s.page == Page::Blocked {
+        t.warn()
+    } else {
+        t.plain()
+    };
+    let mut rows = if paged {
         s.report_rows((area.width, area.height))
             .into_iter()
-            .map(|part| line(&part, t.plain()))
+            .map(|part| line(&part, style))
             .collect::<Vec<_>>()
     } else {
         s.lines
             .iter()
             .skip(top)
             .take(body.height as usize)
-            .map(|part| {
-                line(
-                    part,
-                    if s.page == Page::Blocked {
-                        t.warn()
-                    } else {
-                        t.plain()
-                    },
-                )
-            })
+            .map(|part| line(part, style))
             .collect()
     };
+    if let Some(note) = guidance {
+        rows.resize(usize::from(body.height).saturating_sub(1), Line::default());
+        rows.push(line(note, t.plain()));
+    }
     f.render_widget(Paragraph::new(rows), body);
     f.render_widget(Paragraph::new(status), layout.status);
     f.render_widget(Paragraph::new(footer::line(t, &keys, w)), layout.keys);

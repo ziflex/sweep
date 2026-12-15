@@ -14,5 +14,5 @@
 
 
 
- [ Cancel ]    Delete permanently                                                              1 / 5
+ [ Cancel ]    Delete                                                                          1 / 5
  ↑↓ scroll · ←→ choose · Enter select · Esc cancel

@@ -64,7 +64,7 @@ fn label<'a>(b: &'a Buffer, y: u16, needle: &str) -> &'a ratatui::buffer::Cell {
     &b[(crate::tui::text::width(before) as u16, y)]
 }
 
-fn inspect(theme: Theme, b: &Buffer) {
+pub(super) fn inspect(theme: Theme, b: &Buffer) {
     for (i, cell) in b.content.iter().enumerate() {
         if theme == Theme::Mono {
             assert_eq!((cell.fg, cell.bg), (Reset, Reset));
@@ -106,6 +106,46 @@ fn capture_cells(name: &str, theme: Theme, b: &Buffer) {
     );
 }
 
+// Independent 10×5 expectations include the negative space between tufts.
+fn check_broom(b: &Buffer, theme: Theme, (x, top): (u16, u16), flex: bool) {
+    let [tufts, tips] = if flex {
+        [" ▄█▀███   ", "   ▀▀▄█   "]
+    } else {
+        ["▄▄▀████   ", "  ▀▀▄█▀   "]
+    };
+    let rows = ["        ▄█", "      ▄█▀ ", "   ▄▄██▄  ", tufts, tips];
+    let blank = &b[(x - 1, top)];
+    assert_eq!(blank.symbol(), " ");
+    for (y, row) in (top..top + 5).zip(rows) {
+        assert_eq!(row.chars().count(), 10);
+        for (i, ch) in (0..10).zip(row.chars()) {
+            let mut expected = blank.clone();
+            if ch != ' ' {
+                let style = if y == top + 2 && i >= 5 {
+                    theme.bar()
+                } else {
+                    theme.mark()
+                };
+                expected.set_char(ch).set_style(style);
+            }
+            assert_eq!(b[(x + i, y)], expected, "{theme:?} column {i}, row {y}");
+        }
+    }
+}
+
+// These frames have only single-column glyphs. Check what a redraw leaves
+// on the backend as well as what the renderer composed.
+fn redraw(t: &mut Harness) -> Buffer {
+    let b = t.render_buffer().clone();
+    assert_eq!(t.terminal.backend().buffer(), &b);
+    b
+}
+
+fn no_broom(t: &mut Harness) {
+    let b = redraw(t);
+    assert!(!screen_text(&b).contains(['▀', '▄', '█']));
+}
+
 fn frames(t: &mut Harness, name: &str) -> [Buffer; 4] {
     let mut reference = None;
     let original = t.app().theme;
@@ -116,11 +156,16 @@ fn frames(t: &mut Harness, name: &str) -> [Buffer; 4] {
         capture_cells(name, theme, &b);
         let text = screen_text(&b);
         if let Some(expected) = &reference {
-            if name == "help" && matches!(theme, Theme::Midnight | Theme::Paper) {
+            if matches!(name, "help" | "scan-rest" | "scan-flex")
+                && matches!(theme, Theme::Midnight | Theme::Paper)
+            {
+                // Help uses the full height, so its first inner row is 1.
+                let (left, top) = if name == "help" { (67, 1) } else { (68, 2) };
+                check_broom(&b, theme, (left, top), name == "scan-flex");
                 let mut plain = b.clone();
-                // Only the ten spare cells on the first five Help rows may change.
-                for y in 1..6 {
-                    for x in 67..77 {
+                // Only the ten spare cells on the first five rows may change.
+                for y in top..top + 5 {
+                    for x in left..left + 10 {
                         plain[(x, y)].set_symbol(" ");
                     }
                 }
@@ -203,9 +248,20 @@ fn explorer_and_confirmation() {
     frames(&mut t, "narrow");
     t.resize(80, 24);
     t.chars("?");
-    frames(&mut t, "help");
+    let help = frames(&mut t, "help");
+    let clock = t.app().clock;
+    t.rt.app.update(Msg::Tick, clock + 2 * crate::tui::TICK);
+    t.rt.app.theme = Theme::Paper;
+    assert_eq!(redraw(&mut t), help[3]);
     t.key(KeyCode::Down);
+    no_broom(&mut t);
     frames(&mut t, "");
+    t.key(KeyCode::Home);
+    assert_eq!(redraw(&mut t), help[3]);
+    t.resize(65, 24);
+    no_broom(&mut t);
+    t.resize(80, 24);
+    assert_eq!(redraw(&mut t), help[3]);
     t.key(KeyCode::Esc);
     assert_eq!(frames(&mut t, "")[2], dark);
     prompt(&mut t);
@@ -213,43 +269,29 @@ fn explorer_and_confirmation() {
     let [terminal, mono, dark, light] = frames(&mut t, "confirm");
     for b in [&terminal, &mono] {
         assert!(label(b, 12, "Cancel").modifier.contains(Modifier::REVERSED));
-        assert!(
-            !label(b, 12, "Delete permanently")
-                .modifier
-                .contains(Modifier::REVERSED)
-        );
+        assert!(!label(b, 12, "Delete").modifier.contains(Modifier::REVERSED));
     }
     for (b, danger) in [(&dark, Rgb(255, 151, 143)), (&light, Rgb(179, 27, 52))] {
-        assert!(screen_text(b).contains("[ Cancel ]    Delete permanently"));
+        assert!(screen_text(b).contains("[ Cancel ]    Delete"));
         assert_eq!(b[(1, 0)].fg, danger);
-        assert_eq!(label(b, 12, "Delete permanently").fg, danger);
+        assert_eq!(label(b, 12, "Delete").fg, danger);
         assert_ne!(label(b, 13, "Enter").fg, danger);
-        assert_ne!(
-            label(b, 12, "Cancel").bg,
-            label(b, 12, "Delete permanently").bg
-        );
+        assert_ne!(label(b, 12, "Cancel").bg, label(b, 12, "Delete").bg);
     }
     t.key(KeyCode::Right);
     let armed = frames(&mut t, "delete");
     for b in &armed[..2] {
         assert!(!label(b, 12, "Cancel").modifier.contains(Modifier::REVERSED));
-        assert!(
-            label(b, 12, "Delete permanently")
-                .modifier
-                .contains(Modifier::REVERSED)
-        );
+        assert!(label(b, 12, "Delete").modifier.contains(Modifier::REVERSED));
     }
     for b in &armed[2..] {
-        assert!(screen_text(b).contains("[ Delete permanently ]"));
-        assert_eq!(label(b, 12, "Delete permanently").fg, Rgb(255, 188, 190));
+        assert!(screen_text(b).contains("[ Delete ]"));
+        assert_eq!(label(b, 12, "Delete").fg, Rgb(255, 188, 190));
         assert_eq!(label(b, 13, "Enter").fg, b[(1, 0)].fg);
-        assert_ne!(
-            label(b, 12, "Cancel").bg,
-            label(b, 12, "Delete permanently").bg
-        );
+        assert_ne!(label(b, 12, "Cancel").bg, label(b, 12, "Delete").bg);
     }
     t.resize(40, 10);
-    assert!(screen_text(&frames(&mut t, "")[2]).contains("[ Cancel ]"));
+    assert!(screen_text(&frames(&mut t, "")[2]).contains("[ Cancel ]    Delete"));
     t.key(KeyCode::Esc);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     t.resize(80, 24);
@@ -275,6 +317,49 @@ fn explorer_and_confirmation() {
     assert!(screen_text(&dark).contains("0 confirmed removed · 1 failed calls"));
     assert_eq!(dark[(1, 1)].fg, Rgb(255, 151, 143));
     assert_eq!(light[(1, 1)].fg, Rgb(179, 27, 52));
+}
+
+#[test]
+fn report_controls_at_every_size() {
+    let Case { mut t, fs, .. } = case(Behavior::Remove, false);
+    let mut gate = fs.gate_resolve("/r");
+    prompt(&mut t);
+    accept(&mut t);
+    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    gate.entered.recv_timeout(WAIT).unwrap();
+    for ready in [false, true] {
+        if ready {
+            gate.release();
+            finished(&mut t);
+        }
+        for (w, h) in [(40, 10), (80, 24), (120, 40)] {
+            t.resize(w, h);
+            let frames = frames(&mut t, "");
+            let text = screen_text(&frames[1]);
+            assert!(text.contains("Removal complete"));
+            // A complete removal is never styled as an error.
+            for (b, theme) in [(&frames[2], Theme::Midnight), (&frames[3], Theme::Paper)] {
+                let cell = &b[(1, 1)];
+                assert!(cell.modifier.contains(Modifier::BOLD), "{theme:?}");
+                assert_ne!(Some(cell.fg), theme.error().fg, "{theme:?}");
+            }
+            // Narrow terminals shorten labels but keep every group.
+            let keys = text.lines().last().unwrap();
+            if ready {
+                assert!(text.contains("Measurements refreshed"));
+                assert!(text.contains("In Explorer, press Space to select"));
+                for key in ["↑↓ scroll", "1 Overview", "Esc back", "q quit"] {
+                    assert!(keys.contains(key), "{key}\n{text}");
+                }
+            } else {
+                assert!(text.contains("Overview available after refresh"));
+                for key in ["↑↓ scroll", "x/Ctrl+C stop", "q quit"] {
+                    assert!(keys.contains(key), "{key}\n{text}");
+                }
+                assert!(!text.contains("1 Overview"));
+            }
+        }
+    }
 }
 
 #[test]
@@ -321,43 +406,75 @@ fn views_and_overlays() {
 
 #[test]
 fn scan_motif_obeys_lifecycle() {
+    use crate::scanner::{Phase as Scan, Progress, Stall};
+    use crate::tui::TICK;
+
     let fs = Arc::new(MemFs::new());
     fs.file("/r/cache/data", 1, 1);
     let mut gate = fs.gate("/r/cache");
     let mut t = Harness::new(Engine::new(fs, 1), config(), env(), 80, 24);
     gate.entered.recv_timeout(WAIT).unwrap();
     let start = t.app().scan_started;
-    for theme in [Theme::Midnight, Theme::Paper] {
-        let a = &mut t.rt.app;
-        a.theme = theme;
-        a.phase = Phase::Scanning(crate::scanner::Phase::Traversing);
-        a.progress = Some(crate::scanner::Progress::default());
-        a.update(Msg::Tick, start);
-        let first = t.render_buffer().clone();
-        inspect(theme, &first);
-        t.rt.app
-            .update(Msg::Tick, start + Duration::from_millis(500));
-        assert_ne!(first[(71, 5)].symbol(), t.render_buffer()[(71, 5)].symbol());
-        t.resize(40, 10);
-        assert!(!t.render().contains('▀'));
+    t.rt.app.phase = Phase::Scanning(Scan::Traversing);
+    t.rt.app.progress = Some(Progress::default());
+    t.rt.app.update(Msg::Tick, start);
+    let rest = frames(&mut t, "scan-rest");
+    t.rt.app.update(Msg::Tick, start + 2 * TICK);
+    let flex = frames(&mut t, "scan-flex");
+    for theme in [Theme::Terminal, Theme::Mono] {
+        t.rt.app.theme = theme;
+        for tick in [0, 2] {
+            t.rt.app.update(Msg::Tick, start + tick * TICK);
+            no_broom(&mut t);
+        }
+    }
+    for (i, theme) in [(2, Theme::Midnight), (3, Theme::Paper)] {
+        t.rt.app.theme = theme;
+        t.rt.app.phase = Phase::Scanning(Scan::Traversing);
+        t.rt.app.progress = Some(Progress::default());
+        for tick in 0..=4 {
+            t.rt.app.update(Msg::Tick, start + tick * TICK);
+            check_broom(&redraw(&mut t), theme, (68, 2), matches!(tick, 2 | 3));
+        }
+        // Same elapsed label at 0 and 500 ms. Only straw tips may move.
+        assert_ne!(flex[i], rest[i]);
+        let mut fixed = flex[i].clone();
+        for y in 5..7 {
+            for x in 68..78 {
+                fixed[(x, y)] = rest[i][(x, y)].clone();
+            }
+        }
+        assert_eq!(fixed, rest[i]);
+
+        t.resize(63, 24);
+        no_broom(&mut t);
         t.resize(80, 24);
-        t.rt.app
-            .progress
-            .as_mut()
-            .unwrap()
-            .stalled
-            .push(crate::scanner::Stall {
-                path: "/r/cache".into(),
-                waiting: Duration::from_secs(10),
-            });
-        assert!(!t.render().contains('▀'));
-        t.rt.app.phase = Phase::Cancelling;
+        t.rt.app.update(Msg::Tick, start + 2 * TICK);
+        assert_eq!(redraw(&mut t), flex[i]);
+        t.rt.app.progress.as_mut().unwrap().stalled.push(Stall {
+            path: "/r/cache".into(),
+            waiting: Duration::from_secs(10),
+        });
+        no_broom(&mut t);
+        // Without counters only the phase and elapsed rows remain, so the
+        // drawing keeps clear space.
         t.rt.app.progress = None;
-        assert!(!t.render().contains('▀'));
-        t.rt.app.phase = Phase::Failed("synthetic failure".into());
+        check_broom(&redraw(&mut t), theme, (68, 2), true);
+        t.rt.app.progress = Some(Progress::default());
+        for phase in [
+            Phase::Discovering,
+            Phase::Scanning(Scan::Finalizing),
+            Phase::Scanning(Scan::Complete),
+            Phase::Cancelling,
+            Phase::Failed("synthetic failure".into()),
+        ] {
+            t.rt.app.phase = Phase::Scanning(Scan::Resolving);
+            check_broom(&redraw(&mut t), theme, (68, 2), true);
+            t.rt.app.phase = phase;
+            no_broom(&mut t);
+        }
         let failed = t.render_buffer();
         inspect(theme, failed);
-        assert!(!screen_text(failed).contains('▀'));
         assert_eq!(failed[(3, 3)].fg, theme.error().fg.unwrap());
     }
     gate.release();

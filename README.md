@@ -110,21 +110,25 @@ Cargo Review selections and live observations cannot start it.
    A symlink mark covers the link itself. Nested marks count once.
 2. Outside Review, press `W` for a read-only preview. Check the effective
    roots, operation count and warnings. Hard protections can block the
-   whole selection. **Cancel** starts focused. Enter or Esc cancels.
+   whole selection. If **Nothing deleted** offers `s` **Review remaining**,
+   press it to skip whole blocked groups, including marks inside them.
+   Review the exclusions and the freshly checked remainder. **Cancel**
+   starts focused. Enter or Esc cancels and restores the original marks.
 3. **Deletion bypasses Trash. There is no backup, rollback or undo.**
    Read the [protections](docs/execution.md#hard-protections) and
    [filesystem risks](docs/execution.md#residual-risks). Concurrent changes
-   can cause unexpected loss. To proceed, use → or Tab to focus **Delete
-   permanently**, wait for that focus to appear, then press Enter.
+   can cause unexpected loss. To proceed, use → or Tab to focus
+   **Delete**, wait for that focus to appear, then press Enter.
    Resizing resets the choice.
 4. Press `x` to request a stop. A running call may still finish. Read the
    report for confirmed removals, failures, uncertain effects and unattempted
    entries. A stop can leave partial changes. An uncertain result can mean an entry was deleted even with zero confirmed removals.
 5. Every dispatched outcome clears both selections and starts a fresh scan
-   if the session stays open. After refresh, Enter or Esc returns to the
-   new measurements. Failed or cancelled refresh leaves measurements
-   unavailable. Retry with `r`. Outside Review, `V` reopens the latest
-   report in this session.
+   if the session stays open. Wait for the report to show **1 Overview**.
+   Press `1` to choose another location, or Enter or Esc to go back.
+   If refresh fails or you stop it, browsing stays unavailable. Press
+   `r` to retry when offered. Restart Sweep if the scanner stopped.
+   Outside Review, `V` reopens the latest report in this session.
 
 See the [manual Sweep walkthrough](docs/tui.md#manual-sweep) for screens,
 cancellation and shutdown behavior.

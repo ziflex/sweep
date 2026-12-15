@@ -162,10 +162,7 @@ fn run_child(test: &str, mode: Mode, marker: &[u8]) -> (Pty, Termios, ExitStatus
     let child = command.spawn().unwrap();
     pty.wait_for(b"first.bin");
     pty.send(b" W");
-    for (key, focus) in [
-        (b"".as_slice(), "[ Cancel ]"),
-        (b"\x1b[C", "[ Delete permanently ]"),
-    ] {
+    for (key, focus) in [(b"".as_slice(), "[ Cancel ]"), (b"\x1b[C", "[ Delete ]")] {
         if !key.is_empty() {
             pty.send(key);
         }

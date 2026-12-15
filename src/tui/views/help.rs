@@ -53,7 +53,19 @@ pub const KEYS: &[(&str, &str)] = &[
         "W",
         "Sweep selected entries · review before permanent deletion (outside Review)",
     ),
+    (
+        "s when blocked",
+        "review remaining · skip blocked folders and all marks inside",
+    ),
     ("V", "last Sweep report (outside Review)"),
+    (
+        "In report",
+        "after refresh, 1 Overview · Enter/Esc back · q quit",
+    ),
+    (
+        "x / r",
+        "in report, stop refresh / retry after cancellation or failure",
+    ),
     (
         "x / Ctrl+C",
         "cancel active Sweep · Ctrl+C while cancelling quits",

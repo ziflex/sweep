@@ -6,5 +6,5 @@
  Selected roots · includes hidden items
  directory + contents  /r/build
  Protection checks passed. Entries
- [ Cancel ]    Delete permanently  1 / 7
+ [ Cancel ]    Delete              1 / 7
  ↑↓ scroll  ←→ choose  Enter  Esc cancel

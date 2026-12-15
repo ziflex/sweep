@@ -1,0 +1,24 @@
+ Nothing deleted · Sweep blocked
+ 17 selected · 1 blocked · 16 remaining
+ Review skips whole blocked folders and all marks inside them.
+ Selected folder · /r/app/git-shadow
+   Blocked entry · /r/app/git-shadow/index · Entry changed. Rescan before
+ retrying.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Marks retained                                                            1 / 3
+ ↑↓ scroll · s Review remaining · 4 Selection · r rescan · Enter/Esc return

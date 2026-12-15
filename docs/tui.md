@@ -111,11 +111,13 @@ manual confirmation the buttons stay on that row. At 40×10 this leaves
 six rows for the preview. With the initial focus, Enter cancels.
 
 ```text
- [ Cancel ]    Delete permanently  1 / 7
+ [ Cancel ]    Delete              1 / 7
  ↑↓ scroll  ←→ choose  Enter  Esc cancel
 ```
 
 Moving focus changes the brackets and keeps the position aligned.
+After Review remaining, the skipped group count follows the position.
+The Sweep report keeps one line of guidance above the status row.
 The preview counts wrapped rows. The report counts logical items, even
 when a path wraps across several pages. Very long positions use compact
 digits or move to the header so the controls remain visible.
@@ -299,8 +301,12 @@ result.
 | `I` | open the details panel if needed and focus it, so the movement keys scroll it (a modal is always focused) |
 | in details: ↑/k ↓/j · PgUp PgDn ^U ^D · Home/g End/G · Esc | scroll a line · a page · to the top / end · return focus to the list (panel) or close (modal) |
 | `W` outside Review | prepare a manual Sweep of ordinary marks |
+| `s` on a blocked Sweep, when offered | skip entire blocked groups and review the remainder |
 | `x` or Ctrl+C during manual Sweep preparation or execution | request cancellation. Press Ctrl+C while cancelling to quit |
 | `V` outside Review | reopen the latest Sweep report in this session |
+| `1` in a refreshed Sweep report | open Overview from any scroll position |
+| Enter or Esc in a refreshed Sweep report | return to the restored location or the view that opened the report |
+| `x` / `r` in the Sweep report | stop the refresh / retry a cancelled or failed refresh when offered |
 | `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
 | `r` / `R` | rescan the same locations / rescan only the highlighted directory (asks first when something is selected) |
 | Ctrl+C | stop an initial scan and browse its partial result; cancel a rescan and keep the original; again, or when idle: quit |
@@ -335,18 +341,31 @@ protection stops preparation with a reason. There is no override. Read the
    or an unavailable warning if analysis was unfinished. Labels are
    advisory. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
 
-   **If Sweep is blocked**, nothing was deleted and your marks remain.
-   One entry can block the whole selection, including a file inside a
-   marked folder. Press `4` to open Selection. When Sweep can identify
-   the affected mark, it highlights that entry or the outermost marked
-   folder containing it. Use `-` to unmark it if you want to review the
-   rest. Nested marks remain selected independently. Or press `r` on the
-   blocked screen to confirm a rescan. Check which marks survived the
-   rescan, then press `W` for a fresh review. Esc or Enter simply returns.
+   **Nothing deleted** means the selection failed a check. Read the
+   reasons under each affected top-level item. The counts distinguish
+   explicit marks from top-level items when a folder covers other marks.
+   If a directory check failed, some children may be unexamined.
+
+   - **`s` Review remaining** skips each whole blocked folder and every
+     mark inside it, including hidden or filtered entries. It opens a fresh
+     read-only check of the other groups. Read **Skipped groups** first,
+     then scroll through the updated totals, included roots and warnings.
+     Skipped items read **Skipped folder** or **Skipped entry** here and
+     in the report. They are no longer selected and are not deleted.
+     If another group fails, review it explicitly with `s` again. Earlier
+     exclusions stay visible. The shortcut is unavailable if nothing
+     remains or Sweep cannot isolate the failure.
+   - **`4` Selection** restores the original marks and highlights the first
+     affected mark when known. Manually removing a folder mark with `-`
+     leaves its separately marked children selected.
+   - **`r` Rescan** restores the marks before asking for confirmation.
+     Check which marks survived and press `W` for a new review. Esc or
+     Enter on the blocked screen returns to the original marks.
 
 3. **Choose.** There is no Trash, backup or undo. Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
-   confirmation. To permanently delete, use → or Tab to focus **Delete
-   permanently**, then press Enter after the new focus appears. ← or Tab
+   confirmation. Cancelling a reduced review before dispatch restores
+   the original marks on the same scan. To permanently delete, use → or
+   Tab to focus **Delete**, then press Enter after the new focus appears. ← or Tab
    pressed before that frame resets focus to **Cancel**. A resize
    resets the choice.
 4. **Follow progress.** The worker validates the full request again and
@@ -362,42 +381,84 @@ protection stops preparation with a reason. There is no override. Read the
    [bounded wait for the report](#terminal-safety-and-signals).
 5. **Read the outcome.** The report lists entries in operation order and
    distinguishes confirmed removals, failed calls, uncertain effects and
-   unattempted entries. A failed call may also have an uncertain effect.
+   unattempted entries. Skipped groups appear separately in the report
+   and its `V` replay. They were outside the operation list. A failed
+   call may also have an uncertain effect.
    Even with zero confirmed removals, a successful call with an unclear
    result may have deleted an entry. A stop after any confirmed removal is
    partial. Use ↑/↓ or `j`/`k` to read each wrapped row of a long path.
    PgUp/PgDn move a screenful. Home/End or `g`/`G` show the first or
-   last page. The footer counts logical items, including the summary and
-   heading. Several rows can belong to one item. Enlarging the terminal
+   last page. The position on the status row counts logical items,
+   including the summary and heading. Several rows can belong to one item. Enlarging the terminal
    may show earlier rows to fill the last page. Returning to the original
    size restores your position, including within a wrapped path. Scrolling
    sets a new position from the visible page. Reopening the report starts
    at the summary. The report never claims a number of bytes freed.
-6. **Return to the scan.** Every dispatched outcome clears ordinary and
-   Review selections and starts a fresh scan of the same scope. The report
-   stays visible. `x` or Ctrl+C stops refresh; Ctrl+C again quits. On failure or cancellation,
-   old measurements remain hidden. Press `r` to retry, or restart if the
-   scanner stopped. Incomplete new measurements show lower bounds.
-   A deleted explicit root is marked missing in Overview. Other requested
-   roots remain available even when the refreshed total is incomplete.
-   After refresh, Enter or Esc returns to a surviving directory or ancestor
-   where possible. `V` outside Review recalls the latest report. `q` on
-   the report exits. The report lives in memory for this session only.
+6. **Wait for new measurements.** Every dispatched outcome clears ordinary
+   and Review selections and starts a fresh scan of the same scope.
+   **Removal complete** describes a successful removal. The footer shows
+   the separate refresh phase and elapsed time. You can scroll while you
+   wait. Press `x` or Ctrl+C to stop the refresh. This cannot undo removal.
+   Ctrl+C again quits. If the refresh stops or fails, browsing stays
+   unavailable. Press `r` to retry the scan, or restart Sweep if the scanner
+   stopped. Press `q` to quit from the report.
+7. **Select more entries.** The report stays open after refresh. Once
+   **1 Overview** appears, press `1` from any position to choose a location.
+   Open it with Enter and use Space to mark entries. Enter or Esc on the
+   report instead returns to the surviving directory, its nearest surviving
+   ancestor or Overview. Earlier key presses do not carry over. Incomplete
+   measurements show lower bounds. Overview marks a deleted explicit root
+   missing and keeps other requested roots available.
+
+Outside Review, press `V` to reopen the latest report in this session.
+Enter or Esc returns to the view you opened it from. `1` opens Overview.
+Both routes keep any new marks.
 
 ### Screenshots
 
-These monochrome captures render the text of the tested 100×18
+These monochrome captures render the text of tested 80×24 and 100×18
 `TestBackend` frames using synthetic paths. See the
 [40×10 confirmation](screens/sweep-narrow.png) for a narrow terminal.
 The native filesystem checks use separate confined fixtures.
+
+![Blocked Sweep with one failed group](screens/sweep-blocked.png)
+
+![Review remaining with the skipped group above the updated totals](screens/sweep-remaining.png)
 
 ![Confirmation with Cancel focused](screens/sweep-confirm.png)
 
 ![Sampled progress while removing a hidden entry](screens/sweep-progress.png)
 
-![Cancellation after a confirmed removal](screens/sweep-partial.png)
+The [partial report](../tests/golden/tui-sweep-partial.txt) and
+[successful report](../tests/golden/tui-sweep-report.txt) show the full
+operation summary. Here is the last page of a longer report at 40×10
+while the refresh runs and after it finishes.
 
-![Completed operation and successful refresh](screens/sweep-report.png)
+```text
+ Sweep report
+ Removal complete
+ removed  /r/build/056.o
+ removed  /r/build/057.o
+ removed  /r/build/058.o
+ removed  /r/build/059.o
+ removed  /r/build
+ Overview available after refresh
+ Refreshing · scanning · 17s     59 / 63
+ ↑↓ scroll · x/Ctrl+C stop · q quit
+```
+
+```text
+ Sweep report
+ Removal complete
+ removed  /r/build/056.o
+ removed  /r/build/057.o
+ removed  /r/build/058.o
+ removed  /r/build/059.o
+ removed  /r/build
+ In Explorer, press Space to select
+ Measurements refreshed          59 / 63
+ ↑↓ scroll  1 Overview  Esc back  q quit
+```
 
 ![Explorer after returning to the surviving directory](screens/sweep-refreshed.png)
 

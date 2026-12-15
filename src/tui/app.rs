@@ -908,11 +908,11 @@ impl App {
                 ..
             } if self.phase.scanning() => {
                 if self.sweep.refreshing {
-                    self.refresh_failed(if interrupted {
-                        "Refresh cancelled"
+                    if interrupted {
+                        self.refresh_failed("Refresh cancelled");
                     } else {
-                        &message
-                    });
+                        self.refresh_failed(&format!("Refresh failed · {message}"));
+                    }
                 } else if self.data.is_some() {
                     self.retain_rescan(
                         (!self.cancelled_rescan && !interrupted).then_some(message.as_str()),
@@ -2355,7 +2355,7 @@ impl App {
 
     /// Recomputes the selection list, synchronous totals and requests the
     /// selection-local accounting.
-    fn selection_changed(&mut self) {
+    pub(super) fn selection_changed(&mut self) {
         self.sweep.revision += 1;
         self.discard_preview();
         let Some(res) = self.result().cloned() else {

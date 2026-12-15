@@ -49,7 +49,7 @@ impl Retained {
 enum Work {
     Prepare(
         Arc<ScanResult>,
-        engine::Selection,
+        Arc<engine::Selection>,
         Option<Arc<Analysis>>,
         u16,
     ),
@@ -58,6 +58,7 @@ enum Work {
         engine::Selection,
         Affirmed,
         Sender<Arc<Record>>,
+        Option<Arc<Diagnostics>>,
     ),
 }
 struct Job {
@@ -69,8 +70,18 @@ struct Job {
 }
 #[derive(Debug)]
 pub(in crate::tui) enum Reply {
-    Ready(engine::Request, Arc<Preview>, u16, Vec<String>),
-    Blocked(String, Option<NodeId>),
+    Ready(
+        Arc<engine::Selection>,
+        engine::Request,
+        Arc<Preview>,
+        u16,
+        Vec<String>,
+    ),
+    Blocked(
+        Arc<engine::Selection>,
+        String,
+        Option<(Diagnostics, BTreeSet<NodeId>, usize)>,
+    ),
     Finished(Arc<Record>),
 }
 #[derive(Debug)]
@@ -106,33 +117,51 @@ fn serve(job: Job, factory: &Factory) {
     };
     let reply = match work {
         Work::Prepare(scan, selection, analysis, width) => {
-            let mut current = None;
             let result = (|| {
-                let req = engine::Request::prepare_with(scan.clone(), selection, &cancel, |id| {
-                    current = Some(id);
-                    send("Preparing selection", Some(id), &String::new);
-                })?;
-                current = None;
-                send("Checking protections", None, &String::new);
                 engine::check(&cancel)?;
                 let mut backend = factory()?;
-                let mut state = engine::Progress::new(&req);
-                engine::inspect(&req, &mut *backend, &cancel, &mut state, &mut |p| {
-                    current = p.current;
-                    send("Checking protections", p.current, &|| {
-                        format!("{} / {} checked", p.checked, p.total)
-                    });
-                })?;
-                current = None;
+                let mut visited = 0usize;
+                let prepared = engine::Request::prepare_with(
+                    scan.clone(),
+                    (*selection).clone(),
+                    &cancel,
+                    |id| {
+                        visited += 1;
+                        send("Checking protections", Some(id), &|| {
+                            format!("{visited} visited")
+                        });
+                    },
+                    |node| backend.inspect(&scan, node, &cancel),
+                )?;
+                let req = match prepared {
+                    engine::Preparation::Ready(req) => req,
+                    engine::Preparation::Blocked(b) => {
+                        let groups = Diagnostics::new(scan.clone(), b.groups);
+                        engine::check(&cancel)?;
+                        return Ok(Reply::Blocked(
+                            selection.clone(),
+                            String::new(),
+                            Some((groups, b.remaining, b.remaining_roots)),
+                        ));
+                    }
+                };
                 send("Preparing confirmation", None, &String::new);
                 let display = preview(&req, analysis.as_deref(), &cancel)?;
                 // Wrapping all selected paths can also be expensive.
                 let lines = super::super::views::preview_lines(&display, width);
-                Ok::<_, engine::Error>(Reply::Ready(req, Arc::new(display), width, lines))
+                engine::check(&cancel)?;
+                Ok::<_, engine::Error>(Reply::Ready(
+                    selection.clone(),
+                    req,
+                    Arc::new(display),
+                    width,
+                    lines,
+                ))
             })();
-            result.unwrap_or_else(|e| Reply::Blocked(blocked_reason(&scan, e, current), current))
+            result
+                .unwrap_or_else(|e| Reply::Blocked(selection, blocked_reason(&scan, e, None), None))
         }
-        Work::Commit(req, selection, decision, retained) => {
+        Work::Commit(req, selection, decision, retained, skipped) => {
             let native = engine::check(&cancel).and_then(|_| factory());
             let report = engine::confirmed(req, decision, &selection, native, &cancel, |p| {
                 let phase = match p.phase {
@@ -147,7 +176,7 @@ fn serve(job: Job, factory: &Factory) {
                     )
                 });
             });
-            let record = Arc::new(Record::new(report));
+            let record = Arc::new(Record::new(report).with_skipped(skipped));
             let _ = retained.try_send(record.clone());
             Reply::Finished(record)
         }
@@ -276,6 +305,8 @@ impl Runtime {
         if let Err(message) = self.try_sweep(action) {
             self.manual.reset();
             self.app.block_sweep(message, None);
+        } else if self.app.sweep.page == Page::Running {
+            self.app.sweep.original = None;
         }
     }
 
@@ -294,13 +325,14 @@ impl Runtime {
                     return Err(reason(engine::Error::Stale));
                 };
                 let r = &d.result;
-                if a.sweep.binding.as_ref() != Some(&(r.identity().clone(), a.sweep.revision))
-                    || a.phase != Phase::Browsing
-                    || a.scanner_lost
-                {
+                if !a.sweep_matches() || a.phase != Phase::Browsing || a.scanner_lost {
                     return Err(reason(engine::Error::Stale));
                 }
-                let selected = engine::Selection::capture(r, a.sweep.revision, &a.selection.set);
+                let selected = a
+                    .sweep
+                    .binding
+                    .clone()
+                    .ok_or_else(|| reason(engine::Error::Stale))?;
                 let cancel = CancelToken::new();
                 if let Action::Commit(decision) = action {
                     let req = m
@@ -317,13 +349,23 @@ impl Runtime {
                     {
                         return Err("Session is closing".into());
                     }
-                    if let Err(e) = m.start(Work::Commit(req, selected, decision, tx), cancel) {
+                    if let Err(e) = m.start(
+                        Work::Commit(
+                            req,
+                            engine::Selection::capture(r, a.sweep.revision, &a.selection.set),
+                            decision,
+                            tx,
+                            a.sweep.skipped.clone(),
+                        ),
+                        cancel,
+                    ) {
                         if let Some(slot) = &m.slot {
                             slot.sweep_presented();
                         }
                         return Err(e);
                     }
                 } else {
+                    m.pending = None;
                     m.start(
                         Work::Prepare(r.clone(), selected, d.analysis.ready().cloned(), a.size.0),
                         cancel,
@@ -342,6 +384,9 @@ impl Runtime {
             self.manual.progress = never();
             return;
         };
+        if !self.app.sweep_matches() {
+            return;
+        }
         let current =
             p.id.zip(self.app.result())
                 .map(|(id, r)| path(r, id))
@@ -355,24 +400,43 @@ impl Runtime {
         &mut self,
         reply: Result<Reply, crossbeam_channel::RecvError>,
     ) {
+        // Ignore an older completion before touching the active job.
+        if let Ok(Reply::Ready(key, ..) | Reply::Blocked(key, ..)) = &reply
+            && (self.app.sweep.page != Page::Preparing
+                || !self
+                    .app
+                    .sweep
+                    .binding
+                    .as_ref()
+                    .is_some_and(|b| Arc::ptr_eq(key, b)))
+        {
+            return;
+        }
         self.manual.reset();
         if self.app.sweep.page == Page::Running {
             self.app.swept(match reply {
                 Ok(Reply::Finished(record)) => record,
-                _ => Arc::new(Record::lost()),
+                _ => Arc::new(Record::lost().with_skipped(self.app.sweep.skipped.clone())),
             });
             self.apply_effects();
         } else if self.app.sweep.page == Page::Preparing {
             if self.app.sweep.cancelling {
                 self.app.discard_preview();
                 self.app.message = Some("Sweep cancelled · no deletion requested".into());
-                self.apply_sweep();
+                self.apply_effects();
+                return;
+            }
+            if !self.app.sweep_matches()
+                || self.app.scanner_lost
+                || self.app.phase != Phase::Browsing
+            {
+                self.app.block_sweep(reason(engine::Error::Stale), None);
                 return;
             }
             let a = &mut self.app;
             let s = &mut a.sweep;
             match reply {
-                Ok(Reply::Ready(req, preview, width, lines))
+                Ok(Reply::Ready(_, req, preview, width, lines))
                     if a.data
                         .as_ref()
                         .is_some_and(|d| req.matches(&d.result, s.revision, &a.selection.set)) =>
@@ -386,7 +450,7 @@ impl Runtime {
                         return;
                     }
                 }
-                Ok(Reply::Blocked(message, current)) => return a.block_sweep(message, current),
+                Ok(Reply::Blocked(_, message, groups)) => return a.block_sweep(message, groups),
                 Ok(_) => return a.block_sweep(reason(engine::Error::Stale), None),
                 Err(_) => return a.block_sweep("Preparation worker failed".into(), None),
             }
