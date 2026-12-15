@@ -1,7 +1,7 @@
  PERMANENT DELETION · NO UNDO
  32 entries · 16 roots · 0 warnings
  Skipped groups · 1
- Selected folder · /r/app/git-shadow
+ Skipped folder · /r/app/git-shadow
    Blocked entry · /r/app/git-shadow/index · Entry changed. Rescan before
  retrying.
  Snapshot · 160 B logical · 65.5 KB allocated per path

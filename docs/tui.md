@@ -321,6 +321,8 @@ protection stops preparation with a reason. There is no override. Read the
      mark inside it, including hidden or filtered entries. It opens a fresh
      read-only check of the other groups. Read **Skipped groups** first,
      then scroll through the updated totals, included roots and warnings.
+     Skipped items read **Skipped folder** or **Skipped entry** here and
+     in the report. They are no longer selected and are not deleted.
      If another group fails, review it explicitly with `s` again. Earlier
      exclusions stay visible. The shortcut is unavailable if nothing
      remains or Sweep cannot isolate the failure.

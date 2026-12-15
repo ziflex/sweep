@@ -107,13 +107,20 @@ fn seventeen_marks_changed_descendant() {
             "{blocked}"
         );
         assert!(blocked.contains("s Review remaining"));
+        assert!(blocked.contains("Selected folder · /r/app/git-shadow"));
         if cancel {
             capture("blocked", &blocked);
         }
         assert_eq!(t.app().selection.set, original);
         assert!(log.attempts.lock().unwrap().is_empty());
         let reduced = prepare(&mut t, "s", Page::Confirm);
-        assert!(reduced.contains("[ Cancel ]    Delete") && reduced.contains("/r/app/git-shadow"));
+        assert!(reduced.contains("[ Cancel ]    Delete"));
+        // The skipped folder is no longer selected on the deletion prompt.
+        assert!(
+            reduced.contains("Skipped folder · /r/app/git-shadow")
+                && !reduced.contains("Selected folder"),
+            "{reduced}"
+        );
         if cancel {
             capture("remaining", &reduced);
         }
@@ -284,8 +291,8 @@ fn successive_exclusions_require_new_input_and_report_separately() {
                 "1 unattempted",
                 "Skipped groups · 2",
                 "unattempted  /r/e",
-                "Blocked entry · /r/a",
-                "Blocked entry · /r/b",
+                "Skipped entry · /r/a",
+                "Skipped entry · /r/b",
             ] {
                 assert!(screen.contains(text), "{text}\n{screen}");
             }

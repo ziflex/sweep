@@ -196,6 +196,8 @@ pub(super) struct Diagnostics {
     scan: Arc<ScanResult>,
     groups: Vec<engine::BlockedGroup>,
     index: Vec<(usize, Option<usize>)>,
+    // Skipped groups left the selection. Never label them as selected.
+    skipped: bool,
 }
 impl Diagnostics {
     fn new(scan: Arc<ScanResult>, groups: Vec<engine::BlockedGroup>) -> Self {
@@ -208,7 +210,12 @@ impl Diagnostics {
             scan,
             groups,
             index,
+            skipped: false,
         }
+    }
+    fn skipped(mut self) -> Self {
+        self.skipped = true;
+        self
     }
     fn row(&self, i: usize) -> Option<String> {
         let &(group, j) = self.index.get(i)?;
@@ -216,10 +223,11 @@ impl Diagnostics {
         let Some(j) = j else {
             return Some(format!(
                 "{} · {}",
-                if self.scan.node(g.root).is_dir() {
-                    "Selected folder"
-                } else {
-                    "Blocked entry"
+                match (self.skipped, self.scan.node(g.root).is_dir()) {
+                    (true, true) => "Skipped folder",
+                    (true, false) => "Skipped entry",
+                    (false, true) => "Selected folder",
+                    (false, false) => "Blocked entry",
                 },
                 path(&self.scan, g.root)
             ));
@@ -606,7 +614,7 @@ impl App {
                 .groups
                 .sort_by_cached_key(|g| locate::path_of(&blocked.scan, g.root));
         }
-        let skipped = Diagnostics::new(blocked.scan, blocked.groups);
+        let skipped = Diagnostics::new(blocked.scan, blocked.groups).skipped();
         self.selection.set = ids;
         self.selection_changed();
         self.sweep.original = Some(original);

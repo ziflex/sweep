@@ -646,7 +646,10 @@ fn interactive_review_remaining() {
             assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
             let screen = t.render();
             assert!(
-                screen.contains("2 entries · 1 root") && screen.contains("Skipped groups"),
+                screen.contains("2 entries · 1 root")
+                    && screen.contains("Skipped groups")
+                    && screen.contains("Skipped folder")
+                    && !screen.contains("Selected folder"),
                 "{screen}"
             );
             assert_eq!(fs::read(&target).unwrap(), b"original");
@@ -658,6 +661,7 @@ fn interactive_review_remaining() {
                 screen.contains("2 confirmed removed")
                     && screen.contains("git-shadow-copy/output")
                     && screen.contains("Skipped groups")
+                    && screen.contains("Skipped folder")
                     && screen.contains("nested/index"),
                 "{screen}"
             );
