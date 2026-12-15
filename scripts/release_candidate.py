@@ -44,12 +44,14 @@ def aliases(path):
 
 
 def local_roots():
+    # Not the working directory: the executable embeds system paths such as
+    # /usr/local and /tmp, so checking from one of them would always fail.
+    # Other build locations are supplied with --prefix.
     home = Path.home()
     cargo = Path(os.environ.get("CARGO_HOME", home / ".cargo"))
     return {
         "home": home,
         "checkout": ROOT,
-        "working-directory": Path(os.environ.get("PWD", os.getcwd())),
         "cargo": cargo,
         "registry": cargo / "registry",
         "toolchain": Path(os.environ.get("RUSTUP_HOME", home / ".rustup")),
@@ -180,7 +182,8 @@ def main():
     mode.add_argument("--output", type=Path, help="keep verified files in a new directory")
     mode.add_argument("--check", type=Path, help="check existing executable bytes only")
     parser.add_argument("--prefix", action="append", type=Path, default=[],
-                        help="additional build root to reject with --check (repeatable)")
+                        help="additional build root to reject with --check, such as a "
+                             "checkout outside your home directory (repeatable)")
     args = parser.parse_args()
     try:
         if args.check is not None:

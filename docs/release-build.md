@@ -56,9 +56,12 @@ build roots when checking on another host.
 python3 -B scripts/release_candidate.py --check DIR/bin/sweep
 ```
 
-The checker includes local checkout, working directory, home, Cargo,
-rustup and target roots, resolved spellings, common Darwin aliases and
-the synthetic lab marker. Repeat `--prefix PATH` for additional locations.
+The checker includes local checkout, home, Cargo, rustup and target
+roots, resolved spellings, common Darwin aliases and the synthetic lab
+marker. The executable contains system paths such as `/usr/local` and
+`/tmp`, so the current directory is not treated as a build root. Repeat
+`--prefix PATH` for additional locations, such as a build outside your
+home directory and this checkout.
 Keep the input paths out of shared logs. A missing, unreadable, empty or
 unexpected input fails. Check mode reads bytes only.
 

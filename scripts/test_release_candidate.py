@@ -56,6 +56,14 @@ class Checker(unittest.TestCase):
         self.binary.write_bytes(b"plain text")
         self.assertIn("arm64 Mach-O", self.check(False))
 
+    def test_system_working_directory_is_not_a_build_root(self):
+        # The executable embeds system paths. Checking from one must pass.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir("/")
+        self.binary.write_bytes(self.header + b"/tmp\x00/usr/local\x00/opt/homebrew\x00")
+        with patch.dict(os.environ, {"PWD": "/"}):
+            self.assertIn("SHA-256", self.check(True))
+
 
 if __name__ == "__main__":
     unittest.main()
