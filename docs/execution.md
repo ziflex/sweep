@@ -57,6 +57,8 @@ cancellation, invalid state, worker loss or ambiguous overlap prevents
 any split. This includes a provider panic recorded in the selected scope
 even below another blocker. It also includes a marked entry whose parent
 identity is unknown, because no second spelling of it could be detected.
+An overlap means two marks reach one location through different paths.
+A rescan sees the same namespace again, so unmark one and review again.
 A blocked result carries no executable request.
 
 Pressing `s` replaces ordinary marks with the remaining explicit marks

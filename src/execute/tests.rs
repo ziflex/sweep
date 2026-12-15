@@ -648,11 +648,11 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     let marks = Selection::capture(&scan, 1, &[folder, NodeId(2), nested].into());
     let result =
         Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {}, |_| Ok(()));
-    assert_eq!(result.unwrap_err(), Error::Changed);
+    assert_eq!(result.unwrap_err(), Error::Overlap);
     // Unmarked, the nested tree is still attached inside the blocked scope.
     let marks = Selection::capture(&scan, 1, &[folder, NodeId(2)].into());
     let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}, |_| Ok(()));
-    assert_eq!(result.unwrap_err(), Error::Changed);
+    assert_eq!(result.unwrap_err(), Error::Overlap);
 
     // An already-visited alias and a marked file under the directory's
     // other spelling are not independent, even in one arena tree.
@@ -696,5 +696,5 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
     let marks = Selection::capture(&scan, 1, &[alias, child].into());
     let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}, |_| Ok(()));
-    assert_eq!(result.unwrap_err(), Error::Changed);
+    assert_eq!(result.unwrap_err(), Error::Overlap);
 }

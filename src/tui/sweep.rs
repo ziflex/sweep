@@ -145,6 +145,7 @@ fn reason(err: engine::Error) -> String {
         Stale => "The scan or selection changed. Review again",
         Incomplete => "Incomplete scan or identity evidence. Rescan before retrying",
         Changed => "The entry, parent or spelling changed. Rescan before retrying",
+        Overlap => "Two marks reach one location by different paths. Unmark one and review again",
         Unexpected => "Directory contents changed. Rescan before retrying",
         Protected => "Protected location, home directory or account restriction",
         Boundary => "Requires writable local APFS without mount boundaries",

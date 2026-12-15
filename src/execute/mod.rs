@@ -20,6 +20,9 @@ pub(crate) enum Error {
     Stale,
     Incomplete,
     Changed,
+    // Two marks reach one location through different spellings. A rescan
+    // observes the same namespace again; only the selection can resolve it.
+    Overlap,
     Unexpected,
     Protected,
     Boundary,
@@ -271,7 +274,7 @@ impl Request {
                     marks.push(n);
                 }
                 if node.is_dir() && node.object_id().is_some() && !dirs.insert(node.file_id()) {
-                    return Err(Error::Changed);
+                    return Err(Error::Overlap);
                 }
                 // Snapshot facts remain available below a failed live
                 // binding, but never open a descendant through that binding.
@@ -423,7 +426,7 @@ fn check_isolation(
             outer_trees.insert(p);
         }
         if !nested && dirs.contains(&scan.node(p).file_id()) {
-            return Err(Error::Changed);
+            return Err(Error::Overlap);
         }
     }
     if scan.trees().len() > 1 {
@@ -437,7 +440,7 @@ fn check_isolation(
                     dev: parent.dev,
                     ino: parent.ino,
                 }) {
-                    return Err(Error::Changed);
+                    return Err(Error::Overlap);
                 }
             }
         }
@@ -448,7 +451,7 @@ fn check_isolation(
                 || matches!(attachment.anchor, locate::Anchor::At(a) | locate::Anchor::Below(a)
                         if scope.contains(&a) || dirs.contains(&scan.node(a).file_id()))
             {
-                return Err(Error::Changed);
+                return Err(Error::Overlap);
             }
         }
     }
