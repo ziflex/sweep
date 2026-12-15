@@ -747,9 +747,11 @@ known. Competing observations have no authoritative consolidated measurement;
 their individual measurements and restrictions remain inspectable.
 
 Rows reserve space for the project path before showing the profile and
-file allocation estimate. Long paths keep their ending, including the
-project name before `target` when space permits. Press Enter for the full
-path and estimate details.
+file allocation estimate. Visible rows share one layout: a field appears
+on every row or none, and a narrow list drops column padding on every row
+together. Long paths keep their ending, including the project name before
+`target` when space permits. Press Enter for the full path and estimate
+details.
 
 Details use the planner's assessment and qualifications: classification and
 provenance, policy evidence and release applicability, scope, effects, impacts,

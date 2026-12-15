@@ -2372,6 +2372,19 @@ fn review_candidate_rows(screen: &str, width: usize) -> Vec<&str> {
         .collect()
 }
 
+// Visible rows share one layout: `needle` appears in every row or none,
+// and starts at the same display column wherever it appears.
+fn assert_aligned(rows: &[&str], needle: &str) {
+    let columns: Vec<Option<usize>> = rows
+        .iter()
+        .map(|row| row.find(needle).map(|i| sweep::tui::text::width(&row[..i])))
+        .collect();
+    assert!(
+        columns.windows(2).all(|pair| pair[0] == pair[1]),
+        "{needle:?} is not aligned: {rows:#?}"
+    );
+}
+
 #[test]
 fn review_candidate_paths_survive_resize_and_details_with_an_unknown_bound() {
     let fs = Arc::new(MemFs::new());
@@ -2406,6 +2419,9 @@ fn review_candidate_paths_survive_resize_and_details_with_an_unknown_bound() {
         );
         assert!(rows[0].ends_with("alpha/target"), "{width}: {rows:?}");
         assert!(rows[1].ends_with("bravo/target"), "{width}: {rows:?}");
+        for needle in ["cargo-build-output", "file allocation estimate", "/r/"] {
+            assert_aligned(&rows, needle);
+        }
         if width >= 94 {
             assert!(
                 rows[0].contains("file allocation estimate bound unknown"),
@@ -2468,6 +2484,7 @@ fn review_candidate_paths_keep_wide_escaped_project_suffixes() {
                 "{row}"
             );
         }
+        assert_aligned(&rows, "…");
     }
 }
 

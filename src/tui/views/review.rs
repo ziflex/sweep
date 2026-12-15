@@ -85,47 +85,113 @@ pub fn estimate(e: Option<Estimate>) -> String {
     }
 }
 
-fn candidate_row(
-    c: &Candidate,
+/// One visible candidate row before the page layout is known.
+struct RowCells {
     selected: bool,
-    measured: &str,
-    path: &str,
-    width: usize,
-) -> String {
-    let mark = if selected { '*' } else { ' ' };
-    let status = c.status().as_str();
-    let mut row = format!("{mark} {status:11} {measured:>12} ");
-    // Drop padding before losing a project name. The final component
-    // alone is usually just "target".
-    let Some(spare) = width.checked_sub(text::width(&row) + text::width(path)) else {
-        let compact = format!("{mark} {status} {measured} ");
-        let room = width.saturating_sub(text::width(&compact));
-        return format!("{compact}{}", text::fit_left(path, room));
-    };
+    status: &'static str,
+    measured: String,
+    profile: &'static str,
+    /// The allocation estimate with the full bound explanation.
+    full: String,
+    /// The same field without the eligible bytes of an unknown bound.
+    short: String,
+    path: String,
+}
 
-    // Add only whole fields. The full bound explanation remains in details.
-    let full = format!("file allocation estimate {} ", estimate(c.estimate));
-    let unknown = "file allocation estimate bound unknown ";
-    let allocation = if text::width(&full) <= spare {
-        full.as_str()
-    } else if c
-        .estimate
-        .is_some_and(|e| e.observed_file_allocation_upper_bound_bytes.is_none())
-        && text::width(unknown) <= spare
-    {
-        unknown
-    } else {
-        ""
-    };
-    let profile = format!(
-        "{:20} ",
-        c.profile().map_or("outside profile", |p| p.as_str())
-    );
-    if text::width(&profile) + text::width(allocation) <= spare {
-        row.push_str(&profile);
+impl RowCells {
+    fn new(c: &Candidate, selected: bool, measured: String, path: String) -> RowCells {
+        let short = match c.estimate {
+            Some(e) if e.observed_file_allocation_upper_bound_bytes.is_none() => {
+                "bound unknown".into()
+            }
+            e => estimate(e),
+        };
+        RowCells {
+            selected,
+            status: c.status().as_str(),
+            measured,
+            profile: c.profile().map_or("outside profile", |p| p.as_str()),
+            full: format!("file allocation estimate {}", estimate(c.estimate)),
+            short: format!("file allocation estimate {short}"),
+            path,
+        }
     }
-    row.push_str(allocation);
-    row.push_str(path);
+}
+
+#[derive(Default)]
+struct Widest {
+    status: usize,
+    measured: usize,
+    profile: usize,
+    full: usize,
+    short: usize,
+    path: usize,
+}
+
+/// Column widths shared by every visible row: a field appears on every row
+/// or none, so the estimates and paths line up.
+struct RowLayout {
+    status: usize,
+    measured: usize,
+    profile: Option<usize>,
+    /// Whether the full estimate is shown, and the column width.
+    allocation: Option<(bool, usize)>,
+}
+
+fn row_layout<'a>(rows: impl IntoIterator<Item = &'a RowCells>, width: usize) -> RowLayout {
+    let w = rows.into_iter().fold(Widest::default(), |w, r| Widest {
+        status: w.status.max(text::width(r.status)),
+        measured: w.measured.max(text::width(&r.measured)),
+        profile: w.profile.max(text::width(r.profile)),
+        full: w.full.max(text::width(&r.full)),
+        short: w.short.max(text::width(&r.short)),
+        path: w.path.max(text::width(&r.path)),
+    });
+    // "{mark} {status} {measured} "
+    let prefix = |status: usize, measured: usize| status + measured + 4;
+    let (status, measured) = (w.status.max(11), w.measured.max(12));
+    // Drop padding on every row before losing a project name. The final
+    // component alone is usually just "target".
+    let (status, measured) = if prefix(status, measured) + w.path <= width {
+        (status, measured)
+    } else {
+        (w.status, w.measured)
+    };
+    let spare = width.saturating_sub(prefix(status, measured) + w.path);
+    // Add only whole fields, each followed by a space. The full bound
+    // explanation remains in details.
+    let allocation = if w.full < spare {
+        Some((true, w.full + 1))
+    } else if w.short < spare {
+        Some((false, w.short + 1))
+    } else {
+        None
+    };
+    let used = allocation.map_or(0, |(_, cells)| cells);
+    let profile = w.profile.max(20) + 1;
+    RowLayout {
+        status,
+        measured,
+        profile: (profile + used <= spare).then_some(profile),
+        allocation,
+    }
+}
+
+fn candidate_row(r: &RowCells, l: &RowLayout, width: usize) -> String {
+    let mut row = format!(
+        "{} {} {} ",
+        if r.selected { '*' } else { ' ' },
+        text::pad(r.status, l.status),
+        text::rpad(&r.measured, l.measured)
+    );
+    if let Some(cells) = l.profile {
+        row.push_str(&text::pad(r.profile, cells));
+    }
+    if let Some((full, cells)) = l.allocation {
+        row.push_str(&text::pad(if full { &r.full } else { &r.short }, cells));
+    }
+    let room = width.saturating_sub(text::width(&row));
+    row.push_str(&text::fit_left(&r.path, room));
     row
 }
 
@@ -705,30 +771,34 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                 text::display(error.as_bytes())
             )));
         } else if let (Some(rows), Some(p)) = (r.presented_rows(), &r.plan) {
-            for (i, id) in rows
+            let visible: Vec<(usize, RowCells)> = rows
                 .rows
                 .iter()
                 .enumerate()
                 .skip(r.cursor.offset)
                 .take(layout.rows.height as usize)
-            {
-                if let Ok(c) = p.0.candidate(id) {
+                .filter_map(|(i, id)| {
+                    let c = p.0.candidate(id).ok()?;
                     let selected = r.selection.as_ref().is_some_and(|s| s.contains(id));
                     let measured = c.single_observation().map_or("? competing".into(), |o| {
                         text::size(r.spec.measure.of(&o.measured), !o.complete)
                     });
                     let path = text::display_path(c.path.as_os_str().as_encoded_bytes(), &app.home);
-                    lines.push(Line::styled(
-                        candidate_row(c, selected, &measured, &path, width),
-                        if i == r.cursor.index {
-                            t.cursor()
-                        } else if selected {
-                            t.mark()
-                        } else {
-                            t.plain()
-                        },
-                    ));
-                }
+                    Some((i, RowCells::new(c, selected, measured, path)))
+                })
+                .collect();
+            let columns = row_layout(visible.iter().map(|(_, cells)| cells), width);
+            for (i, cells) in &visible {
+                lines.push(Line::styled(
+                    candidate_row(cells, &columns, width),
+                    if *i == r.cursor.index {
+                        t.cursor()
+                    } else if cells.selected {
+                        t.mark()
+                    } else {
+                        t.plain()
+                    },
+                ));
             }
             if rows.rows.is_empty() {
                 lines.push(Line::from(
