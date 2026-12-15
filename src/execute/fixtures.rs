@@ -318,7 +318,16 @@ fn permission_and_unsupported_object() {
             let pipe = base.join("pipe");
             crate::platform::darwin::removal::fifo(&pipe);
             let s = scan(&[base], Reader::Bulk, 1);
-            assert_eq!(request(&s, &[&pipe]).unwrap_err(), Error::Unsupported);
+            let entries = s.entry_points();
+            let id = entries.find(pipe.as_os_str().as_bytes()).unwrap();
+            let marks = Selection::capture(&s, 1, &[id].into());
+            let result =
+                Request::prepare_with(s.clone(), marks, &CancelToken::new(), |_| {}, |_| Ok(()));
+            let Ok(Preparation::Blocked(blocked)) = result else {
+                panic!("FIFO approved: {result:?}")
+            };
+            assert_eq!(blocked.groups[0].findings[0].error, Error::Unsupported);
+            assert!(blocked.remaining.is_empty());
             assert!(pipe.try_exists().unwrap());
 
             let a = base.join("a");

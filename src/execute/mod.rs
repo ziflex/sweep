@@ -179,9 +179,12 @@ impl Request {
         selected: Selection,
         cancel: &CancelToken,
     ) -> Result<Self, Error> {
+        // Tests that expect a partition must inspect `Preparation` itself.
         match Self::prepare_with(scan, selected, cancel, |_| {}, |_| Ok(()))? {
             Preparation::Ready(req) => Ok(req),
-            Preparation::Blocked(b) => Err(b.groups[0].findings[0].error),
+            Preparation::Blocked(b) => {
+                panic!("expected a ready request or a request-wide error, got {b:?}")
+            }
         }
     }
 
@@ -226,8 +229,11 @@ impl Request {
             let mut veto = None;
             if !path.is_absolute() || path.file_name().is_none() || protected(&path) {
                 veto = Some(Error::Protected);
-            } else if let (Ok(parent), Some(name)) = (parent_id(&scan, root), path.file_name()) {
-                let key = (parent, name.to_owned());
+            } else {
+                // Without a namespace key a second spelling of this entry
+                // cannot be recognized. That is ambiguous overlap: no split.
+                let parent = parent_id(&scan, root)?;
+                let key = (parent, path.file_name().ok_or(Error::Changed)?.to_owned());
                 if let Some(&previous) = names.get(&key) {
                     let other = scan.node(previous);
                     if root.is_dir()
@@ -243,9 +249,10 @@ impl Request {
                     continue;
                 }
                 names.insert(key, id);
-            } else {
-                veto = Some(Error::Incomplete);
             }
+            // Below a protected root, report the root alone. The walk still
+            // records every node for the overlap and panic checks.
+            let vetoed = veto.is_some();
             let mut findings = Vec::new();
             let mut failed_parents = HashSet::new();
             stack.push((id, false, true));
@@ -313,12 +320,14 @@ impl Request {
                         }
                         _ => (n, node.is_dir()),
                     };
-                    findings.push(Finding {
-                        node: affected,
-                        error,
-                        source,
-                        unchecked_contents,
-                    });
+                    if !vetoed || n == id {
+                        findings.push(Finding {
+                            node: affected,
+                            error,
+                            source,
+                            unchecked_contents,
+                        });
+                    }
                 }
                 if node.is_dir() {
                     stack.push((n, true, false));

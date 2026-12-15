@@ -46,13 +46,18 @@ When a directory check fails above a mark, the diagnostic names the
 directory if the scan has a node for it. Otherwise it identifies the
 enclosing check outside the scan. A failed descriptor path read carries
 its I/O error, distinct from a verified spelling mismatch.
+A protected selected folder is reported once. Its contents get no live
+check and no separate entries. The walk still records them for the
+overlap and provider-panic checks.
 
 A completed pass can return either a request or grouped diagnostics. Only
 the latter can offer **Review remaining**, and only with both blocked and
 independent groups. Account or backend initialization failure, interruption,
 cancellation, invalid state, worker loss or ambiguous overlap prevents
 any split. This includes a provider panic recorded in the selected scope
-even below another blocker. A blocked result carries no executable request.
+even below another blocker. It also includes a marked entry whose parent
+identity is unknown, because no second spelling of it could be detected.
+A blocked result carries no executable request.
 
 Pressing `s` replaces ordinary marks with the remaining explicit marks
 through the normal revision and accounting update. A fresh worker job

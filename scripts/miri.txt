@@ -472,6 +472,8 @@ execute::tests::distinguish_failure_and_uncertain_success
 execute::tests::exact_namespace_and_postorder
 execute::tests::foreign_empty_stale_and_revised_selections
 execute::tests::refuse_unreviewed_descendants_and_mounts
+execute::tests::protected_root_blocks_only_its_group_without_live_checks
+execute::tests::unknown_parent_identity_refuses_the_whole_request
 execute::tests::whole_request_veto_and_cooperative_stop
 
 A manual-confirmation Confirm only after visible deliberate choice and preserve indeterminate effects independently of counts.
