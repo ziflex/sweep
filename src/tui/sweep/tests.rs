@@ -480,11 +480,13 @@ fn second_ctrl_c_during_refresh_quits() {
 #[test]
 fn too_small_terminal_names_the_way_out() {
     let Case { mut t, calls, .. } = case(Behavior::Remove, false);
-    t.resize(39, 9);
+    t.resize(36, 9);
+    assert!(t.render().contains("40×10"));
     assert!(t.render().contains("q quits"));
     t.resize(100, 18);
     prompt(&mut t);
-    t.resize(39, 9);
+    t.resize(36, 9);
+    assert!(t.render().contains("40×10"));
     let screen = t.render();
     assert!(
         screen.contains("Esc returns") && !screen.contains("q quits"),
@@ -586,7 +588,8 @@ fn ctrl_c_escalates_only_on_press_while_cancelling() {
             entered.recv_timeout(WAIT).unwrap();
             let exited = t.rt.manual.exited.clone();
             let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-            t.resize(39, 9);
+            t.resize(36, 9);
+            assert!(t.render().contains("40×10"));
             assert!(t.render().contains("Ctrl+C cancels"));
             t.resize(40, 10);
             let repeat = KeyEvent {
@@ -602,7 +605,8 @@ fn ctrl_c_escalates_only_on_press_while_cancelling() {
             }
             assert!(t.app().sweep.cancelling);
             assert!(t.render().contains("Cancellation requested · Ctrl+C quits"));
-            t.resize(39, 9);
+            t.resize(36, 9);
+            assert!(t.render().contains("40×10"));
             assert!(t.render().contains("Ctrl+C quits"));
             t.chars("xxqn");
             t.key(KeyCode::Esc);
@@ -962,7 +966,8 @@ fn narrow_report_exposes_every_continuation() {
     t.key(KeyCode::Home);
     t.key(KeyCode::PageDown);
     let anchor = t.render();
-    t.resize(39, 9);
+    t.resize(36, 9);
+    assert!(t.render().contains("40×10"));
     assert!(t.render().contains("too small"));
     t.resize(80, 14);
     t.render();

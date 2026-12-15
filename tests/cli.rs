@@ -544,6 +544,40 @@ fn no_default_targets_exist() {
 }
 
 #[test]
+fn worker_help_and_effective_settings() {
+    let mut e = Env::new();
+    for command in ["", "scan", "files", "artifacts", "plan", "explore"] {
+        let mut args = vec!["--help"];
+        if !command.is_empty() {
+            args.insert(0, command);
+        }
+        assert_eq!(e.run(&args), 0);
+        assert!(e.err.is_empty());
+        assert!(
+            e.out.contains("0 = automatic") && e.out.contains("1–8"),
+            "{args:?}"
+        );
+        if command == "files" {
+            assert!(e.out.contains("has no effect"));
+            assert!(!e.out.contains("runs those tools"));
+        }
+    }
+    let auto = sweep::scanner::default_workers();
+    assert!((1..=8).contains(&auto));
+    for cmd in REPORTS {
+        for (value, expected) in [(None, auto), (Some("0"), auto), (Some("11"), 11)] {
+            let mut args = vec![cmd, "~/proj", "--json"];
+            if let Some(n) = value {
+                args.extend(["--workers", n]);
+            }
+            assert_eq!(e.run(&args), 0);
+            assert!(e.err.is_empty());
+            assert_eq!(e.json()["scan"]["workers"], expected);
+        }
+    }
+}
+
+#[test]
 fn usage_errors() {
     let mut e = Env::new();
     for args in [
@@ -872,6 +906,26 @@ fn binary_runs_no_tools_without_probe() {
             .iter()
             .all(|t| t["source"] != "tool")
     );
+    for args in [
+        ["files", "--probe", "--json"],
+        ["scan", "--probe", "--json"],
+    ] {
+        let out = bin()
+            .args(args)
+            .arg(&home)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["kind"],
+            args[0]
+        );
+        assert!(!log.exists(), "{args:?} launched a tool");
+    }
     let plan = run(&["plan", "--json"]);
     assert_eq!(plan.status.code(), Some(0));
     assert!(!log.exists(), "planning executed an external tool");

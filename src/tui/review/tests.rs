@@ -183,7 +183,7 @@ fn competing_views_keep_their_measurements_in_review_and_cannot_be_selected() {
     assert!(first.contains("authority unestablished"));
     assert!(first.contains("No consolidated"));
     assert!(first.contains("Observation 1/2"));
-    assert!(first.contains("Release for this unit alone: unavailable"));
+    assert!(first.contains("Estimated file allocation for this unit alone: unavailable"));
     let measured = app
         .review
         .candidate()

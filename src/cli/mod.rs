@@ -93,6 +93,9 @@ impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
     }
 }
 
+const WORKER_HELP: &str =
+    "Maximum concurrent directory reads (0 = automatic, available CPUs clamped to 1–8)";
+
 const LONG_ABOUT: &str =
     "sweep measures where storage goes on macOS. Reports are read-only. Only an explicitly confirmed interactive Sweep permanently deletes selected entries.
 
@@ -150,6 +153,7 @@ for permanent deletion with explicit confirmation. Requires an interactive termi
     #[command(after_help = "Examples:
   sweep files ~ --min-size 500MB
   sweep files ~/Developer --top 20 --sort logical")]
+    #[command(mut_arg("probe", |arg| arg.help("Accepted for compatibility only. This flag has no effect on files and runs no tools.")))]
     Files {
         /// Only files with at least this allocated size
         #[arg(long, default_value = "100MB")]
@@ -167,7 +171,8 @@ for permanent deletion with explicit confirmation. Requires an interactive termi
 which tool or ecosystem an entry belongs to, what role it plays and how sure that is.
 Labels come from registered locations, documented layouts, project markers
 (Cargo.toml, package.json, ...) and naming conventions, always with the evidence;
-nothing is read from file contents and no tool is executed.
+classification uses scanned metadata. Discovery can read configuration files
+and --probe allows external tool queries.
 
 Sizes are exact for what was scanned. Each entry's own bytes are counted in exactly one group,
 so the groups plus the unclassified storage add up to the scan total.
@@ -292,8 +297,7 @@ struct ScanInput {
     /// Not available: symbolic links are never followed (deferred)
     #[arg(long, hide = true)]
     follow_symlinks: bool,
-    /// Maximum concurrent directory reads (default min(2*CPUs, 16))
-    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    #[arg(long, help = WORKER_HELP, default_value_t = 0, allow_negative_numbers = true)]
     workers: i64,
     /// Disable the progress line on stderr
     #[arg(long)]
@@ -320,8 +324,7 @@ struct ExploreArgs {
     /// Not available: symbolic links are never followed (deferred)
     #[arg(long, hide = true)]
     follow_symlinks: bool,
-    /// Maximum concurrent directory reads (default min(CPUs, 8))
-    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    #[arg(long, help = WORKER_HELP, default_value_t = 0, allow_negative_numbers = true)]
     workers: i64,
     #[command(flatten)]
     probe: ProbeArgs,

@@ -180,7 +180,7 @@ pub fn build_details(app: &App, width: usize) -> Vec<String> {
         ));
     }
     lines.push(format!(
-        "Release for this unit alone: {}",
+        "Estimated file allocation for this unit alone: {}",
         estimate(c.estimate)
     ));
     let count = c.observations().count();
@@ -297,7 +297,7 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
             format_bytes(t.measured.unique)
         ),
         format!(
-            "Potential observed file-allocation release: {}",
+            "Estimated observed file allocation: {}",
             estimate(Some(t.estimate))
         ),
     ];
@@ -466,7 +466,7 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
             q.state.as_str()
         ));
     }
-    lines.push("Selected units (v cycles to the Selected list for inspection/removal):".into());
+    lines.push("Selected units (v cycles to the Selected list to inspect or deselect):".into());
     for id in &a.units {
         if let Ok(c) = handle.0.candidate(id) {
             lines.push(text::display(c.path.as_os_str().as_encoded_bytes()));
@@ -528,7 +528,7 @@ pub fn status(app: &App) -> String {
         })
     };
     format!(
-        "{} selected · {visibility} · release: {estimate}",
+        "{} selected · {visibility} · estimated file allocation: {estimate}",
         r.selected()
     )
 }
@@ -675,7 +675,7 @@ pub fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect)
                     let path = text::display_path(c.path.as_os_str().as_encoded_bytes(), &app.home);
                     let row = if width >= 95 {
                         format!(
-                            "{} {:11} {:>12} {:20} {} {}",
+                            "{} {:11} {:>12} {:20} file allocation estimate {} {}",
                             if selected { "*" } else { " " },
                             c.status().as_str(),
                             measured,

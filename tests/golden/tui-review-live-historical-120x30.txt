@@ -26,5 +26,5 @@ Snapshot estimate · new scan and plan required
   live-identity-revalidated · indeterminate · namespace · read failed (errno 13)
   complete-observation · indeterminate · namespace · read failed (errno 13)
   no-active-writer · indeterminate · process inventory · process coverage incomplete
-1 selected · visibility unavailable · release: up to 3.1 KB
+1 selected · visibility unavailable · estimated file allocation: up to 3.1 KB
  L inspect live selection · x cancel · ↑↓ scroll · Esc back

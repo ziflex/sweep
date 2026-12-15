@@ -7,7 +7,7 @@
 mod artifacts;
 pub mod details;
 mod explorer;
-mod help;
+pub(super) mod help;
 mod lists;
 mod manual;
 pub(super) use manual::{preview_lines, sweep_lines};
@@ -114,24 +114,25 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
     let area = f.area();
     let t = Theme::new(app.color);
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
-        let prefix = if matches!(
-            app.sweep.page,
-            super::sweep::Page::Running | super::sweep::Page::Preparing
-        ) {
-            if app.sweep.cancelling {
-                "Cancellation requested · "
-            } else {
-                "x cancel Sweep · "
+        let context = match app.sweep.page {
+            super::sweep::Page::Running | super::sweep::Page::Preparing if app.sweep.cancelling => {
+                "Cancellation requested"
             }
-        } else if app.view == View::Review {
-            "READ-ONLY REVIEW · "
-        } else {
-            ""
+            super::sweep::Page::Running | super::sweep::Page::Preparing => "x cancel Sweep",
+            super::sweep::Page::Closed if app.view == View::Review => "READ-ONLY REVIEW",
+            _ => "",
         };
         // During Sweep `q` cancels instead of quitting, so the exit hint
         // depends on the page. It has its own line: a narrow first line
         // cannot cut it off.
         let exit = match app.sweep.page {
+            super::sweep::Page::Closed
+                if app.mode != Mode::Normal
+                    || (app.view == View::Review
+                        && (app.review.input.is_some() || app.review.clear_confirm)) =>
+            {
+                "Esc returns"
+            }
             super::sweep::Page::Closed | super::sweep::Page::Report => "q quits",
             super::sweep::Page::Confirm | super::sweep::Page::Blocked => "Esc returns",
             super::sweep::Page::Running | super::sweep::Page::Preparing => {
@@ -142,15 +143,13 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
                 }
             }
         };
-        let msg = format!(
-            "{prefix}Terminal too small ({}×{}); need at least {MIN_WIDTH}×{MIN_HEIGHT}.",
-            area.width, area.height
-        );
+        let msg = format!("Terminal too small · need {MIN_WIDTH}×{MIN_HEIGHT}");
         let w = area.width as usize;
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(text::fit(&msg, w).into_owned()),
                 Line::from(text::fit(exit, w).into_owned()),
+                Line::from(text::fit(context, w).into_owned()),
             ]),
             area,
         );

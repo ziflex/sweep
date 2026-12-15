@@ -701,6 +701,9 @@ impl App {
             Msg::Resize(w, h) => {
                 self.size = (w, h);
                 self.sweep_resize();
+                if let Mode::Help { scroll } = &mut self.mode {
+                    *scroll = (*scroll).min(super::views::help::bounds(self.size).1);
+                }
                 self.clamp_all();
             }
             Msg::Tick => {}
@@ -1153,13 +1156,12 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
                     self.mode = Mode::Normal
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.mode = Mode::Help { scroll: scroll + 1 },
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.mode = Mode::Help {
-                        scroll: scroll.saturating_sub(1),
+                _ => {
+                    let (page, max) = super::views::help::bounds(self.size);
+                    if let Some(scroll) = scroll_key(&k, scroll, page, max) {
+                        self.mode = Mode::Help { scroll };
                     }
                 }
-                _ => {}
             },
             Mode::Details => {
                 if k.code == KeyCode::Char('p') {

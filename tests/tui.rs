@@ -689,6 +689,46 @@ fn hostile_names_render_safely_and_distinctly() {
 }
 
 #[test]
+fn narrow_help_scrolls_through_review_to_the_last_instruction_and_back() {
+    let mut t = ready(&fixture(), &["/r"], 40, 10);
+    t.chars("?");
+    let first = t.render();
+    assert!(first.contains("quit") && first.contains("Esc"), "{first}");
+    let mut screens = String::new();
+    let mut previous = first.clone();
+    for _ in 0..400 {
+        t.key(KeyCode::Down);
+        let frame = t.render();
+        if frame == previous {
+            break;
+        }
+        screens.push_str(&frame);
+        previous = frame;
+    }
+    assert!(previous.contains("Review stays read-only."), "{previous}");
+    for phrase in [
+        "potential Cargo",
+        "V summary",
+        "L inspect",
+        "x cancel",
+        "last Sweep report",
+    ] {
+        assert!(screens.contains(phrase), "{phrase}");
+    }
+    t.key(KeyCode::Up);
+    assert_ne!(previous, t.render(), "no overscroll at the bottom");
+    t.key(KeyCode::End);
+    assert_eq!(previous, t.render());
+    t.resize(120, 30);
+    assert!(t.render().contains("Review stays read-only."));
+    t.resize(40, 10);
+    t.key(KeyCode::Home);
+    assert_eq!(first, t.render());
+    t.key(KeyCode::Esc);
+    assert_eq!(t.app().mode, Mode::Normal);
+}
+
+#[test]
 fn resize_down_to_too_small_and_back() {
     let fs = fixture();
     let mut t = ready(&fs, &["/r"], 120, 40);
@@ -696,6 +736,7 @@ fn resize_down_to_too_small_and_back() {
         (80, 24),
         (40, 12),
         (39, 9),
+        (36, 9),
         (20, 5),
         (1, 1),
         (200, 60),
@@ -703,6 +744,9 @@ fn resize_down_to_too_small_and_back() {
     ] {
         t.resize(w, h);
         let s = t.render();
+        if w == 36 {
+            assert!(s.contains("40×10"), "{s}");
+        }
         if w < 40 || h < 10 {
             assert!(s.contains("too small") || w < 20, "{w}x{h}:\n{s}");
             assert!(s.contains("q quits") || w < 8, "{w}x{h}:\n{s}");
@@ -2112,15 +2156,22 @@ fn live_review_supersession_and_history() {
         }
         Err("fixture inspection failed".into())
     })));
+    t.resize(40, 10);
     open_review(&mut t);
     t.key(KeyCode::Char('A'));
     assert!(t.settle());
     t.key(KeyCode::Char('V'));
+    let screen = t.render();
+    assert!(
+        screen.contains("L inspect") && screen.contains("x cancel"),
+        "{screen}"
+    );
     assert!(entered.try_recv().is_err());
     t.key(KeyCode::Char('L'));
     let first = entered.recv_timeout(WAIT).unwrap();
     assert!(t.pump_until(WAIT, |a| a.review.live_status.as_deref()
         == Some("Inspecting process resources")));
+    t.resize(120, 30);
     golden("review-live-progress-120x30", &t.render());
     for _ in 0..30 {
         t.key(KeyCode::Char('L'));
@@ -2137,8 +2188,10 @@ fn live_review_supersession_and_history() {
     release.send(()).unwrap();
     let last = entered.recv_timeout(WAIT).unwrap();
     assert_ne!(last.binding(), first.binding());
+    t.resize(40, 10);
     t.key(KeyCode::Char('x'));
     assert!(t.app().review.cancelling_live);
+    t.resize(120, 30);
     release.send(()).unwrap();
     assert!(t.pump_until(WAIT, |a| a.review.active_live.is_none()));
     assert!(

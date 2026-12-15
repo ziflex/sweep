@@ -75,10 +75,9 @@ fn run() -> i32 {
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut err = std::io::stderr();
-    let progress = err.is_terminal();
-    let interactive = std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-        && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+    let capable = std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+    let progress = capable && err.is_terminal();
+    let interactive = capable && std::io::stdin().is_terminal() && stdout.is_terminal();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut d = Deps {
         provider: &factory,
