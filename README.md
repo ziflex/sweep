@@ -15,14 +15,16 @@ Use an Apple silicon Mac with Apple's command line developer tools or Xcode
 and [rustup](https://rustup.rs/) on your PATH. From the root of a
 [Sweep checkout](https://github.com/ziflex/sweep), install with the
 [pinned Rust toolchain](rust-toolchain.toml) and locked dependencies.
+In the checkout, rustup and Cargo read the pin from that file.
 
 ```sh
-rustup toolchain install 1.100.1 --profile minimal
-cargo +1.100.1 install --locked --path .
+rustup toolchain install
+cargo install --locked --path .
 sweep version
 ```
 
-Cargo normally installs into `~/.cargo/bin`. See the
+`sweep version` reports the rustc release that built it. It should match
+the pin. Cargo normally installs into `~/.cargo/bin`. See the
 [CLI guide](docs/cli.md#installation) for PATH, local builds and uninstall.
 
 ## First exploration
