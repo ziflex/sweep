@@ -16,7 +16,7 @@ implementation are marked **(Rust)**.
 |---|---|---|
 | `logical_bytes` | `st_size` (`ATTR_FILE_DATALENGTH` with the bulk backend) | Apparent length of files (what `ls -l` shows). |
 | `allocated_bytes` | `st_blocks × 512` (`ATTR_FILE_ALLOCSIZE`) | Storage the filesystem reports as allocated to the files, per path. Matches `du` per-path semantics. |
-| `unique_bytes` | allocated, each file identity once | Like `du -sk` over the whole scan: each `(dev, ino)` of a non-directory entry is counted once. |
+| `unique_bytes` | allocated, each file identity once | Each non-directory allocation identity (device, inode, birth time) counts once across the scan. |
 | reclaimable | — | **Not provided.** Requires knowing clone sharing, snapshots and whether anything else references the data. |
 
 Directory inodes' own blocks are included (as `du` does). Symbolic links count
@@ -292,24 +292,26 @@ Experiments run read-only against scratch files (`cp -c`, `ditto
   **(Rust)**. A boundary directory is listed as `other_filesystem` and not
   entered unless `--cross-devices` is given.
 
-## Privacy restrictions (Full Disk Access / TCC)
+## Access errors and prompts
 
-Observed on macOS 26 as an unprivileged process:
+**Try a narrower scan first.** Choose a directory you can inspect and
+check root statuses, issues and lower bounds. A lookup can succeed even
+when a later directory read fails. On macOS 26 we observed this with
+`~/Library/Messages` and some entries under `~/Library/Caches`.
 
-* `lstat` of a protected directory succeeds, but opening it fails with `EPERM`
-  (`Operation not permitted`), e.g. `~/Library/Messages` and several Apple
-  entries under `~/Library/Caches`. `EPERM` (privacy) is reported separately
-  from `EACCES` (classic permissions).
-* Such a directory is `unreadable`, never "empty": ancestors show `≥` totals and
-  the report states the scan is incomplete.
-* Reading some locations (notably `~/Library/Containers` and `Group Containers`
-  on recent macOS) can **block** while macOS evaluates or prompts for consent.
-  Granting *Full Disk Access* to the terminal application avoids prompts and
-  `EPERM`. `sweep` never requests elevated privileges and never answers
-  prompts. Ctrl+C returns a consistent partial result immediately **(Rust;
-  the prototype waited a 2 s grace period)**; the blocked system call itself
-  finishes in the background (see the cancellation contract in
-  architecture.md).
+* `operation_not_permitted` (EPERM) can reflect privacy controls, a sandbox
+  or other operating system restrictions. The error does not identify
+  which restriction applied.
+* `permission_denied` (EACCES) can reflect file access rules or missing
+  search permission on a parent directory.
+
+macOS may pause access for a consent prompt. Full Disk Access is broad,
+may help with some protected locations and cannot guarantee access or
+suppress every prompt. Sweep never answers prompts, elevates privileges or
+changes permissions. During traversal, Ctrl+C stops dispatching work.
+A blocked system call may continue while the scanner finalizes its partial
+result. See [cancellation](architecture.md#cancellation-contract) and
+[command-specific output](json-output.md#exit-codes).
 
 ## Long paths
 

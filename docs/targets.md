@@ -133,11 +133,11 @@ discovery can display a fallback.
 The Go prototype ran `go`, `npm` and `brew` by default. Those programs are not
 guaranteed to be read-only: `go env` can download a toolchain when
 `GOTOOLCHAIN` asks for a newer one, `npm` can write logs and update-notifier
-state, `brew` can auto-update. Because the task requires that executable probing
-whose read-only behaviour cannot be established is explicit opt-in, **no
-process is started unless `--probe` is given** (`sweep`, `scan`, `targets`).
-`--no-probe` is accepted as a hidden no-op for compatibility with the
-prototype.
+state, `brew` can auto-update. Only `--probe` permits these queries.
+They apply to `targets`, default-target scans, `artifacts` and exploration.
+Explicit `scan` paths and `files` skip discovery. Planning and live
+inspection resolve locations passively. The hidden `--no-probe` overrides
+`--probe`. See the [command reference](cli.md#options).
 
 With `--probe`, a query runs only when environment and configuration do not
 already fix the answer, and:
@@ -182,7 +182,7 @@ Presence is decided by root resolution on the scanner's pool (cancellable,
 never on the CLI thread): every default target is passed to the scanner, and
 the ones that resolve as missing are reported as not present rather than as
 incomplete. If none exists, `sweep scan` reports "nothing to scan". A target
-that exists but cannot be examined (privacy protection) is `inaccessible`,
+that cannot be examined (for example due to access restrictions) is `inaccessible`,
 which is different from absent, and is still scanned so the report says why.
 
 ## Codex and Claude locations — verification
@@ -197,7 +197,7 @@ machine, names and sizes only, no file contents read).
 These directories mix credentials, configuration, memories, conversation
 history, databases and caches. They are registered as measurement targets with
 an explicit caution note and **must not be treated as disposable as a whole**;
-per-item classification is future work.
+the [classification rules](classification.md#rule-inventory) describe supported layouts.
 
 ## Locations that need care
 

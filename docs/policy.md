@@ -51,7 +51,7 @@ Each layer consumes the previous one and never reaches back:
 
 ## Native-only cleanup
 
-Sweep owns every cleanup operation it may perform in the future. It never
+Sweep owns every cleanup operation. It never
 delegates cleanup to an external tool, command or application, directly or
 indirectly: not `claude purge`, `codex plugin uninstall`, `git worktree
 remove` or `prune`, `cargo clean`, `npm cache clean`, nor an application's
@@ -124,8 +124,8 @@ execute an operation is not a property of the data.
 | `coordinated` | Removal also requires coordinating application- or repository-specific state outside the unit (an index, a configuration entry, repository metadata, a live session). Sweep would have to understand and perform that coordination itself; it never delegates it. |
 | `unsupported` | No sufficiently qualified approach exists. |
 
-`native` is never a permission and never an implementation: no cleanup
-operation exists in this version. A regenerable artifact can be
+`native` describes capability. Policy never grants permission and has no
+execution interface. A regenerable artifact can be
 `unsupported` (Codex caches: regeneration is established, the removal scope
 is not), and a `retain` artifact can be `coordinated` (the Codex state
 database). Combination only ever lowers capability.
@@ -218,9 +218,8 @@ or skipped), `classification-confirmed` (the label is inferred) and
 `layout-verified` (the policy's evidence is a convention only).
 
 Preconditions are distinct from evidence (what the classification and the
-policy rest on) and from the disposition. They are requirements for a
-future planner, not facts this layer can check: it never inspects
-processes, Git state or the live filesystem.
+policy rest on) and from the disposition. The [planner](planning.md) carries them into Review.
+The policy layer never inspects processes, Git state or the live filesystem.
 
 ### Evidence
 
@@ -728,11 +727,11 @@ Planning independently estimates possible release from selected names and
 allocation observations. Its review selections belong to one plan instance.
 See [Planning](planning.md).
 
-Any eventual native operation requires reviewed live qualification and a
-separate execution feature. Descriptor-relative identity and contents
-checks, process and writer evidence, and established evidence for any
-release-specific rule are future work. See
-[cleanup qualification research](research/cleanup-qualification.md).
+Review can request [live inspection](qualification.md) of selected Cargo
+units. It checks namespace, registry, process and filesystem observations
+over a limited interval. Writer exclusion remains unresolved. Review has
+no execution interface. [Manual Sweep](execution.md) has an independent
+confirmation and protection contract.
 
 ## Limitations
 
@@ -776,5 +775,5 @@ release-specific rule are future work. See
 The qualifier reuses the built-in assessor on fresh scoped observations.
 Policy continues to describe the consequences and requirements for a unit.
 No inventory outcome weakens application-stop or writer requirements.
-The [qualification contract and Task 7b decision](qualification.md) describe
+The [qualification contract](qualification.md) describes
 the limits of native evidence and the unresolved coordination decision.

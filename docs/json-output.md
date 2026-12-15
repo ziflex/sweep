@@ -1,8 +1,9 @@
 # JSON output
 
-Every command that takes `--json` writes exactly one JSON document to **stdout**.
-Progress, warnings and errors go to **stderr**, so `sweep ... --json | jq` is
-always safe. The document carries a `schema_version`.
+When a report is produced, `--json` writes one document to **stdout**.
+Progress and diagnostics go to **stderr**. Check [exit status](#exit-codes)
+as well as `schema_version`. Some errors and interruptions produce no
+document. See [scripting examples](cli.md#using-reports-in-scripts).
 
 Provenance: the schema is the one defined by the Go prototype
 (`docs/json-output.md`, ziflex/sweep#1 at `2d31372`). The Rust implementation
@@ -64,7 +65,7 @@ newline.
     "lower_bound": true       // true when the scan is incomplete: byte counts are minimums
   },
   "roots": [ Root ],          // in request order
-  "issues": {"total": 1, "by_class": {"operation_not_permitted": 1}, "items": [Issue], "truncated": false},
+  "issues": {"total": 1, "by_class": {"operation_not_permitted": 1}, "items": [Issue]},
   "targets_not_present": ["jvm.maven"]   // default-target mode only
 }
 ```
@@ -74,8 +75,7 @@ newline.
 
 **Root**: `id`, `name`, `category`, `notes` (registry roots only); `requested`;
 `path` (resolved); `status` ∈ `scanned` | `covered` (inside another requested
-root; same nodes, not re-read) | `duplicate` (same directory as an earlier root,
-by identity) | `missing` | `inaccessible` | `not_scanned` *(added: the scan was
+root; same nodes, not re-read) | `duplicate` (same namespace entry as an earlier root) | `missing` | `inaccessible` | `not_scanned` *(added: the scan was
 cancelled before the root was resolved)*; `error` (Issue, for
 missing/inaccessible); `entry` (Entry; absent when missing, inaccessible or not
 scanned).
@@ -89,13 +89,22 @@ below is unreadable or not scanned), `nlink` (non-directories only, if > 1),
 `modified_at`, `accessed_at`, `created_at`, `children` (sorted by the chosen
 key, depth/top/min-size applied), `children_omitted`, `omitted_allocated_bytes`
 (what the view hid). Hidden children never change totals: **depth, top and
-min-size are presentation only**; children that are incomplete are never hidden.
+min-size are presentation only**. Incomplete children survive the size
+filter. Depth and row limits can still omit them. Check the full scope's
+`scan.complete` and issues even when the displayed rows look complete.
+Ordinary scan completeness is relative to the traversal policy. Exclusions
+and skipped filesystem boundaries count as skips, and [planning](#kind-plan-sweep-plan)
+treats skips as incomplete.
 
 **Issue**: `path`, `op` (`readdir`, `lstat`, `resolve`), `class`
 (`permission_denied` | `operation_not_permitted` | `vanished` | `error` |
 `changed` *(added)* | `symlink_not_followed` *(added)*), `message`, `warning`
 (true = does not affect completeness). `issues.items` is capped at 200, errors
-first, then by path; `total` and `by_class` are exact.
+first, then by path. The exact `total` and `by_class` include reportable
+root issues as well as tree issues. Warnings share the `warning` count.
+`truncated` appears when the cap is exceeded. Tree totals such as
+`unreadable` exclude root resolution failures. An inaccessible root alone
+can make the report incomplete with zero unreadable tree entries.
 
 * `changed`: the directory was replaced, gained a symbolic link in its path, or
   was seen a second time (renamed during the scan) between discovery and
@@ -123,7 +132,8 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
 `tests/golden/artifacts.golden.json`.
 
 * `scan`, `presentation`, `totals`, `issues`: as in `scan`.
-* `classification`: `{ruleset_version, rules, group_by, classify_ms}`.
+* `classification`: `{ruleset_version, rules, group_by, ecosystems?, kinds?, unclassified_only?, classify_ms}`.
+  `classify_ms` includes grouping.
   `ruleset_version` changes when a rule's meaning changes; new rules do not
   change it. The current version is **4**. Version 2 introduced typed evidence and version 3
   qualified additional tool layouts. Version 4 requires an environment-resolved Claude
@@ -259,14 +269,26 @@ exclude, e.g. purgeable space).
 | 0 | success (including scans limited by permissions; see `scan.complete`) |
 | 1 | error: explicitly requested path missing, nothing to scan, internal error |
 | 2 | usage error (bad flag, unparsable size, `--follow-symlinks`, ...) |
-| 130 | interrupted: during the scan, a partial report was still printed; during target discovery (before any scan), no document is written and stderr says "interrupted during target discovery" |
+| 130 | Interrupted. During traversal, `scan` and `files` can emit a partial document with `scan.interrupted` set. Discovery can stop before output. Do not expect partial `artifacts` or `plan` documents. |
+
+Default discovery omits absent targets from completeness. If all are
+absent, `scan` exits 1 without a document. Interruption during discovery
+also leaves stdout empty. During root resolution or traversal, `scan`
+and `files` finalize a partial result. A later interrupt cannot change
+a finalized scan. If cancellation reaches classification or planning,
+`artifacts` and `plan` exit 130 without publishing an unfinished report.
+
+A second interruption can cut output short. Validate the entire document
+before using it. Incomplete observation alone can return 0. Check
+`scan.complete` independently of the exit status. Missing explicit roots
+can return 1 with a document. See [planning interruption](planning.md#command-and-report).
 
 The interactive explorer (`sweep explore`, or bare `sweep` on a terminal)
 writes no JSON. It exits 0 when quit, 130 after a signal (SIGINT, SIGTERM,
 SIGHUP) or a second Ctrl+C during a cancellation, 1 when started without a
 terminal (`sweep explore` with redirected stdin or stdout; nothing is written
 to stdout) or when the terminal fails, and 2 on usage errors. Bare `sweep`
-with redirected output, or with `--json`, behaves exactly as `sweep scan`.
+with redirected input or output, with `TERM=dumb`, or with `--json`, uses the corresponding `sweep scan` report.
 
 ## Differences from the Go prototype
 

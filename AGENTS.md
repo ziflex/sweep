@@ -6,7 +6,8 @@ Guidance for people and coding agents working on `sweep`.
 
 A storage analyzer for developer machines (macOS arm64 first), written in
 Rust. Reports, planning, Cargo Review and live inspection stay read-only.
-This draft adds permanent removal only for an explicitly confirmed ordinary
+Only the native Apple silicon explorer on writable local APFS permits
+permanent removal, after explicit confirmation of an ordinary
 explorer selection. See [docs/execution.md](docs/execution.md)
 before changing it.
 Read [docs/architecture.md](docs/architecture.md) before changing the scanner,
@@ -81,7 +82,7 @@ merge or delete it from here.
     thread. A `done`/`Complete` progress snapshot means the immutable result
     already exists.
 14. **Safe configuration reads.** Configuration files go through
-    the shared `targets::file` reader (see docs/targets.md). Require regular
+    the bounded readers in [target discovery](docs/targets.md#configuration-read-contract). Require regular
     files (checked before opening and on the descriptor), non-blocking
     open, size limits with rejection rather than
     truncation, valid UTF-8, never executed.
@@ -202,10 +203,11 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 | Task | Command |
 |---|---|
-| Build | `cargo build --release` |
+| Build | `cargo build --locked --release` |
+| Isolated arm64 candidate | `python3 -B scripts/release_candidate.py` ([scope and checks](docs/release-build.md)) |
 | Format | `cargo fmt` (verify: `cargo fmt --check`) |
-| Lint | `cargo clippy --all-targets --all-features -- -D warnings` |
-| Tests | `cargo test --all-targets` |
+| Lint | `cargo clippy --locked --all-targets --all-features -- -D warnings` |
+| Tests | `cargo test --locked --all-targets` |
 | Darwin long tests | `cargo test --test darwin -- --ignored` (reads `/usr`, `/Library/Apple`; metadata only) |
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |

@@ -8,8 +8,7 @@ never says what may be deleted.
 > JSON or the explorer says that something is safe to delete, disposable,
 > stale, unused or reclaimable. There is no such field, no cleanup suggestion,
 > no age-based judgement and no command that acts on a label. A label tells you
-> what a directory most likely *is*; whether you still need it is your call
-> and, for a later component, a policy question. See
+> what a directory most likely *is*. Only you can decide whether you need it. See
 > [accounting.md](accounting.md) for why even "reclaimable" cannot be derived
 > from sizes.
 >
@@ -512,9 +511,9 @@ It scans once (the same engine and traversal flags as `sweep scan`:
 `--exclude`, `--cross-devices`, `--workers`, `--probe`, `--no-progress`),
 classifies the immutable result and prints the grouped summary followed by the
 artifact roots. Target discovery, existence checks and root resolution run on
-the engine's pool. Ctrl+C during the scan classifies what was read (the
-figures are lower bounds, marked `≥`); Ctrl+C during classification stops with
-the interrupted exit status and prints no partial classification.
+the engine's pool. Interrupted traversal or classification can leave no report.
+See [exit 130](json-output.md#exit-codes). A finished scan with unreadable
+entries can still produce a report with lower bounds marked `≥`.
 
 | Option | Effect |
 |---|---|
@@ -528,7 +527,7 @@ the interrupted exit status and prints no partial classification.
 Sample (the golden fixture, `tests/golden/artifacts.golden.txt`):
 
 ```text
-Scanned 40 entries in 1.5s (INCOMPLETE - some locations could not be read); classified with 169 rules
+Scanned 40 entries in 1.5s (INCOMPLETE - some locations could not be read); classified with 181 rules
 
 Storage by ecosystem (each entry's own bytes are counted in exactly one group)
   ALLOCATED     LOGICAL ARTIFACTS  GROUP
@@ -537,8 +536,6 @@ Storage by ecosystem (each entry's own bytes are counted in exactly one group)
     63.1 KB     59.1 KB         3  Claude
  ≥ 266.4 KB  ≥ 250.2 KB            unclassified (no label describes it)
    ≥ 3.5 MB    ≥ 3.5 MB            TOTAL (equals the scan total)
-
-≥ marks figures that are minimums: some entries could not be read.
 
 Artifacts (7 of 7 shown; subtree sizes, which can include nested artifacts)
   ALLOCATED  CONFIDENCE  ECOSYSTEM/KIND   PATH
@@ -558,6 +555,11 @@ Artifacts (7 of 7 shown; subtree sizes, which can include nested artifacts)
              Claude Code settings - layout evidence, rule claude.settings, source claude-code-docs
 
 Labels describe what a location is, with the evidence shown; they say nothing about whether it may be deleted.
+
+Incomplete scan. Missing measurements are unknown. Figures marked ≥ are lower bounds.
+  Try a narrower scan first. Sweep never requests elevated privileges.
+      1  operation not permitted (EPERM) - possible sandbox, privacy or other system restriction
+  e.g. ~/locked: open: operation not permitted
 ```
 
 Reading it: the groups and the *unclassified* line add up to the scan total
@@ -627,8 +629,9 @@ artifact.
 * The classification code has no mutating call (`clippy.toml` bans them for the
   whole crate) and no `unsafe`; it never opens a file or directory, never
   starts a process and never calls `git` or a build tool.
-* Credentials and secrets are labelled by **name only** (`claude.credentials`,
-  `rust.cargo-credentials`): file contents are never read.
+* Credential labels require the expected name, location and metadata.
+  Classification never reads contents. [Target discovery](targets.md#configuration-read-contract)
+  can separately read supported tool configuration files.
 * No label, kind, ecosystem, report heading or JSON field uses the vocabulary
   of cleanup policy; unit tests check the rule labels and the vocabulary.
 * The explorer renders names and evidence through the same sanitiser as every

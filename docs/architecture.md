@@ -1,11 +1,10 @@
 # Architecture
 
 Analysis, discovery, classification, reports, ordinary marking, planning
-and Cargo Review (including live inspection) are read-only. The 7b.R3
-draft adds one exception to exploration. A user can explicitly confirm
+and Cargo Review (including live inspection) are read-only. In the explorer a user
+can explicitly confirm
 permanent removal of a reviewed ordinary selection through the
-[private manual executor](execution.md). This branch is separate from
-the integrated read-only version.
+[private manual executor](execution.md) on Apple silicon with writable local APFS.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
 the Go prototype (ziflex/sweep#1, commit `2d31372`), whose design this document
@@ -124,7 +123,7 @@ appear in `Progress::phase`:
 | `Resolving` | pool `Root` jobs | `realpath` of the parent, `lstat` of the final component, ancestor identities; for default targets this *is* the existence check | the scan finishes with every unresolved root `not_scanned` |
 | `Traversing` | pool `Dir` jobs + coordinator | reading directories | see the cancellation contract below |
 | `Finalizing` | coordinator thread | `ScanBuilder::finish` (one CPU pass, no I/O; ≈ 34M entries/s, i.e. ≈ 30 ms per million, performance.md) | **not interrupted**: a cancel arriving now changes nothing; `interrupted` reflects traversal only |
-| `Complete` | — | the immutable `ScanResult` exists | the CLI still prints the report and exits with the code `interrupted` implies |
+| `Complete` | — | the immutable `ScanResult` exists | Consumers decide whether to publish a [report](json-output.md#exit-codes). |
 
 * `Engine::run_blocking(cancel, f)` runs `f` on the existing fixed pool and
   waits in `select!` on its result and the cancel token. A task blocked in the
@@ -165,7 +164,7 @@ because workers mutated nodes). Guarantees, precisely:
 * While such calls are pending, a subsequent scan on the same engine has
   `workers − blocked` threads available; stalls are reported through
   `Progress::stalled` (reads pending ≥ 3 s).
-* The CLI exits after the report is printed; a second Ctrl+C exits at once.
+* A second Ctrl+C can terminate report output early.
 
 ### Three identities
 
@@ -270,7 +269,7 @@ address (`Arc::ptr_eq`). Every holder keeps the allocation alive, so its
 address cannot be reused while anything refers to it; no global counter,
 clock or filesystem access is involved (it runs under Miri). `with_timing`
 and cloning preserve it. Everything derived from a result
-(`Classification`, `Summary`, `Analysis`, `policy::Assessor`, and future
+(`Classification`, `Summary`, `Analysis`, `policy::Assessor`, and
 plans) records the identity and is accepted only by `belongs_to(result)`:
 entry counts, root paths and generation numbers are never treated as
 identity (two scans of the same filesystem have equal counts and paths).
@@ -497,7 +496,7 @@ ignored. The engine and its pool live for the whole session, so rescans reuse
 the same bounded workers. Rendering reads precomputed rows only. Details:
 [tui.md](tui.md).
 
-#### Interactive Sweep (draft)
+#### Interactive Sweep
 
 The native terminal session enables manual Sweep for the Darwin provider
 on macOS arm64. A constructed runtime, public harness or other provider
@@ -733,7 +732,7 @@ unless the representation already stands for the boundary.
 
 Failures never abort a scan. Each is an `Issue` on the node (`op`, class,
 `errno`, `warning`). Classes: `permission_denied` (EACCES),
-`operation_not_permitted` (EPERM; on macOS usually privacy protection),
+`operation_not_permitted` (EPERM, which has [several possible causes](accounting.md#access-errors-and-prompts)),
 `vanished` (ENOENT/ENOTDIR at `lstat`), `changed` (identity mismatch or a
 symbolic link appeared: the entry changed while being scanned and was not
 followed), `symlink_not_followed` (a requested root is a symbolic link) and
@@ -834,8 +833,7 @@ configuration or runtime dependencies.
   evaluates each typed requirement after gathering the evidence. Only a
   complete applicable observation can support a positive result. Reports
   retain representative paths, counts and intervals without descriptors.
-  The [qualification contract](qualification.md) records the
-  requirements for a separate, explicitly reviewed execution feature.
+  The [qualification contract](qualification.md) records the scope and limits of read-only inspection.
 * **History.** `ScanResult` and the JSON report are plain data.
 
 ## Go prototype defects and their resolution
