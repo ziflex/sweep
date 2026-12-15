@@ -81,7 +81,7 @@ pub(crate) enum Msg {
     Root {
         idx: usize,
         result: Result<Resolved, FsError>,
-        ancestors: Vec<FileId>,
+        ancestors: Vec<(FileId, i64)>,
     },
     Dir {
         node: NodeId,
@@ -359,7 +359,14 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
                         return None;
                     }
                     if let Ok(m) = p.lstat(a) {
-                        ancestors.push(m.id());
+                        ancestors.push((
+                            m.id(),
+                            if m.kind == crate::platform::Kind::Dir {
+                                m.btime
+                            } else {
+                                0
+                            },
+                        ));
                     }
                     cur = a.parent();
                 }

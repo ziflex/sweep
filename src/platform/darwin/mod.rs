@@ -1,6 +1,6 @@
 //! macOS implementation of [`Provider`].
 //!
-//! Read-only system calls only: `realpath`, `lstat`, `open(O_RDONLY |
+//! The provider only reads metadata through `realpath`, `lstat`, `open(O_RDONLY |
 //! O_DIRECTORY | O_NOFOLLOW_ANY)`, `fstat`, `readdir` + `fstatat` or
 //! `getattrlistbulk`, `statfs`, `getfsstat`.
 //!
@@ -15,13 +15,15 @@
 //! `getattrlistbulk`), so a concurrent rename of an ancestor cannot redirect
 //! the metadata reads.
 //!
-//! All `unsafe` code of the crate lives in this module tree (FFI for
-//! `getattrlistbulk` and `getfsstat`) and in `platform::localtime`.
+//! The private removal adapter is independent of the provider. Its one
+//! mutation requires a consumed executor step. See docs/execution.md.
 
 mod bulk;
 pub mod config;
 pub mod live;
 pub mod processes;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub(crate) mod removal;
 mod volumes;
 
 pub use volumes::{volume_of, volumes};

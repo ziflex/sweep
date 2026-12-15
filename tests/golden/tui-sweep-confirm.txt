@@ -1,0 +1,18 @@
+ PERMANENT DELETION · NO UNDO
+ 3 entries · 1 root · 0 warnings
+ Snapshot · 4.1 KB logical · 12.3 KB allocated per path
+ Space released is unknown.
+ Selected roots · includes hidden items
+ directory + contents  /r/build
+ Protection checks passed. Entries will be checked again.
+
+
+
+
+
+
+
+
+ ↑↓ scroll · 1 / 5
+ [ Cancel ]    Delete permanently
+ ← → choose · Enter · Esc cancel

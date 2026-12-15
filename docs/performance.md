@@ -1046,3 +1046,182 @@ In a separate all-target run with native inventory, six quiet units took
 (1,492 ms inventory), and a cancelled request returned after 26 ms.
 These individual observations had different process populations and
 incomplete coverage. See the [fixture scope](research/multi-root-qualification.md).
+
+## Manual removal
+
+Task 7b.R1, Apple silicon, macOS 26.7.3, local APFS, Rust 1.100.1.
+The [private executor](execution.md) ran inside the same confined child as
+the native regressions. Reproduce with
+`cargo test --locked --release --lib execute::fixtures::measure_native -- --exact --ignored --nocapture`.
+Each trial builds a fresh disposable tree with one-byte files and a
+separate control. The harness checks the control and expected residue
+independently. No developer data is a target.
+
+Three trials per shape, medians in milliseconds. The timer starts after
+the scan and request preparation. Validation includes fixture home
+binding. Effects include per-entry rebinding, native dispatch and
+postchecks. Throughput uses total elapsed time. Phase medians need not
+sum to the elapsed median.
+
+| Shape | Removed | Validation | Effects | Elapsed (range) | Entries/s | Peak RSS, bytes | Sampled FDs, baseline/peak |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Wide, 10,000 files in one directory | 10,002 | 158.62 | 629.55 | 784.20 (760.07–795.59) | 12,754 | 10,452,992 | 4/7 |
+| Nested, 100 directories of 100 files below four levels | 10,105 | 169.67 | 652.34 | 823.34 (798.18–857.69) | 12,273 | 11,239,424 | 4/7 |
+| Deep, 100 levels and 100 files | 202 | 10.05 | 18.54 | 28.48 (28.46–29.16) | 7,092 | 11,567,104 | 4/6 |
+| Cancel halfway through 2,000 files | 1,000 | 31.32 | 63.56 | 94.88 (94.85–95.39) | 10,539 | 11,616,256 | 4/5 |
+
+The process high-water mark from `getrusage` includes fixture setup,
+scan and earlier trials in that child. The 1 ms descriptor sampler includes
+its own enumeration and can miss short peaks. Descriptor counts returned
+to baseline. Each removal repeats no-follow binding and postchecks.
+This stage dominates elapsed time. Deep paths add lookup work, while the
+wide case avoids repeated parent listings.
+
+Cancellation was requested synchronously at the progress callback after
+1,000 removals. Return took 1.46–1.92 µs (median 1.75 µs). All three
+trials retained the other 1,000 files. This measures a cooperative
+checkpoint only. It gives no latency bound for a blocked syscall or UI.
+
+## Interactive Sweep
+
+Task 7b.R2 draft, Apple silicon, macOS 26.7.3, Rust 1.100.1, local APFS.
+Reproduce on a supported host with
+`cargo test --locked --release --lib execute::fixtures::measure_interactive -- --exact --ignored --nocapture`.
+The [confined native fixture](execution.md#reproduction) drives the
+explorer through `Harness` with two scanner workers and bulk metadata.
+Each trial selects one directory, checks the separate sibling and verifies
+the operation outcome. The initial scan and user dwell time are excluded.
+These local observations include concurrent Miri load.
+
+| Shape | Planned | Preview (ms) | Confirmation frame (µs) | Dispatch to report (ms) | Refresh (ms) |
+|---|---:|---:|---:|---:|---:|
+| Wide, 10,000 files | 10,002 | 162.14 | 75.36 | 832.73 | 0.28 |
+| Nested, 100 × 100 files under four levels | 10,105 | 173.57 | 75.38 | 832.42 | 0.30 |
+| Wide, cancel on first observed removal phase | 10,002 | 160.38 | 75.84 | 160.00 | 10.67 |
+
+Each cell is a median over three fresh trees. Preview includes
+normalization and read-only protection checks. Frame time averages
+100 renders to the 120×24 text backend per trial, including copying the
+screen. It excludes terminal I/O. Dispatch timing starts after the Enter
+event and includes fresh validation, removal and receipt by the UI. For
+the two complete shapes it ranged from 827.73–841.52 ms and
+813.19–839.76 ms respectively. Refresh measures receipt of the new scan
+after the report. The completed trees have only the root and sibling
+left. A cancelled operation leaves most of the tree to scan again.
+Background volume and classification completion are outside that time.
+
+The cancellation trial sent `x` when the UI first observed the removing
+phase. From returning from that key handler to receiving the outcome took
+25.75–26.88 µs (median 26.04 µs). The precise stop index depends on
+scheduling. This gives no guarantee for a blocked call. Process descriptors
+counted via `/dev/fd` were 4 before preview and 4 after settling in all
+nine trials. No peak descriptor measurement was made here. The process
+high-water RSS reached 16,220,160 bytes including fixture construction,
+the scan, retained evidence, the harness and preceding trials.
+
+## Integrated manual Sweep
+
+R3 used the [confined production PTY procedure](execution.md#production-release-on-a-pseudoterminal)
+on macOS 26.7.3 arm64, local APFS, Rust 1.100.1. The release executables
+were built from R2 `cc1526ff3381` and R3 `3e21deedecd6`. The tests use
+a 120×24 PTY, bulk metadata and two scan workers. No interpreter or
+sanitizer campaign ran during these measurements. The runs were sequential
+on a shared development machine. [Raw trials](research/manual-sweep-trials.tsv)
+include both revisions. Zero in the cancellation column denotes a trial
+without a stop request.
+
+Each fresh session selected an entire batch directory beside a surviving
+control. Each file contains one synthetic byte. Mixed trees distribute
+files across nine layouts under Rust target, Go build and module caches,
+Node dependencies and output, application caches, photos and hidden notes.
+The wide directory has 10,000 files. The deep shape places 100 files below
+100 levels. Counts include directories. These are namespace workloads.
+They do not model large file contents, running tools or actual space freed.
+
+### Release observations
+
+Three fresh trials per shape, except for 20 cycles in one repeated session.
+Times in milliseconds are medians. Execution includes the second validation,
+the native calls, checks and presentation of the report. Throughput divides
+confirmed operations by that median. The last column gives maximum sampled
+RSS and median RSS on returning to the explorer, in MiB.
+
+| R3 workload | Operations | Preview | Execution (range) | Entries/s | Refresh | End key | Peak / return |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mixed small | 135 | 5.17 | 16.91 (16.56–16.97) | 7,983 | 1.41 | 1.08 | 9.59 / 9.59 |
+| Mixed medium | 10,134 | 186.05 | 957.74 (949.89–1,011.63) | 10,581 | 1.32 | 1.17 | 11.64 / 11.62 |
+| Mixed large | 101,034 | 1,833.45 | 12,204.88 (12,054.30–12,932.84) | 8,278 | 1.23 | 1.31 | 26.78 / 26.59 |
+| Wide | 10,001 | 167.49 | 783.89 (767.22–805.81) | 12,758 | 1.08 | 0.60 | 12.75 / 12.66 |
+| Deep | 201 | 15.86 | 31.91 (31.82–32.03) | 6,300 | 1.06 | 1.06 | 9.69 / 9.67 |
+| Repeated | 501 per cycle | 9.01 | 40.91 (38.78–41.85) | 12,247 | 4.21 | 0.79 | 15.36 / 14.65 |
+
+The supervisor times writes to the PTY through detection on the reconstructed
+screen. Preview runs from `W` to the Cancel prompt, execution from confirmed
+Enter to the report, refresh from that observation to refreshed status and
+End from `G` to the last path. Rendering, scheduling and PTY parsing are
+included. Frames can coalesce. The initial scan, confirmation dwell and
+background classification completion are excluded. The short refresh after
+success only measures the surviving scope. A large surviving tree costs more.
+
+For three separate stops in a 10,001-operation wide tree, the supervisor
+sent `x` on seeing the removal phase. The report arrived 0.650–0.686 ms
+later (median 0.666 ms). The removed prefixes were 4, 3 and 3 files.
+Independent inspection checked every remaining name and the directory.
+Refreshing the residue took 11.64–12.23 ms. A running syscall can still
+delay a stop. Neither this interval nor a PTY screen update bounds it.
+
+### Retention and scale
+
+The supervisor samples only the child via Darwin process records, at
+screen reads and approximately every 5 ms while waiting for output.
+Samples cover selection through return, excluding fixture construction
+and startup. Short peaks can be missed. The process returned to eight
+descriptors in every R3 trial, with a sampled maximum of eleven. It had
+seven threads before the first job, eight on return and at most nine
+sampled. The serial deletion worker persists between jobs.
+
+In one session the 20 batches of 500 files each were present at startup.
+The old report stayed available while the next batch was selected. RSS
+on return was 12.73 MiB after cycle 1, 14.62 after 10 and 15.34 after 20.
+It rose by about 96 KiB over the final eight cycles. RSS includes allocator
+retention and the last report's scan. Separate weak-reference tests checked
+each previous report and scan was released on replacement and the worker
+was reused and stopped. These finite observations do not prove a permanent
+memory ceiling.
+
+The mixed tree grew roughly tenfold between medium and large. Preview
+grew 9.85× and execution 12.74×. The executor still reopens and validates
+paths per effect, with additional ancestry work on first binding of each
+parent. The same throughput drop occurred on R2 (11,222 to 8,000 entries/s).
+End navigation now fills the last page and remained below 1.4 ms in these
+trials. The pure navigation control also counts formatted items in a
+million-item virtual report. No full-report layout is required.
+
+### Follow-up on timing differences
+
+The first R2 to R3 comparison showed a 6% increase in median mixed-medium
+execution (903 to 958 ms) and a 33% increase in deep preview (11.93 to
+15.86 ms). Neither code path changed its filesystem checks. To isolate
+order effects, six more pairs alternated which revision went first, with
+one fresh medium and one deep trial per build and pair. The
+`paired-mixed` and `paired-deep` rows in the TSV give the observations in
+run order. The pair number is the trial ID. To reproduce, use the R3 test
+supervisor in separate build directories with each revision's release
+executable. Limit the measurement loop to those two shapes and one trial
+each, omitting the repeated session. Run R2 first on odd pairs.
+
+| Paired trials, medians in ms | R2 | R3 |
+|---|---:|---:|
+| Medium preview | 176.70 | 176.95 |
+| Medium execution | 870.97 | 870.76 |
+| Deep preview | 15.96 | 15.42 |
+| Deep execution | 31.73 | 31.92 |
+| Medium End key | 0.91 | 0.99 |
+| Deep End key | 0.70 | 1.02 |
+
+The initial preview and execution differences did not repeat. End was
+consistently slower. It now finds and draws the full last viewport, where
+R2 could show a single final operation and omit its continuation. The
+extra median time was about 0.32 ms on the deep fixture. The work stays
+bounded by the viewport and paths touched. The observed cost does not
+justify a report-wide cache or a change to native validation.

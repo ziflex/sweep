@@ -4,7 +4,8 @@
 units that could be considered for review. It does not modify the inspected
 filesystem or start external tools. A potential candidate identifies a
 unit and describes its expected consequences. Review can request live observations through the separate
-[qualification component](qualification.md). Authorization and execution remain future work.
+[qualification component](qualification.md). Review has no execution
+surface. The [private manual executor](execution.md) accepts no plan handles.
 
 ## Profile and scope
 
@@ -94,7 +95,7 @@ unresolved boundary leaves that requirement indeterminate. A snapshot
 cannot establish live identity,
 application stop or absence of writers. Those checks are `not-evaluated`.
 Only the separate live report can mark an applicable condition `satisfied` within its inspection interval.
-A later execution proposal must revalidate identity, contents, and
+A later Cargo execution proposal must revalidate identity, contents, and
 boundaries against the live system, and establish the process and writer
 requirements.
 

@@ -10,21 +10,21 @@ use ratatui::crossterm::event::{self, Event};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long `poll` waits before re-checking the stop flag.
 const POLL: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 pub struct InputThread {
-    pub events: Receiver<Event>,
+    pub events: Receiver<(Instant, Event)>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl InputThread {
     pub fn spawn() -> std::io::Result<InputThread> {
-        let (tx, events) = bounded::<Event>(64);
+        let (tx, events) = bounded::<(Instant, Event)>(64);
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let join = std::thread::Builder::new()
@@ -34,7 +34,7 @@ impl InputThread {
                     match event::poll(POLL) {
                         Ok(true) => match event::read() {
                             Ok(ev) => {
-                                if tx.send(ev).is_err() {
+                                if tx.send((Instant::now(), ev)).is_err() {
                                     return;
                                 }
                             }

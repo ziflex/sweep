@@ -3,10 +3,10 @@
 │ ↑/k ↓/j            move              │
 │ PgUp PgDn ^U ^D    page              │
 │ Home/g End/G       first / last      │
+│ q                  quit (closes a    │
+│dialog first)                         │
+│ Esc                close a dialog or │
+│leave an input                        │
 │ Enter → l          open directory ·  │
-│go to an entry's location · details of│
-│a file                                │
-│ ← h Backspace      parent directory  │
-│(from a top-level location: overview) │
 └──────────────────────────────────────┘
  ↑↓ scroll · Esc close

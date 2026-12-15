@@ -1,13 +1,18 @@
-//! `sweep` — a read-only storage analyzer for developer machines.
+//! `sweep` — storage analysis and interactive manual cleanup for developer machines.
 //!
 //! The crate is a library with a thin binary (`src/main.rs`). Data flows one
 //! way: [`platform`] reads metadata → [`scanner`] builds a
 //! [`storage::ScanResult`] → [`report`] turns it into text or JSON → [`cli`]
-//! wires commands. [`targets`] names well-known locations. Nothing here
-//! modifies the filesystem; see docs/architecture.md.
+//! wires commands. [`targets`] names well-known locations. Only an explicitly confirmed
+//! interactive Sweep can invoke the private executor. See docs/execution.md.
 
 pub mod classify;
 pub mod cli;
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+mod execute;
 pub mod plan;
 pub mod platform;
 pub mod policy;

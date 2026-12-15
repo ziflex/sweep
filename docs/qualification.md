@@ -208,7 +208,11 @@ The explorer allocates one qualification worker on first request, separate from 
 
 The request holds a weak plan reference. Native calls operate on copied scoped identities and release directory descriptors before returning to orchestration. The traversal needs the currently opened directory and at most one next directory or enumerator descriptor. The scoped arena and allocation index are temporary. Reports retain no filesystem or process descriptors. See [measurements](performance.md#live-qualification) and [Darwin experiments](research/cleanup-qualification.md#task-7a-native-experiments).
 
-## Task 7b decision record — execution remains open
+## Task 7b decision record — Cargo execution remains open
+
+This historical proposal concerns intelligent Cargo cleanup. The separate
+[manual engine](execution.md) cannot consume a qualification report or
+initiate an operation from Review.
 
 The [complete native workflow](research/cleanup-qualification.md#task-7a1-complete-native-workflow)
 matched all six stable units but left application stop and writer absence

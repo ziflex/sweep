@@ -1,0 +1,18 @@
+  Sweep · permanent deletion
+ Deleting permanently
+ 3 / 3 validated · 0 / 3 removed
+ /r/build/.hidden
+
+
+
+
+
+
+
+
+
+
+
+
+ A running call can still finish.
+ x / Esc / q / n / Ctrl+C · cancel

@@ -1,0 +1,296 @@
+use super::*;
+use crate::platform::Meta;
+use crate::storage::{ChildSpec, ScanBuilder, ScanInfo};
+
+fn tree(kind: Kind, state: State, mount: bool) -> Arc<ScanResult> {
+    let mut b = ScanBuilder::new();
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        kind: Kind::Dir,
+        ..Meta::default()
+    };
+    let file = Meta {
+        ino: 3,
+        kind: Kind::File,
+        nlink: 2,
+        ..dir
+    };
+    let extra = Meta {
+        ino: 4,
+        kind,
+        mount_point: mount,
+        ..dir
+    };
+    let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+    let sub = b
+        .add_children(
+            root,
+            [
+                ChildSpec {
+                    name: b"dir",
+                    kind: Kind::Dir,
+                    meta: Some(&Meta { ino: 2, ..dir }),
+                    state: State::Scanned,
+                },
+                ChildSpec {
+                    name: b"z",
+                    kind: Kind::File,
+                    meta: Some(&file),
+                    state: State::Scanned,
+                },
+            ],
+        )
+        .unwrap();
+    b.add_children(
+        sub,
+        [
+            ChildSpec {
+                name: b"a",
+                kind: Kind::File,
+                meta: Some(&file),
+                state: State::Scanned,
+            },
+            ChildSpec {
+                name: b"b",
+                kind,
+                meta: Some(&extra),
+                state,
+            },
+        ],
+    )
+    .unwrap();
+    Arc::new(b.finish(vec![], ScanInfo::default()))
+}
+
+fn selection(scan: &ScanResult) -> Selection {
+    Selection::capture(scan, 1, &[NodeId(1), NodeId(2), NodeId(3)].into())
+}
+fn ready() -> Request {
+    let s = tree(Kind::Symlink, State::Scanned, false);
+    Request::prepare(s.clone(), selection(&s), &CancelToken::new()).unwrap()
+}
+
+#[test]
+fn exact_namespace_and_postorder() {
+    let req = ready();
+    assert_eq!(req.roots, [NodeId(1), NodeId(2)]);
+    assert_eq!(req.selected.ids.len(), 3);
+    assert_eq!(req.order, [NodeId(3), NodeId(4), NodeId(1), NodeId(2)]);
+    assert_eq!(
+        req.scan.node(NodeId(2)).alloc_id(),
+        req.scan.node(NodeId(3)).alloc_id()
+    );
+    assert_eq!(req.scan.node(NodeId(4)).kind(), Kind::Symlink);
+}
+
+#[test]
+fn refuse_unreviewed_descendants_and_mounts() {
+    for (kind, state, mount, reason) in [
+        (Kind::Other, State::Scanned, false, Error::Unsupported),
+        (Kind::Dir, State::Excluded, false, Error::Incomplete),
+        (Kind::Dir, State::AlreadyVisited, false, Error::Incomplete),
+        (Kind::Dir, State::NotScanned, false, Error::Incomplete),
+        (Kind::Dir, State::Unreadable, false, Error::Incomplete),
+        (Kind::Dir, State::OtherFs, false, Error::Boundary),
+        (Kind::Dir, State::Scanned, true, Error::Boundary),
+    ] {
+        let s = tree(kind, state, mount);
+        assert_eq!(
+            Request::prepare(s.clone(), selection(&s), &CancelToken::new()).unwrap_err(),
+            reason
+        );
+    }
+}
+
+#[test]
+fn component_and_protection_boundaries() {
+    for p in [
+        "/",
+        "/System/Volumes/Data",
+        "/bin/sh",
+        "/usr/bin",
+        "/Users",
+        "/Volumes",
+        "/Library",
+        "/usr/local",
+        "/private/etc/x",
+        "/private/var/db",
+        "/Applications",
+        "/tmp",
+    ] {
+        assert!(protected(Path::new(p)), "{p}");
+    }
+    for p in [
+        "/Users/u/Documents/f",
+        "/Users/u/Downloads",
+        "/Users/u/Desktop",
+        "/Systematic",
+        "/Library/Developer",
+        "/usr/local/bin",
+        "/Applications/example",
+        "/private/tmp/x",
+    ] {
+        assert!(!protected(Path::new(p)), "{p}");
+    }
+    for x in [b"".as_slice(), b".", b"..", b"a/b", b"/x", b"a\0b"] {
+        assert!(!component(x));
+    }
+    assert!(component(b".\xff"));
+}
+
+#[derive(Default)]
+struct Fake {
+    inspected: usize,
+    calls: usize,
+    fail: Option<Observation>,
+    last: Option<NodeId>,
+    veto: Option<Error>,
+}
+impl Backend for Fake {
+    fn inspect(&mut self, _: &ScanResult, _: Node<'_>, _: &CancelToken) -> Result<(), Error> {
+        self.inspected += 1;
+        if self.inspected == 4
+            && let Some(reason) = self.veto
+        {
+            return Err(reason);
+        }
+        Ok(())
+    }
+    fn apply(&mut self, step: Step<'_>, _: &CancelToken) -> Result<Attempt, Error> {
+        assert_eq!(self.inspected, 4);
+        self.last = Some(step.entry().1.id());
+        self.calls += 1;
+        let observed = if self.calls == 2 {
+            self.fail.unwrap_or(Observation::Absent)
+        } else {
+            Observation::Absent
+        };
+        Ok(Attempt {
+            call: if observed == Observation::Remains {
+                Err(13)
+            } else {
+                Ok(())
+            },
+            observed,
+            uncertainty: None,
+        })
+    }
+}
+
+#[test]
+fn foreign_empty_stale_and_revised_selections() {
+    let req = ready();
+    let token = CancelToken::new();
+    let other = ready();
+    assert_eq!(
+        Request::prepare(req.scan.clone(), other.selected, &token).unwrap_err(),
+        Error::Stale
+    );
+    let mut current = selection(&req.scan);
+    current.ids.clear();
+    assert_eq!(
+        Request::prepare(req.scan.clone(), current, &token).unwrap_err(),
+        Error::Empty
+    );
+    let mut current = selection(&req.scan);
+    current.revision += 1;
+    let mut fake = Fake::default();
+    let r = run(
+        AuthorizedRequest::fixture(req),
+        &current,
+        &mut fake,
+        &token,
+        |_| {},
+    );
+    assert_eq!(r.stopped, Some((None, Error::Stale)));
+    assert_eq!(fake.inspected, 0);
+    assert_eq!(r.unattempted().len(), 4);
+}
+
+#[test]
+fn whole_request_veto_and_cooperative_stop() {
+    for stop in 0..=6 {
+        let req = ready();
+        let current = selection(&req.scan);
+        let token = CancelToken::new();
+        let mut fake = Fake {
+            veto: match stop {
+                5 => Some(Error::Protected),
+                6 => Some(Error::Unexpected),
+                _ => None,
+            },
+            ..Fake::default()
+        };
+        if stop == 0 {
+            token.cancel();
+        }
+        let mut finished = 0;
+        let r = run(
+            AuthorizedRequest::fixture(req),
+            &current,
+            &mut fake,
+            &token,
+            |p| {
+                assert_eq!(p.total, 4);
+                if p.phase == Phase::Removing && p.removed == stop {
+                    token.cancel();
+                }
+                if p.phase == Phase::Finished {
+                    finished += 1;
+                }
+            },
+        );
+        assert_eq!(finished, 1);
+        assert_eq!(fake.calls, if stop >= 5 { 0 } else { stop });
+        assert_eq!(r.removed + r.unattempted().len(), 4);
+        assert_eq!(
+            r.stopped.map(|x| x.1),
+            match stop {
+                4 => None,
+                5 => Some(Error::Protected),
+                6 => Some(Error::Unexpected),
+                _ => Some(Error::Cancelled),
+            }
+        );
+    }
+}
+
+#[test]
+fn distinguish_failure_and_uncertain_success() {
+    for observed in [
+        Observation::Remains,
+        Observation::Changed,
+        Observation::Unknown,
+    ] {
+        let req = ready();
+        let current = selection(&req.scan);
+        let mut fake = Fake {
+            fail: Some(observed),
+            ..Fake::default()
+        };
+        let r = run(
+            AuthorizedRequest::fixture(req),
+            &current,
+            &mut fake,
+            &CancelToken::new(),
+            |_| {},
+        );
+        assert!(r.partial());
+        assert_eq!(r.attempts.len(), 2);
+        assert_eq!(r.attempts[1].observed, observed);
+        assert_eq!(r.unattempted(), [NodeId(1), NodeId(2)]);
+        assert_eq!(
+            r.stopped,
+            Some((
+                fake.last,
+                if observed == Observation::Remains {
+                    Error::Io(13)
+                } else {
+                    Error::Uncertain
+                }
+            ))
+        );
+    }
+}

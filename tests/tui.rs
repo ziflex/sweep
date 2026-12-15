@@ -705,6 +705,7 @@ fn resize_down_to_too_small_and_back() {
         let s = t.render();
         if w < 40 || h < 10 {
             assert!(s.contains("too small") || w < 20, "{w}x{h}:\n{s}");
+            assert!(s.contains("q quits") || w < 8, "{w}x{h}:\n{s}");
         }
         t.key(KeyCode::Down);
         t.key(KeyCode::PageDown);

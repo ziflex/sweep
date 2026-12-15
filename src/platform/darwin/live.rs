@@ -104,7 +104,7 @@ fn verify_name(fd: &OwnedFd, name: &OsStr) -> Result<(), Reason> {
     }
     Ok(())
 }
-fn mount_status(fd: &OwnedFd) -> Option<bool> {
+pub(super) fn mount_status(fd: &OwnedFd) -> Option<bool> {
     let mut attrs = libc::attrlist {
         bitmapcount: 5,
         reserved: 0,

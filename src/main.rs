@@ -33,13 +33,17 @@ fn run() -> i32 {
     // even if a read is stuck in the kernel (for example on a hung network
     // mount). In the explorer the terminal is in raw mode, so Ctrl+C arrives
     // as a key, not a signal; signals sent by other processes end the
-    // explorer (first) or exit at once after restoring the terminal (second).
+    // explorer (first) or force an exit after emergency restoration
+    // (second). After the explorer ends, shutdown waits at most
+    // `tui::sweep::SHUTDOWN_WAIT` for a dispatched Sweep to report; any
+    // signal during that wait forces the exit too. A forced exit prints the
+    // Sweep summary nobody else will print: the outcome of a native call
+    // still in progress is reported as unknown, never as cancelled.
     // `ctrlc` runs this handler on its own thread, not in signal context, so
     // restoring (a short lock, a write to the terminal descriptor, termios)
     // is allowed here. A restoration already claimed by the explorer is
     // waited for, not mistaken for a finished one; the wait is bounded
-    // (`tui::terminal::RESTORE_WAIT`), so a stuck terminal cannot keep the
-    // process from exiting.
+    // (`tui::terminal::RESTORE_WAIT`).
     let cancel = CancelToken::new();
     let token = cancel.clone();
     let probe_cancel = cancel.clone();
@@ -47,11 +51,16 @@ fn run() -> i32 {
     let tui = sweep::tui::TuiSlot::new();
     let slot = tui.clone();
     let _ = ctrlc::set_handler(move || {
-        if hits.fetch_add(1, Ordering::SeqCst) > 0 {
-            let _ = slot.emergency_restore();
+        token.cancel();
+        let repeated = hits.fetch_add(1, Ordering::SeqCst) > 0;
+        if let sweep::tui::terminal::Signal::Exit(summary) = slot.on_signal(repeated) {
+            if let Some(summary) = summary {
+                let mut err = std::io::stderr();
+                let _ = writeln!(err, "{summary}");
+                let _ = err.flush();
+            }
             std::process::exit(cli::EXIT_INTERRUPTED);
         }
-        token.cancel();
     });
 
     let factory = |backend: Option<&str>| -> Result<Darwin, String> {

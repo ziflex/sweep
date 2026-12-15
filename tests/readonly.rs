@@ -1,6 +1,6 @@
 //! Backstop for the read-only guarantee (the primary guard is clippy's
-//! `disallowed-methods`, see clippy.toml): no product source file may mention
-//! a filesystem-mutating API. Catches what a method lint cannot: raw `libc`
+//! `disallowed-methods`, see clippy.toml): only one reviewed statement can use
+//! the Darwin removal primitive. Catches what a method lint cannot: raw `libc`
 //! calls, open flags, and `use` renames.
 //!
 //! Comments and test-only code are ignored (see `EXEMPT`).
@@ -64,6 +64,7 @@ const FORBIDDEN: &[&str] = &[
 /// as `#[cfg(test)] mod tests;` (they create fixtures in temporary directories).
 const EXEMPT: &[&str] = &[
     "src/testkit.rs",
+    "src/execute/fixtures.rs",
     "src/targets/tests.rs",
     "src/storage/tests.rs",
 ];
@@ -111,6 +112,33 @@ fn link_guard_distinguishes_descriptor_reads() {
     }
 }
 
+const ADAPTER: &str = "src/platform/darwin/removal.rs";
+const DISPATCH: &str = "rustix::fs::unlinkat(&b.fd, b.name.as_c_str(), flags)";
+
+fn reviewed(rel: &str, code: &str) -> String {
+    if rel == ADAPTER {
+        code.replacen(DISPATCH, "REVIEWED_CALL", 1)
+    } else {
+        code.to_owned()
+    }
+}
+
+#[test]
+fn dispatch_exception_is_single_and_local() {
+    let mixed = format!("{DISPATCH} + {DISPATCH} + use rustix::fs::unlinkat as x");
+    assert_eq!(reviewed(ADAPTER, &mixed).matches("unlinkat").count(), 2);
+    assert_eq!(reviewed("src/scanner/mod.rs", DISPATCH), DISPATCH);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let adapter = code_only(&std::fs::read_to_string(root.join(ADAPTER)).unwrap());
+    assert_eq!(adapter.matches(DISPATCH).count(), 1);
+    assert_eq!(
+        adapter.matches("allow(clippy::disallowed_methods)").count(),
+        1
+    );
+    let lib = code_only(&std::fs::read_to_string(root.join("src/lib.rs")).unwrap());
+    assert!(lib.lines().any(|l| l == "mod execute;"));
+}
+
 #[test]
 fn product_sources_use_no_mutating_filesystem_api() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -133,6 +161,27 @@ fn product_sources_use_no_mutating_filesystem_api() {
             Some(i) => &code[..i],
             None => &code[..],
         };
+        // Exactly one private bridge may import the executor. No TUI
+        // module can name the native adapter or the grant.
+        let code = if rel == "src/tui/sweep.rs" {
+            let bridge = "use crate::execute as engine;";
+            assert_eq!(code.matches(bridge).count(), 1);
+            code.replacen(bridge, "", 1)
+        } else {
+            code.to_owned()
+        };
+        if !rel.starts_with("src/execute/") && rel != ADAPTER {
+            for forbidden in [
+                "execute::",
+                "crate::execute",
+                "removal::",
+                "::removal",
+                "AuthorizedRequest",
+            ] {
+                assert!(!code.contains(forbidden), "{rel} reaches {forbidden}");
+            }
+        }
+        let code = reviewed(&rel, &code);
         for (n, line) in code.lines().enumerate() {
             for pat in FORBIDDEN {
                 if contains_api(line, pat) {

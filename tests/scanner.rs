@@ -1414,6 +1414,66 @@ fn cancelling_a_followup_scan_cannot_change_the_original_immutable_result() {
 }
 
 #[test]
+fn repeated_cancellation_during_a_blocked_refresh_preserves_the_reviewed_scan() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/sub/keep", 12, 4096).file("/r/gone", 10, 4096);
+    let engine = Arc::new(Engine::new(fs.clone(), 1));
+    let options = opts(&["/r"]);
+    let reviewed = engine.scan(&options, &CancelToken::new(), None).unwrap();
+    let original = reviewed.totals();
+    fs.remove("/r/gone");
+    let mut gate = fs.gate("/r/sub");
+    let refresh = engine.spawn_scan(options.clone());
+    gate.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    refresh.cancel();
+    refresh.cancel();
+    let partial = refresh.join().unwrap();
+    assert!(partial.info().interrupted);
+    assert_ne!(partial.identity(), reviewed.identity());
+    assert_eq!(
+        partial.node(find(&partial, "/r/sub")).state(),
+        State::NotScanned
+    );
+    gate.release();
+    let fresh = engine.scan(&options, &CancelToken::new(), None).unwrap();
+    assert_eq!(fresh.totals().logical, 12);
+    assert_eq!(reviewed.totals(), original);
+    assert_eq!(stats(&reviewed, "/r/gone").logical, 10);
+}
+
+#[test]
+fn cancelled_refresh_then_retry_measures_survivors_and_keeps_old_evidence() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/unlinked", 4096, 4096)
+        .link("/r/unlinked", "/r/keep")
+        .file("/r/sub/removed", 25, 50);
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let o = opts(&["/r"]);
+    let reviewed = engine.scan(&o, &CancelToken::new(), None).unwrap();
+    let measured = reviewed.totals();
+    fs.remove("/r/unlinked");
+    fs.remove("/r/sub/removed");
+    fs.set_nlink("/r/keep", 1);
+    let mut gate = fs.gate("/r/sub");
+    let job = engine.spawn_scan(o.clone());
+    gate.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    job.cancel();
+    let interrupted = job.join().unwrap();
+    assert!(interrupted.info().interrupted);
+    gate.release();
+
+    let current = engine.scan(&o, &CancelToken::new(), None).unwrap();
+    assert!(!current.info().interrupted);
+    assert_ne!(current.identity(), interrupted.identity());
+    assert_ne!(current.identity(), reviewed.identity());
+    assert_eq!(reviewed.totals(), measured);
+    assert_eq!(current.totals().logical, 4096);
+    assert_eq!(current.totals().unique, 4096);
+    assert_eq!(stats(&reviewed, "/r/sub/removed").logical, 25);
+    assert_eq!(current.node(find(&current, "/r/sub")).child_count(), 0);
+}
+
+#[test]
 fn live_mount_findings_are_independent_of_scan_workers_and_cross_devices() {
     use std::sync::atomic::Ordering;
     use sweep::{
@@ -1639,5 +1699,22 @@ fn blocked_root_probe_does_not_retain_the_reviewed_forest() {
             .unwrap();
         assert_ne!(candidate.status(), Status::Potential);
         assert!(plan.selection().select(&plan, candidate.id()).is_err());
+    }
+}
+
+#[test]
+fn direct_root_ancestry_preserves_namespace_and_missing_parent_observations() {
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/base/a", 9, 512).link("/base/a", "/base/b");
+        let r = run(fs, &["/base/b", "/base/a", "/base/a"], workers);
+        assert_eq!(r.trees().len(), 2);
+        assert_eq!(r.roots()[2].status, RootStatus::Duplicate);
+        assert_eq!(r.totals().unique, 512);
+        let fs = MemFs::new();
+        fs.file("/base/a", 9, 512).fail_lstat("/base", libc::EACCES);
+        let r = run(fs, &["/base/a"], workers);
+        assert_eq!(r.roots()[0].status, RootStatus::Scanned);
+        assert_eq!(r.totals().unique, 512);
     }
 }

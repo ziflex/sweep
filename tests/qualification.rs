@@ -332,3 +332,59 @@ fn bounded_native_listing_keeps_additions_without_inventing_missing_names() {
         == Requirement::Policy(Precondition::IdentityRevalidated)
         && c.state == Q::Indeterminate));
 }
+
+#[test]
+fn read_only_entry_points_preserve_the_selected_namespace() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let p = fs::canonicalize(tmp.path()).unwrap();
+    project(&p);
+    let snapshot = || {
+        [
+            "",
+            "Cargo.toml",
+            "target",
+            "target/CACHEDIR.TAG",
+            "target/debug",
+            "target/debug/out",
+        ]
+        .map(|name| {
+            let m = fs::symlink_metadata(p.join(name)).unwrap();
+            (
+                m.dev(),
+                m.ino(),
+                m.nlink(),
+                m.mode(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        })
+    };
+    let before = snapshot();
+    for command in ["targets", "scan", "files", "artifacts", "plan", "delete"] {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_sweep"));
+        cli.env_clear()
+            .env("HOME", &p)
+            .env("HOMEBREW_CACHE", p.join("brew-cache"))
+            .arg(command);
+        if command != "targets" {
+            cli.arg(&p);
+        }
+        let out = cli.arg("--json").output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if command == "delete" { 2 } else { 0 }),
+            "{command}"
+        );
+        assert_eq!(snapshot(), before);
+    }
+    let (_plan, request) = build(&p, Backend::Bulk);
+    let report = request.inspect(&Live, &Quiet, &|| false, &|_| {});
+    assert_eq!(report.units().len(), 1);
+    assert_eq!(snapshot(), before);
+    assert_eq!(fs::read(p.join("target/debug/out")).unwrap(), b"fixture");
+}

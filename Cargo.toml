@@ -3,7 +3,7 @@ name = "sweep"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Read-only storage analysis for developer machines (macOS first)"
+description = "Storage analysis and interactive manual cleanup for developer machines (macOS first)"
 license = "MIT"
 repository = "https://github.com/ziflex/sweep"
 readme = "README.md"
@@ -34,6 +34,9 @@ unicode-width = "0.2"
 # platforms print an "unsupported" message and never install a handler.
 [target.'cfg(target_os = "macos")'.dependencies]
 ctrlc = { version = "3", features = ["termination"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+vt100 = "0.16"
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }

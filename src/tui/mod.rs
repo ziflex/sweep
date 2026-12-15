@@ -5,6 +5,7 @@
 //! driver thread ─ scan lifecycle ───┤  (generation-tagged)
 //! driver thread ─ progress ─────────┤  (latest-wins)
 //! query thread ── answers ──────────┤  (query-id-tagged)
+//! manual worker ─ progress, result ─┤  (one operation at a time)
 //! signals (SIGINT/SIGTERM/SIGHUP) ──┤
 //! tick, only while a scan runs ─────┘
 //!          ▼ select! on the UI thread (sleeps when idle)
@@ -12,8 +13,8 @@
 //! ```
 //!
 //! The explorer consumes the same immutable [`crate::storage::ScanResult`]
-//! as the reports; it never computes sizes of its own and never touches
-//! the filesystem except through the engine's scans.
+//! as the reports. Scans, live qualification and manual removal use separate
+//! workers. Only manual Sweep can authorize a permanent deletion.
 
 pub mod app;
 pub mod driver;
@@ -25,6 +26,8 @@ pub mod query;
 pub mod reconcile;
 pub mod review;
 pub mod state;
+mod sweep;
+pub(crate) use sweep::Affirmed;
 pub mod terminal;
 pub mod text;
 pub mod views;
@@ -84,6 +87,7 @@ pub struct Runtime {
     driver: Driver,
     queries: QueryWorker,
     live: Option<live::Worker>,
+    manual: sweep::Controller,
     inspect: live::Inspect,
     /// Tokens of the running generation: (cancel, abort).
     current: Option<(CancelToken, CancelToken)>,
@@ -129,6 +133,7 @@ impl Runtime {
             driver,
             queries,
             live: None,
+            manual: Default::default(),
             inspect: live::Inspect(Arc::new(|_, _, _| {
                 Err("Live inspection unavailable for this provider".into())
             })),
@@ -193,6 +198,7 @@ impl Runtime {
             return;
         }
         self.closed = true;
+        self.manual.close();
         if let Some((c, a)) = self.current.take() {
             c.cancel();
             a.cancel();
@@ -204,6 +210,7 @@ impl Runtime {
     }
 
     pub fn apply_effects(&mut self) {
+        self.apply_sweep();
         for e in self.app.take_effects() {
             if self.closed {
                 return;
@@ -301,6 +308,16 @@ impl Runtime {
         signals: &Receiver<()>,
         timeout: Option<Duration>,
     ) -> Next {
+        self.next_input(input, signals, timeout, |event| (Instant::now(), event))
+    }
+
+    fn next_input<E>(
+        &mut self,
+        input: &Receiver<E>,
+        signals: &Receiver<()>,
+        timeout: Option<Duration>,
+        stamp: impl Fn(E) -> (Instant, Event),
+    ) -> Next {
         let tick = if self.app.needs_tick() {
             after(TICK)
         } else {
@@ -309,8 +326,20 @@ impl Runtime {
         let limit = timeout.map_or_else(never, after);
         let live_events = self.live.as_ref().map_or_else(never, |w| w.events.clone());
         let got = select! {
+            recv(self.manual.done) -> e => {
+                self.sweep_reply(e);
+                Got::Next(Next::Msg(Msg::Tick))
+            },
+            recv(self.manual.progress) -> e => {
+                self.sweep_snapshot(e);
+                Got::Next(Next::Msg(Msg::Tick))
+            },
             recv(input) -> e => match e {
-                Ok(e) => Got::Next(event_msg(e).map_or(Next::Timeout, Next::Msg)),
+                Ok(e) => {
+                    let (at,event) = stamp(e);
+                    let msg = event_msg(event).filter(|msg|self.app.accept_sweep_input(at,msg));
+                    Got::Next(msg.map_or(Next::Timeout, Next::Msg))
+                },
                 Err(_) => Got::Next(Next::InputClosed),
             },
             recv(self.driver.events()) -> e => match e {
@@ -368,6 +397,8 @@ pub struct Outcome {
     /// Panics of background threads recorded during the session (reported
     /// after restoration instead of being printed into the interface).
     pub diagnostics: Vec<String>,
+    /// An execution result that could not be shown before restoration.
+    pub sweep_summary: Option<String>,
 }
 
 /// Runs the explorer until the user quits. `out` draws on the terminal
@@ -387,6 +418,13 @@ pub fn run<P: Provider>(
         || {
             let mut rt = Runtime::new(engine, cfg, env, Instant::now())?;
             rt.set_inspector(live::Inspect(Arc::new(live::native)));
+            #[cfg(all(not(test), target_os = "macos", target_arch = "aarch64"))]
+            {
+                use std::io::IsTerminal;
+                if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                    rt.enable_native::<P>();
+                }
+            }
             Ok(rt)
         },
         out,
@@ -404,9 +442,24 @@ pub fn run_with_runtime(
     slot: Arc<terminal::TuiSlot>,
     signals: &CancelToken,
 ) -> Outcome {
-    let result = run_session(make_runtime, out, session.clone(), slot, signals);
+    // The ordinary runtime can discard late read results. A dispatched
+    // Sweep retains a second receipt outside the terminal guard, even
+    // during unwinding. Restore the terminal before waiting for it; the
+    // wait is bounded (`sweep::SHUTDOWN_WAIT`) and never joins the worker.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_session(make_runtime, out, session.clone(), slot.clone(), signals)
+    }));
+    let sweep_summary = slot.finish_sweep();
+    let result = result.unwrap_or_else(|payload| {
+        if let Some(summary) = &sweep_summary {
+            let _ = writeln!(std::io::stderr(), "{summary}");
+            slot.sweep_delivered();
+        }
+        std::panic::resume_unwind(payload)
+    });
     Outcome {
         result,
+        sweep_summary,
         diagnostics: session.take_diagnostics(),
     }
 }
@@ -421,10 +474,11 @@ fn run_session(
     // Drop order on every path (return, `?`, unwinding) is the reverse of
     // declaration: runtime (cancels work), input (stops its thread), guard
     // (restores the terminal).
-    let mut guard = terminal::TerminalGuard::enter(out, session.clone(), slot)?;
+    let mut guard = terminal::TerminalGuard::enter(out, session.clone(), slot.clone())?;
     let input = input::InputThread::spawn()?;
     let size = guard.terminal.size()?;
     let mut rt = make_runtime()?;
+    rt.manual.slot = Some(slot);
     rt.begin(size.width, size.height);
     event_loop(
         &mut rt,
@@ -441,16 +495,20 @@ fn event_loop<B: Backend>(
     rt: &mut Runtime,
     terminal: &mut Terminal<B>,
     session: Option<&terminal::Session>,
-    input: &Receiver<Event>,
+    input: &Receiver<(Instant, Event)>,
     signals: &Receiver<()>,
 ) -> Result<i32, TuiError>
 where
     B::Error: Into<std::io::Error>,
 {
     loop {
+        let mut size = (0, 0);
         let mut draw = || {
             terminal
-                .draw(|f| views::render(f, &rt.app))
+                .draw(|f| {
+                    size = (f.area().width, f.area().height);
+                    views::render(f, &rt.app)
+                })
                 .map(drop)
                 .map_err(Into::into)
         };
@@ -459,7 +517,15 @@ where
             None => draw(),
         }
         .map_err(TuiError::Terminal)?;
-        match rt.next(input, signals, None) {
+        rt.app.sweep_drawn(size, Instant::now());
+        if rt.app.sweep.page == sweep::Page::Report
+            && size.0 >= views::MIN_WIDTH
+            && size.1 >= views::MIN_HEIGHT
+            && let Some(slot) = &rt.manual.slot
+        {
+            slot.sweep_presented();
+        }
+        match rt.next_input(input, signals, None, std::convert::identity) {
             Next::Msg(m) => rt.handle(m),
             Next::Timeout => {}
             Next::InputClosed => return Err(TuiError::InputClosed),
@@ -469,7 +535,7 @@ where
             if rt.app.exit.is_some() {
                 break;
             }
-            match rt.next(input, signals, Some(Duration::ZERO)) {
+            match rt.next_input(input, signals, Some(Duration::ZERO), std::convert::identity) {
                 Next::Msg(m) => rt.handle(m),
                 Next::Timeout => break,
                 Next::InputClosed => return Err(TuiError::InputClosed),
@@ -597,7 +663,12 @@ impl Harness {
     pub fn render(&mut self) -> String {
         let app = &self.rt.app;
         match self.terminal.draw(|f| views::render(f, app)) {
-            Ok(frame) => screen_text(frame.buffer),
+            Ok(frame) => {
+                self.rt
+                    .app
+                    .sweep_drawn((frame.area.width, frame.area.height), Instant::now());
+                screen_text(frame.buffer)
+            }
             Err(e) => panic!("draw: {e}"),
         }
     }
@@ -673,7 +744,7 @@ mod tests {
     #[test]
     fn closed_input_ends_the_loop_and_shutdown_cancels() {
         let mut rt = runtime();
-        let (tx, input) = bounded::<Event>(1);
+        let (tx, input) = bounded::<(Instant, Event)>(1);
         drop(tx);
         let mut term = Terminal::with_options(
             CrosstermBackend::new(Vec::<u8>::new()),

@@ -27,7 +27,11 @@ It never says that anything may be removed.
 | **Cleanup policy** | What are the consequences, units, effects and prerequisites of removal, and does sweep have an approach of its own? | `policy` | **this layer** |
 | Planning | Which concrete units could be reviewed? | `plan` | implemented for Cargo build output |
 | Qualification | Do live observations establish the requirements for this unit? | [qualify](qualification.md) | read-only inspection of selected Cargo units |
-| Execution | Revalidate, authorize, execute, report. | — | future (Tasks 6–7) |
+| Cargo execution | Revalidate, authorize, execute, report. | — | future work |
+
+The [manual executor](execution.md) is a separate consumer of the scan.
+Manual protection rules do not change any disposition, capability, evidence
+threshold or live requirement in this policy.
 
 Each layer consumes the previous one and never reaches back:
 

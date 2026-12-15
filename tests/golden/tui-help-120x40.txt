@@ -3,8 +3,10 @@
  1 selecte│ ↑/k ↓/j            move                                                                          │
  Unique wi│ PgUp PgDn ^U ^D    page                                                                          │
           │ Home/g End/G       first / last                                                                  │
-         S│ Enter → l          open directory · go to an entry's location · details of a file                │Modified
-*    420.0│ ← h Backspace      parent directory (from a top-level location: overview)                        │2024-01-02
+         S│ q                  quit (closes a dialog first)                                                  │Modified
+*    420.0│ Esc                close a dialog or leave an input                                              │2024-01-02
+          │ Enter → l          open directory · go to an entry's location · details of a file                │
+          │ ← h Backspace      parent directory (from a top-level location: overview)                        │
           │ [ ]                previous / next requested location                                            │
           │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
           │ m                  measure: allocated → logical → unique                                         │
@@ -17,6 +19,9 @@
           │ g / u              artifacts view: change the grouping / where unclassified storage sits (Enter  │
           │opens a group, Esc goes back)                                                                     │
           │ Space              select / unselect (any list); - removes in the selection view                 │
+          │ W                  Sweep selected entries · review before permanent deletion (outside Review)    │
+          │ V                  last Sweep report (outside Review)                                            │
+          │ x / Ctrl+C         cancel active Sweep · Ctrl+C while cancelling quits                           │
           │ U                  clear the selection (asks first)                                              │
           │ i                  details of the highlighted entry (panel on wide terminals)                    │
           │ I                  focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list  │
@@ -31,10 +36,5 @@
           │clear review selection                                                                            │
           │ x / p              cancel Review preparation / prepare or retry a failed list · Esc returns      │
           │ o / [ ]            review: original observation location / switch observations in focused details│
-          │ f / c              review: minimum measured size / clear path, size and diagnostic filters; /    │
-          │filters paths                                                                                     │
-          │ q                  quit (closes a dialog first)                                                  │
-          │ Esc                close a dialog or leave an input                                              │
-          │                                                                                                  │
  ● 1 selec└──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ scroll · Esc close

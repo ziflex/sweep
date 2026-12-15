@@ -124,6 +124,8 @@ pub struct ScanResult {
     /// Distinct top-level trees, sorted by path bytewise.
     trees: Vec<NodeId>,
     roots: Vec<RootRecord>,
+    /// Per materialized tree, nearest directory first.
+    root_parents: HashMap<NodeId, Box<[AllocId]>>,
     /// Allocation identities that may be shared, sorted by key (see
     /// [`LinkGroup`]). Identities seen once with a link count of one are
     /// not listed: their only observed path owns them.
@@ -228,6 +230,7 @@ impl ScanResult {
             mut devs,
             mut issues,
             mut trees,
+            root_parents,
             boundary_hint,
             ..
         } = b;
@@ -424,6 +427,7 @@ impl ScanResult {
             issue_nodes,
             issues,
             trees,
+            root_parents,
             roots,
             links,
             weak_peers,
@@ -452,6 +456,11 @@ impl ScanResult {
 
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// Complete scan-time evidence above a materialized tree, nearest first.
+    pub(crate) fn root_parents(&self, id: NodeId) -> Option<&[AllocId]> {
+        self.root_parents.get(&id).map(AsRef::as_ref)
     }
 
     /// Requested roots, in request order.
@@ -563,7 +572,13 @@ impl ScanResult {
                 + self.links.capacity() * size_of::<LinkRecord>()
                 + self.weak_peers.capacity() * size_of::<(u16, u64)>()
                 + self.trees.capacity() * 4
-                + self.roots.capacity() * size_of::<RootRecord>(),
+                + self.roots.capacity() * size_of::<RootRecord>()
+                + self.root_parents.capacity() * size_of::<(NodeId, Box<[AllocId]>)>()
+                + self
+                    .root_parents
+                    .values()
+                    .map(|p| size_of_val(&**p))
+                    .sum::<usize>(),
         }
     }
 

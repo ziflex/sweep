@@ -94,7 +94,7 @@ impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
 }
 
 const LONG_ABOUT: &str =
-    "sweep measures where storage goes on macOS. It never modifies or deletes anything.
+    "sweep measures where storage goes on macOS. Reports are read-only. Only an explicitly confirmed interactive Sweep permanently deletes selected entries.
 
 Without arguments, on an interactive terminal, it opens the explorer on the
 well-known default targets (caches, logs, package managers, Xcode, AI tool
@@ -106,7 +106,7 @@ reports on them.";
 #[derive(Debug, Parser)]
 #[command(
     name = "sweep",
-    about = "Read-only storage analysis for developer machines",
+    about = "Storage analysis and interactive cleanup for developer machines",
     long_about = LONG_ABOUT,
     disable_version_flag = true,
     args_conflicts_with_subcommands = true
@@ -128,8 +128,8 @@ enum Cmd {
   sweep explore ~ --workers 8 --exclude node_modules
 
 Keys: arrows/hjkl navigate, Enter opens, Space selects, m switches the measure,
-s sorts, / filters, F searches, ? shows all keys, q quits. Nothing is ever
-modified; selecting only marks entries. Requires an interactive terminal.")]
+s sorts, / filters, F searches, ? shows all keys, q quits. W reviews marked entries
+for permanent deletion with explicit confirmation. Requires an interactive terminal.")]
     Explore {
         #[command(flatten)]
         args: ExploreArgs,
@@ -645,6 +645,11 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
     );
     // The terminal is restored: background failures recorded during the
     // session can be reported now.
+    if let Some(summary) = &outcome.sweep_summary {
+        let _ = writeln!(d.stderr, "{summary}");
+        let _ = d.stderr.flush();
+        d.tui.sweep_delivered();
+    }
     for m in &outcome.diagnostics {
         let _ = writeln!(d.stderr, "sweep: recovered internal error: {m}");
     }
