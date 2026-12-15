@@ -64,7 +64,11 @@ fn explore_draws_and_q_restores_the_terminal() {
     // Exercise production wiring without marking anything for removal.
     #[cfg(target_arch = "aarch64")]
     {
-        pty.wait_for(b"W Sweep selected");
+        // Midnight styles the W separately, so the hint spans ANSI sequences.
+        pty.wait_for(b"Sweep selected");
+        let mut parser = vt100::Parser::new(30, 100, 0);
+        parser.process(&pty.seen);
+        assert!(parser.screen().contents().contains("W Sweep selected"));
         pty.send(b"W");
         pty.wait_for(b"Space selects entries");
     }
