@@ -42,12 +42,17 @@ coverage. Progress is sampled separately and never determines membership.
 Snapshot evidence remains available below a failed binding. Live checks
 stop at that binding and continue on independently verifiable branches.
 A directory mismatch alone does not identify a changed child.
+When a directory check fails above a mark, the diagnostic names the
+directory if the scan has a node for it. Otherwise it identifies the
+enclosing check outside the scan. A failed descriptor path read carries
+its I/O error, distinct from a verified spelling mismatch.
 
 A completed pass can return either a request or grouped diagnostics. Only
 the latter can offer **Review remaining**, and only with both blocked and
 independent groups. Account or backend initialization failure, interruption,
 cancellation, invalid state, worker loss or ambiguous overlap prevents
-any split. A blocked result carries no executable request.
+any split. This includes a provider panic recorded in the selected scope
+even below another blocker. A blocked result carries no executable request.
 
 Pressing `s` replaces ordinary marks with the remaining explicit marks
 through the normal revision and accounting update. A fresh worker job

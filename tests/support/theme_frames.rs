@@ -53,7 +53,7 @@ fn luminance(c: Color) -> f64 {
     0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 }
 
-fn inspect(theme: Theme, b: &Buffer) {
+pub(super) fn inspect(theme: Theme, b: &Buffer) {
     for (i, cell) in b.content.iter().enumerate() {
         if theme == Theme::Mono {
             assert_eq!((cell.fg, cell.bg), (Reset, Reset));

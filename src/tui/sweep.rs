@@ -225,30 +225,28 @@ impl Diagnostics {
             ));
         };
         let f = &g.findings[j];
-        let mut value = if g.root == f.node {
-            String::from("  ")
-        } else {
-            format!("  Blocked entry · {} · ", path(&self.scan, f.node))
+        let mut value = match f.source {
+            engine::CheckSource::Enclosing(None) => "  Enclosing directory outside scan · ".into(),
+            engine::CheckSource::Enclosing(Some(_)) if f.node == g.root => {
+                "  Directory binding failed · ".into()
+            }
+            engine::CheckSource::Enclosing(Some(_)) => {
+                format!("  Directory check · {} · ", path(&self.scan, f.node))
+            }
+            _ if g.root == f.node => String::from("  "),
+            _ => format!("  Blocked entry · {} · ", path(&self.scan, f.node)),
         };
-        if f.source == engine::CheckSource::Parent {
-            value.push_str(if f.node == g.root && !f.unchecked_contents {
-                "Enclosing directory check failed · "
-            } else {
-                "Directory binding failed · "
-            });
-        }
         if f.source != engine::CheckSource::Snapshot {
             value.push_str(&match f.error {
-                engine::Error::Io(e) if e == libc::ENOENT => {
-                    "Entry or parent no longer found. Rescan.".into()
-                }
+                engine::Error::Io(e) if e == libc::ENOENT => "Path no longer found. Rescan.".into(),
                 engine::Error::Io(_) => {
-                    format!("Could not read entry or parent · {}", reason(f.error))
+                    format!("Could not read · {}", reason(f.error))
                 }
                 engine::Error::Protected => "Protected location or home directory".into(),
-                engine::Error::Changed if f.source == engine::CheckSource::Entry => {
-                    "Entry changed. Rescan before retrying.".into()
-                }
+                engine::Error::Changed => match f.source {
+                    engine::CheckSource::Entry => "Entry changed. Rescan before retrying.".into(),
+                    _ => "Directory or spelling changed. Rescan before retrying.".into(),
+                },
                 _ => reason(f.error),
             });
         } else {

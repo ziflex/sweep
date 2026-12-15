@@ -250,22 +250,17 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                 s.scroll
             };
             rows.resize(limit, Line::default());
-            rows.push(super::hints_line(
-                t,
-                &format!(
-                    " |↑↓| scroll · {} / {}{}",
-                    (position + 1).min(len),
-                    len,
-                    if s.skipped_count() > 0 {
-                        format!(" · {} skipped", s.skipped_count())
-                    } else {
-                        String::new()
-                    }
-                ),
-                w,
-                t.dim(),
-                None,
-            ));
+            let mut hint_scroll = format!(" |↑↓| scroll · {} / {}", (position + 1).min(len), len);
+            let skipped = s.skipped_count();
+            if skipped > 0 {
+                hint_scroll.push_str(&format!(" · {skipped} skipped"));
+                // Keep the exclusion count visible even with large row
+                // numbers. The two emphasis delimiters take no cells.
+                if hint_scroll.chars().count() > w + 2 {
+                    hint_scroll = format!(" |↑↓| scroll · {skipped} skipped");
+                }
+            }
+            rows.push(super::hints_line(t, &hint_scroll, w, t.dim(), None));
             rows.push(action);
             let danger = (s.page == Page::Confirm && s.delete).then_some("Enter");
             rows.push(super::hints_line(t, hint, w, t.bold(), danger));

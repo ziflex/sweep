@@ -314,7 +314,7 @@ fn preview_scopes_failures_by_origin_and_stops_at_unverified_parent() {
             checked.push(n.id());
             if n.id() == NodeId(3) {
                 Err(InspectionFailure {
-                    source: CheckSource::Parent,
+                    source: CheckSource::Enclosing(n.parent()),
                     error: Error::Changed,
                 })
             } else {
@@ -368,6 +368,35 @@ fn preview_scopes_failures_by_origin_and_stops_at_unverified_parent() {
         },
     );
     assert_eq!(result.unwrap_err(), Error::Cancelled);
+}
+
+#[test]
+fn enclosing_failure_identifies_the_directory_above_a_mark() {
+    let scan = tree(Kind::File, State::Scanned, false);
+    let marks = Selection::capture(&scan, 1, &[NodeId(2), NodeId(3)].into());
+    let result = Request::prepare_with(
+        scan,
+        marks,
+        &CancelToken::new(),
+        |_| {},
+        |n| {
+            if n.id() == NodeId(3) {
+                Err(InspectionFailure {
+                    source: CheckSource::Enclosing(n.parent()),
+                    error: Error::Io(libc::EACCES),
+                })
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap();
+    let Preparation::Blocked(blocked) = result else {
+        panic!("failed binding approved")
+    };
+    assert_eq!(blocked.remaining, [NodeId(2)].into());
+    assert_eq!(blocked.groups[0].root, NodeId(3));
+    assert_eq!(blocked.groups[0].findings[0].node, NodeId(1));
 }
 
 #[test]

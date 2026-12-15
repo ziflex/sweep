@@ -296,6 +296,27 @@ fn successive_exclusions_require_new_input_and_report_separately() {
 }
 
 #[test]
+fn scanner_panic_cannot_offer_a_subset() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a/unread/child", 5, 5)
+        .panic_on_open("/r/a/unread")
+        .file("/r/z", 1, 1);
+    let (mut t, log) = setup(fs, Behavior::Remove, |_, _| Ok(()));
+    mark(&mut t, "/r/a");
+    mark(&mut t, "/r/z");
+    let marks = t.app().selection.set.clone();
+    let screen = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        screen.contains("Entire request blocked") && !screen.contains("s Review"),
+        "{screen}"
+    );
+    t.chars("s");
+    assert_eq!(t.app().sweep.page, Page::Blocked);
+    assert_eq!(t.app().selection.set, marks);
+    assert!(log.attempts.lock().unwrap().is_empty());
+}
+
+#[test]
 fn global_failures_and_all_blocked_cannot_reduce() {
     for mode in 0..5 {
         let (mut t, log) = drift(Behavior::Remove);
@@ -392,6 +413,7 @@ fn wrapped_exclusions_and_focus_survive_all_layouts() {
         for (w, h) in [(40, 10), (80, 24), (140, 32)] {
             t.resize(w, h);
             let blocked = prepare(&mut t, "W", Page::Blocked);
+            themes::inspect(theme, t.render_buffer());
             for text in [
                 "Nothing deleted",
                 "s Review remaining",
@@ -406,6 +428,7 @@ fn wrapped_exclusions_and_focus_survive_all_layouts() {
             let end = t.render();
             assert!(end.contains("end") && end.contains("Permission"), "{end}");
             let preview = prepare(&mut t, "s", Page::Confirm);
+            themes::inspect(theme, t.render_buffer());
             for text in [
                 "PERMANENT DELETION · NO UNDO",
                 "Skipped groups · 1",
@@ -417,6 +440,7 @@ fn wrapped_exclusions_and_focus_survive_all_layouts() {
             let mut rows = String::new();
             for _ in 0..80 {
                 let frame = t.render();
+                assert!(frame.contains("1 skipped"), "{frame}");
                 rows.push_str(
                     &frame
                         .lines()
@@ -442,6 +466,7 @@ fn wrapped_exclusions_and_focus_survive_all_layouts() {
             }
             t.key(KeyCode::Right);
             assert!(t.render().contains("Cancel    [ Delete ]"));
+            themes::inspect(theme, t.render_buffer());
             t.resize(w + 1, h);
             assert!(t.render().contains("[ Cancel ]    Delete"));
             t.key(KeyCode::Enter);

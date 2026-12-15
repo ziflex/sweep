@@ -2,7 +2,7 @@
 //! See docs/execution.md for the limits of live validation.
 #![forbid(unsafe_code)]
 
-use crate::platform::{ErrClass, Kind};
+use crate::platform::{ErrClass, Kind, SysOp};
 use crate::scanner::CancelToken;
 use crate::storage::{AllocId, Node, NodeId, ScanIdentity, ScanResult, State, locate};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -97,7 +97,8 @@ use authority::AuthorizedRequest;
 pub(crate) enum CheckSource {
     Snapshot,
     Entry,
-    Parent,
+    /// None for the recorded ancestry above the materialized tree.
+    Enclosing(Option<NodeId>),
 }
 
 #[derive(Debug)]
@@ -268,6 +269,11 @@ impl Request {
                 // Snapshot facts remain available below a failed live
                 // binding, but never open a descendant through that binding.
                 let invalid = veto.take().or_else(|| validate(node).err());
+                // A caught provider panic is stored on an ordinary scan
+                // node. It invalidates this pass, even below another veto.
+                if invalid.is_some() && node.issues().iter().any(|i| i.err.sys == SysOp::Internal) {
+                    return Err(Error::Internal);
+                }
                 let mut descend =
                     reachable && !node.parent().is_some_and(|p| failed_parents.contains(&p));
                 let failure = if let Some(error) = invalid {
@@ -287,18 +293,31 @@ impl Request {
                     descend = false;
                     // A failed enclosing binding is not evidence against
                     // any particular child. Stop inspecting that directory.
-                    let affected = if source == CheckSource::Parent && n != id {
-                        let parent = node.parent().ok_or(Error::Internal)?;
-                        failed_parents.insert(parent);
-                        parent
-                    } else {
-                        n
+                    let (affected, unchecked_contents) = match source {
+                        CheckSource::Enclosing(parent) if n != id => {
+                            // Within the group the parent was already bound.
+                            // A failure elsewhere cannot be isolated here.
+                            let p = parent
+                                .filter(|&p| Some(p) == node.parent())
+                                .ok_or(Error::Internal)?;
+                            failed_parents.insert(p);
+                            (p, true)
+                        }
+                        CheckSource::Enclosing(Some(p)) => {
+                            if !std::iter::successors(node.parent(), |&a| scan.node(a).parent())
+                                .any(|a| a == p)
+                            {
+                                return Err(Error::Internal);
+                            }
+                            (p, node.is_dir())
+                        }
+                        _ => (n, node.is_dir()),
                     };
                     findings.push(Finding {
                         node: affected,
                         error,
                         source,
-                        unchecked_contents: scan.node(affected).is_dir(),
+                        unchecked_contents,
                     });
                 }
                 if node.is_dir() {

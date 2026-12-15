@@ -18,6 +18,13 @@ use std::path::{Path, PathBuf};
 fn io(e: Errno) -> Error {
     Error::Io(e.raw_os_error())
 }
+fn last_io_error() -> Error {
+    Error::Io(
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO),
+    )
+}
 fn object(m: Meta) -> AllocId {
     AllocId {
         dev: m.dev,
@@ -74,9 +81,11 @@ fn verify_path(fd: &OwnedFd, expected: &Path) -> Result<(), Error> {
     let mut bytes = [0u8; libc::MAXPATHLEN as usize];
     // SAFETY: F_GETPATH borrows a live descriptor and a MAXPATHLEN output buffer.
     let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, bytes.as_mut_ptr()) };
-    if rc != 0
-        || CStr::from_bytes_until_nul(&bytes).map(CStr::to_bytes).ok()
-            != Some(expected.as_os_str().as_bytes())
+    if rc != 0 {
+        return Err(last_io_error());
+    }
+    if CStr::from_bytes_until_nul(&bytes).map(CStr::to_bytes).ok()
+        != Some(expected.as_os_str().as_bytes())
     {
         return Err(Error::Changed);
     }
@@ -109,11 +118,7 @@ fn spelling(fd: &OwnedFd, name: &CStr) -> Result<(), Error> {
         )
     };
     if rc != 0 {
-        return Err(Error::Io(
-            std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO),
-        ));
+        return Err(last_io_error());
     }
     let mut out = Vec::with_capacity(1);
     attrbuf::parse(&bytes, 1, &mut out).map_err(|_| Error::Incomplete)?;
@@ -211,7 +216,7 @@ impl Native {
             return Err(Error::Protected);
         }
         let name = CString::new(raw).map_err(|_| Error::Changed)?;
-        *source = CheckSource::Parent;
+        *source = CheckSource::Enclosing(n.parent());
         let expected = parent_id(scan, n)?;
         check(cancel)?;
         let fd = directory(parent)?;
@@ -233,7 +238,7 @@ impl Native {
             return Err(Error::Changed);
         }
         if !removing && !self.parents.contains_key(&expected) {
-            verify_chain(scan, n, parent, cancel)?;
+            verify_chain(scan, n, parent, source, cancel)?;
         }
         check(cancel)?;
         *source = CheckSource::Entry;
@@ -301,7 +306,7 @@ impl Native {
             }
         }
         check(cancel)?;
-        *source = CheckSource::Parent;
+        *source = CheckSource::Enclosing(n.parent());
         verify_path(&fd, parent)?;
         check(cancel)?;
         if stamp(stat(&fd)?, vol) != current {
@@ -343,11 +348,13 @@ fn verify_chain(
     scan: &ScanResult,
     n: Node<'_>,
     parent: &Path,
+    source: &mut CheckSource,
     cancel: &CancelToken,
 ) -> Result<(), Error> {
     let mut tree = n;
     let mut paths = parent.ancestors();
     while let Some(id) = tree.parent() {
+        *source = CheckSource::Enclosing(Some(id));
         tree = scan.node(id);
         verify_ancestor(
             paths.next(),
@@ -355,6 +362,7 @@ fn verify_chain(
             cancel,
         )?;
     }
+    *source = CheckSource::Enclosing(None);
     let anchors = scan.root_parents(tree.id()).ok_or(Error::Incomplete)?;
     for &expected in anchors {
         verify_ancestor(paths.next(), expected, cancel)?;
