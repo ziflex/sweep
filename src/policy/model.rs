@@ -77,8 +77,7 @@ name_enum! {
     /// Whether sweep has a sufficiently understood approach of its *own*
     /// to remove one unit of the artifact. Sweep never delegates cleanup to
     /// an external tool, command or application (AGENTS.md principle 19).
-    /// Not a permission and not an implementation: no cleanup operation
-    /// exists in this version.
+    /// Policy describes capability and cannot authorize an operation.
     Capability {
         /// Removal can be expressed as sweep-controlled filesystem
         /// operations on a qualified, independently removable unit whose
@@ -530,7 +529,7 @@ name_enum! {
 /// the artifact's lifecycle, never an operation**: sweep does not execute
 /// commands, change settings or drive applications (AGENTS.md principle
 /// 19). There is deliberately no method on this type, and assessments do
-/// not carry it; a future planner must not turn it into an operation.
+/// not carry it; the planner must not turn it into an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lifecycle {
     pub kind: LifecycleKind,

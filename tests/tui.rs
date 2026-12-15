@@ -753,6 +753,7 @@ fn resize_down_to_too_small_and_back() {
         (80, 24),
         (40, 12),
         (39, 9),
+        (36, 9),
         (20, 5),
         (1, 1),
         (200, 60),
@@ -760,6 +761,9 @@ fn resize_down_to_too_small_and_back() {
     ] {
         t.resize(w, h);
         let s = t.render();
+        if w == 36 {
+            assert!(s.contains("40×10"), "{s}");
+        }
         if w < 40 || h < 10 {
             assert!(s.contains("too small") || w < 20, "{w}x{h}:\n{s}");
             assert!(s.contains("q quits") || w < 8, "{w}x{h}:\n{s}");
@@ -2169,15 +2173,22 @@ fn live_review_supersession_and_history() {
         }
         Err("fixture inspection failed".into())
     })));
+    t.resize(40, 10);
     open_review(&mut t);
     t.key(KeyCode::Char('A'));
     assert!(t.settle());
     t.key(KeyCode::Char('V'));
+    let screen = t.render();
+    assert!(
+        screen.contains("L inspect") && screen.contains("x cancel"),
+        "{screen}"
+    );
     assert!(entered.try_recv().is_err());
     t.key(KeyCode::Char('L'));
     let first = entered.recv_timeout(WAIT).unwrap();
     assert!(t.pump_until(WAIT, |a| a.review.live_status.as_deref()
         == Some("Inspecting process resources")));
+    t.resize(120, 30);
     golden("review-live-progress-120x30", &t.render());
     for _ in 0..30 {
         t.key(KeyCode::Char('L'));
@@ -2194,8 +2205,10 @@ fn live_review_supersession_and_history() {
     release.send(()).unwrap();
     let last = entered.recv_timeout(WAIT).unwrap();
     assert_ne!(last.binding(), first.binding());
+    t.resize(40, 10);
     t.key(KeyCode::Char('x'));
     assert!(t.app().review.cancelling_live);
+    t.resize(120, 30);
     release.send(()).unwrap();
     assert!(t.pump_until(WAIT, |a| a.review.active_live.is_none()));
     assert!(
@@ -2376,6 +2389,19 @@ fn review_candidate_rows(screen: &str, width: usize) -> Vec<&str> {
         .collect()
 }
 
+// Visible rows share one layout: `needle` appears in every row or none,
+// and starts at the same display column wherever it appears.
+fn assert_aligned(rows: &[&str], needle: &str) {
+    let columns: Vec<Option<usize>> = rows
+        .iter()
+        .map(|row| row.find(needle).map(|i| sweep::tui::text::width(&row[..i])))
+        .collect();
+    assert!(
+        columns.windows(2).all(|pair| pair[0] == pair[1]),
+        "{needle:?} is not aligned: {rows:#?}"
+    );
+}
+
 #[test]
 fn review_candidate_paths_survive_resize_and_details_with_an_unknown_bound() {
     let fs = Arc::new(MemFs::new());
@@ -2410,6 +2436,9 @@ fn review_candidate_paths_survive_resize_and_details_with_an_unknown_bound() {
         );
         assert!(rows[0].ends_with("alpha/target"), "{width}: {rows:?}");
         assert!(rows[1].ends_with("bravo/target"), "{width}: {rows:?}");
+        for needle in ["cargo-build-output", "file allocation estimate", "/r/"] {
+            assert_aligned(&rows, needle);
+        }
         if width >= 94 {
             assert!(
                 rows[0].contains("file allocation estimate bound unknown"),
@@ -2472,6 +2501,7 @@ fn review_candidate_paths_keep_wide_escaped_project_suffixes() {
                 "{row}"
             );
         }
+        assert_aligned(&rows, "…");
     }
 }
 

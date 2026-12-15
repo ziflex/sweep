@@ -20,6 +20,7 @@ struct Env {
     vars: HashMap<String, String>,
     /// Configuration reader for target discovery (default: no files).
     read_file: Option<cli::ReadFile>,
+    cancel_after_scan: bool,
     out: String,
     err: String,
 }
@@ -47,6 +48,7 @@ impl Env {
             fs: Arc::new(fs),
             vars: HashMap::new(),
             read_file: None,
+            cancel_after_scan: false,
             out: String::new(),
             err: String::new(),
         }
@@ -84,7 +86,11 @@ impl Env {
             }
         });
         let volumes = || Ok(Vec::new());
-        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut out = Vec::new();
+        let mut err = Diagnostics {
+            bytes: Vec::new(),
+            cancel_on_clear: self.cancel_after_scan.then(|| cancel.clone()),
+        };
         let code = {
             let mut d = Deps {
                 provider: &factory,
@@ -100,7 +106,7 @@ impl Env {
                 },
                 now: UNIX_EPOCH + Duration::from_secs(1_767_323_045),
                 probe,
-                progress: false,
+                progress: self.cancel_after_scan,
                 cancel,
                 volume_of,
                 volumes: &volumes,
@@ -112,7 +118,7 @@ impl Env {
             cli::run(&mut d, &args)
         };
         self.out = String::from_utf8(out).unwrap();
-        self.err = String::from_utf8(err).unwrap();
+        self.err = String::from_utf8(err.bytes).unwrap();
         code
     }
 
@@ -123,6 +129,298 @@ impl Env {
     fn json(&self) -> Value {
         serde_json::from_str(&self.out)
             .unwrap_or_else(|e| panic!("stdout is not clean JSON: {e}\n{}", self.out))
+    }
+}
+
+// The CLI clears the progress line after the immutable result exists, just
+// before starting classification or planning. No timing or product hook.
+struct Diagnostics {
+    bytes: Vec<u8>,
+    cancel_on_clear: Option<CancelToken>,
+}
+
+impl std::io::Write for Diagnostics {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.bytes.ends_with(b"\r\x1b[K")
+            && let Some(cancel) = self.cancel_on_clear.take()
+        {
+            cancel.cancel();
+        }
+        Ok(())
+    }
+}
+
+const REPORTS: [&str; 4] = ["scan", "files", "artifacts", "plan"];
+const INCOMPLETE: &str = "sweep: scan incomplete (see issues in the JSON output)\n";
+const SKIPPED: &str = "sweep: scan incomplete (see scan_totals.skipped in the JSON output)\n";
+
+#[test]
+fn plan_exclusion_changes_coverage_without_a_read_error() {
+    let fs = MemFs::new();
+    fs.file("/r/read", 10, 10).file("/r/omit", 20, 20);
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["plan", "--json", "/r"]), 0);
+    assert_eq!(e.json()["scan"]["complete"], true);
+    assert!(e.err.is_empty());
+
+    assert_eq!(e.run(&["scan", "--json", "/r", "--exclude", "omit"]), 0);
+    let scan = e.json();
+    assert_eq!(scan["scan"]["complete"], true);
+    assert_eq!(scan["totals"]["skipped"], 1);
+    assert_eq!(scan["totals"]["lower_bound"], false);
+    assert!(e.err.is_empty());
+
+    assert_eq!(e.run(&["plan", "/r", "--exclude", "omit"]), 0);
+    assert!(e.out.contains("Scan scope (incomplete)"));
+    assert!(e.out.contains("0 scan issues, 1 skipped entries"));
+    assert!(e.err.is_empty());
+
+    assert_eq!(e.run(&["plan", "--json", "/r", "--exclude", "omit"]), 0);
+    let plan = e.json();
+    assert_eq!(plan["scan"]["complete"], false);
+    assert_eq!(plan["scan_totals"]["skipped"], 1);
+    assert_eq!(plan["scan_totals"]["lower_bound"], true);
+    assert_eq!(plan["scan_totals"]["logical_bytes"], 10);
+    assert_eq!(plan["scan_totals"]["unreadable"], 0);
+    assert_eq!(plan["issues"]["total"], 0);
+    assert_eq!(e.err, SKIPPED);
+}
+
+#[test]
+fn plan_skipped_mount_warns_without_issues() {
+    let fs = MemFs::new();
+    fs.mount("/r/mnt", 9)
+        .file("/r/mnt/data", 10, 10)
+        .symlink("/link", "/r");
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["plan", "--json", "/r"]), 0);
+    let j = e.json();
+    assert_eq!(j["scan"]["complete"], false);
+    assert_eq!(j["scan_totals"]["skipped"], 1);
+    assert_eq!(j["scan_totals"]["lower_bound"], true);
+    assert_eq!(j["issues"]["total"], 0);
+    assert_eq!(e.err, SKIPPED);
+
+    // The symlink warning does not cause lost coverage.
+    assert_eq!(e.run(&["plan", "--json", "/r", "/link"]), 0);
+    assert_eq!(e.json()["issues"]["by_class"]["warning"], 1);
+    assert_eq!(e.err, SKIPPED);
+}
+
+#[test]
+fn plan_skips_and_denial_share_one_warning() {
+    let fs = MemFs::new();
+    fs.file("/r/omit", 20, 20)
+        .mkdir_all("/r/locked")
+        .fail_open("/r/locked", libc::EACCES);
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["plan", "--json", "/r", "--exclude", "omit"]), 0);
+    let j = e.json();
+    assert_eq!(j["scan"]["complete"], false);
+    assert_eq!(j["scan_totals"]["skipped"], 1);
+    assert_eq!(j["scan_totals"]["unreadable"], 1);
+    assert_eq!(j["scan_totals"]["errors"], 1);
+    assert_eq!(j["issues"]["total"], 1);
+    assert_eq!(
+        j["issues"]["by_class"],
+        serde_json::json!({"permission_denied": 1})
+    );
+    assert_eq!(
+        e.err,
+        "sweep: scan incomplete (see scan_totals.skipped and issues in the JSON output)\n"
+    );
+}
+
+#[test]
+fn report_scope_and_access_diagnostics() {
+    for command in REPORTS {
+        for (paths, missing, denied, unreadable) in [
+            (vec!["/ok"], false, false, 0),
+            (vec!["/link"], false, false, 0),
+            (vec!["/missing\npath"], true, false, 0),
+            (vec!["/missing\npath", "/ok"], true, false, 0),
+            (vec!["/denied"], false, true, 0),
+            (vec!["/tree"], false, false, 1),
+            (vec!["/ok", "/tree", "/denied"], false, true, 1),
+        ] {
+            let fs = MemFs::new();
+            fs.file("/ok/f", 120_000_000, 120_000_000)
+                .symlink("/link", "/ok")
+                .mkdir_all("/denied")
+                .fail_lstat("/denied", libc::EPERM)
+                .mkdir_all("/tree/locked")
+                .fail_open("/tree/locked", libc::EACCES);
+            let mut e = Env::with(fs);
+            let mut args = vec![command];
+            args.extend_from_slice(&paths);
+            let incomplete = missing || denied || unreadable > 0;
+            let expected = if missing {
+                "sweep: no such file or directory: \"/missing\\npath\"\n"
+            } else {
+                ""
+            };
+            assert_eq!(e.run(&args), i32::from(missing), "{args:?}");
+            assert_eq!(e.err, expected, "{args:?}");
+            assert_eq!(
+                e.out.to_lowercase().contains("incomplete"),
+                incomplete,
+                "{args:?}\n{}",
+                e.out
+            );
+            assert!(!e.out.contains("locations could not be read."));
+            assert_eq!(e.out.contains("EPERM"), denied, "{args:?}");
+            assert_eq!(e.out.contains("EACCES"), unreadable > 0, "{args:?}");
+            assert_eq!(e.out.contains("narrower"), denied || unreadable > 0);
+            assert!(!e.out.contains("Full Disk Access"));
+            args.push("--json");
+            assert_eq!(e.run(&args), i32::from(missing), "{args:?}");
+            assert_eq!(
+                e.err,
+                format!("{}{expected}", if incomplete { INCOMPLETE } else { "" }),
+                "{args:?}"
+            );
+            let j = e.json();
+            assert_eq!(j["schema_version"], 1);
+            assert_eq!(j["kind"], command);
+            assert_eq!(j["scan"]["complete"], !incomplete);
+            let classes = &j["issues"]["by_class"];
+            assert_eq!(
+                classes["operation_not_permitted"].as_u64().unwrap_or(0),
+                u64::from(denied)
+            );
+            assert_eq!(
+                classes["permission_denied"].as_u64().unwrap_or(0),
+                unreadable
+            );
+            if paths == ["/link"] {
+                assert_eq!(classes["warning"], 1);
+            }
+            if command != "files" {
+                let totals = &j[if command == "plan" {
+                    "scan_totals"
+                } else {
+                    "totals"
+                }];
+                assert_eq!(totals["unreadable"], unreadable);
+                assert_eq!(totals["lower_bound"], incomplete);
+                if paths.contains(&"/ok") {
+                    assert_eq!(totals["logical_bytes"], 120_000_000);
+                }
+            } else if paths.contains(&"/ok") {
+                assert_eq!(j["files"][0]["path"], "/ok/f");
+            }
+        }
+    }
+}
+
+#[test]
+fn inaccessible_default_is_incomplete_without_unreadable_nodes() {
+    let fs = MemFs::new();
+    fs.mkdir_all("/home/u/.cache")
+        .mkdir_all("/home/u/Library/Messages")
+        .fail_lstat("/home/u/Library/Messages", libc::EACCES);
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["scan", "--json"]), 0);
+    assert_eq!(e.err, INCOMPLETE);
+    let j = e.json();
+    assert_eq!(j["scan"]["complete"], false);
+    assert_eq!(j["totals"]["unreadable"], 0);
+    assert_eq!(j["issues"]["total"], 1);
+    assert_eq!(j["issues"]["by_class"]["permission_denied"], 1);
+    assert!(!j["targets_not_present"].as_array().unwrap().is_empty());
+
+    let mut empty = Env::with(MemFs::new());
+    assert_eq!(empty.run(&["scan", "--json"]), 1);
+    assert!(empty.out.is_empty());
+    assert!(empty.err.contains("nothing to scan"));
+}
+
+#[test]
+fn capped_issues_preserve_error_priority_and_exact_totals() {
+    for command in REPORTS {
+        let fs = MemFs::new();
+        for i in 0..205 {
+            let p = format!("/tree/d{i:03}");
+            fs.mkdir_all(&p).fail_open(&p, libc::EACCES);
+        }
+        fs.symlink("/a", "/tree")
+            .mkdir_all("/z")
+            .fail_lstat("/z", libc::EPERM);
+        let mut e = Env::with(fs);
+        assert_eq!(e.run(&[command, "/a", "/tree", "/z", "--json"]), 0);
+        assert_eq!(e.err, INCOMPLETE);
+        let j = e.json();
+        assert_eq!(j["scan"]["complete"], false);
+        let issues = &j["issues"];
+        assert_eq!(issues["total"], 207);
+        assert_eq!(
+            issues["by_class"],
+            serde_json::json!({
+                "permission_denied":205, "operation_not_permitted":1, "warning":1
+            })
+        );
+        assert_eq!(issues["truncated"], true);
+        let items = issues["items"].as_array().unwrap();
+        assert_eq!(items.len(), 200);
+        assert_eq!(items[0]["path"], "/tree/d000");
+        assert_eq!(items[199]["path"], "/tree/d199");
+    }
+}
+
+#[test]
+fn report_interruption_by_phase() {
+    for command in REPORTS {
+        let mut e = Env::new();
+        if command != "files" {
+            let cancel = CancelToken::new();
+            cancel.cancel();
+            assert_eq!(e.run_with(cancel, &[command, "--json"]), 130);
+            assert!(e.out.is_empty());
+            assert!(
+                e.err.contains("interrupted during target discovery"),
+                "{}",
+                e.err
+            );
+        }
+        let mut gate = e.fs.gate("/home/u/proj");
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let entered = gate.entered.clone();
+        let canceller = std::thread::spawn(move || {
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            token.cancel();
+        });
+        assert_eq!(e.run_with(cancel, &[command, "~/proj", "--json"]), 130);
+        canceller.join().unwrap();
+        gate.release();
+        assert!(e.err.contains("interrupted"));
+        if matches!(command, "scan" | "files") {
+            let j = e.json();
+            assert_eq!(j["scan"]["interrupted"], true);
+            assert_eq!(j["scan"]["complete"], false);
+            assert!(e.err.contains("partial"));
+        } else {
+            assert!(e.out.is_empty());
+            assert!(!e.err.contains("scan incomplete"));
+            e.cancel_after_scan = true;
+            assert_eq!(e.run(&[command, "~/proj", "--json"]), 130);
+            assert!(e.out.is_empty());
+            assert!(!e.err.contains("scan incomplete"));
+            assert!(
+                e.err.contains(if command == "plan" {
+                    "interrupted during planning"
+                } else {
+                    "interrupted during classification"
+                }),
+                "{}",
+                e.err
+            );
+        }
     }
 }
 
@@ -323,6 +621,40 @@ fn no_default_targets_exist() {
     let mut e = Env::with(MemFs::new());
     assert_eq!(e.run(&[]), 1);
     assert!(e.err.contains("nothing to scan"), "{}", e.err);
+}
+
+#[test]
+fn worker_help_and_effective_settings() {
+    let mut e = Env::new();
+    for command in ["", "scan", "files", "artifacts", "plan", "explore"] {
+        let mut args = vec!["--help"];
+        if !command.is_empty() {
+            args.insert(0, command);
+        }
+        assert_eq!(e.run(&args), 0);
+        assert!(e.err.is_empty());
+        assert!(
+            e.out.contains("0 = automatic") && e.out.contains("1–8"),
+            "{args:?}"
+        );
+        if command == "files" {
+            assert!(e.out.contains("has no effect"));
+            assert!(!e.out.contains("runs those tools"));
+        }
+    }
+    let auto = sweep::scanner::default_workers();
+    assert!((1..=8).contains(&auto));
+    for cmd in REPORTS {
+        for (value, expected) in [(None, auto), (Some("0"), auto), (Some("11"), 11)] {
+            let mut args = vec![cmd, "~/proj", "--json"];
+            if let Some(n) = value {
+                args.extend(["--workers", n]);
+            }
+            assert_eq!(e.run(&args), 0);
+            assert!(e.err.is_empty());
+            assert_eq!(e.json()["scan"]["workers"], expected);
+        }
+    }
 }
 
 #[test]
@@ -654,6 +986,26 @@ fn binary_runs_no_tools_without_probe() {
             .iter()
             .all(|t| t["source"] != "tool")
     );
+    for args in [
+        ["files", "--probe", "--json"],
+        ["scan", "--probe", "--json"],
+    ] {
+        let out = bin()
+            .args(args)
+            .arg(&home)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["kind"],
+            args[0]
+        );
+        assert!(!log.exists(), "{args:?} launched a tool");
+    }
     let plan = run(&["plan", "--json"]);
     assert_eq!(plan.status.code(), Some(0));
     assert!(!log.exists(), "planning executed an external tool");
@@ -1151,6 +1503,8 @@ fn plan_default_filters_and_errors_keep_measurement_independent() {
     assert_eq!(excluded["counts"]["potential"], 0);
     assert_eq!(excluded["scan"]["complete"], false);
     assert_eq!(excluded["scan_totals"]["skipped"], 3);
+    assert_eq!(excluded["issues"]["total"], 0);
+    assert_eq!(e.err, SKIPPED);
     assert_eq!(e.run(&["plan", "--json", "/missing"]), 1);
     assert_eq!(e.json()["roots"][0]["status"], "missing");
     for flags in [

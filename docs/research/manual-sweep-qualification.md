@@ -1,5 +1,10 @@
 # Manual Sweep · V1 acceptance
 
+> **Status, 2026-12-14.** [PR #17](https://github.com/ziflex/sweep/pull/17)
+> integrated the stack at [1fcbf4c](https://github.com/ziflex/sweep/commit/1fcbf4c90b4b6c908ec165e937a9e6df3e724c87).
+> The recommendation and decisions below describe the pre-merge review.
+> See the [current contract](../execution.md) for behavior and limitations.
+
 This review covers [R1](https://github.com/ziflex/sweep/pull/15) at
 `c6b1572aa7ae`, [R2](https://github.com/ziflex/sweep/pull/16) at
 `cc1526ff3381`, the R3 implementation `3e21deedecd6`, the R3a
@@ -120,7 +125,7 @@ exercise real filesystem effects inside the disposable sandbox.
 
 ## Remaining limitations
 
-The [documented races](../execution.md#residual-risks-requiring-approval)
+The [documented races](../execution.md#residual-risks)
 remain. Final-name replacement, relocation of a held parent and implicit
 removal of a late AppleDouble child can escape observation. Live mount
 churn, a blocked syscall's duration and terminal bytes before the input
@@ -130,7 +135,7 @@ establish physical space released.
 
 ## Maintainer decisions
 
-Accept or reject the [hard protection table](../execution.md#hard-protections-for-review)
+Accept or reject the [hard protection table](../execution.md#hard-protections)
 and residual risks for ordinary file-manager use. In particular, writable
 shared directories may permit removing another owner's entry. Local APFS
 can contain synced data. Two restrictions deserve later usability review.

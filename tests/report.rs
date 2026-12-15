@@ -190,7 +190,8 @@ fn incomplete_is_explicit() {
         "INCOMPLETE",
         "[unreadable]",
         "≥",
-        "Full Disk Access",
+        "EPERM",
+        "narrower",
         "TOTAL",
     ] {
         assert!(out.contains(want), "text output lacks {want:?}:\n{out}");

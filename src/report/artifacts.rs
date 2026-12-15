@@ -486,13 +486,7 @@ pub fn write_artifacts_text<W: Write>(
     let home = o.home.as_deref().map(|h| h.as_os_str().as_bytes());
     let tot = &r.totals;
     let dur = round_ns(r.scan.duration_ms.saturating_mul(1_000_000), 10_000_000);
-    let status = if r.scan.interrupted {
-        "INTERRUPTED - partial results"
-    } else if !r.scan.complete {
-        "INCOMPLETE - some locations could not be read"
-    } else {
-        "complete"
-    };
+    let status = super::text::status_line(r.scan.interrupted, r.scan.complete);
     writeln!(
         w,
         "Scanned {} entries in {} ({}); classified with {} rules\n",
@@ -554,13 +548,6 @@ pub fn write_artifacts_text<W: Write>(
             "\nFiltered: figures cover only the selected ecosystems and kinds."
         )?;
     }
-    if tot.lower_bound {
-        writeln!(
-            w,
-            "\n≥ marks figures that are minimums: some entries could not be read."
-        )?;
-    }
-
     if r.classification.unclassified_only {
         writeln!(
             w,
@@ -641,5 +628,5 @@ pub fn write_artifacts_text<W: Write>(
         w,
         "\nLabels describe what a location is, with the evidence shown; they say nothing about whether it may be deleted."
     )?;
-    Ok(())
+    super::text::write_issues(w, o, &r.issues, &r.scan)
 }

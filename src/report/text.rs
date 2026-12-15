@@ -2,7 +2,8 @@
 
 use super::units::{format_bytes, format_ucount, go_duration, round_ns, safe};
 use super::{
-    DiskReport, Entry, FilesReport, Issues, Root, ScanReport, TargetsReport, TextOptions, Totals,
+    DiskReport, Entry, FilesReport, Issues, Root, ScanReport, ScanSection, TargetsReport,
+    TextOptions,
 };
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -50,7 +51,7 @@ fn state_tag(state: &str) -> String {
     }
 }
 
-fn status_line(interrupted: bool, complete: bool) -> &'static str {
+pub(super) fn status_line(interrupted: bool, complete: bool) -> &'static str {
     if interrupted {
         "INTERRUPTED - partial results"
     } else if !complete {
@@ -116,7 +117,7 @@ pub fn write_scan_text<W: Write>(r: &ScanReport, w: W, o: &TextOptions) -> io::R
             ""
         )?;
     }
-    write_issues(&mut t, &r.issues, tot)
+    write_issues(t.w, o, &r.issues, &r.scan)
 }
 
 fn write_root<W: Write>(t: &mut T<'_, W>, root: &Root) -> io::Result<()> {
@@ -203,10 +204,10 @@ fn write_children<W: Write>(t: &mut T<'_, W>, e: &Entry, level: usize) -> io::Re
 fn class_hint(class: &str) -> &str {
     match class {
         "operation_not_permitted" => {
-            "operation not permitted - usually macOS privacy protection; grant Full Disk Access to your terminal to include these"
+            "operation not permitted (EPERM) - possible sandbox, privacy or other system restriction"
         }
         "permission_denied" => {
-            "permission denied - owned by another user or restricted; sweep never requests elevated privileges"
+            "permission denied (EACCES) - check file and parent directory permissions or access rules"
         }
         "vanished" => "path does not exist (or disappeared during the scan)",
         "changed" => {
@@ -219,26 +220,43 @@ fn class_hint(class: &str) -> &str {
     }
 }
 
-fn write_issues<W: Write>(t: &mut T<'_, W>, is: &Issues, tot: &Totals) -> io::Result<()> {
-    if is.total == 0 {
-        return Ok(());
-    }
-    if tot.not_scanned > 0 {
+pub(super) fn write_classes(w: &mut impl Write, is: &Issues) -> io::Result<()> {
+    if is.by_class.contains_key("operation_not_permitted")
+        || is.by_class.contains_key("permission_denied")
+    {
         writeln!(
-            t.w,
-            "\nPartial scan: {} directories were not reached. Figures marked ≥ are lower bounds.",
-            format_ucount(tot.not_scanned)
-        )?;
-    } else if tot.unreadable > 0 {
-        writeln!(
-            t.w,
-            "\nIncomplete scan: {} locations could not be read. Figures marked ≥ are lower bounds, not zero.",
-            format_ucount(tot.unreadable)
+            w,
+            "  Try a narrower scan first. Sweep never requests elevated privileges."
         )?;
     }
     for (c, n) in &is.by_class {
-        writeln!(t.w, "  {n:>5}  {}", class_hint(c))?;
+        writeln!(w, "  {n:>5}  {}", class_hint(c))?;
     }
+    Ok(())
+}
+
+pub(super) fn write_issues<W: Write>(
+    w: W,
+    o: &TextOptions,
+    is: &Issues,
+    scan: &ScanSection,
+) -> io::Result<()> {
+    let mut t = T {
+        w,
+        home: home_bytes(o),
+    };
+    if !scan.complete {
+        writeln!(
+            t.w,
+            "\n{} scan. Missing measurements are unknown. Figures marked ≥ are lower bounds.",
+            if scan.interrupted {
+                "Partial"
+            } else {
+                "Incomplete"
+            }
+        )?;
+    }
+    write_classes(&mut t.w, is)?;
     let mut shown = 0;
     for it in &is.items {
         if it.warning || shown >= 5 {
@@ -247,7 +265,14 @@ fn write_issues<W: Write>(t: &mut T<'_, W>, is: &Issues, tot: &Totals) -> io::Re
         writeln!(t.w, "  e.g. {}: {}", t.display(&it.raw_path), it.message)?;
         shown += 1;
     }
-    if is.truncated || is.total > shown {
+    if is.truncated {
+        writeln!(
+            t.w,
+            "  (--json lists the first {} issues of {})",
+            is.items.len(),
+            is.total
+        )?;
+    } else if is.total > shown {
         writeln!(t.w, "  (use --json for the full list)")?;
     }
     Ok(())
@@ -311,24 +336,7 @@ pub fn write_files_text<W: Write>(r: &FilesReport, w: W, o: &TextOptions) -> io:
             r.matched.count - r.files.len()
         )?;
     }
-    let c = |k: &str| r.issues.by_class.get(k).copied().unwrap_or(0) as u64;
-    let unreadable = c("operation_not_permitted") + c("permission_denied") + c("error");
-    let tot = Totals {
-        logical_bytes: 0,
-        allocated_bytes: 0,
-        unique_bytes: 0,
-        files: 0,
-        dirs: 0,
-        symlinks: 0,
-        others: 0,
-        unreadable,
-        not_scanned: 0,
-        skipped: 0,
-        warnings: 0,
-        errors: 0,
-        lower_bound: false,
-    };
-    write_issues(&mut t, &r.issues, &tot)
+    write_issues(t.w, o, &r.issues, &r.scan)
 }
 
 /// Renders a targets report.

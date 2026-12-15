@@ -162,6 +162,106 @@ fn explicit_themes_only_colour_interactive_output() {
     }
 }
 
+// HOME does not redirect the four fixed macOS targets. Keep their
+// metadata and contents outside this test, even on a developer machine.
+fn restricted_defaults(home: &Path, term: &str) -> Command {
+    let mut c = Command::new("/usr/bin/sandbox-exec");
+    c.args([
+        "-p",
+        r#"(version 1)
+        (allow default)
+        (deny file-read* (subpath "/Library/Caches") (subpath "/Library/Logs")
+            (subpath "/private/var/folders") (subpath "/private/var/tmp")
+            (subpath "/private/etc/homebrew") (subpath "/opt/homebrew"))"#,
+        env!("CARGO_BIN_EXE_sweep"),
+    ])
+    .env_clear()
+    .env("TERM", term)
+    .env("HOME", home)
+    .env("TMPDIR", home)
+    .env("GOENV", "off")
+    .env("HOMEBREW_CACHE", home.join("brew-cache"))
+    .env("HOMEBREW_PREFIX", home.join("brew"))
+    .env("PATH", "/usr/bin:/bin")
+    .current_dir(home);
+    c
+}
+
+#[test]
+fn terminal_capabilities_control_report_progress_and_exploration() {
+    let d = tempfile::tempdir_in("/private/tmp").unwrap();
+    let h = d.path();
+    std::fs::create_dir_all(h.join("Library/Caches/app")).unwrap();
+    let check = restricted_defaults(h, "dumb")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(check.status.success());
+    let j: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(j["issues"]["by_class"]["operation_not_permitted"], 4);
+    assert_eq!(j["scan"]["complete"], false);
+    for (term, args, progress, code) in [
+        ("dumb", &[][..], false, 0),
+        ("dumb", &["scan", "."], false, 0),
+        ("dumb", &["explore", "."], false, 1),
+        ("xterm", &["scan", "."], true, 0),
+        ("xterm", &["--no-progress"], false, 0),
+        ("xterm", &["scan", ".", "--no-progress"], false, 0),
+    ] {
+        let mut p = Pty::open(100, 30);
+        let before = tcgetattr(&p.slave).unwrap();
+        let child = restricted_defaults(h, term)
+            .args(args)
+            .stdin(p.stdio())
+            .stdout(p.stdio())
+            .stderr(p.stdio())
+            .spawn()
+            .unwrap();
+        assert_eq!(wait_exit(child).code(), Some(code));
+        p.drain();
+        assert_eq!(modes(&before), modes(&tcgetattr(&p.slave).unwrap()));
+        assert!(!contains(&p.seen, ENTER_ALT));
+        assert!(contains(
+            &p.seen,
+            if code == 0 {
+                b"Scanned "
+            } else {
+                b"interactive terminal"
+            }
+        ));
+        assert_eq!(contains(&p.seen, b"\x1b[K"), progress, "{term} {args:?}");
+        assert_eq!(p.seen.contains(&0x1b), progress);
+    }
+    let mut p = Pty::open(100, 30);
+    let before = tcgetattr(&p.slave).unwrap();
+    let child = restricted_defaults(h, "xterm")
+        .stdin(p.stdio())
+        .stdout(p.stdio())
+        .stderr(p.stdio())
+        .spawn()
+        .unwrap();
+    p.wait_for(ENTER_ALT);
+    p.wait_for(b" sweep ");
+    p.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    p.drain();
+    assert_restored(&p, &before);
+
+    for term in ["xterm", "dumb"] {
+        let mut p = Pty::open(100, 30);
+        let out = restricted_defaults(h, term)
+            .stdin(p.stdio())
+            .stdout(Stdio::piped())
+            .stderr(p.stdio())
+            .output()
+            .unwrap();
+        p.drain();
+        assert!(out.status.success() && contains(&out.stdout, b"Scanned "));
+        assert!(!out.stdout.contains(&0x1b));
+        assert_eq!(p.seen.contains(&0x1b), term == "xterm");
+    }
+}
+
 /// Ignored by default: bare `sweep` scans the default targets, and some of
 /// them are system locations (`/Library/Caches`, `/opt/homebrew`, ...) that
 /// a fake `HOME` cannot redirect. Metadata only; it quits after the first
@@ -1010,13 +1110,16 @@ fn cleanup_review_restores_the_terminal_without_mutation() {
     .unwrap();
     std::fs::create_dir_all(h.join("proj/target")).unwrap();
     std::fs::write(h.join("proj/target/CACHEDIR.TAG"), "").unwrap();
+    // One intentionally unobserved sibling blocks the Cargo unit on
+    // both registered Darwin temp storage and a custom TMPDIR.
+    std::fs::write(h.join("proj/target/review-gap"), b"excluded").unwrap();
     let artifact = h.join("proj/target/object");
     std::fs::write(&artifact, b"review fixture").unwrap();
     let before_bytes = std::fs::read(&artifact).unwrap();
     let mut pty = Pty::open(120, 30);
     let before = tcgetattr(&pty.slave).unwrap();
     let child = sweep(&h)
-        .args(["explore", "proj"])
+        .args(["explore", "proj", "--exclude", "review-gap"])
         .stdin(pty.stdio())
         .stdout(pty.stdio())
         .stderr(pty.stdio())
@@ -1054,8 +1157,7 @@ fn cleanup_review_restores_the_terminal_without_mutation() {
     pty.send(b"D");
     pty.wait_for(b"overlap;");
     pty.seen.clear();
-    // Native temporary fixtures may also carry the registered macOS temp
-    // label; inspect the blocked view rather than assuming eligibility.
+    // Potential → Selected → Blocked (the excluded sibling above).
     pty.send(b"vv");
     pty.wait_for(b"/target");
     pty.send(b"Wx"); // Manual Sweep is unavailable throughout Review.

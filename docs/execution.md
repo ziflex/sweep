@@ -1,14 +1,10 @@
-# Manual removal · Tasks 7b.R1–R3b
+# Manual removal
 
-**Draft, pending maintainer approval.** The integrated version is read-only.
-[7b.R1](https://github.com/ziflex/sweep/pull/15) provides the private native
-engine. [7b.R2](https://github.com/ziflex/sweep/pull/16) connects it to the
-explorer. [R3 acceptance](research/manual-sweep-qualification.md) records
-the fixes, production checks and integration recommendation for the stack.
-This draft enables permanent deletion in the interactive
-explorer on Apple silicon with writable local APFS. It adds no destructive
-command, flag, public executor, Trash, backup or undo. See
-[controls and screenshots](tui.md#manual-sweep).
+Only the native interactive explorer on Apple silicon can permanently
+remove ordinary marked entries, on writable local APFS. The CLI has no
+destructive command or flag. Cargo Review and live inspection stay
+read-only. See the [controls and screenshots](tui.md#manual-sweep) and
+[historical qualification](research/manual-sweep-qualification.md).
 
 ## Confirmation boundary
 
@@ -68,7 +64,7 @@ their independent rules, including writer checks. Their handles, reports
 and affirmative evidence can never initiate removal. The executor neither
 enumerates processes nor runs tools.
 
-## Hard protections for review
+## Hard protections
 
 | Subject | Behavior |
 |---|---|
@@ -91,8 +87,7 @@ selection. A writable shared directory can contain files owned by someone
 else. Local APFS can also host synced data, application state and private
 documents. Neither a successful check nor an absent label implies that
 deletion is advisable. There is no process exclusion or synchronization
-with another machine. Maintainers still need to accept these boundaries
-and the residual risks before integration.
+with another machine. Review the [residual risks](#residual-risks) before confirming.
 
 The blanket protection of `/private/var` also excludes per-user temporary
 caches under `/private/var/folders`. The whole-request veto on special
@@ -194,7 +189,7 @@ open references, snapshots and shared extents can keep storage allocated.
 No byte savings are inferred from removal. A crash can lose this in-memory
 report.
 
-## Residual risks requiring approval
+## Residual risks
 
 The [7a.D–7a.D.1 evidence](research/execution-safety/README.md) and
 [7b.0–7b.0a proposal](https://github.com/ziflex/sweep/pull/14) are historical.

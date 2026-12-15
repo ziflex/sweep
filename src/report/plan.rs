@@ -405,6 +405,12 @@ pub struct PlanReport {
     estimate_limitation: &'static str,
 }
 
+impl PlanReport {
+    pub(crate) fn complete(&self) -> bool {
+        self.scan.complete
+    }
+}
+
 pub fn build_plan(
     plan: &Plan<'_>,
     selection: &Selection,
@@ -932,6 +938,10 @@ pub fn write_plan_text<W: Write>(r: &PlanReport, mut w: W, o: &TextOptions) -> i
             "  {} scan issues, {} skipped entries",
             r.issues.total, r.scan_totals.skipped
         )?;
+        super::text::write_classes(&mut w, &r.issues)?;
+        if r.issues.truncated {
+            writeln!(w, "  Showing the first {} issues", r.issues.items.len())?;
+        }
         for issue in &r.issues.items {
             writeln!(
                 w,

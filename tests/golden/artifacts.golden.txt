@@ -8,8 +8,6 @@ Storage by ecosystem (each entry's own bytes are counted in exactly one group)
  ≥ 266.4 KB  ≥ 250.2 KB            unclassified (no label describes it)
    ≥ 3.5 MB    ≥ 3.5 MB            TOTAL (equals the scan total)
 
-≥ marks figures that are minimums: some entries could not be read.
-
 Artifacts (7 of 7 shown; subtree sizes, which can include nested artifacts)
   ALLOCATED  CONFIDENCE  ECOSYSTEM/KIND   PATH
      2.0 MB  recognized  rust/build       ~/work/app/target
@@ -28,3 +26,8 @@ Artifacts (7 of 7 shown; subtree sizes, which can include nested artifacts)
              Claude Code settings - layout evidence, rule claude.settings, source claude-code-docs
 
 Labels describe what a location is, with the evidence shown; they say nothing about whether it may be deleted.
+
+Incomplete scan. Missing measurements are unknown. Figures marked ≥ are lower bounds.
+  Try a narrower scan first. Sweep never requests elevated privileges.
+      1  operation not permitted (EPERM) - possible sandbox, privacy or other system restriction
+  e.g. ~/locked: open: operation not permitted

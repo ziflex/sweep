@@ -93,6 +93,9 @@ impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
     }
 }
 
+const WORKER_HELP: &str =
+    "Maximum concurrent directory reads (0 = automatic, available CPUs clamped to 1–8)";
+
 const LONG_ABOUT: &str =
     "sweep measures where storage goes on macOS. Reports are read-only. Only an explicitly confirmed interactive Sweep permanently deletes selected entries.
 
@@ -150,6 +153,7 @@ for permanent deletion with explicit confirmation. Requires an interactive termi
     #[command(after_help = "Examples:
   sweep files ~ --min-size 500MB
   sweep files ~/Developer --top 20 --sort logical")]
+    #[command(mut_arg("probe", |arg| arg.help("Accepted for compatibility only. This flag has no effect on files and runs no tools.")))]
     Files {
         /// Only files with at least this allocated size
         #[arg(long, default_value = "100MB")]
@@ -167,7 +171,8 @@ for permanent deletion with explicit confirmation. Requires an interactive termi
 which tool or ecosystem an entry belongs to, what role it plays and how sure that is.
 Labels come from registered locations, documented layouts, project markers
 (Cargo.toml, package.json, ...) and naming conventions, always with the evidence;
-nothing is read from file contents and no tool is executed.
+classification uses scanned metadata. Discovery can read configuration files
+and --probe allows external tool queries.
 
 Sizes are exact for what was scanned. Each entry's own bytes are counted in exactly one group,
 so the groups plus the unclassified storage add up to the scan total.
@@ -292,8 +297,7 @@ struct ScanInput {
     /// Not available: symbolic links are never followed (deferred)
     #[arg(long, hide = true)]
     follow_symlinks: bool,
-    /// Maximum concurrent directory reads (default min(2*CPUs, 16))
-    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    #[arg(long, help = WORKER_HELP, default_value_t = 0, allow_negative_numbers = true)]
     workers: i64,
     /// Disable the progress line on stderr
     #[arg(long)]
@@ -320,8 +324,7 @@ struct ExploreArgs {
     /// Not available: symbolic links are never followed (deferred)
     #[arg(long, hide = true)]
     follow_symlinks: bool,
-    /// Maximum concurrent directory reads (default min(CPUs, 8))
-    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    #[arg(long, help = WORKER_HELP, default_value_t = 0, allow_negative_numbers = true)]
     workers: i64,
     #[command(flatten)]
     probe: ProbeArgs,
@@ -574,8 +577,8 @@ fn report_requested(a: &ScanArgs, m: &clap::ArgMatches) -> bool {
         || m.value_source("top") == Some(ValueSource::CommandLine)
 }
 
-/// Message for `sweep explore` without a terminal.
-pub const EXPLORE_NEEDS_TERMINAL: &str = "'explore' needs an interactive terminal (stdin and stdout must be a TTY); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output";
+/// Message for `sweep explore` without a capable terminal.
+pub const EXPLORE_NEEDS_TERMINAL: &str = "'explore' needs an interactive terminal (stdin and stdout must be a TTY and TERM must not be dumb); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output";
 
 fn explorer_theme(getenv: &GetEnv) -> crate::tui::Theme {
     use crate::tui::Theme;
@@ -775,7 +778,12 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
     if a.common.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, a.common.input.json, explicit, meta.default_targets)
+    let scope = if explicit {
+        ReportScope::Explicit
+    } else {
+        ReportScope::DefaultTargets
+    };
+    finish(d, &res, a.common.input.json, scope)
 }
 
 fn compile_exclude<P: Provider>(d: &Deps<'_, P>, raw: &[String]) -> Result<Exclude, Fail> {
@@ -815,30 +823,49 @@ fn scan<P: Provider>(
     res.map_err(|e| Fail::Exit(EXIT_ERROR, e.to_string()))
 }
 
+enum ReportScope<'a> {
+    DefaultTargets,
+    Explicit,
+    Plan(&'a report::PlanReport),
+}
+
 /// Prints stderr diagnostics (never on stdout, so JSON stays clean) and maps
 /// the outcome to an exit status.
 fn finish<P: Provider>(
     d: &mut Deps<'_, P>,
     res: &ScanResult,
     json: bool,
-    explicit: bool,
-    default_targets: bool,
+    scope: ReportScope<'_>,
 ) -> Res {
-    let interrupted = res.info().interrupted;
-    if json && !res.complete_with(default_targets) && !interrupted {
-        let _ = writeln!(
-            d.stderr,
-            "sweep: scan incomplete: {} locations could not be read (see issues in the JSON output)",
-            res.totals().unreadable
-        );
-    }
-    if interrupted {
+    if res.info().interrupted {
         return Err(Fail::Exit(
             EXIT_INTERRUPTED,
             "interrupted: results are partial".into(),
         ));
     }
-    if explicit {
+    let default_targets = matches!(scope, ReportScope::DefaultTargets);
+    let complete = match scope {
+        ReportScope::Plan(plan) => plan.complete(),
+        _ => res.complete_with(default_targets),
+    };
+    if json && !complete {
+        // Only planning treats skips as lost coverage. A warning-only issue
+        // (e.g. a symlink root) need not explain the incompleteness.
+        let fields = if matches!(scope, ReportScope::Plan(_)) && res.totals().skipped > 0 {
+            if res.complete() {
+                "scan_totals.skipped"
+            } else {
+                "scan_totals.skipped and issues"
+            }
+        } else {
+            "issues"
+        };
+        let _ = writeln!(
+            d.stderr,
+            "sweep: scan incomplete (see {fields} in the JSON output)"
+        );
+    }
+    if !default_targets {
         let missing: Vec<String> = res
             .roots()
             .iter()
@@ -922,7 +949,7 @@ fn run_files<P: Provider>(
     if t.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, t.input.json, true, false)
+    finish(d, &res, t.input.json, ReportScope::Explicit)
 }
 
 struct ArtifactArgs<'x> {
@@ -1028,7 +1055,7 @@ fn run_artifacts<P: Provider>(
     if t.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, t.input.json, true, false)
+    finish(d, &res, t.input.json, ReportScope::Explicit)
 }
 
 fn run_plan<P: Provider>(
@@ -1086,7 +1113,7 @@ fn run_plan<P: Provider>(
         return Err(interrupted());
     }
     d.emit(&rep, input.json, |r, w, o| report::write_plan_text(r, w, o))?;
-    finish(d, &res, input.json, true, false)
+    finish(d, &res, input.json, ReportScope::Plan(&rep))
 }
 
 fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) -> Res {

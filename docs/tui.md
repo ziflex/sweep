@@ -2,8 +2,8 @@
 
 The keyboard-driven explorer uses one immutable result to navigate, sort,
 filter, search, inspect and mark entries. Marking changes nothing on disk.
-This draft adds [manual Sweep](#manual-sweep), a permanent deletion action
-with explicit confirmation. The integrated version remains read-only.
+Only [manual Sweep](#manual-sweep) can delete entries, after explicit
+confirmation. Rescans and live inspections make new observations.
 Cargo Review is separate and cannot delete anything.
 
 ```bash
@@ -19,15 +19,15 @@ sweep --json                  # report options always print the report
 Bare `sweep` opens the explorer only when **stdin and stdout are both
 terminals** (and `TERM` is not `dumb`) and no report-only option is given
 (`--json`, `--depth`, `--top`, `--no-progress`, `--timings`). Otherwise it
-prints exactly the report it printed before this feature. `sweep explore`
-without a terminal exits 1 with:
+prints the [default-target report](cli.md). `sweep explore`
+without a capable terminal exits 1 with:
 
 ```text
-sweep: 'explore' needs an interactive terminal (stdin and stdout must be a TTY); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output
+sweep: 'explore' needs an interactive terminal (stdin and stdout must be a TTY and TERM must not be dumb); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output
 ```
 
-and writes nothing to stdout. Escape sequences are only ever written to a
-terminal, never to redirected output.
+and writes nothing to stdout. Progress requires a terminal on stderr with
+`TERM` other than `dumb`. Redirected streams receive no terminal controls.
 
 Options shared with `scan`: `--exclude`, `--cross-devices`, `--workers`,
 `--probe`; `--sort allocated|logical` sets the initial measure and
@@ -85,29 +85,33 @@ The test prints each captured frame as JSON after the `FRAME` marker.
 
 ## Screens
 
-The text examples below are the golden renders from `tests/golden/tui-*.txt` (colour
-removed; `<t>` replaces wall-clock durations).
+Captures are the golden renders from `tests/golden/tui-*.txt` with colour
+and blank rows removed. `<t>` replaces wall-clock durations. The in-memory
+provider used for these listings has no native executor, so the footer
+shows **Sweep unavailable**. See [manual Sweep](#manual-sweep) for the
+native controls.
 
 Explorer (120×40, trimmed): selection mark, size (`≥` for lower bounds), bar
 and percentage of the parent in the active measure, type, name, entry count
 and modification date.
 
 ```text
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search                          allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  /r  INCOMPLETE
-         Size                       % Type  Name                                                        Items Modified
-     420.0 MB █████████▍        58.3% dir   cache/                                                          4 2024-01-02
-     300.0 MB ██████▋           41.7% dir   apps/                                                           2 2024-01-02
-       4.1 KB                    0.0% file  .hidden                                                           2024-01-02
-       4.1 KB                    0.0% file  名前.txt                                                          2024-01-02
-          0 B                    0.0% dir   empty/                                                          0 2024-01-02
- ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I details · F search · ? …
+         Size                       % Type  Label                  Name                                 Items Modified
+     420.0 MB █████████▍        58.3% dir                          cache/                                   4 2024-01-02
+     300.0 MB ██████▋           41.7% dir                          apps/                                    2 2024-01-02
+       4.1 KB                    0.0% file                         .hidden                                    2024-01-02
+       4.1 KB                    0.0% file                         名前.txt                                   2024-01-02
+          0 B                    0.0% dir                          empty/                                   0 2024-01-02
+ W Sweep unavailable · ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I d…
 ```
 
 Overview: totals, requested locations with their status (covered and
 duplicate roots are dimmed and never added), volumes.
 
 ```text
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  Requested locations (3)  INCOMPLETE
  Scanned 11 entries in <t> · INCOMPLETE: 1 requested location is missing; ≥ marks lower bounds
  Allocated ≥ 720.0 MB · logical ≥ 720.0 MB · unique ≥ 420.0 MB · 7 files · 4 dirs (overlaps counted once)
@@ -116,39 +120,54 @@ duplicate roots are dimmed and never added), volumes.
      720.0 MB ████████████████ 100.0% /r
      420.0 MB █████████▍        58.3% /r/cache  (included in /r)
  !           ? /nope  (missing)
+ W Sweep unavailable · ↑↓ move · Enter open · Tab views · m measure · i/I details · F search · r rescan · ? help · q qu…
 ```
 
 Largest files and selection (80×24): `+` marks an entry included through a
 selected directory; the second hard link is marked `(link)`.
 
 ```text
+ sweep  1  2  Largest files  4  5  6  7                 allocated · sort size ↓
  Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB · <t>
-         Size      % Path
-     300.0 MB  41.7% /r/apps/big.bin
-+    300.0 MB  41.7% /r/cache/hl (link)
-+    120.0 MB  16.7% /r/cache/data
+         Size      % Label            Path
+     300.0 MB  41.7%                  /r/apps/big.bin
++    300.0 MB  41.7%                  /r/cache/hl (link)
++    120.0 MB  16.7%                  /r/cache/data
  ● 1 selected · 420.0 MB allocated
+ W Sweep unavailable · ↑↓ move · Enter go to · Space select · t threshold · / f…
 ```
 
 ```text
- Selected entries · W reviews permanent deletion
- 1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · allocated 420.0 MB (per path)
- Unique within the selection 420.0 MB · 300.0 MB also linked from outside it (1 file)
+ sweep  1  2  3  Selection  5  6  7                     allocated · sort path ↑
+ Selected entries · Sweep unavailable
+ 1 selected (0 inside a selected directory, counted once) · logical 420.0 MB · …
+ Unique within the selection 420.0 MB · 300.0 MB also linked from outside it (1…
+         Size      % Type  Label            Path
+*    420.0 MB  58.3% dir                    /r/cache/
+ ● 1 selected · 420.0 MB allocated
+ W Sweep unavailable · Enter go to · Space/- remove · U clear all · i/I details…
 ```
 
 Hostile names are quoted and escaped, never interpreted
 (`tests/golden/tui-hostile-120x40.txt`):
 
 ```text
-       4.1 KB ██▎               14.3% file  "\x1b[2Jclear"
-       4.1 KB ██▎               14.3% file  "tab\there"
-       4.1 KB ██▎               14.3% file  "‮evil.txt"
-       4.1 KB ██▎               14.3% file  日本語のファイル名.txt
-       4.1 KB ██▎               14.3% file  "\xff\xferaw"
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort name ↑
+ /r
+         Size                       % Type  Label                  Name                                 Items Modified
+       4.1 KB ██▎               14.3% file                         "\x1b[2Jclear"                             2024-01-02
+       4.1 KB ██▎               14.3% file                         é                                          2024-01-02
+       4.1 KB ██▎               14.3% file                         "tab\there"                                2024-01-02
+       4.1 KB ██▎               14.3% file                         é                                          2024-01-02
+       4.1 KB ██▎               14.3% file                         "\u202eevil.txt"                           2024-01-02
+       4.1 KB ██▎               14.3% file                         日本語のファイル名.txt                     2024-01-02
+       4.1 KB ██▎               14.3% file                         "\xff\xferaw"                              2024-01-02
+ W Sweep unavailable · ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I d…
 ```
 
 Layouts degrade down to 40×10; below that a "terminal too small" message is
-shown. Help scrolls by wrapped rows using ↑/↓, PgUp/PgDn and Home/End.
+shown with the required size and the current way to quit, return or cancel.
+Help scrolls by wrapped rows using ↑/↓, PgUp/PgDn and Home/End.
 Details are a side panel from 120 columns, a modal below.
 
 Details scroll (`tests/golden/tui-details-scroll-{top,end}-40x12.txt`,
@@ -160,7 +179,7 @@ size; unreadable and not-scanned entries keep their state, never zero.
 
 ```text
  sweep  1       allocated · sort size ↓
- …┌ Details · Esc closes ↓27 more ───┐前
+ …┌ Details · Esc closes ↓30 more ───┐前
   │Path           /r/very-long-direct│
   │               ory-name-that-will-│…
   │               not-fit/深い階層の │
@@ -201,21 +220,23 @@ the explorer works without labels. A rescan invalidates the analysis with its
 result.
 
 ```text
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  Storage by ecosystem · allocated · each entry's own bytes in exactly one group · g changes grouping
          Size      %   Sources Group
        2.0 MB  57.1%         3 Rust
      500.0 KB  14.2%         2 Node.js
        1.0 MB  28.7%           unclassified: no label describes it (Enter: where it sits)
+ W Sweep unavailable · ↑↓ move · Enter artifacts of the group · g grouping · u unclassified · m measure · i/I details ·…
 ```
 
 ```text
- sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts             allocated · sort size ↓
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  Rust · 3 sources · allocated attributed · subtree sizes overlap · * tool home or project (other contents) · Esc back
    Attributed     Subtree Root conf. Ecosystem/kind     Path
        2.0 MB      2.0 MB recognized rust/build         /r/app/target
        4.1 KB      4.1 KB inferred   rust/source*       /r/app/src
           0 B      2.0 MB inferred   rust/project*      /r/app
+ W Sweep unavailable · ↑↓ move · Enter go to · Space select · Esc back · m measure · i/I details · ? help
 ```
 
 ## Keymap
@@ -239,7 +260,7 @@ result.
 | `i` | details of the highlighted entry (side panel from 120 columns, otherwise a modal); again closes the panel |
 | `I` | open the details panel if needed and focus it, so the movement keys scroll it (a modal is always focused) |
 | in details: ↑/k ↓/j · PgUp PgDn ^U ^D · Home/g End/G · Esc | scroll a line · a page · to the top / end · return focus to the list (panel) or close (modal) |
-| `W` outside Review | prepare a manual Sweep of ordinary marks (draft) |
+| `W` outside Review | prepare a manual Sweep of ordinary marks |
 | `x` or Ctrl+C during manual Sweep preparation or execution | request cancellation. Press Ctrl+C while cancelling to quit |
 | `V` outside Review | reopen the latest Sweep report in this session |
 | `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
@@ -256,7 +277,7 @@ can never run commands. The manual confirmation also ignores paste.
 
 ## Manual Sweep
 
-This draft supports the native Apple silicon explorer on writable local
+Manual Sweep requires the native Apple silicon explorer on writable local
 APFS with ordinary account permissions. Other providers and unsupported
 architectures show **Sweep unavailable**. On the native explorer, an
 unsupported volume, account, object, incomplete selection or detected hard
@@ -275,11 +296,11 @@ protection stops preparation with a reason. There is no override. Read the
    Classification shows representative direct and inherited labels,
    or an unavailable warning if analysis was unfinished. Labels are
    advisory. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
-3. **Choose.** Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
+3. **Choose.** There is no Trash, backup or undo. Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
    confirmation. To permanently delete, use → or Tab to focus **Delete
    permanently**, then press Enter after the new focus appears. ← or Tab
    pressed before that frame resets focus to **Cancel**. A resize
-   resets the choice. There is no Trash, backup or undo.
+   resets the choice.
 4. **Follow progress.** The worker validates the full request again and
    checks each operation before removal. The current path and counts are
    sampled. Short operations may finish between frames. During preparation,
@@ -337,7 +358,7 @@ The native filesystem checks use separate confined fixtures.
 | Phase | Meaning | Ctrl+C |
 |---|---|---|
 | Initializing | before the first scan request | quit |
-| Discovering | resolving default targets (env, config files, `--probe`) on the engine pool | cancel → Failed ("press r") |
+| Discovering | resolving target locations for classification and any default roots (environment, supported configuration and optional `--probe`) on the engine pool | cancel → Failed ("press r") |
 | Scanning (resolving / traversing) | `scanner::Phase` from the progress snapshot | cancel → partial initial result; original retained for rescans |
 | Scanning (finalizing) | `ScanBuilder::finish`: bounded CPU, not interruptible | initial: message only; rescan: discard replacement when it arrives |
 | Cancelling | cancellation sent; partial initial result or retained original follows promptly | quit at once (exit 130) |
@@ -737,6 +758,7 @@ and an interrupted initial scan requires a new scan before planning.
 | `U` | Clear the entire review selection (asks first) |
 | `D` | Full-plan diagnostics; Enter opens the corresponding observations |
 | `V` | Scrollable summary of every selected unit, including hidden units |
+| `L` / `x` in the summary | [Inspect the full selection live](#inspecting-a-cleanup-selection) / cancel inspection |
 | `x` / `p` | Cancel preparation / prepare or retry preparation or a failed candidate list |
 | Esc | Leave input/details/summary, then return to the originating workspace |
 
@@ -775,9 +797,11 @@ known. Competing observations have no authoritative consolidated measurement;
 their individual measurements and restrictions remain inspectable.
 
 Rows reserve space for the project path before showing the profile and
-file allocation estimate. Long paths keep their ending, including the
-project name before `target` when space permits. Press Enter for the full
-path and estimate details.
+file allocation estimate. Visible rows share one layout: a field appears
+on every row or none, and a narrow list drops column padding on every row
+together. Long paths keep their ending, including the project name before
+`target` when space permits. Press Enter for the full path and estimate
+details.
 
 Details use the planner's assessment and qualifications: classification and
 provenance, policy evidence and release applicability, scope, effects, impacts,
@@ -832,7 +856,11 @@ cancellation, scroll to examine each unit and its requirements, or press
 navigating, selecting and filtering never initiate native inspection.
 
 The interval, process coverage, individual findings and outstanding
-requirements appear above the snapshot assessment. Each check names its
+requirements appear above the snapshot assessment. Review compares
+[current locations and sources](qualification.md#registry-comparison) and
+[relevant roots and aliases](qualification.md#root-context-equivalence).
+Known process use can block a unit. Quiet coverage leaves writer absence
+indeterminate. Each check names its
 source. Scroll through representative paths, repeated observations omitted
 from the display, coverage gaps and independent contradictions. The initial
 and final mount tables are labelled separately. A drift finding calls for a
