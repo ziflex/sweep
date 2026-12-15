@@ -486,6 +486,10 @@ tui::sweep::tests::stop_before_or_after_confirmation_during_preflight
 tui::sweep::tests::rapid_prepare_cancel_keeps_one_outstanding_job
 tui::sweep::tests::ctrl_c_escalates_only_on_press_while_cancelling
 tui::sweep::tests::cancelled_refresh_never_reinstalls_old_measurements
+tui::sweep::tests::report_needs_fresh_navigation_after_refresh
+tui::sweep::tests::report_scanner_loss_and_quit
+tui::sweep::tests::report_missing_folder_on_incomplete_refresh
+tui::sweep::tests::themes::report_controls_at_every_size
 tui::sweep::tests::nested_classification_is_advisory_and_paths_are_escaped
 tui::sweep::tests::gated_call_retains_result_and_blocks_conflicts
 tui::sweep::tests::shutdown_retains_inflight_receipt_without_joining

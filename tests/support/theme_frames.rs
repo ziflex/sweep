@@ -244,6 +244,41 @@ fn explorer_and_confirmation() {
 }
 
 #[test]
+fn report_controls_at_every_size() {
+    let Case { mut t, fs, .. } = case(Behavior::Remove, false);
+    let mut gate = fs.gate_resolve("/r");
+    prompt(&mut t);
+    accept(&mut t);
+    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    gate.entered.recv_timeout(WAIT).unwrap();
+    for ready in [false, true] {
+        if ready {
+            gate.release();
+            finished(&mut t);
+        }
+        for (w, h) in [(40, 10), (80, 24), (120, 40)] {
+            t.resize(w, h);
+            let text = screen_text(&frames(&mut t, "")[1]);
+            assert!(text.contains("Removal complete"));
+            if ready {
+                assert!(text.contains("Measurements refreshed"));
+                assert!(
+                    text.contains("1 Overview · Enter/Esc back · q quit"),
+                    "{text}"
+                );
+            } else {
+                assert!(text.contains("Overview available after refresh"));
+                assert!(
+                    text.contains("x Stop refresh · q Quit · Ctrl+C twice"),
+                    "{text}"
+                );
+                assert!(!text.contains("1 Overview"));
+            }
+        }
+    }
+}
+
+#[test]
 fn views_and_overlays() {
     let Case { mut t, .. } = sample();
     let before = frames(&mut t, "");

@@ -617,7 +617,7 @@ fn interactive_native_sweep() {
             assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
             assert!(t.settle());
             let screen = t.render();
-            assert!(screen.contains("6 confirmed removed") && screen.contains("Completed"));
+            assert!(screen.contains("6 confirmed removed") && screen.contains("Removal complete"));
             assert!(t.app().selection.set.is_empty());
             let now = t.app().result().unwrap();
             assert_ne!(now.identity(), &before);
@@ -685,7 +685,7 @@ fn measure_interactive() {
                     assert!(screen.contains("cancelled") || screen.contains("Cancelled"));
                     assert!(tree.exists());
                 } else {
-                    assert!(screen.contains("Completed") && !tree.exists());
+                    assert!(screen.contains("Removal complete") && !tree.exists());
                 }
                 assert_eq!(fs::read(&sibling).unwrap(), b"untouched");
                 assert!(t.settle());
