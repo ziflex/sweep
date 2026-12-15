@@ -532,6 +532,8 @@ pub struct SelectionTotals {
 #[derive(Debug, Clone, Default)]
 pub struct SelectionState {
     pub set: BTreeSet<NodeId>,
+    /// Explicit marks strictly below each directory, for display only.
+    selected_below: HashMap<NodeId, usize>,
     /// Selected entries in path order (rebuilt on change).
     pub rows: Vec<NodeId>,
     pub cursor: Cursor,
@@ -2347,14 +2349,13 @@ impl App {
             return None;
         }
         let res = self.result()?;
-        let mut cur = res.node(id).parent();
-        while let Some(p) = cur {
-            if self.selection.set.contains(&p) {
-                return Some(p);
-            }
-            cur = res.node(p).parent();
-        }
-        None
+        ancestors(res, id).find(|&p| self.is_selected(p))
+    }
+
+    /// Show a count only on folders outside the selection itself.
+    pub(super) fn partial_selection(&self, id: NodeId) -> Option<usize> {
+        let &count = self.selection.selected_below.get(&id)?;
+        (!self.is_selected(id) && self.selected_ancestor(id).is_none()).then_some(count)
     }
 
     /// Recomputes the selection list, synchronous totals and requests the
@@ -2365,12 +2366,16 @@ impl App {
         let Some(res) = self.result().cloned() else {
             return;
         };
-        let mut rows: Vec<(Vec<u8>, NodeId)> = self
-            .selection
-            .set
-            .iter()
-            .map(|id| (locate::path_of(&res, *id), *id))
-            .collect();
+        // Use the scan's parent links, independent of visible rows, filters
+        // and hard-link peers. Count nested marks just like the status line.
+        self.selection.selected_below.clear();
+        let mut rows = Vec::with_capacity(self.selection.set.len());
+        for &id in &self.selection.set {
+            rows.push((locate::path_of(&res, id), id));
+            for p in ancestors(&res, id) {
+                *self.selection.selected_below.entry(p).or_default() += 1;
+            }
+        }
         rows.sort();
         self.selection.rows = rows.into_iter().map(|(_, id)| id).collect();
         let effective: Vec<NodeId> = self
@@ -2488,6 +2493,10 @@ pub fn state_label(s: crate::storage::State) -> &'static str {
         State::OtherFs => "other filesystem",
         State::AlreadyVisited => "already visited",
     }
+}
+
+fn ancestors(res: &ScanResult, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::successors(res.node(id).parent(), |&p| res.node(p).parent())
 }
 
 fn build_loaded(

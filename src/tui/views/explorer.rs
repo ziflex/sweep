@@ -129,10 +129,11 @@ pub(super) fn tag_cell(app: &App, id: NodeId) -> Option<(String, bool)> {
     ))
 }
 
-/// Selection mark of an entry: `*` selected, `+` inside a selected
-/// directory.
+/// Explicit and inherited selection take precedence over marks below.
 pub(super) fn sel_mark(app: &App, id: NodeId) -> char {
-    if app.is_selected(id) {
+    if app.partial_selection(id).is_some() {
+        '-'
+    } else if app.is_selected(id) {
         '*'
     } else if app.selected_ancestor(id).is_some() {
         '+'

@@ -218,6 +218,8 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
         ));
     } else if app.is_selected(id) {
         v.push(("Selection", "selected".into()));
+    } else if let Some(count) = app.partial_selection(id) {
+        v.push(("Selection", format!("{count} selected inside")));
     }
     let issues = n.issues();
     if issues.is_empty() {

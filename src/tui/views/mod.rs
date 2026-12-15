@@ -400,6 +400,12 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
                 t.plain()
             },
         ));
+        if let Some(count) = app.highlighted().and_then(|id| app.partial_selection(id)) {
+            let hint = format!(" · {count} in this folder");
+            if spans.iter().map(Span::width).sum::<usize>() + text::width(&hint) <= w {
+                spans.push(Span::styled(hint, t.mark()));
+            }
+        }
     }
     fitted(spans, w)
 }
