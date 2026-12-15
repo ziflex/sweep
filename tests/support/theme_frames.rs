@@ -258,8 +258,15 @@ fn report_controls_at_every_size() {
         }
         for (w, h) in [(40, 10), (80, 24), (120, 40)] {
             t.resize(w, h);
-            let text = screen_text(&frames(&mut t, "")[1]);
+            let frames = frames(&mut t, "");
+            let text = screen_text(&frames[1]);
             assert!(text.contains("Removal complete"));
+            // A complete removal is never styled as an error.
+            for (b, theme) in [(&frames[2], Theme::Midnight), (&frames[3], Theme::Paper)] {
+                let cell = &b[(1, 1)];
+                assert!(cell.modifier.contains(Modifier::BOLD), "{theme:?}");
+                assert_ne!(Some(cell.fg), theme.error().fg, "{theme:?}");
+            }
             if ready {
                 assert!(text.contains("Measurements refreshed"));
                 assert!(

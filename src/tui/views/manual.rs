@@ -1,7 +1,7 @@
 //! Manual confirmation and report. Only visible rows need path formatting.
 use super::{App, Frame, Line, Paragraph, Rect, Span, Theme, details, text};
 use crate::report::format_bytes;
-use crate::tui::sweep::{Page, Preview, ReportState, Sweep};
+use crate::tui::sweep::{Outcome, Page, Preview, ReportState, Sweep};
 
 pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
     let w = usize::from(size.0.saturating_sub(2)).max(1);
@@ -107,13 +107,14 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
                 title = format!("Sweep report · {position}");
             }
             rows.push(line(&title, t.cursor()));
-            let (outcome, style) = match record.outcome {
-                "Completed" => ("Removal complete", t.bold()),
-                "Cancelled" if t.retro() => (record.outcome, t.warn()),
-                _ if t.retro() => (record.outcome, t.error()),
-                _ => (record.outcome, t.bold()),
+            // In retro themes only a complete removal escapes warning colors.
+            let style = match record.outcome {
+                Outcome::Completed => t.bold(),
+                _ if !t.retro() => t.bold(),
+                Outcome::Cancelled => t.warn(),
+                _ => t.error(),
             };
-            rows.push(line(outcome, style));
+            rows.push(line(record.outcome.label(), style));
             rows.extend(
                 s.report_rows((area.width, area.height))
                     .into_iter()

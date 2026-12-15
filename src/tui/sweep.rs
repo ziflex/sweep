@@ -197,9 +197,39 @@ fn blocked_reason(scan: &ScanResult, err: engine::Error, current: Option<NodeId>
     "Could not verify the entry or its parent. Rescan before retrying.".into()
 }
 
+/// Outcome of one dispatched Sweep. `label` is its only wording: the
+/// report and the exit summary both use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Completed,
+    PartiallyUncertain,
+    Uncertain,
+    PartiallyCancelled,
+    PartiallyStopped,
+    Cancelled,
+    Rejected,
+    Failed,
+    Unknown,
+}
+impl Outcome {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "Removal complete",
+            Self::PartiallyUncertain => "Partially completed · uncertain effect",
+            Self::Uncertain => "Uncertain effect",
+            Self::PartiallyCancelled => "Partially completed · cancelled",
+            Self::PartiallyStopped => "Partially completed · stopped",
+            Self::Cancelled => "Cancelled",
+            Self::Rejected => "Rejected before mutation",
+            Self::Failed => "Failed",
+            Self::Unknown => "Outcome unknown",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Record {
-    pub outcome: &'static str,
+    pub outcome: Outcome,
     pub counts: String,
     pub detail: String,
     report: Option<engine::Report>,
@@ -219,25 +249,25 @@ impl Record {
         let cancelled = matches!(r.stopped, Some((_, engine::Error::Cancelled)));
         let outcome = if uncertain {
             if r.partial() {
-                "Partially completed · uncertain effect"
+                Outcome::PartiallyUncertain
             } else {
-                "Uncertain effect"
+                Outcome::Uncertain
             }
         } else if r.stopped.is_none() {
-            "Completed"
+            Outcome::Completed
         } else if r.partial() {
             if cancelled {
-                "Partially completed · cancelled"
+                Outcome::PartiallyCancelled
             } else {
-                "Partially completed · stopped"
+                Outcome::PartiallyStopped
             }
         } else if cancelled {
-            "Cancelled"
+            Outcome::Cancelled
         } else if r.attempts.is_empty() && !matches!(r.stopped, Some((_, engine::Error::Internal)))
         {
-            "Rejected before mutation"
+            Outcome::Rejected
         } else {
-            "Failed"
+            Outcome::Failed
         };
         let counts = format!(
             "{} confirmed removed · {} failed calls · {} uncertain · {} unattempted",
@@ -279,7 +309,7 @@ impl Record {
     }
     fn lost() -> Self {
         Self {
-            outcome: "Uncertain effect",
+            outcome: Outcome::Uncertain,
             counts: "Worker stopped without a report".into(),
             detail: "Deletion may have occurred. Inspect the refreshed scan.".into(),
             report: None,
@@ -289,7 +319,7 @@ impl Record {
     /// recalled: never describe it as cancelled or as without effect.
     pub(super) fn unreported() -> Self {
         Self {
-            outcome: "Outcome unknown",
+            outcome: Outcome::Unknown,
             counts: "No report before exit".into(),
             detail: "A dispatched native call may still complete. Deletion may have occurred. \
                      Cancellation was requested. Rescan to inspect."
@@ -298,7 +328,7 @@ impl Record {
         }
     }
     pub(super) fn summary(&self) -> String {
-        let mut summary = format!("Sweep · {} · {}", self.outcome, self.counts);
+        let mut summary = format!("Sweep · {} · {}", self.outcome.label(), self.counts);
         if !self.detail.is_empty() {
             summary.push_str(" · ");
             summary.push_str(&self.detail);
@@ -400,16 +430,21 @@ impl App {
             s.delete = false;
         }
     }
-    // The runtime may drain a batch of queued keys after a state transition.
+    // The runtime drains a batch of queued keys after each state change. A
+    // key stamped before the current frame reached the terminal must not act
+    // on what that frame shows.
     pub(super) fn accept_sweep_input(&self, at: Instant, msg: &super::Msg) -> bool {
+        // Navigate only after the refreshed report controls were drawn.
         if self.sweep.page == Page::Report
             && let super::Msg::Key(k) = msg
             && matches!(k.code, KeyCode::Char('1') | KeyCode::Enter | KeyCode::Esc)
         {
             return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
         }
-        // Keys that can move focus away from Delete always pass: `sweep_key`
-        // turns an early one into a reset to Cancel instead of dropping it.
+        // A key queued before the prompt or changed focus reached the
+        // terminal must not select or activate the destructive button. Keys
+        // that can move focus away from it always pass: `sweep_key` turns an
+        // early one into a reset to Cancel instead of dropping it.
         if self.sweep.page == Page::Confirm
             && let super::Msg::Key(k) = msg
         {

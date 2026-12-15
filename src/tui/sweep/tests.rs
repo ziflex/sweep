@@ -157,7 +157,7 @@ fn first_call_uncertainty_is_not_no_effect() {
             stopped: Some((Some(id), engine::Error::Uncertain)),
             interrupted_step: None,
         });
-        assert_eq!(record.outcome, "Uncertain effect");
+        assert_eq!(record.outcome, Outcome::Uncertain);
         assert!(record.counts.contains("1 uncertain · 0 unattempted"));
         assert_eq!(record.counts.contains("1 failed calls"), failed);
         assert_eq!(
@@ -1055,7 +1055,7 @@ fn forced_exit_prefers_an_arrived_report() {
         panic!("the arrived report must be printed")
     };
     assert!(
-        summary.contains("Completed") && summary.contains("3 confirmed removed"),
+        summary.starts_with("Sweep · Removal complete · 3 confirmed removed"),
         "{summary}"
     );
 }
