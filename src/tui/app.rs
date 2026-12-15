@@ -106,8 +106,8 @@ pub struct Config {
     pub min_size: u64,
     pub home: PathBuf,
     pub now: SystemTime,
-    /// Use colours (off with `NO_COLOR`).
-    pub color: bool,
+    /// Resolved once at interactive startup.
+    pub theme: super::Theme,
 }
 
 /// Inputs to [`App::update`].
@@ -549,7 +549,7 @@ pub struct SelectionState {
 pub struct App {
     pub home: Vec<u8>,
     pub now_ns: i64,
-    pub color: bool,
+    pub theme: super::Theme,
     pub phase: Phase,
     /// Generation of the most recently started scan.
     pub generation: u64,
@@ -605,7 +605,7 @@ impl App {
         App {
             home: cfg.home.as_os_str().as_bytes().to_vec(),
             now_ns,
-            color: cfg.color,
+            theme: cfg.theme,
             phase: Phase::Initializing,
             generation: 0,
             request: Arc::new(cfg.request),
@@ -701,6 +701,9 @@ impl App {
             Msg::Resize(w, h) => {
                 self.size = (w, h);
                 self.sweep_resize();
+                if let Mode::Help { scroll } = &mut self.mode {
+                    *scroll = (*scroll).min(super::views::help::bounds(self.size).1);
+                }
                 self.clamp_all();
             }
             Msg::Tick => {}
@@ -1153,13 +1156,12 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
                     self.mode = Mode::Normal
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.mode = Mode::Help { scroll: scroll + 1 },
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.mode = Mode::Help {
-                        scroll: scroll.saturating_sub(1),
+                _ => {
+                    let (page, max) = super::views::help::bounds(self.size);
+                    if let Some(scroll) = scroll_key(&k, scroll, page, max) {
+                        self.mode = Mode::Help { scroll };
                     }
                 }
-                _ => {}
             },
             Mode::Details => {
                 if k.code == KeyCode::Char('p') {
@@ -2610,7 +2612,7 @@ mod tests {
             min_size: 0,
             home: "/home/u".into(),
             now: UNIX_EPOCH,
-            color: false,
+            theme: crate::tui::Theme::Mono,
         };
         let mut a = App::new(cfg, Instant::now());
         a.update(Msg::Resize(100, 30), Instant::now());
@@ -2842,7 +2844,7 @@ mod tests {
             min_size: 0,
             home: "/home/u".into(),
             now: UNIX_EPOCH,
-            color: true,
+            theme: crate::tui::Theme::Terminal,
         }
     }
 

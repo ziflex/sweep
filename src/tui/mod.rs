@@ -31,6 +31,7 @@ pub(crate) use sweep::Affirmed;
 pub mod terminal;
 pub mod text;
 pub mod views;
+pub use views::Theme;
 
 pub use app::{App, Component, Config, EXIT_INTERRUPTED, Msg, View};
 pub use driver::{DriverEnv, ScanRequest, Scope};
@@ -661,13 +662,18 @@ impl Harness {
     /// terminal clears both columns when it writes one), so the backend
     /// can keep a stale cell there that no terminal would show.
     pub fn render(&mut self) -> String {
+        screen_text(self.render_buffer())
+    }
+
+    /// The completed frame including styles, before terminal diffing.
+    pub fn render_buffer(&mut self) -> &ratatui::buffer::Buffer {
         let app = &self.rt.app;
         match self.terminal.draw(|f| views::render(f, app)) {
             Ok(frame) => {
                 self.rt
                     .app
                     .sweep_drawn((frame.area.width, frame.area.height), Instant::now());
-                screen_text(frame.buffer)
+                frame.buffer
             }
             Err(e) => panic!("draw: {e}"),
         }
@@ -718,7 +724,7 @@ mod tests {
             min_size: 0,
             home: PathBuf::from("/home/u"),
             now: std::time::SystemTime::UNIX_EPOCH,
-            color: false,
+            theme: crate::tui::Theme::Mono,
         };
         let env = DriverEnv {
             home: PathBuf::from("/home/u"),

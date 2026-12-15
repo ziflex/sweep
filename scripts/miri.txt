@@ -397,6 +397,9 @@ cli::progress::tests::line_is_sanitized_truncated_and_abbreviated
 cli::progress::tests::width_from_columns
 cli::tests::report_only_options_select_the_report
 
+A explorer-theme Resolve injected OS strings, including invalid Unicode and conflicting no-colour settings.
+cli::tests::interactive_theme_precedence
+
 native calendar The local date conversion requires localtime_r, unavailable in isolation. Retain native and ASan runs.
 platform::localtime::tests::formats_a_date
 
@@ -487,6 +490,9 @@ tui::sweep::tests::shutdown_retains_inflight_receipt_without_joining
 tui::sweep::tests::validation_failure_partial_uncertain_and_worker_panic
 tui::sweep::tests::refresh_failure_retry_and_surviving_ancestor
 tui::sweep::tests::successful_refresh_and_screens
+tui::sweep::tests::themes::explorer_and_confirmation
+tui::sweep::tests::themes::views_and_overlays
+tui::sweep::tests::themes::scan_motif_obeys_lifecycle
 tui::sweep::tests::second_ctrl_c_during_refresh_quits
 tui::sweep::tests::too_small_terminal_names_the_way_out
 tui::sweep::tests::shutdown_wait_times_out_as_unknown

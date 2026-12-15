@@ -26,5 +26,5 @@ List failed: injected list failure · p retries
 
 
 
-1 selected · visibility unavailable · release: up to 4.1 KB
+1 selected · visibility unavailable · estimated file allocation: up to 4.1 KB
  ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare/retry · x…

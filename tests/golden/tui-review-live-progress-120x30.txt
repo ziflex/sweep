@@ -4,7 +4,7 @@ READ-ONLY REVIEW SUMMARY — no filesystem mutation occurred
 Inspecting process resources
 2 exact cleanup units selected (including hidden units)
 Logical 11.0 KB · allocated 11.3 KB · unique (scan) 9.2 KB
-Potential observed file-allocation release: up to 9.2 KB
+Estimated observed file allocation: up to 9.2 KB
 Surviving hard-link allocations: 0
 Inferred unobserved links: 0 allocations
 Indeterminate: 0 allocations, 0 entries
@@ -18,7 +18,7 @@ Outstanding qualification: live-identity-revalidated — not-evaluated
 Outstanding qualification: complete-observation — observed
 Outstanding qualification: no-active-writer — not-evaluated
 Outstanding qualification: no-filesystem-boundary — observed
-Selected units (v cycles to the Selected list for inspection/removal):
+Selected units (v cycles to the Selected list to inspect or deselect):
 /r/a/target
   Impacts: expensive-recomputation
 /r/b/target
@@ -26,5 +26,5 @@ Selected units (v cycles to the Selected list for inspection/removal):
 
 
 
-2 selected · visibility unavailable · release: up to 9.2 KB
+2 selected · visibility unavailable · estimated file allocation: up to 9.2 KB
  L inspect live selection · x cancel · ↑↓ scroll · Esc back

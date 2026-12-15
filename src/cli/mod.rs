@@ -577,6 +577,19 @@ fn report_requested(a: &ScanArgs, m: &clap::ArgMatches) -> bool {
 /// Message for `sweep explore` without a terminal.
 pub const EXPLORE_NEEDS_TERMINAL: &str = "'explore' needs an interactive terminal (stdin and stdout must be a TTY); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output";
 
+fn explorer_theme(getenv: &GetEnv) -> crate::tui::Theme {
+    use crate::tui::Theme;
+    if getenv("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return Theme::Mono;
+    }
+    match getenv("SWEEP_THEME").as_deref().and_then(|s| s.to_str()) {
+        Some("midnight") => Theme::Midnight,
+        Some("paper") => Theme::Paper,
+        Some("mono") => Theme::Mono,
+        _ => Theme::Terminal,
+    }
+}
+
 fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBuf]) -> Res {
     if l.follow_symlinks {
         return Err(usage(
@@ -622,7 +635,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         min_size,
         home: d.home.clone(),
         now: d.now,
-        color: (d.getenv)("NO_COLOR").is_none_or(|v| v.is_empty()),
+        theme: explorer_theme(&d.getenv),
     };
     let env = crate::tui::DriverEnv {
         home: d.home.clone(),
@@ -1173,6 +1186,37 @@ fn run_version<P: Provider>(d: &mut Deps<'_, P>) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_theme_precedence() {
+        use crate::tui::Theme::*;
+        use std::os::unix::ffi::OsStringExt;
+        for (raw, expected) in [
+            (None, Terminal),
+            (Some(OsString::new()), Terminal),
+            (Some("terminal".into()), Terminal),
+            (Some("midnight".into()), Midnight),
+            (Some("paper".into()), Paper),
+            (Some("mono".into()), Mono),
+            (Some("Paper".into()), Terminal),
+            (Some("unknown".into()), Terminal),
+            (Some(OsString::from_vec(vec![0xff])), Terminal),
+        ] {
+            for no_color in [None, Some(""), Some("0"), Some("1")] {
+                let theme = raw.clone();
+                let getenv: GetEnv = Arc::new(move |key| match key {
+                    "NO_COLOR" => no_color.map(Into::into),
+                    "SWEEP_THEME" => theme.clone(),
+                    _ => panic!("unexpected lookup {key}"),
+                });
+                let forced = no_color.is_some_and(|v| !v.is_empty());
+                assert_eq!(
+                    explorer_theme(&getenv),
+                    if forced { Mono } else { expected }
+                );
+            }
+        }
+    }
 
     fn requested(args: &[&str]) -> bool {
         let argv = std::iter::once("sweep").chain(args.iter().copied());

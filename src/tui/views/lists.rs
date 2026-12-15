@@ -137,7 +137,14 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
     f.render_widget(
         Paragraph::new(Span::styled(
             text::fit(&ctx, context.width as usize).into_owned(),
-            t.bold(),
+            if t.retro()
+                && (fs.list.error.is_some()
+                    || matches!(app.mode, Mode::Input { error: Some(_), .. }))
+            {
+                t.error()
+            } else {
+                t.bold()
+            },
         )),
         context,
     );
@@ -198,7 +205,11 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
     f.render_widget(
         Paragraph::new(Span::styled(
             text::fit(&ctx, context.width as usize).into_owned(),
-            t.bold(),
+            if t.retro() && (s.error.is_some() || s.list.error.is_some()) {
+                t.error()
+            } else {
+                t.bold()
+            },
         )),
         context,
     );
@@ -237,7 +248,11 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
                 context.width as usize,
             )
             .into_owned(),
-            t.bold(),
+            if t.retro() && app.sweep.available {
+                t.error()
+            } else {
+                t.bold()
+            },
         )),
         context,
     );
@@ -279,8 +294,26 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
     };
     f.render_widget(
         Paragraph::new(vec![
-            Line::from(text::fit(&line1, w).into_owned()),
-            Line::from(Span::styled(text::fit(&line2, w).into_owned(), t.dim())),
+            if t.retro() {
+                let (count, rest) = line1.split_at(line1.find(" (").unwrap_or(line1.len()));
+                super::fitted(
+                    vec![
+                        Span::styled(count.to_owned(), t.mark()),
+                        Span::raw(rest.to_owned()),
+                    ],
+                    w,
+                )
+            } else {
+                Line::from(text::fit(&line1, w).into_owned())
+            },
+            Line::from(Span::styled(
+                text::fit(&line2, w).into_owned(),
+                if t.retro() && sel.error.is_some() {
+                    t.error()
+                } else {
+                    t.dim()
+                },
+            )),
             Line::from(Span::styled(text::fit(&line3, w).into_owned(), t.dim())),
         ]),
         Rect::new(body.x, body.y, body.width, SELECTION_HEADER_LINES as u16),
