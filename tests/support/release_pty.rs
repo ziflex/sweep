@@ -311,11 +311,13 @@ impl Session {
     }
     fn wait(&mut self, pattern: &str) -> String {
         if matches!(pattern, "[ Cancel ]    Delete" | "Cancel    [ Delete ]") {
+            // The buttons start the status row. Only the position follows.
             self.until(pattern, |s| {
-                s.lines()
-                    .rev()
-                    .nth(1)
-                    .is_some_and(|row| row.trim() == pattern)
+                s.lines().rev().nth(1).is_some_and(|row| {
+                    row.trim()
+                        .strip_prefix(pattern)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                })
             })
         } else {
             self.until(pattern, |s| s.contains(pattern))
