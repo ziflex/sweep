@@ -20,10 +20,10 @@ Bare `sweep` opens the explorer only when **stdin and stdout are both
 terminals** (and `TERM` is not `dumb`) and no report-only option is given
 (`--json`, `--depth`, `--top`, `--no-progress`, `--timings`). Otherwise it
 prints the [default-target report](cli.md). `sweep explore`
-without a terminal exits 1 with:
+without a capable terminal exits 1 with:
 
 ```text
-sweep: 'explore' needs an interactive terminal (stdin and stdout must be a TTY); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output
+sweep: 'explore' needs an interactive terminal (stdin and stdout must be a TTY and TERM must not be dumb); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output
 ```
 
 and writes nothing to stdout. Progress requires a terminal on stderr with

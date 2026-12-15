@@ -577,8 +577,8 @@ fn report_requested(a: &ScanArgs, m: &clap::ArgMatches) -> bool {
         || m.value_source("top") == Some(ValueSource::CommandLine)
 }
 
-/// Message for `sweep explore` without a terminal.
-pub const EXPLORE_NEEDS_TERMINAL: &str = "'explore' needs an interactive terminal (stdin and stdout must be a TTY); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output";
+/// Message for `sweep explore` without a capable terminal.
+pub const EXPLORE_NEEDS_TERMINAL: &str = "'explore' needs an interactive terminal (stdin and stdout must be a TTY and TERM must not be dumb); use 'sweep scan' for a report or 'sweep scan --json' for machine-readable output";
 
 fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBuf]) -> Res {
     if l.follow_symlinks {
