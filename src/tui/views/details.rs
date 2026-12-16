@@ -337,8 +337,8 @@ pub fn panel_rect(w: u16, h: u16) -> Rect {
 
 /// The details modal's rectangle on a `w`×`h` screen.
 pub fn modal_rect(w: u16, h: u16) -> Rect {
-    let area = Rect::new(0, 0, w, h);
-    centered(area, w.saturating_sub(4).max(20), h.saturating_sub(2))
+    let area = super::footer::layout(Rect::new(0, 0, w, h)).content;
+    centered(area, w.saturating_sub(4).max(20), area.height)
 }
 
 /// Inner text size `(width, height)` of the details view currently shown
@@ -367,7 +367,14 @@ pub fn line_count(app: &App, id: NodeId) -> Option<(usize, usize)> {
     Some((wrapped(app, app.theme, id, w).len(), h))
 }
 
-fn render(f: &mut Frame<'_>, app: &App, t: Theme, r: Rect, id: NodeId, modal: bool) {
+fn render(
+    f: &mut Frame<'_>,
+    app: &App,
+    t: Theme,
+    r: Rect,
+    id: NodeId,
+    modal: bool,
+) -> Option<String> {
     let (w, h) = (
         r.width.saturating_sub(2) as usize,
         r.height.saturating_sub(2) as usize,
@@ -377,20 +384,14 @@ fn render(f: &mut Frame<'_>, app: &App, t: Theme, r: Rect, id: NodeId, modal: bo
     let top = app.details_scroll.min(max);
     let below = all.len().saturating_sub(top + h);
     let focused = modal || app.details_focus;
-    let mut title = if modal {
-        " Details · Esc closes ".to_string()
-    } else if focused {
-        " Details · Esc back ".to_string()
-    } else {
-        " Details (i · I scroll) ".to_string()
-    };
+    let mut counts = String::new();
     if top > 0 {
-        title.push_str(&format!("↑{top} "));
+        counts.push_str(&format!("↑{top} "));
     }
     if below > 0 {
-        title.push_str(&format!("↓{below} more "));
+        counts.push_str(&format!("↓{below} more "));
     }
-    let block = Block::bordered().title(title);
+    let block = Block::bordered().title(" Details ");
     let block = if focused && !modal {
         block.border_style(if t.retro() { t.accent() } else { t.mark() })
     } else {
@@ -399,16 +400,29 @@ fn render(f: &mut Frame<'_>, app: &App, t: Theme, r: Rect, id: NodeId, modal: bo
     let lines: Vec<Line<'static>> = all.into_iter().skip(top).take(h).collect();
     t.clear(f, r);
     f.render_widget(Paragraph::new(lines).block(block), r);
+    (!counts.is_empty()).then(|| counts.trim_end().to_owned())
 }
 
-pub(super) fn render_panel(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, id: NodeId) {
-    render(f, app, t, area, id, false);
+pub(super) fn render_panel(
+    f: &mut Frame<'_>,
+    app: &App,
+    t: Theme,
+    area: Rect,
+    id: NodeId,
+) -> Option<String> {
+    render(f, app, t, area, id, false)
 }
 
-pub(super) fn render_modal(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, id: NodeId) {
+pub(super) fn render_modal(
+    f: &mut Frame<'_>,
+    app: &App,
+    t: Theme,
+    area: Rect,
+    id: NodeId,
+) -> Option<String> {
     let r = modal_rect(area.width, area.height);
     let r = Rect::new(area.x + r.x, area.y + r.y, r.width, r.height);
-    render(f, app, t, r, id, true);
+    render(f, app, t, r, id, true)
 }
 
 #[cfg(test)]

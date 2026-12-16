@@ -27,4 +27,4 @@ Snapshot estimate · new scan and plan required
   complete-observation · indeterminate · namespace · read failed (errno 13)
   no-active-writer · indeterminate · process inventory · process coverage incomplete
 1 selected · visibility unavailable · estimated file allocation: up to 3.1 KB
- L inspect live selection · x cancel · ↑↓ scroll · Esc back
+ ↑↓ scroll · L inspect live selection · U clear · ? help · Esc back

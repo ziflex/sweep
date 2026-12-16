@@ -19,6 +19,6 @@
  directory + contents  /r/app/item-09
  directory + contents  /r/app/item-10
  directory + contents  /r/app/item-11
- ↑↓ scroll · 1 / 23 · 1 skipped
- [ Cancel ]    Delete
- ← → choose · Enter · Esc cancel
+ directory + contents  /r/app/item-12
+ [ Cancel ]    Delete                                         1 / 23 · 1 skipped
+ ↑↓ scroll · ←→ choose · Enter select · Esc cancel

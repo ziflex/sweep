@@ -1,7 +1,6 @@
 //! Keyboard reference and the meaning of the measurements.
 
 use super::{Theme, centered};
-use crate::tui::app::App;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -176,15 +175,10 @@ pub(in crate::tui) fn bounds((w, h): (u16, u16)) -> (usize, usize) {
     (height, rows(Theme::Mono, w).len().saturating_sub(height))
 }
 
-pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, scroll: usize) {
-    let r = centered(area, 100, area.height.saturating_sub(2));
+pub(super) fn render(f: &mut Frame<'_>, t: Theme, area: Rect, scroll: usize) {
+    let r = centered(area, 100, area.height);
     let lines = rows(t, r.width);
-    let title = super::rescan_status(app)
-        .filter(|_| app.view == super::View::Review)
-        .map_or_else(
-            || " Help · Esc closes · ↑↓ scroll ".into(),
-            |progress| format!(" Help · {progress} "),
-        );
+    let title = " Help ";
     t.clear(f, r);
     f.render_widget(
         Paragraph::new(lines.into_iter().skip(scroll).collect::<Vec<_>>())

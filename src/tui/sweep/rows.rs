@@ -138,8 +138,11 @@ impl Sweep {
     fn layout(&self, (width, height): (u16, u16)) -> Rows<impl Fn(usize) -> String + '_> {
         Rows {
             len: self.page_len(),
-            width: usize::from(width.saturating_sub(2)).max(1),
-            height: usize::from(height.saturating_sub(5)).max(1),
+            width: views::manual_width(width),
+            // The report keeps its guidance on the last body row.
+            height: views::manual_height((width, height))
+                .saturating_sub(usize::from(self.page == Page::Report))
+                .max(1),
             text: |i| self.row_text(i).unwrap_or_default(),
         }
     }

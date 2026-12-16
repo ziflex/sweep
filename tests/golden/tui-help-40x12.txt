@@ -1,5 +1,4 @@
- sweep  1  2    allocated · sort path ↑
-┌ Help · Esc closes · ↑↓ scroll ───────┐
+┌ Help ────────────────────────────────┐
 │ q          quit (close dialogs first)│
 │ Esc        back or close dialog      │
 │ ↑/k ↓/j    move                      │
@@ -9,4 +8,5 @@
 │            entry's location ·        │
 │            details of a file         │
 └──────────────────────────────────────┘
- ↑↓ scroll · Esc close
+ ● 1 selected · 420.0 MB allocated
+ ↑↓ scroll · PgUp/PgDn page · Esc close

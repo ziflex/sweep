@@ -3,22 +3,22 @@
          Size                 % Type  Label            Name
 *    420.0 MB █████▉      58.3% dir                    cache/
      300.0 MB ████▏       41.7% dir                    apps/
+       4.1 KB              0.0% file                   .hidden
        4.1 K┌ Filters ─────────────────────────────────────────────┐
-       4.1 K│ Minimum size (allocated): ▏                          │
-          0 │ Type:              all                               │
+          0 │ Minimum size (allocated): ▏                          │
+            │ Type:              all                               │
             │ Hide dotfiles:     no                                │
             │ Incomplete only:   no                                │
             │ Ecosystem:         any                               │
             │ Role:              any                               │
             │ Unclassified only: no                                │
-            │                                                      │
-            │ Filters change only what is shown, never totals.     │
-            │                                                      │
-            │                                                      │
             └──────────────────────────────────────────────────────┘
 
 
 
 
- ● 1 selected · 420.0 MB allocated
- ↑↓ field · Space change · type a size · ^R reset · Esc/Enter close
+
+
+
+ Filters never change totals.
+ ↑↓ field · Enter close · ^R reset · Esc close

@@ -1,5 +1,4 @@
- sweep  1  2  3  Selection  5  6  7                     allocated · sort path ↑
-┌ Help · Esc closes · ↑↓ scroll ───────────────────────────────────────────────┐
+┌ Help ────────────────────────────────────────────────────────────────────────┐
 │ q                  quit (close dialogs first)                                │
 │ Esc                back or close dialog                                      │
 │ ↑/k ↓/j            move                                                      │
@@ -21,4 +20,5 @@
 │ t                  largest files: size threshold                             │
 │ g / u              artifacts view: change the grouping / where unclassified  │
 └──────────────────────────────────────────────────────────────────────────────┘
- ↑↓ scroll · Esc close
+ ● 1 selected · 420.0 MB allocated
+ ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close

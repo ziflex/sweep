@@ -13,6 +13,6 @@
 
 
 
- ↑↓ scroll · 1 / 5
- [ Cancel ]    Delete
- ← → choose · Enter · Esc cancel
+
+ [ Cancel ]    Delete                                                                          1 / 5
+ ↑↓ scroll · ←→ choose · Enter select · Esc cancel

@@ -262,7 +262,11 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         Mode::Input {
             kind: InputKind::Local,
             ..
-        } => format!("  / {}▏", text::display(app.query.as_bytes())),
+        } => super::editor(
+            "  / ",
+            &app.query,
+            usize::from(context.width).saturating_sub(text::width(&tag) + 1),
+        ),
         _ if !app.query.is_empty() => format!("  / {}", text::display(app.query.as_bytes())),
         _ => String::new(),
     };
@@ -298,7 +302,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         let dir = app.explorer.dir.map(|d| res.node(d));
         let msg = match dir {
             Some(n) if n.state() == State::Unreadable => {
-                " (not readable: contents unknown, not empty — see i for the error)".to_string()
+                " (not readable: contents unknown, not empty)".to_string()
             }
             Some(n) if n.state() == State::NotScanned => {
                 " (not scanned: the scan was interrupted before reaching it)".to_string()
@@ -307,7 +311,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
                 " (not entered: {})",
                 crate::tui::app::state_label(n.state())
             ),
-            _ if l.hidden > 0 => format!(" ({} entries hidden by filters; c clears)", l.hidden),
+            _ if l.hidden > 0 => format!(" ({} entries hidden by filters)", l.hidden),
             _ => " (empty directory)".to_string(),
         };
         f.render_widget(

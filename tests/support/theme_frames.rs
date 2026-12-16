@@ -53,6 +53,17 @@ fn luminance(c: Color) -> f64 {
     0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 }
 
+// Locate the first cell of a label on its required row. The layout can
+// compact earlier groups or change their order without losing style coverage.
+fn label<'a>(b: &'a Buffer, y: u16, needle: &str) -> &'a ratatui::buffer::Cell {
+    let text = screen_text(b);
+    let row = text.lines().nth(y as usize).unwrap();
+    let (before, _) = row
+        .split_once(needle)
+        .unwrap_or_else(|| panic!("{needle:?} missing from row {y}: {row}"));
+    &b[(crate::tui::text::width(before) as u16, y)]
+}
+
 pub(super) fn inspect(theme: Theme, b: &Buffer) {
     for (i, cell) in b.content.iter().enumerate() {
         if theme == Theme::Mono {
@@ -96,21 +107,21 @@ fn capture_cells(name: &str, theme: Theme, b: &Buffer) {
 }
 
 // Independent 10×5 expectations include the negative space between tufts.
-fn check_broom(b: &Buffer, theme: Theme, x: u16, flex: bool) {
+fn check_broom(b: &Buffer, theme: Theme, (x, top): (u16, u16), flex: bool) {
     let [tufts, tips] = if flex {
         [" ▄█▀███   ", "   ▀▀▄█   "]
     } else {
         ["▄▄▀████   ", "  ▀▀▄█▀   "]
     };
     let rows = ["        ▄█", "      ▄█▀ ", "   ▄▄██▄  ", tufts, tips];
-    let blank = &b[(x - 1, 2)];
+    let blank = &b[(x - 1, top)];
     assert_eq!(blank.symbol(), " ");
-    for (y, row) in (2..7).zip(rows) {
+    for (y, row) in (top..top + 5).zip(rows) {
         assert_eq!(row.chars().count(), 10);
         for (i, ch) in (0..10).zip(row.chars()) {
             let mut expected = blank.clone();
             if ch != ' ' {
-                let style = if y == 4 && i >= 5 {
+                let style = if y == top + 2 && i >= 5 {
                     theme.bar()
                 } else {
                     theme.mark()
@@ -148,10 +159,12 @@ fn frames(t: &mut Harness, name: &str) -> [Buffer; 4] {
             if matches!(name, "help" | "scan-rest" | "scan-flex")
                 && matches!(theme, Theme::Midnight | Theme::Paper)
             {
-                let left = if name == "help" { 67 } else { 68 };
-                check_broom(&b, theme, left, name == "scan-flex");
+                // Help uses the full height, so its first inner row is 1.
+                let (left, top) = if name == "help" { (67, 1) } else { (68, 2) };
+                check_broom(&b, theme, (left, top), name == "scan-flex");
                 let mut plain = b.clone();
-                for y in 2..7 {
+                // Only the ten spare cells on the first five rows may change.
+                for y in top..top + 5 {
                     for x in left..left + 10 {
                         plain[(x, y)].set_symbol(" ");
                     }
@@ -181,7 +194,8 @@ fn explorer_and_confirmation() {
                 .modifier
                 .contains(Modifier::REVERSED | Modifier::DIM)
         );
-        assert!(b[(1, 23)].modifier.contains(Modifier::DIM));
+        assert!(label(b, 23, "↑↓").modifier.contains(Modifier::BOLD));
+        assert!(label(b, 23, "move").modifier.contains(Modifier::DIM));
         assert!(b[(0, 3)].modifier.contains(Modifier::BOLD));
     }
     assert_eq!(terminal[(0, 3)].fg, Cyan);
@@ -225,9 +239,8 @@ fn explorer_and_confirmation() {
         assert_eq!(b[(79, 21)].bg, canvas);
         assert_eq!(b[(1, 22)].fg, mark);
         assert_eq!(b[(18, 22)].fg, fg);
-        assert_eq!(b[(20, 23)].symbol(), "↑");
-        assert_eq!(b[(20, 23)].fg, accent);
-        assert_eq!(b[(23, 23)].fg, secondary);
+        assert_eq!(label(b, 23, "↑↓").fg, accent);
+        assert_eq!(label(b, 23, "move").fg, secondary);
         assert!(screen_text(b).contains("名前.txt") && screen_text(b).contains(r"tab\there"));
     }
 
@@ -253,20 +266,29 @@ fn explorer_and_confirmation() {
     assert_eq!(frames(&mut t, "")[2], dark);
     prompt(&mut t);
     t.resize(80, 14);
-    let [_, _, dark, light] = frames(&mut t, "confirm");
+    let [terminal, mono, dark, light] = frames(&mut t, "confirm");
+    for b in [&terminal, &mono] {
+        assert!(label(b, 12, "Cancel").modifier.contains(Modifier::REVERSED));
+        assert!(!label(b, 12, "Delete").modifier.contains(Modifier::REVERSED));
+    }
     for (b, danger) in [(&dark, Rgb(255, 151, 143)), (&light, Rgb(179, 27, 52))] {
         assert!(screen_text(b).contains("[ Cancel ]    Delete"));
         assert_eq!(b[(1, 0)].fg, danger);
-        assert_eq!(b[(15, 12)].fg, danger);
-        assert_ne!(b[(2, 12)].bg, b[(15, 12)].bg);
+        assert_eq!(label(b, 12, "Delete").fg, danger);
+        assert_ne!(label(b, 13, "Enter").fg, danger);
+        assert_ne!(label(b, 12, "Cancel").bg, label(b, 12, "Delete").bg);
     }
     t.key(KeyCode::Right);
-    for b in &frames(&mut t, "delete")[2..] {
-        assert!(screen_text(b).contains("Cancel    [ Delete ]"));
-        assert_eq!(b[(15, 12)].fg, Rgb(255, 188, 190));
-        assert_eq!(b[(14, 13)].symbol(), "E");
-        assert_eq!(b[(14, 13)].fg, b[(1, 0)].fg);
-        assert_ne!(b[(2, 12)].bg, b[(15, 12)].bg);
+    let armed = frames(&mut t, "delete");
+    for b in &armed[..2] {
+        assert!(!label(b, 12, "Cancel").modifier.contains(Modifier::REVERSED));
+        assert!(label(b, 12, "Delete").modifier.contains(Modifier::REVERSED));
+    }
+    for b in &armed[2..] {
+        assert!(screen_text(b).contains("[ Delete ]"));
+        assert_eq!(label(b, 12, "Delete").fg, Rgb(255, 188, 190));
+        assert_eq!(label(b, 13, "Enter").fg, b[(1, 0)].fg);
+        assert_ne!(label(b, 12, "Cancel").bg, label(b, 12, "Delete").bg);
     }
     t.resize(40, 10);
     assert!(screen_text(&frames(&mut t, "")[2]).contains("[ Cancel ]    Delete"));
@@ -321,18 +343,19 @@ fn report_controls_at_every_size() {
                 assert!(cell.modifier.contains(Modifier::BOLD), "{theme:?}");
                 assert_ne!(Some(cell.fg), theme.error().fg, "{theme:?}");
             }
+            // Narrow terminals shorten labels but keep every group.
+            let keys = text.lines().last().unwrap();
             if ready {
                 assert!(text.contains("Measurements refreshed"));
-                assert!(
-                    text.contains("1 Overview · Enter/Esc back · q quit"),
-                    "{text}"
-                );
+                assert!(text.contains("In Explorer, press Space to select"));
+                for key in ["↑↓ scroll", "1 Overview", "Esc back", "q quit"] {
+                    assert!(keys.contains(key), "{key}\n{text}");
+                }
             } else {
                 assert!(text.contains("Overview available after refresh"));
-                assert!(
-                    text.contains("x Stop refresh · q Quit · Ctrl+C twice"),
-                    "{text}"
-                );
+                for key in ["↑↓ scroll", "x/Ctrl+C stop", "q quit"] {
+                    assert!(keys.contains(key), "{key}\n{text}");
+                }
                 assert!(!text.contains("1 Overview"));
             }
         }
@@ -411,7 +434,7 @@ fn scan_motif_obeys_lifecycle() {
         t.rt.app.progress = Some(Progress::default());
         for tick in 0..=4 {
             t.rt.app.update(Msg::Tick, start + tick * TICK);
-            check_broom(&redraw(&mut t), theme, 68, matches!(tick, 2 | 3));
+            check_broom(&redraw(&mut t), theme, (68, 2), matches!(tick, 2 | 3));
         }
         // Same elapsed label at 0 and 500 ms. Only straw tips may move.
         assert_ne!(flex[i], rest[i]);
@@ -433,9 +456,10 @@ fn scan_motif_obeys_lifecycle() {
             waiting: Duration::from_secs(10),
         });
         no_broom(&mut t);
-        // Without counters the explanatory line reaches the drawing margin.
+        // Without counters only the phase and elapsed rows remain, so the
+        // drawing keeps clear space.
         t.rt.app.progress = None;
-        no_broom(&mut t);
+        check_broom(&redraw(&mut t), theme, (68, 2), true);
         t.rt.app.progress = Some(Progress::default());
         for phase in [
             Phase::Discovering,
@@ -445,7 +469,7 @@ fn scan_motif_obeys_lifecycle() {
             Phase::Failed("synthetic failure".into()),
         ] {
             t.rt.app.phase = Phase::Scanning(Scan::Resolving);
-            check_broom(&redraw(&mut t), theme, 68, true);
+            check_broom(&redraw(&mut t), theme, (68, 2), true);
             t.rt.app.phase = phase;
             no_broom(&mut t);
         }

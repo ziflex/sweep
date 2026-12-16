@@ -15,4 +15,4 @@
 
 
 
- W Sweep selected · V report · ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · …
+ ↑↓ move  ← up  Enter open  Space select  V report  / filter  f filters  s/S sort  ? help  q quit

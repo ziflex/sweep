@@ -21,4 +21,4 @@
 
 
  ● 1 selected · 420.0 MB allocated
- W Sweep unavailable · ↑↓ move · Enter go to · Space select · t threshold · / f…
+ ↑↓ move · Enter go to · Space select · t threshold · / filter · ? help · q quit

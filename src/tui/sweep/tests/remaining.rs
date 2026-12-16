@@ -421,14 +421,22 @@ fn wrapped_exclusions_and_focus_survive_all_layouts() {
             t.resize(w, h);
             let blocked = prepare(&mut t, "W", Page::Blocked);
             themes::inspect(theme, t.render_buffer());
-            for text in [
-                "Nothing deleted",
-                "s Review remaining",
-                "4 Selection",
-                "r rescan",
-                "Esc / Enter",
-            ] {
-                assert!(blocked.contains(text), "{text} {blocked}");
+            assert!(blocked.contains("Nothing deleted"), "{blocked}");
+            // Narrow keys keep Review remaining and the way out; 4 and r
+            // give way first and stay listed in Help.
+            let keys = blocked.lines().last().unwrap();
+            let expected: &[&str] = if w >= 80 {
+                &[
+                    "s Review remaining",
+                    "4 Selection",
+                    "r rescan",
+                    "Enter/Esc return",
+                ]
+            } else {
+                &["s review", "Enter/Esc back"]
+            };
+            for text in expected {
+                assert!(keys.contains(text), "{text} {blocked}");
             }
             assert!(!blocked.contains("[ Delete ]") && !blocked.contains("[ Cancel ]"));
             t.key(KeyCode::End);

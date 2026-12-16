@@ -27,4 +27,4 @@ Logical 11.0 KB · allocated 11.3 KB · unique (scan) 9.2 KB
 Estimated observed file allocation: up to 9.2 KB
 Surviving hard-link allocations: 0
 2 selected · visibility unavailable · estimated file allocation: up to 9.2 KB
- L inspect live selection · x cancel · ↑↓ scroll · Esc back
+ ↑↓ scroll · L inspect live selection · U clear · ? help · Esc back

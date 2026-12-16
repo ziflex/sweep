@@ -6,7 +6,7 @@
 │ Ecosystem:         any               │
 │ Role:              any               │
 │ Unclassified only: no                │
-│                                      │
-│ Filters change only what is shown,…  │
-│                                      │
 └──────────────────────────────────────┘
+
+ Filters never change totals.
+ ↑↓ field Enter close ^R reset Esc close

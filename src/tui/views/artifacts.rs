@@ -87,7 +87,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
     let lower = !res.totals().complete() || res.info().interrupted;
     let ctx = match st.mode {
         ArtMode::Groups => format!(
-            " Storage by {} · {} · each entry's own bytes in exactly one group · g changes grouping{}",
+            " Storage by {} · {} · each entry's own bytes in exactly one group{}",
             st.group_by.as_str(),
             m.label(),
             if lower {
@@ -97,7 +97,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             }
         ),
         ArtMode::Roots => format!(
-            " {} · {} sources · {} attributed{} · subtree sizes overlap · * tool home or project (other contents) · Esc back",
+            " {} · {} sources · {} attributed{} · subtree sizes overlap · * tool home or project (other contents)",
             st.focus
                 .map_or("all".to_string(), |f| text::display(f.label().as_bytes())),
             st.rows.len(),
@@ -111,7 +111,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             }
         ),
         ArtMode::Unclassified => format!(
-            " Where unclassified storage sits · {} locations · rows nest, they are not a partition · Esc back",
+            " Where unclassified storage sits · {} locations · rows nest, they are not a partition",
             st.rows.len()
         ),
     };
@@ -232,7 +232,7 @@ fn row_line(
                 Span::styled(format!("{} ", text::rpad("", 9)), styles.secondary),
                 Span::styled(
                     text::fit(
-                        "unclassified: no label describes it (Enter: where it sits)",
+                        "unclassified: no label describes it",
                         w.saturating_sub(31).max(4),
                     )
                     .into_owned(),

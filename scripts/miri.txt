@@ -492,6 +492,9 @@ tui::sweep::tests::remaining::scanner_panic_cannot_offer_a_subset
 tui::sweep::tests::remaining::reduced_review_rejects_stale_membership_and_replies
 tui::sweep::tests::remaining::wrapped_exclusions_and_focus_survive_all_layouts
 tui::sweep::tests::remaining::post_confirmation_drift_never_reduces_again
+tui::sweep::tests::confirmation_footer_owns_the_last_two_rows
+tui::sweep::tests::preview_pages_and_large_counters_preserve_both_choices
+tui::sweep::tests::lost_scanner_keeps_restart_guidance_on_the_report
 tui::sweep::tests::cancelled_stale_and_unsupported_never_dispatch
 tui::sweep::tests::blocked_descendant_keeps_marks_and_locates_the_selected_folder
 tui::sweep::tests::blocked_identity_rescan_requires_confirmation_and_reconciles_marks

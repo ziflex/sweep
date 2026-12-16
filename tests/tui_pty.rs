@@ -61,19 +61,24 @@ fn explore_draws_and_q_restores_the_terminal() {
         .unwrap();
     pty.wait_for(ENTER_ALT);
     pty.wait_for(b"big.bin");
-    // Exercise production wiring without marking anything for removal.
+    // W is only actionable with a selection. Verify its native wiring
+    // without ever opening a confirmation.
+    pty.wait_screen(100, 30, |s| {
+        s.lines()
+            .nth(29)
+            .is_some_and(|k| k.contains("q quit") && !k.contains("W Sweep"))
+    });
+    pty.send(b"W");
     #[cfg(target_arch = "aarch64")]
     {
-        // Midnight styles the W separately, so the hint spans ANSI sequences.
-        pty.wait_for(b"Sweep selected");
-        let mut parser = vt100::Parser::new(30, 100, 0);
-        parser.process(&pty.seen);
-        assert!(parser.screen().contents().contains("W Sweep selected"));
-        pty.send(b"W");
-        pty.wait_for(b"Space selects entries");
+        pty.wait_for(b"Select entries before starting Sweep");
+        pty.send(b" ");
+        pty.wait_screen(100, 30, |s| {
+            s.lines().nth(29).is_some_and(|k| k.contains("W Sweep"))
+        });
     }
     #[cfg(not(target_arch = "aarch64"))]
-    pty.wait_for(b"W Sweep unavailable");
+    pty.wait_for(b"Sweep unavailable");
     // Raw mode while running: no echo, no line buffering.
     let during = tcgetattr(&pty.slave).unwrap();
     assert_ne!(modes(&during), modes(&before), "raw mode while running");
@@ -1159,7 +1164,9 @@ fn cleanup_review_restores_the_terminal_without_mutation() {
         .unwrap();
     pty.wait_for(b"big.bin");
     pty.send(b"I");
-    pty.wait_for("Details · Esc back".as_bytes());
+    pty.wait_screen(120, 30, |s| {
+        s.contains("Details") && s.lines().nth(29).is_some_and(|k| k.contains("Esc back"))
+    });
     pty.send(b"7");
     pty.wait_for(b"READ-ONLY");
     let resize = |pty: &mut Pty, cols, rows| {

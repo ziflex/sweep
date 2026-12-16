@@ -489,6 +489,7 @@ pub(super) struct Sweep {
     pub cancelling: bool,
     pub delete: bool,
     pub scroll: usize,
+    preview_anchor: Option<usize>,
     // Only navigation changes the anchor. Reflow can temporarily move
     // report_top above it to fill the last page.
     report_anchor: rows::Position,
@@ -582,10 +583,35 @@ impl App {
     pub(super) fn sweep_resize(&mut self) {
         self.sweep.drawn = false;
         self.sweep.delete = false;
-        self.sweep.scroll = 0;
-        self.sweep.lines = super::views::sweep_lines(&self.sweep, self.size);
-        if self.sweep.paged() {
-            self.sweep.reflow_report(self.size);
+        let s = &mut self.sweep;
+        if s.paged() {
+            s.scroll = 0;
+            s.lines = super::views::sweep_lines(s, self.size);
+            s.reflow_report(self.size);
+        } else if s.page == Page::Confirm {
+            // Wrapping preserves the escaped bytes. Only measure the old
+            // prefix on resize, never when moving by one line.
+            let anchor = *s
+                .preview_anchor
+                .get_or_insert_with(|| s.lines.iter().take(s.scroll).map(String::len).sum());
+            let height = super::views::manual_height(self.size);
+            if height == 0 {
+                return;
+            }
+            s.lines = super::views::sweep_lines(s, self.size);
+            let mut bytes = 0;
+            let row = s
+                .lines
+                .iter()
+                .take_while(|line| {
+                    bytes += line.len();
+                    bytes <= anchor
+                })
+                .count();
+            s.scroll = row.min(s.lines.len().saturating_sub(height));
+        } else {
+            s.scroll = 0;
+            s.lines = super::views::sweep_lines(s, self.size);
         }
     }
     fn sweep_matches(&self) -> bool {
@@ -628,6 +654,8 @@ impl App {
     ) {
         let s = &mut self.sweep;
         s.page = Page::Blocked;
+        s.scroll = 0;
+        s.preview_anchor = None;
         s.preview = None;
         s.remaining = None;
         s.blocked_groups = None;
@@ -704,7 +732,7 @@ impl App {
         } else if self.phase != Phase::Browsing {
             Some("Finish scanning before Sweep")
         } else if self.selection.set.is_empty() {
-            Some("Space selects entries for Sweep")
+            Some("Select entries before starting Sweep")
         } else {
             None
         };
@@ -729,6 +757,7 @@ impl App {
         s.drawn = false;
         s.delete = false;
         s.scroll = 0;
+        s.preview_anchor = None;
         s.progress = "Preparing selection".into();
         s.counts.clear();
         s.current.clear();
@@ -872,10 +901,13 @@ impl App {
         if s.paged() {
             s.scroll_report(self.size, k);
         } else {
-            let h = self.size.1.saturating_sub(6) as usize;
-            if let Some(i) = super::app::scroll_key(k, s.scroll, h, s.lines.len().saturating_sub(1))
+            let h = super::views::manual_height(self.size);
+            if h > 0
+                && let Some(i) =
+                    super::app::scroll_key(k, s.scroll, h, s.lines.len().saturating_sub(h))
             {
                 s.scroll = i;
+                s.preview_anchor = None;
             }
         }
     }

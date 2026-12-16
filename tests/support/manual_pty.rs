@@ -162,46 +162,38 @@ fn run_child(test: &str, mode: Mode, marker: &[u8]) -> (Pty, Termios, ExitStatus
     let child = command.spawn().unwrap();
     pty.wait_for(b"first.bin");
     pty.send(b" W");
-    // Ratatui writes cell diffs. Check the entire action row on the
-    // reconstructed screen, including focus, across successive frames.
-    let mut parser = vt100::Parser::new(22, 100, 0);
-    parser.process(&pty.seen);
-    let mut wait = |pty: &mut Pty, buttons: &str, position: &str| {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let screen = parser.screen().contents();
-            if screen
-                .lines()
-                .nth(20)
-                .is_some_and(|row| row.trim() == buttons)
-                && screen.contains(position)
-            {
-                break;
-            }
-            let data = pty
-                .rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|_| panic!("missing {buttons} {position} in {screen}"));
-            parser.process(&data);
-            pty.seen.extend(data);
+    for (key, focus) in [(b"".as_slice(), "[ Cancel ]"), (b"\x1b[C", "[ Delete ]")] {
+        if !key.is_empty() {
+            pty.send(key);
         }
-    };
-    wait(&mut pty, "[ Cancel ]    Delete", "scroll · 1 /");
-    pty.send(b"j");
-    wait(&mut pty, "[ Cancel ]    Delete", "scroll · 2 /");
-    pty.send(b"\x1b[C");
-    wait(&mut pty, "Cancel    [ Delete ]", "scroll · 2 /");
-    pty.send(b"k");
-    wait(&mut pty, "Cancel    [ Delete ]", "scroll · 1 /");
+        pty.wait_screen(100, 22, |s| {
+            s.lines().nth(20).is_some_and(|line| line.contains(focus))
+                && s.lines()
+                    .nth(21)
+                    .is_some_and(|line| line.contains("Enter select"))
+        });
+        // A second draw establishes that the focus frame has been
+        // committed, even when all preview rows fit without scrolling.
+        let start = pty.seen.len();
+        pty.send(b"g");
+        while !contains(&pty.seen[start..], b"\x1b[?25l") {
+            pty.seen.extend(pty.rx.recv_timeout(WAIT).unwrap());
+        }
+    }
     pty.send(b"\r");
     if let Some((_dir, socket)) = ready {
         assert_eq!(socket.recv(&mut [0]).unwrap(), 1);
-        // Wait for the active footer before testing its diff. Ratatui
-        // skips the unchanged 't' in "requested" on the next frame.
-        pty.wait_for(b"Ctrl+C");
-        pty.seen.clear();
+        pty.wait_screen(100, 22, |s| {
+            s.lines()
+                .nth(21)
+                .is_some_and(|line| line.contains("Ctrl+C cancel"))
+        });
         pty.send(b"\x03");
-        pty.wait_for(b"Ctrl+C quits");
+        pty.wait_screen(100, 22, |s| {
+            s.lines()
+                .nth(21)
+                .is_some_and(|line| line.contains("Ctrl+C quits"))
+        });
         assert!(!contains(&pty.seen, LEAVE_ALT));
         pty.send(b"\x03");
     }

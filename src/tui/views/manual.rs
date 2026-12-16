@@ -1,7 +1,16 @@
 //! Manual confirmation and report. Only visible rows need path formatting.
+use super::footer::{self, Hint, hint, scroll};
 use super::{App, Frame, Line, Paragraph, Rect, Span, Theme, details, text};
 use crate::report::format_bytes;
 use crate::tui::sweep::{Outcome, Page, Preview, ReportState, Sweep};
+
+pub(in crate::tui) fn manual_width(width: u16) -> usize {
+    usize::from(width.saturating_sub(2)).max(1)
+}
+
+pub(in crate::tui) fn manual_height((w, h): (u16, u16)) -> usize {
+    usize::from(super::body_rect(Rect::new(0, 0, w, h)).height)
+}
 
 pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
     match s.page {
@@ -24,7 +33,7 @@ pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
 }
 
 pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
-    let wrap = |value: &str| details::wrap(value, usize::from(width.saturating_sub(2)).max(1));
+    let wrap = |value: &str| details::wrap(value, manual_width(width));
     let mut lines = wrap(&format!(
         "Snapshot · {} logical · {} allocated per path",
         format_bytes(p.stats.logical),
@@ -47,260 +56,298 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
     lines
 }
 
+fn buttons(t: Theme, delete: bool) -> Line<'static> {
+    let (cancel, remove) = if delete {
+        ("Cancel", "[ Delete ]")
+    } else {
+        ("[ Cancel ]", "Delete")
+    };
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(cancel, if delete { t.plain() } else { t.cursor() }),
+        Span::raw("    "),
+        Span::styled(
+            remove,
+            if delete {
+                t.cursor().patch(t.row(true).error)
+            } else {
+                t.error()
+            },
+        ),
+    ])
+}
+
+/// Status, guidance and keys follow the refresh. Only a finished refresh
+/// offers navigation (`1`, Enter and Esc).
+fn report_status(a: &App, t: Theme, room: usize) -> (Line<'static>, &'static str, Vec<Hint>) {
+    let mut keys = vec![scroll()];
+    let elapsed = a.elapsed().as_secs_f64();
+    let (status, short, style, guidance) = match a.report_state() {
+        ReportState::Refreshing => {
+            keys.push(hint("x/Ctrl+C stop").compact("x stop"));
+            let phase = match a.phase {
+                super::Phase::Discovering => "discovering",
+                super::Phase::Scanning(crate::scanner::Phase::Resolving) => "resolving",
+                _ => a.phase.label(),
+            };
+            (
+                format!("Refreshing · {phase} · {elapsed:.0}s"),
+                format!("Refresh · {phase}"),
+                t.dim(),
+                "Overview available after refresh",
+            )
+        }
+        ReportState::Stopping => (
+            format!("Stopping refresh · {elapsed:.0}s"),
+            "Stopping refresh".into(),
+            t.warn(),
+            "Browsing unavailable",
+        ),
+        ReportState::Ready => {
+            keys.extend([
+                hint("1 Overview").essential(),
+                hint("Enter/Esc back").compact("Esc back"),
+            ]);
+            if a.data.as_ref().is_some_and(|d| d.complete()) {
+                (
+                    "Measurements refreshed".into(),
+                    "Measurements refreshed".into(),
+                    t.plain(),
+                    "In Explorer, press Space to select",
+                )
+            } else {
+                (
+                    "Refreshed · incomplete measurements".into(),
+                    "Incomplete · lower bounds".into(),
+                    t.warn(),
+                    "≥ marks lower bounds",
+                )
+            }
+        }
+        ReportState::Retry => {
+            keys.push(hint("r retry refresh").compact("r retry"));
+            let reason = match &a.phase {
+                super::Phase::Failed(reason) => reason.clone(),
+                _ => "Refresh failed".into(),
+            };
+            let short = if reason.starts_with("Refresh cancelled") {
+                "Refresh cancelled"
+            } else {
+                "Refresh failed"
+            };
+            (reason, short.into(), t.error(), "Browsing unavailable")
+        }
+        ReportState::ScannerStopped => (
+            "Scanner stopped · Restart Sweep".into(),
+            "Restart Sweep".into(),
+            t.error(),
+            "Browsing unavailable",
+        ),
+    };
+    // While stopping, the next Ctrl+C quits instead of stopping again.
+    keys.push(if a.report_state() == ReportState::Stopping {
+        hint("q/Ctrl+C quit").essential()
+    } else {
+        hint("q quit").essential()
+    });
+    let value = if text::width(&status) < room {
+        status
+    } else {
+        short
+    };
+    (Line::styled(format!(" {value}"), style), guidance, keys)
+}
+
 pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
     let s = &a.sweep;
     let w = area.width as usize;
-    let h = area.height as usize;
-    let mut rows = Vec::with_capacity(h);
-    let line = |value: &str, style| {
-        Line::from(Span::styled(format!(" {}", text::fit(value, w - 1)), style))
+    let layout = footer::layout(area);
+    let body = super::body_rect(area);
+    let line = |value: &str, style| Line::styled(format!(" {}", text::fit(value, w - 1)), style);
+    if matches!(s.page, Page::Preparing | Page::Running) {
+        let mut rows = vec![
+            if s.page == Page::Preparing {
+                line(" Sweep · checking selection ", t.cursor())
+            } else {
+                line(
+                    " Sweep · permanent deletion ",
+                    t.cursor().patch(t.row(true).error),
+                )
+            },
+            line(&s.progress, t.bold()),
+        ];
+        if s.cancelling {
+            rows.push(line("Cancellation requested", t.warn()));
+        }
+        for (value, style) in [(&s.counts, t.mark()), (&s.current, t.plain())] {
+            rows.extend(details::wrap(value, w - 2).iter().map(|x| line(x, style)));
+        }
+        let keys = if s.cancelling {
+            hint("Ctrl+C quits")
+        } else {
+            hint("x/Esc/q/n/Ctrl+C cancel")
+        };
+        f.render_widget(Paragraph::new(rows), layout.content);
+        f.render_widget(
+            Paragraph::new(line("A running call can still finish.", t.warn())),
+            layout.status,
+        );
+        f.render_widget(Paragraph::new(footer::line(t, &[keys], w)), layout.keys);
+        return;
+    }
+
+    let paged = s.paged();
+    let len = s.page_len();
+    let top = if paged { s.report_top.item } else { s.scroll };
+    let current = top.saturating_add(1).min(len);
+    // Skipped groups stay visible with the position, even when the
+    // position itself has to move to the heading.
+    let skipped = match s.page {
+        Page::Blocked | Page::Confirm => s.skipped_count(),
+        _ => 0,
     };
-    match s.page {
-        Page::Closed => return,
-        Page::Preparing | Page::Running => {
-            rows.push(line(
-                if s.page == Page::Preparing {
-                    " Sweep · checking selection "
+    let suffix = if skipped > 0 {
+        format!(" · {skipped} skipped")
+    } else {
+        String::new()
+    };
+    let wide = format!("{current} / {len}{suffix}");
+    let compact = format!("{current}/{len}");
+    let mut guidance = None;
+    let (title, subtitle, status, keys) = match s.page {
+        Page::Confirm => {
+            let Some(p) = &s.preview else { return };
+            let mut summary = format!(
+                "{} {} · {} {} · {} {}",
+                p.total,
+                if p.total == 1 { "entry" } else { "entries" },
+                p.roots.len(),
+                if p.roots.len() == 1 { "root" } else { "roots" },
+                p.warnings.len(),
+                if p.warnings.len() == 1 {
+                    "warning"
                 } else {
-                    " Sweep · permanent deletion "
+                    "warnings"
                 },
-                if t.retro() && s.page == Page::Running {
-                    t.cursor().patch(t.row(true).error)
-                } else {
-                    t.cursor()
-                },
-            ));
-            rows.push(line(&s.progress, t.bold()));
-            rows.extend(
-                details::wrap(&s.counts, w - 2)
-                    .iter()
-                    .map(|x| line(x, t.mark())),
             );
-            rows.extend(
-                details::wrap(&s.current, w - 2)
-                    .iter()
-                    .map(|x| line(x, t.plain())),
-            );
-            rows.truncate(h - 2);
-            rows.resize(h - 2, Line::default());
-            rows.push(line("A running call can still finish.", t.warn()));
-            rows.push(super::hints_line(
-                t,
-                if s.cancelling {
-                    " Cancellation requested · |Ctrl+C| quits"
-                } else {
-                    " |x| / |Esc| / |q| / |n| / |Ctrl+C| · cancel"
-                },
-                w,
-                t.bold(),
-                None,
-            ));
+            if text::width(&summary) >= w {
+                summary = format!(
+                    "{} warnings · {} entries · {} roots",
+                    p.warnings.len(),
+                    p.total,
+                    p.roots.len()
+                );
+            }
+            (
+                line("PERMANENT DELETION · NO UNDO", t.error()),
+                line(
+                    &summary,
+                    if p.warnings.is_empty() {
+                        t.bold()
+                    } else {
+                        t.bold().patch(t.warn())
+                    },
+                ),
+                buttons(t, s.delete),
+                vec![
+                    scroll(),
+                    hint("←→ choose"),
+                    hint("Enter select").compact("Enter").danger(s.delete),
+                    hint("Esc cancel").essential(),
+                ],
+            )
         }
         Page::Report => {
-            let Some(record) = &s.record else { return };
-            let count = s.lines.len() + record.len();
-            let position = format!("{} / {count}", (s.report_top.item + 1).min(count));
-            let mut title = format!("Sweep report · ↑↓ scroll · {position}");
-            if text::width(&title) >= w {
-                title = format!("Sweep report · {position}");
-            }
-            rows.push(line(&title, t.cursor()));
-            // In retro themes only a complete removal escapes warning colors.
-            let style = match record.outcome {
+            let Some(r) = &s.record else { return };
+            let (status, note, keys) = report_status(a, t, w.saturating_sub(compact.len() + 1));
+            guidance = Some(note);
+            let style = match r.outcome {
                 Outcome::Completed => t.bold(),
-                _ if !t.retro() => t.bold(),
                 Outcome::Cancelled => t.warn(),
                 _ => t.error(),
             };
-            rows.push(line(record.outcome.label(), style));
-            rows.extend(
-                s.report_rows((area.width, area.height))
-                    .into_iter()
-                    .map(|part| line(&part, t.plain())),
-            );
-            rows.resize(h - 3, Line::default());
-
-            let (status, style, guidance, hint) = match a.report_state() {
-                ReportState::Refreshing => {
-                    let phase = match a.phase {
-                        super::Phase::Discovering => "discovering",
-                        super::Phase::Scanning(crate::scanner::Phase::Resolving) => "resolving",
-                        _ => a.phase.label(),
-                    };
-                    (
-                        format!("Refreshing · {phase} · {:.0}s", a.elapsed().as_secs_f64()),
-                        t.dim(),
-                        "Overview available after refresh",
-                        " |x| Stop refresh · |q| Quit · |Ctrl+C| twice",
-                    )
-                }
-                ReportState::Stopping => (
-                    format!("Stopping refresh · {:.0}s", a.elapsed().as_secs_f64()),
-                    t.warn(),
-                    "Browsing unavailable",
-                    " |q| or |Ctrl+C| Quit",
-                ),
-                ReportState::Ready => {
-                    let (status, style, guidance) = if a.data.as_ref().is_some_and(|d| d.complete())
-                    {
-                        (
-                            "Measurements refreshed",
-                            t.plain(),
-                            "In Explorer, press Space to select",
-                        )
-                    } else {
-                        (
-                            "Refreshed · incomplete measurements",
-                            t.warn(),
-                            "≥ marks lower bounds",
-                        )
-                    };
-                    (
-                        status.into(),
-                        style,
-                        guidance,
-                        " |1| Overview · |Enter/Esc| back · |q| quit",
-                    )
-                }
-                ReportState::Retry => (
-                    match &a.phase {
-                        super::Phase::Failed(reason) => reason.clone(),
-                        _ => "Refresh failed".into(),
-                    },
-                    t.error(),
-                    "Browsing unavailable",
-                    " |r| Retry refresh · |q| Quit",
-                ),
-                ReportState::ScannerStopped => (
-                    "Scanner stopped".into(),
-                    t.error(),
-                    "Browsing unavailable",
-                    " Restart Sweep · |q| Quit",
-                ),
-            };
-            rows.push(line(&status, if t.retro() { style } else { t.mark() }));
-            rows.push(line(guidance, t.plain()));
-            rows.push(super::hints_line(t, hint, w, t.bold(), None));
+            (
+                line("Sweep report", t.cursor()),
+                line(r.outcome.label(), style),
+                status,
+                keys,
+            )
         }
-        Page::Blocked | Page::Confirm => {
-            let header = &s.lines;
-            let len = s.page_len();
-            let (title, subtitle, action, hint) =
-                if let Some(p) = s.preview.as_ref().filter(|_| s.page == Page::Confirm) {
-                    let (cancel, delete) = if s.delete {
-                        ("Cancel", "[ Delete ]")
-                    } else {
-                        ("[ Cancel ]", "Delete")
-                    };
-                    let buttons = if t.retro() {
-                        Line::from(vec![
-                            Span::raw(" "),
-                            Span::styled(cancel, if s.delete { t.plain() } else { t.cursor() }),
-                            Span::raw("    "),
-                            Span::styled(
-                                delete,
-                                if s.delete {
-                                    t.cursor().patch(t.row(true).error)
-                                } else {
-                                    t.error()
-                                },
-                            ),
-                        ])
-                    } else {
-                        line(
-                            &format!("{cancel}    {delete}"),
-                            if s.delete { t.error() } else { t.mark() },
-                        )
-                    };
-                    (
-                        "PERMANENT DELETION · NO UNDO",
-                        format!(
-                            "{} {} · {} {} · {} {}",
-                            p.total,
-                            if p.total == 1 { "entry" } else { "entries" },
-                            p.roots.len(),
-                            if p.roots.len() == 1 { "root" } else { "roots" },
-                            p.warnings.len(),
-                            if p.warnings.len() == 1 {
-                                "warning"
-                            } else {
-                                "warnings"
-                            }
-                        ),
-                        buttons,
-                        " |← →| choose · |Enter| · |Esc| cancel",
-                    )
-                } else {
-                    (
-                        "Nothing deleted · Sweep blocked",
-                        s.blocked_counts.clone(),
-                        super::hints_line(
-                            t,
-                            if s.can_reduce() {
-                                " |s| Review remaining · |4| Selection"
-                            } else {
-                                " |4| Selection"
-                            },
-                            w,
-                            t.mark(),
-                            None,
-                        ),
-                        " |r| rescan · |Esc| / |Enter| return",
-                    )
-                };
-            rows.push(line(title, t.error()));
-            let subtitle_style = if t.retro()
-                && s.page == Page::Confirm
-                && s.preview.as_ref().is_some_and(|p| !p.warnings.is_empty())
-            {
-                t.bold().patch(t.warn())
-            } else {
-                t.bold()
-            };
-            rows.push(line(&subtitle, subtitle_style));
-            let limit = h - 3;
-            let position = if s.paged() {
-                rows.extend(
-                    s.report_rows((area.width, area.height))
-                        .into_iter()
-                        .map(|part| {
-                            line(
-                                &part,
-                                if t.retro() && s.page == Page::Blocked {
-                                    t.warn()
-                                } else {
-                                    t.plain()
-                                },
-                            )
-                        }),
-                );
-                s.report_top.item
-            } else {
-                rows.extend(
-                    header
-                        .iter()
-                        .skip(s.scroll)
-                        .take(limit - 2)
-                        .map(|v| line(v, t.plain())),
-                );
-                s.scroll
-            };
-            rows.resize(limit, Line::default());
-            let mut hint_scroll = format!(" |↑↓| scroll · {} / {}", (position + 1).min(len), len);
-            let skipped = s.skipped_count();
-            if skipped > 0 {
-                hint_scroll.push_str(&format!(" · {skipped} skipped"));
-                // Keep the exclusion count visible even with large row
-                // numbers. The two emphasis delimiters take no cells.
-                if hint_scroll.chars().count() > w + 2 {
-                    hint_scroll = format!(" |↑↓| scroll · {skipped} skipped");
-                }
+        Page::Blocked => {
+            let mut keys = vec![scroll()];
+            if s.can_reduce() {
+                keys.push(hint("s Review remaining").compact("s review").essential());
             }
-            rows.push(super::hints_line(t, &hint_scroll, w, t.dim(), None));
-            rows.push(action);
-            let danger = (s.page == Page::Confirm && s.delete).then_some("Enter");
-            rows.push(super::hints_line(t, hint, w, t.bold(), danger));
+            keys.extend([
+                hint("4 Selection").compact("4 marks"),
+                hint("r rescan").compact("r scan"),
+                hint("Enter/Esc return")
+                    .compact("Enter/Esc back")
+                    .essential(),
+            ]);
+            (
+                line("Nothing deleted · Sweep blocked", t.error()),
+                line(&s.blocked_counts, t.bold()),
+                line("Marks retained", t.mark()),
+                keys,
+            )
         }
+        _ => return,
+    };
+    // Reserve the larger button footprint in both focus states. If even
+    // compact digits would obscure the controls, use the fixed header.
+    let used = if s.page == Page::Confirm {
+        buttons(t, true).width()
+    } else {
+        status.width()
+    };
+    let fits = |right: &str| used + text::width(right) < w;
+    let (title, status) = if fits(&wide) {
+        (title, footer::right(status, wide, w, t))
+    } else if fits(&format!("{compact}{suffix}")) {
+        (
+            title,
+            footer::right(status, format!("{compact}{suffix}"), w, t),
+        )
+    } else {
+        let heading = if title.width() + compact.len() < w || s.page != Page::Confirm {
+            title
+        } else {
+            // The confirm heading is longer than either of the others.
+            line("DELETE · NO UNDO", t.error())
+        };
+        let count = format!("{skipped} skipped");
+        let status = if skipped > 0 && fits(&count) {
+            footer::right(status, count, w, t)
+        } else {
+            status
+        };
+        (footer::right(heading, compact, w, t), status)
+    };
+    f.render_widget(Paragraph::new(vec![title, subtitle]), layout.content);
+    let style = if s.page == Page::Blocked {
+        t.warn()
+    } else {
+        t.plain()
+    };
+    let mut rows = if paged {
+        s.report_rows((area.width, area.height))
+            .into_iter()
+            .map(|part| line(&part, style))
+            .collect::<Vec<_>>()
+    } else {
+        s.lines
+            .iter()
+            .skip(top)
+            .take(body.height as usize)
+            .map(|part| line(part, style))
+            .collect()
+    };
+    if let Some(note) = guidance {
+        rows.resize(usize::from(body.height).saturating_sub(1), Line::default());
+        rows.push(line(note, t.plain()));
     }
-    f.render_widget(Paragraph::new(rows), area);
+    f.render_widget(Paragraph::new(rows), body);
+    f.render_widget(Paragraph::new(status), layout.status);
+    f.render_widget(Paragraph::new(footer::line(t, &keys, w)), layout.keys);
 }

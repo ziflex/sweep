@@ -288,6 +288,111 @@ fn finished(t: &mut Harness) {
 }
 
 #[test]
+fn confirmation_footer_owns_the_last_two_rows() {
+    for (w, h) in [
+        (40, 10),
+        (41, 10),
+        (49, 14),
+        (50, 14),
+        (51, 14),
+        (80, 24),
+        (120, 40),
+    ] {
+        let Case { mut t, calls, .. } = case(Behavior::Remove, false);
+        t.resize(w, h);
+        prompt(&mut t);
+        let len = t.app().sweep.lines.len();
+        let mut right = None;
+        for delete in [false, true] {
+            if delete {
+                t.key(KeyCode::Right);
+            }
+            let frame = t.render();
+            let rows: Vec<_> = frame.lines().collect();
+            let (buttons, keys) = (rows[h as usize - 2], rows[h as usize - 1]);
+            for hint in ["↑↓ scroll", "←→ choose", "Enter", "Esc cancel"] {
+                assert!(keys.contains(hint), "{hint} missing on last row\n{frame}");
+                assert!(!rows[..rows.len() - 1].iter().any(|l| l.contains(hint)));
+            }
+            if w >= 50 {
+                assert_eq!(
+                    keys.trim(),
+                    "↑↓ scroll · ←→ choose · Enter select · Esc cancel"
+                );
+            }
+            assert!(buttons.contains(if delete { "[ Delete ]" } else { "[ Cancel ]" }));
+            assert!(buttons.contains("Cancel") && buttons.contains("Delete"));
+            let counter = format!("1 / {len}");
+            assert!(buttons.ends_with(&counter), "{buttons}");
+            assert_eq!(text::width(buttons), w as usize);
+            let col = buttons.find(&counter);
+            if delete {
+                assert_eq!(col, right);
+            }
+            right = col;
+            if h == 10 {
+                assert!(rows[7].contains("Protection checks passed"), "{frame}");
+            }
+        }
+        t.resize(w, h + 1);
+        assert!(t.render().contains("[ Cancel ]"));
+        t.key(KeyCode::Enter);
+        assert_eq!(t.app().sweep.page, Page::Closed);
+        prompt(&mut t);
+        t.key(KeyCode::Enter);
+        assert_eq!(t.app().sweep.page, Page::Closed);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn preview_pages_and_large_counters_preserve_both_choices() {
+    let Case { mut t, calls, .. } = case(Behavior::Remove, false);
+    t.resize(40, 10);
+    prompt(&mut t);
+    t.key(KeyCode::End);
+    let last = t.render();
+    assert!(last.lines().nth(8).unwrap().ends_with("2 / 7"));
+    t.resize(80, 24);
+    assert!(t.render().lines().nth(22).unwrap().ends_with("1 / 5"));
+    t.resize(39, 9);
+    t.resize(40, 10);
+    assert_eq!(t.render(), last);
+    for len in [70, 700, 70000] {
+        // Synthetic display lines exercise counter widths without preparing
+        // thousands of filesystem operations.
+        t.rt.app.sweep.lines = (1..=len).map(|i| format!("line {i}")).collect();
+        t.key(KeyCode::Home);
+        t.key(KeyCode::PageDown);
+        assert_eq!(t.render().lines().nth(2), Some(" line 7"));
+        t.key(KeyCode::PageUp);
+        assert_eq!(t.render().lines().nth(2), Some(" line 1"));
+        t.key(KeyCode::End);
+        t.key(KeyCode::Down);
+        // Both buttons have the same width, so even five-digit counters
+        // share their row in either focus state.
+        let counter = format!("{} / {len}", len - 5);
+        for choice in [KeyCode::Right, KeyCode::Left] {
+            t.key(choice);
+            let screen = t.render();
+            let rows: Vec<_> = screen.lines().collect();
+            assert_eq!(rows[7].trim(), format!("line {len}"));
+            assert!(rows[0].contains("NO UNDO"));
+            assert!(rows[8].ends_with(&counter), "{screen}");
+            assert_eq!(text::width(rows[8]), 40);
+            assert!(rows[8].contains(if choice == KeyCode::Right {
+                "[ Delete ]"
+            } else {
+                "[ Cancel ]"
+            }));
+            assert!(rows[9].contains("Esc cancel"));
+        }
+    }
+    t.key(KeyCode::Esc);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn cancelled_stale_and_unsupported_never_dispatch() {
     for change in 0..7 {
         let Case { mut t, calls, .. } = case(Behavior::Remove, false);
@@ -353,10 +458,14 @@ fn blocked_descendant_keeps_marks_and_locates_the_selected_folder() {
     }
     assert!(!screen.contains("[ Delete ]") && !screen.contains("[ Cancel ]"));
     t.resize(40, 10);
-    assert!(
-        t.render()
-            .contains("27 selected · 1 blocked · 26 remaining")
-    );
+    let narrow = t.render();
+    assert!(narrow.contains("27 selected · 1 blocked · 26 remaining"));
+    // Lower-priority shortcuts give way to Review remaining and the way out.
+    let keys = narrow.lines().last().unwrap();
+    for action in ["↑↓ scroll", "s review", "Enter/Esc back"] {
+        assert!(keys.contains(action), "{narrow}");
+    }
+    assert!(!narrow.contains("Delete"));
     t.key(KeyCode::End);
     assert!(t.render().contains("metadata.json"));
     t.chars("4");
@@ -539,7 +648,7 @@ fn report_needs_fresh_navigation_after_refresh() {
     assert!(waiting.contains("Removal complete"), "{waiting}");
     assert!(waiting.contains("Refreshing · scanning · 17s"));
     assert!(waiting.contains("Overview available after refresh"));
-    assert!(waiting.contains("x Stop refresh"));
+    assert!(waiting.contains("x/Ctrl+C stop"));
     assert!(waiting.contains("059.o"));
     capture("waiting-40x10", &waiting);
     let top = t.app().sweep.report_top;
@@ -565,7 +674,10 @@ fn report_needs_fresh_navigation_after_refresh() {
     }
     let ready = t.render();
     capture("ready-40x10", &ready);
-    assert!(ready.contains("1 Overview · Enter/Esc back · q quit"));
+    let keys = ready.lines().last().unwrap();
+    for key in ["1 Overview", "Esc back", "q quit"] {
+        assert!(keys.contains(key), "{key}\n{ready}");
+    }
     assert_eq!(t.app().sweep.report_top, top);
     for code in navigate {
         let mut key = KeyEvent::new(code, KeyModifiers::NONE);
@@ -633,10 +745,17 @@ fn cancelled_refresh_never_reinstalls_old_measurements() {
     accept(&mut t);
     assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
     gate.entered.recv_timeout(WAIT).unwrap();
+    t.resize(40, 10);
+    let waiting = t.render();
+    assert!(waiting.lines().nth(8).unwrap().contains("Refresh"));
+    let keys = waiting.lines().last().unwrap();
+    assert!(keys.contains("x/Ctrl+C stop") && keys.contains("q quit") && !keys.contains("Enter"));
     t.chars("x");
     let stopping = t.render();
+    let keys = stopping.lines().last().unwrap();
+    assert!(keys.contains("Ctrl+C quit") && !keys.contains("stop"));
     assert!(stopping.contains("Stopping refresh") && stopping.contains("Browsing unavailable"));
-    assert!(!stopping.contains("Retry refresh") && !stopping.contains("1 Overview"));
+    assert!(!stopping.contains("retry refresh") && !stopping.contains("1 Overview"));
     t.chars("1");
     t.key(KeyCode::Enter);
     t.key(KeyCode::Esc);
@@ -648,12 +767,14 @@ fn cancelled_refresh_never_reinstalls_old_measurements() {
         screen.contains("Refresh cancelled") && screen.contains("3 confirmed removed"),
         "{screen}"
     );
-    assert!(screen.contains("r Retry refresh · q Quit"));
+    assert!(screen.contains("r retry refresh · q quit"));
     t.chars("1");
     t.key(KeyCode::Enter);
     t.key(KeyCode::Esc);
     assert_eq!(t.app().sweep.page, Page::Report);
     assert!(t.app().result().is_none());
+    assert!(screen.lines().nth(8).unwrap().contains("Refresh cancelled"));
+    assert!(screen.lines().last().unwrap().contains("r retry"));
     t.chars("r");
     finished(&mut t);
     assert_eq!(t.app().result().unwrap().totals().logical, 1);
@@ -707,7 +828,10 @@ fn report_missing_folder_on_incomplete_refresh() {
         t.resize(40, 10);
         let frame = t.render();
         assert!(frame.contains("incomplete measurements") && frame.contains("lower bounds"));
-        assert!(frame.contains("1 Overview · Enter/Esc back · q quit"));
+        let keys = frame.lines().last().unwrap();
+        for key in ["1 Overview", "Esc back", "q quit"] {
+            assert!(keys.contains(key), "{key}\n{frame}");
+        }
         t.key(code);
         assert_eq!(t.app().sweep.page, Page::Closed);
         assert_eq!(t.app().view, View::Overview);
@@ -849,6 +973,13 @@ fn ctrl_c_escalates_only_on_press_while_cancelling() {
             assert!(t.render().contains("40×10"));
             assert!(t.render().contains("Ctrl+C cancels"));
             t.resize(40, 10);
+            assert!(
+                t.render()
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains("x/Esc/q/n/Ctrl+C cancel")
+            );
             let repeat = KeyEvent {
                 kind: KeyEventKind::Repeat,
                 ..ctrl_c
@@ -861,7 +992,9 @@ fn ctrl_c_escalates_only_on_press_while_cancelling() {
                 t.send(Msg::Key(ctrl_c));
             }
             assert!(t.app().sweep.cancelling);
-            assert!(t.render().contains("Cancellation requested · Ctrl+C quits"));
+            let cancelling = t.render();
+            assert!(cancelling.contains("Cancellation requested"));
+            assert_eq!(cancelling.lines().last().unwrap().trim(), "Ctrl+C quits");
             t.resize(36, 9);
             assert!(t.render().contains("40×10"));
             assert!(t.render().contains("Ctrl+C quits"));
@@ -1110,12 +1243,18 @@ fn refresh_failure_retry_and_surviving_ancestor() {
     let failure = t.render();
     assert!(failure.contains("Refresh failed · injected failure"));
     assert!(
-        failure.contains("Browsing unavailable") && failure.contains("r Retry refresh · q Quit")
+        failure.contains("Browsing unavailable") && failure.contains("r retry refresh · q quit")
     );
+    t.resize(40, 10);
+    let failure = t.render();
+    assert!(failure.lines().nth(8).unwrap().contains("Refresh failed"));
+    let keys = failure.lines().last().unwrap();
+    assert!(keys.contains("r retry") && !keys.contains("Enter"));
     t.chars("1");
     t.key(KeyCode::Enter);
     t.key(KeyCode::Esc);
     assert_eq!(t.app().sweep.page, Page::Report);
+    t.resize(100, 18);
     assert!(t.app().data.is_none());
     t.chars("W");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -1136,6 +1275,39 @@ fn refresh_failure_retry_and_surviving_ancestor() {
     );
     t.chars("V");
     assert!(t.render().contains("3 confirmed removed"));
+    assert!(
+        t.render()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("Enter/Esc back")
+    );
+}
+
+#[test]
+fn lost_scanner_keeps_restart_guidance_on_the_report() {
+    let Case { mut t, fs, .. } = case(Behavior::Remove, false);
+    let mut gate = fs.gate_resolve("/r");
+    prompt(&mut t);
+    accept(&mut t);
+    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    gate.entered.recv_timeout(WAIT).unwrap();
+    t.send(Msg::Lost(crate::tui::Component::Driver));
+    gate.release();
+    for (w, h) in [(40, 10), (120, 40)] {
+        t.resize(w, h);
+        let frame = t.render();
+        assert!(
+            frame
+                .lines()
+                .nth_back(1)
+                .unwrap()
+                .to_lowercase()
+                .contains("restart sweep")
+        );
+        let keys = frame.lines().last().unwrap();
+        assert!(keys.contains("q quit") && !keys.contains("retry") && !keys.contains("Enter"));
+    }
 }
 
 fn capture(name: &str, screen: &str) {
@@ -1149,7 +1321,9 @@ fn capture(name: &str, screen: &str) {
 
 #[test]
 fn successful_refresh_and_screens() {
-    let Case { mut t, calls, .. } = case(Behavior::Remove, false);
+    let Case {
+        mut t, calls, fs, ..
+    } = case(Behavior::Remove, false);
     let before = t.app().result().unwrap().identity().clone();
     prompt(&mut t);
     capture("confirm", &t.render());
@@ -1163,8 +1337,26 @@ fn successful_refresh_and_screens() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(t.app().result().unwrap().totals().logical, 1);
     capture("report", &t.render());
+    t.resize(40, 10);
+    capture("report-40x10", &t.render());
+    t.resize(100, 18);
+    t.render();
     t.key(KeyCode::Esc);
     capture("refreshed", &t.render());
+
+    // The report, search editor and Help compete for space during a rescan.
+    // The stop and quit controls must survive even at minimum width.
+    t.resize(40, 10);
+    let mut gate = fs.gate_resolve("/r");
+    t.chars("5r");
+    gate.entered.recv_timeout(WAIT).unwrap();
+    let frame = t.render();
+    gate.release();
+    let keys = frame.lines().nth(9).unwrap();
+    assert!(
+        keys.contains("Ctrl+C") && keys.ends_with("q quit"),
+        "{frame}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -1200,6 +1392,7 @@ fn narrow_report_exposes_every_continuation() {
         .iter()
         .position(|row| row.contains("tail"))
         .unwrap();
+    // Five report rows remain above the guidance row at 40×10.
     assert!(continuation > 0 && continuation + 5 <= expected.len());
     for start in 0..=expected.len() - 5 {
         let frame = t.render();
@@ -1268,10 +1461,10 @@ fn report_resize_preserves_the_last_page_until_navigation() {
     let first = t.render();
     t.key(KeyCode::End);
     let last = t.render();
-    assert!(last.contains("scroll · 14 / 18"));
+    assert!(last.lines().nth_back(1).unwrap().ends_with("14 / 18"));
     for (w, h) in [(120, 30), (40, 30), (80, 35)] {
         t.resize(w, h);
-        assert!(t.render().contains("scroll · 1 / 18"));
+        assert!(t.render().lines().nth_back(1).unwrap().ends_with("1 / 18"));
         t.chars("z"); // Unrelated input must not adopt the temporary top.
         t.resize(40, 10);
         assert_eq!(t.render(), last);
@@ -1279,11 +1472,11 @@ fn report_resize_preserves_the_last_page_until_navigation() {
 
     // Move from the visible top of the enlarged last page.
     t.resize(40, 14);
-    assert!(t.render().contains("scroll · 10 / 18"));
+    assert!(t.render().lines().nth_back(1).unwrap().ends_with("10 / 18"));
     t.key(KeyCode::Up);
-    assert!(t.render().contains("scroll · 9 / 18"));
+    assert!(t.render().lines().nth_back(1).unwrap().ends_with("9 / 18"));
     t.resize(40, 10);
-    assert!(t.render().contains("scroll · 9 / 18"));
+    assert!(t.render().lines().nth_back(1).unwrap().ends_with("9 / 18"));
     t.resize(120, 30);
     t.key(KeyCode::Home);
     t.resize(40, 10);

@@ -97,13 +97,38 @@ To inspect the original cell data, run
 `SWEEP_CAPTURE_THEMES=1 cargo test --locked --lib tui::sweep::tests::themes::explorer_and_confirmation -- --exact --nocapture`.
 The test prints each captured frame as JSON after the `FRAME` marker.
 
+## Keyboard shortcuts and status
+
+Look at the **last terminal row** for the controls that work in the
+current view. Opening a dialog, focusing Details or editing a field
+replaces the list shortcuts. Close it to see the list shortcuts again.
+Narrow layouts shorten the labels and omit less common commands as whole
+groups. Press `?` when browsing for the full keyboard reference.
+
+The row immediately above shows status, such as the selection total or
+refresh state. A scroll position, when present, sits at the right. During
+manual confirmation the buttons stay on that row. At 40×10 this leaves
+six rows for the preview. With the initial focus, Enter cancels.
+
+```text
+ [ Cancel ]    Delete              1 / 7
+ ↑↓ scroll  ←→ choose  Enter  Esc cancel
+```
+
+Moving focus changes the brackets and keeps the position aligned.
+After Review remaining, the skipped group count follows the position.
+The Sweep report keeps one line of guidance above the status row.
+The preview counts wrapped rows. The report counts logical items, even
+when a path wraps across several pages. Very long positions use compact
+digits or move to the header so the controls remain visible.
+
 ## Screens
 
 Captures are the golden renders from `tests/golden/tui-*.txt` with colour
 and blank rows removed. `<t>` replaces wall-clock durations. The in-memory
-provider used for these listings has no native executor, so the footer
-shows **Sweep unavailable**. See [manual Sweep](#manual-sweep) for the
-native controls.
+provider used for these listings has no native executor, so Selection
+shows **Sweep unavailable**. The `W` shortcut appears when you have marks
+and can start [manual Sweep](#manual-sweep).
 
 Explorer (120×40, trimmed): selection mark, size (`≥` for lower bounds), bar
 and percentage of the parent in the active measure, type, name, entry count
@@ -118,7 +143,7 @@ and modification date.
        4.1 KB                    0.0% file                         .hidden                                    2024-01-02
        4.1 KB                    0.0% file                         名前.txt                                   2024-01-02
           0 B                    0.0% dir                          empty/                                   0 2024-01-02
- W Sweep unavailable · ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I d…
+ ↑↓ move  ← up  Enter open  Space mark  / filter  f filters  s/S sort  m measure  i/I details  F search  ? help  q quit
 ```
 
 Overview: totals, requested locations with their status (covered and
@@ -134,7 +159,7 @@ duplicate roots are dimmed and never added), volumes.
      720.0 MB ████████████████ 100.0% /r
      420.0 MB █████████▍        58.3% /r/cache  (included in /r)
  !           ? /nope  (missing)
- W Sweep unavailable · ↑↓ move · Enter open · Tab views · m measure · i/I details · F search · r rescan · ? help · q qu…
+ ↑↓ move · Enter open · Space select · Tab views · m measure · i/I details · F search · r rescan · ? help · q quit
 ```
 
 Largest files and selection (80×24): `+` marks an entry included through a
@@ -148,7 +173,7 @@ selected directory; the second hard link is marked `(link)`.
 +    300.0 MB  41.7%                  /r/cache/hl (link)
 +    120.0 MB  16.7%                  /r/cache/data
  ● 1 selected · 420.0 MB allocated
- W Sweep unavailable · ↑↓ move · Enter go to · Space select · t threshold · / f…
+ ↑↓ move · Enter go to · Space select · t threshold · / filter · ? help · q quit
 ```
 
 ```text
@@ -159,7 +184,7 @@ selected directory; the second hard link is marked `(link)`.
          Size      % Type  Label            Path
 *    420.0 MB  58.3% dir                    /r/cache/
  ● 1 selected · 420.0 MB allocated
- W Sweep unavailable · Enter go to · Space/- remove · U clear all · i/I details…
+ ↑↓ move  Enter go to  - unmark  U clear  m measure  i/I details  ? help  q quit
 ```
 
 Hostile names are quoted and escaped, never interpreted
@@ -176,7 +201,7 @@ Hostile names are quoted and escaped, never interpreted
        4.1 KB ██▎               14.3% file                         "\u202eevil.txt"                           2024-01-02
        4.1 KB ██▎               14.3% file                         日本語のファイル名.txt                     2024-01-02
        4.1 KB ██▎               14.3% file                         "\xff\xferaw"                              2024-01-02
- W Sweep unavailable · ↑↓ move · Enter open · ← up · Space select · s/S sort · m measure · / filter · f filters · i/I d…
+ ↑↓ move  ← up  Enter open  Space mark  / filter  f filters  s/S sort  m measure  i/I details  F search  ? help  q quit
 ```
 
 Layouts degrade down to 40×10; below that a "terminal too small" message is
@@ -187,23 +212,24 @@ Details are a side panel from 120 columns, a modal below.
 Details scroll (`tests/golden/tui-details-scroll-{top,end}-40x12.txt`,
 `tui-details-panel-focused-120x14.txt`): fields are wrapped to the width with
 a hanging indent after the 15-column label (wide characters are never
-split), and the border title shows how many lines are hidden above and
-below. Skipped entries say "not measured (skipped by policy …)" instead of a
-size; unreadable and not-scanned entries keep their state, never zero.
+split). The status row shows how many lines are hidden above and below.
+When you return focus to the list, the count stays labeled **Details**.
+Skipped entries say "not measured (skipped by policy …)". Unreadable and
+not-scanned entries keep their state, never zero.
 
 ```text
- sweep  1       allocated · sort size ↓
- …┌ Details · Esc closes ↓30 more ───┐前
-  │Path           /r/very-long-direct│
-  │               ory-name-that-will-│…
-  │               not-fit/深い階層の │
+ s┌ Details ─────────────────────────┐↓
+ …│Path           /r/very-long-direct│前
+  │               ory-name-that-will-│
+  │               not-fit/深い階層の │…
   │               ディレクトリ名前/  │
   │               ファイル名がとても │
   │               長いファイル.bin   │
   │Name bytes     \xe3\x83\x95\xe3\x8│
   │               2\xa1\xe3\x82\xa4\x│
   └──────────────────────────────────┘
- ↑↓ scroll · PgUp/PgDn page · g/G top/e…
+                                ↓30 more
+ ↑↓ scroll · PgUp/PgDn page · Esc close
 ```
 
 ### Artifact labels and the artifacts view
@@ -235,22 +261,22 @@ result.
 
 ```text
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
- Storage by ecosystem · allocated · each entry's own bytes in exactly one group · g changes grouping
+ Storage by ecosystem · allocated · each entry's own bytes in exactly one group
          Size      %   Sources Group
        2.0 MB  57.1%         3 Rust
      500.0 KB  14.2%         2 Node.js
-       1.0 MB  28.7%           unclassified: no label describes it (Enter: where it sits)
- W Sweep unavailable · ↑↓ move · Enter artifacts of the group · g grouping · u unclassified · m measure · i/I details ·…
+       1.0 MB  28.7%           unclassified: no label describes it
+ ↑↓ move · Enter sources · g grouping · u unclassified · m measure · F search · r rescan · ? help · q quit
 ```
 
 ```text
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
- Rust · 3 sources · allocated attributed · subtree sizes overlap · * tool home or project (other contents) · Esc back
+ Rust · 3 sources · allocated attributed · subtree sizes overlap · * tool home or project (other contents)
    Attributed     Subtree Root conf. Ecosystem/kind     Path
        2.0 MB      2.0 MB recognized rust/build         /r/app/target
        4.1 KB      4.1 KB inferred   rust/source*       /r/app/src
           0 B      2.0 MB inferred   rust/project*      /r/app
- W Sweep unavailable · ↑↓ move · Enter go to · Space select · Esc back · m measure · i/I details · ? help
+ ↑↓ move · Enter go to · Space select · m measure · i/I details · F search · r rescan · ? help · Esc back · q quit
 ```
 
 ## Keymap
@@ -362,8 +388,8 @@ protection stops preparation with a reason. There is no override. Read the
    result may have deleted an entry. A stop after any confirmed removal is
    partial. Use ↑/↓ or `j`/`k` to read each wrapped row of a long path.
    PgUp/PgDn move a screenful. Home/End or `g`/`G` show the first or
-   last page. The title counts logical items, including the summary and
-   heading. Several rows can belong to one item. Enlarging the terminal
+   last page. The position on the status row counts logical items,
+   including the summary and heading. Several rows can belong to one item. Enlarging the terminal
    may show earlier rows to fill the last page. Returning to the original
    size restores your position, including within a wrapped path. Scrolling
    sets a new position from the visible page. Reopening the report starts
@@ -409,29 +435,29 @@ operation summary. Here is the last page of a longer report at 40×10
 while the refresh runs and after it finishes.
 
 ```text
- Sweep report · ↑↓ scroll · 59 / 63
+ Sweep report
  Removal complete
  removed  /r/build/056.o
  removed  /r/build/057.o
  removed  /r/build/058.o
  removed  /r/build/059.o
  removed  /r/build
- Refreshing · scanning · 17s
  Overview available after refresh
- x Stop refresh · q Quit · Ctrl+C twice
+ Refreshing · scanning · 17s     59 / 63
+ ↑↓ scroll · x/Ctrl+C stop · q quit
 ```
 
 ```text
- Sweep report · ↑↓ scroll · 59 / 63
+ Sweep report
  Removal complete
  removed  /r/build/056.o
  removed  /r/build/057.o
  removed  /r/build/058.o
  removed  /r/build/059.o
  removed  /r/build
- Measurements refreshed
  In Explorer, press Space to select
- 1 Overview · Enter/Esc back · q quit
+ Measurements refreshed          59 / 63
+ ↑↓ scroll  1 Overview  Esc back  q quit
 ```
 
 ![Explorer after returning to the surviving directory](screens/sweep-refreshed.png)
@@ -441,7 +467,7 @@ while the refresh runs and after it finishes.
 | Phase | Meaning | Ctrl+C |
 |---|---|---|
 | Initializing | before the first scan request | quit |
-| Discovering | resolving target locations for classification and any default roots (environment, supported configuration and optional `--probe`) on the engine pool | cancel → Failed ("press r") |
+| Discovering | resolving target locations for classification and any default roots (environment, supported configuration and optional `--probe`) on the engine pool | cancel → Failed with a retry shortcut |
 | Scanning (resolving / traversing) | `scanner::Phase` from the progress snapshot | cancel → partial initial result; original retained for rescans |
 | Scanning (finalizing) | `ScanBuilder::finish`: bounded CPU, not interruptible | initial: message only; rescan: discard replacement when it arrives |
 | Cancelling | cancellation sent; partial initial result or retained original follows promptly | quit at once (exit 130) |
@@ -871,8 +897,8 @@ an empty list, or a pending query closes details and returns focus to the list.
 Later query results leave details closed. A retained inspection adapts to the
 current terminal size and starts at the top after successful replacement.
 Tab, Shift+Tab, and the numbered view keys keep their usual
-destinations outside text entry and confirmations. The diagnostic footer
-uses one row, so diagnostic pages hold one fewer item than candidate pages.
+destinations outside text entry and confirmations. The note about overlapping diagnostic reasons
+uses one body row, so diagnostic pages hold one fewer item than candidate pages.
 Details scroll within their border, and the selected-unit summary scrolls
 through the full Review body.
 
@@ -926,11 +952,11 @@ Representative synthetic renders: `tests/golden/tui-review-120x30.txt`,
 ```text
  sweep READ-ONLY  1  2  3  4  5  6  Review                                                    allocated · sort priority
  READ-ONLY REVIEW · Potential · allocated · priority
- Potential 2 · blocked 1 · excluded 0 · unsupported 0 (D reasons)
+ Potential 2 · blocked 1 · excluded 0 · unsupported 0
   potential         6.1 KB cargo-build-output   file allocation estimate up to 4.1 KB /r/a/target
   potential         5.1 KB cargo-build-output   file allocation estimate up to 3.1 KB /r/b/target
 0 selected · 0 hidden · estimated file allocation: up to 0 B
- ↑↓ move · Enter inspect · Space select · A add matching · v category · D diagnostics · V summary · p prepare/retry · x…
+ ↑↓ move  Enter inspect  Space select  A add matching  v category  / path  f minimum  D diagnostics  ? help  Esc back
 ```
 
 ## Inspecting a cleanup selection

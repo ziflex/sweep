@@ -18,7 +18,7 @@ Outstanding qualification: live-identity-revalidated — not-evaluated
 Outstanding qualification: complete-observation — observed
 Outstanding qualification: no-active-writer — not-evaluated
 Outstanding qualification: no-filesystem-boundary — observed
-Selected units (v cycles to the Selected list to inspect or deselect):
+Selected units:
 /r/a/target
   Impacts: expensive-recomputation
 /r/b/target
@@ -27,4 +27,4 @@ Selected units (v cycles to the Selected list to inspect or deselect):
 
 
 2 selected · visibility unavailable · estimated file allocation: up to 9.2 KB
- L inspect live selection · x cancel · ↑↓ scroll · Esc back
+ ↑↓ scroll · L inspect live selection · x cancel inspection · U clear · ? help · Esc back

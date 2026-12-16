@@ -1,0 +1,10 @@
+ Sweep report
+ Removal complete
+ 3 confirmed removed · 0 failed calls ·
+  0 uncertain · 0 unattempted
+ Operation order
+ removed  /r/build/.hidden
+ removed  /r/build/output
+ In Explorer, press Space to select
+ Measurements refreshed            1 / 5
+ ↑↓ scroll  1 Overview  Esc back  q quit

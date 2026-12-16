@@ -5,6 +5,6 @@
 │ plan and estimates.                  │
 │ Cancellation or failure keeps the    │
 │ original scan and selections.        │
-│ y yes · n no                         │
 └──────────────────────────────────────┘
- y confirm · n cancel
+1 selected · 0 hidden · up to 4.1 KB
+ y/Enter confirm · n/Esc cancel
