@@ -1,0 +1,52 @@
+Sweep edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c
+Cargo.lock SHA-256 01931c6d3999efaa7504bfd10b54a37061a1c8eed6bd2360d8a111077200905e
+Linux 6.18.64 x86_64 glibc 2.41 Debian GNU/Linux 13 (trixie)
+rustc 1.100.1 (20ddd0171 2026-11-25) cargo 1.100.1 (3acc79c0c 2026-11-05)
+host: x86_64-unknown-linux-gnu
+du (GNU coreutils) 9.7 fixture storage tmpfs
+A. Unmodified release binary, redirected streams
+  ['version']                  exit=  0  sweep 0.1.0 rustc 1.100.1 linux/x86_64
+  ['--help']                   exit=  1  empty stdout, macOS-only message on stderr
+  ['scan', '.', '--json']      exit=  1  empty stdout, macOS-only message on stderr
+  ['files', '.']               exit=  1  empty stdout, macOS-only message on stderr
+  ['artifacts', '.']           exit=  1  empty stdout, macOS-only message on stderr
+  ['plan', '.']                exit=  1  empty stdout, macOS-only message on stderr
+  ['targets']                  exit=  1  empty stdout, macOS-only message on stderr
+  ['disk', '.']                exit=  1  empty stdout, macOS-only message on stderr
+  ['explore', '.']             exit=  1  empty stdout, macOS-only message on stderr
+  []                           exit=  1  empty stdout, macOS-only message on stderr
+  ['scan', b'bad-\xff']        exit=101  non-UTF-8 argument panicked before dispatch
+B. Native fixture observations and flat snapshot replay
+C. CLI controls using MemFs
+
+running 7 tests
+test b1_open_and_replacement ... parent resolved, final link retained, O_NOFOLLOW accepted linked ancestor with original ID, openat2 NO_SYMLINKS rejected both link cases (ELOOP), fstat distinguished real replacement, held fd stayed on old entry
+ok
+test b2_boundaries_and_optional_attributes ... /tmp vs / same_device=true distinct_mount=false NO_XDEV_rejected=false btime_present=true mask=0x1fff
+/proc vs / same_device=false distinct_mount=true NO_XDEV_rejected=true btime_present=false mask=0x17ff
+SKIP same-device boundary control, /tmp is not a same-device mount here
+/dev/null vs /dev (metadata only) non-directory distinct_mount=false mount_root=false
+ok
+test b3_errors_and_descriptor_bounds ... RawDir 8 KiB dropped at 256 entries lost 83/513 names. Draining 4 KiB refills (4 total) kept 513/513 distinct names, fd delta +1 during and 0 after
+mode 000 open and child lookup EACCES, listed name moved before statx ENOENT, 513 entries x 24 Dir::new passes, fd delta +1 during and 0 after
+ok
+test b4_removed_directory_and_search_permission ... after rmdir first read (true means EOF) Dir=Ok(true), RawDir=Err(Os { code: 2, kind: NotFound, message: "No such file or directory" }), fd nlink=0
+mode 0400 readdir d_type=RegularFile, statx denied (EACCES)
+ok
+test b5_flat_snapshot_against_du ... logical=16789451 (sum of lstat lengths), du apparent=16789231, directory size=220
+10 statx vs fstatat matches incl. directory. btime=10/10. sparse logical=16777216 allocated=4096. hard-link pair nlink=2 allocation=8192
+ScanBuilder vs GNU du (bytes) allocated=28672 unique=20480. JSON v1 scan/files, 5 regular paths, 1 duplicate, 3 links, 1 FIFO, path_b64 and text escaping OK
+ok
+test c1_command_dependencies_and_identity ... explicit scan config callbacks=0 tool callbacks=0
+explicit files config callbacks=0 tool callbacks=0
+explicit artifacts config callbacks=4 tool callbacks=0
+explicit plan config callbacks=4 tool callbacks=0
+MemFs 1/4/8 workers agree after workers/time removal, weak hard links, duplicate and covered roots, mount skip, final link warning and non-UTF-8 argv OK
+ok
+test c2_missing_metadata_and_cancel ... MemFs EACCES on 4-byte regular file. scan entry state="unreadable", files --min-size 0 row={"allocated_bytes":0,"logical_bytes":0,"path":"/denied/record"}, both incomplete with issue and exit 0
+MemFs denied directory lower bound, missing root exit 1, pre-cancelled token interrupted JSON exit 130
+ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+Verified unchanged checkout
