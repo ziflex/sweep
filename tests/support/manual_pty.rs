@@ -34,16 +34,21 @@ enum Mode {
     Force,
     KeyboardReport,
     KeyboardTimeout,
+    /// The first OS signal arrives after a keyboard exit starts the wait.
+    KeyboardForce,
 }
 
 impl Mode {
     fn keyboard(self) -> bool {
-        matches!(self, Self::KeyboardReport | Self::KeyboardTimeout)
+        matches!(
+            self,
+            Self::KeyboardReport | Self::KeyboardTimeout | Self::KeyboardForce
+        )
     }
 }
 
 fn session_child(mode: Mode) -> i32 {
-    use crate::tui::terminal::Signal;
+    use rustix::process::{Signal, getpid, kill_process};
     let fs = Arc::new(MemFs::new());
     fs.file("/r/first.bin", 4096, 4096)
         .file("/r/keep.bin", 10, 10);
@@ -51,7 +56,7 @@ fn session_child(mode: Mode) -> i32 {
         Mode::KeyboardReport => TuiSlot::new(),
         Mode::Report => TuiSlot::with_sweep_wait(WAIT),
         Mode::Timeout | Mode::KeyboardTimeout => TuiSlot::with_sweep_wait(Duration::ZERO),
-        Mode::Force => TuiSlot::with_sweep_wait(Duration::from_secs(3600)),
+        Mode::Force | Mode::KeyboardForce => TuiSlot::with_sweep_wait(Duration::from_secs(3600)),
     };
     let signals = CancelToken::new();
     let session = Arc::new(Session::new(
@@ -59,7 +64,7 @@ fn session_child(mode: Mode) -> i32 {
     ));
     let (tx, entered) = bounded(1);
     let (release, rx) = bounded(1);
-    let signal = signals.clone();
+    let listener = crate::cli::install_signals(signals.clone(), slot.clone()).unwrap();
     let tty = session.clone();
     let s = slot.clone();
     let held = release.clone();
@@ -73,22 +78,20 @@ fn session_child(mode: Mode) -> i32 {
                 .send_to(b"1", std::env::var_os("SWEEP_PTY_ENTERED").unwrap())
                 .unwrap();
         } else {
-            assert_eq!(s.on_signal(false), Signal::Continue);
-            signal.cancel();
+            kill_process(getpid(), Signal::TERM).unwrap();
         }
         // The UI must restore even while the simulated syscall cannot finish.
         assert!(tty.await_for(Await::Claimed, WAIT));
         match mode {
             Mode::Report | Mode::KeyboardReport => held.send(()).unwrap(),
             Mode::Timeout | Mode::KeyboardTimeout => {}
-            Mode::Force => {
-                let Signal::Exit(Some(summary)) = s.on_signal(true) else {
-                    panic!("a repeated signal must force exit with the summary")
-                };
-                let mut err = std::io::stderr();
-                writeln!(err, "{summary}").unwrap();
-                err.flush().unwrap();
-                std::process::exit(crate::tui::EXIT_INTERRUPTED);
+            Mode::Force | Mode::KeyboardForce => {
+                let deadline = Instant::now() + WAIT;
+                while !s.waiting_for_sweep() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                kill_process(getpid(), Signal::HUP).unwrap();
             }
         }
     });
@@ -110,10 +113,11 @@ fn session_child(mode: Mode) -> i32 {
         slot.clone(),
         &signals,
     );
-    if let Mode::Force = mode {
+    if matches!(mode, Mode::Force | Mode::KeyboardForce) {
         // The handler took the summary; it exits the process.
         assert!(outcome.sweep_summary.is_none());
         gate.join().unwrap();
+        drop(listener);
         unreachable!("the forced exit ends the process");
     }
     gate.join().unwrap();
@@ -132,7 +136,7 @@ fn run_child(test: &str, mode: Mode, marker: &[u8]) -> (Pty, Termios, ExitStatus
     if let Ok(m) = std::env::var("SWEEP_PTY_CHILD") {
         assert_eq!(m, test);
         let code = session_child(mode);
-        std::process::exit(if mode.keyboard() { code } else { 0 });
+        std::process::exit(code);
     }
     let mut pty = Pty::open(100, 22);
     let before = tcgetattr(&pty.slave).unwrap();
@@ -207,7 +211,10 @@ fn run_child(test: &str, mode: Mode, marker: &[u8]) -> (Pty, Termios, ExitStatus
             .position(|x| x == word)
             .unwrap()
     };
-    assert!(pos(LEAVE_ALT) < pos(marker));
+    let restored = pos(LEAVE_ALT);
+    assert!(restored < pos(marker));
+    let stderr = String::from_utf8_lossy(&pty.seen[restored + LEAVE_ALT.len()..]);
+    assert_eq!(stderr.matches("Sweep · ").count(), 1, "{stderr}");
     assert_eq!(
         pty.seen
             .windows(marker.len())
@@ -248,7 +255,7 @@ fn signal_during_sweep_restores_then_reports() {
         Mode::Report,
         b"1 confirmed removed",
     );
-    assert!(status.success());
+    assert_eq!(status.code(), Some(crate::tui::EXIT_INTERRUPTED));
 }
 
 #[test]
@@ -258,7 +265,7 @@ fn shutdown_timeout_restores_then_reports_unknown() {
         Mode::Timeout,
         b"Outcome unknown",
     );
-    assert!(status.success());
+    assert_eq!(status.code(), Some(crate::tui::EXIT_INTERRUPTED));
     assert!(contains(&pty.seen, b"Deletion may have occurred"));
     assert!(!contains(&pty.seen, b"confirmed removed"));
 }
@@ -272,6 +279,18 @@ fn second_interrupt_forces_exit_after_restoration() {
     );
     assert_eq!(status.code(), Some(crate::tui::EXIT_INTERRUPTED));
     assert!(contains(&pty.seen, b"Deletion may have occurred"));
+}
+
+#[test]
+fn first_signal_during_keyboard_shutdown_forces_exit() {
+    let (pty, _, status) = run_child(
+        "first_signal_during_keyboard_shutdown_forces_exit",
+        Mode::KeyboardForce,
+        b"Outcome unknown",
+    );
+    assert_eq!(status.code(), Some(crate::tui::EXIT_INTERRUPTED));
+    assert!(contains(&pty.seen, b"Deletion may have occurred"));
+    assert!(!contains(&pty.seen, b"confirmed removed"));
 }
 
 #[cfg(target_arch = "aarch64")]

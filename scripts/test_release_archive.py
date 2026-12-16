@@ -24,7 +24,7 @@ from release_archive import Failure
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "9.8.7"
 PKG = archive.package_name(VERSION)
-LIBRARIES = sorted(archive.SYSTEM_LIBRARIES)
+LIBRARIES = ["/usr/lib/libSystem.B.dylib", "/usr/lib/libiconv.2.dylib"]
 
 
 def padded(data):
@@ -357,6 +357,13 @@ class MachO(unittest.TestCase):
         self.assertEqual((found["deployment_target"], found["sdk"], found["linker"]),
                          ("11.0", "27.3", "1272.0"))
 
+    def test_dispatch_backend_libraries_are_no_longer_allowed(self):
+        for library in ("/usr/lib/libobjc.A.dylib",
+                        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"):
+            with self.subTest(library=library):
+                self.assertEqual(self.check(macho(libraries=LIBRARIES + [library])),
+                                 "unexpected runtime dependency")
+
     def test_rejections(self):
         self.assertEqual(self.check(macho(libraries=LIBRARIES + ["/opt/homebrew/lib/libx.dylib"])),
                          "unexpected runtime dependency")
@@ -459,6 +466,30 @@ class Notices(unittest.TestCase):
 
     def test_coverage_and_blockers(self):
         self.assertEqual(self.coverage(), [("gamma 0.1.0", "family")])
+
+    def test_removing_the_only_unresolved_crate(self):
+        gone = ("gamma", "0.1.0")
+        self.graph.remove(gone)
+        self.linked.remove(gone)
+        del self.details[gone]
+        self.assertEqual(self.coverage(), "notice coverage (stale gamma 0.1.0)")
+        clean = "\n".join(line for line in INVENTORY.split("[obligations.family]")[0].splitlines()
+                          if 'name = "gamma"' not in line)
+        self.inventory = archive.load_inventory(clean)
+        self.assertEqual(self.coverage(), [])
+        self.assertEqual(self.inventory["obligations"], {})
+        digest = "ab" * 32
+        text = archive.render_notices(VERSION, self.inventory, self.details, "Rust std\n", {}, digest)
+        reversed_entries = dict(reversed(self.inventory["packages"].items()))
+        self.assertEqual(text, archive.render_notices(
+            VERSION, dict(self.inventory, packages=reversed_entries), self.details,
+            "Rust std\n", {}, digest))
+        self.assertIn("Open obligations\n----------------\n\nNone.\n\nRust crates", text)
+        self.assertIn(digest, text)
+        self.assertNotIn("gamma", text)
+        self.assertIn("alpha 1.0.0 (linked)", text)
+        self.assertIn("beta 2.0.0 (build-time)", text)
+        self.assertTrue(text.endswith("Rust std\n"))
 
     def test_dependency_changes_require_review(self):
         self.assertEqual(self.coverage(graph=self.graph | {("delta", "3.0.0")}),

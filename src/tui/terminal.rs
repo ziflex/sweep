@@ -560,6 +560,12 @@ impl TuiSlot {
         Some(receipt)
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn waiting_for_sweep(&self) -> bool {
+        let state = self.state();
+        state.shutting_down && !state.claimed
+    }
+
     pub(super) fn await_sweep(&self, receipt: &super::sweep::Retained) -> Option<String> {
         let summary = receipt.finish_within(self.sweep_wait, &self.forced);
         let mut state = self.state();

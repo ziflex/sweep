@@ -22,46 +22,23 @@ fn run() -> i32 {
     use std::os::fd::AsFd;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use sweep::cli::{self, Deps};
     use sweep::platform::darwin::{self, Backend, Darwin};
     use sweep::scanner::CancelToken;
     use sweep::targets;
 
-    // First Ctrl+C (or SIGTERM/SIGHUP) cancels the scan, which returns
-    // promptly with a partial report; a second one terminates immediately,
-    // even if a read is stuck in the kernel (for example on a hung network
-    // mount). In the explorer the terminal is in raw mode, so Ctrl+C arrives
-    // as a key, not a signal; signals sent by other processes end the
-    // explorer (first) or force an exit after emergency restoration
-    // (second). After the explorer ends, shutdown waits at most
-    // `tui::sweep::SHUTDOWN_WAIT` for a dispatched Sweep to report; any
-    // signal during that wait forces the exit too. A forced exit prints the
-    // Sweep summary nobody else will print: the outcome of a native call
-    // still in progress is reported as unknown, never as cancelled.
-    // `ctrlc` runs this handler on its own thread, not in signal context, so
-    // restoring (a short lock, a write to the terminal descriptor, termios)
-    // is allowed here. A restoration already claimed by the explorer is
-    // waited for, not mistaken for a finished one; the wait is bounded
-    // (`tui::terminal::RESTORE_WAIT`).
     let cancel = CancelToken::new();
-    let token = cancel.clone();
     let probe_cancel = cancel.clone();
-    let hits = AtomicUsize::new(0);
     let tui = sweep::tui::TuiSlot::new();
-    let slot = tui.clone();
-    let _ = ctrlc::set_handler(move || {
-        token.cancel();
-        let repeated = hits.fetch_add(1, Ordering::SeqCst) > 0;
-        if let sweep::tui::terminal::Signal::Exit(summary) = slot.on_signal(repeated) {
-            if let Some(summary) = summary {
-                let mut err = std::io::stderr();
-                let _ = writeln!(err, "{summary}");
-                let _ = err.flush();
-            }
-            std::process::exit(cli::EXIT_INTERRUPTED);
+    // Fail before creating workers or touching the terminal. Keep the
+    // listener alive through terminal restoration and any pending report.
+    let _signals = match cli::install_signals(cancel.clone(), tui.clone()) {
+        Ok(listener) => listener,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "sweep: cannot monitor signals: {error}");
+            return cli::EXIT_ERROR;
         }
-    });
+    };
 
     let factory = |backend: Option<&str>| -> Result<Darwin, String> {
         match backend {
@@ -79,6 +56,12 @@ fn run() -> i32 {
     let progress = capable && err.is_terminal();
     let interactive = capable && std::io::stdin().is_terminal() && stdout.is_terminal();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // A cancelled discovery can return while its probe supervisors are
+    // still reaping their process groups. Track only active probes, never
+    // wait for an abandoned filesystem read holding a copy of Deps::probe.
+    let (active, drained) = crossbeam_channel::bounded::<()>(0);
+    let active = Arc::new(active);
+    let probes = Arc::downgrade(&active);
     let mut d = Deps {
         provider: &factory,
         stdout: &mut out,
@@ -89,6 +72,10 @@ fn run() -> i32 {
         version: version(),
         now: std::time::SystemTime::now(),
         probe: std::sync::Arc::new(move |name: &str, args: &[&str]| {
+            let _active = probes.upgrade()?;
+            if probe_cancel.is_cancelled() {
+                return None;
+            }
             targets::exec_probe_cancellable(name, args, targets::PROBE_TIMEOUT, &|| {
                 probe_cancel.is_cancelled()
             })
@@ -103,6 +90,8 @@ fn run() -> i32 {
     };
     let code = cli::run(&mut d, &args);
     drop(d);
+    drop(active);
+    let _ = drained.recv_timeout(std::time::Duration::from_secs(1));
     let _ = out.flush();
     code
 }

@@ -13,9 +13,7 @@ packages = [
   { name = "allocator-api2", version = "0.2.22", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "anstyle", version = "1.0.15", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "bitflags", version = "2.13.2", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
-  { name = "block2", version = "0.6.2", license = "MIT", role = "linked", files = [], unresolved = "objc2-family" },
   { name = "castaway", version = "0.2.4", license = "MIT", role = "linked", files = ["LICENSE"] },
-  { name = "cfg_aliases", version = "0.2.2", license = "MIT", role = "build-time", files = ["LICENSE", "NOTICES.md"] },
   { name = "cfg-if", version = "1.0.5", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "clap", version = "4.6.10", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "clap_builder", version = "4.6.10", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
@@ -26,13 +24,11 @@ packages = [
   { name = "crossbeam-channel", version = "0.5.17", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-THIRD-PARTY"] },
   { name = "crossbeam-utils", version = "0.8.23", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "crossterm", version = "0.29.0", license = "MIT", role = "linked", files = ["LICENSE"] },
-  { name = "ctrlc", version = "3.5.4", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "darling", version = "0.24.1", license = "MIT", role = "build-time", files = ["LICENSE"] },
   { name = "darling_core", version = "0.24.1", license = "MIT", role = "build-time", files = ["LICENSE"] },
   { name = "darling_macro", version = "0.24.1", license = "MIT", role = "build-time", files = ["LICENSE"] },
   { name = "derive_more", version = "2.1.1", license = "MIT", role = "linked", files = ["LICENSE"] },
   { name = "derive_more-impl", version = "2.1.1", license = "MIT", role = "build-time", files = ["LICENSE"] },
-  { name = "dispatch2", version = "0.3.1", license = "Zlib OR Apache-2.0 OR MIT", role = "linked", files = [], unresolved = "objc2-family" },
   { name = "document-features", version = "0.2.12", license = "MIT OR Apache-2.0", role = "build-time", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "either", version = "1.19.0", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "equivalent", version = "1.0.3", license = "Apache-2.0 OR MIT", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
@@ -54,9 +50,6 @@ packages = [
   { name = "lru", version = "0.18.5", license = "MIT", role = "linked", files = ["LICENSE"] },
   { name = "memchr", version = "2.8.4", license = "Unlicense OR MIT", role = "linked", files = ["COPYING", "LICENSE-MIT", "UNLICENSE"] },
   { name = "mio", version = "1.2.5", license = "MIT", role = "linked", files = ["LICENSE"] },
-  { name = "nix", version = "0.32.0", license = "MIT", role = "linked", files = ["LICENSE"] },
-  { name = "objc2", version = "0.6.5", license = "MIT", role = "linked", files = [], unresolved = "objc2-family" },
-  { name = "objc2-encode", version = "4.1.0", license = "MIT", role = "linked", files = [], unresolved = "objc2-family" },
   { name = "parking_lot", version = "0.12.5", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "parking_lot_core", version = "0.9.12", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "proc-macro2", version = "1.0.107", license = "MIT OR Apache-2.0", role = "build-time", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
@@ -97,8 +90,3 @@ packages = [
 [rust-std]
 toolchain = "1.100.1"
 notice = "share/doc/rust/COPYRIGHT-library.html"
-
-[obligations.objc2-family]
-summary = "The published crate contains no license file. Upstream LICENSE.md states MIT for objc2, objc2-encode and block2, and Zlib OR Apache-2.0 OR MIT for dispatch2, without a copyright notice, and notes that the crates are derived from Apple SDKs with unclear implications for redistribution."
-source = "https://github.com/madsmtm/objc2/blob/objc2-0.6.5/LICENSE.md (git blob 540ae4c81adb5f64a9f61e222b688880da24300e, identical at the objc2-0.6.5, objc2-encode-4.1.0, block2-0.6.2 and dispatch2-0.3.1 tags)"
-fallback = "MIT"

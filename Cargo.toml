@@ -33,7 +33,7 @@ unicode-width = "0.2"
 # Signal handling is wired only by the macOS binary (`main.rs`); other
 # platforms print an "unsupported" message and never install a handler.
 [target.'cfg(target_os = "macos")'.dependencies]
-ctrlc = { version = "3", features = ["termination"] }
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
 vt100 = "0.16"

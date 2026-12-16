@@ -938,49 +938,119 @@ fn binary_exit_codes_and_clean_json() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("sweep 0.1.0"));
 }
 
-/// SIGINT during a scan: partial report on stdout, exit status 130. Scans
-/// `/usr` (read-only) with one worker so the scan is still running when the
-/// signal arrives.
+/// Wait for real scan progress on a PTY. A completed scan is never evidence
+/// of interruption. Keep enough work queued after the first progress tick
+/// using synthetic entries and nonmatching filters.
 #[cfg(target_os = "macos")]
 #[test]
 fn binary_sigint_returns_partial_report() {
-    // The first exec of a freshly built binary can take hundreds of
-    // milliseconds on macOS (signature assessment); a signal arriving before
-    // `main` installed its handler would kill the process instead of testing
-    // cancellation. Warm the binary up first.
-    let warm = bin().arg("version").output().unwrap();
-    assert!(warm.status.success());
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let (_temp, root) = tmp();
+    let mut cmd = bin();
+    cmd.env_clear()
+        .env("HOME", &root)
+        .env("TERM", "xterm")
+        .args(["scan", "--json", "--workers", "1", "--depth", "0"]);
+    for i in 0..512 {
+        cmd.arg("--exclude").arg(format!("*absent-{i}"));
+        let dir = root.join(format!("group-{i}"));
+        std::fs::create_dir(&dir).unwrap();
+        for j in 0..8 {
+            std::fs::write(dir.join(format!("{}-{j}", "entry".repeat(24))), []).unwrap();
+        }
+    }
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let slave = std::fs::OpenOptions::new()
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    let child = cmd
+        .arg(&root)
+        .stdout(Stdio::piped())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    drop(cmd);
+    let mut reader = std::fs::File::from(master);
+    const PROGRESS: &[u8] = b"\r\x1b[KScanning...";
+    let mut progress = [0; PROGRESS.len()];
+    let timeout = Duration::from_secs(15).try_into().unwrap();
+    assert_eq!(
+        poll(&mut [PollFd::new(&reader, PollFlags::IN)], Some(&timeout)).unwrap(),
+        1
+    );
+    reader.read_exact(&mut progress).unwrap();
+    assert_eq!(progress, PROGRESS);
+    let t = std::time::Instant::now();
+    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "cancellation took {:?}",
+        t.elapsed()
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).expect("partial JSON report on stdout");
+    assert_eq!(v["kind"], "scan");
+    assert_eq!(v["scan"]["interrupted"], true);
+    assert_eq!(v["scan"]["complete"], false);
+}
+
+/// The opt-in probe must not outlive an interrupted CLI process.
+#[cfg(target_os = "macos")]
+#[test]
+fn binary_hup_stops_a_running_probe() {
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let (_temp, root) = tmp();
+    let tool = root.join("go");
+    std::fs::write(
+        &tool,
+        "#!/bin/sh\necho $$ > \"$HOME/ready\"\nexec /bin/sleep 15\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     let child = bin()
-        .args(["scan", "--json", "--no-progress", "--workers", "1", "/usr"])
+        .env_clear()
+        .env("HOME", &root)
+        .env("PATH", &root)
+        .args(["targets", "--probe", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(250));
-    let _ = std::process::Command::new("kill")
-        .arg("-INT")
-        .arg(child.id().to_string())
-        .status();
-    let t = std::time::Instant::now();
-    let out = child.wait_with_output().unwrap();
-    match out.status.code() {
-        Some(130) => {
-            let v: Value =
-                serde_json::from_slice(&out.stdout).expect("partial JSON report on stdout");
-            assert_eq!(v["scan"]["interrupted"], true);
-            assert_eq!(v["scan"]["complete"], false);
-            assert!(
-                t.elapsed() < Duration::from_secs(2),
-                "cancellation took {:?}",
-                t.elapsed()
-            );
+    let start = Instant::now();
+    let pid = loop {
+        if let Ok(text) = std::fs::read_to_string(root.join("ready"))
+            && let Some(line) = text.strip_suffix('\n')
+        {
+            break Pid::from_raw(line.parse().unwrap()).unwrap();
         }
-        Some(0) => eprintln!("scan finished before the signal arrived; nothing to check"),
-        other => panic!(
-            "unexpected exit {other:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "probe did not start"
+        );
+        std::thread::yield_now();
+    };
+    kill_process(Pid::from_child(&child), Signal::HUP).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH),
+        "probe survived cancellation"
+    );
 }
 
 /// `sweep targets` and default scans never execute go/npm/brew unless

@@ -514,6 +514,13 @@ def package(lab, dest):
           f"{len(blockers)} open obligations" + (f" ({', '.join(names)})" if names else ""),
           flush=True)
 
+    evidence["Notice coverage"] = (
+        f"{len(graph)} crates ({len(linked)} linked, {len(graph) - len(linked)} build-time), "
+        f"{len(compiled)} compiled")
+    if graph - compiled:
+        evidence["Build-time entries absent from dep-info"] = ", ".join(
+            archive.label(key) for key in sorted(graph - compiled))
+
     # Stage the approved inputs.
     stage = lab / "stage"
     top = stage / archive.package_name(b.version)
@@ -528,6 +535,7 @@ def package(lab, dest):
         os.chmod(top / member, mode)
     os.chmod(top, archive.DIRECTORY_MODE)
     approved = archive.inspect_tree(stage, b.version)
+    evidence["THIRD-PARTY-NOTICES.txt SHA-256"] = approved["THIRD-PARTY-NOTICES.txt"][1]
     require(approved["sweep"][1] == b.digest and verify(top / "sweep", b.roots) == b.digest,
             "staged executable digest")
     for member in archive.MODES:

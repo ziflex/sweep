@@ -122,6 +122,8 @@ rehearsal ZIP to a release. It is unsigned, and the label file says so.
 The label file and the final output record:
 
 - the source SHA and date, and the `Cargo.lock` SHA-256
+- the notices SHA-256, graph and compilation counts, build-only entries
+  absent from Cargo dependency records and the open obligation count
 - the rustc release, commit, LLVM version and host, and the Cargo version
 - the macOS version and build of the build host, and the SDK version and build
 - the Mach-O architecture, deployment target, SDK and linker version
@@ -135,11 +137,10 @@ recorded, currently Rust's default of 11.0. It is not a tested minimum. The
 oldest macOS tested is the build host until the
 [qualification](#qualifying-a-trusted-download) records more.
 
-The executable may link only four system libraries:
-`/usr/lib/libSystem.B.dylib`, `/usr/lib/libiconv.2.dylib`,
-`/usr/lib/libobjc.A.dylib` and the Foundation framework. The objc2 crates
-behind `ctrlc`'s dispatch backend bring libobjc and Foundation. The
-standard library brings libiconv. The inspection also requires:
+The executable may link only the macOS system runtime
+`/usr/lib/libSystem.B.dylib` and the Rust standard library's dependency
+`/usr/lib/libiconv.2.dylib`. Removing the Apple dispatch backend dropped
+libobjc and Foundation. The inspector rejects both. The inspection also requires:
 
 - a macOS build platform
 - `/usr/lib/dyld` as the dynamic linker
@@ -250,17 +251,65 @@ statically linked Rust standard library are rendered as plain text from
 the pinned toolchain's `share/doc/rust/COPYRIGHT-library.html`. macOS
 system libraries are not redistributed.
 
-**Open obligation `objc2-family`.** `objc2`, `objc2-encode`, `block2` and
-`dispatch2` are linked through `ctrlc`, and their crates.io packages
-contain no license file. The upstream `LICENSE.md` at those release tags
-states MIT, or Zlib OR Apache-2.0 OR MIT for `dispatch2`, without a
-copyright notice. It also notes that the crates derive from Apple SDKs,
-with unclear implications for redistribution. The notices name the
-authors and include the standard MIT text. They list the obligation as
-open. The obligation blocks trusted distribution until a maintainer
-resolves it, for example by obtaining an upstream notice or by removing
-that dependency path in a reviewed change. Never mark an obligation
-resolved without its license material.
+**Coverage and open obligations are separate.** A successful check can
+still report unresolved entries. Compare its count with the rehearsal
+report and inspect the verified ZIP's `Open obligations` section. For this
+candidate the count must be zero and the section must contain only
+`None.` before the crate list.
+Compare the notice bytes with a fresh rendering from the same lockfile
+and compiler. Zero open entries alone gives no distribution approval.
+
+### Why the dispatch backend was removed
+
+At [the packaging baseline](https://github.com/ziflex/sweep/commit/072b6d6e9c042b85a085e86995ba7937e9484167)
+with rustc 1.100.1 and lock SHA-256
+`01931c6d3999efaa7504bfd10b54a37061a1c8eed6bd2360d8a111077200905e`,
+`--check-notices` passed with four open entries. Each crates.io archive
+matched its lock checksum and its `.cargo_vcs_info.json` commit matched
+the release tag (peeled for `objc2-encode`). None shipped license files.
+
+| Removed linked crate | Declared license | Upstream revision | Route |
+|---|---|---|---|
+| dispatch2 0.3.1 | Zlib OR Apache-2.0 OR MIT | [8852b42](https://github.com/madsmtm/objc2/tree/8852b424193ca41602281b3d7540d7c8ed51e49a) | ctrlc 3.5.4 on Apple |
+| block2 0.6.2 | MIT | [b4167b5](https://github.com/madsmtm/objc2/tree/b4167b582b2f75f9a1be75495c41b765344fd03c) | dispatch2 |
+| objc2 0.6.5 | MIT | [d7d2fa2](https://github.com/madsmtm/objc2/tree/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df) | dispatch2 directly and via block2 |
+| objc2-encode 4.1.0 | MIT | [8d214f5](https://github.com/madsmtm/objc2/tree/8d214f5477365ffcbcbb7de058c86ed9a518efb7) | objc2 |
+
+All four trees share [LICENSE.md](https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md)
+(blob `540ae4c81adb5f64a9f61e222b688880da24300e`), which describes the
+licenses without attribution. The [exact MIT release question](https://github.com/madsmtm/objc2/issues/23#issuecomment-6432494864)
+led back to [the maintainer's uncertainty about other contributors](https://github.com/madsmtm/objc2/issues/826#issuecomment-6107377999).
+The [later texts](https://github.com/madsmtm/objc2/commit/ee9a7ada2131f5944b8750428e265c15632f2a19)
+therefore do not establish complete earlier notices. Choosing Zlib for
+dispatch2 would still leave the three MIT-only entries.
+
+The [SDK discussion](https://github.com/madsmtm/objc2/issues/895#issuecomment-6876834113)
+concerns generated framework bindings. The baseline contained no
+`objc2-foundation` crate. The [dispatch2 source](https://github.com/madsmtm/objc2/blob/8852b424193ca41602281b3d7540d7c8ed51e49a/crates/dispatch2/src/generated/mod.rs)
+does include generated declarations. The executable imported dispatch
+semaphore functions and [objc2 requested both system links](https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/crates/objc2/src/lib.rs#L228-L235).
+Imports alone do not establish which SDK-derived material survives
+compilation or the rights to redistribute it. That question remains
+unsettled for the old path. No retroactive attribution was assumed.
+
+The [new listener](architecture.md#process-signals) adds a direct edge
+to the already linked `signal-hook 0.3.18`. Removing `ctrlc` also removes
+linked `nix 0.32.0` and its build dependency `cfg_aliases 0.2.2`. All seven
+packages disappeared from Cargo.lock and the full native graph. The six
+linked removals also disappeared from the linked graph. No versions or
+roles changed among survivors. Windows dependencies shared with other
+crates remain outside the Apple package.
+
+| Locked arm64 build | Inventory | Linked | Build-time | Compiled registry crates | Open |
+|---|---:|---:|---:|---:|---:|
+| Packaging baseline | 82 | 58 | 24 | 80 | 4 |
+| Direct signal-hook | 75 | 52 | 23 | 73 | 0 |
+
+In both builds the two inventory entries absent from Cargo dep-info were
+`rustc_version 0.4.1` and its dependency `semver 1.0.28`. The published
+`derive_more-impl 2.1.1` manifest declares the build dependency but sets
+`build = false`. Keep both in the inventory because the full
+`normal,build` graph contains them.
 
 ## Trust decision
 

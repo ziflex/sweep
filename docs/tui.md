@@ -677,7 +677,7 @@ size filter. None of them is "reclaimable" space (see
   | terminal write / draw / input error | restored by the guard | `sweep: …`, exit 1 |
   | initialisation fails part-way | the steps already taken are undone | `sweep: …`, exit 1 |
   | first SIGINT / SIGTERM / SIGHUP | normal teardown | exit 130 |
-  | second signal without a pending Sweep report | `emergency_restore` from the `ctrlc` thread — waits (bounded) for a restoration or terminal operation in progress — then exit | exit 130 |
+  | second signal without a pending Sweep report | `emergency_restore` from the signal listener — waits (bounded) for a restoration or terminal operation in progress — then exit | exit 130 |
   | first signal with a pending Sweep report | cancellation and restoration; shutdown waits at most 5 s for the report | real summary, or *Outcome unknown*, on stderr; exit 130 |
   | further signal with a pending Sweep report, or any signal during that wait | `emergency_restore` (bounded), then the handler prints the summary nobody else will print | real summary or *Outcome unknown*; exit 130 at once |
   | second signal while a terminal write is blocked, no pending report | after the bounded wait: attributes restored, no sequence written (it would queue behind the blocked write), *Failed* | exit 130; `reset` may be needed |
@@ -709,9 +709,11 @@ size filter. None of them is "reclaimable" space (see
   only press events count for Ctrl+C. Explicit repeat and release events
   are ignored. A terminal sending repeated raw Ctrl+C bytes cannot tell
   Sweep whether the key was held or pressed twice. Signals
-  from other processes (SIGINT, SIGTERM, SIGHUP) go through the existing
-  `ctrlc` handler, which runs on its own thread (not in signal context): the
-  first ends the session with status 130. A second requests emergency
+  from other processes (SIGINT, SIGTERM, SIGHUP) reach one
+  [listener thread](architecture.md#process-signals) through `signal-hook`.
+  Repeated instances of one pending signal may coalesce. Distinct numbers
+  count separately, even in the same batch. The first delivery ends the
+  session with status 130. A second requests emergency
   restoration and forces exit. For a keyboard quit, signal, terminal error
   or unwind after dispatch but before the report frame, the session requests
   a stop, restores the terminal and waits at most 5 seconds
@@ -721,8 +723,8 @@ size filter. None of them is "reclaimable" space (see
   during that wait forces the exit at once.
   With standard error redirected
   (`sweep explore ~ 2>errors.log`) the escape sequences still go to the
-  terminal and the log receives none (`tests/tui_pty.rs`). No other signal handler is installed (crossterm only
-  watches SIGWINCH for resizes).
+  terminal and the log receives none (`tests/tui_pty.rs`). Crossterm
+  continues to watch SIGWINCH for resizes.
 * Not recoverable: SIGKILL and SIGSTOP leave the terminal in raw mode on the
   alternate screen; `reset` or `stty sane` repairs it. Restoration is best
   effort: a write to the terminal can block in the kernel (flow control, a
