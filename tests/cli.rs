@@ -947,8 +947,9 @@ fn binary_sigint_returns_partial_report() {
     use rustix::event::{PollFd, PollFlags, poll};
     use rustix::process::{Pid, Signal, kill_process};
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::process::Stdio;
+    use std::time::Instant;
 
     let (_temp, root) = tmp();
     let mut cmd = bin();
@@ -968,10 +969,13 @@ fn binary_sigint_returns_partial_report() {
     grantpt(&master).unwrap();
     unlockpt(&master).unwrap();
     let name = ptsname(&master, Vec::new()).unwrap();
-    let slave = std::fs::OpenOptions::new()
+    let mut slave = std::fs::OpenOptions::new()
         .write(true)
         .open(name.to_str().unwrap())
         .unwrap();
+    // A runtime such as ASan can write diagnostics before the first tick.
+    // Include a prefix even in ordinary runs to exercise synchronization.
+    writeln!(slave, "fixture startup diagnostic").unwrap();
     let child = cmd
         .arg(&root)
         .stdout(Stdio::piped())
@@ -981,15 +985,25 @@ fn binary_sigint_returns_partial_report() {
     drop(cmd);
     let mut reader = std::fs::File::from(master);
     const PROGRESS: &[u8] = b"\r\x1b[KScanning...";
-    let mut progress = [0; PROGRESS.len()];
-    let timeout = Duration::from_secs(15).try_into().unwrap();
-    assert_eq!(
-        poll(&mut [PollFd::new(&reader, PollFlags::IN)], Some(&timeout)).unwrap(),
-        1
-    );
-    reader.read_exact(&mut progress).unwrap();
-    assert_eq!(progress, PROGRESS);
-    let t = std::time::Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut seen = Vec::new();
+    while !seen.windows(PROGRESS.len()).any(|w| w == PROGRESS) {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("scan progress");
+        let timeout = remaining.try_into().unwrap();
+        assert_eq!(
+            poll(&mut [PollFd::new(&reader, PollFlags::IN)], Some(&timeout)).unwrap(),
+            1,
+            "no scan progress"
+        );
+        let mut chunk = [0; 1024];
+        let n = reader.read(&mut chunk).unwrap();
+        assert!(n > 0, "terminal closed before scan progress");
+        seen.extend_from_slice(&chunk[..n]);
+        assert!(seen.len() <= 65536, "excessive output before scan progress");
+    }
+    let t = Instant::now();
     kill_process(Pid::from_child(&child), Signal::INT).unwrap();
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(130));

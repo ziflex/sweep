@@ -140,7 +140,13 @@ oldest macOS tested is the build host until the
 The executable may link only the macOS system runtime
 `/usr/lib/libSystem.B.dylib` and the Rust standard library's dependency
 `/usr/lib/libiconv.2.dylib`. Removing the Apple dispatch backend dropped
-libobjc and Foundation. The inspector rejects both. The inspection also requires:
+libobjc and Foundation. The inspector rejects both. Dispatch semaphore
+imports still resolve through libSystem. The packaged executable calls
+them from Rust thread creation, scoped thread completion and
+`park_timeout`. The pinned standard library imports them independently
+of the `dispatch2` crate.
+
+The inspection also requires:
 
 - a macOS build platform
 - `/usr/lib/dyld` as the dynamic linker
