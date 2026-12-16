@@ -165,18 +165,21 @@ the rehearsal or written.
 | --- | --- |
 | Download | Copies of the ZIP and `SHA256SUMS` pass the archive gate, the guide's `shasum` and `ditto` steps, and the tree inspection. |
 | Install | The guide's step creates `~/.local/bin/sweep` as a regular 0755 file owned by the user, with the build digest and clean paths. |
-| PATH | `command -v sweep` resolves the installed file after the guide's PATH line, in the session and through `~/.zprofile`. `which -a sweep` lists it before a competing copy that is never executed. |
+| PATH | The session export puts the installed file before a competing copy in `which -a sweep`. The competing copy is never executed. |
+| Profile | With no `~/.zprofile`, a newline-terminated profile or a final comment without a newline, the guide preserves existing bytes and appends a newline, the literal export and a final newline. A fresh shell sources the profile alone. The installed file resolves first and the original PATH follows unchanged. |
 | First run | Exact version, commit prefix, date, compiler and platform. Help renders. A JSON scan of a synthetic fixture finds the expected file and size. The guide's text scan succeeds. |
 | Reports | `scan`, `artifacts` and `plan` run with explicit fixture paths and `--json --no-progress`, with no probes and no default roots. The checks cover schema, kind, a recognized `rust.target` row and one potential Cargo unit. An excluded entry makes the plan incomplete with exactly one warning on stderr. Exit statuses are checked. |
 | Side effects | After extraction, the home changes only by the installed file and the guide's profile line. First use and the reports create no settings or caches. |
 | Collision | The install step refuses an existing file, a symlink and a dangling symlink at the destination and leaves each unchanged. |
-| Upgrade and rollback | The guide's steps keep the previous file as `sweep.previous` and restore it by identity. |
-| Uninstall | PATH no longer finds the copy. The competing copy, an unrelated file and the profile survive. |
+| Occupied backup | A fresh install followed directly by uninstall preserves a regular file, valid symlink or dangling symlink at `sweep.previous`. Upgrade refuses each occupied path and preserves both entries. Checks include identity, type, contents or link text, and the valid link's target. |
+| Upgrade and rollback | A successful upgrade creates `sweep.previous` from the old installation. Only then does the rehearsal roll back and verify the restored file's identity. |
+| Uninstall | Only the manual `sweep` copy disappears. PATH no longer finds it. The competing copy, an unrelated file and the profile survive. Users can inspect and remove an intentionally retained backup separately. |
 
 ## Archive contract
 
 `sweep-VERSION-aarch64-apple-darwin.zip` holds one directory of the same
-name, mode 0755, with exactly these regular files:
+name, mode 0755, with exactly these regular files. The directory entry
+itself is required even when every file has the right prefix.
 
 | Member | Mode | Content |
 | --- | --- | --- |
@@ -184,6 +187,13 @@ name, mode 0755, with exactly these regular files:
 | `LICENSE` | 0644 | The repository license at the source revision |
 | `INSTALL.txt` | 0644 | Rendered from `packaging/INSTALL.txt.in` |
 | `THIRD-PARTY-NOTICES.txt` | 0644 | Rendered from the inventory and license material |
+
+For each member, the local CRC-32 and compressed and uncompressed sizes
+must match the central directory. With general-purpose bit 3 set, those
+local fields may contain zero placeholders. A data descriptor must then
+follow the compressed bytes and end at the next record. The gate checks
+all three values in the 12-byte descriptor, with or without its optional
+four-byte signature.
 
 `SHA256SUMS` sits beside the ZIP. It has one line in `shasum` format with
 the exact basename. Before extraction the gate rejects any of these:
@@ -227,7 +237,9 @@ python3 -B scripts/release_candidate.py --check-notices
 It fails on a missing, stale or version-changed entry, a changed license
 expression, a changed set of license files or a toolchain mismatch. For a
 new crate it prints a suggested entry. Review the license files before you
-add it. The package run repeats the check in the export. It then reads
+add it. The command compares the inventory with the independent compiler
+pin in `rust-toolchain.toml`. The package run repeats the check against
+the pin used to build the exported revision. It then reads
 the dependency file of every compilation unit in that build. Each registry
 crate the build compiled must be in the inventory, and every `linked` crate
 must have been compiled.

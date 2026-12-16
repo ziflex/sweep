@@ -65,9 +65,10 @@ For the current Terminal session:
     export PATH="$HOME/.local/bin:$PATH"
 
 To keep this for new sessions of zsh, the default macOS shell, add the
-same line to ~/.zprofile once:
+same line to ~/.zprofile once. The initial newline keeps the export on
+its own line even if the file ends with a comment:
 
-    echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zprofile"
+    printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zprofile"
 
 Check which file runs and how it was built:
 
@@ -124,14 +125,22 @@ Run "sweep version" to confirm the new version.
 Roll back
 ---------
 
+Only run this command if you successfully completed Upgrade above and
+that upgrade created sweep.previous from your previous installation:
+
     mv "$HOME/.local/bin/sweep.previous" "$HOME/.local/bin/sweep"
 
 
 Uninstall
 ---------
 
+Remove only the copy you installed manually:
+
     rm "$HOME/.local/bin/sweep"
-    rm -f "$HOME/.local/bin/sweep.previous"
+
+A fresh install does not create sweep.previous. If you deliberately kept
+a previous version during an upgrade, inspect ~/.local/bin/sweep.previous
+and remove it separately when you no longer need it for rollback.
 
 If you added the PATH line to ~/.zprofile only for Sweep, remove it with a
 text editor. Sweep keeps no settings, caches or background services.

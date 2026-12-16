@@ -5,6 +5,7 @@ No test runs a process, and no fixture executable is ever executed: the
 Mach-O fixtures are headers and load commands without code.
 """
 
+import io
 import os
 from pathlib import Path
 import stat
@@ -77,6 +78,35 @@ def write_zip(path, members, comment=b""):
                 z.writestr(info, m["data"])
 
 
+class StreamingZip(io.BytesIO):
+    """Force zipfile to emit data descriptors instead of patching the headers."""
+
+    def seek(self, *args):
+        raise io.UnsupportedOperation("stream")
+
+
+def descriptor_zip(members, signed, change=lambda descriptor: descriptor):
+    stream = StreamingZip()
+    write_zip(stream, members)
+    raw = stream.getvalue()
+    # Vary only the last descriptor. No member offsets need adjusting.
+    end = len(raw) - archive.EOCD.size
+    trailer = list(archive.EOCD.unpack_from(raw, end))
+    central = trailer[6]
+    descriptor = raw[central - 16:central]
+    assert descriptor[:4] == b"PK\x07\x08"
+    replacement = change(descriptor if signed else descriptor[4:])
+    trailer[6] += len(replacement) - 16
+    return (raw[:central - 16] + replacement + raw[central:end]
+            + archive.EOCD.pack(*trailer))
+
+
+def flip_byte(raw, offset):
+    changed = bytearray(raw)
+    changed[offset] ^= 1
+    return bytes(changed)
+
+
 def python_extract(source, dest):
     """Test extractor: recreate names and modes as an archive tool would."""
     with zipfile.ZipFile(source) as z:
@@ -137,8 +167,11 @@ class Fixture(unittest.TestCase):
         self.calls.append(source)
         python_extract(source, dest)
 
-    def gate(self, members=None, comment=b"", damage=None, sums=None):
-        write_zip(self.zip, self.members() if members is None else members, comment)
+    def gate(self, members=None, comment=b"", damage=None, sums=None, raw=None):
+        if raw is None:
+            write_zip(self.zip, self.members() if members is None else members, comment)
+        else:
+            self.zip.write_bytes(raw)
         if damage is not None:
             self.zip.write_bytes(damage(self.zip.read_bytes()))
         digest = archive.sha256(self.zip.read_bytes())
@@ -159,6 +192,54 @@ class Fixture(unittest.TestCase):
 
 
 class Gate(Fixture):
+    def reject_metadata(self, category, **kwargs):
+        with patch.object(self, "extractor", side_effect=AssertionError("extractor called")) as extract:
+            self.assertEqual(self.gate(**kwargs), category)
+            extract.assert_not_called()
+        self.assertEqual(os.listdir(self.dest), [])
+
+    def test_explicit_directory_required(self):
+        self.reject_metadata("missing member", members=self.members()[1:])
+        wrong_mode = entry(PKG + "/", kind=stat.S_IFDIR, mode=0o700)
+        self.reject_metadata("member mode", members=[wrong_mode, *self.members()[1:]])
+        wrong_type = entry(PKG + "/", mode=0o755)
+        self.reject_metadata("member type", members=[wrong_type, *self.members()[1:]])
+
+    def test_local_fields_match_central_directory(self):
+        def damage(raw):
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                offset = z.getinfo(f"{PKG}/sweep").header_offset
+            return flip_byte(raw, offset + 14 + field * 4)
+
+        for field in range(3):
+            with self.subTest(field=field):
+                self.reject_metadata("local member values", damage=damage)
+
+    def test_signed_descriptors(self):
+        self.assertIsNone(self.gate(raw=descriptor_zip(self.members(), True)))
+        self.assertEqual(self.calls, [self.zip])
+
+    def test_unsigned_descriptor(self):
+        self.assertIsNone(self.gate(raw=descriptor_zip(self.members(), False)))
+        self.assertEqual(self.calls, [self.zip])
+
+    def test_descriptor_fields_match_central_directory(self):
+        for signed in (False, True):
+            for field in range(3):
+                with self.subTest(signed=signed, field=field):
+                    raw = descriptor_zip(self.members(), signed, lambda d: flip_byte(d, -12 + field * 4))
+                    self.reject_metadata("data descriptor values", raw=raw)
+
+    def test_descriptor_boundaries_and_signature(self):
+        for signed in (False, True):
+            for case, change in (("short", lambda d: d[:-1]), ("extra", lambda d: d + b"\0"),
+                                 ("missing", lambda d: b"")):
+                with self.subTest(signed=signed, case=case):
+                    self.reject_metadata("data descriptor length",
+                                         raw=descriptor_zip(self.members(), signed, change))
+        raw = descriptor_zip(self.members(), True, lambda d: flip_byte(d, 0))
+        self.reject_metadata("data descriptor signature", raw=raw)
+
     def test_valid_package_is_extracted_once_after_the_gate(self):
         self.assertIsNone(self.gate())
         self.assertEqual(self.calls, [self.zip])
@@ -465,6 +546,12 @@ class Repository(unittest.TestCase):
         guide = archive.render_guide(template, VERSION)
         steps = archive.guide_steps(guide, VERSION)
         self.assertEqual(set(steps), set(archive.STEPS))
+        self.assertEqual(steps["uninstall"], 'rm "$HOME/.local/bin/sweep"')
+        uninstall = guide.split("\nUninstall\n")[1].split("\nPrivacy\n")[0]
+        self.assertEqual([line.strip() for line in uninstall.splitlines()
+                          if line.startswith("    ")], [steps["uninstall"]])
+        self.assertEqual(steps["profile"],
+                         r'''printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zprofile"''')
         self.assertIn(f"{PKG}.zip: OK", guide)
         flat = " ".join(guide.split())
         for phrase in ("bypasses the Trash", "no backup, rollback or undo", "quarantine",

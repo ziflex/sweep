@@ -202,6 +202,7 @@ def check_sums(sums, archive):
 NAME = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?")
 EOCD = struct.Struct("<4s4H2LH")
 LOCAL = struct.Struct("<4s5H3L2H")
+DESCRIPTOR = struct.Struct("<3L")
 
 
 def _extra_fields(extra, where):
@@ -218,23 +219,39 @@ def _extra_fields(extra, where):
 
 def _local_layout(raw, infos, start_dir):
     """Members are contiguous from offset 0 up to the central directory."""
-    position = 0
-    for info in sorted(infos, key=lambda i: i.header_offset):
-        require(info.header_offset == position, "archive layout")
-        require(position + LOCAL.size <= len(raw), "archive layout")
-        (signature, _, flags, method, _, _, _, _, _, name_size,
+    ordered = sorted(infos, key=lambda i: i.header_offset)
+    require(ordered and ordered[0].header_offset == 0, "archive layout")
+    for index, info in enumerate(ordered):
+        position = info.header_offset
+        limit = ordered[index + 1].header_offset if index + 1 < len(ordered) else start_dir
+        require(position + LOCAL.size <= limit <= start_dir, "archive layout")
+        (signature, _, flags, method, _, _, crc, compressed, size, name_size,
          extra_size) = LOCAL.unpack_from(raw, position)
         require(signature == b"PK\x03\x04", "archive layout")
         start = position + LOCAL.size
+        end = start + name_size + extra_size + info.compress_size
+        require(end <= limit, "archive layout")
         name = raw[start:start + name_size]
         extra = raw[start + name_size:start + name_size + extra_size]
         require(name == info.orig_filename.encode("ascii"), "archive layout")
         require(flags == info.flag_bits and method == info.compress_type, "archive layout")
+        local = (crc, compressed, size)
+        expected = (info.CRC, info.compress_size, info.file_size)
+        if flags & 0x8:
+            require(all(value in (0, actual) for value, actual in zip(local, expected)),
+                    "local member values")
+            # The CRC itself can equal the optional signature. Use the next
+            # record boundary to distinguish the two non-ZIP64 layouts.
+            length = limit - end
+            require(length in (DESCRIPTOR.size, DESCRIPTOR.size + 4), "data descriptor length")
+            if length == DESCRIPTOR.size + 4:
+                require(raw[end:end + 4] == b"PK\x07\x08", "data descriptor signature")
+                end += 4
+            require(DESCRIPTOR.unpack_from(raw, end) == expected, "data descriptor values")
+        else:
+            require(end == limit, "archive layout")
+            require(local == expected, "local member values")
         yield info, extra
-        position = start + name_size + extra_size + info.compress_size
-        if info.flag_bits & 0x8:
-            position += 16 if raw[position:position + 4] == b"PK\x07\x08" else 12
-    require(position == start_dir, "archive layout")
 
 
 def inspect_zip(path, version, roots, approved=None):
@@ -283,8 +300,8 @@ def inspect_zip(path, version, roots, approved=None):
     for info, extra in _local_layout(raw, infos, cd_offset):
         _extra_fields(extra, "local header")
         require_clear(extra, roots, "archive metadata")
-    expected = {f"{package}/{name}" for name in MODES}
-    present = set(names) - {package + "/"}
+    expected = {f"{package}/{name}" for name in MODES} | {package + "/"}
+    present = set(names)
     require(not expected - present, "missing member")
     require(not present - expected, "unexpected member")
     manifest = {}
@@ -649,7 +666,7 @@ else
   cp sweep-@VERSION@-aarch64-apple-darwin/sweep "$HOME/.local/bin/sweep"
 fi""",
     "path": 'export PATH="$HOME/.local/bin:$PATH"',
-    "profile": '''echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zprofile"''',
+    "profile": r'''printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zprofile"''',
     "which": "command -v sweep\nsweep version",
     "scan": "sweep scan . --depth 1 --top 10",
     "copies": "which -a sweep",
@@ -661,7 +678,7 @@ else
     cp sweep-@VERSION@-aarch64-apple-darwin/sweep "$HOME/.local/bin/sweep"
 fi""",
     "rollback": 'mv "$HOME/.local/bin/sweep.previous" "$HOME/.local/bin/sweep"',
-    "uninstall": 'rm "$HOME/.local/bin/sweep"\nrm -f "$HOME/.local/bin/sweep.previous"',
+    "uninstall": 'rm "$HOME/.local/bin/sweep"',
 }
 
 

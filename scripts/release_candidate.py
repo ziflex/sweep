@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -231,9 +232,8 @@ def dependency_graph(cargo, cwd, env):
     return graph, linked, details, dirs
 
 
-def notices(inventory, graph, linked, details, sysroot, version, lock_digest):
-    blockers = archive.check_coverage(inventory, graph, linked, details,
-                                      inventory["std"]["toolchain"])
+def notices(inventory, graph, linked, details, sysroot, version, lock_digest, *, pin):
+    blockers = archive.check_coverage(inventory, graph, linked, details, pin)
     try:
         std = archive.html_text((sysroot / inventory["std"]["notice"]).read_bytes())
         fallbacks = {
@@ -267,7 +267,7 @@ def check_notices():
     sysroot = Path(os.fsdecode(run("sysroot", "rustc", f"+{pin}", "--print", "sysroot",
                                    env=env).strip()))
     blockers, _ = notices(inventory, graph, linked, details, sysroot, version,
-                          hashlib.sha256(lock).hexdigest())
+                          hashlib.sha256(lock).hexdigest(), pin=pin)
     print(f"notices cover {len(graph)} crates ({len(linked)} linked, "
           f"{len(graph) - len(linked)} build-time) and the Rust standard library")
     names = sorted({name for _, name in blockers})
@@ -341,19 +341,20 @@ def digest_of(path):
 
 
 def snapshot(root):
-    """Relative path -> (kind, mode, content digest or link text)."""
+    """Include identity so replacing a file with identical bytes is visible."""
     found = {}
     for directory, dirs, files in os.walk(root):
         for name in dirs + files:
             path = Path(directory) / name
             info = os.lstat(path)
-            if os.path.islink(path):
-                found[path.relative_to(root)] = ("link", os.readlink(path))
-            elif path.is_dir():
-                found[path.relative_to(root)] = ("dir", oct(info.st_mode & 0o7777))
+            if stat.S_ISLNK(info.st_mode):
+                content = os.readlink(path)
+            elif stat.S_ISDIR(info.st_mode):
+                content = None
             else:
-                found[path.relative_to(root)] = ("file", oct(info.st_mode & 0o7777),
-                                                 digest_of(path))
+                require(stat.S_ISREG(info.st_mode), "rehearsal file type")
+                content = digest_of(path)
+            found[path.relative_to(root)] = (info.st_dev, info.st_ino, info.st_mode, content)
     return found
 
 
@@ -436,7 +437,7 @@ def first_run(r, home, steps, b, expected_path):
     require(err == INCOMPLETE_PLAN, "plan warning")
 
 
-def check_collision(r, home, source, steps, setup, version):
+def check_collision(r, home, source, steps, setup):
     """The documented install refuses to replace what is already there."""
     target = home / ".local/bin/sweep"
     setup(target)
@@ -444,6 +445,39 @@ def check_collision(r, home, source, steps, setup, version):
     code, _, err = r.shell(home, steps["install"], cwd=source)
     require(code != 0 and b"already exists" in err, "collision refusal")
     require(snapshot(home) == before, "collision preserved")
+
+
+def check_backup(r, home, source, steps, setup, digest, *, try_upgrade):
+    """A backup path can belong to someone else even on a fresh install."""
+    installed = home / ".local/bin/sweep"
+    setup(installed.with_name("sweep.previous"))
+    before = snapshot(home)
+    r.ok("fresh install", home, steps["install"], cwd=source)
+    current = snapshot(home)
+    require(digest_of(installed) == digest
+            and current.keys() - before.keys() == {installed.relative_to(home)}
+            and before.items() <= current.items(), "fresh install preserved backup")
+    if try_upgrade:
+        code, _, err = r.shell(home, steps["upgrade"], cwd=source)
+        require(code != 0 and b"aside first" in err, "occupied backup refusal")
+        require(snapshot(home) == current, "occupied backup preserved")
+    r.ok("fresh uninstall", home, steps["uninstall"])
+    require(snapshot(home) == before, "fresh uninstall preserved backup")
+
+
+def check_profile(r, home, steps):
+    profile = home / ".zprofile"
+    before = profile.read_bytes() if profile.exists() else b""
+    expected = before + b'\nexport PATH="$HOME/.local/bin:$PATH"\n'
+    r.ok("guide profile", home, steps["profile"])
+    require(profile.read_bytes() == expected, "guide profile")
+    # Start a new shell with the original PATH. The session export would
+    # otherwise hide a profile line swallowed by a preceding comment.
+    out, _ = r.ok("profile PATH", home,
+                  '. "$HOME/.zprofile"\ncommand -v sweep\nprint -r -- "$PATH"')
+    directory = home / ".local/bin"
+    require(out == f"{directory}/sweep\n{directory}:{SYSTEM_PATH}\n".encode(), "profile PATH")
+    return expected
 
 
 def package(lab, dest):
@@ -473,7 +507,7 @@ def package(lab, dest):
                 compiled.add(key)
     require(linked <= compiled, "dependency info coverage")
     blockers, notice_text = notices(inventory, graph, linked, details, b.roots["sysroot"],
-                                    b.version, hashlib.sha256(lock).hexdigest())
+                                    b.version, hashlib.sha256(lock).hexdigest(), pin=b.pin)
     names = sorted({name for _, name in blockers})
     print(f"notices · {len(graph)} crates ({len(linked)} linked) · "
           f"{len(compiled)} compiled crates in dep-info covered · "
@@ -540,7 +574,6 @@ def package(lab, dest):
     for source in (zipped, sums):
         shutil.copyfile(source, downloads / source.name)
     (home / ".zprofile").write_text("# existing profile\n")
-    profile = (home / ".zprofile").read_bytes()
     (home / ".local/bin/unrelated-tool").write_text("unrelated\n")
     competitor = home / "opt/bin/sweep"
     competitor.parent.mkdir(parents=True)
@@ -581,11 +614,13 @@ def package(lab, dest):
             and not os.path.islink(installed_path), "installed file")
     require(verify(installed_path, b.roots) == b.digest, "installed executable digest")
     identity = (info.st_dev, info.st_ino)
-    _, err = r.ok("guide profile", home, steps["profile"])
-    require((home / ".zprofile").read_bytes() == profile + (
-        b'export PATH="$HOME/.local/bin:$PATH"\n'), "guide profile")
-    out, _ = r.ok("profile PATH", home, '. "$HOME/.zprofile"\ncommand -v sweep')
-    require(out == f"{installed_path}\n".encode(), "profile PATH")
+    profile = check_profile(r, home, steps)
+    for name, initial in (("absent", None), ("unterminated", b"# existing profile")):
+        other = r.home(f"profile-{name}")
+        if initial is not None:
+            (other / ".zprofile").write_bytes(initial)
+        r.ok("profile install", other, steps["install"], cwd=downloads)
+        check_profile(r, other, steps)
     out, _ = r.ok("PATH order", home, steps["path"] + "\n" + steps["copies"], path=path_b)
     require(out == f"{installed_path}\n{competitor}\n".encode(), "PATH order")
     first_run(r, home, steps, b, installed_path)
@@ -629,7 +664,11 @@ def package(lab, dest):
                             t.symlink_to("../decoy/sweep"))),
         ("dangling", lambda t: t.symlink_to("../missing/sweep")),
     ):
-        check_collision(r, r.home(f"collision-{name}"), source, steps, setup, b.version)
+        check_collision(r, r.home(f"collision-{name}"), source, steps, setup)
+        check_backup(r, r.home(f"fresh-{name}"), source, steps, setup, b.digest,
+                     try_upgrade=False)
+        check_backup(r, r.home(f"upgrade-{name}"), source, steps, setup, b.digest,
+                     try_upgrade=True)
 
     # Upgrade, roll back and uninstall with the packaged guide.
     upgrade = downloads / "upgrade"
@@ -644,13 +683,16 @@ def package(lab, dest):
                          siblings=(zipped.name, "SHA256SUMS"))
     r.ok("guide upgrade", home, steps["upgrade"], cwd=upgrade)
     previous = home / ".local/bin/sweep.previous"
-    require(os.lstat(previous).st_ino == identity[1]
-            and os.lstat(installed_path).st_ino != identity[1]
+    saved = os.lstat(previous)
+    upgraded = os.lstat(installed_path)
+    require((saved.st_dev, saved.st_ino) == identity
+            and (upgraded.st_dev, upgraded.st_ino) != identity
             and verify(installed_path, b.roots) == b.digest, "upgrade result")
     out, _ = r.ok("upgraded version", home, steps["path"] + "\nsweep version")
     require(out.decode().startswith(f"sweep {b.version} "), "upgraded version")
     r.ok("guide rollback", home, steps["rollback"])
-    require(os.lstat(installed_path).st_ino == identity[1]
+    restored = os.lstat(installed_path)
+    require((restored.st_dev, restored.st_ino) == identity
             and not os.path.lexists(previous), "rollback result")
     r.ok("guide uninstall", home, steps["uninstall"])
     code, out, _ = r.shell(home, steps["path"] + "\ncommand -v sweep")
@@ -660,9 +702,8 @@ def package(lab, dest):
     require(out == f"{competitor}\n".encode() and competitor.read_bytes() == competitor_bytes,
             "competing copy survives")
     require((home / ".local/bin/unrelated-tool").read_text() == "unrelated\n"
-            and (home / ".zprofile").read_bytes() == profile
-            + b'export PATH="$HOME/.local/bin:$PATH"\n', "unrelated files survive")
-    print("collisions refused · upgrade, rollback and uninstall passed · "
+            and (home / ".zprofile").read_bytes() == profile, "unrelated files survive")
+    print("collisions refused · occupied backups preserved · upgrade, rollback and uninstall passed · "
           "unrelated and competing files intact", flush=True)
     require(not blocked, "blocked: " + ", ".join(blocked))
 
@@ -696,7 +737,7 @@ def rehearsal_report(b, evidence, name, size, zip_digest, blockers, inventory):
         "  archive gate, ditto extraction, tree and payload comparison, guide",
         "  checksum, extraction, install, PATH, profile, first run, scan, artifacts",
         "  and plan reports, confined PTY smoke on installed bytes, collision",
-        "  refusals, upgrade, rollback and uninstall.",
+        "  refusals, occupied backup preservation, upgrade, rollback and uninstall.",
     ]
     return "\n".join(lines) + "\n"
 
