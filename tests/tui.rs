@@ -376,9 +376,11 @@ fn cancellation_mid_scan_leaves_a_browsable_partial_result() {
     assert!(!r.complete());
     let screen = t.render();
     assert!(screen.contains("PARTIAL"), "{screen}");
-    // Still navigable.
-    t.key(KeyCode::Char('g'));
+    // Reopen the known root. The first child can be a file or a directory
+    // depending on which listings finished before cancellation.
+    t.chars("1");
     t.key(KeyCode::Enter);
+    assert_eq!(t.app().view, View::Explorer);
     gate.release();
     t.resize(40, 10);
     t.chars("3t12345");
