@@ -16,6 +16,7 @@ use sweep::storage::{NodeId, ScanResult};
 use sweep::testkit::{MEMFS_TIME_NS, MemFs};
 use sweep::tui::app::{Confirm, Mode, Phase};
 use sweep::tui::driver::DriverEvent;
+use sweep::tui::query::{FilesSpec, largest_files};
 use sweep::tui::state::Measure;
 use sweep::tui::{Config, DriverEnv, Harness, Msg, ScanRequest, Scope, View, locate};
 
@@ -379,6 +380,17 @@ fn cancellation_mid_scan_leaves_a_browsable_partial_result() {
     t.key(KeyCode::Char('g'));
     t.key(KeyCode::Enter);
     gate.release();
+    t.resize(40, 10);
+    t.chars("3t12345");
+    let screen = t.render();
+    assert!(
+        screen.contains("PARTIAL: interrupted") && screen.contains("12345▏"),
+        "{screen}"
+    );
+    t.key(KeyCode::Esc);
+    t.chars("Fx");
+    assert!(t.settle());
+    assert!(t.render().contains("PARTIAL: interrupted"));
 }
 
 #[test]
@@ -587,6 +599,174 @@ fn largest_files_lists_every_hard_link() {
     assert!(t.settle());
     let rows = t.app().files.list.rows.clone().unwrap();
     assert_eq!(rows.rows.len(), 2);
+}
+
+fn open_files_at_zero(t: &mut Harness) {
+    t.chars("3");
+    assert!(t.settle());
+    assert!(t.app().files.list.rows.as_ref().unwrap().rows.is_empty());
+    t.chars("t0");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert_eq!(t.app().files.min_size, 0);
+}
+
+#[test]
+fn largest_files_ranks_only_measured_zeroes_and_refreshes_coverage() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a-denied", 4, 4096)
+        .file("/r/z-empty", 0, 0)
+        .fail_lstat("/r/a-denied", libc::EACCES);
+    let mut t = ready(&fs, &["/r"], 100, 20);
+    open_files_at_zero(&mut t);
+    let screen = t.render();
+    let rows = t.app().files.list.rows.as_ref().unwrap();
+    assert_eq!(rows.rows, [node(&t, "/r/z-empty")], "{screen}");
+    assert_eq!(rows.value, 0);
+    assert!(
+        screen.contains("INCOMPLETE") && screen.contains("1 file · 0 B"),
+        "{screen}"
+    );
+    assert!(screen.contains("/r/z-empty") && !screen.contains("a-denied"));
+
+    t.resize(40, 10);
+    t.chars("/denied");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert!(t.app().files.list.rows.as_ref().unwrap().rows.is_empty());
+    assert!(t.render().contains("INCOMPLETE"));
+    t.chars("c");
+    assert!(t.settle());
+    assert_eq!(highlighted_path(&t), "/r/z-empty");
+    assert!(t.render().contains("INCOMPLETE"));
+
+    fs.remove("/r/a-denied");
+    fs.file("/r/new", 32, 512);
+    t.chars("r");
+    assert!(t.settle());
+    let rows = t.app().files.list.rows.as_ref().unwrap();
+    assert_eq!(rows.rows, [node(&t, "/r/new"), node(&t, "/r/z-empty")]);
+    assert_eq!(rows.value, 512);
+    assert!(r_complete(&t) && !t.render().contains("INCOMPLETE"));
+    t.chars("Fnew");
+    assert!(t.settle());
+    assert_eq!(highlighted_path(&t), "/r/new");
+    assert!(!t.render().contains("INCOMPLETE"));
+}
+
+#[test]
+fn largest_files_and_search_keep_coverage_without_matches() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a-denied", 4, 4096)
+        .fail_lstat("/r/a-denied", libc::EACCES);
+    let mut t = ready(&fs, &["/r"], 40, 10);
+    open_files_at_zero(&mut t);
+    let screen = t.render();
+    let rows = t.app().files.list.rows.as_ref().unwrap();
+    assert!(rows.rows.is_empty() && rows.value == 0, "{screen}");
+    assert!(
+        screen.contains("INCOMPLETE") && screen.contains("no measured files match"),
+        "{screen}"
+    );
+    t.chars("t12345");
+    assert!(t.render().contains("INCOMPLETE"));
+    t.key(KeyCode::Esc);
+    t.chars("Fvery-long-search-with-no-results");
+    assert!(t.settle());
+    assert!(t.app().search.list.rows.as_ref().unwrap().rows.is_empty());
+    let screen = t.render();
+    assert!(
+        screen.contains("INCOMPLETE") && screen.contains("results▏"),
+        "{screen}"
+    );
+    assert!(screen.contains("no match in this scan"), "{screen}");
+}
+
+#[test]
+fn browsing_keeps_unmeasured_leaves_distinct_from_empty_files() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a-denied", 4, 4096)
+        .file("/r/z-empty", 0, 0)
+        // A nonzero base makes a spurious 0.0% observable.
+        .file("/r/ordinary", 1, 512)
+        .fail_lstat("/r/a-denied", libc::EACCES);
+    let mut t = ready(&fs, &["/r"], 100, 20);
+    let denied = node(&t, "/r/a-denied");
+    let check_row = |screen: &str| {
+        let row = screen
+            .lines()
+            .find(|l| l.contains("a-denied") && l.contains('!'))
+            .unwrap();
+        let mut cells = row.split_whitespace();
+        assert_eq!(cells.nth(1), Some("unknown"), "{row}");
+        // The type or name must follow immediately, with no bar or percentage.
+        assert!(
+            matches!(cells.next(), Some("file" | "a-denied" | "/r/a-denied")),
+            "{row}"
+        );
+    };
+    let screen = t.render();
+    check_row(&screen);
+    let empty = screen.lines().find(|l| l.contains("z-empty")).unwrap();
+    assert!(empty.contains("0 B") && empty.contains("0.0%") && !empty.contains('!'));
+    assert!(detail(&t, "/r/a-denied", "Size").contains("metadata could not be read"));
+    assert_eq!(detail(&t, "/r/z-empty", "Allocated"), "0 B");
+    t.resize(40, 10);
+    check_row(&t.render());
+    t.chars("Fa-denied");
+    assert!(t.settle());
+    assert_eq!(t.app().search.list.rows.as_ref().unwrap().rows, [denied]);
+    let screen = t.render();
+    assert!(screen.contains("INCOMPLETE"), "{screen}");
+    check_row(&screen);
+    t.key(KeyCode::Enter);
+    t.resize(100, 20);
+    check_row(&t.render());
+    t.chars(" 4");
+    assert!(t.settle());
+    assert_eq!(t.app().selection.local.unwrap().no_identity, 1);
+    check_row(&t.render());
+}
+
+#[test]
+fn largest_files_query_filters_measured_paths_in_the_active_measure() {
+    use Measure::{Allocated, Logical, Unique};
+    let fs = MemFs::new();
+    fs.file("/r/a-denied", 4, 4096)
+        .fail_lstat("/r/a-denied", libc::EACCES)
+        .file("/r/ordinary", 2048, 4096)
+        .file("/r/one/file", 1024, 8192)
+        .link("/r/one/file", "/r/two/file")
+        .file("/r/sparse", 4096, 0);
+    let r = Engine::new(fs, 2)
+        .scan(
+            &scanner::ScanOptions::new(vec!["/r".into()]),
+            &scanner::CancelToken::new(),
+            None,
+        )
+        .unwrap();
+    let id = |path: &str| locate::find(&r, path.as_bytes()).unwrap();
+    let (one, two) = (id("/r/one/file"), id("/r/two/file"));
+    let (ordinary, sparse) = (id("/r/ordinary"), id("/r/sparse"));
+    let check = |measure, min_size, text: &str, ids: &[NodeId], value| {
+        let spec = FilesSpec {
+            measure,
+            min_size,
+            text: text.into(),
+            sort: Default::default(),
+        };
+        let rows = largest_files(&r, &spec, &|| false).unwrap();
+        assert_eq!(rows.rows, ids, "{spec:?}");
+        assert_eq!(rows.value, value, "{spec:?}");
+    };
+    check(Allocated, 0, "", &[one, two, ordinary, sparse], 20480);
+    check(Logical, 0, "", &[sparse, ordinary, one, two], 8192);
+    check(Unique, 0, "", &[one, ordinary, sparse, two], 12288);
+    check(Allocated, 1, "", &[one, two, ordinary], 20480);
+    check(Logical, 1, "", &[sparse, ordinary, one, two], 8192);
+    check(Unique, 1, "", &[one, ordinary], 12288);
+    check(Unique, 0, "/TWO/", &[two], 0);
+    check(Allocated, 0, "denied", &[], 0);
 }
 
 fn assert_mark(screen: &str, name: &str, prefix: &str) {

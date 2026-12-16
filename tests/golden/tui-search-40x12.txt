@@ -1,5 +1,5 @@
  sweep  1  2    allocated · sort size ↓
- Search names: a▏  · type all · 4 match…
+ INCOMPLETE · Name: a▏ · all · 4 matches
          Size Path
 *    420.0 MB /r/cache/
      300.0 MB /r/apps/

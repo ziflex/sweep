@@ -125,6 +125,16 @@ allocated_bytes, nlink?, duplicate_link?, modified_at?}]` (never `null`), `issue
 `duplicate_link` marks the second and later paths of a file identity (hard
 links), in traversal order.
 
+Only regular files with measured sizes enter `files` and `matched`. The
+threshold uses allocated bytes under either sort order. At `--min-size 0`,
+measured zeroes qualify. Each qualifying hard-link path contributes its
+allocated bytes to `matched.allocated_bytes` before `--top`.
+
+A failed metadata lookup can leave a file in the `scan` tree with
+`state: "unreadable"`. Its byte fields cannot establish an empty file.
+The `files` report omits that path from the ranking and retains
+`scan.complete: false` and the issue, even when `files` is `[]`.
+
 ## `kind: "artifacts"` (`sweep artifacts`) *(added)*
 
 A new document kind, additive within schema version 1: existing documents are
