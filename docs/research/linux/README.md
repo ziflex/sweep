@@ -1,10 +1,13 @@
 # Sweep on Linux · Scope decision
 
-**PROCEED with a read-only, explicit-path scanner after v1.0.0.** A developer
-should be able to run `sweep scan . --depth 1` to find a large project directory
-and get the same measurements as schema v1 JSON. This one command answers a useful
-question without discovering tools, opening an interactive terminal or reading
-configuration.
+**INCLUDE Option B in the first post-v1.0.0 Linux source preview.** Pair
+`sweep scan PATH…` (text and JSON v1) with a limited read-only
+`sweep explore PATH…`. A developer can start at `.`, find build output,
+compare marks and refresh them without knowing the directory names up front.
+The [paired experiment](EXPLORER.md) did this with zero discovery, registry
+environment, configuration, probe or volume calls. It used the portable
+explorer with synthetic storage. Native Linux traversal and terminal behavior
+still need qualification.
 
 **Keep Linux out of v1.0.0's supported platforms.** Retain the current Linux
 verification job and the Apple silicon macOS release plan. The evidence warrants
@@ -31,10 +34,11 @@ architectures remain outside the proposed support claim.
 | Surface | First Linux scope | Reason |
 | --- | --- | --- |
 | `version`, help, `scan PATH…` | Include text and JSON v1. Require at least one explicit path. Keep existing worker, exclusion, sort, depth, top, minimum-size and progress semantics. | [Explicit paths bypass discovery][explicit-paths-bypass-discovery]. A single scan serves both formats. Multiple roots already have overlap rules. |
-| `files PATH…` | First follow-up, after a missing-metadata regression test and correction. | It also bypasses discovery. The zero-threshold report can list an unreadable file as zero bytes. See L4. |
+| `explore PATH…` on a capable terminal | Include Overview, Explorer, Selection, Search, details, scan-only Artifacts, sorting, filtering, marking and both rescans. Require explicit paths. Show unavailable volumes and limited label context. | The [current driver][explorer] runs discovery. A small [disposable change](explorer.patch) bypassed it for paths. Require the [UI and terminal gates](EXPLORER.md#release-gates-for-option-b) before exposure. |
+| `files PATH…` and Largest Files | Defer both. Re-enable independently after measured-row tests and corrections. | L4 affects two separate queries. Neither is necessary for directory comparison. |
 | Bare invocation, implicit roots, `targets`, `--probe`, `artifacts`, `plan` | Defer. Give a clear usage error before any automatic scan or configuration read. | Explicit `artifacts` and `plan` still call discovery. Some [Go configuration lookup][go-configuration-lookup] uses XDG, but [defaults][defaults] include Apple Library, Homebrew and macOS locations. A Linux registry and verified configuration reader need separate evidence. |
 | `disk`, `--cross-devices` and Darwin metadata backends | Defer. Skip discovered mount boundaries by default. | [Volume selection][volume-selection] looks under `/Volumes`. [Disk notes][disk-notes] assume APFS. Mount IDs help traversal but cannot establish capacity, locality, sharing or availability. |
-| Explorer, Cargo Review, live inspection and manual deletion | Exclude. Preserve the private Darwin execution boundary. | The [explorer][explorer] resolves targets even for paths and looks up volumes. [Live inspection][live-inspection] returns unavailable on Linux. [Manual dispatch][manual-dispatch] requires the native Darwin provider and [the executor][the-executor] requires macOS arm64. Read-only evidence grants no removal authority. |
+| Cargo Review, live inspection and manual deletion | Exclude. Preserve the private Darwin execution boundary. | Review can gain a potential unit inside a dependency cache. [Live inspection][live-inspection] returns unavailable on Linux. [Manual dispatch][manual-dispatch] requires the native Darwin provider and [the executor][the-executor] requires macOS arm64. |
 
 Keep `--follow-symlinks` unavailable. Treat unsupported commands and flags as usage
 errors with exit 2, an explanation on stderr and no report. Retain
@@ -123,7 +127,7 @@ expectation carries only device and inode. Same-object remounts between discover
 and reopening remain unqualified. Do not promise isolation from concurrent mount
 changes.
 
-### L4 · Missing sizes can look like real zeroes · blocks `files` only
+### L4 · Missing sizes can look like real zeroes · affects two file rankings
 
 B4 listed a regular filename in a directory with mode `0400`, but metadata lookup
 returned `EACCES` without directory search permission. Replaying that failure
@@ -134,6 +138,11 @@ row with two zero sizes and no row status. Require measured metadata for
 size-ranked rows or explicitly represent uncertainty. Test a genuinely empty file
 alongside the denied entry, including matched counts and top limits. Preserve the
 issue and incomplete flag.
+
+The [independent explorer check](EXPLORER.md#missing-measurements) found that
+Largest Files also admits an unmeasured regular entry. Its row carries a
+warning, while its count still includes that entry. Keep the CLI reporting fix
+separate. Require explicit unknown sizes on retained browsing rows.
 
 ### L5 · Release wiring is missing · blocks user exposure
 
@@ -243,7 +252,7 @@ makes no judgment about overall Mac release readiness.
 [defaults]: https://github.com/ziflex/sweep/blob/edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c/src/targets/registry.rs#L86-L188
 [volume-selection]: https://github.com/ziflex/sweep/blob/edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c/src/cli/mod.rs#L1159-L1198
 [disk-notes]: https://github.com/ziflex/sweep/blob/edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c/src/report/mod.rs#L405-L409
-[explorer]: https://github.com/ziflex/sweep/blob/edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c/src/tui/driver.rs#L268-L344
+[explorer]: https://github.com/ziflex/sweep/blob/edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c/src/tui/driver.rs#L268-L357
 [live-inspection]: https://github.com/ziflex/sweep/blob/edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c/src/tui/live.rs#L29-L44
 [manual-dispatch]: https://github.com/ziflex/sweep/blob/edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c/src/tui/sweep/worker.rs#L282-L293
 [the-executor]: https://github.com/ziflex/sweep/blob/edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c/src/execute/mod.rs#L658-L661

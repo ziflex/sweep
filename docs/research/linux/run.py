@@ -15,6 +15,7 @@ HERE = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("checkout", type=Path, help="clean checkout at " + REV)
 parser.add_argument("--checks", action="store_true", help="also run the portable gates under a child reaper")
+parser.add_argument("--explorer", action="store_true", help="run the LINUX.0a comparisons instead of A-C")
 parser.add_argument("--fixtures", type=Path, help="parent for the synthetic filesystem fixtures")
 args = parser.parse_args()
 repo = args.checkout.resolve()
@@ -61,11 +62,18 @@ def test_baseline(binary, home):
         print(f"  {str(argv):28} exit={status:3}  {note}")
 
 
-def compile_probes(dest):
+def compile_probes(dest, source=repo, *, explorer=False, direct=False):
+    env = os.environ.copy()
+    env.pop("SWEEP_STUDY_DIRECT", None)
+    if direct:
+        env["SWEEP_STUDY_DIRECT"] = "1"
+    if source != repo:
+        env["CARGO_TARGET_DIR"] = str(Path(env["CARGO_TARGET_DIR"]) / "explorer-copy")
     # Resolve exact rlib files via Cargo. mkfixture enables the pinned dev dependency
     # tempfile. The example itself is never started. No second dependency graph.
-    lines = output("cargo", "build", "--locked", "--lib", "--example", "mkfixture",
-                   "--message-format=json-render-diagnostics")
+    lines = sp.check_output(
+        ["cargo", "build", "--locked", "--lib", "--example", "mkfixture",
+         "--message-format=json-render-diagnostics"], cwd=source, env=env, text=True)
     libraries = {}
     dirs = set()
     for obj in map(json.loads, lines.splitlines()):
@@ -76,13 +84,85 @@ def compile_probes(dest):
                 dirs.add(str(Path(name).parent))
             if name.endswith(".rlib"):
                 libraries[obj["target"]["name"]] = name
-    cmd = ["rustc", "--edition=2024", "--test", str(HERE / "probes.rs"), "-Dwarnings", "-o", str(dest)]
+    tests = HERE / "probes.rs"
+    crates = ("sweep", "rustix", "serde_json", "tempfile")
+    if explorer:
+        # Make the study a child module of the pinned integration test, so its
+        # private fixtures are available without maintaining a second copy.
+        tests = dest.with_suffix(".rs")
+        extra = json.dumps(str(HERE / "explorer.rs"), ensure_ascii=False)
+        tests.write_text((source / "tests/tui.rs").read_text() + f'\n#[path = {extra}] mod linux0a;\n')
+        env["CARGO_MANIFEST_DIR"] = str(source)
+        crates += ("ratatui", "crossbeam_channel", "libc", "unicode_width")
+    cmd = ["rustc", "--edition=2024", "--test", str(tests), "-Dwarnings", "-o", str(dest)]
     for folder in sorted(dirs):
         cmd.extend(["-L", "dependency=" + folder])
-    for name in ("sweep", "rustix", "serde_json", "tempfile"):
+    for name in crates:
         cmd.extend(["--extern", name + "=" + libraries[name]])
-    if sp.run(cmd, cwd=repo).returncode:
+    if sp.run(cmd, cwd=source, env=env).returncode:
         sys.exit("Probe compilation failed, see rustc diagnostics above.")
+
+
+def explorer_run(work, source, mode):
+    binary = work / mode
+    compile_probes(binary, source, explorer=True, direct=mode == "direct")
+    with tempfile.TemporaryDirectory(dir=fixtures) as home:
+        result = sp.run([binary, "--exact", "linux0a::compare", "--nocapture", "--test-threads=1"],
+                        cwd=home, timeout=90, capture_output=True, text=True, encoding="utf-8",
+                        env={"HOME": home, "TMPDIR": home, "TERM": "dumb",
+                             "PATH": "/nonexistent", "TZ": "UTC", "LC_ALL": "C"})
+    if result.returncode:
+        print(result.stdout, result.stderr, file=sys.stderr)
+        result.check_returncode()
+    assert "1 passed; 0 failed" in result.stdout
+    # Each case closes its runtime before the next case. Check the actual
+    # discover() entries against the independent per-generation input snapshots.
+    observations, entries, invariants = [], [], []
+    for line in result.stderr.splitlines():
+        if line.startswith("discover "):
+            entries.append(line)
+            continue
+        if line.startswith("same "):
+            invariants.append(line)
+        if line.startswith("calls "):
+            match = re.fullmatch(r"calls (\S+) g(\d+) discovery=([01]) .* opens=(\d+)", line)
+            assert match, line
+            case, generation, count, opens = match.groups()
+            invariants.append((case, generation, opens))
+            expected = [] if mode == "clean" else [f"discover {generation}"] * int(count)
+            assert entries == expected, (line, entries)
+            entries.clear()
+        observations.append(line)
+    assert not entries and invariants, entries
+    return observations, invariants
+
+
+def compare_explorer(work):
+    print("E. Explorer, MemFs, two workers, TestBackend, fresh home per arm")
+    baseline = explorer_run(work, repo, "clean")
+    copy = work / "copy"
+    checked("git", "clone", "-q", "--no-hardlinks", "--no-checkout", str(repo), str(copy))
+    checked("git", "-C", copy, "checkout", "-q", "--detach", REV)
+    assert output("git", "-C", copy, "rev-parse", "HEAD") == REV
+    assert not output("git", "-C", copy, "status", "--porcelain")
+    patch = HERE / "explorer.patch"
+    print("Patch SHA-256", hashlib.sha256(patch.read_bytes()).hexdigest())
+    checked("git", "-C", copy, "apply", "--check", patch)
+    checked("git", "-C", copy, "apply", patch)
+    changed = output("git", "-C", copy, "status", "--porcelain")
+    assert changed == "M src/tui/driver.rs", changed
+    print("Disposable copy:", changed)
+    control, expected = explorer_run(work, copy, "observed")
+    assert baseline == (control, expected), (baseline, control)
+    print("Clean baseline = instrumented normal control; discover entries verified")
+    print(*control, sep="\n")
+    direct, observed = explorer_run(work, copy, "direct")
+    assert expected == observed, (expected, observed)
+    print("Explicit bypass; discover entries verified")
+    print(*direct, sep="\n")
+    checked("git", "-C", copy, "apply", "--reverse", patch)
+    assert not output("git", "-C", copy, "status", "--porcelain")
+    print("PASS matched invariants, clean patch reversal")
 
 
 def portable_checks(work):
@@ -125,17 +205,20 @@ with tempfile.TemporaryDirectory(prefix="sweep-research-") as wd:
     work = Path(wd)
     os.environ.setdefault("CARGO_TARGET_DIR", str(work / "build"))
     os.environ["CARGO_TARGET_DIR"] = str(Path(os.environ["CARGO_TARGET_DIR"]).resolve())
-    checked("cargo", "build", "--locked", "--release")
-    target = Path(json.loads(output("cargo", "metadata", "--no-deps", "--format-version=1"))["target_directory"])
-    with tempfile.TemporaryDirectory(dir=fixtures) as home:
-        test_baseline(target / "release/sweep", Path(home))
-    probe = work / "probes"
-    compile_probes(probe)
-    print("B. Native fixture observations and flat snapshot replay\nC. CLI controls using MemFs", flush=True)
-    with tempfile.TemporaryDirectory(dir=fixtures) as parent:
-        sp.run([probe, "--nocapture", "--test-threads=1"], cwd=parent, timeout=60,
-               env={"PATH": "/usr/bin:/bin", "TMPDIR": parent, "HOME": parent,
-                    "TZ": "UTC", "LC_ALL": "C", "TERM": "dumb"}, check=True)
+    if args.explorer:
+        compare_explorer(work)
+    else:
+        checked("cargo", "build", "--locked", "--release")
+        target = Path(json.loads(output("cargo", "metadata", "--no-deps", "--format-version=1"))["target_directory"])
+        with tempfile.TemporaryDirectory(dir=fixtures) as home:
+            test_baseline(target / "release/sweep", Path(home))
+        probe = work / "probes"
+        compile_probes(probe)
+        print("B. Native fixture observations and flat snapshot replay\nC. CLI controls using MemFs", flush=True)
+        with tempfile.TemporaryDirectory(dir=fixtures) as parent:
+            sp.run([probe, "--nocapture", "--test-threads=1"], cwd=parent, timeout=60,
+                   env={"PATH": "/usr/bin:/bin", "TMPDIR": parent, "HOME": parent,
+                        "TZ": "UTC", "LC_ALL": "C", "TERM": "dumb"}, check=True)
     if args.checks:
         portable_checks(work)
 clean()

@@ -1,8 +1,9 @@
 # Storage research
 
-[Linux feasibility](linux/README.md) recommends read-only scans of explicit
-paths after v1.0.0. The [reproduction guide](linux/REPRODUCE.md) covers the
-native filesystem experiments and the portable CLI controls.
+[Linux feasibility](linux/README.md) recommends read-only scans and a
+[limited explorer](linux/EXPLORER.md) for explicit paths after v1.0.0.
+The [reproduction guide](linux/REPRODUCE.md) covers the native filesystem
+experiments, portable CLI controls and paired explorer runs.
 
 [Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the decisions then pending. Its proposals are historical.
 [Tasks 7b.R1–R3](../execution.md) document the private engine and
