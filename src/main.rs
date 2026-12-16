@@ -3,6 +3,9 @@
 
 use std::process::ExitCode;
 
+#[cfg(any(target_os = "macos", test))]
+mod probes;
+
 fn main() -> ExitCode {
     ExitCode::from(u8::try_from(run()).unwrap_or(1))
 }
@@ -25,10 +28,8 @@ fn run() -> i32 {
     use sweep::cli::{self, Deps};
     use sweep::platform::darwin::{self, Backend, Darwin};
     use sweep::scanner::CancelToken;
-    use sweep::targets;
 
     let cancel = CancelToken::new();
-    let probe_cancel = cancel.clone();
     let tui = sweep::tui::TuiSlot::new();
     // Fail before creating workers or touching the terminal. Keep the
     // listener alive through terminal restoration and any pending report.
@@ -56,12 +57,7 @@ fn run() -> i32 {
     let progress = capable && err.is_terminal();
     let interactive = capable && std::io::stdin().is_terminal() && stdout.is_terminal();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    // A cancelled discovery can return while its probe supervisors are
-    // still reaping their process groups. Track only active probes, never
-    // wait for an abandoned filesystem read holding a copy of Deps::probe.
-    let (active, drained) = crossbeam_channel::bounded::<()>(0);
-    let active = Arc::new(active);
-    let probes = Arc::downgrade(&active);
+    let probes = probes::Probes::new(cancel.clone());
     let mut d = Deps {
         provider: &factory,
         stdout: &mut out,
@@ -71,15 +67,7 @@ fn run() -> i32 {
         home,
         version: version(),
         now: std::time::SystemTime::now(),
-        probe: std::sync::Arc::new(move |name: &str, args: &[&str]| {
-            let _active = probes.upgrade()?;
-            if probe_cancel.is_cancelled() {
-                return None;
-            }
-            targets::exec_probe_cancellable(name, args, targets::PROBE_TIMEOUT, &|| {
-                probe_cancel.is_cancelled()
-            })
-        }),
+        probe: probes.runner(),
         progress,
         cancel,
         volume_of: Arc::new(darwin::volume_of),
@@ -90,8 +78,7 @@ fn run() -> i32 {
     };
     let code = cli::run(&mut d, &args);
     drop(d);
-    drop(active);
-    let _ = drained.recv_timeout(std::time::Duration::from_secs(1));
+    probes.shutdown();
     let _ = out.flush();
     code
 }

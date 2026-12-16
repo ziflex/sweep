@@ -17,6 +17,7 @@ One Cargo package: a library with a thin binary.
 
 ```
 src/main.rs                 signals, real dependencies, exit status (no logic)
+src/probes.rs               binary's opt-in probe admission and shutdown
 src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer
 src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
@@ -613,11 +614,24 @@ numbers each count once in unspecified order. Crossterm keeps SIGWINCH.
 
 The first delivery cancels the token shared by the scanner and opt-in
 probes. An interrupted traversal finalizes a partial report and exits 130.
-Discovery may return before its supervisors have killed and reaped the
-probe groups. Only running probes hold a strong reference to the completion
-sender after CLI dispatch returns. The binary gives them up to one second
-to finish, independent of abandoned filesystem reads. A second delivery
-can still force exit. On normal teardown, closing the listener wakes its
+Discovery can return before a supervisor has signalled its group and
+reaped the direct child. Each scoped probe checks both its discovery
+token and the process token before and after spawn and during supervision.
+The explorer gives each generation its own token so a retry can run while
+the previous discovery is winding down.
+
+On return from CLI dispatch the binary closes admission under the same
+short lock used to acquire a completion sender. It cancels the process
+token and gives all admitted supervisors one shared second to finish.
+Each holds a sender through reaping. A callback retained by an abandoned
+configuration read holds no sender after admission closes. The lock is
+never held over a spawn, a wait or a filesystem operation.
+
+The listener stays active throughout. Forced exit skips the probe wait
+and can interrupt a supervisor before it signals the group, leaving even
+an in-group tool and its workers alive. Only the supervisor owns the
+unreaped child and can safely signal its group.
+On normal teardown, closing the listener wakes its
 iterator. The owner waits up to one second for the worker to finish, so
 a forced summary can be flushed even when the reporting wait wakes first.
 Neither wait joins a thread blocked in the kernel.

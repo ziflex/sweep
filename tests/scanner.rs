@@ -1614,7 +1614,7 @@ fn cancelled_registry_read_releases_worker_without_observing_more_files() {
     let (done, result) = crossbeam_channel::bounded(1);
     let t = token.clone();
     let waiter = std::thread::spawn(move || {
-        entered.recv().unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
         t.cancel();
     });
     let task = engine.run_blocking(&token, move || {
@@ -1625,10 +1625,13 @@ fn cancelled_registry_read_releases_worker_without_observing_more_files() {
             &|_, _| {
                 assert_eq!(calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed), 0);
                 enter.send(()).unwrap();
-                gate.recv().unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
                 Ok(ConfigRead::absent())
             },
-            None,
+            Some(&|_, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }),
             &|| stop.is_cancelled(),
         );
         done.send(calls.into_inner()).unwrap();
@@ -1636,7 +1639,11 @@ fn cancelled_registry_read_releases_worker_without_observing_more_files() {
     assert!(matches!(task, Err(ScanError::Interrupted)));
     waiter.join().unwrap();
     release.send(()).unwrap();
-    assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    assert_eq!(
+        result.recv_timeout(Duration::from_secs(5)).unwrap(),
+        1,
+        "the late read must not start more reads or any probe"
+    );
     assert!(run_with(&engine, &opts(&["/data"])).complete());
 }
 

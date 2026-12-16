@@ -13,7 +13,7 @@ use crate::platform::{ErrClass, FsError, Provider, Volume};
 use crate::report::{self, Meta, Options, RootLabel, SortKey, TextOptions};
 use crate::scanner::{self, CancelToken, Engine, Exclude, ScanError, ScanOptions};
 use crate::storage::{RootStatus, ScanResult};
-use crate::targets::{self, Presence, ProbeFn};
+use crate::targets::{self, Presence};
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
@@ -72,7 +72,7 @@ pub type GetEnv = Arc<dyn Fn(&str) -> Option<std::ffi::OsString> + Send + Sync>;
 /// Configuration file reader (see [`targets::ReadConfig`]).
 pub type ReadFile = Arc<targets::ReadConfig<'static>>;
 /// Tool query runner, used only with `--probe`.
-pub type Probe = Arc<ProbeFn<'static>>;
+pub type Probe = Arc<targets::DiscoveryProbe>;
 /// Volume of a path (`statfs`); shared because the explorer looks volumes
 /// up on the worker pool.
 pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
@@ -570,9 +570,13 @@ impl<P: Provider> Deps<'_, P> {
         let cancel = self.cancel.clone();
         engine
             .run_blocking(&self.cancel, move || {
-                targets::resolve_observed(home, &*getenv, &*read_file, probe_fn.as_deref(), &|| {
-                    cancel.is_cancelled()
-                })
+                targets::resolve_discovery(
+                    home,
+                    &*getenv,
+                    &*read_file,
+                    probe_fn.as_deref(),
+                    &|| cancel.is_cancelled(),
+                )
             })
             .map_err(|e| match e {
                 ScanError::Interrupted => Fail::Exit(

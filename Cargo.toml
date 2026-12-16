@@ -44,6 +44,11 @@ tempfile = "3"
 # Pseudoterminal integration tests (tests/tui_pty.rs); safe rustix API.
 rustix = { version = "1", features = ["pty", "termios", "process"] }
 
+# Re-executes itself with the exact command-line arguments of go and npm.
+[[test]]
+name = "probe_pty"
+harness = false
+
 [[bench]]
 name = "engine"
 harness = false

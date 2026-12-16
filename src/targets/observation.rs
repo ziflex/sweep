@@ -182,6 +182,36 @@ impl Inputs {
     }
 }
 
+/// A CLI or explorer probe must observe the lifetime of this discovery,
+/// even after the caller has stopped waiting for the pool task.
+pub type DiscoveryProbe = dyn Fn(&str, &[&str], &dyn Fn() -> bool) -> Option<String> + Send + Sync;
+
+/// Bind the stop predicate before the registry fans out to scoped threads.
+/// Passive callers of `resolve_observed` need no thread-safe stop predicate.
+pub(crate) fn resolve_discovery(
+    home: PathBuf,
+    getenv: &dyn Fn(&str) -> Option<OsString>,
+    read: &ReadConfig<'_>,
+    probe: Option<&DiscoveryProbe>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Resolution {
+    let bound = probe.map(|run| {
+        move |name: &str, args: &[&str]| {
+            if stop() {
+                return None;
+            }
+            run(name, args, stop).filter(|_| !stop())
+        }
+    });
+    resolve_observed(
+        home,
+        getenv,
+        read,
+        bound.as_ref().map(|p| p as &ProbeFn<'_>),
+        stop,
+    )
+}
+
 /// Resolve once using the caller's home and a bounded snapshot of registry inputs.
 /// A cancelled pass cannot supply affirmative evidence, including for defaults.
 pub fn resolve_observed(

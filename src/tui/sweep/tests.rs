@@ -36,7 +36,7 @@ fn env() -> DriverEnv {
         home: "/home/test".into(),
         getenv: Arc::new(|_| None),
         read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
-        probe: Arc::new(|_, _| panic!("no probes")),
+        probe: Arc::new(|_, _, _| panic!("no probes")),
         volume_of: Arc::new(|_| {
             Err(crate::platform::FsError::os(
                 crate::platform::SysOp::Lstat,

@@ -66,9 +66,8 @@ impl Env {
             .read_file
             .clone()
             .unwrap_or_else(|| Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())));
-        let probe: cli::Probe = Arc::new(|_: &str, _: &[&str]| -> Option<String> {
-            panic!("probe must not run in these tests")
-        });
+        let probe: cli::Probe =
+            Arc::new(|_, _, _| -> Option<String> { panic!("probe must not run in these tests") });
         let volume_of: cli::VolumeOf = Arc::new(|p: &Path| -> Result<Volume, FsError> {
             if p.starts_with("/home/u") {
                 Ok(Volume {
@@ -624,17 +623,17 @@ fn cancellation_during_target_discovery_is_prompt() {
     let mut e = Env::new();
     e.read_file = Some(Arc::new(move |_: &Path, _| {
         let _ = entered_tx.try_send(());
-        let _ = release_rx.recv(); // a read that never completes
+        let _ = release_rx.recv_timeout(Duration::from_secs(10)); // held past CLI return
         Err(sweep::targets::ConfigError::Cancelled)
     }));
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
     let canceller = std::thread::spawn(move || {
-        entered_rx.recv().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         c2.cancel();
     });
     let t = std::time::Instant::now();
-    assert_eq!(e.run_with(cancel, &["--json"]), 130);
+    assert_eq!(e.run_with(cancel, &["--json", "--probe"]), 130);
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     assert!(e.out.is_empty(), "no report without a scan: {}", e.out);
     assert!(
@@ -1038,6 +1037,10 @@ fn binary_hup_stops_a_running_probe() {
         .env_clear()
         .env("HOME", &root)
         .env("PATH", &root)
+        .env("GOENV", "off")
+        .env("HOMEBREW_CACHE", root.join("cache"))
+        .env("TERM", "xterm-256color")
+        .current_dir(&root)
         .args(["targets", "--probe", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1093,14 +1096,15 @@ fn binary_runs_no_tools_without_probe() {
     }
     let home = d.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let path = format!("{}:/usr/bin:/bin", bin_dir.display());
     let run = |args: &[&str]| {
         bin()
             .args(args)
             .env_clear()
-            .env("PATH", &path)
+            .env("PATH", &bin_dir)
             .env("HOME", &home)
-            .env_remove("GOPATH")
+            .env("GOENV", "off")
+            .env("TERM", "xterm-256color")
+            .current_dir(&home)
             .env("HOMEBREW_CACHE", home.join("brew"))
             .output()
             .unwrap()
@@ -1129,7 +1133,10 @@ fn binary_runs_no_tools_without_probe() {
             .arg(&home)
             .env_clear()
             .env("HOME", &home)
-            .env("PATH", &path)
+            .env("PATH", &bin_dir)
+            .env("GOENV", "off")
+            .env("TERM", "xterm-256color")
+            .current_dir(&home)
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(0));
@@ -1144,6 +1151,12 @@ fn binary_runs_no_tools_without_probe() {
     assert_eq!(plan.status.code(), Some(0));
     assert!(!log.exists(), "planning executed an external tool");
 
+    assert!(
+        run(&["targets", "--json", "--probe", "--no-probe"])
+            .status
+            .success()
+    );
+    assert!(!log.exists(), "--no-probe must override --probe");
     let out = run(&["targets", "--json", "--probe"]);
     assert_eq!(out.status.code(), Some(0));
     let calls = std::fs::read_to_string(&log).unwrap_or_default();

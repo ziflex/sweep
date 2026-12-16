@@ -696,6 +696,12 @@ size filter. None of them is "reclaimable" space (see
   late events are ignored. It never joins a thread that may be blocked in a
   kernel call: a cancelled read finishes on the engine's pool and its result
   is discarded. The input thread polls with a 200 ms timeout and is joined.
+  During target discovery, Ctrl+C cancels the current generation's
+  [tool probes](targets.md#tool-queries--opt-in---probe) even while the
+  explorer stays open. Press `r` to retry with fresh discovery. Quitting
+  also cancels the generation. Ordinary process shutdown gives active
+  supervisors a shared second to finish after terminal restoration.
+  Forced exit bypasses that wait and can leave a tool running.
 * **Degraded states.** A disconnected driver or query channel is reported
   once (`Msg::Lost`) and the receiver is replaced, so the loop never spins:
   without a result the phase becomes *Failed* ("the scanner stopped

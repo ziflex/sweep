@@ -415,6 +415,7 @@ targets::file::tests::sockets_devices_and_directories_are_rejected
 targets::file::tests::symlink_to_regular_file_is_followed
 
 native processes Requires native child processes, process groups, signals or descriptor accounting.
+targets::probe::tests::cancellation_either_side_of_spawn
 targets::probe::tests::cancellation_is_prompt
 targets::probe::tests::descendant_escaping_the_group_cannot_pin_the_probe
 targets::probe::tests::descendant_holding_stdout_does_not_pin_the_probe
