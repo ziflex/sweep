@@ -487,5 +487,30 @@ class Repository(unittest.TestCase):
             self.assertEqual(archive.check_sums(sums, path), digest)
 
 
+class Graph(unittest.TestCase):
+    def test_colour_is_rejected_and_never_requested(self):
+        coloured = "sweep v9.8.7 (/checkout)\nitoa v1.0.0 \x1b[33m(*)\x1b[39m\n"
+        with self.assertRaises(Failure) as caught:
+            archive.parse_tree(coloured)
+        self.assertEqual(str(caught.exception), "dependency graph")
+
+        import release_candidate
+        seen = []
+
+        def fake_run(category, *args, cwd=None, env=None, data=None):
+            seen.append(env.get("CARGO_TERM_COLOR"))
+            if "metadata" in args:
+                return b'{"packages": []}'
+            return b"sweep v9.8.7 (/checkout)\nitoa v1.0.0\nitoa v1.0.0 (*)\n"
+
+        with patch.object(release_candidate, "run", fake_run):
+            graph, linked, details, dirs = release_candidate.dependency_graph(
+                ["cargo"], ROOT, {"CARGO_TERM_COLOR": "always"})
+        self.assertEqual(seen, ["never"] * 3)
+        self.assertEqual(graph, {("itoa", "1.0.0")})
+        self.assertEqual(linked, graph)
+        self.assertEqual((details, dirs), ({}, {}))
+
+
 if __name__ == "__main__":
     unittest.main()

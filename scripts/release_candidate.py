@@ -194,6 +194,9 @@ def candidate(lab, output):
 
 def dependency_graph(cargo, cwd, env):
     """Locked target graph and package details. Paths stay internal."""
+    # Callers such as CI may force colour, which decorates the tree output.
+    env = dict(env, CARGO_TERM_COLOR="never")
+
     def tree(edges):
         return archive.parse_tree(run(
             "dependency graph", *cargo, "tree", "--locked", "-e", edges, "--target",
