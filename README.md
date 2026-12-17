@@ -27,6 +27,53 @@ sweep version
 the pin. Cargo normally installs into `~/.cargo/bin`. See the
 [CLI guide](docs/cli.md#installation) for PATH, local builds and uninstall.
 
+## Download for Apple silicon
+
+When a [GitHub Release](https://github.com/ziflex/sweep/releases) lists
+`sweep-VERSION-aarch64-apple-darwin.zip` and `SHA256SUMS`, you can install
+Sweep without Rust. Download both files from the same release into one
+folder. The **Source code** archives that GitHub adds to every release
+hold only the source. They need the source install above, and
+`SHA256SUMS` does not cover them.
+
+Check the ZIP before you extract or open it. In that folder, run:
+
+```sh
+shasum -a 256 -c SHA256SUMS
+```
+
+Continue only if it prints the ZIP name followed by `: OK`. On any other
+result, stop. Delete both files and do not extract anything. The checksum
+detects damaged or changed bytes. It comes from the same page as the ZIP,
+so it cannot show who published them.
+
+Then extract the ZIP with `ditto -x -k` as the release notes show, and
+follow `INSTALL.txt` in the extracted folder. It installs a copy in
+`~/.local/bin`, puts it on your PATH and covers upgrade, rollback and
+uninstall (`rm "$HOME/.local/bin/sweep"`).
+
+The download is not signed with an Apple Developer ID and not notarized.
+macOS Gatekeeper may refuse to open it. Do not remove the quarantine
+attribute or change security settings to get around it. Instead, remove
+the blocked copy and use the source install at the same revision. The
+release notes and `INSTALL.txt` name the full commit:
+
+```sh
+git clone https://github.com/ziflex/sweep.git sweep-source
+cd sweep-source
+git checkout --detach COMMIT
+rustup toolchain install
+cargo install --locked --path .
+```
+
+To see which copy runs first, list every `sweep` on your PATH and check
+the commit that `sweep version` reports:
+
+```sh
+which -a sweep
+sweep version
+```
+
 ## First exploration
 
 Choose a small project directory and run these commands there. The first
@@ -142,9 +189,12 @@ cancellation and shutdown behavior.
 
 ## Status and contributing
 
-Sweep is at **0.1.0**. Use the source install above. macOS on Apple
-silicon is the current product target. Linux runs portable verification only.
-Windows is unsupported. Broader platform support is future work.
+Sweep is at **0.1.0**. Use the source install above or, when a release
+provides one, the [Apple silicon download](#download-for-apple-silicon).
+Each release's notes name the macOS versions its download was tested on.
+macOS on Apple silicon is the current product target. Linux runs portable
+verification only. Windows is unsupported. Broader platform support is
+future work.
 
 - **Using Sweep** · [CLI](docs/cli.md) · [Explorer](docs/tui.md) · [Classification](docs/classification.md) · [JSON reports](docs/json-output.md)
 - **Contributing** · [Project guidelines](AGENTS.md) · [Architecture](docs/architecture.md) · [Policy](docs/policy.md) · [Performance](docs/performance.md) · [Candidate verification](docs/release-build.md)

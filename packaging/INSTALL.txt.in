@@ -1,6 +1,8 @@
 Sweep @VERSION@ for macOS on Apple silicon
 ===========================================
 
+Built from commit @REVISION@.
+
 Sweep measures storage on your Mac and lets you explore it in a terminal.
 Scanning, reports, marks and Cargo Review only read. In the interactive
 explorer Sweep can also permanently delete entries you mark, but only after
@@ -17,19 +19,25 @@ This folder contains:
 You need an Apple silicon Mac and Terminal. You do not need Rust,
 developer tools, an administrator account or sudo.
 
+This build is not signed with an Apple Developer ID and not notarized by
+Apple. It carries only the ad hoc signature the linker adds. macOS
+Gatekeeper may refuse to open it. See "If macOS blocks Sweep".
+
 
 1. Check the download
 ---------------------
 
-Open Terminal in the folder that holds the ZIP and the SHA256SUMS file from
-the same release, then run:
+Check the ZIP before you extract or open it. Open Terminal in the folder
+that holds the ZIP and the SHA256SUMS file from the same release, then run:
 
     shasum -a 256 -c SHA256SUMS
 
-It must print "sweep-@VERSION@-aarch64-apple-darwin.zip: OK". Any other
-result means the file is damaged or different. Delete it and download it
-again. A matching checksum shows that the ZIP is intact, not who
-published it.
+Continue only if it prints "sweep-@VERSION@-aarch64-apple-darwin.zip: OK".
+On any other result, stop. Do not extract or run anything from the ZIP.
+Delete both files and download them again from the release page.
+
+The checksum detects damaged or changed bytes. It comes from the same
+page as the ZIP, so it cannot show who published them.
 
 
 2. Extract
@@ -53,8 +61,9 @@ or link that is already there. To replace an older Sweep, see Upgrade.
       cp sweep-@VERSION@-aarch64-apple-darwin/sweep "$HOME/.local/bin/sweep"
     fi
 
-Do not remove the quarantine attribute or change macOS security settings
-to run Sweep. If macOS refuses to open it, stop and report the message.
+If macOS refuses to open sweep, do not remove the quarantine attribute or
+change security settings to get around it. Follow "If macOS blocks Sweep"
+below instead.
 
 
 4. Put it on your PATH
@@ -103,6 +112,27 @@ list every copy on your PATH, in the order the shell tries them:
 
 Remove a Cargo copy with "cargo uninstall sweep". Remove this manual copy
 as shown under Uninstall.
+
+
+If macOS blocks Sweep
+---------------------
+
+Gatekeeper can block a program that Apple has not notarized. Leave your
+security settings as they are. Remove the blocked copy as shown under
+Uninstall, then build the same source revision instead. This needs Apple's
+command line developer tools, Git and rustup (https://rustup.rs/):
+
+    git clone https://github.com/ziflex/sweep.git sweep-source
+    cd sweep-source
+    git checkout --detach @REVISION@
+    rustup toolchain install
+    cargo install --locked --path .
+
+Cargo installs into ~/.cargo/bin. Check which copy runs first and that
+"sweep version" reports the start of the commit above:
+
+    which -a sweep
+    sweep version
 
 
 Upgrade

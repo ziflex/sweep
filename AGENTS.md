@@ -206,6 +206,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Build | `cargo build --locked --release` |
 | Isolated arm64 candidate | `python3 -B scripts/release_candidate.py` ([scope and checks](docs/release-build.md)) |
 | Local package rehearsal | `python3 -B scripts/release_candidate.py --package DIR` (fresh DIR outside the checkout; [rehearsal](docs/release-build.md#local-package-rehearsal)) |
+| Unsigned release assets | `python3 -B scripts/release_candidate.py --package DIR --unsigned-release` (private until approved; [handoff](docs/release-build.md#unsigned-github-release)) |
 | Third-party notices | `python3 -B scripts/release_candidate.py --check-notices` |
 | Format | `cargo fmt` (verify: `cargo fmt --check`) |
 | Lint | `cargo clippy --locked --all-targets --all-features -- -D warnings` |

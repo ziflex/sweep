@@ -76,7 +76,8 @@ This check makes no signing, notarization or minimum OS support claim.
 ## Local package rehearsal
 
 Rehearse the whole download path on the same kind of host. The output is a
-private rehearsal, not a release.
+private rehearsal, not a release. To prepare release assets, add the
+explicit [unsigned release](#unsigned-github-release) option to a new run.
 
 ```sh
 python3 -B scripts/release_candidate.py --package DIR
@@ -110,8 +111,9 @@ second build path. Then it:
    unavailable confinement check blocks native qualification. The run
    finishes the independent checks, then fails.
 8. Creates `DIR` with mode 0700 and copies the ZIP, `SHA256SUMS` and
-   `symbols/sweep.dSYM` into it. Verifies them again and writes
-   `REHEARSAL-NOT-FOR-DISTRIBUTION.txt` last. A failure leaves no output.
+   `symbols/sweep.dSYM` into it without replacing anything. Verifies the
+   copies again, including the archive gate, and writes
+   `REHEARSAL-NOT-FOR-DISTRIBUTION.txt` last. A failure removes `DIR`.
 
 The built, staged, archived, extracted, installed and PTY-tested
 executables have one SHA-256. The ZIP digest is separate. Never attach the
@@ -130,7 +132,8 @@ The label file and the final output record:
 - the linked libraries
 - the code signature type and flags, the Team ID and the result of
   `codesign --verify --strict`
-- the `spctl --assess` status, informational only
+- the `spctl --assess` status, informational only (the expected
+  rejection of an ad hoc signature does not block an unsigned release)
 
 They contain no local paths. The deployment target is the value the linker
 recorded, currently Rust's default of 11.0. It is not a tested minimum. The
@@ -333,12 +336,132 @@ on the build host. It does not show who published a download.
 - Other macOS versions, other Macs, a quarantined download and offline
   first launch remain untested.
 
-The README keeps the locked source install until a download is qualified.
+The README offers the locked source install and, when a release provides
+one, the [unsigned download](#unsigned-github-release). Its fallback is the
+source install at the matching revision.
 A manual install lives in `~/.local/bin`, and a Cargo install in
 `~/.cargo/bin`. `which -a sweep` shows which one runs first. Each is
 removed in its own way. First use is read-only. Permanent deletion is
 optional, needs an explicit confirmation in the explorer, and has no Trash,
 backup or undo.
+
+## Unsigned GitHub release
+
+For V1 the maintainer accepts the linker's ad hoc signature. Here
+**unsigned** means no Developer ID signature and no Apple notarization.
+The rehearsal command prepares the two release assets only when asked
+explicitly:
+
+```sh
+python3 -B scripts/release_candidate.py --package DIR --unsigned-release
+```
+
+This is the [rehearsal](#local-package-rehearsal) with three more gates.
+Plain `--package` stays a private, labeled rehearsal. Never rename,
+relabel or move rehearsal output into a release. Run again instead.
+
+- **Signature.** `codesign --verify --strict` must pass, as in every
+  package run. Codesign must also report `Signature=adhoc` and
+  `TeamIdentifier=not set`, so the unsigned label stays accurate. The
+  `spctl --assess` result is recorded. Its expected rejection does not
+  block this route.
+- **Notices.** The run fails unless the inventory has no open obligation
+  and the rendered `Open obligations` section holds only `None.`.
+  `--check-notices` can succeed with open entries. A release cannot.
+- **Assets.** After every check passes, the run creates `DIR` with mode
+  0700 and a fresh `DIR/assets/` holding exactly
+  `sweep-VERSION-aarch64-apple-darwin.zip` and `SHA256SUMS`, never
+  replacing an entry. Before the report is written, the copies must match
+  the approved archive digest, pass the archive gate against the approved
+  payload manifest, pass `shasum -a 256 -c`, and be the only two entries.
+  `DIR/symbols/` and `DIR/UNSIGNED-RELEASE-CANDIDATE.txt` stay private.
+  The report is written last. Any failure removes `DIR`.
+
+VERSION comes from the exported commit's `Cargo.toml`. It must match the
+workspace entry in `Cargo.lock` and the output of `sweep version`. A
+failed or unavailable confinement check still blocks the run after the
+independent checks and leaves no output. Report that as HOLD and never
+relax the sandbox. The command signs, notarizes, tags, uploads and
+publishes nothing.
+
+### Release handoff
+
+Do this only for an approved release commit:
+
+1. In a clean checkout, run `git fetch origin` and
+   `git checkout --detach SHA` for the approved commit. Confirm that
+   `git status --porcelain` prints nothing.
+2. Run the command above with a new `DIR` outside the checkout.
+3. Confirm that the printed `source` line shows the approved SHA. Confirm
+   that the asset name carries the intended version, the `version` in
+   `Cargo.toml` and the tag to be created.
+4. In `DIR/assets`, confirm that `ls -A` lists exactly the ZIP and
+   `SHA256SUMS` and that `shasum -a 256 -c SHA256SUMS` prints `OK`. Compare
+   the ZIP's SHA-256 with `Archive SHA-256` in the report.
+5. Extract a copy with `ditto -x -k` into a new empty directory. Run
+   `python3 -B scripts/release_candidate.py --check` on the extracted
+   `sweep` and compare its SHA-256 with the report's executable digest.
+   Its `sweep version` must show the approved commit prefix.
+6. Fill in the release notes template below from the report.
+7. Only with publication authorized, attach exactly the two files in
+   `DIR/assets` to the release. Never attach symbols, the report or
+   rehearsal output. GitHub adds its own source archives.
+
+If the approved commit changes, start again from step 1. A repeatable
+procedure does not imply identical digests across builds.
+
+### Release notes template
+
+Paste this into the release body. Replace `@VERSION@`, `@REVISION@` (the
+full commit SHA), `@ZIP_SHA256@` and `@MACOS_TESTED@` (the report's
+`Oldest macOS tested` version) with values from the report. Do not claim
+other macOS versions.
+
+<!-- release-notes:begin -->
+````markdown
+Sweep @VERSION@ for macOS on Apple silicon, built from commit @REVISION@.
+
+## Assets
+
+- `sweep-@VERSION@-aarch64-apple-darwin.zip` holds the `sweep` executable for Apple silicon (arm64) with `INSTALL.txt`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
+- `SHA256SUMS` holds its checksum: `@ZIP_SHA256@  sweep-@VERSION@-aarch64-apple-darwin.zip`
+- **Source code (zip)** and **Source code (tar.gz)** are added by GitHub. They hold only the source and need the [source install](https://github.com/ziflex/sweep/blob/@REVISION@/README.md#install-from-source). `SHA256SUMS` does not cover them.
+
+## Check the download before you extract it
+
+Download both assets into one folder. In Terminal, in that folder, run:
+
+```sh
+shasum -a 256 -c SHA256SUMS
+```
+
+Continue only if it prints `sweep-@VERSION@-aarch64-apple-darwin.zip: OK`. On any other result, stop. Delete both files and do not extract anything. The checksum detects damaged or changed bytes. It comes from the same page as the ZIP, so it cannot show who published them.
+
+Then extract the ZIP and follow `INSTALL.txt` in the new folder:
+
+```sh
+ditto -x -k sweep-@VERSION@-aarch64-apple-darwin.zip .
+```
+
+## Unsigned
+
+This build is not signed with an Apple Developer ID and not notarized. macOS Gatekeeper may refuse to open it. Do not remove the quarantine attribute or change security settings to get around it. Instead, remove the blocked copy as `INSTALL.txt` shows and install from source at this revision:
+
+```sh
+git clone https://github.com/ziflex/sweep.git sweep-source
+cd sweep-source
+git checkout --detach @REVISION@
+rustup toolchain install
+cargo install --locked --path .
+```
+
+`which -a sweep` lists every copy on your PATH in the order the shell tries them. `sweep version` shows the commit of the first one.
+
+## Tested
+
+Tested on macOS @MACOS_TESTED@ on Apple silicon, the build host only. Other macOS versions are untested.
+````
+<!-- release-notes:end -->
 
 ## Qualifying a trusted download
 

@@ -21,6 +21,10 @@ from release_archive import MARKER, Failure, aliases, require  # noqa: F401 (re-
 ROOT = Path(__file__).resolve().parents[1]
 SMOKE = "tui::sweep::tests::pty::release::smoke"
 REPORT = "REHEARSAL-NOT-FOR-DISTRIBUTION.txt"
+RELEASE_REPORT = "UNSIGNED-RELEASE-CANDIDATE.txt"
+ASSETS = "assets"
+# V1 ships the linker's ad hoc signature: no Developer ID and no Team ID.
+AD_HOC = ("adhoc", "not set")
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 # The rehearsal shell may write only below its own directory.
 GUARD = """(version 1)
@@ -289,7 +293,10 @@ def field_lines(text):
 
 
 def platform_evidence(b, lock, tool_env):
-    """Sanitized facts about the build host and executable. No paths."""
+    """Sanitized facts about the build host and executable. No paths.
+
+    Also returns the signature kind and Team ID as codesign reports them.
+    """
     raw = b.binary.read_bytes()
     macho = archive.inspect_macho(raw)
     rustc = dict(line.split(": ", 1) for line in run(
@@ -311,7 +318,8 @@ def platform_evidence(b, lock, tool_env):
     require(checked.returncode == 0, "signature verification")
     assessed = capture("/usr/sbin/spctl", "--assess", "--type", "execute", str(b.binary),
                        cwd=b.lab, env=tool_env)
-    return {
+    signing = (fields.get("Signature", "?"), fields.get("TeamIdentifier", "?"))
+    return signing, {
         "Source": f"{b.sha} ({b.date})",
         "Version": b.version,
         "Cargo.lock SHA-256": hashlib.sha256(lock).hexdigest(),
@@ -480,16 +488,22 @@ def check_profile(r, home, steps):
     return expected
 
 
-def package(lab, dest):
+def package(lab, dest, release=False):
+    """Rehearse the download path. With release, also prepare unsigned assets."""
     b = prepare(lab)
-    print("version, help and JSON passed · packaging", flush=True)
+    print("version, help and JSON passed · packaging"
+          + (" · unsigned release" if release else " · private rehearsal"), flush=True)
     tool_env = {"PATH": SYSTEM_PATH, "HOME": str(b.home), "TMPDIR": str(b.tmp)}
     lock = (b.src / "Cargo.lock").read_bytes()
     inventory = archive.load_inventory((b.src / "packaging/third-party.toml").read_text())
     archive.check_lockfile(inventory, lock.decode(), b.version)
-    evidence = platform_evidence(b, lock, tool_env)
+    signing, evidence = platform_evidence(b, lock, tool_env)
     print(f"evidence · {evidence['Build host']} · SDK {evidence['SDK']} · "
           f"{evidence['Mach-O']}", flush=True)
+    if release:
+        # "Unsigned" must stay accurate: strict verification passed above,
+        # and the only signature is the linker's ad hoc one.
+        require(signing == AD_HOC, "ad hoc signature")
 
     graph, linked, details, dirs = dependency_graph(b.cargo, b.src, b.env)
     # Independent observation: every registry crate the build compiled, from
@@ -513,6 +527,10 @@ def package(lab, dest):
           f"{len(compiled)} compiled crates in dep-info covered · "
           f"{len(blockers)} open obligations" + (f" ({', '.join(names)})" if names else ""),
           flush=True)
+    if release:
+        # --check-notices can succeed with open entries. A release cannot.
+        require(not blockers, f"open notice obligations ({len(blockers)})")
+        archive.require_no_open_obligations(notice_text)
 
     evidence["Notice coverage"] = (
         f"{len(graph)} crates ({len(linked)} linked, {len(graph) - len(linked)} build-time), "
@@ -525,7 +543,8 @@ def package(lab, dest):
     stage = lab / "stage"
     top = stage / archive.package_name(b.version)
     top.mkdir(parents=True)
-    guide = archive.render_guide((b.src / "packaging/INSTALL.txt.in").read_text(), b.version)
+    guide = archive.render_guide((b.src / "packaging/INSTALL.txt.in").read_text(), b.version,
+                                 b.sha)
     steps = archive.guide_steps(guide, b.version)
     shutil.copyfile(b.binary, top / "sweep")
     shutil.copyfile(b.src / "LICENSE", top / "LICENSE")
@@ -715,18 +734,35 @@ def package(lab, dest):
           "unrelated and competing files intact", flush=True)
     require(not blocked, "blocked: " + ", ".join(blocked))
 
-    report = rehearsal_report(b, evidence, zipped.name, size, zip_digest, blockers,
-                              inventory)
-    publish(dest, zipped, sums, b.symbols, report, zip_digest, tool_env)
+    report = package_report(b, evidence, zipped.name, size, zip_digest, blockers, release)
+    publish(dest, zipped, sums, b.symbols, report, zip_digest, tool_env,
+            lambda path: archive.inspect_zip(path, b.version, b.roots, approved), release)
     print(report, end="")
-    print("published private rehearsal output")
+    if release:
+        print(f"published private unsigned release candidate · {ASSETS}/ holds exactly "
+              f"{zipped.name} and SHA256SUMS · keep everything private until approved")
+    else:
+        print("published private rehearsal output")
 
 
-def rehearsal_report(b, evidence, name, size, zip_digest, blockers, inventory):
-    lines = [
-        "LOCAL REHEARSAL - NOT FOR DISTRIBUTION",
-        "Unsigned (linker ad hoc signature only) and not notarized. Keep this",
-        "directory private. symbols/ holds private debugging symbols.",
+def package_report(b, evidence, name, size, zip_digest, blockers, release=False):
+    if release:
+        lines = [
+            "UNSIGNED RELEASE CANDIDATE - PRIVATE PENDING MAINTAINER REVIEW",
+            "Not signed with a Developer ID and not notarized: the linker's ad hoc",
+            "signature only. Only the two files in assets/ may be attached to a",
+            "GitHub Release, and only after authorization. Keep this report and",
+            "symbols/ private.",
+        ]
+    else:
+        lines = [
+            "LOCAL REHEARSAL - NOT FOR DISTRIBUTION",
+            "Unsigned (linker ad hoc signature only) and not notarized. Keep this",
+            "directory private. symbols/ holds private debugging symbols. These are",
+            "not release assets: run again with --unsigned-release into a new",
+            "directory instead of renaming or moving this output.",
+        ]
+    lines += [
         "",
         f"Archive: {name}",
         f"Archive size: {size} bytes",
@@ -747,29 +783,61 @@ def rehearsal_report(b, evidence, name, size, zip_digest, blockers, inventory):
         "  and plan reports, confined PTY smoke on installed bytes, collision",
         "  refusals, occupied backup preservation, upgrade, rollback and uninstall.",
     ]
+    if release:
+        lines += [
+            "Release gates: ad hoc signature without Team ID, zero open notice",
+            "  obligations, and assets/ holding exactly the ZIP and SHA256SUMS,",
+            "  verified again against the approved archive and payload digests.",
+        ]
     return "\n".join(lines) + "\n"
 
 
-def publish(dest, zipped, sums, symbols, report, zip_digest, tool_env):
-    """Write verified files only. Leave nothing that looks verified on failure."""
+def write_new(path, data):
+    """Create a file that must not exist yet. Never follows or replaces an entry."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
+def check_published(directory, name, zip_digest, sums_bytes, tool_env, gate):
+    """The copies are the bytes that passed every package check."""
+    archive.check_sums(directory / "SHA256SUMS", directory / name)
+    require(digest_of(directory / name) == zip_digest, "published archive digest")
+    require((directory / "SHA256SUMS").read_bytes() == sums_bytes, "published checksum")
+    gate(directory / name)
+    require(run("checksum tool", "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS",
+                cwd=directory, env=tool_env) == f"{name}: OK\n".encode(),
+            "published checksum")
+
+
+def publish(dest, zipped, sums, symbols, report, zip_digest, tool_env, gate, release=False):
+    """Write verified files only. Leave nothing that looks verified on failure.
+
+    A rehearsal keeps the ZIP and SHA256SUMS beside its label. An unsigned
+    release puts exactly those two files in a fresh assets/ directory, apart
+    from the private symbols and report. The report is written last.
+    """
+    # Outside the cleanup below: an existing destination is never touched.
     dest.mkdir(mode=0o700)
+    target = dest / ASSETS if release else dest
+    label = dest / (RELEASE_REPORT if release else REPORT)
+    names = (zipped.name, "SHA256SUMS")
     try:
-        shutil.copyfile(zipped, dest / zipped.name)
-        shutil.copyfile(sums, dest / "SHA256SUMS")
+        sums_bytes = sums.read_bytes()
+        if release:
+            target.mkdir(mode=0o755)
+        write_new(target / zipped.name, zipped.read_bytes())
+        write_new(target / "SHA256SUMS", sums_bytes)
         shutil.copytree(symbols, dest / "symbols/sweep.dSYM")
-        archive.check_sums(dest / "SHA256SUMS", dest / zipped.name)
-        require(digest_of(dest / zipped.name) == zip_digest, "published archive digest")
-        require(run("checksum tool", "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS",
-                    cwd=dest, env=tool_env) == f"{zipped.name}: OK\n".encode(),
-                "published checksum")
-        (dest / REPORT).write_text(report, encoding="utf-8")
+        check_published(target, zipped.name, zip_digest, sums_bytes, tool_env, gate)
+        if release:
+            require(sorted(os.listdir(target)) == sorted(names) and all(
+                stat.S_ISREG(os.lstat(target / n).st_mode) for n in names), "release assets")
+        write_new(label, report.encode("utf-8"))
     except BaseException:
-        for name in (REPORT, zipped.name, "SHA256SUMS"):
-            if os.path.lexists(dest / name):
-                os.unlink(dest / name)
-        if os.path.lexists(dest / "symbols"):
-            shutil.rmtree(dest / "symbols")
-        dest.rmdir()
+        # This run created dest exclusively with mode 0700, so everything
+        # inside is its own. No partial assets or label may remain.
+        shutil.rmtree(dest)
         raise
 
 
@@ -793,11 +861,18 @@ def main():
                            "directory outside the checkout")
     mode.add_argument("--check-notices", action="store_true",
                       help="check packaging/third-party.toml against the locked graph")
+    parser.add_argument("--unsigned-release", action="store_true",
+                        help="with --package: also require an ad hoc signature and zero "
+                             "open notice obligations, then put exactly the ZIP and "
+                             "SHA256SUMS in a fresh DIR/assets/ for a future GitHub "
+                             "Release; everything stays private until approved")
     parser.add_argument("--prefix", action="append", type=Path, default=[],
                         help="additional build root to reject with --check, such as a "
                              "checkout outside your home directory (repeatable)")
     args = parser.parse_args()
     try:
+        require(not args.unsigned_release or args.package is not None,
+                "unsigned release requires --package")
         if args.check is not None:
             roots = local_roots()
             roots.update({f"extra-{i}": p for i, p in enumerate(args.prefix)})
@@ -814,7 +889,7 @@ def main():
                 if dest is None:
                     candidate(Path(lab), args.output)
                 else:
-                    package(Path(lab), dest)
+                    package(Path(lab), dest, release=args.unsigned_release)
     except Failure as error:
         print(f"FAIL · {error}", file=sys.stderr)
         return 1

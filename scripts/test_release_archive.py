@@ -8,6 +8,7 @@ Mach-O fixtures are headers and load commands without code.
 import io
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
@@ -23,6 +24,10 @@ from release_archive import Failure
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "9.8.7"
+REVISION = "0123456789abcdef" * 2 + "01234567"
+# Advice that would weaken Gatekeeper or remove quarantine. Never in user docs.
+WEAKENING = ("xattr", "com.apple.quarantine", "master-disable", "global-disable",
+             "--add --label", "Open Anyway")
 PKG = archive.package_name(VERSION)
 LIBRARIES = ["/usr/lib/libSystem.B.dylib", "/usr/lib/libiconv.2.dylib"]
 
@@ -491,6 +496,31 @@ class Notices(unittest.TestCase):
         self.assertIn("beta 2.0.0 (build-time)", text)
         self.assertTrue(text.endswith("Rust std\n"))
 
+    def test_release_requires_an_empty_obligations_section(self):
+        def render(inventory):
+            return archive.render_notices(
+                VERSION, inventory, self.details, "Rust std\n",
+                {"MIT": "MIT License\n"}, "ab" * 32)
+
+        with self.assertRaisesRegex(Failure, "^open notice obligations$"):
+            archive.require_no_open_obligations(render(self.inventory))
+        clean = archive.load_inventory("\n".join(
+            line for line in INVENTORY.split("[obligations.family]")[0].splitlines()
+            if 'name = "gamma"' not in line))
+        text = render(clean)
+        archive.require_no_open_obligations(text)
+        for case, changed in (
+            ("missing section", text.replace("Open obligations\n", "Obligations\n", 1)),
+            ("missing crates", text.replace("\nRust crates\n", "\nCrates\n", 1)),
+            ("extra line", text.replace("None.\n", "None.\nPending review.\n", 1)),
+            ("repeated section", text.replace(
+                "\nRust crates\n", "\nOpen obligations\n----------------\n\nNone.\n"
+                "\nRust crates\n", 1)),
+        ):
+            with self.subTest(case=case), self.assertRaisesRegex(
+                    Failure, "^open notice obligations$"):
+                archive.require_no_open_obligations(changed)
+
     def test_dependency_changes_require_review(self):
         self.assertEqual(self.coverage(graph=self.graph | {("delta", "3.0.0")}),
                          "notice coverage (missing delta 3.0.0)")
@@ -574,7 +604,7 @@ class Repository(unittest.TestCase):
 
     def test_packaged_guide_shows_every_tested_step(self):
         template = (ROOT / "packaging/INSTALL.txt.in").read_text()
-        guide = archive.render_guide(template, VERSION)
+        guide = archive.render_guide(template, VERSION, REVISION)
         steps = archive.guide_steps(guide, VERSION)
         self.assertEqual(set(steps), set(archive.STEPS))
         self.assertEqual(steps["uninstall"], 'rm "$HOME/.local/bin/sweep"')
@@ -586,13 +616,72 @@ class Repository(unittest.TestCase):
         self.assertIn(f"{PKG}.zip: OK", guide)
         flat = " ".join(guide.split())
         for phrase in ("bypasses the Trash", "no backup, rollback or undo", "quarantine",
-                       "cargo uninstall sweep", "which -a sweep", "sudo", "only read"):
+                       "cargo uninstall sweep", "which -a sweep", "sudo", "only read",
+                       "Developer ID", "notarized", "Gatekeeper", "before you extract",
+                       f"Built from commit {REVISION}", f"git checkout --detach {REVISION}",
+                       "cargo install --locked --path .", "cannot show who published"):
             self.assertIn(phrase, flat, phrase)
+        for phrase in WEAKENING:
+            self.assertNotIn(phrase, guide, phrase)
         broken = template.replace("already exists; see Upgrade", "exists", 1)
         with self.assertRaisesRegex(Failure, r"^guide step \(install\)$"):
-            archive.guide_steps(archive.render_guide(broken, VERSION), VERSION)
+            archive.guide_steps(archive.render_guide(broken, VERSION, REVISION), VERSION)
         with self.assertRaisesRegex(Failure, "^guide template$"):
-            archive.render_guide(template + "@OTHER@\n", VERSION)
+            archive.render_guide(template + "@OTHER@\n", VERSION, REVISION)
+        for revision in ("main", REVISION[:12], REVISION.upper(), REVISION + "\n"):
+            with self.subTest(revision=revision), self.assertRaisesRegex(
+                    Failure, "^guide revision$"):
+                archive.render_guide(template, VERSION, revision)
+
+    def notes_template(self):
+        text = (ROOT / "docs/release-build.md").read_text()
+        body = text.split("<!-- release-notes:begin -->\n", 1)[1]
+        body = body.split("<!-- release-notes:end -->", 1)[0].strip("\n").splitlines()
+        self.assertEqual((body[0], body[-1]), ("````markdown", "````"))
+        return "\n".join(body[1:-1]) + "\n"
+
+    def test_user_docs_show_the_rehearsed_commands(self):
+        steps = archive.STEPS
+        readme = (ROOT / "README.md").read_text()
+        cli = (ROOT / "docs/cli.md").read_text()
+        notes = self.notes_template()
+        for name, doc in (("README", readme), ("cli", cli), ("notes", notes)):
+            for step in ("verify", "copies"):
+                with self.subTest(doc=name, step=step):
+                    self.assertIn(steps[step], doc)
+        for name, doc in (("README", readme), ("cli", cli)):
+            with self.subTest(doc=name):
+                self.assertIn(steps["uninstall"], doc)
+        self.assertIn(steps["extract"], notes)
+        for name, doc in (("README", readme), ("notes", notes)):
+            flat = " ".join(doc.split())
+            for phrase in ("Source code", "Gatekeeper", "Developer ID", "before",
+                           "cargo install --locked --path .", "git checkout --detach",
+                           "cannot show who published", "which -a sweep"):
+                with self.subTest(doc=name, phrase=phrase):
+                    self.assertIn(phrase, flat)
+
+    def test_release_notes_template_fills_every_placeholder(self):
+        notes = self.notes_template()
+        self.assertEqual(set(re.findall(r"@[A-Z_0-9]+@", notes)),
+                         {"@VERSION@", "@REVISION@", "@ZIP_SHA256@", "@MACOS_TESTED@"})
+        filled = (notes.replace("@VERSION@", VERSION).replace("@REVISION@", REVISION)
+                  .replace("@ZIP_SHA256@", "ab" * 32).replace("@MACOS_TESTED@", "26.0"))
+        self.assertIn(archive.STEPS["extract"].replace("@VERSION@", VERSION), filled)
+        self.assertIn(f"{PKG}.zip: OK", filled)
+        self.assertIn(f"{'ab' * 32}  {PKG}.zip", filled)
+
+    def test_user_docs_never_advise_weakening_security(self):
+        docs = {
+            "README": (ROOT / "README.md").read_text(),
+            "cli": (ROOT / "docs/cli.md").read_text(),
+            "INSTALL": (ROOT / "packaging/INSTALL.txt.in").read_text(),
+            "notes": self.notes_template(),
+        }
+        for name, doc in docs.items():
+            for phrase in WEAKENING:
+                with self.subTest(doc=name, phrase=phrase):
+                    self.assertNotIn(phrase, doc)
 
     def test_checksum_line_round_trip(self):
         with tempfile.TemporaryDirectory() as temp:

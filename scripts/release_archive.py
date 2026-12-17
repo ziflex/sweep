@@ -518,6 +518,21 @@ def check_lockfile(inventory, lock_text, manifest_version):
         f"not in Cargo.lock {label(k)}" for k in stale) + ")")
 
 
+OPEN_SECTION = "\nOpen obligations\n----------------\n\n"
+CRATES_SECTION = "\nRust crates\n-----------\n"
+
+
+def require_no_open_obligations(text):
+    """The rendered notices state no open obligation.
+
+    Coverage checks can pass while the inventory still names unresolved
+    entries. A release needs the section itself to hold only "None.".
+    """
+    section = text.split(CRATES_SECTION, 1)[0]
+    require(CRATES_SECTION in text and section.count(OPEN_SECTION) == 1
+            and section.endswith(OPEN_SECTION + "None.\n"), "open notice obligations")
+
+
 def license_text(data, where):
     try:
         text = data.decode("utf-8")
@@ -679,8 +694,13 @@ fi""",
 }
 
 
-def render_guide(template, version):
-    text = template.replace("@VERSION@", version)
+REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def render_guide(template, version, revision):
+    """INSTALL.txt names the source revision, so a blocked user can build it."""
+    require(REVISION.fullmatch(revision) is not None, "guide revision")
+    text = template.replace("@VERSION@", version).replace("@REVISION@", revision)
     require(re.search(r"@[A-Z_]+@", text) is None, "guide template")
     check_text(text.encode(), "INSTALL.txt")
     return text
