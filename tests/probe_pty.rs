@@ -1,5 +1,7 @@
-//! Native probe lifecycle. Run with --release --test probe_pty -- measure
-//! for repeated observations, including survivors on a broken build.
+//! Native probe lifecycle. Selection follows libtest: `-- --list` names the
+//! cases and `-- <case>` (with `--exact` or `--skip`) chooses them. Run with
+//! --release --test probe_pty -- measure for repeated observations,
+//! including survivors on a broken build.
 #![allow(clippy::disallowed_methods)] // private fixture only
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -127,6 +129,77 @@ mod native {
         Burst,
         Passive,
         Disabled,
+    }
+
+    const CASES: [Case; 9] = [
+        Case::Quit,
+        Case::Cancel,
+        Case::Retry,
+        Case::Parallel,
+        Case::Hup,
+        Case::Int,
+        Case::Burst,
+        Case::Passive,
+        Case::Disabled,
+    ];
+
+    enum Run {
+        List(Vec<Case>),
+        Measure,
+        Cases(Vec<Case>),
+    }
+
+    /// Read `cargo test` arguments like libtest, so discovery never spawns
+    /// a case. No case is ignored, and option values are never filters.
+    fn parse(args: &[String]) -> Run {
+        const VALUED: [&str; 6] = [
+            "--skip",
+            "--test-threads",
+            "--format",
+            "--color",
+            "--logfile",
+            "-Z",
+        ];
+        let (mut list, mut exact, mut ignored) = (false, false, false);
+        let (mut filters, mut skips) = (Vec::new(), Vec::new());
+        let mut args = args.iter().map(String::as_str);
+        while let Some(arg) = args.next() {
+            match arg {
+                "--list" => list = true,
+                "--exact" => exact = true,
+                "--ignored" => ignored = true,
+                "--skip" => skips.extend(args.next()),
+                flag if VALUED.contains(&flag) => {
+                    args.next();
+                }
+                flag if flag.starts_with('-') => {}
+                filter => filters.push(filter),
+            }
+        }
+        if !list && filters == ["measure"] {
+            return Run::Measure;
+        }
+        let matches = |name: &str, pattern: &str| {
+            if exact {
+                name == pattern
+            } else {
+                name.contains(pattern)
+            }
+        };
+        let cases = CASES
+            .into_iter()
+            .filter(|case| {
+                let name = format!("{case:?}");
+                !ignored
+                    && (filters.is_empty() || filters.iter().any(|f| matches(&name, f)))
+                    && !skips.iter().any(|s| matches(&name, s))
+            })
+            .collect();
+        if list {
+            Run::List(cases)
+        } else {
+            Run::Cases(cases)
+        }
     }
 
     fn exercise(case: Case, measure: bool) -> Duration {
@@ -288,12 +361,17 @@ mod native {
 
     pub fn run() {
         use Case::*;
-        let arg = std::env::args().nth(1);
+        let args: Vec<String> = std::env::args().skip(1).collect();
         if std::env::var("SWEEP_PTY_CHILD").as_deref() == Ok("probe") {
-            return tool(arg.as_deref() == Some("worker"));
+            return tool(args.first().map(String::as_str) == Some("worker"));
         }
-        match arg.as_deref() {
-            Some("measure") => {
+        match parse(&args) {
+            Run::List(cases) => {
+                for case in cases {
+                    println!("{case:?}: test");
+                }
+            }
+            Run::Measure => {
                 for case in [Quit, Cancel] {
                     let mut times = [Duration::ZERO; 10];
                     for time in &mut times {
@@ -308,14 +386,9 @@ mod native {
                 }
                 exercise(Burst, true);
             }
-            filter => {
-                for case in [
-                    Quit, Cancel, Retry, Parallel, Hup, Int, Burst, Passive, Disabled,
-                ] {
-                    if filter.is_none_or(|f| f.starts_with('-') || format!("{case:?}").contains(f))
-                    {
-                        exercise(case, false);
-                    }
+            Run::Cases(cases) => {
+                for case in cases {
+                    exercise(case, false);
                 }
             }
         }
