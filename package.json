@@ -6,13 +6,11 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "preview": "node scripts/preview.mjs",
+    "preview:source": "node scripts/preview.mjs --source",
     "test": "node --test tests/*.test.js && playwright test"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",
-    "@fontsource-variable/figtree": "5.3.1",
-    "@fontsource-variable/montserrat": "5.3.1",
-    "@fontsource-variable/noto-sans-mono": "5.3.1",
     "@playwright/test": "1.62.1"
   }
 }

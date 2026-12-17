@@ -5,11 +5,22 @@ Open site pull requests against `website`. It has an independent history.
 The product, documentation and original brand exports live on
 [`main`](https://github.com/ziflex/sweep/tree/main).
 
-## Build and preview
+## Preview the website branch
+
+GitHub Pages can serve the root of `website` at `/sweep/` directly.
+Keep both HTML documents, the first six explorer rows, the stylesheets,
+scripts, images and licensed fonts usable without a build step. A branch
+publication does not run `npm run build`.
 
 Use Node.js 24.2 or newer, or Node.js 22.18+ on the 22.x line, with npm.
-The site builds from a single-branch checkout. It needs neither Rust nor a
-product checkout.
+From a fresh checkout, run `npm run preview:source` and open
+[the local page](http://127.0.0.1:3000/sweep/). This serves the site files
+directly, without installing packages or reading `dist/`. Stop with Ctrl+C.
+
+## Build and test
+
+The optional build copies the runtime files into `dist/` for other static
+hosts. It works from a single-branch checkout without Rust or product sources.
 
 ```sh
 npm ci
@@ -38,10 +49,11 @@ including nested ones. These commands make no hosting changes.
 
 ## How it works
 
-- `scripts/build.mjs` renders the homepage and 404 from `layout.html` and the
-  page fragments. The initial rows, examples, links and installation steps
-  are ordinary HTML. The build copies local fonts, licenses and assets.
-- `sample.js` supplies the same simulated scan to the build and the explorer.
+- Edit `index.html` and `404.html` directly. The homepage uses relative URLs.
+  The 404 uses absolute paths so its assets and home link work at any depth.
+  The build rewrites those paths when you select a different base.
+- `sample.js` supplies the simulated scan to the interactive explorer.
+  A regression test compares the static HTML with the rows after Reset.
   Directory totals come from children. A marked subtree contributes once,
   even if it has other marks inside it. The unreadable directory has unknown
   size and makes its ancestors lower bounds.
@@ -54,8 +66,9 @@ including nested ones. These commands make no hosting changes.
 
 ## Verification
 
-`npm test` runs the Node tests and serves two disposable builds on loopback
-ports 4173 and 4174 for Playwright. It checks both mount points, navigation,
+`npm test` runs the Node tests and serves the branch root at `/sweep/` on
+loopback port 4173. Playwright also checks disposable builds at `/` and
+`/sweep/` on ports 4174 and 4175. It checks fonts, styles, navigation,
 missing pages, disabled JavaScript, theme loading, copy feedback, keyboard,
 pointer and touch input, layout, focus, reduced motion and axe WCAG checks.
 
@@ -114,6 +127,11 @@ done
 
 On phones, two views of the same strip keep both the apartment and cat in
 frame. The glint respects reduced motion. The sun and moon are local pixel
-drawings. Montserrat, Figtree and Noto Sans Mono come from the locked
-Fontsource packages. Each Latin variable WOFF2 ships with its own SIL Open
-Font License 1.1 in `dist/fonts/`.
+drawings.
+
+The Latin variable fonts in `fonts/` come from `@fontsource-variable/montserrat`,
+`@fontsource-variable/figtree` and `@fontsource-variable/noto-sans-mono`,
+all at version 5.3.1. Each is licensed under SIL Open Font License 1.1.
+To refresh a font, copy the package's `files/<name>-latin-wght-normal.woff2`
+and `LICENSE` to `fonts/<name>.woff2` and `fonts/<name>-LICENSE.txt`.
+Record the version here and check the branch preview again.

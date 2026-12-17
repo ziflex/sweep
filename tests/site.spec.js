@@ -1,7 +1,11 @@
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 
-const mounts = ['http://127.0.0.1:4174/', 'http://127.0.0.1:4173/sweep/'];
+const mounts = [
+  'http://127.0.0.1:4173/sweep/', // the website branch root
+  'http://127.0.0.1:4174/',
+  'http://127.0.0.1:4175/sweep/',
+];
 
 async function ready(page) {
   await page.evaluate(() => document.fonts.ready);
@@ -18,8 +22,16 @@ for (const mount of mounts) {
       if (!isMissingPage && !response.ok()) problems.push(response.url() + ' ' + response.status());
       if (!response.url().startsWith(mount)) problems.push('Unexpected request ' + response.url());
     });
-    await page.goto(mount);
+    const home = await page.goto(mount);
+    expect(await home.text()).not.toMatch(/\{\{\w+\}\}/);
     await ready(page);
+    await expect(page.locator('.masthead')).toHaveCSS('display', 'flex');
+    await expect(page.locator('.city')).toHaveCSS('background-image', /midnight\.webp/);
+    const fonts = await page.evaluate(async () => {
+      await document.fonts.ready;
+      return [...document.fonts].filter(font => font.status === 'loaded').map(font => font.family.replaceAll('"', ''));
+    });
+    expect(fonts).toEqual(expect.arrayContaining(['Figtree', 'Montserrat', 'Noto Sans Mono']));
     const broken = await page.locator('a').evaluateAll(links => links.map(a => a.getAttribute('href'))
       .filter(href => !href || (href.startsWith('#') && !document.getElementById(href.slice(1)))));
     expect(broken).toEqual([]);
@@ -38,6 +50,7 @@ for (const mount of mounts) {
     expect(await directory.text()).toContain('Looks like we swept this one away.');
     const missing = await page.goto(mount + 'missing/route');
     expect(missing.status()).toBe(404);
+    expect(await missing.text()).not.toMatch(/\{\{\w+\}\}/);
     await expect(page.locator('h1')).toHaveText('Looks like we swept this one away.');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'paper');
     await expect(page.locator('.missing-broom')).toHaveCSS('background-image', /on-light-96px/);
@@ -52,6 +65,9 @@ for (const mount of mounts) {
     await page.goto(mount);
     await expect(page.getByRole('heading', { level: 1 })).toHaveText('Where did my disk space go?');
     await expect(page.locator('.entry')).toHaveCount(6);
+    await expect(page.locator('#path')).toHaveText('~/Developer/demo');
+    await expect(page.locator('.current')).toContainText('node_modules/');
+    await expect(page.locator('.terminal')).toHaveCSS('border-top-style', 'solid');
     await expect(page.locator('button:visible')).toHaveCount(0);
     await expect(page.locator('header a')).toHaveCount(3);
     await page.locator('.cta').click();
@@ -67,6 +83,20 @@ for (const mount of mounts) {
     await page.close();
   });
 }
+
+test('the static sample matches the interactive explorer after reset', async ({ page }) => {
+  await page.goto('./');
+  await ready(page);
+  const snapshot = () => page.locator('#rows').evaluate(list =>
+    list.innerHTML.trim().replace(/>\s+</g, '><'));
+  const entries = await snapshot();
+  const path = await page.locator('#path').textContent();
+  await page.getByRole('listbox').press('Enter');
+  await expect(page.locator('#path')).not.toHaveText(path);
+  await page.getByRole('button', { name: 'Reset' }).click();
+  await expect(page.locator('#path')).toHaveText(path);
+  expect(await snapshot()).toBe(entries);
+});
 
 test('copy feedback reflects success and clipboard denial', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
