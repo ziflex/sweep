@@ -1128,7 +1128,7 @@ fn binary_runs_no_tools_without_probe() {
         ["files", "--probe", "--json"],
         ["scan", "--probe", "--json"],
     ] {
-        let out = bin()
+        let child = bin()
             .args(args)
             .arg(&home)
             .env_clear()
@@ -1137,10 +1137,24 @@ fn binary_runs_no_tools_without_probe() {
             .env("GOENV", "off")
             .env("TERM", "xterm-256color")
             .current_dir(&home)
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert!(out.stderr.is_empty());
+        // With only fixtures on PATH, macOS ASan cannot find atos. Accept
+        // precisely its startup diagnostic for this process, no other output.
+        let asan = format!(
+            "=={pid}==WARN: No external symbolizers found. Symbols may be missing or unreliable.\n\
+             =={pid}==HINT: Is PATH set? Does sandbox allow file-read of /usr/bin/atos?\n"
+        );
+        assert!(
+            out.stderr.is_empty() || out.stderr == asan.as_bytes(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&out.stdout).unwrap()["kind"],
             args[0]
