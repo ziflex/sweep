@@ -393,7 +393,11 @@ targets::tests::config_files
 targets::tests::malformed_configuration_falls_back
 targets::tests::probes_run_in_parallel
 
-native cli Presentation wording, column defaults and CLI dispatch use native CLI tests. Escaping is covered in text.
+A probe-admission Close admission against concurrent acquisition and drain only admitted supervisors, never a callback retained by a blocked read.
+cli::probes::tests::close_rejects_new_work_while_admitted_supervisors_drain
+cli::probes::tests::shutdown_ignores_a_callback_held_by_a_blocked_read
+
+native cliPresentation wording, column defaults and CLI dispatch use native CLI tests. Escaping is covered in text.
 cli::progress::tests::line_is_sanitized_truncated_and_abbreviated
 cli::progress::tests::width_from_columns
 cli::tests::report_only_options_select_the_report

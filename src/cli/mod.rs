@@ -7,7 +7,10 @@
 //! [`Deps`], so the whole CLI runs in-process against the in-memory
 //! filesystem in tests.
 
+mod probes;
 mod progress;
+
+pub use probes::Probes;
 
 use crate::platform::{ErrClass, FsError, Provider, Volume};
 use crate::report::{self, Meta, Options, RootLabel, SortKey, TextOptions};

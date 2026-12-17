@@ -3,9 +3,6 @@
 
 use std::process::ExitCode;
 
-#[cfg(any(target_os = "macos", test))]
-mod probes;
-
 fn main() -> ExitCode {
     ExitCode::from(u8::try_from(run()).unwrap_or(1))
 }
@@ -57,7 +54,7 @@ fn run() -> i32 {
     let progress = capable && err.is_terminal();
     let interactive = capable && std::io::stdin().is_terminal() && stdout.is_terminal();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let probes = probes::Probes::new(cancel.clone());
+    let probes = cli::Probes::new(cancel.clone());
     let mut d = Deps {
         provider: &factory,
         stdout: &mut out,

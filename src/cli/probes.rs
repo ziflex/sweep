@@ -1,18 +1,25 @@
 //! Process lifetime of opt-in probes. Discovery reads can outlive CLI dispatch.
 
+use super::Probe;
+use crate::scanner::CancelToken;
+use crate::targets;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use sweep::{cli, scanner::CancelToken, targets};
 
-pub(super) struct Probes {
+/// One shared bound for every admitted supervisor at ordinary shutdown.
+const DRAIN: Duration = Duration::from_secs(1);
+
+/// Admits the binary's tool queries and drains them on ordinary exit.
+#[derive(Debug)]
+pub struct Probes {
     process: CancelToken,
     admission: Mutex<Option<Sender<()>>>,
     drained: Receiver<()>,
 }
 
 impl Probes {
-    pub(super) fn new(process: CancelToken) -> Arc<Self> {
+    pub fn new(process: CancelToken) -> Arc<Self> {
         let (sender, drained) = bounded(0);
         Arc::new(Self {
             process,
@@ -30,7 +37,7 @@ impl Probes {
             .clone()
     }
 
-    pub(super) fn runner(self: &Arc<Self>) -> cli::Probe {
+    pub fn runner(self: &Arc<Self>) -> Probe {
         let probes = self.clone();
         Arc::new(move |name, args, stopped| {
             let _active = probes.admit()?;
@@ -50,9 +57,9 @@ impl Probes {
         self.process.cancel();
     }
 
-    pub(super) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         self.close();
-        let _ = self.drained.recv_timeout(Duration::from_secs(1));
+        let _ = self.drained.recv_timeout(DRAIN);
     }
 }
 

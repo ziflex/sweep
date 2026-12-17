@@ -17,8 +17,7 @@ One Cargo package: a library with a thin binary.
 
 ```
 src/main.rs                 signals, real dependencies, exit status (no logic)
-src/probes.rs               binary's opt-in probe admission and shutdown
-src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer
+src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer; probe admission
 src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
 src/storage/                arena builder, immutable ScanResult, aggregation, path location (no OS code)
@@ -620,8 +619,9 @@ token and the process token before and after spawn and during supervision.
 The explorer gives each generation its own token so a retry can run while
 the previous discovery is winding down.
 
-On return from CLI dispatch the binary closes admission under the same
-short lock used to acquire a completion sender. It cancels the process
+On return from CLI dispatch the binary calls `cli::Probes::shutdown`,
+which closes admission under the same short lock used to acquire a
+completion sender. It cancels the process
 token and gives all admitted supervisors one shared second to finish.
 Each holds a sender through reaping. A callback retained by an abandoned
 configuration read holds no sender after admission closes. The lock is
