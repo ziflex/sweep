@@ -51,9 +51,9 @@ when recorded, or identifies a gap above the materialized tree.
 
 A completed pass can return either a request or grouped diagnostics. Only
 the latter can offer **Review remaining**, and only with both blocked and
-independent groups. Interruption, cancellation, invalid state, worker
-loss or ambiguous overlap prevents
-any split. This includes a provider panic recorded in the selected scope
+independent groups. Sweep refuses to split a request on interruption,
+cancellation, invalid state, worker loss or ambiguous overlap.
+This includes a provider panic recorded in the selected scope
 even below another blocker. It also includes a marked entry whose parent
 identity is unknown, because no second spelling of it could be detected.
 An overlap means two marks reach one location through different paths.
@@ -63,12 +63,12 @@ A blocked result carries no executable request.
 Pressing `s` replaces ordinary marks with the remaining explicit marks
 through the normal revision and accounting update. A fresh worker job
 recomputes the request, totals and warnings for exactly those marks from
-the same scan. Skipped groups stay
-visible above the reduced review. Cancelling or leaving for Selection or
-Rescan restores the original marks with a new revision only if the same
-scan, revision and reduced membership still match. A newer edit wins.
+the same scan. Skipped groups stay visible above the reduced review.
+Cancelling or leaving for Selection or Rescan restores the original
+marks with a new revision only if the same scan, revision and reduced
+membership still match. A newer edit wins.
 
-Account, volume and drift failures arrive after confirmation. The executor
+Live account, volume and drift failures arrive after confirmation. The executor
 stops at the first failure, uncertainty or cancellation. It cannot skip a
 group, extend the selection or retry.
 Skipped groups and their reasons are displayed separately from operation
@@ -144,12 +144,12 @@ Documents, Desktop and working directories remain eligible. Normal OS
 permissions decide access. There is no additional per-file ownership
 requirement, privilege elevation, permission repair or delegation.
 
-**When checks apply.** A user can select an
-ordinary file in a project, an individual hard link, a symlink or an entire
-complete build directory. A protected system location or a tree containing
-unsupported entries blocks confirmation. A reduced review can exclude a
-whole affected group. A home or enclosing selection stops the entire
-confirmed request before the first effect, even if it sorts last.
+A user can select an ordinary file in a project, an individual hard
+link, a symlink or a complete build directory. A protected system
+location or a tree containing unsupported entries blocks confirmation.
+A reduced review can exclude a whole affected group. Selecting the home
+or an enclosing directory stops the entire confirmed request before the
+first effect, even if that directory sorts last.
 A writable shared directory can contain files owned by someone
 else. Local APFS can also host synced data, application state and private
 documents. Neither a successful check nor an absent label implies that
@@ -161,8 +161,9 @@ caches under `/private/var/folders`. The veto on special objects can block
 an otherwise ordinary directory containing a socket.
 Both are conservative usability costs. Selecting individual supported
 siblings remains possible outside protected trees. The snapshot
-cannot establish current identity, membership or permissions. For example, a readable, non-writable module directory
-can stop execution after earlier entries were removed.
+cannot establish current identity, membership or permissions. For
+example, a readable, non-writable module directory can stop execution
+after earlier entries were removed.
 
 ## Operation and cost
 
@@ -226,9 +227,9 @@ errno per attempted operation, the subsequent observation (absent, still
 matching, changed or unknown), uncertainty and the first stop with its
 node when available. The untouched suffix is unattempted. No presence
 claim follows from that status. A failed global or first entry check
-leaves every operation unattempted. A failed or uncertain call can follow successful removals.
-Completion means all calls succeeded and the observed names were absent
-with consistent parent checks at those times.
+leaves every operation unattempted. A failed or uncertain call can follow
+successful removals. Completion means all calls succeeded and the names
+were absent with consistent parent checks at those times.
 
 The report distinguishes rejection before mutation, cancellation, a
 failed call, an uncertain effect, a confirmed prefix with a stop, and
@@ -308,8 +309,9 @@ contents and link count on disk independently of scanner output.
 same sandbox. A nested FIFO blocks one group in the snapshot. The test
 checks the removed sibling, skipped entries, sentinel, replay and refresh.
 `verified_epoch_files_and_replaced_identity` exercises 48 normalized
-files per reader plus hard links, a direct file root and a replacement with matching
-creation and modification times. `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix`
+files per reader plus hard links, a direct file root and a replacement
+with matching creation and modification times.
+`later_replacement_keeps_confirmed_prefix_and_unattempted_suffix`
 checks the actual partial result after a later replacement.
 `wide_tree_and_deterministic_order` checks 4,096 leaf bindings, eight
 membership listings and eight emptiness checks. Run
@@ -323,12 +325,15 @@ frame between them. Separate cases exercise the signal handler.
 Run from the checkout on macOS arm64 under an ordinary account with a
 writable local APFS temporary directory. Use the default Cargo target
 directory. The first test is the short CI check. The next test command
-runs all five functional cases. The last runs the larger disposable trials.
+runs all five functional cases. The third runs one mixed 10,000-file
+trial for [UX.4](performance.md#ux4-snapshot-review-and-verified-deletion).
+The last runs the larger disposable series.
 
 ```sh
 cargo build --locked --release
 cargo test --locked --lib tui::sweep::tests::pty::release::smoke -- --ignored --exact
 cargo test --locked --lib tui::sweep::tests::pty::release:: -- --ignored --skip launch --skip measure --test-threads=1
+cargo test --locked --lib tui::sweep::tests::pty::release::measure_mixed_10000 -- --ignored --exact --nocapture --test-threads=1
 cargo test --locked --lib tui::sweep::tests::pty::release::measure -- --ignored --exact --nocapture
 ```
 
@@ -351,5 +356,6 @@ is never a scan root. No probes or fixture grants enter the executable.
 The supervisor reads the current terminal screen, checks the filesystem
 independently and verifies the sentinel and terminal restoration. A failed
 sandbox, probe or account check fails qualification. Do not retry with a
-broader write grant. See [R3 measurements](performance.md#integrated-manual-sweep)
-for the timing method and limits.
+broader write grant. See [UX.4 measurements](performance.md#ux4-snapshot-review-and-verified-deletion)
+for the timing method and limits and [R3](performance.md#integrated-manual-sweep)
+for the earlier behavior.
