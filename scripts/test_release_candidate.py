@@ -117,7 +117,6 @@ class NoticePins(unittest.TestCase):
         licenses = self.root / "share/doc/rust/licenses"
         licenses.mkdir(parents=True)
         (licenses / "MIT.txt").write_text("Synthetic fallback\n")
-        (self.root / "packaging/INSTALL.txt.in").write_text("Sweep @VERSION@\n")
         key = ("gamma", "1.0.0")
         self.enterContext(patch.object(candidate, "dependency_graph", return_value=(
             {key}, set(), {key: {"license": "MIT", "files": []}}, {})))
@@ -167,7 +166,7 @@ class NoticePins(unittest.TestCase):
         with self.assertRaisesRegex(candidate.Failure, "^notice toolchain$"):
             candidate.package(self.root, self.root / "out", self.rollback)
 
-    def test_release_refuses_open_obligations_that_check_notices_accepts(self):
+    def test_package_refuses_open_obligations_that_check_notices_accepts(self):
         self.open_obligation()
         self.enterContext(patch.object(sys, "argv", ["release_candidate", "--check-notices"]))
         self.enterContext(patch.object(candidate, "run", return_value=os.fsencode(self.root)))
@@ -177,26 +176,35 @@ class NoticePins(unittest.TestCase):
         self.build("1.100.1")
         dest = self.root / "candidate"
         with self.assertRaisesRegex(Failure, r"^open notice obligations \(1\)$"):
-            candidate.package(self.root, dest, self.rollback, release=True)
+            candidate.package(self.root, dest, self.rollback)
         self.assertFalse(os.path.lexists(self.root / "stage"))
-        # The private rehearsal still reports the entry and continues to staging.
-        with patch.object(candidate.archive, "render_guide",
-                          side_effect=Failure("reached staging")) as guide:
-            with self.assertRaisesRegex(Failure, "^reached staging$"):
-                candidate.package(self.root, dest, self.rollback)
-        self.assertEqual(guide.call_args.args[1:], ("0.1.0", REVISION))
         self.assertFalse(os.path.lexists(dest))
 
-    def test_release_requires_the_ad_hoc_signature(self):
+    def test_package_checks_rendered_obligations_even_with_clean_inventory(self):
         self.inventory("1.100.1")
-        self.build("1.100.1", signing=("?", "ABCDE12345"))
-        self.enterContext(patch.object(candidate.archive, "render_notices",
-                                       side_effect=Failure("reached rendering")))
-        with self.assertRaisesRegex(Failure, "^ad hoc signature$"):
-            candidate.package(self.root, self.root / "out", self.rollback, release=True)
-        with self.assertRaisesRegex(Failure, "^reached rendering$"):
-            candidate.package(self.root, self.root / "out", self.rollback)
+        self.build("1.100.1")
+        with patch.object(candidate.archive, "render_notices", return_value="missing section"):
+            with self.assertRaisesRegex(Failure, "^open notice obligations$"):
+                candidate.package(self.root, self.root / "out", self.rollback)
+        self.assertFalse(os.path.lexists(self.root / "stage"))
+
+    def test_package_requires_the_ad_hoc_signature(self):
+        self.inventory("1.100.1")
+        for signing in (("?", "not set"), ("adhoc", "ABCDE12345")):
+            with self.subTest(signing=signing):
+                self.build("1.100.1", signing=signing)
+                with self.assertRaisesRegex(Failure, "^ad hoc signature$"):
+                    candidate.package(self.root, self.root / "out", self.rollback)
         self.assertFalse(os.path.lexists(self.root / "out"))
+
+    def test_package_uses_the_exported_revision_in_the_guide(self):
+        self.inventory("1.100.1")
+        self.build("1.100.1")
+        (self.root / "packaging/INSTALL.txt.in").write_text("Sweep @VERSION@ at @REVISION@\n")
+        with patch.object(candidate.archive, "guide_steps", side_effect=Failure("guide")) as steps:
+            with self.assertRaisesRegex(Failure, "^guide$"):
+                candidate.package(self.root, self.root / "out", self.rollback)
+        steps.assert_called_once_with(f"Sweep 0.1.0 at {REVISION}\n", "0.1.0")
 
 
 class Publish(unittest.TestCase):
@@ -233,21 +241,19 @@ class Publish(unittest.TestCase):
     def gate(self, path):
         self.gated.append(path)
 
-    def package(self, lab, dest, rollback, release, gate=None):
+    def package(self, lab, dest, rollback, gate=None):
         report = "synthetic report\n"
         candidate.publish(dest, rollback, self.zip, self.sums, self.symbols, report,
-                          self.digest, {}, gate or self.gate, release)
-        return report, self.zip.name
+                          self.digest, {}, gate or self.gate)
+        return self.zip.name
 
-    def publish(self, release, gate=None):
+    def publish(self, gate=None):
         with ExitStack() as rollback:
-            self.package(self.temp, self.dest, rollback, release, gate)
+            self.package(self.temp, self.dest, rollback, gate)
             rollback.pop_all()
 
-    def command(self, release, *, console=None, cleanup=None, package=None):
+    def command(self, *, console=None, cleanup=None, package=None):
         args = ["release_candidate", "--package", str(self.dest)]
-        if release:
-            args.append("--unsigned-release")
         with (patch.object(sys, "argv", args), patch.object(os, "umask"),
               patch.object(os, "geteuid", return_value=501),
               patch.object(tempfile, "TemporaryDirectory") as lab,
@@ -266,43 +272,29 @@ class Publish(unittest.TestCase):
     def assert_nothing_published(self):
         self.assertFalse(os.path.lexists(self.dest))
 
-    def test_private_rehearsal_is_the_default(self):
-        status, out, err = self.command(False)
+    def test_package_identifies_only_the_two_workflow_assets(self):
+        status, out, err = self.command()
         self.assertEqual((status, err), (0, ""))
-        self.assertIn("published private rehearsal output", out)
+        self.assertIn(f"{self.zip.name} and SHA256SUMS", out)
+        self.assertIn("local rehearsal output private", out)
+        self.assertNotIn("synthetic report", out)
         self.assertEqual(self.listing(self.dest),
                          sorted([self.zip.name, "SHA256SUMS", "symbols", candidate.REPORT]))
-        self.assertFalse(os.path.lexists(self.dest / candidate.ASSETS))
         self.assertEqual(self.gated, [self.dest / self.zip.name])
         self.assertEqual(self.checked, [self.dest])
-
-    def test_release_writes_exactly_two_assets(self):
-        status, out, err = self.command(True)
-        self.assertEqual((status, err), (0, ""))
-        self.assertIn("published private unsigned release candidate", out)
-        assets = self.dest / candidate.ASSETS
-        self.assertEqual(self.listing(self.dest),
-                         sorted([candidate.ASSETS, "symbols", candidate.RELEASE_REPORT]))
-        self.assertEqual(self.listing(assets), sorted([self.zip.name, "SHA256SUMS"]))
-        self.assertEqual((assets / self.zip.name).read_bytes(), self.zip.read_bytes())
-        self.assertEqual((assets / "SHA256SUMS").read_text(),
+        self.assertEqual((self.dest / self.zip.name).read_bytes(), self.zip.read_bytes())
+        self.assertEqual((self.dest / "SHA256SUMS").read_text(),
                          f"{self.digest}  {self.zip.name}\n")
         self.assertEqual(stat.S_IMODE(os.stat(self.dest).st_mode), 0o700)
-        self.assertEqual(self.gated, [assets / self.zip.name])
-        self.assertEqual(self.checked, [assets])
-        self.assertEqual((self.dest / candidate.RELEASE_REPORT).read_text(),
+        self.assertEqual((self.dest / candidate.REPORT).read_text(),
                          "synthetic report\n")
 
-    def test_release_report_and_rehearsal_label_differ(self):
+    def test_private_report_names_the_workflow_assets(self):
         b = SimpleNamespace(digest="ab" * 32)
-        args = (b, {"Source": "synthetic"}, self.zip.name, 1, self.digest, [])
-        rehearsal = candidate.package_report(*args)
-        release = candidate.package_report(*args, release=True)
-        self.assertTrue(rehearsal.startswith("LOCAL REHEARSAL - NOT FOR DISTRIBUTION\n"))
-        self.assertIn("--unsigned-release", rehearsal)
-        self.assertTrue(release.startswith("UNSIGNED RELEASE CANDIDATE - PRIVATE PENDING"))
-        self.assertNotIn("NOT FOR DISTRIBUTION", release)
-        self.assertIn("Open notice obligations (block distribution): 0", release)
+        report = candidate.package_report(b, {"Source": REVISION}, self.zip.name, 1, self.digest)
+        self.assertIn("PRIVATE REPORT", report)
+        self.assertIn(f"Tag workflow assets: {self.zip.name} and SHA256SUMS", report)
+        self.assertIn(f"Source: {REVISION}", report)
 
     def test_tampered_assets_are_refused(self):
         write = candidate.write_new
@@ -317,7 +309,7 @@ class Publish(unittest.TestCase):
             with self.subTest(case=case), patch.object(
                     candidate, "write_new", lambda path, data: write(path, change(path.name, data))):
                 with self.assertRaises(Failure) as caught:
-                    self.publish(True)
+                    self.publish()
                 self.assertIn(str(caught.exception), ("checksum mismatch", "published archive digest"))
                 self.assert_nothing_published()
 
@@ -343,53 +335,51 @@ class Publish(unittest.TestCase):
         for case, kwargs in cases.items():
             with self.subTest(case=case):
                 with self.assertRaises(Failure):
-                    self.publish(True, **kwargs)
+                    self.publish(**kwargs)
                 self.assert_nothing_published()
         with self.subTest(case="checksum tool"), patch.object(
                 candidate, "run", side_effect=Failure("checksum tool")):
             with self.assertRaisesRegex(Failure, "^checksum tool$"):
-                self.publish(True)
+                self.publish()
             self.assert_nothing_published()
         write = candidate.write_new
 
         def report_fails(path, data):
-            if path.name == candidate.RELEASE_REPORT:
+            if path.name == candidate.REPORT:
                 raise OSError("disk full")
             write(path, data)
 
         with self.subTest(case="report"), patch.object(candidate, "write_new", report_fails):
             with self.assertRaises(OSError):
-                self.publish(True)
+                self.publish()
             self.assert_nothing_published()
 
     def test_command_rolls_back_after_publication(self):
-        for release in (False, True):
-            for failure in ("write", "flush", "lab cleanup"):
-                with self.subTest(release=release, failure=failure):
-                    console = io.StringIO()
-                    cleanup = None
-                    if failure == "lab cleanup":
-                        cleanup = OSError(str(self.temp))
-                    else:
-                        self.enterContext(patch.object(console, failure,
-                                                       side_effect=BrokenPipeError()))
-                    status, out, err = self.command(release, console=console, cleanup=cleanup)
-                    self.assertEqual(status, 1)
-                    self.assertIn("FAIL", err)
-                    if failure == "lab cleanup":
-                        self.assertEqual(out, "")
-                    self.assert_nothing_published()
-        self.assertEqual(len(self.checked), 6)
+        for failure in ("write", "flush", "lab cleanup"):
+            with self.subTest(failure=failure):
+                console = io.StringIO()
+                cleanup = None
+                if failure == "lab cleanup":
+                    cleanup = OSError(str(self.temp))
+                else:
+                    self.enterContext(patch.object(console, failure, side_effect=BrokenPipeError()))
+                status, out, err = self.command(console=console, cleanup=cleanup)
+                self.assertEqual(status, 1)
+                self.assertIn("FAIL", err)
+                if failure == "lab cleanup":
+                    self.assertEqual(out, "")
+                self.assert_nothing_published()
+        self.assertEqual(len(self.checked), 3)
 
     def test_initial_stat_failure_removes_empty_destination(self):
         with patch.object(Path, "lstat", side_effect=OSError()):
             with self.assertRaises(OSError):
-                self.publish(True)
+                self.publish()
         self.assert_nothing_published()
 
     def test_command_reports_failed_rollback(self):
         with patch.object(candidate.shutil, "rmtree", side_effect=PermissionError(str(self.dest))):
-            status, out, err = self.command(True, cleanup=OSError())
+            status, out, err = self.command(cleanup=OSError())
         self.assertEqual((status, out), (1, ""))
         self.assertIn("FAIL · package rollback failed", err)
 
@@ -399,7 +389,7 @@ class Publish(unittest.TestCase):
             (self.dest / "keep").write_text("keep")
             return self.package(*args)
 
-        status, out, err = self.command(True, package=occupied)
+        status, out, err = self.command(package=occupied)
         self.assertEqual((status, out), (1, ""))
         self.assertIn("FAIL", err)
         self.assertEqual(self.listing(self.dest), ["keep"])
@@ -412,7 +402,7 @@ class Publish(unittest.TestCase):
             (self.dest / "keep").write_text("keep")
             raise OSError()
 
-        status, out, err = self.command(True, cleanup=replace)
+        status, out, err = self.command(cleanup=replace)
         self.assertEqual((status, out), (1, ""))
         self.assertIn("package rollback failed · output directory changed", err)
         self.assertEqual((self.dest / "keep").read_text(), "keep")
@@ -431,11 +421,10 @@ class Publish(unittest.TestCase):
     def test_existing_destination_is_never_touched(self):
         self.dest.mkdir()
         (self.dest / "keep").write_bytes(b"keep")
-        for release in (False, True):
-            with self.subTest(release=release), self.assertRaises(FileExistsError):
-                self.publish(release)
-            self.assertEqual(self.listing(self.dest), ["keep"])
-            self.assertEqual((self.dest / "keep").read_bytes(), b"keep")
+        with self.assertRaises(FileExistsError):
+            self.publish()
+        self.assertEqual(self.listing(self.dest), ["keep"])
+        self.assertEqual((self.dest / "keep").read_bytes(), b"keep")
         self.assertEqual(self.checked, [])
 
 
@@ -457,19 +446,10 @@ class Arguments(unittest.TestCase):
         self.assertNotIn(str(self.temp), log.getvalue())
         return code, log.getvalue()
 
-    def test_unsigned_release_requires_package(self):
-        for args in ((), ("--output", str(self.temp / "out")), ("--check-notices",),
-                     ("--check", str(self.temp / "sweep"))):
-            with self.subTest(args=args):
-                code, log = self.main(*args, "--unsigned-release")
-                self.assertEqual(code, 1)
-                self.assertIn("FAIL · unsigned release requires --package", log)
-        self.assertEqual(os.listdir(self.temp), [])
-
     def test_occupied_output_is_refused_before_building(self):
         (self.temp / "elsewhere").mkdir()
         setups = {
-            "directory": lambda p: (p.mkdir(), (p / "assets").mkdir()),
+            "directory": lambda p: (p.mkdir(), (p / "keep").mkdir()),
             "file": lambda p: p.write_bytes(b"existing"),
             "link": lambda p: p.symlink_to("elsewhere", target_is_directory=True),
             "dangling": lambda p: p.symlink_to("missing"),
@@ -478,12 +458,11 @@ class Arguments(unittest.TestCase):
             path = self.temp / name
             setup(path)
             before = candidate.snapshot(self.temp)
-            for extra in ((), ("--unsigned-release",)):
-                with self.subTest(kind=name, extra=extra):
-                    code, log = self.main("--package", str(path), *extra)
-                    self.assertEqual(code, 1)
-                    self.assertIn("FAIL · output exists", log)
-                    self.assertEqual(candidate.snapshot(self.temp), before)
+            with self.subTest(kind=name):
+                code, log = self.main("--package", str(path))
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL · output exists", log)
+                self.assertEqual(candidate.snapshot(self.temp), before)
 
 
 if __name__ == "__main__":

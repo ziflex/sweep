@@ -46,7 +46,7 @@ logs that could expose local paths. Use the ordinary build for compiler
 diagnostics. Run `python3 -B scripts/test_release_candidate.py` for the
 portable checker controls.
 
-## Distribution handoff
+## Checking an existing executable
 
 Run the checker on the exact executable after each change to the distribution
 bytes, including extraction and installation. Supply additional original
@@ -75,9 +75,8 @@ This check makes no signing, notarization or minimum OS support claim.
 
 ## Local package rehearsal
 
-Rehearse the whole download path on the same kind of host. The output is a
-private rehearsal, not a release. To prepare release assets, add the
-explicit [unsigned release](#unsigned-github-release) option to a new run.
+The [tag workflow](#unsigned-github-release) uses this same command.
+Local runs stay private and never contact GitHub to create a release.
 
 ```sh
 python3 -B scripts/release_candidate.py --package DIR
@@ -90,8 +89,12 @@ above. Packaging inputs come from the same committed revision. There is no
 second build path. Then it:
 
 1. Records the evidence below and inspects the Mach-O load commands.
+   Requires `codesign --verify --strict`, `Signature=adhoc` and
+   `TeamIdentifier=not set`. The linker supplies the signature.
+   This route needs no Apple account, Developer ID or notarization.
 2. Checks [third-party notice](#third-party-notices) coverage and renders
-   `THIRD-PARTY-NOTICES.txt`.
+   `THIRD-PARTY-NOTICES.txt`. Requires zero open obligations and only
+   `None.` in the rendered `Open obligations` section.
 3. Stages exactly one `sweep-VERSION-aarch64-apple-darwin/` directory and
    records the size and SHA-256 of each approved input.
 4. Archives it once with `ditto -c -k --norsrc --noextattr --noqtn --noacl
@@ -113,21 +116,21 @@ second build path. Then it:
 8. Creates `DIR` with mode 0700 and copies the ZIP, `SHA256SUMS` and
    `symbols/sweep.dSYM` into it without replacing anything. Verifies the
    copies again, including the archive gate, and writes
-   `REHEARSAL-NOT-FOR-DISTRIBUTION.txt` last.
+   the private `PACKAGE-REPORT.txt` last.
 
-Both package modes keep rollback active through temporary build cleanup
+The packager keeps rollback active through temporary build cleanup
 and the final console flush. On failure, the command removes the directory
 it created. A forced termination or a filesystem error can leave output
 behind. The command reports a failed rollback without printing local paths.
 Use the output only after a zero exit, even if the report exists.
 
 The built, staged, archived, extracted, installed and PTY-tested
-executables have one SHA-256. The ZIP digest is separate. Never attach the
-rehearsal ZIP to a release. It is unsigned, and the label file says so.
+executables have one SHA-256. The ZIP digest is separate. Only the tag
+workflow attaches the verified ZIP and `SHA256SUMS` to a draft.
 
 ### Evidence
 
-The label file and the final output record:
+The private report records:
 
 - the source SHA and date, and the `Cargo.lock` SHA-256
 - the notices SHA-256, graph and compilation counts, build-only entries
@@ -141,7 +144,7 @@ The label file and the final output record:
 - the `spctl --assess` status, informational only (the expected
   rejection of an ad hoc signature does not block an unsigned release)
 
-They contain no local paths. The deployment target is the value the linker
+It contains no local paths. The deployment target is the value the linker
 recorded, currently Rust's default of 11.0. It is not a tested minimum. The
 oldest macOS tested is the build host until the
 [qualification](#qualifying-a-trusted-download) records more.
@@ -266,13 +269,10 @@ statically linked Rust standard library are rendered as plain text from
 the pinned toolchain's `share/doc/rust/COPYRIGHT-library.html`. macOS
 system libraries are not redistributed.
 
-**Coverage and open obligations are separate.** A successful check can
-still report unresolved entries. Compare its count with the rehearsal
-report and inspect the verified ZIP's `Open obligations` section. For this
-candidate the count must be zero and the section must contain only
-`None.` before the crate list.
-Compare the notice bytes with a fresh rendering from the same lockfile
-and compiler. Zero open entries alone gives no distribution approval.
+**Coverage and open obligations are separate.** A successful
+`--check-notices` can still report unresolved entries. They block
+`--package` and therefore prevent draft creation. Zero open entries
+alone gives no distribution approval.
 
 ### Why the dispatch backend was removed
 
@@ -353,124 +353,21 @@ backup or undo.
 
 ## Unsigned GitHub release
 
-For V1 the maintainer accepts the linker's ad hoc signature. Here
-**unsigned** means no Developer ID signature and no Apple notarization.
-The rehearsal command prepares the two release assets only when asked
-explicitly:
+1. Push a version tag such as `v0.1.0` on the reviewed commit. It must
+   match `v` followed by the package version in `Cargo.toml`.
+2. The [release workflow](../.github/workflows/release.yml) builds that
+   commit once on Apple silicon with the same `--package` command and
+   checks as the [local rehearsal](#local-package-rehearsal). It creates
+   a GitHub **draft** with the notes and exactly two attached files,
+   `sweep-VERSION-aarch64-apple-darwin.zip` and `SHA256SUMS`. GitHub adds
+   separate source archives. The report and symbols stay on the runner.
+3. Review the draft notes and both assets in GitHub. When ready, click
+   **Publish release**. Only a maintainer publishes.
 
-```sh
-python3 -B scripts/release_candidate.py --package DIR --unsigned-release
-```
-
-This is the [rehearsal](#local-package-rehearsal) with three more gates.
-Plain `--package` stays a private, labeled rehearsal. Never rename,
-relabel or move rehearsal output into a release. Run again instead.
-
-- **Signature.** `codesign --verify --strict` must pass, as in every
-  package run. Codesign must also report `Signature=adhoc` and
-  `TeamIdentifier=not set`, so the unsigned label stays accurate. The
-  `spctl --assess` result is recorded. Its expected rejection does not
-  block this route.
-- **Notices.** The run fails unless the inventory has no open obligation
-  and the rendered `Open obligations` section holds only `None.`.
-  `--check-notices` can succeed with open entries. A release cannot.
-- **Assets.** After every check passes, the run creates `DIR` with mode
-  0700 and a fresh `DIR/assets/` holding exactly
-  `sweep-VERSION-aarch64-apple-darwin.zip` and `SHA256SUMS`, never
-  replacing an entry. Before the report is written, the copies must match
-  the approved archive digest, pass the archive gate against the approved
-  payload manifest, pass `shasum -a 256 -c`, and be the only two entries.
-  `DIR/symbols/` and `DIR/UNSIGNED-RELEASE-CANDIDATE.txt` stay private.
-  The report is written last. The same [rollback and exit status
-  rules](#local-package-rehearsal) apply.
-
-VERSION comes from the exported commit's `Cargo.toml`. It must match the
-workspace entry in `Cargo.lock` and the output of `sweep version`. A
-failed or unavailable confinement check still blocks the run after the
-independent checks and leaves no output. Report that as HOLD and never
-relax the sandbox. The command signs, notarizes, tags, uploads and
-publishes nothing.
-
-### Release handoff
-
-Do this only for an approved release commit:
-
-1. In a clean checkout, run `git fetch origin` and
-   `git checkout --detach SHA` for the approved commit. Confirm that
-   `git status --porcelain` prints nothing.
-2. Run the command above with a new `DIR` outside the checkout.
-3. Confirm that the printed `source` line shows the approved SHA. Confirm
-   that the asset name carries the intended version, the `version` in
-   `Cargo.toml` and the tag to be created.
-4. In `DIR/assets`, confirm that `ls -A` lists exactly the ZIP and
-   `SHA256SUMS` and that `shasum -a 256 -c SHA256SUMS` prints `OK`. Compare
-   the ZIP's SHA-256 with `Archive SHA-256` in the report.
-5. Extract a copy with `ditto -x -k` into a new empty directory. Run
-   `python3 -B scripts/release_candidate.py --check` on the extracted
-   `sweep` and compare its SHA-256 with the report's executable digest.
-   Its `sweep version` must show the approved commit prefix.
-6. Fill in the release notes template below from the report.
-7. Only with publication authorized, attach exactly the two files in
-   `DIR/assets` to the release. Never attach symbols, the report or
-   rehearsal output. GitHub adds its own source archives.
-
-If the approved commit changes, start again from step 1. A repeatable
-procedure does not imply identical digests across builds.
-
-### Release notes template
-
-Paste this into the release body. Replace `@VERSION@`, `@REVISION@` (the
-full commit SHA), `@ZIP_SHA256@` and `@MACOS_TESTED@` (the report's
-`Oldest macOS tested` version) with values from the report. Do not claim
-other macOS versions.
-
-<!-- release-notes:begin -->
-````markdown
-Sweep @VERSION@ for macOS on Apple silicon, built from commit @REVISION@.
-
-## Assets
-
-- `sweep-@VERSION@-aarch64-apple-darwin.zip` holds the `sweep` executable for Apple silicon (arm64) with `INSTALL.txt`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
-- `SHA256SUMS` holds its checksum: `@ZIP_SHA256@  sweep-@VERSION@-aarch64-apple-darwin.zip`
-- **Source code (zip)** and **Source code (tar.gz)** are added by GitHub. They hold only the source and need the [source install](https://github.com/ziflex/sweep/blob/@REVISION@/README.md#install-from-source). `SHA256SUMS` does not cover them.
-
-## Check the download before you extract it
-
-Download both assets into one folder. In Terminal, in that folder, run:
-
-```sh
-shasum -a 256 -c SHA256SUMS
-```
-
-Continue only if it prints `sweep-@VERSION@-aarch64-apple-darwin.zip: OK`. On any other result, stop. Delete both files and do not extract anything. The checksum detects damaged or changed bytes. It comes from the same page as the ZIP, so it cannot show who published them.
-
-Then extract the ZIP and follow `INSTALL.txt` in the new folder:
-
-```sh
-ditto -x -k sweep-@VERSION@-aarch64-apple-darwin.zip .
-```
-
-## Unsigned
-
-This build is not signed with an Apple Developer ID and not notarized. macOS Gatekeeper may refuse to open it. Do not remove the quarantine attribute or change security settings to get around it. Instead, remove the blocked copy as `INSTALL.txt` shows and install from source at this revision.
-
-Run the whole block in a folder where `sweep-source` does not already exist. If a step fails, stop and use a fresh folder for a retry.
-
-```sh
-git clone https://github.com/ziflex/sweep.git sweep-source &&
-cd sweep-source &&
-git checkout --detach @REVISION@ &&
-rustup toolchain install &&
-cargo install --locked --path .
-```
-
-`which -a sweep` lists every copy on your PATH in the order the shell tries them. `sweep version` shows the commit of the first one.
-
-## Tested
-
-Tested on macOS @MACOS_TESTED@ on Apple silicon, the build host only. Other macOS versions are untested.
-````
-<!-- release-notes:end -->
+The job fails if a check fails, the tag moves, or a draft or published
+release already exists for the tag. A failed upload can leave an
+incomplete draft. Do not publish it. Inspect it before retrying.
+The workflow never replaces or deletes a release.
 
 ## Qualifying a trusted download
 

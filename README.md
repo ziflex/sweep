@@ -18,8 +18,8 @@ and [rustup](https://rustup.rs/) on your PATH. From the root of a
 In the checkout, rustup and Cargo read the pin from that file.
 
 ```sh
-rustup toolchain install
-cargo install --locked --path .
+rustup toolchain install &&
+cargo install --locked --path . &&
 sweep version
 ```
 

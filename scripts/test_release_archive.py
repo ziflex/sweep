@@ -8,7 +8,7 @@ Mach-O fixtures are headers and load commands without code.
 import io
 import os
 from pathlib import Path
-import re
+import shlex
 import stat
 import struct
 import subprocess
@@ -633,18 +633,25 @@ class Repository(unittest.TestCase):
                     Failure, "^guide revision$"):
                 archive.render_guide(template, VERSION, revision)
 
-    def notes_template(self):
-        text = (ROOT / "docs/release-build.md").read_text()
-        body = text.split("<!-- release-notes:begin -->\n", 1)[1]
-        body = body.split("<!-- release-notes:end -->", 1)[0].strip("\n").splitlines()
-        self.assertEqual((body[0], body[-1]), ("````markdown", "````"))
-        return "\n".join(body[1:-1]) + "\n"
+    def draft_notes(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        body = workflow.split("--notes-file - <<EOF\n", 1)[1].split("EOF", 1)[0]
+        return (body.replace("$GITHUB_REPOSITORY", "ziflex/sweep")
+                .replace("$commit", REVISION).replace("$zip", f"{PKG}.zip"))
+
+    def test_only_release_command_creates_a_draft(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text().replace("\\\n", " ")
+        calls = [shlex.split(line) for line in workflow.splitlines() if "gh release " in line]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:6], ["gh", "release", "create", "$tag", "$zip", "SHA256SUMS"])
+        self.assertIn("--draft", calls[0])
+        self.assertIn("--verify-tag", calls[0])
 
     def test_user_docs_show_the_rehearsed_commands(self):
         steps = archive.STEPS
         readme = (ROOT / "README.md").read_text()
         cli = (ROOT / "docs/cli.md").read_text()
-        notes = self.notes_template()
+        notes = self.draft_notes()
         for name, doc in (("README", readme), ("cli", cli), ("notes", notes)):
             for step in ("verify", "copies"):
                 with self.subTest(doc=name, step=step):
@@ -652,7 +659,11 @@ class Repository(unittest.TestCase):
         for name, doc in (("README", readme), ("cli", cli)):
             with self.subTest(doc=name):
                 self.assertIn(steps["uninstall"], doc)
-        self.assertIn(steps["extract"], notes)
+        extract = steps["extract"].replace("@VERSION@", VERSION)
+        self.assertLess(notes.index(steps["verify"]), notes.index(extract))
+        self.assertIn(f"{PKG}.zip: OK", notes)
+        self.assertIn("Tested on macOS $macos on the build host only.", notes)
+        self.assertIn(f"/blob/{REVISION}/README.md#install-from-source", notes)
         for name, doc in (("README", readme), ("notes", notes)):
             flat = " ".join(doc.split())
             for phrase in ("Source code", "Gatekeeper", "Developer ID", "before",
@@ -667,7 +678,7 @@ class Repository(unittest.TestCase):
         for name, doc, revision in (
             ("README", (ROOT / "README.md").read_text(), "COMMIT"),
             ("INSTALL", guide, REVISION),
-            ("notes", self.notes_template(), "@REVISION@"),
+            ("notes", self.draft_notes(), REVISION),
         ):
             with self.subTest(doc=name):
                 commands = [
@@ -680,22 +691,18 @@ class Repository(unittest.TestCase):
                 self.assertIn(" &&\n".join(commands) + "\n",
                               "\n".join(line.lstrip() for line in doc.splitlines()))
 
-    def test_release_notes_template_fills_every_placeholder(self):
-        notes = self.notes_template()
-        self.assertEqual(set(re.findall(r"@[A-Z_0-9]+@", notes)),
-                         {"@VERSION@", "@REVISION@", "@ZIP_SHA256@", "@MACOS_TESTED@"})
-        filled = (notes.replace("@VERSION@", VERSION).replace("@REVISION@", REVISION)
-                  .replace("@ZIP_SHA256@", "ab" * 32).replace("@MACOS_TESTED@", "26.0"))
-        self.assertIn(archive.STEPS["extract"].replace("@VERSION@", VERSION), filled)
-        self.assertIn(f"{PKG}.zip: OK", filled)
-        self.assertIn(f"{'ab' * 32}  {PKG}.zip", filled)
+    def test_primary_source_install_stops_at_first_failure(self):
+        readme = (ROOT / "README.md").read_text()
+        install = readme.split("## Install from source\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("rustup toolchain install &&\ncargo install --locked --path . &&\n"
+                      "sweep version\n", install)
 
     def test_user_docs_never_advise_weakening_security(self):
         docs = {
             "README": (ROOT / "README.md").read_text(),
             "cli": (ROOT / "docs/cli.md").read_text(),
             "INSTALL": (ROOT / "packaging/INSTALL.txt.in").read_text(),
-            "notes": self.notes_template(),
+            "notes": self.draft_notes(),
         }
         for name, doc in docs.items():
             for phrase in WEAKENING:
