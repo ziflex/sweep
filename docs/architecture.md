@@ -605,6 +605,9 @@ Before CLI dispatch, `platform::darwin::signals` registers SIGINT, SIGTERM
 and SIGHUP together with [signal-hook's iterator](https://docs.rs/signal-hook/0.3.18/signal_hook/iterator/struct.SignalsInfo.html).
 Registration or thread startup failure drops the registrations and the
 binary exits 1 before raw mode. Sweep never continues with partial coverage.
+signal-hook never restores a previous action, so a dropped listener leaves
+the three signals ignored. `cli::SignalListener` is `#[must_use]`, and the
+binary holds it until exit.
 The low-level handlers flag pending numbers and wake one ordinary thread.
 Only that thread runs the CLI callback, including locking, cancellation,
 restoration, reporting and forced exit. It remembers whether it already

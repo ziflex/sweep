@@ -32,13 +32,18 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_INTERRUPTED: i32 = 130;
 
+#[cfg(target_os = "macos")]
+pub use crate::platform::darwin::signals::Listener as SignalListener;
+
 /// Register once at process startup. Only the listener thread touches
 /// `repeated`. Keyboard Ctrl+C in raw mode stays in the input loop.
+/// Hold the returned listener until exit: dropping it leaves SIGINT,
+/// SIGTERM and SIGHUP ignored ([`SignalListener`]).
 #[cfg(target_os = "macos")]
 pub fn install_signals(
     cancel: CancelToken,
     slot: Arc<crate::tui::TuiSlot>,
-) -> std::io::Result<impl Drop> {
+) -> std::io::Result<SignalListener> {
     let mut repeated = false;
     crate::platform::darwin::signals::listen(move || {
         // Decide before waking the UI so this signal cannot force the

@@ -5,7 +5,12 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
 use std::time::Duration;
 
-struct Listener {
+/// Routes SIGINT, SIGTERM and SIGHUP to one listener thread while alive.
+/// signal-hook never restores a previous action, so after drop these
+/// signals are ignored until the process exits. Hold it until exit.
+#[derive(Debug)]
+#[must_use = "dropping the listener leaves SIGINT, SIGTERM and SIGHUP ignored"]
+pub struct Listener {
     handle: Handle,
     stopped: Receiver<()>,
 }
@@ -19,9 +24,10 @@ impl Drop for Listener {
     }
 }
 
-pub(crate) fn listen(mut notify: impl FnMut() + Send + 'static) -> std::io::Result<impl Drop> {
-    // Register the whole set before spawning. Dropping the iterator and
-    // its handles unregisters the callbacks on either startup error.
+pub(crate) fn listen(mut notify: impl FnMut() + Send + 'static) -> std::io::Result<Listener> {
+    // Register the whole set before spawning. On either startup error,
+    // dropping the iterator and its handle unregisters the callbacks. The
+    // signals are then ignored, so the caller must exit.
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
     let handle = signals.handle();
     let (done, stopped) = bounded(0);
