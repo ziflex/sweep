@@ -67,7 +67,6 @@ mod tests {
         let probes = Probes::new(cancel.clone());
         let a = probes.admit().unwrap();
         let b = probes.admit().unwrap();
-        let retained = probes.runner();
         probes.close();
         assert!(cancel.is_cancelled());
         assert!(probes.admit().is_none());
@@ -75,6 +74,37 @@ mod tests {
         assert_eq!(probes.drained.try_recv(), Err(TryRecvError::Empty));
         drop(b);
         assert_eq!(probes.drained.try_recv(), Err(TryRecvError::Disconnected));
-        drop(retained);
+    }
+
+    #[test]
+    fn shutdown_ignores_a_callback_held_by_a_blocked_read() {
+        let cancel = CancelToken::new();
+        let probes = Probes::new(cancel.clone());
+        let runner = probes.runner();
+        let (entered, reading) = bounded(1);
+        let (release, gate) = bounded(0);
+        let limit = Duration::from_secs(5);
+        let task = std::thread::spawn(move || {
+            let stop = || cancel.is_cancelled();
+            targets::resolve_observed(
+                "/fixture".into(),
+                &|_| None,
+                &|_, _| {
+                    entered.send(()).unwrap();
+                    gate.recv_timeout(limit).unwrap();
+                    Ok(targets::ConfigRead::absent())
+                },
+                Some(&|_, args| runner("/fixture/unused", args, &stop)),
+                &stop,
+            );
+            assert!(stop());
+        });
+        reading.recv_timeout(limit).unwrap();
+        probes.shutdown();
+        // Disconnection while the task still holds the runner distinguishes
+        // a completed drain from merely reaching the timeout.
+        assert_eq!(probes.drained.try_recv(), Err(TryRecvError::Disconnected));
+        release.send_timeout((), limit).unwrap();
+        task.join().unwrap();
     }
 }
