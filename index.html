@@ -1,0 +1,151 @@
+<section class="hero wrap" aria-labelledby="headline">
+  <div class="pitch">
+    <h1 id="headline">Where did my<br> <span>disk space go?</span></h1>
+    <p>Explore build outputs, dependencies, and tool caches on your&nbsp;Mac, right from the terminal.</p>
+    <div class="actions">
+      <a href="#install" class="cta">
+        <svg aria-hidden="true" viewBox="0 0 40 26" width="40" height="26">
+          <path d="m3 4 10 9L3 22m17 0h18" stroke="currentColor" stroke-width="4" fill="none"/>
+        </svg>
+        Install Sweep
+      </a>
+      <a href="#quick-start" class="quick">Quick start <span class="external" aria-hidden="true"></span></a>
+    </div>
+  </div>
+  <figure class="demo" id="demo" aria-label="Interactive Sweep demo with simulated data">
+    <div class="terminal">
+      <div class="title-bar">
+        <span class="lights" aria-hidden="true"></span>
+        <code>sweep explore ~/Developer</code>
+      </div>
+      <div class="screen">
+        <div class="terminal-heading">
+          <b>sweep</b> <span>2</span> <strong id="view">Explorer</strong>
+          <span class="sort">allocated <b>↓</b></span>
+        </div>
+        <div class="path" id="path" dir="ltr">{{path}}</div>
+        <div id="rows" role="listbox" aria-label="Sample project entries" aria-multiselectable="true"
+             aria-disabled="true" aria-describedby="path">{{rows}}</div>
+        <div id="details" tabindex="-1" role="region" aria-label="Entry details"
+             aria-describedby="detail-name detail-size detail-label detail-text" hidden>
+          <strong id="detail-name"></strong>
+          <div id="detail-size"></div>
+          <div id="detail-label"></div>
+          <p id="detail-text"></p>
+        </div>
+        <div class="status" role="status" aria-atomic="true"></div>
+        <div class="controls" hidden>
+          <div class="move">
+            <button data-action="previous" aria-label="Move up"><kbd>↑</kbd></button>
+            <button data-action="next" aria-label="Move down"><kbd>↓</kbd></button>
+            <span>move</span>
+          </div>
+          <button data-action="back" hidden><kbd>←</kbd> up</button>
+          <button data-action="open"><kbd>Enter</kbd> open</button>
+          <button data-action="details"><kbd>i</kbd> details</button>
+          <button data-action="mark"><kbd>Space</kbd> <span>mark</span></button>
+        </div>
+        <noscript>Enable JavaScript to explore this sample.</noscript>
+      </div>
+    </div>
+    <p class="sr-only" id="instructions">Simulated data only. Use the up and down arrows to move, Enter to open,
+      left arrow to go up, i for details, Escape to return and Space to mark or unmark. Tab leaves the list.</p>
+    <figcaption>
+      <span><span class="interactive" hidden>Interactive demo · </span>Simulated<span class="caption-detail"> data</span></span>
+      <button data-action="reset" hidden><span aria-hidden="true">↺</span> Reset</button>
+    </figcaption>
+  </figure>
+</section>
+<div class="city" aria-hidden="true"></div>
+<script type="module" src="{{base}}explorer.js"></script>
+
+<section class="walkthrough content" aria-labelledby="walkthrough-title">
+  <div class="chapter-title">
+    <p class="overline"><span aria-hidden="true">~/Developer/demo</span></p>
+    <h2 id="walkthrough-title">Inside one scan</h2>
+  </div>
+  <article class="example">
+    <div>
+      <h3>Follow the biggest folder</h3>
+      <p>Highlight <code>target/</code> and press <kbd>i</kbd> for details.
+        Sweep recognizes Rust build output from the nearby <code>Cargo.toml</code> and the
+        <code>CACHEDIR.TAG</code> inside. Press <kbd>Esc</kbd>, then <kbd>Enter</kbd> to look inside without scanning again.</p>
+      <a class="text-link" href="#rows" data-example="explore" hidden>Try it in the demo <span aria-hidden="true">↑</span></a>
+    </div>
+    <div class="example-visual tree" role="group" aria-label="Sample project tree">
+      <div><span class="folder" aria-hidden="true"></span> demo/</div>
+      <div><span class="branch">├─</span> Cargo.toml</div>
+      <div><span class="branch">└─</span> <strong>target/</strong><span>8.0 GB</span></div>
+      <div><span class="branch">   ├─</span> debug/<span>5.6 GB</span></div>
+      <div><span class="branch">   ├─</span> release/<span>2.4 GB</span></div>
+      <div><span class="branch">   └─</span> CACHEDIR.TAG<span>0 B</span></div>
+    </div>
+  </article>
+  <article class="example">
+    <div>
+      <h3>Read the numbers</h3>
+      <p>Two hard links can point to one 300&nbsp;MB file. Allocated space counts blocks per path.
+        Logical size measures file length. Unique counts the same allocation once.</p>
+      <p>Deleting a file may free less space than you see here. Other links, APFS clones and snapshots can keep its blocks in use.</p>
+      <a class="text-link" href="https://github.com/ziflex/sweep/blob/main/docs/accounting.md">Storage accounting <span class="external" aria-hidden="true"></span></a>
+    </div>
+    <div class="example-visual measures">
+      <p>One file · Two hard links</p>
+      <div>Allocated <span class="bar"><span></span></span>600 MB</div>
+      <div>Logical <span class="bar"><span></span></span>600 MB</div>
+      <div>Unique <span class="bar"><span></span></span>300 MB</div>
+      <small>Assumes 300 MB in length and allocated blocks.</small>
+    </div>
+  </article>
+  <article class="example">
+    <div>
+      <h3>Review what you marked</h3>
+      <p>Press <kbd>Space</kbd> on <code>target/</code> and <code>node_modules/</code> to mark 12.6&nbsp;GB.
+        Mark <code>debug/</code> inside <code>target/</code> too and the total stays the same.
+        The <strong>≥</strong> next to <code>.cache/</code> means Sweep could only measure part of it.</p>
+      <p>Exploring, marking and <a href="https://github.com/ziflex/sweep/blob/main/README.md#review-cargo-build-output">Cargo Review</a>
+        are read-only. Permanent deletion requires a separate confirmation in the native Apple silicon explorer,
+        an ordinary account and writable local APFS. It bypasses Trash and can’t be undone.</p>
+      <a class="text-link" href="https://github.com/ziflex/sweep/blob/main/docs/execution.md">How confirmation works <span class="external" aria-hidden="true"></span></a>
+    </div>
+    <div class="example-visual receipt">
+      <div><b>∗</b> target/ <span>8.0 GB</span></div>
+      <div class="nested"><b>∗</b> └─ debug/ <span>included</span></div>
+      <div><b>∗</b> node_modules/ <span>4.6 GB</span></div>
+      <div class="sum">Allocated <strong>12.6 GB</strong></div>
+      <small>3 marks · 1 nested folder counted once</small>
+    </div>
+  </article>
+</section>
+
+<div class="start">
+  <div class="content steps">
+    <section aria-labelledby="install">
+      <p class="overline">01 / From source</p>
+      <h2 id="install" tabindex="-1">Install Sweep</h2>
+      <p>On an Apple silicon Mac, install Apple’s Command Line Tools or Xcode and put
+        <a href="https://rustup.rs/">rustup</a> on your PATH. From the root of a
+        <a href="https://github.com/ziflex/sweep/tree/main">Sweep checkout</a>, run these commands.</p>
+      <div class="command">
+        <pre><code>rustup toolchain install
+cargo install --locked --path .
+sweep version</code></pre>
+        <button aria-describedby="install" hidden>Copy</button>
+      </div>
+      <p class="note">The checkout pins the Rust toolchain. Cargo normally installs Sweep in <code>~/.cargo/bin</code>.</p>
+      <a class="text-link" href="https://github.com/ziflex/sweep/blob/main/docs/cli.md#installation">Installation guide <span class="external" aria-hidden="true"></span></a>
+    </section>
+    <section aria-labelledby="quick-start">
+      <p class="overline">02 / First run</p>
+      <h2 id="quick-start" tabindex="-1">Quick start</h2>
+      <p>Choose a small project directory. From there, print a short report, then open the interactive explorer in your terminal.</p>
+      <div class="command">
+        <pre><code>sweep scan . --depth 1 --top 10
+sweep explore .</code></pre>
+        <button aria-describedby="quick-start" hidden>Copy</button>
+      </div>
+      <p class="note">Move with the arrows. Press <kbd>Enter</kbd> to open, <kbd>i</kbd> for details, <kbd>Esc</kbd> to go back and <kbd>q</kbd> to quit.</p>
+      <a class="text-link" href="https://github.com/ziflex/sweep/blob/main/docs/tui.md#keymap">Keyboard shortcuts <span class="external" aria-hidden="true"></span></a>
+    </section>
+  </div>
+</div>
