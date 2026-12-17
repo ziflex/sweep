@@ -1,10 +1,10 @@
  PERMANENT DELETION · NO UNDO
  3 entries · 1 root · 0 warnings
+ Sweep checks each entry as it goes.
+ A stop won't undo earlier deletions.
  Snapshot · 4.1 KB logical · 12.3 KB
  allocated per path
  Space released is unknown.
  Selected roots · includes hidden items
- directory + contents  /r/build
- Protection checks passed. Entries
- [ Cancel ]    Delete              1 / 7
+ [ Cancel ]    Delete              1 / 5
  ↑↓ scroll  ←→ choose  Enter  Esc cancel

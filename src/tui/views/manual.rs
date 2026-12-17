@@ -8,8 +8,25 @@ pub(in crate::tui) fn manual_width(width: u16) -> usize {
     usize::from(width.saturating_sub(2)).max(1)
 }
 
-pub(in crate::tui) fn manual_height((w, h): (u16, u16)) -> usize {
-    usize::from(super::body_rect(Rect::new(0, 0, w, h)).height)
+fn caution(width: u16) -> &'static [&'static str] {
+    const FULL: &str = "Sweep checks each entry as it goes. A stop won't undo earlier deletions.";
+    if manual_width(width) >= FULL.len() {
+        &[FULL]
+    } else {
+        &[
+            "Sweep checks each entry as it goes.",
+            "A stop won't undo earlier deletions.",
+        ]
+    }
+}
+
+pub(in crate::tui) fn manual_height((w, h): (u16, u16), page: &Page) -> usize {
+    let height = usize::from(super::body_rect(Rect::new(0, 0, w, h)).height);
+    if *page == Page::Confirm {
+        height.saturating_sub(caution(w).len())
+    } else {
+        height
+    }
 }
 
 pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
@@ -21,7 +38,6 @@ pub(in crate::tui) fn sweep_lines(s: &Sweep, size: (u16, u16)) -> Vec<String> {
             if !r.detail.is_empty() {
                 lines.push(r.detail.clone());
             }
-            lines.push("Operation order".into());
             lines
         }
         Page::Confirm => s
@@ -44,9 +60,6 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
     for root in &p.roots {
         lines.extend(wrap(root));
     }
-    lines.extend(wrap(
-        "Protection checks passed. Entries will be checked again.",
-    ));
     if !p.warnings.is_empty() {
         lines.push("Classification · advisory".into());
         for warning in &p.warnings {
@@ -162,12 +175,12 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
     let s = &a.sweep;
     let w = area.width as usize;
     let layout = footer::layout(area);
-    let body = super::body_rect(area);
+    let mut body = super::body_rect(area);
     let line = |value: &str, style| Line::styled(format!(" {}", text::fit(value, w - 1)), style);
     if matches!(s.page, Page::Preparing | Page::Running) {
         let mut rows = vec![
             if s.page == Page::Preparing {
-                line(" Sweep · checking selection ", t.cursor())
+                line(" Sweep · reviewing snapshot ", t.cursor())
             } else {
                 line(
                     " Sweep · permanent deletion ",
@@ -189,7 +202,14 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
         };
         f.render_widget(Paragraph::new(rows), layout.content);
         f.render_widget(
-            Paragraph::new(line("A running call can still finish.", t.warn())),
+            Paragraph::new(line(
+                if s.page == Page::Preparing {
+                    "Snapshot only · nothing deleted."
+                } else {
+                    "A running call can still finish."
+                },
+                t.warn(),
+            )),
             layout.status,
         );
         f.render_widget(Paragraph::new(footer::line(t, &[keys], w)), layout.keys);
@@ -325,6 +345,14 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
         (footer::right(heading, compact, w, t), status)
     };
     f.render_widget(Paragraph::new(vec![title, subtitle]), layout.content);
+    if s.page == Page::Confirm {
+        // Keep the partial-deletion warning in view at every scroll position.
+        let notes = caution(area.width);
+        let lines: Vec<_> = notes.iter().map(|v| line(v, t.warn())).collect();
+        f.render_widget(Paragraph::new(lines), body);
+        body.y += notes.len() as u16;
+        body.height = body.height.saturating_sub(notes.len() as u16);
+    }
     let style = if s.page == Page::Blocked {
         t.warn()
     } else {

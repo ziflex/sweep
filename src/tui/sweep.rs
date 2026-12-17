@@ -157,6 +157,7 @@ fn reason(err: engine::Error) -> String {
         Empty => "Select at least one entry",
         Stale => "The scan or selection changed. Review again",
         Incomplete => "Incomplete scan or identity evidence. Rescan before retrying",
+        UnverifiedEpoch => "Creation time missing or epoch unverified",
         Changed => "The entry, parent or spelling changed. Rescan before retrying",
         Overlap => "Two marks reach one location by different paths. Unmark one and review again",
         Unexpected => "Directory contents changed. Rescan before retrying",
@@ -204,37 +205,90 @@ fn blocked_reason(scan: &ScanResult, err: engine::Error, current: Option<NodeId>
 }
 
 // Store node references, not expanded paths for an entire failed subtree.
-// Only the visible rows need escaped names, even after refresh.
+// Format only visible summaries and details, even after refresh.
+#[derive(Debug, Clone)]
+struct SummaryRow {
+    group: usize,
+    first: Option<usize>,
+    count: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Diagnostics {
     scan: Arc<ScanResult>,
     groups: Vec<engine::BlockedGroup>,
-    index: Vec<(usize, Option<usize>)>,
-    // Skipped groups left the selection. Never label them as selected.
+    summaries: Vec<SummaryRow>,
+    details: Vec<(usize, usize)>,
     skipped: bool,
 }
+
 impl Diagnostics {
     fn new(scan: Arc<ScanResult>, groups: Vec<engine::BlockedGroup>) -> Self {
-        let mut index = Vec::new();
+        let mut summaries = Vec::new();
+        let mut details = Vec::new();
         for (i, g) in groups.iter().enumerate() {
-            index.push((i, None));
-            index.extend((0..g.findings.len()).map(|j| (i, Some(j))));
+            summaries.push(SummaryRow {
+                group: i,
+                first: None,
+                count: 0,
+            });
+            // Never merge two causes just because both are Incomplete.
+            // First occurrence in raw path order determines the example.
+            let mut by_reason = std::collections::HashMap::new();
+            let mut rows = Vec::with_capacity(g.findings.len());
+            for (j, f) in g.findings.iter().enumerate() {
+                let key = (Self::explanation(&scan, f), f.source);
+                let row = *by_reason.entry(key).or_insert_with(|| {
+                    summaries.push(SummaryRow {
+                        group: i,
+                        first: Some(j),
+                        count: 0,
+                    });
+                    summaries.len() - 1
+                });
+                summaries[row].count += 1;
+                rows.push(row);
+            }
+            for (j, row) in rows.into_iter().enumerate() {
+                if summaries[row].count > 1 {
+                    details.push((i, j));
+                }
+            }
         }
         Self {
             scan,
             groups,
-            index,
+            summaries,
+            details,
             skipped: false,
         }
     }
+
     fn skipped(mut self) -> Self {
         self.skipped = true;
         self
     }
-    fn row(&self, i: usize) -> Option<String> {
-        let &(group, j) = self.index.get(i)?;
-        let g = &self.groups[group];
-        let Some(j) = j else {
+
+    fn explanation(scan: &ScanResult, f: &engine::Finding) -> String {
+        let mut value = match f.source {
+            engine::CheckSource::Enclosing(None) => {
+                "Enclosing directory outside scan · identity unavailable".into()
+            }
+            engine::CheckSource::Enclosing(Some(_)) => {
+                "Enclosing directory identity unavailable".into()
+            }
+            engine::CheckSource::Entry => blocked_reason(scan, f.error, Some(f.node)),
+        };
+        if f.unchecked_contents {
+            value.push_str(" · Contents not fully checked.");
+        }
+        value
+    }
+
+    fn summary(&self, i: usize) -> Option<String> {
+        let row = self.summaries.get(i)?;
+        let g = &self.groups[row.group];
+        let Some(j) = row.first else {
             return Some(format!(
                 "{} · {}",
                 match (self.skipped, self.scan.node(g.root).is_dir()) {
@@ -247,37 +301,39 @@ impl Diagnostics {
             ));
         };
         let f = &g.findings[j];
-        let mut value = match f.source {
-            engine::CheckSource::Enclosing(None) => "  Enclosing directory outside scan · ".into(),
-            engine::CheckSource::Enclosing(Some(_)) if f.node == g.root => {
-                "  Directory binding failed · ".into()
-            }
-            engine::CheckSource::Enclosing(Some(_)) => {
-                format!("  Directory check · {} · ", path(&self.scan, f.node))
-            }
-            _ if g.root == f.node => String::from("  "),
-            _ => format!("  Blocked entry · {} · ", path(&self.scan, f.node)),
+        let reason = Self::explanation(&self.scan, f);
+        let id = match f.source {
+            engine::CheckSource::Enclosing(Some(parent)) => parent,
+            _ => f.node,
         };
-        if f.source != engine::CheckSource::Snapshot {
-            value.push_str(&match f.error {
-                engine::Error::Io(e) if e == libc::ENOENT => "Path no longer found. Rescan.".into(),
-                engine::Error::Io(_) => {
-                    format!("Could not read · {}", reason(f.error))
-                }
-                engine::Error::Protected => "Protected location or home directory".into(),
-                engine::Error::Changed => match f.source {
-                    engine::CheckSource::Entry => "Entry changed. Rescan before retrying.".into(),
-                    _ => "Directory or spelling changed. Rescan before retrying.".into(),
-                },
-                _ => reason(f.error),
-            });
+        Some(if row.count > 1 {
+            format!(
+                "  {} × {reason} · example {} · see Details",
+                row.count,
+                path(&self.scan, id)
+            )
+        } else if id == g.root {
+            format!("  {reason}")
         } else {
-            value.push_str(&blocked_reason(&self.scan, f.error, Some(f.node)));
+            format!("  Blocked entry · {} · {reason}", path(&self.scan, id))
+        })
+    }
+
+    fn details_len(&self) -> usize {
+        self.details.len() + usize::from(!self.details.is_empty())
+    }
+
+    fn detail(&self, i: usize) -> Option<String> {
+        if i == 0 && !self.details.is_empty() {
+            return Some("Details · all entries with repeated reasons".into());
         }
-        if f.unchecked_contents {
-            value.push_str(" · Contents not fully checked.");
-        }
-        Some(value)
+        let &(group, index) = self.details.get(i.checked_sub(1)?)?;
+        let f = &self.groups[group].findings[index];
+        Some(format!(
+            "  {} · {}",
+            path(&self.scan, f.node),
+            Self::explanation(&self.scan, f)
+        ))
     }
 }
 
@@ -331,7 +387,9 @@ impl Record {
                     || (a.call.is_ok() && a.observed != engine::Observation::Absent)
                     || (a.call.is_err() && a.observed != engine::Observation::Remains)
             });
-        let cancelled = matches!(r.stopped, Some((_, engine::Error::Cancelled)));
+        let cancelled = r
+            .stopped
+            .is_some_and(|(_, f)| f.error == engine::Error::Cancelled);
         let outcome = if uncertain {
             if r.partial() {
                 Outcome::PartiallyUncertain
@@ -348,7 +406,10 @@ impl Record {
             }
         } else if cancelled {
             Outcome::Cancelled
-        } else if r.attempts.is_empty() && !matches!(r.stopped, Some((_, engine::Error::Internal)))
+        } else if r.attempts.is_empty()
+            && !r
+                .stopped
+                .is_some_and(|(_, f)| f.error == engine::Error::Internal)
         {
             Outcome::Rejected
         } else {
@@ -362,8 +423,20 @@ impl Record {
             r.unattempted().len()
         );
         let mut detail = String::new();
-        if let Some((id, e)) = r.stopped {
-            detail = reason(e);
+        if let Some((id, failure)) = r.stopped {
+            detail = reason(failure.error);
+            match failure.source {
+                engine::CheckSource::Enclosing(Some(p)) => {
+                    detail.push_str(&format!(
+                        " · Directory check · {}",
+                        path(r.request.scan(), p)
+                    ));
+                }
+                engine::CheckSource::Enclosing(None) => {
+                    detail.push_str(" · Enclosing directory outside scan")
+                }
+                engine::CheckSource::Entry => {}
+            }
             if let Some(id) = id {
                 detail.push_str(&format!(" · {}", path(r.request.scan(), id)));
             }
@@ -432,24 +505,42 @@ impl Record {
         summary
     }
     pub(super) fn len(&self) -> usize {
-        self.report.as_ref().map_or(0, |r| r.request.order().len())
-            + self.skipped.as_ref().map_or(0, |s| 1 + s.index.len())
+        self.report
+            .as_ref()
+            .map_or(0, |r| 1 + r.request.order().len())
+            + self
+                .skipped
+                .as_ref()
+                .map_or(0, |s| 1 + s.summaries.len() + s.details_len())
     }
-    pub(super) fn entry(&self, i: usize) -> Option<String> {
-        let operations = self.report.as_ref().map_or(0, |r| r.request.order().len());
-        if i >= operations {
-            let list = self.skipped.as_ref()?;
-            return if i == operations {
-                Some(format!(
+    pub(super) fn entry(&self, mut i: usize) -> Option<String> {
+        // Keep skipped summaries above even a very long operation list.
+        // The complete list of repeated paths follows the receipt.
+        if let Some(list) = &self.skipped {
+            if i == 0 {
+                return Some(format!(
                     "Skipped groups · {} · outside this request",
                     list.groups.len()
-                ))
-            } else {
-                list.row(i - operations - 1)
-            };
+                ));
+            }
+            i -= 1;
+            if i < list.summaries.len() {
+                return list.summary(i);
+            }
+            i -= list.summaries.len();
         }
-        let r = self.report.as_ref()?;
-        let id = *r.request.order().get(i)?;
+        let Some(r) = &self.report else {
+            return self.skipped.as_ref()?.detail(i);
+        };
+        if i == 0 {
+            return Some("Operation order".into());
+        }
+        i -= 1;
+        let operations = r.request.order();
+        if i >= operations.len() {
+            return self.skipped.as_ref()?.detail(i - operations.len());
+        }
+        let id = operations[i];
         let state = if i < r.removed {
             "removed"
         } else if r.interrupted_step == Some(id) {
@@ -594,7 +685,7 @@ impl App {
             let anchor = *s
                 .preview_anchor
                 .get_or_insert_with(|| s.lines.iter().take(s.scroll).map(String::len).sum());
-            let height = super::views::manual_height(self.size);
+            let height = super::views::manual_height(self.size, &s.page);
             if height == 0 {
                 return;
             }
@@ -714,8 +805,9 @@ impl App {
             blocked
                 .groups
                 .sort_by_cached_key(|g| locate::path_of(&blocked.scan, g.root));
+            blocked = Diagnostics::new(blocked.scan, blocked.groups);
         }
-        let skipped = Diagnostics::new(blocked.scan, blocked.groups).skipped();
+        let skipped = blocked.skipped();
         self.selection.set = ids;
         self.selection_changed();
         self.sweep.original = Some(original);
@@ -849,7 +941,7 @@ impl App {
                             let s = &mut self.sweep;
                             s.page = Page::Running;
                             s.drawn = false;
-                            s.progress = "Validating".into();
+                            s.progress = "Checking account and home".into();
                             s.counts.clear();
                             s.current.clear();
                             s.action = Some(Action::Commit(Affirmed(())));
@@ -901,7 +993,7 @@ impl App {
         if s.paged() {
             s.scroll_report(self.size, k);
         } else {
-            let h = super::views::manual_height(self.size);
+            let h = super::views::manual_height(self.size, &s.page);
             if h > 0
                 && let Some(i) =
                     super::app::scroll_key(k, s.scroll, h, s.lines.len().saturating_sub(h))
@@ -1023,6 +1115,6 @@ impl App {
         self.sweep_reported() && !self.sweep.refreshing
     }
     pub(crate) fn sweep_removing(&self) -> bool {
-        self.sweep.page == Page::Running && self.sweep.progress == "Deleting permanently"
+        self.sweep.page == Page::Running && self.sweep.progress == "Verifying and deleting"
     }
 }

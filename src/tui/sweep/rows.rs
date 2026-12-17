@@ -101,8 +101,13 @@ impl Sweep {
             + match self.page {
                 Page::Report => self.record.as_ref().map_or(0, |r| r.len()),
                 Page::Blocked | Page::Confirm => {
-                    self.blocked_groups.as_ref().map_or(0, |b| b.index.len())
-                        + self.skipped.as_ref().map_or(0, |s| 1 + s.index.len())
+                    self.blocked_groups
+                        .as_ref()
+                        .map_or(0, |b| b.summaries.len() + b.details_len())
+                        + self
+                            .skipped
+                            .as_ref()
+                            .map_or(0, |s| 1 + s.summaries.len() + s.details_len())
                 }
                 _ => 0,
             }
@@ -118,29 +123,43 @@ impl Sweep {
             return self.record.as_ref()?.entry(i);
         }
         if let Some(b) = &self.blocked_groups {
-            if i < b.index.len() {
-                return b.row(i);
+            if i < b.summaries.len() {
+                return b.summary(i);
             }
-            i -= b.index.len();
+            i -= b.summaries.len();
         }
         if let Some(s) = &self.skipped {
             if i == 0 {
                 return Some(format!("Skipped groups · {}", s.groups.len()));
             }
             i -= 1;
-            if i < s.index.len() {
-                return s.row(i);
+            if i < s.summaries.len() {
+                return s.summary(i);
             }
-            i -= s.index.len();
+            i -= s.summaries.len();
         }
-        self.lines.get(i).cloned()
+        // Summaries precede the reduced review. Long lists of individual
+        // paths belong after the totals, included roots and warnings.
+        if self.page == Page::Confirm {
+            if i < self.lines.len() {
+                return self.lines.get(i).cloned();
+            }
+            i -= self.lines.len();
+        }
+        if let Some(b) = &self.blocked_groups {
+            if i < b.details_len() {
+                return b.detail(i);
+            }
+            i -= b.details_len();
+        }
+        self.skipped.as_ref()?.detail(i)
     }
     fn layout(&self, (width, height): (u16, u16)) -> Rows<impl Fn(usize) -> String + '_> {
         Rows {
             len: self.page_len(),
             width: views::manual_width(width),
             // The report keeps its guidance on the last body row.
-            height: views::manual_height((width, height))
+            height: views::manual_height((width, height), &self.page)
                 .saturating_sub(usize::from(self.page == Page::Report))
                 .max(1),
             text: |i| self.row_text(i).unwrap_or_default(),

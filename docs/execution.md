@@ -9,10 +9,10 @@ read-only. See the [controls and screenshots](tui.md#manual-sweep) and
 ## Confirmation boundary
 
 1. `W` captures the ordinary marked set from the installed result outside
-   Review. The worker prepares one request and performs read-only preflight
-   with the same hard protections as execution. A veto gives a diagnostic
-   and no confirmation option. The displayed totals use stored logical
-   and per-path allocated bytes of the effective roots.
+   Review. The worker uses only that snapshot. It checks the marks,
+   groups blockers and sums stored logical and per-path allocated bytes
+   for the effective roots. Neither `W` nor `s` creates a native backend
+   or reads the filesystem. A blocked request has no confirmation option.
 2. The confirmation opens on **Cancel**. A deliberate focus change and
    a subsequent Enter on **Delete** are required. The input
    thread timestamps events when it reads them. Right, Tab or BackTab can
@@ -27,33 +27,32 @@ read-only. See the [controls and screenshots](tui.md#manual-sweep) and
    result and selection. Confirmation has no reusable representation.
    The UI blocks changes until completion. Neither preparing nor
    cancelling the preview issues an operation.
-4. The worker obtains fresh account and filesystem evidence. The executor
-   checks the captured selection again and repeats full validation before
-   issuing any removal step. One consumed step permits one descriptor-relative
-   call. Nothing discovered during validation expands the reviewed scope.
+4. The executor checks the captured selection again before creating a
+   native backend. Account and home checks cover the request before
+   the first effect. Then Sweep verifies and deletes in one traversal.
+   A stop leaves earlier deletions in place. The confirmation keeps this
+   warning visible while scrolling. Each consumed step permits at most
+   one descriptor-relative call.
 
 ## Read-only blocker collection
 
-The serial worker walks the selected scopes in scan order, using the same
-snapshot checks and native inspection as ordinary preflight. Each outermost
-mark owns its explicitly marked descendants. A blocker record identifies
-that group, the failed check, the known entry or directory and any incomplete
-coverage. Progress is sampled separately and never determines membership.
-Snapshot evidence remains available below a failed binding. Live checks
-stop at that binding and continue on independently verifiable branches.
-A directory mismatch alone does not identify a changed child.
-When a directory check fails above a mark, the diagnostic names the
-directory if the scan has a node for it. Otherwise it identifies the
-enclosing check outside the scan. A failed descriptor path read carries
-its I/O error, distinct from a verified spelling mismatch.
-A protected selected folder is reported once. Its contents get no live
-check and no separate entries. The walk still records them for the
-overlap and provider-panic checks.
+Each outermost mark owns its explicitly marked descendants. The worker
+checks recorded identities, ancestry, raw components, scan coverage,
+mount boundaries, supported kinds, protected paths and overlap. A protected
+root gets one diagnostic. The worker still checks the subtree for overlap
+and recorded provider panics. Progress never determines membership.
+
+Under each affected selection, a repeated reason has a count and the first
+affected path in raw path order. **Details** lists every such path, including
+the example, below the summaries and any reduced review or operation list.
+Scroll or press End to reach the last page. Incomplete readings retain
+their specific reasons. A missing enclosing identity names the directory
+when recorded, or identifies a gap above the materialized tree.
 
 A completed pass can return either a request or grouped diagnostics. Only
 the latter can offer **Review remaining**, and only with both blocked and
-independent groups. Account or backend initialization failure, interruption,
-cancellation, invalid state, worker loss or ambiguous overlap prevents
+independent groups. Interruption, cancellation, invalid state, worker
+loss or ambiguous overlap prevents
 any split. This includes a provider panic recorded in the selected scope
 even below another blocker. It also includes a marked entry whose parent
 identity is unknown, because no second spelling of it could be detected.
@@ -63,14 +62,15 @@ A blocked result carries no executable request.
 
 Pressing `s` replaces ordinary marks with the remaining explicit marks
 through the normal revision and accounting update. A fresh worker job
-constructs a new backend and checks that exact selection together. Each
-additional exclusion requires another explicit `s`. Skipped groups stay
+recomputes the request, totals and warnings for exactly those marks from
+the same scan. Skipped groups stay
 visible above the reduced review. Cancelling or leaving for Selection or
 Rescan restores the original marks with a new revision only if the same
 scan, revision and reduced membership still match. A newer edit wins.
 
-After confirmation the executor stops at the first failure, including
-during full revalidation. There is no skip or retry during execution.
+Account, volume and drift failures arrive after confirmation. The executor
+stops at the first failure, uncertainty or cancellation. It cannot skip a
+group, extend the selection or retry.
 Skipped groups and their reasons are displayed separately from operation
 results, including in `V`. They never count as failed or unattempted.
 
@@ -87,8 +87,9 @@ parent identity and exact name for a nondirectory. Each selected hard
 link has its own operation, regardless of where accounting attributes
 unique bytes. An overlapping descendant never adds another operation.
 
-Use only scanned entries with strong device, inode and birth time.
-Reject missing evidence, exclusions, repeat visits, conflicting tree
+Require device, inode and birth time for every entry. Only regular files
+can use [explicit epoch evidence](#epoch-creation-times). Reject missing
+evidence, exclusions, repeat visits, conflicting tree
 attachments, filesystem boundaries and incomplete listings in the operation.
 A requested symlink's no-follow warning is expected. A complete selection
 can stand independently of an unrelated unreadable tree. No new entry
@@ -106,6 +107,28 @@ their independent rules, including writer checks. Their handles, reports
 and affirmative evidence can never initiate removal. The executor neither
 enumerates processes nor runs tools.
 
+## Epoch creation times
+
+A zero in `st_birthtime` cannot distinguish a missing field from an
+archive normalized to 1970. The bulk reader requires the returned
+`ATTR_CMN_CRTIME` bit and an actual `(0, 0)` timespec in a successful
+regular-file record. The same record must include the stored name, device,
+file ID, kind, permissions, modification and change times, data length and
+link count. A returned zero mtime is valid. The `fstatat` reader, stat
+fallback and direct file roots corroborate a zero birth time with a
+parent-relative `getattrlistat` lookup with `FSOPT_NOFOLLOW`. Failed or
+contradictory corroboration leaves the epoch unverified. See the
+[Darwin attribute contract](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/getattrlist.2).
+
+The arena stores this evidence separately. Conflicting birth observations
+for the inode, missing evidence on a peer, inconsistent metadata or
+impossible link counts block the exception. At removal the stored spelling
+lookup must supply fresh returned bits. Its metadata must agree with
+no-follow stat and the reviewed file, allowing only the expected changes
+after confirmed unlinks of other names. Missing evidence stops the request.
+Sweep never sets times. `AllocId::weak()`, sharing, rescan reconciliation,
+Cargo planning and live qualification retain their conservative zero rule.
+
 ## Hard protections
 
 | Subject | Behavior |
@@ -121,11 +144,12 @@ Documents, Desktop and working directories remain eligible. Normal OS
 permissions decide access. There is no additional per-file ownership
 requirement, privilege elevation, permission repair or delegation.
 
-**R3 protection review.** Retain all R1 checks. A user can select an
+**When checks apply.** A user can select an
 ordinary file in a project, an individual hard link, a symlink or an entire
-complete build directory. Selecting an enclosing home, a protected system
-location or a tree containing unsupported entries blocks confirmation of
-that selection. A fresh review can omit the entire affected group.
+complete build directory. A protected system location or a tree containing
+unsupported entries blocks confirmation. A reduced review can exclude a
+whole affected group. A home or enclosing selection stops the entire
+confirmed request before the first effect, even if it sorts last.
 A writable shared directory can contain files owned by someone
 else. Local APFS can also host synced data, application state and private
 documents. Neither a successful check nor an absent label implies that
@@ -136,49 +160,56 @@ The blanket protection of `/private/var` also excludes per-user temporary
 caches under `/private/var/folders`. The veto on special objects can block
 an otherwise ordinary directory containing a socket.
 Both are conservative usability costs. Selecting individual supported
-siblings remains possible outside protected trees. A successful preview
-checks identity and structure but cannot promise that the OS will allow
-every operation. For example, a readable, non-writable module directory
+siblings remains possible outside protected trees. The snapshot
+cannot establish current identity, membership or permissions. For example, a readable, non-writable module directory
 can stop execution after earlier entries were removed.
 
 ## Operation and cost
 
-1. Validate the reviewed parent chain, including the scanner's private
-   per-tree resolution evidence. Reopen the parent read-only with
-   `O_DIRECTORY | O_NOFOLLOW_ANY`. Check its strong identity, descriptor
-   path and mounted filesystem. On first binding of an enclosing parent
-   check each recorded ancestor. Require the stored final spelling via
-   descriptor-relative no-follow attributes and examine the entry with
-   no-follow metadata. No regular file contents are opened.
-2. During preflight open each selected directory relative to the verified
-   parent without following links. Compare its descriptor, mount evidence
-   and complete raw child set with the scan. Reject additions, omissions,
-   duplicate names, failed reads and changes across enumeration. Check
-   kind, mode and timestamps. For nondirectories also compare logical
-   length and link count. Access times do not participate.
-3. Before each effect, repeat binding and live checks. Track parent
-   timestamps after successful changes and expected link-count decrements
-   by allocation. A prior unlink can change the surviving link's ctime.
-   Continue to check identity, mode, size, mtime and remaining count.
-   Require a fresh empty enumeration before a directory operation.
-4. Dispatch one `rustix::fs::unlinkat` at the verified parent with one
-   raw component. Use `REMOVEDIR` only for directories. Recheck the name
-   and parent after return. Stop on any failure or unresolved effect.
-   There is no retry, alternative spelling, rollback or automatic resume.
+The snapshot walk builds an iterative postorder list and records where
+to enter each directory, outermost first, before the first operation in
+its subtree. An empty directory is entered just before its own removal.
+The live driver consumes this order once.
 
-The worklist and report are bounded by reviewed entries. Iterative
-postorder uses the existing sorted arena. Each directory is listed at
-preflight and checked for emptiness at removal. Child lookup is a binary
-search. The driver keeps per-parent stamps and per-shared-allocation
-decrements. No call enumerates every sibling to remove a single file.
-The adapter holds at most three directory descriptors at once. Reopening
-and checking a path costs work proportional to path depth and retains
-the scanner's path length limitation.
+1. Resolve the account and home. Check the home against the precomputed
+   set of selected directory identities and check whether any effective
+   root encloses its canonical path. This requires no live selection walk.
+2. On reaching a branch, open the parent read-only with
+   `O_DIRECTORY | O_NOFOLLOW_ANY`. Verify strong identity, descriptor path
+   and writable local APFS. At the first binding of an enclosing parent
+   verify each recorded ancestor, including those above the scan root.
+   Require the stored spelling via no-follow attributes. Record parent
+   stamps only after verification, including for a standalone first file.
+3. Before changing a selected directory's contents, open it relative to
+   the verified parent without following links. Compare the descriptor,
+   timestamps, mode, volume and mount status. Enumerate its immediate raw
+   names once, matching each to a scanned child. Reject additions,
+   omissions, duplicates, failed reads and changes across enumeration.
+   Descendants are verified as their turns arrive.
+4. For each operation, reopen and verify the parent and check its stamp.
+   Check the entry's identity, kind, mode and times. For nondirectories
+   compare logical length and link count. A confirmed unlink can change
+   another link's ctime. Track decrements by allocation and still check
+   identity, mode, size, mtime and remaining count. Access times are
+   irrelevant. Require a fresh empty listing for directory removal.
+   Recheck the parent path and stamp and stat the name again immediately
+   before dispatch. No regular file contents are opened.
+5. Dispatch one `rustix::fs::unlinkat` at the verified parent with one
+   raw component. Use `REMOVEDIR` only for directories. Reconcile the name
+   and parent after return and advance the parent stamp and any link
+   decrement only on verified success. Stop on failure or uncertainty.
+   No alternative spelling, rollback or automatic resume is available.
+
+The worklist, stamps, link tracking and report are bounded by reviewed
+entries. Membership uses binary search in the sorted arena and a temporary
+set for one directory. No per-file sibling listing is needed. At most
+three directory descriptors are held at once. Reopening a path costs work
+proportional to its depth and retains the scanner's path length limit.
 
 ## Cancellation and observations
 
-Progress gives phase, current node, checked count, removed count and
-total operations. The final observation follows report construction.
+Snapshot progress samples visited entries. Live progress shows the
+phase, current node, confirmed count so far and total operations. The final observation follows report construction.
 Cancellation is cooperative between checks, listing reads and dispatches.
 A running syscall can finish. The driver records its return and reconciles
 that attempt before it stops issuing work.
@@ -194,12 +225,12 @@ The report retains the request and original order, one native result or
 errno per attempted operation, the subsequent observation (absent, still
 matching, changed or unknown), uncertainty and the first stop with its
 node when available. The untouched suffix is unattempted. No presence
-claim follows from that status. A preflight stop leaves every operation
-unattempted. A failed or uncertain call can follow successful removals.
+claim follows from that status. A failed global or first entry check
+leaves every operation unattempted. A failed or uncertain call can follow successful removals.
 Completion means all calls succeeded and the observed names were absent
 with consistent parent checks at those times.
 
-The report distinguishes rejection during validation, cancellation, a
+The report distinguishes rejection before mutation, cancellation, a
 failed call, an uncertain effect, a confirmed prefix with a stop, and
 full completion. A failed call can have an uncertain effect as well.
 A successful call followed by an inconclusive observation may have
@@ -247,6 +278,9 @@ counterexamples remain relevant.
   implicitly removed a newly arrived `._` child during a directory call
   despite an earlier empty observation. This effect may be unobservable
   afterward. See [E2](research/execution-safety/experiments.md#e2--a-directory-can-remove-an-unreviewed-child).
+- Normalized epoch times can match across extractions. If the filesystem
+  reuses an inode and every compared field also matches, these observations
+  cannot distinguish a replacement. Sweep never checks file contents.
 - Concurrent writers, alias changes, transient mounts and changes hidden
   by matching or refreshed metadata can evade detection. A successful
   result cannot establish continuous identity, byte equality, writer
@@ -271,9 +305,14 @@ preview, overlapping marks, an ordinary file, hidden content, a symlink,
 a hard link and refresh. It checks the remaining names, identities,
 contents and link count on disk independently of scanner output.
 `execute::fixtures::interactive_review_remaining` uses both readers in the
-same sandbox, changes a nested file after scanning and checks that only the
-reviewed sibling is removed. It verifies the skipped entries, sentinel,
-report replay and refreshed scan. Run
+same sandbox. A nested FIFO blocks one group in the snapshot. The test
+checks the removed sibling, skipped entries, sentinel, replay and refresh.
+`verified_epoch_files_and_replaced_identity` exercises 48 normalized
+files per reader plus hard links, a direct file root and a replacement with matching
+creation and modification times. `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix`
+checks the actual partial result after a later replacement.
+`wide_tree_and_deterministic_order` checks 4,096 leaf bindings, eight
+membership listings and eight emptiness checks. Run
 `cargo test --locked --lib tui::sweep::` for deterministic controls
 including pseudoterminal children with a gated simulated call. The keyboard
 cases send two raw Ctrl+C bytes through the master, with the cancellation

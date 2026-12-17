@@ -2,8 +2,13 @@
  17 selected · 1 blocked · 16 remaining
  Review skips whole blocked folders and all marks inside them.
  Selected folder · /r/app/git-shadow
-   Blocked entry · /r/app/git-shadow/index · Entry changed. Rescan before
- retrying.
+   4 × Creation time missing or epoch unverified · example /r/app/git-shadow/
+ index-0 · see Details
+ Details · all entries with repeated reasons
+   /r/app/git-shadow/index-0 · Creation time missing or epoch unverified
+   /r/app/git-shadow/index-1 · Creation time missing or epoch unverified
+   /r/app/git-shadow/index-2 · Creation time missing or epoch unverified
+   /r/app/git-shadow/index-3 · Creation time missing or epoch unverified
 
 
 
@@ -15,10 +20,5 @@
 
 
 
-
-
-
-
-
- Marks retained                                                            1 / 3
+ Marks retained                                                            1 / 8
  ↑↓ scroll · s Review remaining · 4 Selection · r rescan · Enter/Esc return

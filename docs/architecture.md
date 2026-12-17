@@ -287,12 +287,17 @@ nearest parent first. Gaps stay unavailable. The 88-byte arena record,
 overlap rules, aggregation and report formats are unchanged.
 
 The private executor shares the immutable scan. `Request::prepare_with`
-owns normalization and operation order. Preview uses that exact request
-and sums stored statistics for its disjoint roots. Each entry remains
+owns normalization and operation order. It records the postorder offset
+for entering each directory and retains directory identities for home
+protection. Preview uses that exact request and sums stored statistics
+for its disjoint roots. Each entry remains
 a namespace operation even if its allocation is shared. The private
 `authority` module consumes the request and an interactive decision.
-The native adapter accepts one consumed step. It holds at most a parent,
-a child and an enumeration descriptor. The synchronous driver owns the
+Only after checking the whole request against the account home does
+the driver enter the first branch. The adapter checks each directory's
+immediate names before touching its contents, binds each consumed step
+and checks emptiness again at directory removal. It holds at most a
+parent, a child and an enumeration descriptor. The synchronous driver owns the
 result even after cancellation. Abandonable scanner jobs cannot provide
 this guarantee. See [execution](execution.md).
 
@@ -338,7 +343,7 @@ attributes it actually returned. `platform::attrbuf::check` enforces:
 | traversal | `DIR_MOUNTSTATUS` | directories | mount table decides |
 | identity | `DEVID`, `FILEID` | non-directories | re-examine with `fstatat` |
 | accounting | `FILE_ALLOCSIZE`, and `FILE_DATALENGTH` or `FILE_TOTALSIZE` | non-directories | re-examine with `fstatat` |
-| descriptive | times, `ACCESSMASK`, link count | — | 0 = not reported |
+| descriptive | times, `ACCESSMASK`, link count | optional for accounting | stored as 0 when missing |
 
 A per-entry error also means re-examination. A value whose bit *was* returned
 is trusted even when it is 0 (an empty file), so "missing" and "zero" are
@@ -348,6 +353,17 @@ never confused. Re-examination is one descriptor-relative
 accounting with a defaulted `(0, 0)`. Directories are always re-examined
 (table above), so the contract applies to their bulk metadata only for
 traversal.
+
+**Explicit Unix epoch.** A spare flag in the 88-byte record preserves
+positive evidence for a regular file with epoch creation time. Bulk
+requires a complete set of returned identity and change attributes.
+For zero birth times the stat reader, stat fallback and direct regular
+file roots use a no-follow `getattrlistat` check on the parent descriptor.
+An unavailable or conflicting answer leaves ordinary accounting intact
+and cannot establish the flag. The allocation sort withholds the flag
+on inconsistent zero-key observations. Only [manual removal](execution.md#epoch-creation-times)
+uses this evidence, with fresh corroboration. The allocation key and
+`AllocId::weak()` stay unchanged.
 
 **Backend fallback.** If `getattrlistbulk` reports that the filesystem cannot
 serve it (`ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, `ENOSYS`) or returns a malformed
@@ -504,12 +520,12 @@ has no native factory. Fixture injection is compiled only for tests.
 `App` holds display state and a private transition. The runtime keeps
 the non-cloneable request. It checks the scan identity, membership
 revision and exact marked set at handoff. Selection changes and scan
-replacement discard preparation. A fresh backend repeats all live checks
-after confirmation. The source guard confines the executor import to
+replacement discard preparation. Only a confirmed job carries a backend
+factory. Neither review path has a live inspection phase. The source guard confines the executor import to
 `tui::sweep` and the single mutation statement to the Darwin adapter.
 
 One lazy serial worker takes one job at a time on a capacity-one channel.
-It prepares the request, checks protections, summarizes existing labels
+It prepares the request from the snapshot, groups blockers, summarizes labels
 and wraps preview paths off the UI thread. On confirmation it executes
 the reviewed order. An unsuccessful read-only preparation returns
 grouped checks or a request-wide failure. A complete partition can start a
@@ -771,7 +787,8 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 | Darwin process sampler (release PTY tests only) | proc_pidinfo task and descriptor samples | The supervisor samples its own child. Require a full task record and whole descriptor records within a fixed array. Reject saturated samples. |
 | `platform/darwin/processes.rs` (test child and observer) | `mmap`, one volatile byte read, `munmap`, `fcntl(F_SETLK/F_GETLK)` | Own 4096-byte fixture files. Check each mapping and keep it valid through the read. Unmap each once. The child locks its fixture and the observer queries the conflict using its own fd and a native flock buffer. |
 | `platform/darwin/removal.rs` | `getpwuid_r`, account record field and `CStr::from_ptr` | Check the result pointer and status before borrowing the account home from the live buffer. |
-| `platform/darwin/removal.rs` | `fcntl(F_GETPATH)`, `getattrlistat`, `fsid_t` conversion | Live directory fd and terminated component, fixed output buffers with checked lengths, two Darwin 32-bit words. |
+| `platform/darwin/attributes.rs` | `getattrlistat` | Live directory descriptor and terminated component, initialized attribute list, fixed writable buffer. Parse the returned length and attribute masks and compare the stored name. |
+| `platform/darwin/removal.rs` | `fcntl(F_GETPATH)`, `fsid_t` conversion | Live directory descriptor, fixed output buffer with checked length, two Darwin 32-bit words. |
 | `platform/darwin/removal.rs` (fixture only) | `mkfifo`, `getrusage`, `assume_init` | Fresh sandbox name and full writable record, initialized only after success. |
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
 

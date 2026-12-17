@@ -42,6 +42,7 @@ fn fields(m: fs::Metadata) -> Meta {
         ctime: m.ctime() * 1_000_000_000 + m.ctime_nsec(),
         atime: m.atime() * 1_000_000_000 + m.atime_nsec(),
         btime: created.as_nanos().try_into().unwrap(),
+        epoch_birth: false,
         mount_point: false, // Injected single-volume context throughout this replay.
     }
 }

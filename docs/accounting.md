@@ -48,7 +48,10 @@ to `unique_bytes` and show `duplicate_link` in `sweep files`.
   reused by a new file while the scan runs, two different files could share
   `(dev, ino)`. Birth time is part of the key, so they are merged only if the
   birth times are also equal (same nanosecond); the effect is limited to that
-  scan and can only *under*-count.
+  scan and can only *under*-count. A normalized Unix epoch can repeat
+  across extractions. [Manual removal](execution.md#epoch-creation-times)
+  checks explicit timestamps independently. Accounting keeps a zero
+  birth time weak even when the provider reported it explicitly.
 * **Hard links requested as roots (Rust, 1R.a).** Each requested path is a
   namespace *entry*; two hard links `a.txt` and `b.txt` passed as roots are
   two scanned roots, not a root and its `duplicate`. `logical_bytes` and
@@ -157,7 +160,7 @@ inside the selection and `paths` in the whole scan:
 
 | Condition | Reported as | Kind of statement |
 |---|---|---|
-| birth time 0 (the filesystem reported none) | *sharing uncertain* only | inode reuse cannot be told apart, so nothing else is claimed |
+| birth time 0 (unavailable or explicitly the Unix epoch) | *sharing uncertain* only | inode reuse cannot be told apart, so nothing else is claimed |
 | `paths > k` | *also linked from outside it* | **observed**: the scan saw the other paths |
 | `nlink_min ≠ nlink_max`, or `nlink_max < paths` | *sharing uncertain* | the link count changed during the scan, or more paths than links (a link removed or renamed while scanning) |
 | else `nlink_max > paths` | *has N more links not observed by this scan* | **inferred** from the kernel's consistently reported link count |

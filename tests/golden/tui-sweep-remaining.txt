@@ -1,9 +1,10 @@
  PERMANENT DELETION · NO UNDO
  32 entries · 16 roots · 0 warnings
+ Sweep checks each entry as it goes. A stop won't undo earlier deletions.
  Skipped groups · 1
  Skipped folder · /r/app/git-shadow
-   Blocked entry · /r/app/git-shadow/index · Entry changed. Rescan before
- retrying.
+   4 × Creation time missing or epoch unverified · example /r/app/git-shadow/
+ index-0 · see Details
  Snapshot · 160 B logical · 65.5 KB allocated per path
  Space released is unknown.
  Selected roots · includes hidden items
@@ -19,6 +20,5 @@
  directory + contents  /r/app/item-09
  directory + contents  /r/app/item-10
  directory + contents  /r/app/item-11
- directory + contents  /r/app/item-12
- [ Cancel ]    Delete                                         1 / 23 · 1 skipped
+ [ Cancel ]    Delete                                         1 / 27 · 1 skipped
  ↑↓ scroll · ←→ choose · Enter select · Esc cancel
