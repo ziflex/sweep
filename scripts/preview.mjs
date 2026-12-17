@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { readFile, readdir } from 'node:fs/promises';
 import { extname, join, relative, sep } from 'node:path';
-import { basePath } from './build.mjs';
+import { basePath, directories, files } from './build.mjs';
 
 const types = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript',
@@ -9,9 +9,14 @@ const types = {
 };
 
 export async function preview(out, base, port) {
-  const entries = await readdir(out, { recursive: true, withFileTypes: true });
-  const files = new Set(entries.filter(entry => entry.isFile())
-    .map(entry => relative(out, join(entry.parentPath, entry.name)).split(sep).join('/')));
+  // The source preview must never serve the checkout's Git or tooling files.
+  const available = new Set(files);
+  for (const dir of directories) {
+    const entries = await readdir(join(out, dir), { recursive: true, withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isFile()) available.add(relative(out, join(entry.parentPath, entry.name)).split(sep).join('/'));
+    }
+  }
   const server = createServer(async (request, response) => {
     const path = request.url.split('?')[0];
     if (path === base.slice(0, -1)) {
@@ -19,7 +24,7 @@ export async function preview(out, base, port) {
       return;
     }
     const name = path === base ? 'index.html' : path.slice(base.length);
-    const found = path.startsWith(base) && files.has(name);
+    const found = path.startsWith(base) && available.has(name);
     const file = found ? name : '404.html';
     try {
       const bytes = await readFile(out + '/' + file);
@@ -36,5 +41,7 @@ export async function preview(out, base, port) {
 }
 
 if (import.meta.main) {
-  await preview('dist', basePath(process.env.BASE_PATH), Number(process.env.PORT || 3000));
+  const source = process.argv.includes('--source');
+  await preview(source ? '.' : 'dist', source ? basePath() : basePath(process.env.BASE_PATH),
+    Number(process.env.PORT || 3000));
 }

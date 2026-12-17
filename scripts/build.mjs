@@ -1,50 +1,29 @@
-import { copyFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { initialState, project, rows } from '../sample.js';
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 
-const pages = [
-  {
-    name: 'index',
-    title: 'Sweep — Where did my disk space go?',
-    description: 'Explore a sample project, inspect build artifacts and see where your disk space went. Sweep is a terminal storage explorer for Apple silicon Macs.',
-  },
-  {
-    name: '404',
-    title: 'Page not found — Sweep',
-    description: 'Return to Sweep, the terminal storage explorer for Apple silicon Macs.',
-  },
-];
+const defaultBase = '/sweep/';
+export const files = ['index.html', '404.html', 'styles.css', 'site.js', 'explorer.js', 'sample.js', 'LICENSE'];
+export const directories = ['assets', 'fonts'];
 
-export function basePath(value = '/sweep/') {
+export function basePath(value = defaultBase) {
   if (!/^\/(?:[\w-]+\/)*$/.test(value)) {
     throw new Error('BASE_PATH must be / or a path such as /sweep/ with leading and trailing slashes.');
   }
   return value;
 }
 
-export async function build(out, base) {
-  const layout = await readFile('layout.html', 'utf8');
+export async function build(out, base = defaultBase) {
   await rm(out, { recursive: true, force: true });
-  await mkdir(out + '/fonts', { recursive: true });
-  await cp('assets', out + '/assets', { recursive: true });
-  for (const file of ['styles.css', 'site.js', 'explorer.js', 'sample.js', 'LICENSE']) {
-    await copyFile(file, out + '/' + file);
-  }
-  for (const font of ['figtree', 'montserrat', 'noto-sans-mono']) {
-    const source = 'node_modules/@fontsource-variable/' + font;
-    await copyFile(source + '/files/' + font + '-latin-wght-normal.woff2', out + '/fonts/' + font + '.woff2');
-    await copyFile(source + '/LICENSE', out + '/fonts/' + font + '-LICENSE.txt');
+  await mkdir(out, { recursive: true });
+  for (const path of [...files, ...directories]) {
+    await cp(path, out + '/' + path, { recursive: true });
   }
 
-  for (const page of pages) {
-    const file = page.name + '.html';
-    const content = await readFile(file, 'utf8');
-    const html = layout.replace('{{content}}', content.trim())
-      .replace('{{title}}', page.title)
-      .replace('{{description}}', page.description)
-      .replace('{{rows}}', rows(initialState()))
-      .replace('{{path}}', project.name)
-      .replaceAll('{{base}}', base);
-    await writeFile(out + '/' + file, html);
+  // Only the 404 needs absolute paths. Its URL can be arbitrarily deep.
+  if (base !== defaultBase) {
+    const page = await readFile('404.html', 'utf8');
+    const html = page.replaceAll('href="' + defaultBase, 'href="' + base)
+      .replaceAll('src="' + defaultBase, 'src="' + base);
+    await writeFile(out + '/404.html', html);
   }
 }
 

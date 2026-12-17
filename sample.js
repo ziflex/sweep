@@ -137,7 +137,7 @@ export function step(state, action) {
   }
 }
 
-// Shared by the static build and the browser. All text comes from the fixture.
+// Render the fixed sample after interaction. Tests compare the initial rows with index.html.
 export function rows(state) {
   const entries = state.directory.children;
   const max = Math.max(...entries.map(entry => entry.bytes ?? 0));
