@@ -56,13 +56,15 @@ The download is not signed with an Apple Developer ID and not notarized.
 macOS Gatekeeper may refuse to open it. Do not remove the quarantine
 attribute or change security settings to get around it. Instead, remove
 the blocked copy and use the source install at the same revision. The
-release notes and `INSTALL.txt` name the full commit:
+release notes and `INSTALL.txt` give the full SHA to use in place of
+`COMMIT`. Run the whole block in a folder where `sweep-source` does
+not already exist. If a step fails, stop and use a fresh folder for a retry.
 
 ```sh
-git clone https://github.com/ziflex/sweep.git sweep-source
-cd sweep-source
-git checkout --detach COMMIT
-rustup toolchain install
+git clone https://github.com/ziflex/sweep.git sweep-source &&
+cd sweep-source &&
+git checkout --detach COMMIT &&
+rustup toolchain install &&
 cargo install --locked --path .
 ```
 

@@ -113,7 +113,13 @@ second build path. Then it:
 8. Creates `DIR` with mode 0700 and copies the ZIP, `SHA256SUMS` and
    `symbols/sweep.dSYM` into it without replacing anything. Verifies the
    copies again, including the archive gate, and writes
-   `REHEARSAL-NOT-FOR-DISTRIBUTION.txt` last. A failure removes `DIR`.
+   `REHEARSAL-NOT-FOR-DISTRIBUTION.txt` last.
+
+Both package modes keep rollback active through temporary build cleanup
+and the final console flush. On failure, the command removes the directory
+it created. A forced termination or a filesystem error can leave output
+behind. The command reports a failed rollback without printing local paths.
+Use the output only after a zero exit, even if the report exists.
 
 The built, staged, archived, extracted, installed and PTY-tested
 executables have one SHA-256. The ZIP digest is separate. Never attach the
@@ -375,7 +381,8 @@ relabel or move rehearsal output into a release. Run again instead.
   the approved archive digest, pass the archive gate against the approved
   payload manifest, pass `shasum -a 256 -c`, and be the only two entries.
   `DIR/symbols/` and `DIR/UNSIGNED-RELEASE-CANDIDATE.txt` stay private.
-  The report is written last. Any failure removes `DIR`.
+  The report is written last. The same [rollback and exit status
+  rules](#local-package-rehearsal) apply.
 
 VERSION comes from the exported commit's `Cargo.toml`. It must match the
 workspace entry in `Cargo.lock` and the output of `sweep version`. A
@@ -445,13 +452,15 @@ ditto -x -k sweep-@VERSION@-aarch64-apple-darwin.zip .
 
 ## Unsigned
 
-This build is not signed with an Apple Developer ID and not notarized. macOS Gatekeeper may refuse to open it. Do not remove the quarantine attribute or change security settings to get around it. Instead, remove the blocked copy as `INSTALL.txt` shows and install from source at this revision:
+This build is not signed with an Apple Developer ID and not notarized. macOS Gatekeeper may refuse to open it. Do not remove the quarantine attribute or change security settings to get around it. Instead, remove the blocked copy as `INSTALL.txt` shows and install from source at this revision.
+
+Run the whole block in a folder where `sweep-source` does not already exist. If a step fails, stop and use a fresh folder for a retry.
 
 ```sh
-git clone https://github.com/ziflex/sweep.git sweep-source
-cd sweep-source
-git checkout --detach @REVISION@
-rustup toolchain install
+git clone https://github.com/ziflex/sweep.git sweep-source &&
+cd sweep-source &&
+git checkout --detach @REVISION@ &&
+rustup toolchain install &&
 cargo install --locked --path .
 ```
 

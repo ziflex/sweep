@@ -2,6 +2,7 @@
 """Build, verify and package the committed Sweep executable. See docs/release-build.md."""
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -488,7 +489,7 @@ def check_profile(r, home, steps):
     return expected
 
 
-def package(lab, dest, release=False):
+def package(lab, dest, rollback, release=False):
     """Rehearse the download path. With release, also prepare unsigned assets."""
     b = prepare(lab)
     print("version, help and JSON passed · packaging"
@@ -735,14 +736,9 @@ def package(lab, dest, release=False):
     require(not blocked, "blocked: " + ", ".join(blocked))
 
     report = package_report(b, evidence, zipped.name, size, zip_digest, blockers, release)
-    publish(dest, zipped, sums, b.symbols, report, zip_digest, tool_env,
+    publish(dest, rollback, zipped, sums, b.symbols, report, zip_digest, tool_env,
             lambda path: archive.inspect_zip(path, b.version, b.roots, approved), release)
-    print(report, end="")
-    if release:
-        print(f"published private unsigned release candidate · {ASSETS}/ holds exactly "
-              f"{zipped.name} and SHA256SUMS · keep everything private until approved")
-    else:
-        print("published private rehearsal output")
+    return report, zipped.name
 
 
 def package_report(b, evidence, name, size, zip_digest, blockers, release=False):
@@ -810,35 +806,47 @@ def check_published(directory, name, zip_digest, sums_bytes, tool_env, gate):
             "published checksum")
 
 
-def publish(dest, zipped, sums, symbols, report, zip_digest, tool_env, gate, release=False):
+def discard_package(dest, created):
+    try:
+        if created is None:
+            # The initial stat failed before any files were written.
+            dest.rmdir()
+            return
+        # The destination may have been moved while the build lab was removed.
+        if not os.path.samestat(created, dest.lstat()):
+            raise Failure("package rollback failed · output directory changed")
+        shutil.rmtree(dest)
+    except OSError:
+        raise Failure("package rollback failed · discard any remaining output") from None
+
+
+def publish(dest, rollback, zipped, sums, symbols, report, zip_digest, tool_env, gate,
+            release=False):
     """Write verified files only. Leave nothing that looks verified on failure.
 
     A rehearsal keeps the ZIP and SHA256SUMS beside its label. An unsigned
     release puts exactly those two files in a fresh assets/ directory, apart
     from the private symbols and report. The report is written last.
     """
-    # Outside the cleanup below: an existing destination is never touched.
+    # Only a successful exclusive mkdir gives this run ownership of dest.
+    created = None
     dest.mkdir(mode=0o700)
+    rollback.callback(lambda: discard_package(dest, created))
+    created = dest.lstat()
     target = dest / ASSETS if release else dest
     label = dest / (RELEASE_REPORT if release else REPORT)
     names = (zipped.name, "SHA256SUMS")
-    try:
-        sums_bytes = sums.read_bytes()
-        if release:
-            target.mkdir(mode=0o755)
-        write_new(target / zipped.name, zipped.read_bytes())
-        write_new(target / "SHA256SUMS", sums_bytes)
-        shutil.copytree(symbols, dest / "symbols/sweep.dSYM")
-        check_published(target, zipped.name, zip_digest, sums_bytes, tool_env, gate)
-        if release:
-            require(sorted(os.listdir(target)) == sorted(names) and all(
-                stat.S_ISREG(os.lstat(target / n).st_mode) for n in names), "release assets")
-        write_new(label, report.encode("utf-8"))
-    except BaseException:
-        # This run created dest exclusively with mode 0700, so everything
-        # inside is its own. No partial assets or label may remain.
-        shutil.rmtree(dest)
-        raise
+    sums_bytes = sums.read_bytes()
+    if release:
+        target.mkdir(mode=0o755)
+    write_new(target / zipped.name, zipped.read_bytes())
+    write_new(target / "SHA256SUMS", sums_bytes)
+    shutil.copytree(symbols, dest / "symbols/sweep.dSYM")
+    check_published(target, zipped.name, zip_digest, sums_bytes, tool_env, gate)
+    if release:
+        require(sorted(os.listdir(target)) == sorted(names) and all(
+            stat.S_ISREG(os.lstat(target / n).st_mode) for n in names), "release assets")
+    write_new(label, report.encode("utf-8"))
 
 
 def package_destination(path):
@@ -848,6 +856,21 @@ def package_destination(path):
     require(not dest.resolve().is_relative_to(ROOT), "output inside checkout")
     require(os.geteuid() != 0, "ordinary account")
     return dest
+
+
+def run_package(dest, release):
+    # Lab cleanup and buffered console writes can still fail after publication.
+    with ExitStack() as rollback:
+        with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=MARKER) as lab:
+            report, name = package(Path(lab), dest, rollback, release)
+        print(report, end="")
+        if release:
+            print(f"published private unsigned release candidate · {ASSETS}/ holds exactly "
+                  f"{name} and SHA256SUMS · keep everything private until approved")
+        else:
+            print("published private rehearsal output")
+        sys.stdout.flush()
+        rollback.pop_all()
 
 
 def main():
@@ -883,13 +906,12 @@ def main():
         else:
             require(not args.prefix, "prefix requires check mode")
             dest = None if args.package is None else package_destination(args.package)
-            if dest is not None:
-                os.umask(0o022)
-            with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=MARKER) as lab:
-                if dest is None:
+            if dest is None:
+                with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=MARKER) as lab:
                     candidate(Path(lab), args.output)
-                else:
-                    package(Path(lab), dest, release=args.unsigned_release)
+            else:
+                os.umask(0o022)
+                run_package(dest, args.unsigned_release)
     except Failure as error:
         print(f"FAIL · {error}", file=sys.stderr)
         return 1

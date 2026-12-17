@@ -661,6 +661,25 @@ class Repository(unittest.TestCase):
                 with self.subTest(doc=name, phrase=phrase):
                     self.assertIn(phrase, flat)
 
+    def test_source_fallback_stops_at_first_failure(self):
+        guide = archive.render_guide((ROOT / "packaging/INSTALL.txt.in").read_text(),
+                                     VERSION, REVISION)
+        for name, doc, revision in (
+            ("README", (ROOT / "README.md").read_text(), "COMMIT"),
+            ("INSTALL", guide, REVISION),
+            ("notes", self.notes_template(), "@REVISION@"),
+        ):
+            with self.subTest(doc=name):
+                commands = [
+                    "git clone https://github.com/ziflex/sweep.git sweep-source",
+                    "cd sweep-source",
+                    f"git checkout --detach {revision}",
+                    "rustup toolchain install",
+                    "cargo install --locked --path .",
+                ]
+                self.assertIn(" &&\n".join(commands) + "\n",
+                              "\n".join(line.lstrip() for line in doc.splitlines()))
+
     def test_release_notes_template_fills_every_placeholder(self):
         notes = self.notes_template()
         self.assertEqual(set(re.findall(r"@[A-Z_0-9]+@", notes)),

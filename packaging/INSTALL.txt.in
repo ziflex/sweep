@@ -120,12 +120,14 @@ If macOS blocks Sweep
 Gatekeeper can block a program that Apple has not notarized. Leave your
 security settings as they are. Remove the blocked copy as shown under
 Uninstall, then build the same source revision instead. This needs Apple's
-command line developer tools, Git and rustup (https://rustup.rs/):
+command line developer tools, Git and rustup (https://rustup.rs/).
+Run the whole block in a folder where sweep-source does not already
+exist. If a step fails, stop and use a fresh folder for a retry.
 
-    git clone https://github.com/ziflex/sweep.git sweep-source
-    cd sweep-source
-    git checkout --detach @REVISION@
-    rustup toolchain install
+    git clone https://github.com/ziflex/sweep.git sweep-source &&
+    cd sweep-source &&
+    git checkout --detach @REVISION@ &&
+    rustup toolchain install &&
     cargo install --locked --path .
 
 Cargo installs into ~/.cargo/bin. Check which copy runs first and that
