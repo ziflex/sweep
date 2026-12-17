@@ -42,6 +42,14 @@ test('keyboard journey, overlapping marks, theme changes and reload', async ({ p
   await expect(status).toHaveAttribute('aria-atomic', 'true');
   await expect(list.getByRole('option', { selected: true })).toContainText('debug/');
   await expect(active).toContainText('release/');
+  await keys('i');
+  await expect(details).toHaveCSS('outline-style', 'solid');
+  const outlineBottom = await details.evaluate(panel => {
+    const style = getComputedStyle(panel);
+    return panel.getBoundingClientRect().bottom + parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+  });
+  expect(outlineBottom).toBeLessThan((await status.boundingBox()).y);
+  await keys('Escape');
   await choose(page, 'Paper');
   await expect(active).toContainText('release/');
   await expect(status).toHaveText('3 marked · 12.6 GB allocated · 1 nested');

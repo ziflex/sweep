@@ -324,7 +324,8 @@ nav a:hover, .quick:hover, .themes button:hover { color: var(--accent); }
 .sort b::before { width: clamp(9px, 1.45cqw, 12px); height: clamp(10px, 2.13cqw, 15px); }
 .move button:first-child kbd::before { transform: rotate(180deg); }
 .move span { margin-left: 0.38em; }
-#details { padding-inline: 0.42em; overflow-wrap: anywhere; }
+#details { padding: 0.32em 0.42em; overflow-wrap: anywhere; }
+#details:focus-visible { outline-width: 2px; outline-offset: -3px; }
 #detail-name { color: var(--accent); }
 #detail-size, #detail-label { font-size: 0.85em; }
 #detail-label { color: var(--gold); margin-top: 0.6em; }
