@@ -143,6 +143,7 @@ mod native {
         Case::Disabled,
     ];
 
+    #[derive(Debug, PartialEq)]
     enum Run {
         List(Vec<Case>),
         Measure,
@@ -151,19 +152,25 @@ mod native {
 
     /// Read `cargo test` arguments like libtest, so discovery never spawns
     /// a case. No case is ignored, and option values are never filters.
+    /// A skip filter is the next argument or follows `--skip=`.
     fn parse(args: &[String]) -> Run {
-        const VALUED: [&str; 6] = [
+        const VALUED: [&str; 7] = [
             "--skip",
             "--test-threads",
             "--format",
             "--color",
             "--logfile",
+            "--shuffle-seed",
             "-Z",
         ];
         let (mut list, mut exact, mut ignored) = (false, false, false);
         let (mut filters, mut skips) = (Vec::new(), Vec::new());
         let mut args = args.iter().map(String::as_str);
         while let Some(arg) = args.next() {
+            if let Some(skip) = arg.strip_prefix("--skip=") {
+                skips.push(skip);
+                continue;
+            }
             match arg {
                 "--list" => list = true,
                 "--exact" => exact = true,
@@ -200,6 +207,50 @@ mod native {
         } else {
             Run::Cases(cases)
         }
+    }
+
+    /// The selector's contract, checked before every listing or run: with
+    /// `harness = false` a `#[test]` in this file would never be compiled.
+    /// Each argument set selects the same ordered cases with and without
+    /// `--list`, so discovery shows exactly what a run would start.
+    fn check_selection() {
+        use Case::*;
+        let without = |gone: &[Case]| -> Vec<Case> {
+            CASES.into_iter().filter(|c| !gone.contains(c)).collect()
+        };
+        let rows = [
+            ("", without(&[])),
+            ("--skip=Quit", without(&[Quit])),
+            ("--skip Quit", without(&[Quit])),
+            ("--skip Quit --skip=Cancel", without(&[Quit, Cancel])),
+            ("--skip=Qui", without(&[Quit])),
+            ("--exact Quit --skip=Qui", vec![Quit]),
+            ("--exact Quit --skip=Quit", vec![]),
+            ("Quit", vec![Quit]),
+            ("--test-threads 1 Cancel", vec![Cancel]),
+            ("--ignored", vec![]),
+            (
+                "-Z unstable-options --format terse --logfile out --color never \
+                 --test-threads 1 --shuffle-seed 7",
+                without(&[]),
+            ),
+        ];
+        let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for (args, expected) in &rows {
+            assert_eq!(parse(&words(args)), Run::Cases(expected.clone()), "{args}");
+            let listed = format!("--list {args}");
+            assert_eq!(
+                parse(&words(&listed)),
+                Run::List(expected.clone()),
+                "{listed}"
+            );
+        }
+        assert_eq!(parse(&words("measure")), Run::Measure);
+        assert_eq!(parse(&words("--list measure")), Run::List(Vec::new()));
+        eprintln!(
+            "probe_pty: selection contract held for {} argument sets",
+            rows.len() + 2
+        );
     }
 
     fn exercise(case: Case, measure: bool) -> Duration {
@@ -365,6 +416,7 @@ mod native {
         if std::env::var("SWEEP_PTY_CHILD").as_deref() == Ok("probe") {
             return tool(args.first().map(String::as_str) == Some("worker"));
         }
+        check_selection();
         match parse(&args) {
             Run::List(cases) => {
                 for case in cases {
