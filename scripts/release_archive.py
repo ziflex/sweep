@@ -82,14 +82,11 @@ def require_clear(raw, roots, where):
 
 # Mach-O ------------------------------------------------------------------
 
-# The only libraries the release links. All ship with macOS. Foundation and
-# libobjc come from the objc2 crates (ctrlc's dispatch backend), libiconv
-# from the standard library. A new entry needs review in release-build.md.
+# The system runtime and the standard library's iconv dependency.
+# A new entry needs review in release-build.md.
 SYSTEM_LIBRARIES = frozenset({
     "/usr/lib/libSystem.B.dylib",
     "/usr/lib/libiconv.2.dylib",
-    "/usr/lib/libobjc.A.dylib",
-    "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
 })
 ARM64_HEADER = bytes.fromhex("cffaedfe0c000001")
 LC_LOAD_DYLIB, LC_LOAD_DYLINKER, LC_CODE_SIGNATURE = 0xC, 0xE, 0x1D

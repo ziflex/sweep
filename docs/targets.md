@@ -152,18 +152,29 @@ already fix the answer, and:
 * must exit successfully and print absolute paths; anything else falls back to
   the default.
 
-**Lifecycle guarantees** (enforced and tested in `targets::probe`):
+**Probe supervision** (tested in `targets::probe` and `tests/probe_pty.rs`)
 
-* no helper thread: the calling thread multiplexes the non-blocking output
-  pipe, the deadline and the CLI's cancellation token with `poll(2)` in steps
-  of at most 10 ms, so Ctrl+C during discovery stops probes promptly;
-* each tool leads its own process group; on exit, timeout, oversized output or
-  cancellation the whole group is killed with `SIGKILL`, while the tool is
-  still unreaped so the group id cannot belong to an unrelated process;
-* the tool is always reaped before the call returns;
-* a background descendant that keeps standard output open cannot delay the
-  answer: the tool's exit is detected directly, the group is killed and the
-  pipe is closed.
+* The supervisor checks discovery and process cancellation before and
+  immediately after launching a tool. It monitors both while polling the
+  non-blocking output pipe in steps of at most 10 ms, without a helper thread.
+* Each tool leads its own process group. On exit, timeout, oversized output
+  or cancellation, the supervisor sends `SIGKILL` to the group while the
+  unreaped tool still reserves its group ID. It reaps the direct child
+  before returning. If the kernel cannot report exit without reaping, the
+  supervisor skips any group signal after reaping to avoid a reused ID.
+* A background descendant holding standard output open cannot delay the
+  answer. The supervisor detects the tool's exit directly and closes the pipe.
+
+Cancelling or replacing an explorer scan stops that generation's tools.
+Retry starts with a fresh token. Ordinary shutdown closes admission and
+requests cancellation before waiting up to one second for all admitted
+supervisors together. A blocked configuration read cannot delay this wait.
+
+**Forced exit can leave tools running.** A second termination signal or
+a signal during the pending Sweep report wait forces exit 130 after bounded
+terminal restoration and any required summary. It bypasses the ordinary
+probe wait. A rapid TERM and HUP can leave the tool and workers alive
+even in their original group.
 
 **Best effort only:** a descendant that leaves the process group (`setsid`,
 daemonising) survives and may keep running; it can no longer hold `sweep`,

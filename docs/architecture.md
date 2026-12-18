@@ -17,7 +17,7 @@ One Cargo package: a library with a thin binary.
 
 ```
 src/main.rs                 signals, real dependencies, exit status (no logic)
-src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer
+src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer; probe admission
 src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
 src/storage/                arena builder, immutable ScanResult, aggregation, path location (no OS code)
@@ -30,7 +30,7 @@ src/qualify/                plan-bound live evidence and scoped classifier/polic
 src/execute/                private scan-bound manual requests, serial execution and outcomes
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
-src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader
+src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader, termination signals
 src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
 ```
@@ -487,7 +487,7 @@ main thread: crossbeam select! over ──┬─ input thread (crossterm poll/re
                                       │    (cancellable, latest-wins per kind)
                                       ├─ live Review inspection (read-only)
                                       ├─ manual Sweep (one job, sampled progress, result)
-                                      └─ process signal token (ctrlc handler)
+                                      └─ process signal token (signal listener)
 ```
 
 `tui::app::App` is a pure state machine (messages in, effects out). Every
@@ -588,7 +588,7 @@ unavailable until retry. Details and captures are in
   leaves the terminal alone and records the message in the session (bounded);
   `cli` prints the messages after restoration. When the guard is dropped the
   previous hook is reinstated.
-* `TuiSlot` (created by `main`, shared with the `ctrlc` handler) holds the
+* `TuiSlot` (created by `main`, shared with the signal listener) holds the
   active session; a second termination signal calls `emergency_restore`
   (which returns only once restoration completed or failed, or after the
   bounded wait). `TuiSlot::on_signal` decides the handler's next step:
@@ -596,8 +596,48 @@ unavailable until retry. Details and captures are in
   waits for a Sweep report, restores (bounded) and forces exit 130 with
   the summary nobody else has claimed. The handler closes admission and
   requests cancellation under the same slot lock used to register the
-  result receiver before dispatch. `ctrlc` runs its handler on a
-  dedicated thread.
+  result receiver before dispatch. The listener checks the slot before
+  waking the UI so the first signal cannot force a wait it just started.
+
+#### Process signals
+
+Before CLI dispatch, `platform::darwin::signals` registers SIGINT, SIGTERM
+and SIGHUP together with [signal-hook's iterator](https://docs.rs/signal-hook/0.3.18/signal_hook/iterator/struct.SignalsInfo.html).
+Registration or thread startup failure drops the registrations and the
+binary exits 1 before raw mode. Sweep never continues with partial coverage.
+signal-hook never restores a previous action, so a dropped listener leaves
+the three signals ignored. `cli::SignalListener` is `#[must_use]`, and the
+binary holds it until exit.
+The low-level handlers flag pending numbers and wake one ordinary thread.
+Only that thread runs the CLI callback, including locking, cancellation,
+restoration, reporting and forced exit. It remembers whether it already
+handled a delivery. Equal pending signals can coalesce. Distinct pending
+numbers each count once in unspecified order. Crossterm keeps SIGWINCH.
+
+The first delivery cancels the token shared by the scanner and opt-in
+probes. An interrupted traversal finalizes a partial report and exits 130.
+Discovery can return before a supervisor has signalled its group and
+reaped the direct child. Each scoped probe checks both its discovery
+token and the process token before and after spawn and during supervision.
+The explorer gives each generation its own token so a retry can run while
+the previous discovery is winding down.
+
+On return from CLI dispatch the binary calls `cli::Probes::shutdown`,
+which closes admission under the same short lock used to acquire a
+completion sender. It cancels the process
+token and gives all admitted supervisors one shared second to finish.
+Each holds a sender through reaping. A callback retained by an abandoned
+configuration read holds no sender after admission closes. The lock is
+never held over a spawn, a wait or a filesystem operation.
+
+The listener stays active throughout. Forced exit skips the probe wait
+and can interrupt a supervisor before it signals the group, leaving even
+an in-group tool and its workers alive. Only the supervisor owns the
+unreaped child and can safely signal its group.
+On normal teardown, closing the listener wakes its
+iterator. The owner waits up to one second for the worker to finish, so
+a forced summary can be flushed even when the reporting wait wakes first.
+Neither wait joins a thread blocked in the kernel.
 
 #### Runtime shutdown contract
 
@@ -796,8 +836,8 @@ configuration or runtime dependencies.
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
 | JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
-| Signals | `ctrlc` (SIGINT/SIGTERM/SIGHUP) | first cancels, second requests emergency restoration and exits 130 unless a Sweep result is outstanding |
-| Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). crossterm's `events` feature adds `mio` and `signal-hook` for SIGWINCH only, which does not conflict with `ctrlc` |
+| Signals | `signal-hook` 0.3.18, macOS only, default features off, `iterator` explicit | Reuses Crossterm's existing version and features for safe delivery on one thread. This removes the Apple dispatch backend and its [notice gap](release-build.md#why-the-dispatch-backend-was-removed). |
+| Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). Crossterm uses `mio` and the same `signal-hook` for SIGWINCH only |
 | Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |
 | Licences | `deny.toml` additionally allows `Zlib` | required by `foldhash`, pulled in through `hashbrown` by ratatui's layout solver (`kasuari`) and cache (`lru`); permissive, OSI-approved |
 | Pseudoterminal tests | `rustix` dev-features `pty`, `termios` | safe PTY API. The Apple silicon tests use `vt100` to reconstruct the current screen from fragmented cursor updates. Matching an old prompt anywhere in the byte stream could authorize a test step on the wrong frame. |

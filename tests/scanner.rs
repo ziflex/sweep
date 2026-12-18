@@ -719,6 +719,51 @@ fn cancelled_before_start() {
     assert_eq!(r.roots()[0].status, RootStatus::NotScanned);
 }
 
+/// The binary shares a process token with work on the pool. A cancellation
+/// from another thread must wake both waiters while both reads remain held.
+#[test]
+fn shared_interrupt_wakes_scan_and_discovery() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/held/data", 1, 4096);
+    let gate = fs.gate("/r/held");
+    let engine = Engine::new(fs, 2);
+    let cancel = CancelToken::new();
+    let signal = cancel.clone();
+    let wait = Duration::from_secs(5);
+    let (entered, ready) = crossbeam_channel::bounded(1);
+    let (release, held) = crossbeam_channel::bounded::<()>(0);
+    let (done, result) = crossbeam_channel::bounded(1);
+    std::thread::scope(|scope| {
+        let mut gate = gate;
+        scope.spawn(|| {
+            done.send(engine.scan(&opts(&["/r"]), &cancel, None))
+                .unwrap()
+        });
+        gate.entered.recv_timeout(wait).unwrap();
+        let discovery = scope.spawn(|| {
+            engine.run_blocking(&cancel, move || {
+                entered.send(()).unwrap();
+                held.recv_timeout(wait)
+            })
+        });
+        ready.recv_timeout(wait).unwrap();
+        signal.cancel();
+        let partial = result.recv_timeout(wait).unwrap().unwrap();
+        assert!(partial.info().interrupted && !partial.complete());
+        assert_eq!(
+            partial.node(find(&partial, "/r/held")).state(),
+            State::NotScanned
+        );
+        assert!(matches!(
+            discovery.join().unwrap(),
+            Err(ScanError::Interrupted)
+        ));
+        assert_eq!(engine.busy_threads(), 2);
+        drop(release);
+        gate.release();
+    });
+}
+
 fn wide_tree(fs: &MemFs) {
     for d in 0..30 {
         for f in 0..5 {
@@ -1569,7 +1614,7 @@ fn cancelled_registry_read_releases_worker_without_observing_more_files() {
     let (done, result) = crossbeam_channel::bounded(1);
     let t = token.clone();
     let waiter = std::thread::spawn(move || {
-        entered.recv().unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
         t.cancel();
     });
     let task = engine.run_blocking(&token, move || {
@@ -1580,10 +1625,13 @@ fn cancelled_registry_read_releases_worker_without_observing_more_files() {
             &|_, _| {
                 assert_eq!(calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed), 0);
                 enter.send(()).unwrap();
-                gate.recv().unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
                 Ok(ConfigRead::absent())
             },
-            None,
+            Some(&|_, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }),
             &|| stop.is_cancelled(),
         );
         done.send(calls.into_inner()).unwrap();
@@ -1591,7 +1639,11 @@ fn cancelled_registry_read_releases_worker_without_observing_more_files() {
     assert!(matches!(task, Err(ScanError::Interrupted)));
     waiter.join().unwrap();
     release.send(()).unwrap();
-    assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    assert_eq!(
+        result.recv_timeout(Duration::from_secs(5)).unwrap(),
+        1,
+        "the late read must not start more reads or any probe"
+    );
     assert!(run_with(&engine, &opts(&["/data"])).complete());
 }
 

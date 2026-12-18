@@ -61,10 +61,13 @@ pub fn exec_probe_cancellable(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<String> {
+    if cancelled() {
+        return None;
+    }
     let deadline = Instant::now() + timeout;
     let mut child = spawn(name, args)?;
     let out = supervise(&mut child, deadline, cancelled)?;
-    String::from_utf8(out).ok()
+    String::from_utf8(out).ok().filter(|_| !cancelled())
 }
 
 fn spawn(name: &str, args: &[&str]) -> Option<Child> {
@@ -143,6 +146,12 @@ fn supervise(
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<u8>> {
     let pgid = Pid::from_child(child);
+    // Spawning itself can race cancellation. The leader is still ours
+    // even if it has already exited, so signal the group before reaping.
+    if cancelled() {
+        terminate(child, pgid);
+        return None;
+    }
     let Some(stdout) = child.stdout.take() else {
         terminate(child, pgid);
         return None;
@@ -286,6 +295,41 @@ mod tests {
         assert_eq!(out, None);
         assert!(reaped, "child must be reaped");
         assert!(t.elapsed() < SHORT + PROMPT, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn cancellation_either_side_of_spawn() {
+        // A failed spawn alone would also return None.
+        let checked = std::cell::Cell::new(false);
+        let out = exec_probe_cancellable("/sweep-no-such-tool", &[], SHORT, &|| {
+            checked.set(true);
+            true
+        });
+        assert!(checked.get() && out.is_none());
+
+        // Model cancellation inside spawn, with even a successful exit
+        // already pending. Never publish its output or abandon the leader.
+        let exe = std::env::current_exe().unwrap();
+        let mut child = spawn(
+            exe.to_str().unwrap(),
+            &["--list", "--exact", "no_such_test"],
+        )
+        .unwrap();
+        let pid = Pid::from_child(&child);
+        let until = Instant::now() + PROMPT;
+        while exited(pid) != Some(true) {
+            if Instant::now() >= until {
+                terminate(&mut child, pid);
+                panic!("expected a pending exit");
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            supervise(&mut child, Instant::now() + SHORT, &|| true),
+            None
+        );
+        let opts = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+        assert!(matches!(waitid(WaitId::Pid(pid), opts), Err(Errno::CHILD)));
     }
 
     #[test]

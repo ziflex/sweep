@@ -730,7 +730,7 @@ mod tests {
             home: PathBuf::from("/home/u"),
             getenv: Arc::new(|_: &str| None),
             read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
-            probe: Arc::new(|_: &str, _: &[&str]| None),
+            probe: Arc::new(|_, _, _| None),
             volume_of: Arc::new(|_: &Path| {
                 Err(crate::platform::FsError::os(
                     crate::platform::SysOp::Lstat,

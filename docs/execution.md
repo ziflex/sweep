@@ -277,7 +277,12 @@ report replay and refreshed scan. Run
 `cargo test --locked --lib tui::sweep::` for deterministic controls
 including pseudoterminal children with a gated simulated call. The keyboard
 cases send two raw Ctrl+C bytes through the master, with the cancellation
-frame between them. Separate cases exercise the signal handler.
+frame between them. The same process listener as the binary handles
+real SIGTERM after the simulated call starts and SIGHUP while the
+session waits for the report, including a first signal after keyboard
+exit. The parent checks restoration, exit 130 and a single summary.
+A separate PTY case holds the owner in raw mode after TERM so only
+HUP can trigger emergency restoration and exit.
 
 ### Production release on a pseudoterminal
 

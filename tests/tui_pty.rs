@@ -9,6 +9,7 @@
 #![allow(clippy::disallowed_methods)] // builds its own fixtures
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, bounded, unbounded};
+use rustix::process::{Pid, Signal, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Termios, Winsize, tcgetattr, tcsetwinsize};
 use std::fs::File;
@@ -578,7 +579,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         home: PathBuf::from("/home/u"),
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
-        probe: Arc::new(|_: &str, _: &[&str]| None),
+        probe: Arc::new(|_, _, _| None),
         volume_of: Arc::new(|_: &Path| {
             Err(sweep::platform::FsError::os(
                 sweep::platform::SysOp::Lstat,
@@ -826,26 +827,24 @@ fn explore_with_redirected_stderr(h: &Path, pty: &Pty, log: &Path) -> Child {
 #[test]
 fn redirected_stderr_quit_and_signals_restore_the_terminal() {
     let (_d, h) = home();
-    // TERM then HUP: two distinct signals are both delivered (two equal
-    // standard signals may coalesce), so the second reliably takes the
-    // emergency path while the first is being handled.
-    for how in ["q", "TERM", "TERM HUP"] {
+    // Also exercise a burst. The gated child below proves escalation
+    // independently of how fast the real explorer can leave on its own.
+    for how in ["q", "INT", "TERM", "HUP", "TERM HUP"] {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("errors.log");
         let mut pty = Pty::open(100, 30);
         let before = tcgetattr(&pty.slave).unwrap();
         let child = explore_with_redirected_stderr(&h, &pty, &log);
         pty.wait_for(b"big.bin");
-        let pid = child.id().to_string();
+        let pid = Pid::from_child(&child);
         match how {
             "q" => pty.send(b"q"),
+            "INT" => kill_process(pid, Signal::INT).unwrap(),
+            "TERM" => kill_process(pid, Signal::TERM).unwrap(),
+            "HUP" => kill_process(pid, Signal::HUP).unwrap(),
             _ => {
-                for sig in how.split(' ') {
-                    Command::new("kill")
-                        .args([format!("-{sig}").as_str(), pid.as_str()])
-                        .status()
-                        .unwrap();
-                }
+                kill_process(pid, Signal::TERM).unwrap();
+                kill_process(pid, Signal::HUP).unwrap();
             }
         }
         let status = wait_exit(child);
@@ -946,6 +945,22 @@ fn lifecycle_child(case: &str) -> ! {
     let session = Arc::new(Session::new(tty));
     let slot = TuiSlot::new();
     match case {
+        "life-signals" => {
+            let cancel = CancelToken::new();
+            let _listener = sweep::cli::install_signals(cancel.clone(), slot.clone()).unwrap();
+            let mut out = std::io::stdout();
+            let _guard = TerminalGuard::enter(&mut out, session, slot).unwrap();
+            eprintln!("listening");
+            let deadline = Instant::now() + WAIT;
+            while !cancel.is_cancelled() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            eprintln!("cancelled");
+            // No normal teardown or pending report. Only a second delivery
+            // can restore this terminal and exit 130.
+            std::thread::park_timeout(WAIT);
+        }
         "life-restore-race" => {
             let mut out = std::io::stdout();
             let _guard = TerminalGuard::enter(&mut out, session.clone(), slot.clone()).unwrap();
@@ -1024,6 +1039,28 @@ fn stderr_until(rx: &Receiver<Vec<u8>>, seen: &mut Vec<u8>, needle: &[u8]) {
 fn stderr_rest(rx: &Receiver<Vec<u8>>, seen: &mut Vec<u8>) {
     while let Ok(c) = rx.recv_timeout(WAIT) {
         seen.extend(c);
+    }
+}
+
+#[test]
+fn term_then_hup_forces_exit_with_the_owner_parked() {
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let (child, err) = spawn_life("life-signals", &pty);
+    let pid = Pid::from_child(&child);
+    let mut stderr = Vec::new();
+    stderr_until(&err, &mut stderr, b"listening");
+    kill_process(pid, Signal::TERM).unwrap();
+    stderr_until(&err, &mut stderr, b"cancelled");
+    assert_ne!(modes(&tcgetattr(&pty.slave).unwrap()), modes(&before));
+    kill_process(pid, Signal::HUP).unwrap();
+    assert_eq!(wait_exit(child).code(), Some(130));
+    pty.drain();
+    stderr_rest(&err, &mut stderr);
+    assert!(!stderr.contains(&0x1b));
+    assert_restored(&pty, &before);
+    for seq in [PASTE_OFF, SHOW_CURSOR, LEAVE_ALT] {
+        assert_eq!(count(&pty.seen, seq), 1);
     }
 }
 
