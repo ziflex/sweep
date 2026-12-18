@@ -8,6 +8,12 @@ persistent record or permission is introduced. The accepted
 plan identities and caller revision. Report paths, timestamps and JSON
 are unsuitable substitutes.
 
+**Superseded for manual deletion.** The [manual contract](../../execution.md)
+governs interactive removal. Since UX.4 it has no *Revalidating* state and
+does not validate the whole selection before the first change. Sweep checks
+the account and home, then verifies each branch as removal reaches it.
+A later stop can follow earlier deletions.
+
 ## Scope and lifetime
 
 Selection expresses interest. Qualification supplies evidence for a

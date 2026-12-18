@@ -468,6 +468,8 @@ qualify::tests::registry_gap_keeps_drift_protection_and_mount_evidence
 A manual-removal Exercise scan binding, namespace normalization, postorder, single-use step dispatch and partial outcome accounting without native calls.
 execute::tests::attachment_inside_blocked_scope_forbids_any_partition
 execute::tests::enclosing_failure_identifies_the_directory_above_a_mark
+execute::tests::unverifiable_ancestry_blocks_only_its_group
+execute::tests::home_protection_matches_identity_or_enclosing_path
 execute::tests::branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix
 execute::tests::preparation_cancellation_discards_any_partition
 execute::tests::epoch_links_must_agree_even_when_only_one_is_marked
@@ -496,6 +498,7 @@ tui::sweep::tests::remaining::scanner_panic_cannot_offer_a_subset
 tui::sweep::tests::remaining::reduced_review_rejects_stale_membership_and_replies
 tui::sweep::tests::remaining::wrapped_exclusions_and_focus_survive_all_layouts
 tui::sweep::tests::remaining::post_confirmation_drift_never_reduces_again
+tui::sweep::tests::remaining::unverifiable_ancestor_blocks_only_its_group
 tui::sweep::tests::confirmation_footer_owns_the_last_two_rows
 tui::sweep::tests::preview_pages_and_large_counters_preserve_both_choices
 tui::sweep::tests::lost_scanner_keeps_restart_guidance_on_the_report

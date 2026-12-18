@@ -198,9 +198,6 @@ fn blocked_reason(scan: &ScanResult, err: engine::Error, current: Option<NodeId>
             super::app::state_label(node.state())
         );
     }
-    if node.object_id().is_some_and(|id| id.weak()) {
-        return "Could not verify identity · file creation time unavailable".into();
-    }
     "Could not verify the entry or its parent. Rescan before retrying.".into()
 }
 

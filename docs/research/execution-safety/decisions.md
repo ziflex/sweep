@@ -9,6 +9,11 @@ answers for distinct risks within a decision. No answer grants authority
 to operate, changes policy, or starts Task 7b. Pending or rejected changes
 leave the [read-only contract](../../qualification.md) in force.
 
+**Superseded for manual deletion.** The [manual contract](../../execution.md)
+governs interactive removal. Since UX.4 it verifies each branch as removal
+reaches it. Unlike the D10 criterion below, it has no whole-selection
+preflight after confirmation. A later stop can follow earlier deletions.
+
 Evidence references use [E1–E5](experiments.md) for Task 7a.D,
 [7a.1](../cleanup-qualification.md#task-7a1-complete-native-workflow)
 for process observations and [E6](applicability.md) for the additional

@@ -631,6 +631,209 @@ fn enclosing_failure_identifies_the_directory_above_a_mark() {
 }
 
 #[test]
+fn unverifiable_ancestry_blocks_only_its_group() {
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        kind: Kind::Dir,
+        ..Meta::default()
+    };
+    let file = |ino| Meta {
+        ino,
+        kind: Kind::File,
+        nlink: 1,
+        ..dir
+    };
+    fn child<'a>(name: &'a [u8], kind: Kind, meta: &'a Meta) -> ChildSpec<'a> {
+        ChildSpec {
+            name,
+            kind,
+            meta: Some(meta),
+            state: State::Scanned,
+        }
+    }
+    // `/fixture/ok` beside `/fixture/weak/mid/f`.
+    let build = |weak: i64, chain: Option<&[AllocId]>| {
+        let mut b = ScanBuilder::new();
+        let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+        if let Some(chain) = chain {
+            b.root_parents.insert(root, chain.into());
+        }
+        let weak_dir = Meta {
+            ino: 3,
+            btime: weak,
+            ..dir
+        };
+        let ok = b
+            .add_children(
+                root,
+                [
+                    child(b"ok", Kind::File, &file(2)),
+                    child(b"weak", Kind::Dir, &weak_dir),
+                ],
+            )
+            .unwrap();
+        let folder = NodeId(ok.0 + 1);
+        let mid = b
+            .add_children(folder, [child(b"mid", Kind::Dir, &Meta { ino: 4, ..dir })])
+            .unwrap();
+        let f = b
+            .add_children(mid, [child(b"f", Kind::File, &file(5))])
+            .unwrap();
+        let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+        assert_eq!(scan.node(folder).name_bytes(), b"weak");
+        (scan, ok, folder, mid, f)
+    };
+    let review = |scan: &Arc<ScanResult>, marks: &[NodeId]| {
+        let marks = Selection::capture(scan, 1, &marks.iter().copied().collect());
+        Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {})
+    };
+    let found = |b: &Blockers| -> Vec<_> {
+        b.groups
+            .iter()
+            .flat_map(|g| {
+                g.findings
+                    .iter()
+                    .map(move |f| (g.root, f.node, f.error, f.source))
+            })
+            .collect()
+    };
+
+    // A weak directory above the parent blocks only the mark below it.
+    let (scan, ok, folder, mid, f) = build(0, Some(&[TOP]));
+    let Ok(Preparation::Blocked(blocked)) = review(&scan, &[ok, f]) else {
+        panic!("mark below a weak directory approved")
+    };
+    assert_eq!(
+        found(&blocked),
+        [(
+            f,
+            f,
+            Error::Incomplete,
+            CheckSource::Enclosing(Some(folder))
+        )]
+    );
+    assert!(!blocked.groups[0].findings[0].unchecked_contents);
+    assert_eq!(blocked.remaining, [ok].into());
+    assert_eq!(blocked.remaining_roots, 1);
+    // A weak immediate parent leaves no namespace key. Nothing is split off.
+    assert_eq!(review(&scan, &[ok, mid]).unwrap_err(), Error::Incomplete);
+    let (scan, ok, _, _, f) = build(1, Some(&[TOP]));
+    assert!(matches!(review(&scan, &[ok, f]), Ok(Preparation::Ready(_))));
+
+    // A missing or weak chain above the tree names no directory.
+    let weak_chain = [
+        TOP,
+        AllocId {
+            dev: 1,
+            ino: 98,
+            btime: 0,
+        },
+    ];
+    for chain in [None, Some(&weak_chain[..])] {
+        let (scan, ok, _, _, f) = build(1, chain);
+        let Ok(Preparation::Blocked(blocked)) = review(&scan, &[ok, f]) else {
+            panic!("mark below an unverifiable chain approved: {chain:?}")
+        };
+        let above = CheckSource::Enclosing(None);
+        assert_eq!(
+            found(&blocked),
+            [
+                (ok, ok, Error::Incomplete, above),
+                (f, f, Error::Incomplete, above)
+            ]
+        );
+        assert!(blocked.remaining.is_empty());
+        assert_eq!(blocked.remaining_roots, 0);
+    }
+}
+
+#[test]
+fn home_protection_matches_identity_or_enclosing_path() {
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        kind: Kind::Dir,
+        ..Meta::default()
+    };
+    let mut b = ScanBuilder::new();
+    let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
+    let folders = [Meta { ino: 5, ..dir }, Meta { ino: 7, ..dir }];
+    let home = b
+        .add_children(
+            root,
+            [(b"home".as_slice(), &folders[0]), (b"other", &folders[1])].map(|(name, meta)| {
+                ChildSpec {
+                    name,
+                    kind: Kind::Dir,
+                    meta: Some(meta),
+                    state: State::Scanned,
+                }
+            }),
+        )
+        .unwrap();
+    let other = NodeId(home.0 + 1);
+    for (parent, ino) in [(home, 6), (other, 8)] {
+        let file = Meta {
+            ino,
+            kind: Kind::File,
+            nlink: 1,
+            ..dir
+        };
+        b.add_children(
+            parent,
+            [ChildSpec {
+                name: b"f",
+                kind: Kind::File,
+                meta: Some(&file),
+                state: State::Scanned,
+            }],
+        )
+        .unwrap();
+    }
+    let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+    assert_eq!(scan.node(other).name_bytes(), b"other");
+    let token = CancelToken::new();
+    let marking = |id| {
+        Request::prepare(
+            scan.clone(),
+            Selection::capture(&scan, 1, &[id].into()),
+            &token,
+        )
+        .unwrap()
+    };
+    let (marked_home, marked_other) = (marking(home), marking(other));
+    let account = |dev, ino| AllocId {
+        dev,
+        ino,
+        btime: 42,
+    };
+    let check = |req: &Request, home: &str, id| req.protect_home(Path::new(home), id, &token);
+
+    // The selected directory is the home under another spelling. Birth
+    // time is not compared.
+    assert_eq!(
+        check(&marked_home, "/elsewhere/u", account(1, 5)),
+        Err(Error::Protected)
+    );
+    // A selected root encloses the home path, whatever its identity.
+    assert_eq!(
+        check(&marked_other, "/fixture/other/u", account(1, 99)),
+        Err(Error::Protected)
+    );
+    // Paths compare by component and identities by device and inode.
+    assert_eq!(
+        check(&marked_other, "/fixture/otherwise", account(1, 99)),
+        Ok(())
+    );
+    assert_eq!(check(&marked_home, "/elsewhere/u", account(2, 5)), Ok(()));
+    assert_eq!(check(&marked_home, "/elsewhere/u", account(1, 99)), Ok(()));
+}
+
+#[test]
 fn only_attested_regular_epoch_files_are_reviewable() {
     let dir = Meta {
         dev: 1,
@@ -639,7 +842,7 @@ fn only_attested_regular_epoch_files_are_reviewable() {
         btime: 1,
         ..Meta::default()
     };
-    for kind in [Kind::File, Kind::Dir, Kind::Symlink] {
+    for kind in [Kind::File, Kind::Dir, Kind::Symlink, Kind::Other] {
         for epoch_birth in [false, true] {
             let mut b = ScanBuilder::new();
             let meta = Meta {
@@ -658,10 +861,22 @@ fn only_attested_regular_epoch_files_are_reviewable() {
             assert!(scan.node(root).object_id().unwrap().weak());
             let marks = Selection::capture(&scan, 1, &[root].into());
             let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}).unwrap();
-            assert_eq!(
-                matches!(result, Preparation::Ready(_)),
-                epoch_birth && kind == Kind::File
-            );
+            if epoch_birth && kind == Kind::File {
+                assert!(matches!(result, Preparation::Ready(_)));
+                continue;
+            }
+            let Preparation::Blocked(blocked) = result else {
+                panic!("unattested {kind:?} approved")
+            };
+            let errors: Vec<_> = blocked.groups[0].findings.iter().map(|f| f.error).collect();
+            // One reason for every zero creation time, but an unsupported
+            // object is still reported as unsupported.
+            let expected = if kind == Kind::Other {
+                Error::Unsupported
+            } else {
+                Error::UnverifiedEpoch
+            };
+            assert_eq!(errors, [expected], "{kind:?}");
         }
     }
 }

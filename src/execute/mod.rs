@@ -469,16 +469,15 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
     {
         return Err(Error::Incomplete);
     }
-    if n.btime_ns() == 0 {
-        if n.kind() != Kind::File {
-            return Err(Error::Incomplete);
-        }
-        if !n.epoch_birth() || n.has_weak_allocation_peer() {
-            return Err(Error::UnverifiedEpoch);
-        }
-    }
     if !matches!(n.kind(), Kind::File | Kind::Symlink | Kind::Dir) {
         return Err(Error::Unsupported);
+    }
+    // One reason for every zero creation time. Only a regular file can
+    // carry the explicit epoch evidence that admits it.
+    if n.btime_ns() == 0
+        && (n.kind() != Kind::File || !n.epoch_birth() || n.has_weak_allocation_peer())
+    {
+        return Err(Error::UnverifiedEpoch);
     }
     if n.parent().is_some() && !component(n.name_bytes()) {
         return Err(Error::Changed);

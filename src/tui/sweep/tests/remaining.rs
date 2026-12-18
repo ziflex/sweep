@@ -224,6 +224,15 @@ fn mixed_failures_skip_whole_groups_and_restore_marks() {
             && blocked.contains("Contents not fully checked"),
         "{blocked}"
     );
+    // A zero creation time reads the same for a directory and a file.
+    assert!(!blocked.contains("Could not verify identity"), "{blocked}");
+    assert_eq!(
+        blocked
+            .matches("Creation time missing or epoch unverified")
+            .count(),
+        2,
+        "{blocked}"
+    );
     let positions =
         ["/r/a/.nested", "/r/a/bad", "/r/a/deep", "/r/z"].map(|p| blocked.find(p).unwrap());
     assert!(positions.windows(2).all(|p| p[0] < p[1]));
@@ -547,4 +556,27 @@ fn post_confirmation_drift_never_reduces_again() {
     );
     assert!(log.attempts.lock().unwrap().is_empty());
     assert_eq!(log.factories.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unverifiable_ancestor_blocks_only_its_group() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/weak/mid/f", 5, 4096).file("/r/ok", 5, 4096);
+    fs.set_btime("/r/weak", 0);
+    let (mut t, log) = setup(fs, Behavior::Remove);
+    mark(&mut t, "/r/weak/mid/f");
+    let ok = mark(&mut t, "/r/ok");
+    t.resize(120, 30);
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        blocked.contains("1 blocked · 1 remaining")
+            && blocked
+                .contains("Blocked entry · /r/weak · Enclosing directory identity unavailable")
+            && blocked.contains("s Review remaining"),
+        "{blocked}"
+    );
+    prepare(&mut t, "s", Page::Confirm);
+    assert_eq!(t.app().selection.set, [ok].into());
+    assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+    assert!(log.checked.lock().unwrap().is_empty());
 }
