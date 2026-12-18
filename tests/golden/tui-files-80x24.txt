@@ -1,5 +1,5 @@
  sweep  1  2  Largest files  4  5  6  7                 allocated · sort size ↓
- Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB · <t>
+ INCOMPLETE · Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB
          Size      % Label            Path
      300.0 MB  41.7%                  /r/apps/big.bin
 +    300.0 MB  41.7%                  /r/cache/hl (link)

@@ -782,6 +782,12 @@ impl<'a> Node<'a> {
         self.rec().flags & F_HAS_META != 0
     }
 
+    /// A listing can identify a regular file even when its size is unknown.
+    /// Callers still decide which subtrees to skip.
+    pub(crate) fn is_measured_file(&self) -> bool {
+        self.kind() == Kind::File && self.has_meta()
+    }
+
     pub fn mount_point(&self) -> bool {
         self.rec().flags & F_MOUNT_POINT != 0
     }

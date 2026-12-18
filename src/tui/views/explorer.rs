@@ -162,6 +162,8 @@ pub(super) fn entry_line(
     let st = n.stats();
     let v = app.measure.of(&st);
     let state = n.state();
+    // Directory rows still report the lower bound from any observed children.
+    let unknown = !state.skipped() && !n.has_meta() && !n.is_dir() && n.child_count() == 0;
     let incomplete = !st.complete();
     let mark = sel_mark(app, id);
     let warn = if incomplete || st.errors > 0 {
@@ -173,6 +175,7 @@ pub(super) fn entry_line(
         State::Excluded => "excluded".to_string(),
         State::OtherFs => "other fs".to_string(),
         State::AlreadyVisited => "visited".to_string(),
+        _ if unknown => "unknown".to_string(),
         _ => text::size(v, incomplete),
     };
     let row = t.row(cursor);
@@ -189,7 +192,7 @@ pub(super) fn entry_line(
         ),
     ];
     if cols.bar > 0 {
-        let frac = if base == 0 {
+        let frac = if unknown || base == 0 {
             0.0
         } else {
             v as f64 / base as f64
@@ -200,8 +203,13 @@ pub(super) fn entry_line(
         ));
     }
     if cols.pct {
+        let pct = if unknown {
+            String::new()
+        } else {
+            text::percent(v, base)
+        };
         spans.push(Span::styled(
-            format!("{} ", text::rpad(&text::percent(v, base), 6)),
+            format!("{} ", text::rpad(&pct, 6)),
             row.secondary,
         ));
     }

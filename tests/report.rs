@@ -226,6 +226,50 @@ fn overlap_and_hard_link_totals() {
 }
 
 #[test]
+fn files_counts_measured_paths_before_top_in_both_sort_orders() {
+    let fs = MemFs::new();
+    fs.file("/r/a-denied", 4, 4096)
+        .fail_lstat("/r/a-denied", libc::EACCES)
+        .file("/r/ordinary", 2048, 4096)
+        .file("/r/one/file", 1024, 8192)
+        .link("/r/one/file", "/r/two/file")
+        .file("/r/sparse", 4096, 0);
+    let scan = scan_fs(fs, &["/r"]);
+    let (one, two, ordinary, sparse) = ("/r/one/file", "/r/two/file", "/r/ordinary", "/r/sparse");
+    for (sort, expected) in [
+        (SortKey::Allocated, [one, two, ordinary, sparse]),
+        (SortKey::Logical, [sparse, ordinary, one, two]),
+    ] {
+        let build = |min_size, top| {
+            report::build_files(
+                &scan,
+                Options {
+                    min_size,
+                    top,
+                    sort,
+                    ..Options::default()
+                },
+                &meta(),
+            )
+        };
+        let all = build(0, 0);
+        let paths: Vec<_> = all.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, expected);
+        for f in &all.files {
+            assert_eq!(f.duplicate_link, f.path == two);
+        }
+        let first = build(0, 1);
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].path, expected[0]);
+        assert_eq!(first.matched.count, 4);
+        assert_eq!(first.matched.allocated_bytes, 20480);
+        let positive = build(1, 0);
+        assert_eq!(positive.matched.count, 3);
+        assert!(positive.files.iter().all(|f| f.path != sparse));
+    }
+}
+
+#[test]
 fn files_report() {
     let res = scan_fs(fixture(), &["/data"]);
     let r = report::build_files(

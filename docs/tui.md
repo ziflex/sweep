@@ -168,7 +168,7 @@ selected directory; the second hard link is marked `(link)`.
 
 ```text
  sweep  1  2  Largest files  4  5  6  7                 allocated · sort size ↓
- Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB · <t>
+ INCOMPLETE · Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB
          Size      % Label            Path
      300.0 MB  41.7%                  /r/apps/big.bin
 +    300.0 MB  41.7%                  /r/cache/hl (link)
@@ -492,9 +492,11 @@ browsable and the progress appears in the status line. The mandatory
 refresh after a manual Sweep always retires the old measurement.
 
 An interrupted or incomplete result is labelled `PARTIAL: interrupted` /
-`INCOMPLETE` in the header, and every affected figure carries `≥`.
-Unreadable, not-scanned and skipped entries are shown as such, never as
-empty.
+`INCOMPLETE`. Search and Largest files keep this label visible even when
+no entries match. Incomplete directory totals carry `≥` for a lower bound.
+If Sweep could list a file but could not read its metadata, Explorer,
+Search and Selection show `!` and `unknown` with blank bar and percentage
+cells. A measured empty file shows `0 B`.
 
 ## Scanner integration
 
@@ -611,6 +613,12 @@ tick (250 ms, only while a scan runs) ────────┘
 The measure drives sizes, bars, percentages, size ordering and the minimum
 size filter. None of them is "reclaimable" space (see
 [accounting.md](accounting.md)).
+
+Largest files (`3`) ranks measured regular files. Its threshold (`t`) and
+total use the active measure (`m`). Enter `0` to include measured zeroes,
+including sparse files with zero allocation and later hard-link paths with
+zero unique bytes. Each matching path gets a row. Use name Search (`F`)
+to find a listed file even when its size is unknown.
 
 ## Selection contract
 

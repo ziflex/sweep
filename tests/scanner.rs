@@ -262,12 +262,19 @@ fn vanished_entry_is_a_warning() {
 #[test]
 fn lstat_failure_keeps_entry_as_unreadable() {
     let fs = MemFs::new();
-    fs.file("/r/f", 1, 4096);
-    fs.fail_lstat("/r/f", libc::EACCES);
+    fs.file("/r/a-denied", 4, 4096)
+        .file("/r/z-empty", 0, 0)
+        .fail_lstat("/r/a-denied", libc::EACCES);
     let r = run(fs, &["/r"], 2);
-    let n = r.node(find(&r, "/r/f"));
+    let n = r.node(find(&r, "/r/a-denied"));
     assert_eq!(n.state(), State::Unreadable);
     assert_eq!(n.kind(), Kind::File); // from d_type
+    assert!(!n.has_meta());
+    assert_eq!(r.issue_count(), 1);
+    assert_eq!(n.issues()[0].class(), ErrClass::Permission);
+    let empty = r.node(find(&r, "/r/z-empty"));
+    assert!(empty.has_meta());
+    assert_eq!((empty.logical(), empty.allocated()), (0, 0));
     assert!(!r.complete());
 }
 

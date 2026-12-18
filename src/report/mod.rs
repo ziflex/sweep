@@ -60,8 +60,8 @@ pub struct Options {
     pub depth: usize,
     /// Entries listed per directory (0 = unlimited).
     pub top: usize,
-    /// Hides entries whose allocated size is smaller, except entries whose
-    /// size is uncertain (unreadable or incomplete), which stay visible.
+    /// Minimum allocated size. The scan tree keeps incomplete entries
+    /// visible, while the files report ranks only measured regular files.
     pub min_size: u64,
     pub sort: SortKey,
 }
@@ -737,7 +737,7 @@ pub fn build_scan(res: &ScanResult, o: Options, m: &Meta) -> ScanReport {
     }
 }
 
-/// Lists the largest regular files. Skipped entries are not entered.
+/// Lists the largest measured regular files. Skipped entries are not entered.
 pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
     struct Row {
         path: Vec<u8>,
@@ -754,7 +754,7 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
             if n.state().skipped() {
                 return false;
             }
-            if n.kind() == crate::platform::Kind::File && n.allocated() >= o.min_size {
+            if n.is_measured_file() && n.allocated() >= o.min_size {
                 buf.clear();
                 n.path_bytes(&mut buf);
                 rows.push(Row {
