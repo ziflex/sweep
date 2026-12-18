@@ -7,6 +7,8 @@
 *    420.0│ Enter → l          open directory · go to an entry's location · details of a file                │2024-01-02
           │ ← h Backspace      parent directory (from a top-level location: overview)                        │
           │ [ ]                previous / next requested location                                            │
+          │ e                  scan Diagnostics · Enter lists a cause · f filters by requested root          │
+          │ In issues          i shows the full record · Enter reveals its location · Esc goes back          │
           │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
           │ m                  measure: allocated → logical → unique                                         │
           │ s / S              sort key (size, name, modified, entries, type) / reverse                      │
@@ -33,8 +35,6 @@
           │ Ctrl+C             stop a scan (initial: partial result; rescan: keep original); again, or idle: │
           │                    quit                                                                          │
           │ 7 / p              Review potential Cargo units / inspect highlighted artifact                   │
-          │ Space / A          Review: select one / all matching potential units, including offscreen        │
-          │ V summary          Review the full selection, including hidden units                             │
           └──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ● 1 selected · 420.0 MB allocated
  ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close

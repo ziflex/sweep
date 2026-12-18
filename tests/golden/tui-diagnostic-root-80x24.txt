@@ -1,0 +1,24 @@
+ Diagnostics
+ Operation not permitted
+ This requested root was not measured. Scan totals are lower bounds.
+ Privacy controls, a sandbox or another system rule may apply. The error
+ cannot tell us which.
+ No scanned entry is available to open.
+ Resolve root (resolve)
+ Reason · lstat: operation not permitted
+ Path · /locked
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Issue 1 / 280                                                           1–7 / 7
+ ↑↓ scroll · PgUp/PgDn page · Home/End · ? help · Esc back

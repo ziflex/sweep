@@ -2,6 +2,8 @@
 //! Use the private fake manual worker so even confirmation is fixture-only.
 use super::*;
 use crate::tui::{Theme, screen_text};
+#[path = "capture.rs"]
+mod capture;
 use ratatui::{
     buffer::Buffer,
     style::{Color, Color::*, Modifier},
@@ -80,32 +82,6 @@ pub(super) fn inspect(theme: Theme, b: &Buffer) {
     }
 }
 
-// Optional structured output for the documentation captures. No terminal
-// emulation or reading from an actual home directory is involved.
-fn capture_cells(name: &str, theme: Theme, b: &Buffer) {
-    if name.is_empty() || std::env::var_os("SWEEP_CAPTURE_THEMES").is_none() {
-        return;
-    }
-    let cells = b
-        .content
-        .iter()
-        .map(|c| {
-            (
-                c.symbol(),
-                c.fg.to_string(),
-                c.bg.to_string(),
-                c.modifier.contains(Modifier::BOLD),
-                c.modifier.contains(Modifier::DIM),
-                c.modifier.contains(Modifier::REVERSED),
-            )
-        })
-        .collect::<Vec<_>>();
-    println!(
-        "FRAME {}",
-        serde_json::to_string(&(name, format!("{theme:?}"), b.area.width, cells)).unwrap()
-    );
-}
-
 // Independent 10×5 expectations include the negative space between tufts.
 fn check_broom(b: &Buffer, theme: Theme, (x, top): (u16, u16), flex: bool) {
     let [tufts, tips] = if flex {
@@ -146,14 +122,14 @@ fn no_broom(t: &mut Harness) {
     assert!(!screen_text(&b).contains(['▀', '▄', '█']));
 }
 
-fn frames(t: &mut Harness, name: &str) -> [Buffer; 4] {
+pub(super) fn frames(t: &mut Harness, name: &str) -> [Buffer; 4] {
     let mut reference = None;
     let original = t.app().theme;
     let frames = [Theme::Terminal, Theme::Mono, Theme::Midnight, Theme::Paper].map(|theme| {
         t.rt.app.theme = theme;
         let b = t.render_buffer().clone();
         inspect(theme, &b);
-        capture_cells(name, theme, &b);
+        capture::cells(name, theme, &b);
         let text = screen_text(&b);
         if let Some(expected) = &reference {
             if matches!(name, "help" | "scan-rest" | "scan-flex")

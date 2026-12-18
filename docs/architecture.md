@@ -520,7 +520,8 @@ main thread: crossbeam select! over ──┬─ input thread (crossterm poll/re
   (blocks when idle; 250 ms tick      │    discovery (run_blocking) → spawn_scan → volumes
    only while a scan runs)            │    events bounded 16, progress bounded 1 latest-wins
                                       ├─ query thread: search / largest files /
-                                      │    selection accounting / classification
+                                      │    selection accounting / classification /
+                                      │    review queries / scan diagnostics
                                       │    (cancellable, latest-wins per kind)
                                       ├─ live Review inspection (read-only)
                                       ├─ manual Sweep (one job, sampled progress, result)
@@ -532,6 +533,16 @@ driver event carries a generation; events of replaced generations are
 ignored. The engine and its pool live for the whole session, so rescans reuse
 the same bounded workers. Rendering reads precomputed rows only. Details:
 [tui.md](tui.md).
+
+The initial Coverage line reads the traversal counter from the existing
+progress snapshot. [Scan Diagnostics](tui.md#scan-diagnostics) requests a
+sparse index only when opened. The query uses the displayed scan's issue
+records, Overview's requested roots and the current removal projection.
+It groups by stored warning status, cause and node ancestry. Paths are
+display and sort keys only. A jump uses the exact node in that arena.
+The temporary visit moves aside the existing Explorer listing and filters,
+leaving selection ownership unchanged. A replacement scan or projection
+invalidates the index, pending answer and return position.
 
 #### Interactive Sweep
 
@@ -1022,9 +1033,9 @@ presentation options and the current row/detail caches. Candidate handles and
 is needed during construction but is not retained by the plan. A plan retains
 its scan until its last owner (review or background work) is dropped.
 
-The existing query worker now has seven fixed latest-wins slots: search, files,
-storage selection, classification, plan preparation, review rows and review
-accounting. There are no additional worker threads. Requests own immutable Arc
+The existing query worker has eight fixed latest-wins slots for search, files,
+storage selection, classification, plan preparation, review rows, review
+accounting and scan diagnostics. Requests own immutable Arc
 handles and selection snapshots. Results carry query IDs and scan binding;
 review rows/accounting also carry plan identity and selection revision. Row
 state is shared by candidate rendering, inspection and selection. A refresh
