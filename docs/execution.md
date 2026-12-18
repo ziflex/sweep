@@ -87,8 +87,8 @@ parent identity and exact name for a nondirectory. Each selected hard
 link has its own operation, regardless of where accounting attributes
 unique bytes. An overlapping descendant never adds another operation.
 
-Require device, inode and birth time for every entry. Only regular files
-can use [explicit epoch evidence](#epoch-creation-times). Reject missing
+Require device, inode and birth time for every entry. Regular files and
+directories can use [explicit epoch evidence](#epoch-creation-times). Reject missing
 evidence, exclusions, repeat visits, conflicting tree
 attachments, filesystem boundaries and incomplete listings in the operation.
 A requested symlink's no-follow warning is expected. A complete selection
@@ -110,22 +110,47 @@ enumerates processes nor runs tools.
 ## Epoch creation times
 
 A zero in `st_birthtime` cannot distinguish a missing field from an
-archive normalized to 1970. The bulk reader requires the returned
-`ATTR_CMN_CRTIME` bit and an actual `(0, 0)` timespec in a successful
-regular-file record. The same record must include the stored name, device,
-file ID, kind, permissions, modification and change times, data length and
-link count. A returned zero mtime is valid. The `fstatat` reader, stat
-fallback and direct file roots corroborate a zero birth time with a
-parent-relative `getattrlistat` lookup with `FSOPT_NOFOLLOW`. Failed or
-contradictory corroboration leaves the epoch unverified. See the
-[Darwin attribute contract](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/getattrlist.2).
+archive normalized to 1970. Sweep requires a successful record with
+`ATTR_CMN_CRTIME` returned and the exact timespec `(0, 0)`. The same
+record must supply the stored spelling, nonzero device and file ID, kind,
+permissions, modification time and change time. Modification time can be
+zero or nonzero. See the [Darwin attribute contract](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/getattrlist.2).
 
-The arena stores this evidence separately. Conflicting birth observations
-for the inode, missing evidence on a peer, inconsistent metadata or
-impossible link counts block the exception. At removal the stored spelling
-lookup must supply fresh returned bits. Its metadata must agree with
-no-follow stat and the reviewed file, allowing only the expected changes
-after confirmed unlinks of other names. Missing evidence stops the request.
+| Observation | Additional evidence required |
+|---|---|
+| Regular file | Data length and link count. Conflicting birth observations, missing evidence on a peer, inconsistent metadata or impossible link counts block the exception. |
+| Directory | Returned `ATTR_DIR_MOUNTSTATUS` with no mount point. Require agreement with the no-follow stat of the same name. Directory lengths and link counts cannot substitute for mount status. |
+| Symbolic link, account home or ancestor above the scanned tree | A zero birth time remains insufficient. An outside ancestor has no reviewed entry carrying the returned attributes. |
+
+Bulk can establish file evidence directly. Both readers stat directories
+on the open parent. For a zero birth time from stat, including fallback
+and directly scanned roots, Sweep compares a parent-relative
+`getattrlistat` lookup using `FSOPT_NOFOLLOW`. It keeps the result on that
+entry in the immutable scan. A missing or contradictory proof blocks
+review. If Sweep cannot verify a marked entry's immediate parent, it
+names the recorded directory or identifies a gap outside the scan. The
+entire request stays blocked because Sweep cannot rule out overlap.
+
+After confirmation the named lookup must supply fresh evidence. A missing
+attribute stops verification. A different spelling, identity, mode or
+timestamp stops the operation as a change. A mounted directory or missing
+descriptor mount status stops it at the volume check. File checks still
+account for earlier confirmed unlinks of other names.
+
+For example, selecting a file inside an epoch directory requires proof
+for its parent even if the directory stays unmarked. Sweep verifies the
+parent's own stored name against the opened directory, including its
+mode, times, volume and mount status. At every directory entry and before
+each removal it also rechecks higher epoch ancestors. An intact subtree
+can move under a replacement while its immediate parent keeps the same
+path and timestamps. Before the first child, the timestamps must match
+the scan. After each successful child removal, Sweep checks absence and
+corroborates the parent again before saving its new timestamps for this
+specific node. Later children and final directory removal use the updated
+timestamps. No cached timestamp replaces the fresh creation attribute.
+If a directory removal fails and the name still exists, reporting a
+matching epoch directory also requires fresh evidence.
+
 Sweep never sets times. `AllocId::weak()`, sharing, rescan reconciliation,
 Cargo planning and live qualification retain their conservative zero rule.
 
@@ -176,9 +201,11 @@ The live driver consumes this order once.
    set of selected directory identities and check whether any effective
    root encloses its canonical path. This requires no live selection walk.
 2. On reaching a branch, open the parent read-only with
-   `O_DIRECTORY | O_NOFOLLOW_ANY`. Verify strong identity, descriptor path
+   `O_DIRECTORY | O_NOFOLLOW_ANY`. Verify identity, descriptor path
    and writable local APFS. At the first binding of an enclosing parent
    verify each recorded ancestor, including those above the scan root.
+   On subsequent bindings, repeat the live checks for every epoch ancestor
+   even when the immediate parent has a cached stamp.
    Require the stored spelling via no-follow attributes. Record parent
    stamps only after verification, including for a standalone first file.
 3. Before changing a selected directory's contents, open it relative to
@@ -281,7 +308,9 @@ counterexamples remain relevant.
   afterward. See [E2](research/execution-safety/experiments.md#e2--a-directory-can-remove-an-unreviewed-child).
 - Normalized epoch times can match across extractions. If the filesystem
   reuses an inode and every compared field also matches, these observations
-  cannot distinguish a replacement. Sweep never checks file contents.
+  cannot distinguish a replacement file or directory. Another change
+  concurrent with a child removal can also be hidden in the updated
+  parent timestamps. Sweep never checks file contents.
 - Concurrent writers, alias changes, transient mounts and changes hidden
   by matching or refreshed metadata can evade detection. A successful
   result cannot establish continuous identity, byte equality, writer
@@ -311,10 +340,26 @@ checks the removed sibling, skipped entries, sentinel, replay and refresh.
 `verified_epoch_files_and_replaced_identity` exercises 48 normalized
 files per reader plus hard links, a direct file root and a replacement
 with matching creation and modification times.
+`verified_epoch_directories_and_enclosing_chain` checks the returned masks
+and timestamps for both readers, mixed subtrees, direct roots, unmarked
+parents and higher ancestors. On the arm64 APFS fixture the common and
+directory masks were `0x82021e0b` and `0x2d` for `getattrlistbulk`, and
+`0x82020e0b` and `0x4` for `getattrlistat`. Both returned creation time
+`(0, 0)` with modification times of zero and 42 seconds. The tests check
+the required bits independently of optional attributes.
+`epoch_directory_drift_stops_at_the_reviewed_prefix`
+checks replacements, additions, cancellation and the unattempted suffix.
+`cached_parent_rechecks_higher_epoch_ancestors` moves the original branch
+under a replacement before the first child or between siblings. It also
+changes an ancestor timestamp between siblings. Both readers must stop
+at the affected child with the exact confirmed prefix, for ordinary and
+epoch parents alike.
+Only the disposable fixtures backdate timestamps.
 `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix`
 checks the actual partial result after a later replacement.
-`wide_tree_and_deterministic_order` checks 4,096 leaf bindings, eight
-membership listings and eight emptiness checks. Run
+`wide_tree_and_deterministic_order` checks 4,096 leaf bindings (2,048
+under an epoch parent), eight membership listings and eight emptiness
+checks. Run
 `cargo test --locked --lib tui::sweep::` for deterministic controls
 including pseudoterminal children with a gated simulated call. The keyboard
 cases send two raw Ctrl+C bytes through the master, with the cancellation
@@ -324,6 +369,18 @@ session waits for the report, including a first signal after keyboard
 exit. The parent checks restoration, exit 130 and a single summary.
 A separate PTY case holds the owner in raw mode after TERM so only
 HUP can trigger emergency restoration and exit.
+
+The portable regression
+`execute::tests::epoch_directory_review_partitions_only_unverified_groups`
+uses 127 independent marks and 56 synthetic directory records. Of those
+records, 52 have zero modification time and four have a later time.
+No backend or grant is involved.
+
+| Missing creation attributes | Blocked groups | Findings per group | Reviewable roots |
+|---|---:|---|---:|
+| All 56 | 3 | 28, 14, 14 | 124 |
+| None | 0 | None | 127 |
+| One | 1 | 1 | 126 |
 
 ### Production release on a pseudoterminal
 
@@ -358,6 +415,9 @@ read access to the account directory itself for the production home check.
 Environment-based discovery uses a synthetic home. The real account home
 is never a scan root. No probes or fixture grants enter the executable.
 
+The bulk smoke case includes an epoch folder containing a hard link, a
+hidden file and a symlink. The `fstatat` case removes an explicitly
+requested epoch directory and checks the surviving scope.
 The supervisor reads the current terminal screen, checks the filesystem
 independently and verifies the sentinel and terminal restoration. A failed
 sandbox, probe or account check fails qualification. Do not retry with a

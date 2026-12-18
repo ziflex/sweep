@@ -230,9 +230,9 @@ impl Provider for Darwin {
         let name = resolved
             .file_name()
             .map(|n| entry_name(&resolved, &meta).unwrap_or_else(|| n.as_bytes().to_vec()));
-        // A direct file root has no listing. Confirm ambiguous stat values
-        // through the same parent-relative lookup as the directory reader.
-        if meta.kind == Kind::File
+        // A direct root has no enclosing listing. Use the same no-follow
+        // lookup as the directory reader, on the resolved parent only.
+        if matches!(meta.kind, Kind::File | Kind::Dir)
             && meta.btime == 0
             && let (Some(dir), Some(raw)) = (resolved.parent(), name.as_ref())
             && let Ok(c) = std::ffi::CString::new(raw.as_slice())
@@ -372,7 +372,7 @@ fn stat_entry(fd: impl rustix::fd::AsFd, name: &std::ffi::CStr) -> Result<Meta, 
     let st = rustix::fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| FsError::os(SysOp::Lstat, errno_of(e)))?;
     let mut meta = meta_from_stat(&st);
-    if meta.kind == Kind::File && meta.btime == 0 {
+    if matches!(meta.kind, Kind::File | Kind::Dir) && meta.btime == 0 {
         attributes::corroborate(fd, name, &mut meta);
     }
     Ok(meta)

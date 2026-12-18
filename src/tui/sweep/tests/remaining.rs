@@ -185,6 +185,86 @@ fn both_reviews_use_only_the_snapshot() {
 }
 
 #[test]
+fn epoch_directory_reviews_use_only_the_bound_scan() {
+    for missing in [false, true] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/group/epoch/f", 5, 5)
+            .reported_epoch("/r/group/epoch")
+            .file("/r/outer/inner/leaf", 6, 6)
+            .reported_epoch("/r/outer")
+            .reported_epoch("/r/outer/inner");
+        if missing {
+            fs.set_btime("/r/group/epoch", 0);
+        }
+        let (mut t, log) = setup(fs.clone(), Behavior::Remove);
+        let reads = fs.stats.reads.load(Ordering::SeqCst);
+        let group = mark(&mut t, "/r/group");
+        let leaf = mark(&mut t, "/r/outer/inner/leaf");
+        // Changing the provider cannot repair or invalidate this snapshot.
+        if missing {
+            fs.reported_epoch("/r/group/epoch");
+            let blocked = prepare(&mut t, "W", Page::Blocked);
+            assert!(blocked.contains("1 blocked · 1 remaining"), "{blocked}");
+            assert!(blocked.contains("Creation time missing or epoch unverified"));
+            prepare(&mut t, "s", Page::Confirm);
+            assert_eq!(t.app().selection.set, [leaf].into());
+        } else {
+            fs.set_btime("/r/outer/inner", 0);
+            prepare(&mut t, "W", Page::Confirm);
+            assert_eq!(t.app().sweep.preview.as_ref().unwrap().total, 4);
+        }
+        t.key(KeyCode::Enter);
+        assert_eq!(t.app().selection.set, [group, leaf].into());
+        assert_eq!(fs.stats.reads.load(Ordering::SeqCst), reads);
+        assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+        assert!(log.checked.lock().unwrap().is_empty());
+        assert!(log.attempts.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn live_epoch_parent_failures_preserve_the_prefix_and_explain_the_stop() {
+    use engine::Error::{Boundary, Changed, UnverifiedEpoch};
+    for (error, reason) in [
+        (
+            UnverifiedEpoch,
+            "Could not verify the reported epoch creation time again",
+        ),
+        (Changed, "The entry, parent or spelling changed"),
+        (
+            Boundary,
+            "Requires writable local APFS without mount boundaries",
+        ),
+    ] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/a", 5, 5)
+            .file("/r/b/f", 5, 5)
+            .reported_epoch("/r/b")
+            .file("/r/z", 5, 5);
+        let (mut t, log) = setup(fs, Behavior::RejectEnclosing(1, error));
+        t.resize(150, 32);
+        let first = mark(&mut t, "/r/a");
+        let next = mark(&mut t, "/r/b/f");
+        mark(&mut t, "/r/z");
+        prepare(&mut t, "W", Page::Confirm);
+        accept(&mut t);
+        finished(&mut t);
+        let screen = t.render();
+        for text in [
+            "Partially completed · stopped",
+            "1 confirmed removed · 0 failed calls · 0 uncertain · 2 unattempted",
+            reason,
+            "Directory check · /r/b",
+            "/r/b/f",
+        ] {
+            assert!(screen.contains(text), "{text}: {screen}");
+        }
+        assert_eq!(*log.checked.lock().unwrap(), [first, next]);
+        assert_eq!(*log.attempts.lock().unwrap(), [first]);
+    }
+}
+
+#[test]
 fn mixed_failures_skip_whole_groups_and_restore_marks() {
     let fs = Arc::new(MemFs::new());
     fs.file("/r/a/.nested", 42, 4096)
@@ -559,6 +639,32 @@ fn post_confirmation_drift_never_reduces_again() {
 }
 
 #[test]
+fn unverified_immediate_parent_names_the_directory_without_offering_a_split() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/weak/f", 5, 4096).file("/r/ok", 5, 4096);
+    fs.set_btime("/r/weak", 0);
+    let (mut t, log) = setup(fs.clone(), Behavior::Remove);
+    let reads = fs.stats.reads.load(Ordering::SeqCst);
+    let f = mark(&mut t, "/r/weak/f");
+    let ok = mark(&mut t, "/r/ok");
+    t.resize(120, 30);
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(blocked.contains("2 selected · Entire request blocked"));
+    assert!(
+        blocked
+            .contains("Enclosing directory · /r/weak · Creation time missing or epoch unverified"),
+        "{blocked}"
+    );
+    assert!(!blocked.contains("s Review remaining"));
+    t.chars("s");
+    assert_eq!(t.app().sweep.page, Page::Blocked);
+    assert_eq!(t.app().selection.set, [f, ok].into());
+    assert_eq!(fs.stats.reads.load(Ordering::SeqCst), reads);
+    assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+    assert!(log.attempts.lock().unwrap().is_empty());
+}
+
+#[test]
 fn unverifiable_ancestor_blocks_only_its_group() {
     let fs = Arc::new(MemFs::new());
     fs.file("/r/weak/mid/f", 5, 4096).file("/r/ok", 5, 4096);
@@ -571,7 +677,7 @@ fn unverifiable_ancestor_blocks_only_its_group() {
     assert!(
         blocked.contains("1 blocked · 1 remaining")
             && blocked
-                .contains("Blocked entry · /r/weak · Enclosing directory identity unavailable")
+                .contains("Blocked entry · /r/weak · Enclosing directory · Creation time missing or epoch unverified")
             && blocked.contains("s Review remaining"),
         "{blocked}"
     );

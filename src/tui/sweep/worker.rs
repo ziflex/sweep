@@ -158,7 +158,7 @@ fn serve(job: Job) {
                 // Wrapping all selected paths can also be expensive.
                 let lines = super::super::views::preview_lines(&display, width);
                 engine::check(&cancel)?;
-                Ok::<_, engine::Error>(Reply::Ready(
+                Ok::<_, engine::InspectionFailure>(Reply::Ready(
                     selection.clone(),
                     req,
                     Arc::new(display),
@@ -166,8 +166,20 @@ fn serve(job: Job) {
                     lines,
                 ))
             })();
-            result
-                .unwrap_or_else(|e| Reply::Blocked(selection, blocked_reason(&scan, e, None), None))
+            result.unwrap_or_else(|failure| {
+                let message = match failure.source {
+                    engine::CheckSource::Entry => blocked_reason(&scan, failure.error, None),
+                    engine::CheckSource::Enclosing(Some(parent)) => format!(
+                        "Enclosing directory · {} · {}",
+                        path(&scan, parent),
+                        blocked_reason(&scan, failure.error, Some(parent))
+                    ),
+                    engine::CheckSource::Enclosing(None) => {
+                        "Enclosing directory outside scan · identity unavailable".into()
+                    }
+                };
+                Reply::Blocked(selection, message, None)
+            })
         }
         Work::Commit(factory, req, selection, decision, retained, skipped) => {
             let report = engine::confirmed(

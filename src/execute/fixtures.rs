@@ -273,6 +273,308 @@ fn verified_epoch_files_and_replaced_identity() {
 }
 
 #[test]
+fn verified_epoch_directories_and_enclosing_chain() {
+    supervise(
+        "execute::fixtures::verified_epoch_directories_and_enclosing_chain",
+        |base| {
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                println!("{reader:?}");
+                let tmp = tempfile::tempdir_in(base).unwrap();
+                let home = tmp.path();
+                let tree = home.join("ordinary");
+                let parent = tree.join("parent");
+                let empty = parent.join("empty");
+                let mixed = parent.join("mixed");
+                let leaf = mixed.join("leaf");
+                let keep = home.join("keep");
+                fs::create_dir_all(&empty).unwrap();
+                fs::create_dir(&mixed).unwrap();
+                fs::write(&leaf, b"nested").unwrap();
+                fs::write(parent.join("file"), b"ordinary").unwrap();
+                fs::write(&keep, b"outside selection").unwrap();
+                let original = fs::symlink_metadata(&keep).unwrap();
+                epoch_dir(&empty, false);
+                epoch_dir(&parent, true);
+                let s = scan(&[home], reader, 2);
+                let req = request(&s, &[&tree]).unwrap();
+                assert_eq!(req.order.len(), 6);
+                assert_eq!(
+                    req.order
+                        .iter()
+                        .filter(|&&id| s.node(id).epoch_birth())
+                        .count(),
+                    2
+                );
+                success(home, req);
+                assert!(!tree.try_exists().unwrap());
+
+                // This time the parent is the scan root. The first two
+                // confirmed removals advance its stamp. It is then a higher
+                // ancestor of a third selection, without itself being marked.
+                fs::create_dir_all(&mixed).unwrap();
+                fs::write(&leaf, b"selected").unwrap();
+                let a = parent.join("a");
+                let b = parent.join("b");
+                let sibling = parent.join("survivor");
+                fs::write(&a, b"a").unwrap();
+                fs::write(&b, b"b").unwrap();
+                fs::write(&sibling, b"unselected").unwrap();
+                let before = fs::symlink_metadata(&sibling).unwrap();
+                epoch_dir(&mixed, true);
+                epoch_dir(&parent, false);
+                // A direct file scan retains only its parent's weak allocation
+                // identity. No evidence may be borrowed from another scan.
+                let outside = scan(&[&a], reader, 1);
+                assert_eq!(request(&outside, &[&a]).unwrap_err(), Error::Incomplete);
+                let s = scan(&[&parent], reader, 2);
+                let root = s.node(s.trees()[0]);
+                assert!(root.epoch_birth() && root.object_id().unwrap().weak());
+                success(home, request(&s, &[&a, &b, &leaf]).unwrap());
+                assert!(
+                    !a.try_exists().unwrap()
+                        && !b.try_exists().unwrap()
+                        && !leaf.try_exists().unwrap()
+                );
+                assert_eq!(fs::symlink_metadata(&sibling).unwrap().ino(), before.ino());
+                assert_eq!(fs::read(&sibling).unwrap(), b"unselected");
+                assert!(mixed.is_dir());
+
+                // Select the nonempty epoch directory as a direct root.
+                let s = scan(&[&parent], reader, 1);
+                let root = s.node(s.trees()[0]);
+                assert!(root.epoch_birth() && root.mtime_ns() != 0);
+                success(home, request(&s, &[&parent]).unwrap());
+                assert!(!parent.try_exists().unwrap());
+                assert_eq!(fs::symlink_metadata(&keep).unwrap().ino(), original.ino());
+                assert_eq!(fs::read(&keep).unwrap(), b"outside selection");
+            }
+        },
+    );
+}
+
+// Fixture setup only. Check what APFS actually returned after backdating,
+// including when the modification time has subsequently advanced.
+fn epoch_dir(path: &Path, later: bool) {
+    use std::time::{Duration, UNIX_EPOCH};
+    let dir = fs::File::open(path).unwrap();
+    dir.set_modified(UNIX_EPOCH).unwrap();
+    let mtime = if later {
+        dir.set_modified(UNIX_EPOCH + Duration::from_secs(42))
+            .unwrap();
+        42_000_000_000
+    } else {
+        0
+    };
+    assert_eq!(dir.metadata().unwrap().created().unwrap(), UNIX_EPOCH);
+    crate::platform::darwin::removal::assert_directory_epoch(path, mtime);
+}
+
+#[test]
+fn epoch_directory_drift_stops_at_the_reviewed_prefix() {
+    supervise(
+        "execute::fixtures::epoch_directory_drift_stops_at_the_reviewed_prefix",
+        |base| {
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                for case in [
+                    "replacement",
+                    "addition",
+                    "parent",
+                    "ancestor",
+                    "late",
+                    "cancel",
+                ] {
+                    let tmp = tempfile::tempdir_in(base).unwrap();
+                    let home = tmp.path();
+                    let first = home.join("a");
+                    let folder = home.join("b");
+                    let nested = folder.join("nested");
+                    let leaf = nested.join("leaf");
+                    let last = home.join("z");
+                    let saved = home.join("saved");
+                    let extra = folder.join("unexpected");
+                    fs::create_dir_all(&nested).unwrap();
+                    for p in [&first, &leaf, &last] {
+                        fs::write(p, b"original").unwrap();
+                    }
+                    epoch_dir(&folder, false);
+                    let s = scan(&[home], reader, 2);
+                    let id = |p: &Path| s.entry_points().find(p.as_os_str().as_bytes()).unwrap();
+                    let (target, source) = match case {
+                        "parent" => (&nested, CheckSource::Enclosing(Some(id(&folder)))),
+                        "ancestor" => (&leaf, CheckSource::Enclosing(Some(id(&folder)))),
+                        _ => (&folder, CheckSource::Entry),
+                    };
+                    let req = request(&s, &[&first, target, &last]).unwrap();
+                    let expected = req.order.clone();
+                    assert_eq!(expected.first(), Some(&id(&first)));
+                    assert_eq!(expected.last(), Some(&id(&last)));
+                    let original = fs::symlink_metadata(&folder).unwrap().ino();
+                    match case {
+                        "replacement" | "parent" => {
+                            fs::rename(&folder, &saved).unwrap();
+                            fs::create_dir(&folder).unwrap();
+                            if case == "parent" {
+                                // Preserve the selected object under a different parent.
+                                fs::rename(saved.join("nested"), &nested).unwrap();
+                            } else {
+                                fs::create_dir(&nested).unwrap();
+                                fs::write(&leaf, b"substitute").unwrap();
+                            }
+                            epoch_dir(&folder, false);
+                            assert_ne!(fs::symlink_metadata(&folder).unwrap().ino(), original);
+                        }
+                        "addition" | "ancestor" => fs::write(&extra, b"new").unwrap(),
+                        _ => {}
+                    }
+                    let token = CancelToken::new();
+                    let report = dispatch(home, req, &token, |progress| {
+                        // After the file is gone, the epoch parent has an updated
+                        // stamp only once the now-empty nested directory is removed.
+                        if progress.phase == Phase::Removing && progress.removed == 3 {
+                            match case {
+                                "late" => {
+                                    fs::write(&extra, b"new").unwrap();
+                                    // Force a distinct stamp even on a coarse clock.
+                                    epoch_dir(&folder, true);
+                                }
+                                "cancel" => token.cancel(),
+                                _ => {}
+                            }
+                        }
+                    });
+                    let advanced = matches!(case, "late" | "cancel");
+                    let count = if advanced { 3 } else { 1 };
+                    let reason = if case == "cancel" {
+                        Error::Cancelled
+                    } else {
+                        Error::Changed
+                    };
+                    let failure = InspectionFailure {
+                        source,
+                        error: reason,
+                    };
+                    assert_eq!(
+                        report.stopped,
+                        Some((Some(id(target)), failure)),
+                        "{reader:?} {case}"
+                    );
+                    assert_eq!(report.removed, count);
+                    assert_eq!(report.attempts.len(), count);
+                    assert_eq!(report.unattempted(), &expected[count..]);
+                    assert!(!first.try_exists().unwrap());
+                    assert_eq!(fs::read(&last).unwrap(), b"original");
+                    assert!(folder.is_dir());
+                    if case == "replacement" {
+                        assert_eq!(fs::read(saved.join("nested/leaf")).unwrap(), b"original");
+                        assert_eq!(fs::read(&leaf).unwrap(), b"substitute");
+                    } else if advanced {
+                        assert!(!nested.try_exists().unwrap());
+                    } else {
+                        assert_eq!(fs::read(&leaf).unwrap(), b"original");
+                    }
+                    if matches!(case, "addition" | "ancestor" | "late") {
+                        assert_eq!(fs::read(&extra).unwrap(), b"new");
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn cached_parent_rechecks_higher_epoch_ancestors() {
+    supervise(
+        "execute::fixtures::cached_parent_rechecks_higher_epoch_ancestors",
+        |base| {
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                for epoch_parent in [false, true] {
+                    for case in ["before-first", "between", "timestamp"] {
+                        let tmp = tempfile::tempdir_in(base).unwrap();
+                        let home = tmp.path();
+                        let epoch = home.join("epoch");
+                        let branch = epoch.join("branch");
+                        let parent = branch.join("parent");
+                        let a = parent.join("a");
+                        let b = parent.join("b");
+                        let last = home.join("z");
+                        fs::create_dir_all(&parent).unwrap();
+                        for p in [&a, &b, &last] {
+                            fs::write(p, b"original").unwrap();
+                        }
+                        if epoch_parent {
+                            epoch_dir(&parent, false);
+                        }
+                        epoch_dir(&epoch, false);
+                        let s = scan(&[home], reader, 2);
+                        let id =
+                            |p: &Path| s.entry_points().find(p.as_os_str().as_bytes()).unwrap();
+                        let (req, target, prefix) = if case == "before-first" {
+                            // Entering the selected parent caches its stamp before a.
+                            (request(&s, &[&parent, &last]).unwrap(), id(&a), 0)
+                        } else {
+                            (request(&s, &[&a, &b, &last]).unwrap(), id(&b), 1)
+                        };
+                        let order = req.order.clone();
+                        let mut changed = false;
+                        let report = dispatch(home, req, &CancelToken::new(), |p| {
+                            if p.phase != Phase::Removing || p.current != Some(target) {
+                                return;
+                            }
+                            assert_eq!(p.removed, prefix);
+                            changed = true;
+                            let stamp = || {
+                                let m = fs::symlink_metadata(&parent).unwrap();
+                                (
+                                    m.ino(),
+                                    m.mode(),
+                                    m.mtime(),
+                                    m.mtime_nsec(),
+                                    m.ctime(),
+                                    m.ctime_nsec(),
+                                )
+                            };
+                            let before = stamp();
+                            if case == "timestamp" {
+                                epoch_dir(&epoch, true);
+                            } else {
+                                // Move the whole branch so the immediate parent
+                                // and both its path and stamp remain unchanged.
+                                let saved = home.join("saved");
+                                fs::rename(&epoch, &saved).unwrap();
+                                fs::create_dir(&epoch).unwrap();
+                                fs::rename(saved.join("branch"), &branch).unwrap();
+                                epoch_dir(&epoch, false);
+                                assert_ne!(
+                                    fs::symlink_metadata(&epoch).unwrap().ino(),
+                                    fs::symlink_metadata(&saved).unwrap().ino()
+                                );
+                            }
+                            assert_eq!(stamp(), before);
+                        });
+                        assert!(changed);
+                        let failure = InspectionFailure {
+                            source: CheckSource::Enclosing(Some(id(&epoch))),
+                            error: Error::Changed,
+                        };
+                        assert_eq!(
+                            report.stopped,
+                            Some((Some(target), failure)),
+                            "{reader:?} {case} epoch_parent={epoch_parent}"
+                        );
+                        assert_eq!((report.removed, report.attempts.len()), (prefix, prefix));
+                        assert_eq!(report.unattempted(), &order[prefix..]);
+                        assert_eq!(a.try_exists().unwrap(), prefix == 0);
+                        for p in [&b, &last] {
+                            assert_eq!(fs::read(p).unwrap(), b"original");
+                        }
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn later_replacement_keeps_confirmed_prefix_and_unattempted_suffix() {
     supervise(
         "execute::fixtures::later_replacement_keeps_confirmed_prefix_and_unattempted_suffix",
@@ -486,6 +788,25 @@ fn permission_and_unsupported_object() {
             assert_eq!(r.attempts[1].observed, Observation::Remains);
             assert!(!a.try_exists().unwrap());
             assert!(b.try_exists().unwrap() && z.try_exists().unwrap());
+
+            let dir = locked.join("epoch");
+            fs::create_dir(&dir).unwrap();
+            epoch_dir(&dir, true);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            let req = request(&scan(&[base], Reader::Fstatat, 1), &[&dir, &z]).unwrap();
+            let r = dispatch(base, req, &CancelToken::new(), |_| {});
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                (r.removed, r.attempts.len(), r.unattempted().len()),
+                (0, 1, 1)
+            );
+            assert!(matches!(
+                r.attempts[0].call,
+                Err(libc::EPERM | libc::EACCES)
+            ));
+            assert_eq!(r.attempts[0].observed, Observation::Remains);
+            assert_eq!(r.attempts[0].uncertainty, None);
+            assert!(dir.is_dir() && z.try_exists().unwrap());
         },
     );
 }
@@ -513,6 +834,7 @@ fn wide_tree_and_deterministic_order() {
         "execute::fixtures::wide_tree_and_deterministic_order",
         |base| {
             let root = large(base, 2048, 5, 2);
+            epoch_dir(&root.join("d/d/d/d/d/0"), false);
             let control = base.join("sibling");
             fs::write(&control, b"keep").unwrap();
             let mut previous = None;
@@ -849,6 +1171,7 @@ fn interactive_native_sweep() {
             }
             symlink(&keep, &link).unwrap();
             fs::hard_link(&other, &hard).unwrap();
+            epoch_dir(leaf.parent().unwrap(), true);
             let ids = [&keep, &other].map(|p| fs::symlink_metadata(p).unwrap().ino());
             let mut t = explorer(home, reader);
             let before = t.app().result().unwrap().identity().clone();

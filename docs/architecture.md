@@ -331,7 +331,9 @@ this guarantee. See [execution](execution.md).
 | `bulk` | `getattrlistbulk` (≈ 64 KiB of entries per call) + one `fstatat` per *directory* entry | directories are re-examined because the kernel reports the covered directory for mount points and the firmlink object (not its target) for firmlinks such as `/usr/local` |
 
 `bulk` is the default (`--metadata-backend fstatat` selects the other, a
-hidden diagnostic flag).
+hidden diagnostic flag). A file or directory with a zero birth time from
+stat needs one additional named lookup for [epoch evidence](execution.md#epoch-creation-times).
+This uses the open parent without enumerating it again.
 
 **Bulk attribute contract.** The kernel reports, per entry, which requested
 attributes it actually returned. `platform::attrbuf::check` enforces:
@@ -345,6 +347,12 @@ attributes it actually returned. `platform::attrbuf::check` enforces:
 | accounting | `FILE_ALLOCSIZE`, and `FILE_DATALENGTH` or `FILE_TOTALSIZE` | non-directories | re-examine with `fstatat` |
 | descriptive | times, `ACCESSMASK`, link count | optional for accounting | stored as 0 when missing |
 
+The parser validates the name before any re-examination, even when
+attributes are missing. The name must be nonempty, follow the fixed
+fields, have exactly one terminating NUL and contain no slash. Unknown
+attribute layouts and malformed names trigger the existing bulk fallback.
+No lookup uses a truncated prefix.
+
 A per-entry error also means re-examination. A value whose bit *was* returned
 is trusted even when it is 0 (an empty file), so "missing" and "zero" are
 never confused. Re-examination is one descriptor-relative
@@ -354,16 +362,29 @@ accounting with a defaulted `(0, 0)`. Directories are always re-examined
 (table above), so the contract applies to their bulk metadata only for
 traversal.
 
-**Explicit Unix epoch.** A spare flag in the 88-byte record preserves
-positive evidence for a regular file with epoch creation time. Bulk
-requires a complete set of returned identity and change attributes.
-For zero birth times the stat reader, stat fallback and direct regular
-file roots use a no-follow `getattrlistat` check on the parent descriptor.
-An unavailable or conflicting answer leaves ordinary accounting intact
-and cannot establish the flag. The allocation sort withholds the flag
-on inconsistent zero-key observations. Only [manual removal](execution.md#epoch-creation-times)
-uses this evidence, with fresh corroboration. The allocation key and
-`AllocId::weak()` stay unchanged.
+**Explicit Unix epoch.** A flag in the 88-byte record belongs to one
+observation of a regular file or directory. The returned mask must cover
+the stored name, type, device, file ID, permissions, creation time
+`(0, 0)`, modification time and change time. A file also needs data
+length and link count. A directory needs an explicit mount status with
+the mount point bit clear. Its length and link count have different
+meanings across Darwin APIs.
+
+Bulk can establish file evidence in one record. Both readers already
+stat directories. When stat reports a zero birth time, the reader,
+stat fallback and direct root resolution corroborate it with a no-follow
+`getattrlistat` on the verified parent descriptor. A successful bulk
+record that contradicts the directory observation prevents the flag.
+Missing attributes cannot be filled by combining partial records.
+The allocation sort withholds file evidence on conflicting link observations.
+Directories stay outside that sort. No lookup or listing runs at preview.
+
+Only [manual removal](execution.md#epoch-creation-times) consumes the
+flag. Every binding requires fresh evidence for the entry and all epoch
+directories in its enclosing chain, even after an earlier operation
+verified the same parent. An ancestor above the materialized tree
+has only an allocation identity and cannot supply that evidence.
+The allocation key, `AllocId::weak()` and accounting stay unchanged.
 
 **Backend fallback.** If `getattrlistbulk` reports that the filesystem cannot
 serve it (`ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, `ENOSYS`) or returns a malformed

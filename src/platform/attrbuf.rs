@@ -220,6 +220,16 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     let mut c = Cursor { buf: entry, pos: 4 };
     let returned = [c.u32()?, c.u32()?, c.u32()?, c.u32()?, c.u32()?];
     let cmn = returned[0];
+    // Unknown fields would make the end of the fixed area ambiguous,
+    // including on a row that will need reinspection.
+    if cmn & !REQ_COMMON != 0
+        || returned[1] != 0
+        || returned[2] & !REQ_DIR != 0
+        || returned[3] & !REQ_FILE != 0
+        || returned[4] != 0
+    {
+        return Err(Malformed("unknown attribute layout"));
+    }
     let mut errno = 0;
     if cmn & ATTR_CMN_ERROR != 0 {
         errno = c.u32()?;
@@ -228,7 +238,7 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
         // An entry that cannot be named cannot be represented or re-examined.
         return Err(Malformed("entry without a name"));
     }
-    let name = {
+    let (name, name_start) = {
         let at = c.pos;
         let off = c.i32()?;
         let nlen = c.u32()? as usize;
@@ -237,11 +247,15 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
         let raw = entry
             .get(s..s.checked_add(nlen).ok_or(Malformed("name length"))?)
             .ok_or(Malformed("name past end"))?;
-        // The length includes the terminating NUL.
-        match raw.iter().position(|&b| b == 0) {
-            Some(i) => &raw[..i],
-            None => raw,
+        // Even a partial row supplies the component for a relative stat.
+        // Never let a malformed reference select a different entry by prefix.
+        let name = raw
+            .strip_suffix(&[0])
+            .ok_or(Malformed("unterminated name"))?;
+        if name.is_empty() || name.iter().any(|&b| matches!(b, 0 | b'/')) {
+            return Err(Malformed("invalid name"));
         }
+        (name, s)
     };
     let mut m = Meta::default();
     let mut objtype = 0;
@@ -308,17 +322,26 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     } else if let Some(t) = total {
         m.size = t;
     }
+    if name_start < c.pos {
+        return Err(Malformed("name overlaps fixed attributes"));
+    }
     // Only a complete, same-record observation can disambiguate zero.
-    // A missing mode or length cannot become a legitimate zero either.
-    m.epoch_birth = m.kind == Kind::File
-        && m.btime == 0
+    // Directory link counts and lengths do not have file semantics.
+    m.epoch_birth = m.btime == 0
         && errno == 0
         && cmn & EPOCH_COMMON == EPOCH_COMMON
-        && file & EPOCH_FILE == EPOCH_FILE
-        && data_length.is_some()
         && m.dev != 0
         && m.ino != 0
-        && m.nlink != 0;
+        && match m.kind {
+            Kind::File => file & EPOCH_FILE == EPOCH_FILE && data_length.is_some() && m.nlink != 0,
+            Kind::Dir => {
+                dir & ATTR_DIR_MOUNTSTATUS != 0
+                    && !m.mount_point
+                    && file == 0
+                    && !matches!(name, b"." | b"..")
+            }
+            _ => false,
+        };
     Ok(BulkEntry {
         name,
         meta: m,
@@ -644,6 +667,76 @@ mod tests {
         // A malformed timespec must never normalize to a genuine epoch.
         file.times[0] = (1, -1_000_000_000);
         assert!(parse(&encode(&file), 1, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn epoch_directory_needs_identity_times_and_explicit_mount_status() {
+        let mut dir = Spec::dir(b"directory", 7);
+        dir.dir = ATTR_DIR_MOUNTSTATUS;
+        dir.times[0] = (0, 0);
+        let verified = |s: &Spec| with_one(s, |e| e.meta.epoch_birth);
+        assert!(verified(&dir));
+        dir.times[1] = (0, 0);
+        assert!(verified(&dir));
+        for bit in [
+            ATTR_CMN_CRTIME,
+            ATTR_CMN_MODTIME,
+            ATTR_CMN_CHGTIME,
+            ATTR_CMN_ACCESSMASK,
+            ATTR_CMN_DEVID,
+            ATTR_CMN_FILEID,
+            ATTR_CMN_OBJTYPE,
+        ] {
+            let mut missing = dir.clone();
+            missing.cmn &= !bit;
+            assert!(!verified(&missing));
+        }
+        let edits: &[fn(&mut Spec)] = &[
+            |s| s.errno = 5,
+            |s| s.objtype = VLNK,
+            |s| s.objtype = VREG,
+            |s| s.times[0].1 = 1,
+            |s| s.ino = 0,
+            |s| s.dev = 0,
+            |s| s.mount = DIR_MNTSTATUS_MNTPOINT,
+            |s| s.dir = 0,
+            |s| s.file = EPOCH_FILE,
+        ];
+        for edit in edits {
+            let mut bad = dir.clone();
+            edit(&mut bad);
+            assert!(!verified(&bad));
+        }
+        let mut missing = encode(&dir);
+        missing[4..8].copy_from_slice(&dir.cmn.to_ne_bytes());
+        assert!(!parse_first(&missing).unwrap().0.meta.epoch_birth);
+        dir.times[0] = (-1, 1_000_000_000);
+        assert!(parse_first(&encode(&dir)).is_err());
+    }
+
+    #[test]
+    fn stored_names_are_validated_even_on_partial_records() {
+        for missing in [ATTR_CMN_CRTIME, ATTR_CMN_OBJTYPE, 0] {
+            let mut dir = Spec::dir(b"d", 7);
+            dir.cmn &= !missing;
+            dir.times[0] = (0, 0);
+            assert_eq!(parse_first(&encode(&dir)).unwrap().0.name, b"d");
+            let mut unknown = dir.clone();
+            unknown.cmn |= 0x10;
+            assert!(parse_first(&encode(&unknown)).is_err());
+            let mut truncated = encode(&dir);
+            // Attribute reference length excluding the terminating NUL.
+            truncated[28..32].copy_from_slice(&(dir.name.len() as u32).to_ne_bytes());
+            assert!(parse_first(&truncated).is_err());
+            let mut overlap = encode(&dir);
+            // The reference points into the device field, which starts with 7, 0.
+            overlap[24..28].copy_from_slice(&8i32.to_ne_bytes());
+            assert!(parse_first(&overlap).is_err());
+            for name in [b"d\0other".as_slice(), b"a/b", b""] {
+                dir.name = name.to_vec();
+                assert!(parse_first(&encode(&dir)).is_err());
+            }
+        }
     }
 
     #[test]
