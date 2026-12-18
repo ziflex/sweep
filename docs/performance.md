@@ -1049,6 +1049,9 @@ incomplete coverage. See the [fixture scope](research/multi-root-qualification.m
 
 ## Manual removal
 
+The R1, R2 and R3 results below describe the earlier full validation
+passes. For current behavior see [UX.4](#ux4-snapshot-review-and-verified-deletion).
+
 Task 7b.R1, Apple silicon, macOS 26.7.3, local APFS, Rust 1.100.1.
 The [private executor](execution.md) ran inside the same confined child as
 the native regressions. Reproduce with
@@ -1225,3 +1228,68 @@ R2 could show a single final operation and omit its continuation. The
 extra median time was about 0.32 ms on the deep fixture. The work stays
 bounded by the viewport and paths touched. The observed cost does not
 justify a report-wide cache or a change to native validation.
+
+## UX.4 snapshot review and verified deletion
+
+On the mixed 10,000-file workload, the first visible confirmation took
+**1.952 ms** and the first expected file was absent within **1.102 ms**
+of confirmation at the median. Total execution time fell **17.43%**.
+Every session confirmed 10,134 removals, including 134 directories.
+The control and outside sentinel survived each session.
+
+| Interval, median in ms | Base `edd8180` | Candidate `b8ca168` | Change |
+|---|---:|---:|---:|
+| W to focused Cancel prompt | 191.528 | 1.952 | −98.98% |
+| Enter to first absent name (upper bound) | 189.238 | 1.102 | −99.42% |
+| Enter to report, including verification | 1138.992 | 940.503 | −17.43% |
+| Report to refreshed status | 0.860 | 0.915 | +0.055 ms |
+
+[All six trials in run order](research/ux4-manual-sweep-trials.tsv)
+record integer microseconds. Execution ranged from 1,112.780 to 1,141.306 ms
+on base and 817.560 to 1,015.807 ms on the candidate. The first-removal
+interval is part of execution. The subsequent refresh still scans the
+surviving scope. Only the control remained in the scanned directory,
+so the 55 µs increase says little about a large surviving tree. This
+change leaves refresh behavior alone.
+
+### Timing method
+
+On 2026-12-17, the same Apple M2 Max with 96 GiB of memory, macOS 26.7.3
+and writable local APFS ran three sequential pairs of release builds.
+The order was base first, candidate first, then base first. Miri and
+sanitizer runs finished before the measurements. The machine was shared
+and caches were not purged. These six observations establish the local
+difference on this fixture. They give no latency guarantee.
+
+Build both revisions with Rust 1.100.1 and `cargo build --locked --release`.
+Use the candidate's `tests/support/release_pty.rs` in both test builds.
+The base executable came from an archive of `edd8180` with the commit and
+date supplied through `SWEEP_GIT_COMMIT` and `SWEEP_GIT_DATE`. Only the test
+harness was copied into that archive after building the executable.
+Use the [confined release procedure](execution.md#production-release-on-a-pseudoterminal)
+for every trial. Run the following once per side of each pair.
+
+```sh
+cargo test --locked --lib tui::sweep::tests::pty::release::measure_mixed_10000 -- --ignored --exact --nocapture --test-threads=1
+```
+
+Each session uses a fresh tree across nine layouts, bulk metadata,
+two scanner workers and a 120×24 PTY. The supervisor starts the clocks
+at the writes of `W` and the deliberate Enter on Delete. It recognizes
+the prompt, report and refreshed status on the reconstructed screen.
+These times include scheduling, terminal I/O and parsing. Screen updates
+can coalesce. Fixture creation, the initial scan and user dwell are excluded.
+
+The supervisor verifies that the first leaf in byte order,
+`Documents/.notes/0000/000008-note.txt`, exists just before Enter.
+It uses no-follow metadata checks between PTY reads with a 200 µs receive
+timeout. Only `ENOENT` stops the first-removal timer. Observation can lag
+the actual unlink. A progress frame cannot establish removal. The final
+report, absent batch, control, sentinel and terminal restoration are
+checked independently of this timing sample.
+
+The regression tests count calls instead of enforcing wall-clock thresholds.
+Both review paths issue zero provider reads, backend constructions, live
+checks and removals. A two-tree trace places the first removal before
+entry into the second tree. The confined 4,096-file test observes 4,096
+leaf bindings, eight membership checks and eight emptiness checks.

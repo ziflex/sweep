@@ -152,6 +152,7 @@ plan::tests::sparse_enumeration_agrees_with_assessing_every_entry_of_a_single_tr
 A attrbuf Borrow binary record slices and reject truncated, malformed or incomplete attributes.
 platform::attrbuf::tests::complete_file_is_accepted
 platform::attrbuf::tests::directory_mount_status_is_optional_but_explicit
+platform::attrbuf::tests::epoch_proof_needs_a_complete_regular_file_record
 platform::attrbuf::tests::genuine_zero_values_are_accepted
 platform::attrbuf::tests::missing_identities_are_never_defaulted
 platform::attrbuf::tests::missing_optional_attributes_are_unknown_not_fatal
@@ -472,7 +473,12 @@ qualify::tests::registry_gap_keeps_drift_protection_and_mount_evidence
 A manual-removal Exercise scan binding, namespace normalization, postorder, single-use step dispatch and partial outcome accounting without native calls.
 execute::tests::attachment_inside_blocked_scope_forbids_any_partition
 execute::tests::enclosing_failure_identifies_the_directory_above_a_mark
-execute::tests::preview_scopes_failures_by_origin_and_stops_at_unverified_parent
+execute::tests::unverifiable_ancestry_blocks_only_its_group
+execute::tests::home_protection_matches_identity_or_enclosing_path
+execute::tests::branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix
+execute::tests::preparation_cancellation_discards_any_partition
+execute::tests::epoch_links_must_agree_even_when_only_one_is_marked
+execute::tests::only_attested_regular_epoch_files_are_reviewable
 execute::tests::component_and_protection_boundaries
 execute::tests::distinguish_failure_and_uncertain_success
 execute::tests::exact_namespace_and_postorder
@@ -489,22 +495,23 @@ tui::sweep::tests::queued_tab_cannot_arm_a_newly_drawn_prompt
 tui::sweep::tests::first_call_uncertainty_is_not_no_effect
 
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
-tui::sweep::tests::remaining::seventeen_marks_changed_descendant
+tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
 tui::sweep::tests::remaining::mixed_failures_skip_whole_groups_and_restore_marks
-tui::sweep::tests::remaining::successive_exclusions_require_new_input_and_report_separately
+tui::sweep::tests::remaining::exclusions_require_fresh_input_and_report_separately
 tui::sweep::tests::remaining::global_failures_and_all_blocked_cannot_reduce
 tui::sweep::tests::remaining::scanner_panic_cannot_offer_a_subset
 tui::sweep::tests::remaining::reduced_review_rejects_stale_membership_and_replies
 tui::sweep::tests::remaining::wrapped_exclusions_and_focus_survive_all_layouts
 tui::sweep::tests::remaining::post_confirmation_drift_never_reduces_again
+tui::sweep::tests::remaining::unverifiable_ancestor_blocks_only_its_group
 tui::sweep::tests::confirmation_footer_owns_the_last_two_rows
 tui::sweep::tests::preview_pages_and_large_counters_preserve_both_choices
 tui::sweep::tests::lost_scanner_keeps_restart_guidance_on_the_report
 tui::sweep::tests::cancelled_stale_and_unsupported_never_dispatch
 tui::sweep::tests::blocked_descendant_keeps_marks_and_locates_the_selected_folder
 tui::sweep::tests::blocked_identity_rescan_requires_confirmation_and_reconciles_marks
-tui::sweep::tests::review_is_separate_and_protections_cannot_be_confirmed
-tui::sweep::tests::stop_before_or_after_confirmation_during_preflight
+tui::sweep::tests::cargo_review_is_separate_and_account_rejection_precedes_removal
+tui::sweep::tests::stop_during_snapshot_review_or_account_check
 tui::sweep::tests::rapid_prepare_cancel_keeps_one_outstanding_job
 tui::sweep::tests::ctrl_c_escalates_only_on_press_while_cancelling
 tui::sweep::tests::cancelled_refresh_never_reinstalls_old_measurements

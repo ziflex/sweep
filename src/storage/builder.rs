@@ -25,6 +25,7 @@ pub(crate) const F_HAS_META: u8 = 1 << 0;
 pub(crate) const F_COUNTED: u8 = 1 << 1;
 /// Entry reported itself as a mount point.
 pub(crate) const F_MOUNT_POINT: u8 = 1 << 2;
+pub(crate) const F_EPOCH_BIRTH: u8 = 1 << 3;
 
 /// One entry. Field order minimises padding; size is pinned below.
 #[derive(Debug, Clone, Copy)]
@@ -156,6 +157,15 @@ impl ScanBuilder {
         let mut flags = 0;
         if meta.is_some() {
             flags |= F_HAS_META;
+        }
+        if m.epoch_birth
+            && m.btime == 0
+            && m.kind == Kind::File
+            && m.dev != 0
+            && m.ino != 0
+            && m.nlink != 0
+        {
+            flags |= F_EPOCH_BIRTH;
         }
         if m.mount_point {
             flags |= F_MOUNT_POINT;

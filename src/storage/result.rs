@@ -1,8 +1,8 @@
 //! The finalized, immutable scan result and the aggregation pass.
 
 use super::builder::{
-    F_COUNTED, F_HAS_META, F_MOUNT_POINT, NONE, NodeRecord, ScanBuilder, name_of, path_bytes_of,
-    path_of,
+    F_COUNTED, F_EPOCH_BIRTH, F_HAS_META, F_MOUNT_POINT, NONE, NodeRecord, ScanBuilder, name_of,
+    path_bytes_of, path_of,
 };
 use super::{Issue, NodeId, RootRecord, RootStatus, State, Stats};
 use crate::platform::{FileId, Kind};
@@ -140,8 +140,8 @@ pub struct ScanResult {
 /// Allocation identity: `(device, inode, birth time)`, the only key for
 /// unique bytes (AGENTS.md principle 8). Hard links share all three; an
 /// inode number reused for a different file during or between scans
-/// differs in birth time. A birth time of 0 means the filesystem did not
-/// report one: the identity is then weaker (see [`AllocId::weak`]).
+/// differs in birth time. A zero birth time is ambiguous in this key,
+/// even when an individual observation reports the epoch explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AllocId {
     pub dev: u64,
@@ -150,7 +150,7 @@ pub struct AllocId {
 }
 
 impl AllocId {
-    /// No birth time was reported: inode reuse cannot be told apart.
+    /// Zero cannot distinguish an unavailable birth time from the epoch.
     pub fn weak(&self) -> bool {
         self.btime == 0
     }
@@ -298,6 +298,27 @@ impl ScanResult {
                 j += 1;
             }
             let paths = (j - i) as u32;
+            // A zero key alone cannot identify two sightings as hard links.
+            // Keep the accounting key, but withhold manual epoch evidence if
+            // another observation is missing it or contradicts the first.
+            if bt == 0 && paths > 1 {
+                let first = &nodes[order[first as usize] as usize];
+                if paths > lo
+                    || lo != hi
+                    || ids[i..j].iter().any(|&(_, _, _, pos)| {
+                        let n = &nodes[order[pos as usize] as usize];
+                        n.flags & F_EPOCH_BIRTH == 0
+                            || n.ctime != first.ctime
+                            || n.mtime != first.mtime
+                            || n.mode != first.mode
+                            || n.logical != first.logical
+                    })
+                {
+                    for &(_, _, _, pos) in &ids[i..j] {
+                        nodes[order[pos as usize] as usize].flags &= !F_EPOCH_BIRTH;
+                    }
+                }
+            }
             if bt == 0
                 && (i
                     .checked_sub(1)
@@ -761,6 +782,12 @@ impl<'a> Node<'a> {
         self.rec().flags & F_HAS_META != 0
     }
 
+    /// A listing can identify a regular file even when its size is unknown.
+    /// Callers still decide which subtrees to skip.
+    pub(crate) fn is_measured_file(&self) -> bool {
+        self.kind() == Kind::File && self.has_meta()
+    }
+
     pub fn mount_point(&self) -> bool {
         self.rec().flags & F_MOUNT_POINT != 0
     }
@@ -801,9 +828,14 @@ impl<'a> Node<'a> {
         self.rec().ctime
     }
 
-    /// Creation time, 0 when unavailable.
+    /// Creation time. Zero can also mean unavailable.
     pub fn btime_ns(&self) -> i64 {
         self.rec().btime
+    }
+
+    /// Per-observation evidence, deliberately outside the allocation key.
+    pub(crate) fn epoch_birth(&self) -> bool {
+        self.rec().flags & F_EPOCH_BIRTH != 0
     }
 
     pub fn parent(&self) -> Option<NodeId> {

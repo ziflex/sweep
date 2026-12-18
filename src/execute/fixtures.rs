@@ -209,6 +209,135 @@ fn native_removal() {
 }
 
 #[test]
+fn verified_epoch_files_and_replaced_identity() {
+    supervise(
+        "execute::fixtures::verified_epoch_files_and_replaced_identity",
+        |base| {
+            // APFS backdates creation when setting an earlier mtime. Require the
+            // actual observed pair rather than assuming this fixture worked.
+            let create = |path: &Path| {
+                let file = fs::File::create_new(path).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH).unwrap();
+                let m = file.metadata().unwrap();
+                assert_eq!(m.modified().unwrap(), std::time::UNIX_EPOCH);
+                assert_eq!(m.created().unwrap(), std::time::UNIX_EPOCH);
+                m.ino()
+            };
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                let tmp = tempfile::tempdir_in(base).unwrap();
+                let home = tmp.path();
+                let tree = home.join("archive");
+                fs::create_dir(&tree).unwrap();
+                for i in 0..48 {
+                    create(&tree.join(format!("file-{i}")));
+                }
+                let s = scan(&[home], reader, 2);
+                let req = request(&s, &[&tree]).unwrap();
+                assert_eq!(req.order.len(), 49);
+                for &id in &req.order[..48] {
+                    let n = s.node(id);
+                    assert!(n.epoch_birth() && n.object_id().unwrap().weak());
+                    assert_eq!((n.mtime_ns(), n.btime_ns()), (0, 0));
+                }
+                success(home, req);
+                assert!(!tree.try_exists().unwrap());
+
+                // Only earlier confirmed unlinks may account for a lower
+                // link count and a changed ctime at another epoch name.
+                let keep = home.join("keep");
+                let ino = create(&keep);
+                let a = home.join("a");
+                let b = home.join("b");
+                fs::hard_link(&keep, &a).unwrap();
+                fs::hard_link(&keep, &b).unwrap();
+                success(home, request(&scan(&[home], reader, 2), &[&a, &b]).unwrap());
+                let survivor = fs::symlink_metadata(&keep).unwrap();
+                assert_eq!((survivor.ino(), survivor.nlink()), (ino, 1));
+                assert!(!a.try_exists().unwrap() && !b.try_exists().unwrap());
+
+                let file = home.join("direct");
+                let original = create(&file);
+                let s = scan(&[&file], reader, 1);
+                let req = request(&s, &[&file]).unwrap();
+                fs::rename(&file, home.join("saved")).unwrap();
+                let replacement = create(&file);
+                assert_ne!(original, replacement);
+                let report = dispatch(home, req, &CancelToken::new(), |_| {});
+                assert_eq!(report.stopped.unwrap().1.error, Error::Changed);
+                assert_eq!(report.unattempted().len(), 1);
+                assert_eq!(fs::symlink_metadata(&file).unwrap().ino(), replacement);
+                success(home, request(&scan(&[&file], reader, 1), &[&file]).unwrap());
+            }
+        },
+    );
+}
+
+#[test]
+fn later_replacement_keeps_confirmed_prefix_and_unattempted_suffix() {
+    supervise(
+        "execute::fixtures::later_replacement_keeps_confirmed_prefix_and_unattempted_suffix",
+        |base| {
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                let tmp = tempfile::tempdir_in(base).unwrap();
+                let home = tmp.path();
+                let first = home.join("a-tree");
+                let later = home.join("b-file");
+                let last = home.join("c-tree");
+                let saved = home.join("saved");
+                fs::create_dir(&first).unwrap();
+                fs::create_dir(&last).unwrap();
+                fs::write(first.join("payload"), b"first").unwrap();
+                fs::write(&later, b"original").unwrap();
+                fs::write(last.join("suffix"), b"last").unwrap();
+                let mut t = explorer(home, reader);
+                t.resize(200, 26);
+                for p in [&last, &later, &first] {
+                    mark(&mut t, p);
+                }
+                t.chars("W");
+                assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+                assert!(t.render().contains("5 entries"));
+                fs::rename(&later, &saved).unwrap();
+                fs::write(&later, b"replaced").unwrap();
+                let replacement = fs::symlink_metadata(&later).unwrap().ino();
+                assert_ne!(replacement, fs::symlink_metadata(&saved).unwrap().ino());
+                confirm(&mut t);
+                assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+                let screen = t.render();
+                assert!(
+                    screen.contains("Partially completed · stopped")
+                        && screen.contains(
+                            "2 confirmed removed · 0 failed calls · 0 uncertain · 3 unattempted"
+                        )
+                        && !screen.contains("Review remaining"),
+                    "{screen}"
+                );
+                let rows: Vec<_> = screen
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| l.starts_with("removed  ") || l.starts_with("unattempted  "))
+                    .collect();
+                assert_eq!(
+                    rows,
+                    [
+                        format!("removed  {}/payload", first.display()),
+                        format!("removed  {}", first.display()),
+                        format!("unattempted  {}", later.display()),
+                        format!("unattempted  {}/suffix", last.display()),
+                        format!("unattempted  {}", last.display()),
+                    ]
+                );
+                assert!(!first.try_exists().unwrap());
+                assert_eq!(fs::symlink_metadata(&later).unwrap().ino(), replacement);
+                assert_eq!(fs::read(&later).unwrap(), b"replaced");
+                assert_eq!(fs::read(&saved).unwrap(), b"original");
+                assert_eq!(fs::read(last.join("suffix")).unwrap(), b"last");
+            }
+        },
+    );
+}
+
+#[test]
 fn changes_protection_and_interruption() {
     supervise(
         "execute::fixtures::changes_protection_and_interruption",
@@ -268,12 +397,12 @@ fn changes_protection_and_interruption() {
                         }
                     }
                 });
-                let partial = matches!(case, "cancel" | "partial" | "during");
+                let partial = matches!(case, "cancel" | "partial" | "during" | "edited");
                 assert!(report.stopped.is_some(), "{case}");
                 assert_eq!(report.partial(), partial, "{case}");
                 assert_eq!(report.unattempted().len(), if partial { 2 } else { 3 });
                 if case == "cancel" || case == "before" {
-                    assert_eq!(report.stopped.unwrap().1, Error::Cancelled);
+                    assert_eq!(report.stopped.unwrap().1.error, Error::Cancelled);
                 }
                 assert_eq!(a.try_exists().unwrap(), !partial);
                 assert_eq!(fs::read(control).unwrap(), b"unchanged");
@@ -294,16 +423,20 @@ fn changes_protection_and_interruption() {
             fs::create_dir(&home).unwrap();
             let keep = home.join("keep");
             fs::write(&keep, b"kept").unwrap();
+            let earlier = base.join("a-file");
+            fs::write(&earlier, b"first").unwrap();
             let scan = scan(&[base], Reader::Fstatat, 1);
             for target in [&home, base] {
                 let r = dispatch(
                     &home,
-                    request(&scan, &[target]).unwrap(),
+                    request(&scan, &[&earlier, target]).unwrap(),
                     &CancelToken::new(),
                     |_| {},
                 );
-                assert_eq!(r.stopped.unwrap().1, Error::Protected);
+                assert_eq!(r.stopped.unwrap().0, None);
+                assert_eq!(r.stopped.unwrap().1.error, Error::Protected);
                 assert!(r.attempts.is_empty());
+                assert_eq!(fs::read(&earlier).unwrap(), b"first");
                 assert_eq!(fs::read(&keep).unwrap(), b"kept");
             }
         },
@@ -321,8 +454,7 @@ fn permission_and_unsupported_object() {
             let entries = s.entry_points();
             let id = entries.find(pipe.as_os_str().as_bytes()).unwrap();
             let marks = Selection::capture(&s, 1, &[id].into());
-            let result =
-                Request::prepare_with(s.clone(), marks, &CancelToken::new(), |_| {}, |_| Ok(()));
+            let result = Request::prepare_with(s.clone(), marks, &CancelToken::new(), |_| {});
             let Ok(Preparation::Blocked(blocked)) = result else {
                 panic!("FIFO approved: {result:?}")
             };
@@ -348,7 +480,7 @@ fn permission_and_unsupported_object() {
                 (1, 2, 1)
             );
             assert!(matches!(
-                r.stopped.unwrap().1,
+                r.stopped.unwrap().1.error,
                 Error::Io(libc::EPERM | libc::EACCES)
             ));
             assert_eq!(r.attempts[1].observed, Observation::Remains);
@@ -394,7 +526,20 @@ fn wide_tree_and_deterministic_order() {
                 assert_eq!(paths.len(), 4104);
                 if let Some(before) = previous.take() {
                     assert_eq!(paths, before);
-                    success(base, req);
+                    let mut native = Native::fixture(base.to_owned()).unwrap();
+                    let marks = req.selected.clone();
+                    let report = run(
+                        AuthorizedRequest::fixture(req),
+                        &marks,
+                        &mut native,
+                        &CancelToken::new(),
+                        |_| {},
+                    );
+                    assert_eq!(report.stopped, None);
+                    assert_eq!(report.removed, 4104);
+                    assert_eq!(native.visits.leaves, 4096);
+                    assert_eq!(native.visits.membership, 8);
+                    assert_eq!(native.visits.emptiness, 8);
                 } else {
                     previous = Some(paths);
                 }
@@ -429,7 +574,7 @@ fn measure_native() {
                 let token = CancelToken::new();
 
                 let initial = fds();
-                let mut validation = None;
+                let mut first_confirmed = None;
                 let mut cancelled = None;
                 let (r, elapsed, peak) = std::thread::scope(|scope| {
                     let (done, rx) = mpsc::channel::<()>();
@@ -444,8 +589,8 @@ fn measure_native() {
                     });
                     let start = Instant::now();
                     let r = dispatch(home, req, &token, |p| {
-                        if p.phase == Phase::Removing && p.removed == 0 {
-                            validation = Some(start.elapsed());
+                        if p.removed == 1 {
+                            first_confirmed.get_or_insert_with(|| start.elapsed());
                         }
                         if p.phase == Phase::Removing && shape == "cancel" && p.removed == 1000 {
                             cancelled = Some(start.elapsed());
@@ -456,9 +601,9 @@ fn measure_native() {
                     drop(done);
                     (r, elapsed, sampler.join().unwrap())
                 });
-                let validation = validation.unwrap();
+                let first_confirmed = first_confirmed.unwrap();
                 if shape == "cancel" {
-                    assert_eq!(r.stopped.unwrap().1, Error::Cancelled);
+                    assert_eq!(r.stopped.unwrap().1.error, Error::Cancelled);
                     assert_eq!(r.removed, 1000);
                     assert_eq!(fs::read_dir(tree.join("0")).unwrap().count(), 1000);
                 } else {
@@ -469,9 +614,9 @@ fn measure_native() {
                 assert_eq!(fs::read(&sibling).unwrap(), b"unchanged");
                 assert!(fds() <= initial);
                 println!(
-                    "{shape} trial={trial} removed={} validation={validation:?} effects={:?} elapsed={elapsed:?} rate={:.0}/s rss_bytes={} fds={initial}/{peak} cancel={:?}",
+                    "{shape} trial={trial} removed={} first_confirmed={first_confirmed:?} remaining={:?} elapsed={elapsed:?} rate={:.0}/s rss_bytes={} fds={initial}/{peak} cancel={:?}",
                     r.removed,
-                    elapsed - validation,
+                    elapsed - first_confirmed,
                     r.removed as f64 / elapsed.as_secs_f64(),
                     crate::platform::darwin::removal::peak_rss(),
                     cancelled.map(|t| elapsed - t)
@@ -482,9 +627,9 @@ fn measure_native() {
 }
 
 #[test]
-fn direct_roots_and_whole_selection_preflight() {
+fn direct_roots_verify_parent_before_first_effect() {
     supervise(
-        "execute::fixtures::direct_roots_and_whole_selection_preflight",
+        "execute::fixtures::direct_roots_verify_parent_before_first_effect",
         |base| {
             let parent = base.join("dir");
             fs::create_dir(&parent).unwrap();
@@ -504,7 +649,7 @@ fn direct_roots_and_whole_selection_preflight() {
             fs::create_dir(&parent).unwrap();
             fs::hard_link(saved.join("item"), &leaf).unwrap();
             let r = dispatch(base, req, &CancelToken::new(), |_| {});
-            assert_eq!(r.stopped.unwrap().1, Error::Changed);
+            assert_eq!(r.stopped.unwrap().1.error, Error::Changed);
             assert!(r.attempts.is_empty());
             assert_eq!(fs::symlink_metadata(&leaf).unwrap().nlink(), 2);
             assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
@@ -576,7 +721,7 @@ fn interactive_changed_ancestor() {
         let outer = home.join("outer");
         let parent = outer.join("parent");
         let mark_path = parent.join("file");
-        let other = home.join("other");
+        let other = home.join("z-other");
         fs::create_dir_all(&parent).unwrap();
         fs::write(&mark_path, b"original").unwrap();
         fs::write(&other, b"independent").unwrap();
@@ -592,22 +737,17 @@ fn interactive_changed_ancestor() {
         fs::create_dir(&outer).unwrap();
         fs::rename(moved.join("parent"), &parent).unwrap();
         t.chars("W");
-        assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+        assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+        confirm(&mut t);
+        assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
         let screen = t.render();
         assert!(
-            screen.contains("1 blocked · 1 remaining")
-                && screen.contains(&format!(
-                    "Directory check · {} · Directory or spelling changed",
-                    outer.display()
-                ))
-                && !screen.contains("Entry changed"),
+            screen.contains("Rejected before mutation")
+                && screen.contains("2 unattempted")
+                && screen.contains(&format!("Directory check · {}", outer.display()))
+                && !screen.contains("Review remaining"),
             "{screen}"
         );
-        t.chars("s");
-        assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
-        assert!(t.render().contains("[ Cancel ]    Delete"));
-        t.key(ratatui::crossterm::event::KeyCode::Enter);
-        assert_eq!(t.app().selection.set.len(), 2);
         assert_eq!(fs::read(mark_path).unwrap(), b"original");
         assert_eq!(fs::read(other).unwrap(), b"independent");
     });
@@ -622,17 +762,18 @@ fn interactive_review_remaining() {
             let home = tmp.path();
             let blocked = home.join("git-shadow");
             let nested = blocked.join("nested");
-            let changed = nested.join("index");
+            let pipe = nested.join("pipe");
             let hidden = blocked.join(".hidden");
             let other = home.join("git-shadow-copy");
             let target = other.join("output");
             let sentinel = home.join("unselected");
             fs::create_dir_all(&nested).unwrap();
             fs::create_dir(&other).unwrap();
-            for p in [&changed, &hidden, &target, &sentinel] {
+            crate::platform::darwin::removal::fifo(&pipe);
+            for p in [&hidden, &target, &sentinel] {
                 fs::write(p, b"original").unwrap();
             }
-            let survivors = [&blocked, &nested, &changed, &hidden, &sentinel];
+            let survivors = [&blocked, &nested, &pipe, &hidden, &sentinel];
             let identity = |p: &Path| {
                 let m = fs::symlink_metadata(p).unwrap();
                 (m.dev(), m.ino())
@@ -643,12 +784,11 @@ fn interactive_review_remaining() {
             for p in [&blocked, &nested, &hidden, &other] {
                 mark(&mut t, p);
             }
-            fs::write(&changed, b"changed after scan").unwrap();
             t.chars("W");
             assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
             let screen = t.render();
             assert!(
-                screen.contains("1 blocked · 1 remaining") && screen.contains("nested/index"),
+                screen.contains("1 blocked · 1 remaining") && screen.contains("nested/pipe"),
                 "{screen}"
             );
             t.chars("s");
@@ -671,12 +811,12 @@ fn interactive_review_remaining() {
                     && screen.contains("git-shadow-copy/output")
                     && screen.contains("Skipped groups")
                     && screen.contains("Skipped folder")
-                    && screen.contains("nested/index"),
+                    && screen.contains("nested/pipe"),
                 "{screen}"
             );
             assert!(!other.try_exists().unwrap());
             assert_eq!(original, survivors.map(|p| identity(p)));
-            assert_eq!(fs::read(&changed).unwrap(), b"changed after scan");
+            assert!(!fs::symlink_metadata(&pipe).unwrap().is_file());
             for p in [&hidden, &sentinel] {
                 assert_eq!(fs::read(p).unwrap(), b"original");
             }
@@ -724,7 +864,7 @@ fn interactive_native_sweep() {
             for p in selected {
                 assert!(fs::symlink_metadata(p).is_ok());
             }
-            // Mutation after the preview must stop the entire operation.
+            // The first operation changed after review. No removal may start.
             t.chars("W");
             assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
             fs::write(&ordinary, b"changed since review").unwrap();

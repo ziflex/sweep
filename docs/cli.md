@@ -40,7 +40,7 @@ and the Cargo copy with `cargo uninstall sweep`.
 | `sweep` | Default targets | Interactive explorer when possible, otherwise the scan report |
 | `sweep explore [PATH...]` | Default targets | [Browse one scan](tui.md), including Review |
 | `sweep scan [PATH...]` | Default targets | Measured directory tree and totals |
-| `sweep files [PATH...]` | Home directory | Largest regular files |
+| `sweep files [PATH...]` | Home directory | Largest measured regular files |
 | `sweep artifacts [PATH...]` | Home directory | [Groups, labels and supporting evidence](classification.md) |
 | `sweep plan [PATH...]` | Home directory | [Snapshot assessments](planning.md) and potential whole Cargo units |
 | `sweep targets` | Takes no paths | [Registered locations](targets.md), sources and presence |
@@ -111,6 +111,12 @@ Size inputs accept bytes, decimal units (`100MB`, `1.5GB`) and binary units
 In the explorer, use `m` to change measures and `t` in Largest files to
 set its separate threshold. Depth, size and row limits affect presentation
 only. Read [accounting](accounting.md) before comparing unique totals.
+
+`sweep files --min-size 0` includes empty files and files with zero
+allocated bytes. If Sweep could list a file but could not read its metadata,
+the file stays in the scan tree and issues, outside the ranking. The count
+and allocated total include every matching path before `--top`, including
+each hard link. Check the scan status even when no measured files match.
 
 For `artifacts`, `--ecosystem` and `--kind` take comma-separated or repeated
 values. See `sweep artifacts --help` for the names. `--group-by` accepts

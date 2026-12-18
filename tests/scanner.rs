@@ -262,12 +262,19 @@ fn vanished_entry_is_a_warning() {
 #[test]
 fn lstat_failure_keeps_entry_as_unreadable() {
     let fs = MemFs::new();
-    fs.file("/r/f", 1, 4096);
-    fs.fail_lstat("/r/f", libc::EACCES);
+    fs.file("/r/a-denied", 4, 4096)
+        .file("/r/z-empty", 0, 0)
+        .fail_lstat("/r/a-denied", libc::EACCES);
     let r = run(fs, &["/r"], 2);
-    let n = r.node(find(&r, "/r/f"));
+    let n = r.node(find(&r, "/r/a-denied"));
     assert_eq!(n.state(), State::Unreadable);
     assert_eq!(n.kind(), Kind::File); // from d_type
+    assert!(!n.has_meta());
+    assert_eq!(r.issue_count(), 1);
+    assert_eq!(n.issues()[0].class(), ErrClass::Permission);
+    let empty = r.node(find(&r, "/r/z-empty"));
+    assert!(empty.has_meta());
+    assert_eq!((empty.logical(), empty.allocated()), (0, 0));
     assert!(!r.complete());
 }
 
@@ -1410,6 +1417,29 @@ fn filesystem_boundaries_are_counted_independently_of_workers() {
                 Some(s) => assert_eq!(s, &c),
             }
         }
+    }
+}
+
+#[test]
+fn explicit_epoch_preserves_weak_identity_and_hard_link_accounting() {
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/archive/a", 50, 4096)
+            .link("/r/archive/a", "/r/b")
+            .reported_epoch("/r/archive/a")
+            .file("/r/c", 50, 4096)
+            .set_btime("/r/c", 0);
+        let scan = run(fs, &["/r"], workers);
+        let a = scan.node(find(&scan, "/r/archive/a"));
+        let b = scan.node(find(&scan, "/r/b"));
+        let c = scan.node(find(&scan, "/r/c"));
+        assert_eq!((a.mtime_ns(), a.btime_ns()), (0, 0));
+        assert!(a.alloc_id().unwrap().weak());
+        assert!(c.alloc_id().unwrap().weak());
+        assert_eq!(a.alloc_id(), b.alloc_id());
+        assert_ne!(a.alloc_id(), c.alloc_id());
+        assert_eq!(a.link_group().unwrap().paths, 2);
+        assert_eq!(scan.totals().allocated - scan.totals().unique, 4096);
     }
 }
 

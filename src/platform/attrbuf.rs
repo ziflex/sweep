@@ -1,7 +1,7 @@
-//! Parser for `getattrlistbulk(2)` result buffers.
+//! Parser for `getattrlistbulk(2)` and `getattrlistat(2)` result buffers.
 //!
 //! Pure, safe Rust with bounds checks on every read, kept separate from the
-//! FFI call (in `darwin::bulk`) so it can be unit-tested on synthetic buffers
+//! FFI calls so it can be unit-tested on synthetic buffers
 //! on any platform, including under Miri.
 //!
 //! Buffer layout per entry (see `getattrlistbulk(2)`, `getattrlist(2)`):
@@ -61,6 +61,17 @@ pub const REQ_DIR: u32 =
 pub const REQ_FILE: u32 =
     ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH;
 
+pub(crate) const EPOCH_COMMON: u32 = ATTR_CMN_RETURNED_ATTRS
+    | ATTR_CMN_NAME
+    | ATTR_CMN_DEVID
+    | ATTR_CMN_FILEID
+    | ATTR_CMN_OBJTYPE
+    | ATTR_CMN_ACCESSMASK
+    | ATTR_CMN_CRTIME
+    | ATTR_CMN_MODTIME
+    | ATTR_CMN_CHGTIME;
+pub(crate) const EPOCH_FILE: u32 = ATTR_FILE_DATALENGTH | ATTR_FILE_LINKCOUNT;
+
 /// What the scanner may do with one parsed entry (the attribute contract,
 /// docs/architecture.md *Bulk attributes*).
 ///
@@ -69,7 +80,7 @@ pub const REQ_FILE: u32 =
 /// | traversal | `NAME` (else the buffer is malformed), `OBJTYPE`; `DIR_MOUNTSTATUS` for directories (else the mount table decides) | all entries |
 /// | identity | `DEVID`, `FILEID` | non-directories |
 /// | accounting | `FILE_ALLOCSIZE` and `FILE_DATALENGTH` or `FILE_TOTALSIZE` | non-directories |
-/// | descriptive | times, `ACCESSMASK`, link count | optional (0 = not reported) |
+/// | descriptive | times, `ACCESSMASK`, link count | optional for accounting, missing values stored as 0 |
 ///
 /// Directories are always re-examined with `fstatat` (see `darwin::bulk`),
 /// so their identity and sizes are never taken from the bulk buffer.
@@ -167,8 +178,8 @@ impl<'a> Cursor<'a> {
     fn timespec(&mut self) -> Result<i64, Malformed> {
         let s = self.i64()?;
         let ns = self.i64()?;
-        if s == 0 && ns == 0 {
-            return Ok(0);
+        if !(0..1_000_000_000).contains(&ns) {
+            return Err(Malformed("invalid nanoseconds"));
         }
         Ok(s.saturating_mul(1_000_000_000).saturating_add(ns))
     }
@@ -180,22 +191,29 @@ pub fn parse<'a>(
     count: usize,
     out: &mut Vec<BulkEntry<'a>>,
 ) -> Result<(), Malformed> {
-    let mut start = 0usize;
+    let mut remaining = buf;
     for _ in 0..count {
-        let len_bytes = buf
-            .get(start..start + 4)
-            .ok_or(Malformed("entry header past end"))?;
-        let len = u32::from_ne_bytes(len_bytes.try_into().map_err(|_| Malformed("len"))?) as usize;
-        if len < 24 {
-            return Err(Malformed("entry shorter than its header"));
-        }
-        let entry = buf
-            .get(start..start + len)
-            .ok_or(Malformed("entry past end of buffer"))?;
-        out.push(parse_entry(entry)?);
-        start += len;
+        let (row, tail) = parse_first(remaining)?;
+        out.push(row);
+        remaining = tail;
     }
     Ok(())
+}
+
+/// The single-name lookup also consumes this format. It needs no heap buffer
+/// for a list of one entry at each step.
+pub(crate) fn parse_first(buf: &[u8]) -> Result<(BulkEntry<'_>, &[u8]), Malformed> {
+    let len_bytes = buf
+        .first_chunk::<4>()
+        .ok_or(Malformed("entry header past end"))?;
+    let len = u32::from_ne_bytes(*len_bytes) as usize;
+    if len < 24 {
+        return Err(Malformed("entry shorter than its header"));
+    }
+    let (entry, tail) = buf
+        .split_at_checked(len)
+        .ok_or(Malformed("entry past end of buffer"))?;
+    Ok((parse_entry(entry)?, tail))
 }
 
 fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
@@ -273,6 +291,7 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     }
     let file = returned[3];
     let mut total = None;
+    let mut data_length = None;
     if file & ATTR_FILE_LINKCOUNT != 0 {
         m.nlink = c.u32()?;
     }
@@ -284,10 +303,22 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     }
     if file & ATTR_FILE_DATALENGTH != 0 {
         // Data fork length is what `st_size` reports.
-        m.size = c.i64()?.max(0) as u64;
+        data_length = u64::try_from(c.i64()?).ok();
+        m.size = data_length.unwrap_or_default();
     } else if let Some(t) = total {
         m.size = t;
     }
+    // Only a complete, same-record observation can disambiguate zero.
+    // A missing mode or length cannot become a legitimate zero either.
+    m.epoch_birth = m.kind == Kind::File
+        && m.btime == 0
+        && errno == 0
+        && cmn & EPOCH_COMMON == EPOCH_COMMON
+        && file & EPOCH_FILE == EPOCH_FILE
+        && data_length.is_some()
+        && m.dev != 0
+        && m.ino != 0
+        && m.nlink != 0;
     Ok(BulkEntry {
         name,
         meta: m,
@@ -569,6 +600,50 @@ mod tests {
             }
             v => panic!("{v:?}"),
         }
+    }
+
+    #[test]
+    fn epoch_proof_needs_a_complete_regular_file_record() {
+        let mut file = Spec::file(b"normalized", 19, 0, 0);
+        file.times[0] = (0, 0);
+        file.times[1] = (0, 0);
+        let verified = |s: &Spec| with_one(s, |e| e.meta.epoch_birth);
+        assert!(verified(&file));
+        for bit in [
+            ATTR_CMN_CRTIME,
+            ATTR_CMN_MODTIME,
+            ATTR_CMN_CHGTIME,
+            ATTR_CMN_ACCESSMASK,
+            ATTR_CMN_DEVID,
+            ATTR_CMN_FILEID,
+            ATTR_CMN_OBJTYPE,
+        ] {
+            let mut missing = file.clone();
+            missing.cmn &= !bit;
+            assert!(!verified(&missing));
+        }
+        for bit in [ATTR_FILE_LINKCOUNT, ATTR_FILE_DATALENGTH] {
+            let mut missing = file.clone();
+            missing.file &= !bit;
+            assert!(!verified(&missing));
+        }
+        let edits: &[fn(&mut Spec)] = &[
+            |s| s.errno = 5,
+            |s| s.objtype = VLNK,
+            |s| s.times[0].1 = 1,
+            |s| s.ino = 0,
+            |s| s.dev = 0,
+            |s| s.nlink = 0,
+            |s| s.datalen = -1,
+        ];
+        for edit in edits {
+            let mut inconsistent = file.clone();
+            edit(&mut inconsistent);
+            assert!(!verified(&inconsistent));
+        }
+        // A malformed timespec must never normalize to a genuine epoch.
+        file.times[0] = (1, -1_000_000_000);
+        assert!(parse(&encode(&file), 1, &mut Vec::new()).is_err());
     }
 
     #[test]

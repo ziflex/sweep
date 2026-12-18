@@ -12,7 +12,6 @@
 use super::listing::sort_keyed;
 use super::state::{Measure, Sort, TypeFilter, contains_folded, fold};
 use crate::classify::{Analysis, RegistryContext};
-use crate::platform::Kind;
 use crate::storage::{AllocId, LinkGroup, Node, NodeId, ScanResult};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::collections::HashMap;
@@ -485,7 +484,7 @@ pub fn search(res: &ScanResult, s: &SearchSpec, cancelled: &dyn Fn() -> bool) ->
     done.then(|| finish_rows(res, keyed, s.sort, s.measure, t0))
 }
 
-/// Largest regular files at or above the threshold in the measure.
+/// Largest measured regular files at or above the threshold in the measure.
 /// Policy-skipped subtrees are not entered (as `sweep files`). Every path is
 /// its own row: hard links appear once per link.
 pub fn largest_files(
@@ -501,7 +500,7 @@ pub fn largest_files(
         if n.state().skipped() {
             return false;
         }
-        if n.kind() == Kind::File
+        if n.is_measured_file()
             && s.measure.of(&n.stats()) >= s.min_size
             && (!with_path || contains_folded(path, &needle))
         {
@@ -575,7 +574,7 @@ pub fn selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Meta;
+    use crate::platform::{Kind, Meta};
     use crate::storage::{ChildSpec, ScanBuilder, ScanInfo, State};
 
     fn meta(kind: Kind, ino: u64, alloc: u64, nlink: u32) -> Meta {

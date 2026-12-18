@@ -108,10 +108,11 @@ groups. Press `?` when browsing for the full keyboard reference.
 The row immediately above shows status, such as the selection total or
 refresh state. A scroll position, when present, sits at the right. During
 manual confirmation the buttons stay on that row. At 40×10 this leaves
-six rows for the preview. With the initial focus, Enter cancels.
+two fixed warning rows and four scrolling preview rows. With the initial
+focus, Enter cancels.
 
 ```text
- [ Cancel ]    Delete              1 / 7
+ [ Cancel ]    Delete              1 / 5
  ↑↓ scroll  ←→ choose  Enter  Esc cancel
 ```
 
@@ -167,7 +168,7 @@ selected directory; the second hard link is marked `(link)`.
 
 ```text
  sweep  1  2  Largest files  4  5  6  7                 allocated · sort size ↓
- Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB · <t>
+ INCOMPLETE · Regular files ≥ 100.0 MB (allocated) · 3 files · 720.0 MB
          Size      % Label            Path
      300.0 MB  41.7%                  /r/apps/big.bin
 +    300.0 MB  41.7%                  /r/cache/hl (link)
@@ -323,9 +324,10 @@ can never run commands. The manual confirmation also ignores paste.
 
 Manual Sweep requires the native Apple silicon explorer on writable local
 APFS with ordinary account permissions. Other providers and unsupported
-architectures show **Sweep unavailable**. On the native explorer, an
-unsupported volume, account, object, incomplete selection or detected hard
-protection stops preparation with a reason. There is no override. Read the
+architectures show **Sweep unavailable**. The snapshot can block an
+unsupported object, incomplete selection or protected path. Account,
+home, volume and current filesystem checks begin after confirmation.
+There is no override. Read the
 [full protection table and filesystem risks](execution.md) before use.
 
 1. **Mark ordinary entries.** Press Space in the explorer or another
@@ -334,9 +336,10 @@ protection stops preparation with a reason. There is no override. Read the
    children, even hidden and filtered entries. Nested marks count once.
    Selecting a symbolic link includes only that link. Different hard
    links are separate names.
-2. **Review.** Press uppercase `W` outside Review. Read the effective
+2. **Review.** Press uppercase `W` outside Review. Both `W` and `s` use
+   only the loaded scan. They make no filesystem calls. Read the effective
    roots, operation count, logical bytes, allocated bytes per path and
-   warnings. These are snapshot figures. Released space is unknown.
+   warnings. Released space is unknown.
    Classification shows representative direct and inherited labels,
    or an unavailable warning if analysis was unfinished. Labels are
    advisory. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
@@ -344,17 +347,16 @@ protection stops preparation with a reason. There is no override. Read the
    **Nothing deleted** means the selection failed a check. Read the
    reasons under each affected top-level item. The counts distinguish
    explicit marks from top-level items when a folder covers other marks.
+   Repeated reasons show a count and an example path per affected mark.
+   Scroll down to **Details** for the full paths, including the example.
    If a directory check failed, some children may be unexamined.
 
    - **`s` Review remaining** skips each whole blocked folder and every
-     mark inside it, including hidden or filtered entries. It opens a fresh
-     read-only check of the other groups. Read **Skipped groups** first,
-     then scroll through the updated totals, included roots and warnings.
-     Skipped items read **Skipped folder** or **Skipped entry** here and
-     in the report. They are no longer selected and are not deleted.
-     If another group fails, review it explicitly with `s` again. Earlier
-     exclusions stay visible. The shortcut is unavailable if nothing
-     remains or Sweep cannot isolate the failure.
+     mark inside it, including hidden or filtered entries. Read **Skipped
+     groups** first, then scroll through the updated totals, included roots
+     and warnings. **Details** follows the review. A **Skipped folder** or
+     **Skipped entry** stays outside the deletion request. The shortcut is
+     unavailable if nothing remains or Sweep cannot isolate the failure.
    - **`4` Selection** restores the original marks and highlights the first
      affected mark when known. Manually removing a folder mark with `-`
      leaves its separately marked children selected.
@@ -362,16 +364,20 @@ protection stops preparation with a reason. There is no override. Read the
      Check which marks survived and press `W` for a new review. Esc or
      Enter on the blocked screen returns to the original marks.
 
-3. **Choose.** There is no Trash, backup or undo. Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
+3. **Choose.** There is no Trash, backup or undo. Sweep checks each entry
+   as it goes. A later failure leaves earlier deletions in place. The
+   prompt opens on **Cancel**. Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
    confirmation. Cancelling a reduced review before dispatch restores
    the original marks on the same scan. To permanently delete, use → or
    Tab to focus **Delete**, then press Enter after the new focus appears. ← or Tab
    pressed before that frame resets focus to **Cancel**. A resize
    resets the choice.
-4. **Follow progress.** The worker validates the full request again and
-   checks each operation before removal. The current path and counts are
-   sampled. Short operations may finish between frames. During preparation,
-   validation or deletion, `x`, Esc, `q`, `n` or Ctrl+C requests cancellation.
+4. **Follow progress.** After checking account and home protections, Sweep
+   verifies each folder's immediate contents on entry and checks each name
+   before deleting it. The first mismatch, failure or uncertainty stops the
+   request. The current path and counts are sampled. Short operations may
+   finish between frames. During review preparation or execution, `x`,
+   Esc, `q`, `n` or Ctrl+C requests cancellation.
    While **Cancellation requested** is visible, press Ctrl+C to quit
    with status 130. This works whichever key requested cancellation.
    Repeating the other stop keys leaves the session open. During preparation,
@@ -381,8 +387,9 @@ protection stops preparation with a reason. There is no override. Read the
    [bounded wait for the report](#terminal-safety-and-signals).
 5. **Read the outcome.** The report lists entries in operation order and
    distinguishes confirmed removals, failed calls, uncertain effects and
-   unattempted entries. Skipped groups appear separately in the report
-   and its `V` replay. They were outside the operation list. A failed
+   unattempted entries. Skipped groups appear above the operation list
+   in the report and its `V` replay. Scroll to **Details** at the bottom
+   for every path with a repeated reason. A failed
    call may also have an uncertain effect.
    Even with zero confirmed removals, a successful call with an unclear
    result may have deleted an entry. A stop after any confirmed removal is
@@ -427,8 +434,10 @@ The native filesystem checks use separate confined fixtures.
 
 ![Confirmation with Cancel focused](screens/sweep-confirm.png)
 
-![Sampled progress while removing a hidden entry](screens/sweep-progress.png)
+![Sampled progress as Sweep enters the marked folder](screens/sweep-progress.png)
 
+The [last page with Details](../tests/golden/tui-sweep-details.txt)
+shows the repeated paths after the final operation.
 The [partial report](../tests/golden/tui-sweep-partial.txt) and
 [successful report](../tests/golden/tui-sweep-report.txt) show the full
 operation summary. Here is the last page of a longer report at 40×10
@@ -483,9 +492,11 @@ browsable and the progress appears in the status line. The mandatory
 refresh after a manual Sweep always retires the old measurement.
 
 An interrupted or incomplete result is labelled `PARTIAL: interrupted` /
-`INCOMPLETE` in the header, and every affected figure carries `≥`.
-Unreadable, not-scanned and skipped entries are shown as such, never as
-empty.
+`INCOMPLETE`. Search and Largest files keep this label visible even when
+no entries match. Incomplete directory totals carry `≥` for a lower bound.
+If Sweep could list a file but could not read its metadata, Explorer,
+Search and Selection show `!` and `unknown` with blank bar and percentage
+cells. A measured empty file shows `0 B`.
 
 ## Scanner integration
 
@@ -603,6 +614,12 @@ The measure drives sizes, bars, percentages, size ordering and the minimum
 size filter. None of them is "reclaimable" space (see
 [accounting.md](accounting.md)).
 
+Largest files (`3`) ranks measured regular files. Its threshold (`t`) and
+total use the active measure (`m`). Enter `0` to include measured zeroes,
+including sparse files with zero allocation and later hard-link paths with
+zero unique bytes. Each matching path gets a row. Use name Search (`F`)
+to find a listed file even when its size is unknown.
+
 ## Selection contract
 
 * A selection is a set of node ids of the current result, independent of the
@@ -630,7 +647,7 @@ size filter. None of them is "reclaimable" space (see
   it"), what the kernel's link count **implies** ("has N more links not
   observed by this scan", with "(perhaps in unread parts)" when the scan is
   incomplete) and what is **uncertain** (link count changed during the scan,
-  more paths than links, no birth time). Entries without metadata are
+  more paths than links, zero or missing birth time). Entries without metadata are
   counted as "without metadata (size unknown)". Semantics and the decision
   table: [accounting.md](accounting.md#observed-inferred-and-uncertain-sharing).
 * None of these figures, nor the unique total, says what removing the

@@ -82,9 +82,24 @@ fn list_area(body: Rect, skip: u16) -> Rect {
     )
 }
 
+// Keep scan coverage visible even if the editor or query summary fills the line.
+fn coverage(app: &App, t: Theme) -> Span<'static> {
+    super::completeness(app)
+        .map(|(label, _)| Span::styled(format!(" {label} ·"), t.warn()))
+        .unwrap_or_default()
+}
+
+fn append_elapsed(summary: &mut String, elapsed: std::time::Duration, width: usize) {
+    // Budget a separator and ten columns so timing jitter doesn't change the layout.
+    if text::width(summary) + 3 + 10 <= width {
+        summary.push_str(&format!(" · {elapsed:.0?}"));
+    }
+}
+
 pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
     let fs = &app.files;
-    let w = context.width as usize;
+    let tag = coverage(app, t);
+    let w = (context.width as usize).saturating_sub(tag.width());
     let ctx = match (&app.mode, &fs.text_input) {
         (
             Mode::Input {
@@ -93,8 +108,13 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
             },
             Some(input),
         ) => {
-            let field = super::editor(&format!(" Threshold ({}): ", app.measure.label()), input, w);
-            let example = " e.g. 500MB, 1.5GB, 0 for all";
+            let label = if w < 32 {
+                " Min: ".to_string()
+            } else {
+                format!(" Threshold ({}): ", app.measure.label())
+            };
+            let field = super::editor(&label, input, w);
+            let example = " e.g. 500MB, 1.5GB, 0 for all measured files";
             if text::width(&field) + example.len() <= w {
                 format!("{field}{example}")
             } else {
@@ -109,23 +129,26 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
             _,
         ) => super::editor(" Filter: ", &fs.text, w),
         _ => {
-            let mut s = format!(
-                " Regular files ≥ {} ({})",
-                format_bytes(fs.min_size),
-                app.measure.label()
-            );
+            let threshold = format_bytes(fs.min_size);
+            let mut s = if w < 40 {
+                format!(" ≥ {threshold}")
+            } else {
+                format!(" Regular files ≥ {threshold} ({})", app.measure.label())
+            };
             match (&fs.list.rows, fs.list.pending) {
                 _ if fs.list.error.is_some() => s.push_str(&format!(
                     " · {}",
                     fs.list.error.as_deref().unwrap_or_default()
                 )),
                 (_, Some(_)) => s.push_str(" · searching…"),
-                (Some(r), None) => s.push_str(&format!(
-                    " · {} files · {} · {:.0?}",
-                    format_ucount(r.rows.len() as u64),
-                    format_bytes(r.value),
-                    r.elapsed
-                )),
+                (Some(r), None) => {
+                    s.push_str(&format!(" · {}", files(r.rows.len() as u64)));
+                    let total = format!(" · {}", format_bytes(r.value));
+                    if text::width(&s) + text::width(&total) <= w {
+                        s.push_str(&total);
+                    }
+                    append_elapsed(&mut s, r.elapsed, w);
+                }
                 _ => {}
             }
             if !fs.text.is_empty() {
@@ -134,20 +157,15 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
             s
         }
     };
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            text::fit(&ctx, context.width as usize).into_owned(),
-            if t.retro()
-                && (fs.list.error.is_some()
-                    || matches!(app.mode, Mode::Input { error: Some(_), .. }))
-            {
-                t.error()
-            } else {
-                t.bold()
-            },
-        )),
-        context,
-    );
+    let style = if t.retro()
+        && (fs.list.error.is_some() || matches!(app.mode, Mode::Input { error: Some(_), .. }))
+    {
+        t.error()
+    } else {
+        t.bold()
+    };
+    let summary = Span::styled(text::fit(&ctx, w), style);
+    f.render_widget(Paragraph::new(Line::from(vec![tag, summary])), context);
     let cols = Cols {
         bar: 0,
         kind: false,
@@ -157,10 +175,7 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
     let area = list_area(body, 1);
     match &fs.list.rows {
         Some(r) if r.rows.is_empty() => f.render_widget(
-            Paragraph::new(Span::styled(
-                " (no regular file at or above the threshold)",
-                t.dim(),
-            )),
+            Paragraph::new(Span::styled(" (no measured files match)", t.dim())),
             area,
         ),
         Some(r) => draw_rows(f, app, t, area, &r.rows, fs.list.cursor, cols),
@@ -177,18 +192,25 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
             ..
         }
     );
-    let label = if s.by_path {
-        " Search paths: "
-    } else {
-        " Search names: "
+    let tag = coverage(app, t);
+    let w = (context.width as usize).saturating_sub(tag.width());
+    let compact = w < 40;
+    let label = match (s.by_path, compact) {
+        (true, true) => " Path: ",
+        (false, true) => " Name: ",
+        (true, false) => " Search paths: ",
+        (false, false) => " Search names: ",
     };
-    let w = context.width as usize;
     let field = if editing {
         super::editor(label, &s.input, w)
     } else {
         format!("{label}{}", text::display(s.input.as_bytes()))
     };
-    let mut ctx = format!("{field}  · type {}", s.kind.label());
+    let mut ctx = if compact {
+        format!("{field} · {}", s.kind.label())
+    } else {
+        format!("{field}  · type {}", s.kind.label())
+    };
     if s.min_size > 0 {
         ctx.push_str(&format!(" · ≥ {}", format_bytes(s.min_size)));
     }
@@ -199,27 +221,25 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
     ) {
         (_, _, Some(e)) => ctx.push_str(&format!(" · {e}")),
         (_, Some(_), _) => ctx.push_str(" · searching…"),
-        (Some(r), None, _) => ctx.push_str(&format!(
-            " · {} matches · {:.0?}",
-            format_ucount(r.rows.len() as u64),
-            r.elapsed
-        )),
+        (Some(r), None, _) => {
+            ctx.push_str(&format!(
+                " · {} matches",
+                format_ucount(r.rows.len() as u64)
+            ));
+            append_elapsed(&mut ctx, r.elapsed, w);
+        }
         _ => {}
     }
     if editing && text::width(&field) >= w.saturating_sub(1) {
         ctx = field;
     }
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            text::fit(&ctx, context.width as usize).into_owned(),
-            if t.retro() && (s.error.is_some() || s.list.error.is_some()) {
-                t.error()
-            } else {
-                t.bold()
-            },
-        )),
-        context,
-    );
+    let style = if t.retro() && (s.error.is_some() || s.list.error.is_some()) {
+        t.error()
+    } else {
+        t.bold()
+    };
+    let summary = Span::styled(text::fit(&ctx, w), style);
+    f.render_widget(Paragraph::new(Line::from(vec![tag, summary])), context);
     let cols = Cols {
         bar: 0,
         ..Cols::for_app(app, body.width as usize, false)
@@ -227,9 +247,10 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
     header(f, t, body, cols, "Path");
     let area = list_area(body, 1);
     match &s.list.rows {
-        Some(r) if r.rows.is_empty() => {
-            f.render_widget(Paragraph::new(Span::styled(" (no match)", t.dim())), area)
-        }
+        Some(r) if r.rows.is_empty() => f.render_widget(
+            Paragraph::new(Span::styled(" (no match in this scan)", t.dim())),
+            area,
+        ),
         Some(r) => draw_rows(f, app, t, area, &r.rows, s.list.cursor, cols),
         None => f.render_widget(
             Paragraph::new(Span::styled(

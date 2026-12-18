@@ -2,7 +2,7 @@
 //!
 //! The provider only reads metadata through `realpath`, `lstat`, `open(O_RDONLY |
 //! O_DIRECTORY | O_NOFOLLOW_ANY)`, `fstat`, `readdir` + `fstatat` or
-//! `getattrlistbulk`, `statfs`, `getfsstat`.
+//! `getattrlistbulk`, no-follow `getattrlistat`, `statfs`, `getfsstat`.
 //!
 //! **Identity-verified traversal.** A directory is opened by path with
 //! `O_NOFOLLOW_ANY` (no symbolic link allowed in *any* component; roots are
@@ -18,6 +18,7 @@
 //! The private removal adapter is independent of the provider. Its one
 //! mutation requires a consumed executor step. See docs/execution.md.
 
+mod attributes;
 mod bulk;
 pub mod config;
 pub mod live;
@@ -152,6 +153,7 @@ pub(crate) fn meta_from_stat(st: &Stat) -> Meta {
         atime: ts(st.st_atime, st.st_atime_nsec),
         ctime: ts(st.st_ctime, st.st_ctime_nsec),
         btime: ts(st.st_birthtime, st.st_birthtime_nsec),
+        epoch_birth: false,
         mount_point: false,
     }
 }
@@ -220,7 +222,7 @@ impl Provider for Darwin {
             }
             _ => std::fs::canonicalize(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?,
         };
-        let meta = lstat(&resolved)?;
+        let mut meta = lstat(&resolved)?;
         let parent = resolved
             .parent()
             .and_then(|p| lstat(p).ok())
@@ -228,6 +230,22 @@ impl Provider for Darwin {
         let name = resolved
             .file_name()
             .map(|n| entry_name(&resolved, &meta).unwrap_or_else(|| n.as_bytes().to_vec()));
+        // A direct file root has no listing. Confirm ambiguous stat values
+        // through the same parent-relative lookup as the directory reader.
+        if meta.kind == Kind::File
+            && meta.btime == 0
+            && let (Some(dir), Some(raw)) = (resolved.parent(), name.as_ref())
+            && let Ok(c) = std::ffi::CString::new(raw.as_slice())
+            && let Ok(fd) = rustix::fs::open(
+                dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            && let Ok(st) = rustix::fs::fstat(&fd)
+            && Some(meta_from_stat(&st).id()) == parent
+        {
+            attributes::corroborate(&fd, &c, &mut meta);
+        }
         Ok(Resolved {
             path: resolved,
             meta,
@@ -320,9 +338,8 @@ pub(crate) fn read_fstatat(
         let fd = dir
             .fd()
             .map_err(|e| FsError::os(SysOp::Readdir, errno_of(e)))?;
-        match rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) => {
-                let mut meta = meta_from_stat(&st);
+        match stat_entry(fd, name) {
+            Ok(mut meta) => {
                 meta.mount_point =
                     meta.kind == Kind::Dir && mounts.iter().any(|m| m.as_bytes() == bytes);
                 out.push(bytes, meta, None);
@@ -335,7 +352,7 @@ pub(crate) fn read_fstatat(
                         kind,
                         ..Meta::default()
                     },
-                    Some(FsError::os(SysOp::Lstat, errno_of(e))),
+                    Some(e),
                 );
             }
         }
@@ -348,7 +365,15 @@ pub(crate) fn read_fstatat(
 /// backend for mount points).
 pub(crate) fn fstatat_name(dirfd: impl rustix::fd::AsFd, name: &[u8]) -> Result<Meta, FsError> {
     let c = std::ffi::CString::new(name).map_err(|_| FsError::os(SysOp::Lstat, libc::EINVAL))?;
-    rustix::fs::statat(dirfd, c.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
-        .map(|s| meta_from_stat(&s))
-        .map_err(|e| FsError::os(SysOp::Lstat, errno_of(e)))
+    stat_entry(dirfd, &c)
+}
+
+fn stat_entry(fd: impl rustix::fd::AsFd, name: &std::ffi::CStr) -> Result<Meta, FsError> {
+    let st = rustix::fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| FsError::os(SysOp::Lstat, errno_of(e)))?;
+    let mut meta = meta_from_stat(&st);
+    if meta.kind == Kind::File && meta.btime == 0 {
+        attributes::corroborate(fd, name, &mut meta);
+    }
+    Ok(meta)
 }

@@ -3,51 +3,48 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct Log {
-    passes: AtomicUsize,
-    checked: Mutex<Vec<(usize, NodeId)>>,
+    factories: AtomicUsize,
+    checked: Mutex<Vec<NodeId>>,
     attempts: Mutex<Vec<NodeId>>,
 }
-type Check = dyn Fn(usize, crate::storage::Node<'_>) -> Result<(), engine::Error> + Send + Sync;
 struct Script {
     log: Arc<Log>,
-    pass: usize,
-    check: Arc<Check>,
     fake: Fake,
 }
 impl engine::Backend for Script {
-    fn inspect(
+    fn begin(&mut self, req: &engine::Request, cancel: &CancelToken) -> Result<(), engine::Error> {
+        self.fake.begin(req, cancel)
+    }
+    fn enter_directory(
         &mut self,
-        _: &ScanResult,
+        scan: &ScanResult,
         n: crate::storage::Node<'_>,
-        _: &CancelToken,
+        cancel: &CancelToken,
     ) -> Result<(), engine::InspectionFailure> {
-        self.log.checked.lock().unwrap().push((self.pass, n.id()));
-        (self.check)(self.pass, n).map_err(Into::into)
+        self.log.checked.lock().unwrap().push(n.id());
+        self.fake.enter_directory(scan, n, cancel)
     }
     fn apply(
         &mut self,
         step: engine::Step<'_>,
         cancel: &CancelToken,
-    ) -> Result<engine::Attempt, engine::Error> {
-        self.log.attempts.lock().unwrap().push(step.entry().1.id());
-        self.fake.apply(step, cancel)
+    ) -> Result<engine::Attempt, engine::InspectionFailure> {
+        let id = step.entry().1.id();
+        self.log.checked.lock().unwrap().push(id);
+        let attempt = self.fake.apply(step, cancel)?;
+        self.log.attempts.lock().unwrap().push(id);
+        Ok(attempt)
     }
 }
-fn setup(
-    fs: Arc<MemFs>,
-    behavior: Behavior,
-    check: impl Fn(usize, crate::storage::Node<'_>) -> Result<(), engine::Error> + Send + Sync + 'static,
-) -> (Harness, Arc<Log>) {
+fn setup(fs: Arc<MemFs>, behavior: Behavior) -> (Harness, Arc<Log>) {
     let mut t = Harness::new(Engine::new(fs.clone(), 2), config(), env(), 80, 24);
     assert!(t.settle());
     let log = Arc::new(Log::default());
     let shared = log.clone();
-    let check = Arc::new(check);
     t.rt.fixture_sweep(Arc::new(move || {
+        shared.factories.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Script {
-            pass: shared.passes.fetch_add(1, Ordering::SeqCst),
             log: shared.clone(),
-            check: check.clone(),
             fake: Fake {
                 fs: fs.clone(),
                 calls: Arc::default(),
@@ -77,19 +74,23 @@ fn prepare(t: &mut Harness, key: &str, page: Page) -> String {
 }
 
 #[test]
-fn seventeen_marks_changed_descendant() {
+fn both_reviews_use_only_the_snapshot() {
     let fs = Arc::new(MemFs::new());
-    fs.file("/r/app/git-shadow/index", 15, 4096);
+    for i in 0..4 {
+        let path = format!("/r/app/git-shadow/index-{i}");
+        fs.file(&path, 15, 4096).set_btime(&path, 0);
+    }
     for i in 0..16 {
         fs.file(&format!("/r/app/item-{i:02}/.data"), 10, 4096);
     }
-    let (mut t, log) = setup(fs, Behavior::Remove, |_, n| {
-        if n.name_bytes() == b"index" {
-            Err(engine::Error::Changed)
-        } else {
-            Ok(())
-        }
-    });
+    let (mut t, log) = setup(fs.clone(), Behavior::Remove);
+    let initial = fs.stats.reads.load(Ordering::SeqCst);
+    let assert_no_reads = || {
+        assert_eq!(fs.stats.reads.load(Ordering::SeqCst), initial);
+        assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+        assert!(log.checked.lock().unwrap().is_empty());
+        assert!(log.attempts.lock().unwrap().is_empty());
+    };
     let folder = mark(&mut t, "/r/app/git-shadow");
     let mut order = vec![];
     for i in 0..16 {
@@ -108,6 +109,14 @@ fn seventeen_marks_changed_descendant() {
         );
         assert!(blocked.contains("s Review remaining"));
         assert!(blocked.contains("Selected folder · /r/app/git-shadow"));
+        assert_no_reads();
+        assert!(
+            blocked.contains("4 × Creation time missing")
+                && blocked.contains("example ")
+                && blocked.contains("Details ·")
+                && blocked.contains("index-3"),
+            "{blocked}"
+        );
         if cancel {
             capture("blocked", &blocked);
         }
@@ -121,9 +130,20 @@ fn seventeen_marks_changed_descendant() {
                 && !reduced.contains("Selected folder"),
             "{reduced}"
         );
+        assert_no_reads();
+        assert!(reduced.contains("4 × Creation time missing") && reduced.contains("Snapshot ·"));
         if cancel {
             capture("remaining", &reduced);
         }
+        t.key(KeyCode::End);
+        let tail = t.render();
+        assert!(tail.contains("index-3") && tail.contains("A stop won't undo earlier deletions."));
+        // The exclusions are still known if the executor loses its receipt.
+        let lost = Record::lost().with_skipped(t.app().sweep.skipped.clone());
+        let entries: Vec<_> = (0..lost.len()).map(|i| lost.entry(i).unwrap()).collect();
+        assert!(entries.last().unwrap().contains("index-3"));
+        assert!(!entries.iter().any(|s| s.contains("Operation order")));
+        assert_no_reads();
         assert_eq!(t.app().selection.set, remaining);
         assert_eq!(t.app().sweep.preview.as_ref().unwrap().total, order.len());
         assert!(log.attempts.lock().unwrap().is_empty());
@@ -136,8 +156,32 @@ fn seventeen_marks_changed_descendant() {
     accept(&mut t);
     finished(&mut t);
     assert_eq!(*log.attempts.lock().unwrap(), order);
-    assert_eq!(log.passes.load(Ordering::SeqCst), 5);
-    node(&t, "/r/app/git-shadow/index");
+    assert_eq!(log.factories.load(Ordering::SeqCst), 1);
+    assert_eq!(log.checked.lock().unwrap().len(), 16 + 32);
+    for replay in [false, true] {
+        t.key(KeyCode::Home);
+        let summary = t.render();
+        assert!(
+            summary.contains("Skipped groups · 1")
+                && summary.contains("4 × Creation time missing")
+                && summary.find("Skipped groups") < summary.find("Operation order")
+                && !summary.contains("index-3"),
+            "{summary}"
+        );
+        t.key(KeyCode::End);
+        let screen = t.render();
+        assert!(screen.contains("Details ·"), "{screen}");
+        if !replay {
+            capture("details", &screen);
+        }
+        for i in 0..4 {
+            let path = format!("/r/app/git-shadow/index-{i}");
+            assert!(screen.contains(&path), "{screen}");
+            node(&t, &path);
+        }
+        t.key(KeyCode::Esc);
+        t.chars("V");
+    }
 }
 
 #[test]
@@ -151,11 +195,10 @@ fn mixed_failures_skip_whole_groups_and_restore_marks() {
         .file("/r/z", 3, 3)
         .link("/r/a/.nested", "/r/a-copy")
         .symlink("/r/link", "/r/a");
-    let (mut t, log) = setup(fs, Behavior::Remove, |_, n| match n.name_bytes() {
-        b".nested" | b"z" => Err(engine::Error::Changed),
-        b"deep" => Err(engine::Error::Unexpected),
-        _ => Ok(()),
-    });
+    fs.fail_lstat("/r/a/.nested", libc::EIO)
+        .set_btime("/r/a/deep", 0)
+        .set_btime("/r/z", 0);
+    let (mut t, log) = setup(fs, Behavior::Remove);
     let a = mark(&mut t, "/r/a");
     let nested = mark(&mut t, "/r/a/.nested");
     let child = mark(&mut t, "/r/a/deep/child");
@@ -177,16 +220,24 @@ fn mixed_failures_skip_whole_groups_and_restore_marks() {
     );
     assert!(
         blocked.contains("permission denied")
-            && blocked.contains("Entry changed")
+            && blocked.contains("input/output error")
             && blocked.contains("Contents not fully checked"),
+        "{blocked}"
+    );
+    // A zero creation time reads the same for a directory and a file.
+    assert!(!blocked.contains("Could not verify identity"), "{blocked}");
+    assert_eq!(
+        blocked
+            .matches("Creation time missing or epoch unverified")
+            .count(),
+        2,
         "{blocked}"
     );
     let positions =
         ["/r/a/.nested", "/r/a/bad", "/r/a/deep", "/r/z"].map(|p| blocked.find(p).unwrap());
     assert!(positions.windows(2).all(|p| p[0] < p[1]));
     assert!(!blocked.contains("deep/child"));
-    assert!(!log.checked.lock().unwrap().contains(&(0, child)));
-    assert!(log.checked.lock().unwrap().contains(&(0, sibling)));
+    assert!(log.checked.lock().unwrap().is_empty());
     let reduced = prepare(&mut t, "s", Page::Confirm);
     assert!(reduced.contains("2 entries · 2 roots") && reduced.contains("Skipped groups · 2"));
     assert_eq!(t.app().selection.set, [sibling, link].into());
@@ -216,20 +267,17 @@ fn mixed_failures_skip_whole_groups_and_restore_marks() {
             .lock()
             .unwrap()
             .iter()
-            .any(|&(pass, id)| matches!(pass, 1 | 3 | 4)
-                && [a, child, nested, unmarked].contains(&id))
+            .any(|id| [a, child, nested, unmarked].contains(id))
     );
 }
 
-fn drift(behavior: Behavior) -> (Harness, Arc<Log>) {
+fn two_blocked(behavior: Behavior) -> (Harness, Arc<Log>) {
     let fs = Arc::new(MemFs::new());
     for p in ["a", "b", "c", "d", "e"] {
         fs.file(&format!("/r/{p}"), 5, 4096);
     }
-    let (mut t, log) = setup(fs, behavior, |pass, n| match (pass, n.name_bytes()) {
-        (0, b"b") | (1, b"a") => Err(engine::Error::Changed),
-        _ => Ok(()),
-    });
+    fs.set_btime("/r/a", 0).set_btime("/r/b", 0);
+    let (mut t, log) = setup(fs, behavior);
     for p in ["a", "b", "c", "d", "e"] {
         mark(&mut t, &format!("/r/{p}"));
     }
@@ -237,19 +285,15 @@ fn drift(behavior: Behavior) -> (Harness, Arc<Log>) {
 }
 
 #[test]
-fn successive_exclusions_require_new_input_and_report_separately() {
+fn exclusions_require_fresh_input_and_report_separately() {
     for exit in ['4', 'r', 's'] {
-        let (mut t, log) = drift(Behavior::Fail(1));
+        let (mut t, log) = two_blocked(Behavior::Fail(1));
         let original = t.app().selection.set.clone();
         prepare(&mut t, "W", Page::Blocked);
         t.send(Msg::Paste("s\t\r".into()));
         let mut repeat = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
         repeat.kind = KeyEventKind::Repeat;
         t.send(Msg::Key(repeat));
-        assert_eq!(t.app().sweep.page, Page::Blocked);
-        t.chars("ss");
-        assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Blocked));
-        t.chars("s");
         assert_eq!(t.app().sweep.page, Page::Blocked);
         assert!(!t.app().accept_sweep_input(
             t.app().clock - Duration::from_secs(1),
@@ -259,10 +303,10 @@ fn successive_exclusions_require_new_input_and_report_separately() {
         assert!(
             screen.contains("/r/a")
                 && screen.contains("/r/b")
-                && screen.contains("1 blocked · 3 remaining"),
+                && screen.contains("2 blocked · 3 remaining"),
             "{screen}"
         );
-        assert_eq!(log.passes.load(Ordering::SeqCst), 2);
+        assert_eq!(log.factories.load(Ordering::SeqCst), 0);
         assert!(log.attempts.lock().unwrap().is_empty());
         if exit != 's' {
             t.key(KeyCode::Char(exit));
@@ -308,7 +352,7 @@ fn scanner_panic_cannot_offer_a_subset() {
     fs.file("/r/a/unread/child", 5, 5)
         .panic_on_open("/r/a/unread")
         .file("/r/z", 1, 1);
-    let (mut t, log) = setup(fs, Behavior::Remove, |_, _| Ok(()));
+    let (mut t, log) = setup(fs, Behavior::Remove);
     mark(&mut t, "/r/a");
     mark(&mut t, "/r/z");
     let marks = t.app().selection.set.clone();
@@ -325,49 +369,54 @@ fn scanner_panic_cannot_offer_a_subset() {
 
 #[test]
 fn global_failures_and_all_blocked_cannot_reduce() {
-    for mode in 0..5 {
-        let (mut t, log) = drift(Behavior::Remove);
+    for mode in 0..3 {
+        let (mut t, log) = two_blocked(Behavior::Remove);
         match mode {
             0 => {
                 t.rt.fixture_sweep(Arc::new(|| Err(engine::Error::Protected)))
             }
-            1 => t.rt.fixture_sweep(Arc::new(|| panic!("lost preparation"))),
-            2 => {
+            1 => {
+                t.rt.fixture_sweep(Arc::new(|| panic!("failed account lookup")))
+            }
+            _ => {
                 t.rt.fixture_sweep(Arc::new(|| Err(engine::Error::Io(libc::EACCES))))
             }
-            3 => t.rt.fixture_sweep(Arc::new(|| {
-                Ok(Box::new(Fake {
-                    fs: Arc::new(MemFs::new()),
-                    calls: Arc::default(),
-                    behavior: Behavior::Reject,
-                    gate: None,
-                }))
-            })),
-            _ => {
-                t.chars("W");
-                t.rt.app.selection.set.clear();
-            }
         }
-        let screen = prepare(&mut t, if mode == 4 { "" } else { "W" }, Page::Blocked);
+        prepare(&mut t, "W", Page::Blocked);
+        prepare(&mut t, "s", Page::Confirm);
+        accept(&mut t);
+        finished(&mut t);
+        let screen = t.render();
         assert!(
-            screen.contains("Nothing deleted")
-                && !screen.contains("s Review")
-                && !screen.contains("[ Cancel ]"),
+            screen.contains("0 confirmed removed")
+                && screen.contains("3 unattempted")
+                && screen.contains("2 skipped")
+                && !screen.contains("s Review"),
             "{screen}"
         );
-        if mode == 3 {
-            assert!(screen.contains("5 blocked · 0 remaining"));
-        }
-        t.chars("s");
-        assert_eq!(t.app().sweep.page, Page::Blocked);
         assert!(log.attempts.lock().unwrap().is_empty());
     }
+    let fs = Arc::new(MemFs::new());
+    fs.mkdir_all("/r").other("/r/a").other("/r/b");
+    let (mut t, log) = setup(fs, Behavior::Remove);
+    mark(&mut t, "/r/a");
+    mark(&mut t, "/r/b");
+    let screen = prepare(&mut t, "W", Page::Blocked);
+    assert!(screen.contains("2 blocked · 0 remaining") && !screen.contains("s Review"));
+    t.chars("s");
+    assert_eq!(t.app().sweep.page, Page::Blocked);
+    assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+    t.key(KeyCode::Esc);
+    t.chars("W");
+    t.rt.app.selection.set.clear();
+    let screen = prepare(&mut t, "", Page::Blocked);
+    assert!(screen.contains("Entire request blocked") && !screen.contains("s Review"));
 }
 
 #[test]
 fn reduced_review_rejects_stale_membership_and_replies() {
     for mode in 0..4 {
-        let (mut t, log) = drift(Behavior::Remove);
+        let (mut t, log) = two_blocked(Behavior::Remove);
         let original = t.app().selection.set.clone();
         prepare(&mut t, "W", Page::Blocked);
         let old = t.app().sweep.binding.clone().unwrap();
@@ -379,8 +428,7 @@ fn reduced_review_rejects_stale_membership_and_replies() {
             assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Closed));
             assert_eq!(t.app().selection.set, original);
         } else {
-            prepare(&mut t, "", Page::Blocked);
-            prepare(&mut t, "s", Page::Confirm);
+            prepare(&mut t, "", Page::Confirm);
             match mode {
                 1 => t.rt.app.selection.set.clear(),
                 2 => t.rt.app.sweep.revision += 1,
@@ -407,13 +455,8 @@ fn wrapped_exclusions_and_focus_survive_all_layouts() {
         fs.file(&path, 42, 4096)
             .file("/r/Cargo.toml", 1, 4096)
             .file("/r/target/debug/output", 15, 4096);
-        let (mut t, log) = setup(fs, Behavior::Remove, |_, n| {
-            if n.name_bytes().ends_with(b"end") {
-                Err(engine::Error::Io(libc::EACCES))
-            } else {
-                Ok(())
-            }
-        });
+        fs.fail_lstat(&path, libc::EACCES);
+        let (mut t, log) = setup(fs, Behavior::Remove);
         t.rt.app.theme = theme;
         mark(&mut t, "/r/folder");
         mark(&mut t, "/r/target");
@@ -441,7 +484,7 @@ fn wrapped_exclusions_and_focus_survive_all_layouts() {
             assert!(!blocked.contains("[ Delete ]") && !blocked.contains("[ Cancel ]"));
             t.key(KeyCode::End);
             let end = t.render();
-            assert!(end.contains("end") && end.contains("Permission"), "{end}");
+            assert!(end.contains("end") && end.contains("permission"), "{end}");
             let preview = prepare(&mut t, "s", Page::Confirm);
             themes::inspect(theme, t.render_buffer());
             for text in [
@@ -495,12 +538,8 @@ fn wrapped_exclusions_and_focus_survive_all_layouts() {
 fn post_confirmation_drift_never_reduces_again() {
     let fs = Arc::new(MemFs::new());
     fs.file("/r/a", 5, 5).file("/r/b", 5, 5).file("/r/c", 5, 5);
-    let (mut t, log) = setup(fs, Behavior::Remove, |pass, n| {
-        match (pass, n.name_bytes()) {
-            (0, b"a") | (2, b"b") => Err(engine::Error::Changed),
-            _ => Ok(()),
-        }
-    });
+    fs.set_btime("/r/a", 0);
+    let (mut t, log) = setup(fs, Behavior::Reject);
     for p in ["/r/a", "/r/b", "/r/c"] {
         mark(&mut t, p);
     }
@@ -516,5 +555,28 @@ fn post_confirmation_drift_never_reduces_again() {
         "{screen}"
     );
     assert!(log.attempts.lock().unwrap().is_empty());
-    assert_eq!(log.passes.load(Ordering::SeqCst), 3);
+    assert_eq!(log.factories.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unverifiable_ancestor_blocks_only_its_group() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/weak/mid/f", 5, 4096).file("/r/ok", 5, 4096);
+    fs.set_btime("/r/weak", 0);
+    let (mut t, log) = setup(fs, Behavior::Remove);
+    mark(&mut t, "/r/weak/mid/f");
+    let ok = mark(&mut t, "/r/ok");
+    t.resize(120, 30);
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        blocked.contains("1 blocked · 1 remaining")
+            && blocked
+                .contains("Blocked entry · /r/weak · Enclosing directory identity unavailable")
+            && blocked.contains("s Review remaining"),
+        "{blocked}"
+    );
+    prepare(&mut t, "s", Page::Confirm);
+    assert_eq!(t.app().selection.set, [ok].into());
+    assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+    assert!(log.checked.lock().unwrap().is_empty());
 }

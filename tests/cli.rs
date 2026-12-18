@@ -783,6 +783,121 @@ fn files_command() {
 }
 
 #[test]
+fn files_ranks_only_measured_zeroes_before_top() {
+    let fs = MemFs::new();
+    fs.file("/r/a-denied", 4, 4096)
+        .file("/r/z-empty", 0, 0)
+        .fail_lstat("/r/a-denied", libc::EACCES);
+    let mut e = Env::with(fs);
+    for top in ["1", "0"] {
+        let mut args = vec!["files", "/r", "--min-size", "0", "--top", top];
+        assert_eq!(e.run(&args), 0);
+        let text = e.out.clone();
+        args.push("--json");
+        assert_eq!(e.run(&args), 0);
+        assert_eq!(e.err, INCOMPLETE);
+        let doc = e.json();
+        assert_eq!(doc["scan"]["complete"], false);
+        assert_eq!(
+            doc["issues"]["by_class"],
+            serde_json::json!({"permission_denied": 1})
+        );
+        assert_eq!(
+            doc["matched"],
+            serde_json::json!({"count": 1, "allocated_bytes": 0}),
+            "{text}"
+        );
+        let files = doc["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "/r/z-empty");
+        assert_eq!(files[0]["logical_bytes"], 0);
+        assert_eq!(files[0]["allocated_bytes"], 0);
+        assert!(files[0].get("duplicate_link").is_none());
+
+        // Diagnostics may still mention the denied path.
+        let table = text.split("\n\nIncomplete scan").next().unwrap();
+        assert!(table.starts_with("1 measured file of at least 0 B allocated (0 B total)"));
+        assert!(
+            table.contains("INCOMPLETE") && !table.contains("raise --top"),
+            "{text}"
+        );
+        assert!(!table.contains("/r/a-denied"), "{text}");
+        let row = table.lines().find(|l| l.ends_with("/r/z-empty")).unwrap();
+        assert_eq!(
+            row.split_whitespace().take(4).collect::<Vec<_>>(),
+            ["0", "B", "0", "B"]
+        );
+    }
+}
+
+#[test]
+fn files_logical_sort_still_filters_on_allocated_bytes() {
+    let fs = MemFs::new();
+    fs.file("/r/sparse", 4096, 0);
+    let mut e = Env::with(fs);
+    for min in ["0", "1"] {
+        assert_eq!(
+            e.run(&[
+                "files",
+                "/r",
+                "--sort",
+                "logical",
+                "--min-size",
+                min,
+                "--json"
+            ]),
+            0
+        );
+        assert!(e.err.is_empty());
+        let doc = e.json();
+        assert_eq!(doc["scan"]["complete"], true);
+        assert_eq!(doc["matched"]["allocated_bytes"], 0);
+        if min == "0" {
+            assert_eq!(doc["files"][0]["logical_bytes"], 4096);
+            assert_eq!(doc["files"][0]["allocated_bytes"], 0);
+        } else {
+            assert_eq!(doc["files"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn files_with_no_measured_matches_preserves_scan_evidence() {
+    let fs = MemFs::new();
+    fs.file("/r/a-denied", 4, 4096)
+        .fail_lstat("/r/a-denied", libc::EACCES);
+    let mut e = Env::with(fs);
+    assert_eq!(e.run(&["files", "/r", "--min-size", "0", "--json"]), 0);
+    assert_eq!(e.err, INCOMPLETE);
+    let doc = e.json();
+    assert_eq!(doc["files"], serde_json::json!([]));
+    assert_eq!(
+        doc["matched"],
+        serde_json::json!({"count": 0, "allocated_bytes": 0})
+    );
+    assert_eq!(doc["scan"]["complete"], false);
+    assert_eq!(doc["issues"]["total"], 1);
+    assert_eq!(doc["issues"]["by_class"]["permission_denied"], 1);
+    assert_eq!(e.run(&["files", "/r", "--min-size", "0"]), 0);
+    assert!(
+        e.out.contains("0 measured files") && e.out.contains("INCOMPLETE"),
+        "{}",
+        e.out
+    );
+    assert!(!e.out.contains("PATH"));
+
+    assert_eq!(e.run(&["scan", "/r", "--json"]), 0);
+    assert_eq!(e.err, INCOMPLETE);
+    let scan = e.json();
+    let child = &scan["roots"][0]["entry"]["children"][0];
+    assert_eq!(child["path"], "/r/a-denied");
+    assert_eq!(child["state"], "unreadable");
+    assert_eq!(child["complete"], false);
+    assert_eq!(scan["totals"]["unreadable"], 1);
+    assert_eq!(scan["totals"]["lower_bound"], true);
+}
+
+#[test]
 fn targets_command() {
     let mut e = Env::new();
     assert_eq!(e.run(&["targets"]), 0);

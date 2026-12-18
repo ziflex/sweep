@@ -296,8 +296,9 @@ pub fn write_files_text<W: Write>(r: &FilesReport, w: W, o: &TextOptions) -> io:
     };
     writeln!(
         t.w,
-        "{} files of at least {} allocated ({} total), scan {}\n",
+        "{} measured file{} of at least {} allocated ({} total), scan {}\n",
         format_ucount(r.matched.count as u64),
+        if r.matched.count == 1 { "" } else { "s" },
         format_bytes(r.presentation.min_size_bytes),
         format_bytes(r.matched.allocated_bytes),
         status_line(r.scan.interrupted, r.scan.complete)

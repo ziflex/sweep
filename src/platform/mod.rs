@@ -66,8 +66,8 @@ pub struct FileId {
 }
 
 /// Metadata of one entry, as reported by the filesystem without following a
-/// final symbolic link. Timestamps are Unix nanoseconds; `btime == 0` means the
-/// platform did not report a creation time.
+/// final symbolic link. Timestamps are Unix nanoseconds. Zero alone cannot
+/// distinguish an unavailable creation time from the Unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Meta {
     pub kind: Kind,
@@ -88,6 +88,10 @@ pub struct Meta {
     pub atime: i64,
     pub ctime: i64,
     pub btime: i64,
+    /// The provider explicitly observed a regular file's epoch creation
+    /// time together with its identity, change and modification metadata.
+    /// Never infer this from a zero-valued stat field.
+    pub epoch_birth: bool,
     /// The entry is a mount point of another filesystem. Set by providers
     /// that can tell (the bulk backend); otherwise derived from `dev`.
     pub mount_point: bool,

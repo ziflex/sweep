@@ -1,5 +1,5 @@
  sweep  1  2    allocated · sort size ↓
- Regular files ≥ 100.0 MB (allocated) ·…
+ INCOMPLETE · ≥ 100.0 MB · 3 files
          Size Path
      300.0 MB /r/apps/big.bin
 +    300.0 MB /r/cache/hl (link)

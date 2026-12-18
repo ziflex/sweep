@@ -1,0 +1,24 @@
+ Sweep report
+ Removal complete
+ removed  /r/app/item-09/.data
+ removed  /r/app/item-09
+ removed  /r/app/item-10/.data
+ removed  /r/app/item-10
+ removed  /r/app/item-11/.data
+ removed  /r/app/item-11
+ removed  /r/app/item-12/.data
+ removed  /r/app/item-12
+ removed  /r/app/item-13/.data
+ removed  /r/app/item-13
+ removed  /r/app/item-14/.data
+ removed  /r/app/item-14
+ removed  /r/app/item-15/.data
+ removed  /r/app/item-15
+ Details · all entries with repeated reasons
+   /r/app/git-shadow/index-0 · Creation time missing or epoch unverified
+   /r/app/git-shadow/index-1 · Creation time missing or epoch unverified
+   /r/app/git-shadow/index-2 · Creation time missing or epoch unverified
+   /r/app/git-shadow/index-3 · Creation time missing or epoch unverified
+ In Explorer, press Space to select
+ Measurements refreshed                                                  24 / 42
+ ↑↓ scroll · 1 Overview · Enter/Esc back · q quit
