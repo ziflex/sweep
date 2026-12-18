@@ -98,6 +98,15 @@ fn fresh_binary() -> PathBuf {
     sweep
 }
 
+fn epoch_directory(path: &Path) {
+    let dir = fs::File::open(path).unwrap();
+    dir.set_modified(std::time::UNIX_EPOCH).unwrap();
+    assert_eq!(
+        dir.metadata().unwrap().created().unwrap(),
+        std::time::UNIX_EPOCH
+    );
+}
+
 #[test]
 fn dependency_rule_honours_escapes() {
     let paths = dep_paths(r"/t/a\ b/sweep: /s/main.rs /s/with\ space.rs  /s/x\\y.rs");
@@ -415,6 +424,7 @@ fn smoke() {
     fs::hard_link(&keep, tree.join("link")).unwrap();
     fs::write(tree.join(".hidden"), [1; 16384]).unwrap();
     symlink(lab.base.path().join("outside"), tree.join("alias")).unwrap();
+    epoch_directory(&tree);
     let original = fs::symlink_metadata(&keep).unwrap();
     lab.run("one", |s| {
         s.key(b" ", "1 selected");
@@ -679,6 +689,7 @@ fn missing_roots_and_surviving_scope() {
     let other = lab.wd.join("other");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("payload"), [7; 16384]).unwrap();
+    epoch_directory(&root);
     fs::write(&other, b"independent").unwrap();
     let first = fs::symlink_metadata(&other).unwrap();
     lab.run("many", |s| {

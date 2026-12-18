@@ -524,7 +524,7 @@ impl MemFs {
         self
     }
 
-    /// Models a regular file whose creation and modification times were
+    /// Models a file or directory whose creation and modification times were
     /// both explicitly reported as the Unix epoch.
     pub fn reported_epoch(&self, path: &str) -> &MemFs {
         let mut nodes = self.nodes();
@@ -532,7 +532,7 @@ impl MemFs {
             .walk(&nodes, path.as_bytes(), false, SysOp::Lstat)
             .expect("path");
         let meta = &mut nodes[idx].meta;
-        assert_eq!(meta.kind, Kind::File);
+        assert!(matches!(meta.kind, Kind::File | Kind::Dir));
         meta.btime = 0;
         meta.mtime = 0;
         meta.epoch_birth = true;

@@ -160,10 +160,13 @@ impl ScanBuilder {
         }
         if m.epoch_birth
             && m.btime == 0
-            && m.kind == Kind::File
             && m.dev != 0
             && m.ino != 0
-            && m.nlink != 0
+            && match m.kind {
+                Kind::File => m.nlink != 0,
+                Kind::Dir => !m.mount_point,
+                _ => false,
+            }
         {
             flags |= F_EPOCH_BIRTH;
         }

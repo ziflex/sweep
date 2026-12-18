@@ -267,11 +267,11 @@ impl Request {
             // records every node for the overlap and panic checks.
             let vetoed = veto.is_some();
             let mut findings = Vec::new();
-            if !vetoed && let Some(source) = unverified_ancestor(&scan, root, cancel)? {
+            if !vetoed && let Some(failure) = unverified_ancestor(&scan, root, cancel)? {
                 findings.push(Finding {
                     node: id,
-                    source,
-                    error: Error::Incomplete,
+                    source: failure.source,
+                    error: failure.error,
                     unchecked_contents: root.is_dir(),
                 });
             }
@@ -443,18 +443,24 @@ fn unverified_ancestor<'a>(
     scan: &'a ScanResult,
     mut node: Node<'a>,
     cancel: &CancelToken,
-) -> Result<Option<CheckSource>, Error> {
+) -> Result<Option<InspectionFailure>, Error> {
     while let Some(parent) = node.parent() {
         check(cancel)?;
         node = scan.node(parent);
-        if node.object_id().is_none_or(|id| id.weak()) {
-            return Ok(Some(CheckSource::Enclosing(Some(parent))));
+        if let Err(error) = reviewed_directory(node) {
+            return Ok(Some(InspectionFailure {
+                source: CheckSource::Enclosing(Some(parent)),
+                error,
+            }));
         }
     }
     Ok(scan
         .root_parents(node.id())
         .is_none_or(|chain| chain.iter().any(AllocId::weak))
-        .then_some(CheckSource::Enclosing(None)))
+        .then_some(InspectionFailure {
+            source: CheckSource::Enclosing(None),
+            error: Error::Incomplete,
+        }))
 }
 
 fn validate(n: Node<'_>) -> Result<(), Error> {
@@ -472,9 +478,9 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
     if !matches!(n.kind(), Kind::File | Kind::Symlink | Kind::Dir) {
         return Err(Error::Unsupported);
     }
-    // One reason for every zero creation time. Only a regular file can
-    // carry the explicit epoch evidence that admits it.
-    if n.btime_ns() == 0
+    if n.is_dir() {
+        reviewed_directory(n)?;
+    } else if n.btime_ns() == 0
         && (n.kind() != Kind::File || !n.epoch_birth() || n.has_weak_allocation_peer())
     {
         return Err(Error::UnverifiedEpoch);
@@ -485,19 +491,43 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+// Only a materialized directory can carry the provider's epoch proof.
+// An AllocId on its own (in particular above a tree root) is insufficient.
+fn reviewed_directory(n: Node<'_>) -> Result<AllocId, Error> {
+    let id = n
+        .object_id()
+        .filter(|_| n.is_dir())
+        .ok_or(Error::Incomplete)?;
+    if id.weak() {
+        if n.is_fs_boundary() {
+            return Err(Error::Boundary);
+        }
+        if n.state() != State::Scanned || !n.issues().is_empty() {
+            return Err(Error::Incomplete);
+        }
+        if !n.epoch_birth() {
+            return Err(Error::UnverifiedEpoch);
+        }
+        if n.parent().is_some() && !component(n.name_bytes()) {
+            return Err(Error::Changed);
+        }
+    }
+    Ok(id)
+}
+
 pub(crate) fn component(name: &[u8]) -> bool {
     !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/') && !name.contains(&0)
 }
 
 pub(crate) fn parent_id(scan: &ScanResult, n: Node<'_>) -> Result<AllocId, Error> {
     match n.parent() {
-        Some(id) => scan.node(id).object_id(),
+        Some(id) => reviewed_directory(scan.node(id)),
         None => scan
             .root_parents(n.id())
-            .and_then(|ids| ids.first().copied()),
+            .and_then(|ids| ids.first().copied())
+            .filter(|id| !id.weak())
+            .ok_or(Error::Incomplete),
     }
-    .filter(|id| !id.weak())
-    .ok_or(Error::Incomplete)
 }
 
 pub(crate) fn protected(p: &Path) -> bool {

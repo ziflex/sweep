@@ -1444,6 +1444,31 @@ fn explicit_epoch_preserves_weak_identity_and_hard_link_accounting() {
 }
 
 #[test]
+fn verified_epoch_directories_keep_traversal_and_accounting_identity() {
+    let mut observations = Vec::new();
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/archive/nested/a", 50, 4096)
+            .link("/r/archive/nested/a", "/r/b")
+            .reported_epoch("/r/archive")
+            .reported_epoch("/r/archive/nested");
+        let reads = fs.stats.clone();
+        let scan = run(fs, &["/r", "/r/archive"], workers);
+        assert_eq!(scan.roots()[1].status, RootStatus::Covered);
+        assert_eq!(reads.opens.load(std::sync::atomic::Ordering::SeqCst), 3);
+        for path in ["/r/archive", "/r/archive/nested"] {
+            let dir = scan.node(find(&scan, path));
+            assert!(dir.object_id().unwrap().weak());
+            assert_eq!(dir.alloc_id(), None);
+            assert_eq!(dir.link_group(), None);
+        }
+        assert_eq!(scan.totals().allocated - scan.totals().unique, 4096);
+        observations.push(dump(&scan));
+    }
+    assert_eq!(observations[0], observations[1]);
+}
+
+#[test]
 fn birth_time_gaps_are_explicit_without_merging_allocations() {
     let fs = MemFs::new();
     fs.file("/r/weak", 50, 4096)

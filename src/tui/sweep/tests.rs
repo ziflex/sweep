@@ -178,6 +178,7 @@ fn first_call_uncertainty_is_not_no_effect() {
 enum Behavior {
     Remove,
     Reject,
+    RejectEnclosing(usize, engine::Error),
     Fail(usize),
     Unknown,
     Panic,
@@ -212,6 +213,14 @@ impl engine::Backend for Fake {
     ) -> Result<engine::Attempt, engine::InspectionFailure> {
         if matches!(self.behavior, Behavior::Reject) {
             return Err(engine::Error::Changed.into());
+        }
+        if let Behavior::RejectEnclosing(index, error) = self.behavior
+            && self.calls.load(Ordering::SeqCst) == index
+        {
+            return Err(engine::InspectionFailure {
+                source: engine::CheckSource::Enclosing(step.entry().1.parent()),
+                error,
+            });
         }
         let index = self.calls.fetch_add(1, Ordering::SeqCst);
         if let Some((entered, release)) = self.gate.take() {

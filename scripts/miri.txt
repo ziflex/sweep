@@ -152,6 +152,7 @@ plan::tests::sparse_enumeration_agrees_with_assessing_every_entry_of_a_single_tr
 A attrbuf Borrow binary record slices and reject truncated, malformed or incomplete attributes.
 platform::attrbuf::tests::complete_file_is_accepted
 platform::attrbuf::tests::directory_mount_status_is_optional_but_explicit
+platform::attrbuf::tests::epoch_directory_needs_identity_times_and_explicit_mount_status
 platform::attrbuf::tests::epoch_proof_needs_a_complete_regular_file_record
 platform::attrbuf::tests::genuine_zero_values_are_accepted
 platform::attrbuf::tests::missing_identities_are_never_defaulted
@@ -478,7 +479,8 @@ execute::tests::home_protection_matches_identity_or_enclosing_path
 execute::tests::branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix
 execute::tests::preparation_cancellation_discards_any_partition
 execute::tests::epoch_links_must_agree_even_when_only_one_is_marked
-execute::tests::only_attested_regular_epoch_files_are_reviewable
+execute::tests::epoch_directory_review_partitions_only_unverified_groups
+execute::tests::only_attested_epoch_files_and_directories_are_reviewable
 execute::tests::component_and_protection_boundaries
 execute::tests::distinguish_failure_and_uncertain_success
 execute::tests::exact_namespace_and_postorder
@@ -496,6 +498,8 @@ tui::sweep::tests::first_call_uncertainty_is_not_no_effect
 
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
 tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
+tui::sweep::tests::remaining::epoch_directory_reviews_use_only_the_bound_scan
+tui::sweep::tests::remaining::live_epoch_parent_failures_preserve_the_prefix_and_explain_the_stop
 tui::sweep::tests::remaining::mixed_failures_skip_whole_groups_and_restore_marks
 tui::sweep::tests::remaining::exclusions_require_fresh_input_and_report_separately
 tui::sweep::tests::remaining::global_failures_and_all_blocked_cannot_reduce

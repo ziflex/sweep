@@ -271,6 +271,9 @@ impl Diagnostics {
             engine::CheckSource::Enclosing(None) => {
                 "Enclosing directory outside scan · identity unavailable".into()
             }
+            engine::CheckSource::Enclosing(Some(_)) if f.error != engine::Error::Incomplete => {
+                format!("Enclosing directory · {}", reason(f.error))
+            }
             engine::CheckSource::Enclosing(Some(_)) => {
                 "Enclosing directory identity unavailable".into()
             }
@@ -421,7 +424,12 @@ impl Record {
         );
         let mut detail = String::new();
         if let Some((id, failure)) = r.stopped {
-            detail = reason(failure.error);
+            detail = match failure.error {
+                engine::Error::UnverifiedEpoch => {
+                    "Could not verify the reported epoch creation time again. Rescan before retrying".into()
+                }
+                error => reason(error),
+            };
             match failure.source {
                 engine::CheckSource::Enclosing(Some(p)) => {
                     detail.push_str(&format!(

@@ -351,6 +351,12 @@ There is no override. Read the
    Scroll down to **Details** for the full paths, including the example.
    If a directory check failed, some children may be unexamined.
 
+   **Creation time missing or epoch unverified** means the scan could
+   not establish a creation time. Files and directories dated January 1,
+   1970 can pass when macOS [explicitly reports the epoch](execution.md#epoch-creation-times).
+   Modification time can differ. Sweep verifies the evidence again after
+   confirmation, including for a scanned folder containing a marked child.
+
    - **`s` Review remaining** skips each whole blocked folder and every
      mark inside it, including hidden or filtered entries. Read **Skipped
      groups** first, then scroll through the updated totals, included roots

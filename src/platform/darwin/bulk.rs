@@ -28,6 +28,28 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
+// The no-follow stat and named lookup establish the directory observation.
+// Missing bulk fields can be recovered there, but a conflicting successful
+// record must not contribute to an epoch exception.
+fn agrees_with_directory(row: &BulkEntry<'_>, stat: &Meta) -> bool {
+    use attrbuf::*;
+    let [bits, _, dir, file, _] = row.returned;
+    let m = &row.meta;
+    // A full record must itself pass the parser's proof checks. A partial
+    // one must still agree on every comparable field it supplies.
+    let complete = bits & EPOCH_COMMON == EPOCH_COMMON && dir & ATTR_DIR_MOUNTSTATUS != 0;
+    (!complete || m.epoch_birth)
+        && !m.mount_point
+        && file == 0
+        && (bits & ATTR_CMN_OBJTYPE == 0 || m.kind == stat.kind)
+        && (bits & ATTR_CMN_DEVID == 0 || m.dev == stat.dev)
+        && (bits & ATTR_CMN_FILEID == 0 || m.ino == stat.ino)
+        && (bits & ATTR_CMN_CRTIME == 0 || m.btime == stat.btime)
+        && (bits & ATTR_CMN_MODTIME == 0 || m.mtime == stat.mtime)
+        && (bits & ATTR_CMN_CHGTIME == 0 || m.ctime == stat.ctime)
+        && (bits & ATTR_CMN_ACCESSMASK == 0 || m.mode == stat.mode)
+}
+
 /// Kernel fills at most this many bytes per call. 64 KiB holds a few hundred
 /// entries; larger buffers did not reduce syscall time measurably.
 const BUF_SIZE: usize = 64 * 1024;
@@ -119,6 +141,26 @@ impl Fallback for FstatatDir {
     }
 }
 
+// Observe the actual bulk mask in the small confined fixture parents,
+// before the reader replaces directory details with the stat view.
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(super) fn assert_epoch_record(fd: OwnedFd, name: &[u8], expected: Meta) {
+    let mut bytes = vec![0; BUF_SIZE];
+    let count = FdSource { fd }.fill(&mut bytes).unwrap();
+    let mut rows = Vec::new();
+    attrbuf::parse(&bytes, count, &mut rows).unwrap();
+    let row = rows.iter().find(|row| row.name == name).unwrap();
+    let [common, _, dir, _, _] = row.returned;
+    assert_eq!(row.errno, 0);
+    assert_eq!(common & attrbuf::EPOCH_COMMON, attrbuf::EPOCH_COMMON);
+    assert_ne!(dir & attrbuf::ATTR_DIR_MOUNTSTATUS, 0);
+    assert!(super::attributes::matches_epoch(row.meta, expected));
+    println!(
+        "bulk attributes common={common:#x} dir={dir:#x} birth=0 mtime={} ns",
+        row.meta.mtime
+    );
+}
+
 #[derive(Debug)]
 enum Mode<S: Source> {
     Bulk(S),
@@ -176,6 +218,11 @@ impl<S: Source> BulkDir<S> {
             Ok(mut m) => {
                 if m.kind == Kind::Dir {
                     m.mount_point = mount.unwrap_or_else(|| self.is_mount(e.name));
+                    if m.epoch_birth
+                        && (m.mount_point || (e.errno == 0 && !agrees_with_directory(e, &m)))
+                    {
+                        m.epoch_birth = false;
+                    }
                 }
                 (m, None)
             }
@@ -578,6 +625,64 @@ mod tests {
         let (l, err) = drain(src, 256);
         assert!(err.is_none());
         assert_eq!(rows(&l), vec![("e".into(), 9, 5, 4096, None)]);
+    }
+
+    #[test]
+    fn epoch_directory_proof_requires_a_consistent_reinspection() {
+        let mut row = Spec::dir(b"d", 7);
+        row.times[0] = (0, 0);
+        let stat = Meta {
+            epoch_birth: true,
+            mode: 0o644,
+            mtime: 20_000_000_002,
+            ctime: 30_000_000_003,
+            ..stat_meta(7, 128, 0, Kind::Dir)
+        };
+        let read = |spec: Spec, meta: Meta| {
+            let src = Fake {
+                fills: [Ok(vec![spec])].into(),
+                stats: vec![(b"d".to_vec(), Ok(meta))],
+                ..Fake::default()
+            };
+            let (l, err) = drain(src, 1);
+            assert!(err.is_none());
+            l.entries()[0].meta
+        };
+        assert_eq!(read(row.clone(), stat), stat);
+        let unverified = Meta {
+            epoch_birth: false,
+            ..stat
+        };
+        assert_eq!(read(row.clone(), unverified), unverified);
+        let mut incomplete = row.clone();
+        incomplete.cmn &= !(a::ATTR_CMN_CRTIME | a::ATTR_CMN_MODTIME);
+        assert_eq!(read(incomplete, stat), stat);
+        let edits: &[fn(&mut Spec)] = &[
+            |s| s.ino += 1,
+            |s| s.dev += 1,
+            |s| s.mode ^= 1,
+            |s| s.times[0].1 = 1,
+            |s| s.times[1].1 += 1,
+            |s| s.times[2].1 += 1,
+            |s| s.file = a::ATTR_FILE_LINKCOUNT,
+            |s| s.name = b"d\0other".to_vec(),
+        ];
+        for edit in edits {
+            let mut conflict = row.clone();
+            edit(&mut conflict);
+            assert_eq!(read(conflict, stat), unverified);
+        }
+        row.mount = a::DIR_MNTSTATUS_MNTPOINT;
+        let mounted = read(row, stat);
+        assert!(mounted.mount_point && !mounted.epoch_birth);
+        let src = Fake {
+            fills: [Err(libc::ENOTSUP)].into(),
+            fallback: Some(vec![(b"d".to_vec(), Ok(stat))]),
+            ..Fake::default()
+        };
+        let (l, err) = drain(src, 1);
+        assert!(err.is_none());
+        assert_eq!(l.entries()[0].meta, stat);
     }
 
     #[test]

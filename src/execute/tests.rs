@@ -710,7 +710,7 @@ fn unverifiable_ancestry_blocks_only_its_group() {
         [(
             f,
             f,
-            Error::Incomplete,
+            Error::UnverifiedEpoch,
             CheckSource::Enclosing(Some(folder))
         )]
     );
@@ -718,7 +718,10 @@ fn unverifiable_ancestry_blocks_only_its_group() {
     assert_eq!(blocked.remaining, [ok].into());
     assert_eq!(blocked.remaining_roots, 1);
     // A weak immediate parent leaves no namespace key. Nothing is split off.
-    assert_eq!(review(&scan, &[ok, mid]).unwrap_err(), Error::Incomplete);
+    assert_eq!(
+        review(&scan, &[ok, mid]).unwrap_err(),
+        Error::UnverifiedEpoch
+    );
     let (scan, ok, _, _, f) = build(1, Some(&[TOP]));
     assert!(matches!(review(&scan, &[ok, f]), Ok(Preparation::Ready(_))));
 
@@ -834,7 +837,119 @@ fn home_protection_matches_identity_or_enclosing_path() {
 }
 
 #[test]
-fn only_attested_regular_epoch_files_are_reviewable() {
+fn epoch_directory_review_partitions_only_unverified_groups() {
+    use crate::platform::attrbuf::{self, ATTR_CMN_CRTIME, synth};
+
+    // The same 127 independent marks, with all, none or one of the 56
+    // creation attributes missing. Only the returned masks vary.
+    for missing in [56, 0, 1] {
+        let mut b = ScanBuilder::new();
+        let dir = Meta {
+            kind: Kind::Dir,
+            dev: 7,
+            ino: 1,
+            btime: 1,
+            mode: 0o755,
+            ..Meta::default()
+        };
+        let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+        b.root_parents.insert(root, [TOP].into());
+        let add = |b: &mut ScanBuilder, parent, entries: &[(String, Meta)]| {
+            b.add_children(
+                parent,
+                entries.iter().map(|(name, m)| ChildSpec {
+                    name: name.as_bytes(),
+                    kind: m.kind,
+                    meta: Some(m),
+                    state: State::Scanned,
+                }),
+            )
+            .unwrap();
+        };
+        let groups: Vec<_> = (0..127)
+            .map(|i| (format!("tree-{i:03}"), Meta { ino: 2 + i, ..dir }))
+            .collect();
+        add(&mut b, root, &groups);
+        let mut index = 0;
+        for (i, count) in [28, 14, 14].into_iter().enumerate() {
+            let children: Vec<_> = (0..count)
+                .map(|j| {
+                    let name = format!("child-{j:02}");
+                    let mut spec = synth::Spec::dir(name.as_bytes(), 200 + index);
+                    spec.mode = 0o40755;
+                    spec.times[0] = (0, 0);
+                    if index < 52 {
+                        spec.times[1] = (0, 0);
+                    }
+                    if index < missing {
+                        spec.cmn &= !ATTR_CMN_CRTIME;
+                    }
+                    index += 1;
+                    let bytes = synth::encode(&spec);
+                    let (row, _) = attrbuf::parse_first(&bytes).unwrap();
+                    (name, row.meta)
+                })
+                .collect();
+            add(&mut b, NodeId(1 + i as u32), &children);
+        }
+        let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+        let ids = scan.node(root).children().collect();
+        let marks = Selection::capture(&scan, 1, &ids);
+        let mut visited = 0;
+        let review = Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {
+            visited += 1;
+        })
+        .unwrap();
+        assert_eq!(visited, 127 + 56);
+        match review {
+            Preparation::Blocked(blocked) => {
+                let counts: Vec<_> = blocked
+                    .groups
+                    .iter()
+                    .map(|g| {
+                        assert!(g.findings.iter().all(|f| f.error == Error::UnverifiedEpoch));
+                        g.findings.len()
+                    })
+                    .collect();
+                eprintln!(
+                    "missing={missing} blocked={counts:?} remaining={}",
+                    blocked.remaining_roots
+                );
+                let expected = match missing {
+                    56 => vec![28, 14, 14],
+                    1 => vec![1],
+                    _ => panic!("verified directories blocked"),
+                };
+                assert_eq!(counts, expected);
+                assert_eq!(blocked.remaining_roots, 127 - expected.len());
+                assert_eq!(
+                    blocked.remaining,
+                    ids.into_iter().skip(expected.len()).collect()
+                );
+            }
+            Preparation::Ready(req) => {
+                eprintln!(
+                    "missing={missing} blocked=[] reviewable={} entries={}",
+                    req.roots.len(),
+                    req.order.len()
+                );
+                assert_eq!(missing, 0);
+                assert_eq!(req.roots.len(), 127);
+                assert_eq!(req.order.len(), 183);
+                let epoch = req
+                    .order
+                    .iter()
+                    .map(|&id| scan.node(id))
+                    .filter(|n| n.epoch_birth());
+                assert_eq!(epoch.clone().count(), 56);
+                assert_eq!(epoch.filter(|n| n.mtime_ns() == 0).count(), 52);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_attested_epoch_files_and_directories_are_reviewable() {
     let dir = Meta {
         dev: 1,
         ino: 1,
@@ -861,7 +976,7 @@ fn only_attested_regular_epoch_files_are_reviewable() {
             assert!(scan.node(root).object_id().unwrap().weak());
             let marks = Selection::capture(&scan, 1, &[root].into());
             let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}).unwrap();
-            if epoch_birth && kind == Kind::File {
+            if epoch_birth && matches!(kind, Kind::File | Kind::Dir) {
                 assert!(matches!(result, Preparation::Ready(_)));
                 continue;
             }

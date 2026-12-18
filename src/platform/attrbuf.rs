@@ -228,7 +228,7 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
         // An entry that cannot be named cannot be represented or re-examined.
         return Err(Malformed("entry without a name"));
     }
-    let name = {
+    let (name, name_start, name_len) = {
         let at = c.pos;
         let off = c.i32()?;
         let nlen = c.u32()? as usize;
@@ -238,10 +238,11 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
             .get(s..s.checked_add(nlen).ok_or(Malformed("name length"))?)
             .ok_or(Malformed("name past end"))?;
         // The length includes the terminating NUL.
-        match raw.iter().position(|&b| b == 0) {
+        let name = match raw.iter().position(|&b| b == 0) {
             Some(i) => &raw[..i],
             None => raw,
-        }
+        };
+        (name, s, nlen)
     };
     let mut m = Meta::default();
     let mut objtype = 0;
@@ -309,16 +310,31 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
         m.size = t;
     }
     // Only a complete, same-record observation can disambiguate zero.
-    // A missing mode or length cannot become a legitimate zero either.
-    m.epoch_birth = m.kind == Kind::File
-        && m.btime == 0
+    // Directory link counts and lengths do not have file semantics.
+    m.epoch_birth = m.btime == 0
         && errno == 0
         && cmn & EPOCH_COMMON == EPOCH_COMMON
-        && file & EPOCH_FILE == EPOCH_FILE
-        && data_length.is_some()
         && m.dev != 0
         && m.ino != 0
-        && m.nlink != 0;
+        && match m.kind {
+            Kind::File => file & EPOCH_FILE == EPOCH_FILE && data_length.is_some() && m.nlink != 0,
+            Kind::Dir => {
+                // An ambiguous attribute layout or a truncated stored
+                // component cannot corroborate the name used by stat.
+                dir & ATTR_DIR_MOUNTSTATUS != 0
+                    && !m.mount_point
+                    && cmn & !REQ_COMMON == 0
+                    && dir & !REQ_DIR == 0
+                    && returned[1] == 0
+                    && file == 0
+                    && returned[4] == 0
+                    && name_start >= c.pos
+                    && name_len == name.len() + 1
+                    && !matches!(name, b"" | b"." | b"..")
+                    && !name.contains(&b'/')
+            }
+            _ => false,
+        };
     Ok(BulkEntry {
         name,
         meta: m,
@@ -644,6 +660,59 @@ mod tests {
         // A malformed timespec must never normalize to a genuine epoch.
         file.times[0] = (1, -1_000_000_000);
         assert!(parse(&encode(&file), 1, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn epoch_directory_needs_identity_times_and_explicit_mount_status() {
+        let mut dir = Spec::dir(b"directory", 7);
+        dir.dir = ATTR_DIR_MOUNTSTATUS;
+        dir.times[0] = (0, 0);
+        let verified = |s: &Spec| with_one(s, |e| e.meta.epoch_birth);
+        assert!(verified(&dir));
+        dir.times[1] = (0, 0);
+        assert!(verified(&dir));
+        for bit in [
+            ATTR_CMN_CRTIME,
+            ATTR_CMN_MODTIME,
+            ATTR_CMN_CHGTIME,
+            ATTR_CMN_ACCESSMASK,
+            ATTR_CMN_DEVID,
+            ATTR_CMN_FILEID,
+            ATTR_CMN_OBJTYPE,
+        ] {
+            let mut missing = dir.clone();
+            missing.cmn &= !bit;
+            assert!(!verified(&missing));
+        }
+        let edits: &[fn(&mut Spec)] = &[
+            |s| s.errno = 5,
+            |s| s.objtype = VLNK,
+            |s| s.objtype = VREG,
+            |s| s.times[0].1 = 1,
+            |s| s.ino = 0,
+            |s| s.dev = 0,
+            |s| s.mount = DIR_MNTSTATUS_MNTPOINT,
+            |s| s.dir = 0,
+            |s| s.file = EPOCH_FILE,
+            |s| s.cmn |= 0x10,
+            |s| s.name = b"dir\0other".to_vec(),
+            |s| s.name = b"a/b".to_vec(),
+            |s| s.name.clear(),
+        ];
+        for edit in edits {
+            let mut bad = dir.clone();
+            edit(&mut bad);
+            assert!(!verified(&bad));
+        }
+        let mut missing = encode(&dir);
+        missing[4..8].copy_from_slice(&dir.cmn.to_ne_bytes());
+        assert!(!parse_first(&missing).unwrap().0.meta.epoch_birth);
+        let mut truncated = encode(&dir);
+        // Attribute reference length excluding the terminating NUL.
+        truncated[28..32].copy_from_slice(&(dir.name.len() as u32).to_ne_bytes());
+        assert!(!parse_first(&truncated).unwrap().0.meta.epoch_birth);
+        dir.times[0] = (-1, 1_000_000_000);
+        assert!(parse_first(&encode(&dir)).is_err());
     }
 
     #[test]

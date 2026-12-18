@@ -10,7 +10,7 @@ use crate::execute::{
 };
 use crate::platform::Meta;
 use crate::scanner::CancelToken;
-use crate::storage::{AllocId, Node, ScanResult};
+use crate::storage::{AllocId, Node, NodeId, ScanResult};
 use rustix::fd::{AsRawFd, OwnedFd};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use rustix::io::Errno;
@@ -123,11 +123,88 @@ fn stamp(m: Meta, volume: [i32; 2]) -> Stamp {
     }
 }
 
+fn reviewed_stamp(n: Node<'_>, volume: [i32; 2]) -> Stamp {
+    Stamp {
+        mtime: n.mtime_ns(),
+        ctime: n.ctime_ns(),
+        mode: n.mode(),
+        volume,
+    }
+}
+
+// An epoch observation must never lend its updated timestamps to a
+// different node. Strong parents still share stamps across direct roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DirectoryKey {
+    Strong(AllocId),
+    Epoch(NodeId),
+}
+
+fn directory_key(id: AllocId, observed: Option<NodeId>) -> Result<DirectoryKey, Error> {
+    if id.weak() {
+        observed.map(DirectoryKey::Epoch).ok_or(Error::Incomplete)
+    } else {
+        Ok(DirectoryKey::Strong(id))
+    }
+}
+
+fn checked_directory(
+    path: &Path,
+    expected: AllocId,
+    checkpoint: impl Fn() -> Result<(), Error>,
+) -> Result<(OwnedFd, Stamp), Error> {
+    checkpoint()?;
+    let fd = directory(path)?;
+    checkpoint()?;
+    let before = stat(&fd)?;
+    if object(before) != expected {
+        return Err(Error::Changed);
+    }
+    checkpoint()?;
+    verify_path(&fd, path)?;
+    checkpoint()?;
+    let current = stamp(before, volume(&fd)?);
+    Ok((fd, current))
+}
+
+// Look up the stored spelling without enumerating siblings. Epoch entries
+// also need fresh returned attributes corroborated by no-follow stat.
+fn checked_entry(
+    fd: &OwnedFd,
+    name: &CStr,
+    n: Node<'_>,
+    device: u64,
+    checkpoint: impl Fn() -> Result<(), Error>,
+) -> Result<Meta, Error> {
+    checkpoint()?;
+    let attrs =
+        attributes::named(fd, name, n.epoch_birth().then_some(n.kind())).map_err(|e| match e {
+            LookupError::Io(errno) => Error::Io(errno),
+            LookupError::Changed => Error::Changed,
+            LookupError::Boundary => Error::Boundary,
+            LookupError::Missing if n.epoch_birth() => Error::UnverifiedEpoch,
+            LookupError::Missing => Error::Incomplete,
+        })?;
+    checkpoint()?;
+    let m = entry(fd, name)?;
+    if m.dev != device {
+        return Err(Error::Boundary);
+    }
+    if n.kind() != m.kind
+        || n.object_id() != Some(object(m))
+        || n.mode() != m.mode
+        || (n.epoch_birth() && !attributes::matches_epoch(attrs, m))
+    {
+        return Err(Error::Changed);
+    }
+    Ok(m)
+}
+
 /// One fresh instance per request. No cached descriptor survives a step.
 pub(crate) struct Native {
     home: PathBuf,
     home_id: AllocId,
-    parents: HashMap<AllocId, Stamp>,
+    parents: HashMap<DirectoryKey, Stamp>,
     decrements: HashMap<AllocId, u32>,
     #[cfg(test)]
     pub(crate) visits: Visits,
@@ -176,6 +253,30 @@ impl Native {
         })
     }
 
+    fn open_parent(
+        &self,
+        scan: &ScanResult,
+        path: &Path,
+        expected: AllocId,
+        key: DirectoryKey,
+        cancel: &CancelToken,
+    ) -> Result<(OwnedFd, Stamp), Error> {
+        let (fd, current) = checked_directory(path, expected, || check(cancel))?;
+        let previous = self.parents.get(&key).copied();
+        if let DirectoryKey::Epoch(id) = key {
+            // A cached stamp can explain our own earlier child removals.
+            // It cannot establish that creation time is still reported.
+            let n = scan.node(id);
+            if current != previous.unwrap_or_else(|| reviewed_stamp(n, current.volume)) {
+                return Err(Error::Changed);
+            }
+            verify_epoch_ancestor(scan, n, path, &fd, current, || check(cancel))?;
+        } else if previous.is_some_and(|old| old != current) {
+            return Err(Error::Changed);
+        }
+        Ok((fd, current))
+    }
+
     fn bind(
         &mut self,
         scan: &ScanResult,
@@ -198,49 +299,14 @@ impl Native {
         let name = CString::new(raw).map_err(|_| Error::Changed)?;
         *source = CheckSource::Enclosing(n.parent());
         let expected = parent_id(scan, n)?;
-        check(cancel)?;
-        let fd = directory(parent)?;
-        check(cancel)?;
-        let before = stat(&fd)?;
-        if object(before) != expected {
-            return Err(Error::Changed);
+        let parent_key = directory_key(expected, n.parent())?;
+        let (fd, current) = self.open_parent(scan, parent, expected, parent_key, cancel)?;
+        let vol = current.volume;
+        if !self.parents.contains_key(&parent_key) {
+            self.verify_chain(scan, n, parent, source, cancel)?;
         }
-        check(cancel)?;
-        verify_path(&fd, parent)?;
-        check(cancel)?;
-        let vol = volume(&fd)?;
-        let current = stamp(before, vol);
-        if self
-            .parents
-            .get(&expected)
-            .is_some_and(|old| *old != current)
-        {
-            return Err(Error::Changed);
-        }
-        if !self.parents.contains_key(&expected) {
-            verify_chain(scan, n, parent, source, cancel)?;
-        }
-        check(cancel)?;
         *source = CheckSource::Entry;
-        // Look up the stored spelling without enumerating siblings. For an
-        // epoch file this same lookup must independently attest the times.
-        let attrs = attributes::named(&fd, &name, n.epoch_birth()).map_err(|e| match e {
-            LookupError::Io(errno) => Error::Io(errno),
-            LookupError::Changed => Error::Changed,
-            LookupError::Missing if n.epoch_birth() => Error::UnverifiedEpoch,
-            LookupError::Missing => Error::Incomplete,
-        })?;
-        check(cancel)?;
-        let m = entry(&fd, &name)?;
-        if m.dev != before.dev {
-            return Err(Error::Boundary);
-        }
-        if n.kind() != m.kind || n.object_id() != Some(object(m)) || n.mode() != m.mode {
-            return Err(Error::Changed);
-        }
-        if n.epoch_birth() && !attributes::matches_epoch(attrs, m) {
-            return Err(Error::UnverifiedEpoch);
-        }
+        let m = checked_entry(&fd, &name, n, expected.dev, || check(cancel))?;
         if n.is_dir() {
             check(cancel)?;
             let child = fs::openat(
@@ -265,16 +331,11 @@ impl Native {
             }
             let expected_dir = if removing {
                 self.parents
-                    .get(&object(m))
+                    .get(&directory_key(object(m), Some(n.id()))?)
                     .copied()
                     .ok_or(Error::Incomplete)?
             } else {
-                Stamp {
-                    mtime: n.mtime_ns(),
-                    ctime: n.ctime_ns(),
-                    mode: n.mode(),
-                    volume: vol,
-                }
+                reviewed_stamp(n, vol)
             };
             if stamp(m, vol) != expected_dir {
                 return Err(Error::Changed);
@@ -325,9 +386,10 @@ impl Native {
         }
         // A standalone file can be the first binding of its parent. Only
         // publish verified stamps, including for a newly entered directory.
-        self.parents.entry(expected).or_insert(current);
+        self.parents.entry(parent_key).or_insert(current);
         if n.is_dir() && !removing {
-            self.parents.insert(object(m), stamp(m, vol));
+            self.parents
+                .insert(directory_key(object(m), Some(n.id()))?, stamp(m, vol));
         }
         Ok(Binding {
             fd,
@@ -335,41 +397,86 @@ impl Native {
             parent: parent.to_owned(),
             meta: m,
             expected,
+            parent_key,
             volume: vol,
         })
     }
+
+    // Check the full recorded ancestry on first binding. Reopening a parent
+    // with NOFOLLOW_ANY and checking its descriptor path limits per-child work.
+    fn verify_chain(
+        &self,
+        scan: &ScanResult,
+        n: Node<'_>,
+        parent: &Path,
+        source: &mut CheckSource,
+        cancel: &CancelToken,
+    ) -> Result<(), Error> {
+        let mut tree = n;
+        let mut paths = parent.ancestors();
+        while let Some(id) = tree.parent() {
+            *source = CheckSource::Enclosing(Some(id));
+            tree = scan.node(id);
+            let path = paths.next().ok_or(Error::Incomplete)?;
+            let expected = tree.object_id().ok_or(Error::Incomplete)?;
+            if expected.weak() {
+                // The immediate epoch parent was checked on the held descriptor.
+                if Some(id) == n.parent() {
+                    continue;
+                }
+                self.open_parent(scan, path, expected, DirectoryKey::Epoch(id), cancel)?;
+            } else {
+                verify_ancestor(Some(path), expected, cancel)?;
+            }
+        }
+        *source = CheckSource::Enclosing(None);
+        let anchors = scan.root_parents(tree.id()).ok_or(Error::Incomplete)?;
+        for &expected in anchors {
+            verify_ancestor(paths.next(), expected, cancel)?;
+        }
+        if paths.next().is_some() {
+            return Err(Error::Incomplete);
+        }
+        Ok(())
+    }
 }
 
-// Check the full recorded ancestry on first binding. Reopening a parent
-// with NOFOLLOW_ANY and checking its descriptor path limits per-child work.
-fn verify_chain(
+// A materialized epoch ancestor has two bindings: the opened directory
+// and the exact stored component in its own reviewed parent. Compare both
+// before using it to reach a selected descendant.
+fn verify_epoch_ancestor(
     scan: &ScanResult,
     n: Node<'_>,
-    parent: &Path,
-    source: &mut CheckSource,
-    cancel: &CancelToken,
+    path: &Path,
+    fd: &OwnedFd,
+    current: Stamp,
+    checkpoint: impl Fn() -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let mut tree = n;
-    let mut paths = parent.ancestors();
-    while let Some(id) = tree.parent() {
-        *source = CheckSource::Enclosing(Some(id));
-        tree = scan.node(id);
-        verify_ancestor(
-            paths.next(),
-            tree.object_id().ok_or(Error::Incomplete)?,
-            cancel,
-        )?;
+    if !n.is_dir() || !n.epoch_birth() {
+        return Err(Error::UnverifiedEpoch);
     }
-    *source = CheckSource::Enclosing(None);
-    let anchors = scan.root_parents(tree.id()).ok_or(Error::Incomplete)?;
-    for &expected in anchors {
-        verify_ancestor(paths.next(), expected, cancel)?;
+    checkpoint()?;
+    if mount_status(fd) != Some(false) {
+        return Err(Error::Boundary);
     }
-    if paths.next().is_some() {
-        return Err(Error::Incomplete);
+    let outer = path.parent().ok_or(Error::Incomplete)?;
+    let raw = path.file_name().ok_or(Error::Incomplete)?.as_bytes();
+    if !component(raw) {
+        return Err(Error::Changed);
+    }
+    let name = CString::new(raw).map_err(|_| Error::Changed)?;
+    let expected = parent_id(scan, n)?;
+    let (parent, outer_stamp) = checked_directory(outer, expected, &checkpoint)?;
+    if outer_stamp.volume != current.volume {
+        return Err(Error::Boundary);
+    }
+    let named = checked_entry(&parent, &name, n, expected.dev, checkpoint)?;
+    if stamp(named, current.volume) != current {
+        return Err(Error::Changed);
     }
     Ok(())
 }
+
 fn verify_ancestor(
     path: Option<&Path>,
     expected: AllocId,
@@ -426,7 +533,34 @@ struct Binding {
     parent: PathBuf,
     meta: Meta,
     expected: AllocId,
+    parent_key: DirectoryKey,
     volume: [i32; 2],
+}
+
+fn observe(b: &Binding, n: Node<'_>) -> Observation {
+    let m = match entry(&b.fd, &b.name) {
+        Err(Error::Io(libc::ENOENT)) => return Observation::Absent,
+        Err(_) => return Observation::Unknown,
+        Ok(m) => m,
+    };
+    if object(m) != object(b.meta) || m.kind != b.meta.kind {
+        return Observation::Changed;
+    }
+    // A failed rmdir can leave an epoch directory in place. Stat alone
+    // cannot establish that the same reviewed directory remains.
+    if n.is_dir() && n.epoch_birth() {
+        if stamp(m, b.volume) != stamp(b.meta, b.volume) {
+            return Observation::Changed;
+        }
+        match attributes::named(&b.fd, &b.name, Some(n.kind())) {
+            Ok(attrs) if attributes::matches_epoch(attrs, m) => {}
+            Ok(_) | Err(LookupError::Changed | LookupError::Boundary) => {
+                return Observation::Changed;
+            }
+            Err(_) => return Observation::Unknown,
+        }
+    }
+    Observation::Remains
 }
 
 impl Backend for Native {
@@ -465,12 +599,7 @@ impl Backend for Native {
         #[allow(clippy::disallowed_methods)] // Sole dispatch, bound to the consumed Step.
         let call =
             rustix::fs::unlinkat(&b.fd, b.name.as_c_str(), flags).map_err(|e| e.raw_os_error());
-        let observed = match entry(&b.fd, &b.name) {
-            Err(Error::Io(libc::ENOENT)) => Observation::Absent,
-            Ok(m) if object(m) == object(b.meta) && m.kind == b.meta.kind => Observation::Remains,
-            Ok(_) => Observation::Changed,
-            _ => Observation::Unknown,
-        };
+        let observed = observe(&b, n);
         let uncertainty = (|| {
             verify_path(&b.fd, &b.parent)?;
             let now = stat(&b.fd)?;
@@ -478,13 +607,21 @@ impl Backend for Native {
                 || volume(&b.fd)? != b.volume
                 || self
                     .parents
-                    .get(&b.expected)
+                    .get(&b.parent_key)
                     .is_none_or(|old| old.mode != now.mode)
             {
                 return Err(Error::Changed);
             }
             if call.is_ok() && observed == Observation::Absent {
-                self.parents.insert(b.expected, stamp(now, b.volume));
+                let updated = stamp(now, b.volume);
+                if let DirectoryKey::Epoch(id) = b.parent_key {
+                    // Once dispatched, finish reconciliation even on cancellation.
+                    // Publish changed timestamps only after fresh corroboration.
+                    verify_epoch_ancestor(scan, scan.node(id), &b.parent, &b.fd, updated, || {
+                        Ok(())
+                    })?;
+                }
+                self.parents.insert(b.parent_key, updated);
                 if !n.is_dir() && n.nlink() > 1 {
                     *self.decrements.entry(object(b.meta)).or_default() += 1;
                 }
@@ -503,11 +640,37 @@ impl Backend for Native {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{fifo, peak_rss};
+pub(crate) use tests::{assert_directory_epoch, fifo, peak_rss};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(crate) fn assert_directory_epoch(path: &Path, mtime: i64) {
+        use crate::platform::{Kind, attrbuf};
+        let parent = directory(path.parent().unwrap()).unwrap();
+        let name = CString::new(path.file_name().unwrap().as_bytes()).unwrap();
+        let mut bytes = [0; 2048];
+        let row = attributes::lookup(&parent, &name, Some(Kind::Dir), &mut bytes).unwrap();
+        let [common, _, dir, _, _] = row.returned;
+        assert_eq!(common & attrbuf::EPOCH_COMMON, attrbuf::EPOCH_COMMON);
+        assert_ne!(dir & attrbuf::ATTR_DIR_MOUNTSTATUS, 0);
+        assert_eq!(row.errno, 0);
+        assert_eq!(row.name, name.as_bytes());
+        assert_eq!(row.meta.kind, Kind::Dir);
+        assert_eq!((row.meta.btime, row.meta.mtime), (0, mtime));
+        assert!(!row.meta.mount_point);
+        assert!(attributes::matches_epoch(
+            row.meta,
+            entry(&parent, &name).unwrap()
+        ));
+        assert!(attributes::matches_epoch(
+            row.meta,
+            stat(&directory(path).unwrap()).unwrap()
+        ));
+        println!("named attributes common={common:#x} dir={dir:#x} birth=0 mtime={mtime} ns");
+        super::super::bulk::assert_epoch_record(parent, name.as_bytes(), row.meta);
+    }
 
     pub(crate) fn fifo(path: &Path) {
         let name = CString::new(path.as_os_str().as_bytes()).unwrap();
