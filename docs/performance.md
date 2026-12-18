@@ -1293,3 +1293,64 @@ Both review paths issue zero provider reads, backend constructions, live
 checks and removals. A two-tree trace places the first removal before
 entry into the second tree. The confined 4,096-file test observes 4,096
 leaf bindings, eight membership checks and eight emptiness checks.
+
+## Background refresh
+
+After **661 confirmed removals**, the explorer accepted another mark while
+the scanner was still blocked on root resolution. The [terminal captures](tui.md#screenshots)
+show the next folder selected at two widths. The 22 seconds in those
+captures come from the test clock.
+
+### Time from the displayed report
+
+Each cell gives the median in milliseconds with the minimum and maximum
+in parentheses. The [14 observations](research/ux6-background-refresh-trials.tsv)
+use integer microseconds. Each of seven pairs ran the gated case first
+and then the same workload with no gate.
+
+| Milestone | Blocked until after marking | Unblocked |
+|---|---:|---:|
+| First Overview frame | 0.088 (0.084–0.137) | 0.101 (0.092–0.106) |
+| First mark accepted | 0.178 (0.162–0.232) | 0.210 (0.178–0.218) |
+| Gate released after showing the mark | 0.255 (0.239–0.305) | — |
+| Fresh scan installed and marks reconciled | 22.602 (21.525–25.995) | 23.187 (21.948–23.941) |
+
+All intervals start when the first report frame has been drawn. The
+test presses `1` and renders Overview, then presses Enter, renders the
+directory and presses Space. The first mark selects 175 MB of files.
+In the gated case, the test also draws the marked row before allowing
+root resolution to finish. In the unblocked case, refresh can already
+be running while the report is drawn. The last interval ends when the
+explorer installs the new scan and reconciles the selection. It excludes
+subsequent classification, volume lookup and selection-local accounting.
+
+On 2026-12-18, the release-mode explorer harness used a 100×18 ratatui
+`TestBackend`, two scanner workers and `MemFs` on an Apple M2 Max running
+macOS 26.7.3 with Rust 1.100.1. The measured `src` tree was
+`b9a02b75a6574e459291c840cbfd92eb5d6bd0dd` (`git rev-parse HEAD:src`).
+Each trial started with 101,689 nodes. Simulated removal of one directory
+and its 660 files left 101,028 nodes, including 25 files of 7 MB each in
+the next folder and 100,000 source files in 1,000
+directories. The test excludes setup, removal, report construction,
+terminal transport, disk latency and human input delay. These observations
+describe a synthetic run on a shared machine. They give no latency guarantee.
+
+```sh
+cargo test --locked --release --lib tui::sweep::tests::refresh::measure_background_refresh -- --ignored --exact --nocapture --test-threads=1
+```
+
+### Ordering and correctness
+
+The [gated regression](../src/tui/sweep/tests/refresh.rs) uses a smaller
+version of the same tree. With root resolution still blocked it opens
+Overview, browses, marks, unmarks, searches, inspects an entry and replays
+the report. Repeated `W` presses leave the new mark in place. The runtime
+submits zero new preparations and the removal call count stays at 661.
+The original scan and the single automatic refresh each open the root once.
+
+After release, the test verifies the latest search, cursor, scroll and mark.
+It compares the installed totals and each path's kind, statistics and
+allocation attribution with an independent single-worker scan. A separate
+test stops a nested batch at each of eight possible points and compares
+visibility and estimated statistics with the subsequent stable scan.
+The gate establishes the order of events. Timeouts only bound test waits.

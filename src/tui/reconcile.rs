@@ -10,7 +10,9 @@
 //!   a reused inode number has a different birth time;
 //! * for a non-directory, the same parent directory `(device, inode)`
 //!   (namespace-entry identity: a different hard link that now sits at
-//!   this path through a replaced parent is not the selected entry).
+//!   this path through a replaced parent is not the selected entry);
+//! * the same skipped status. A skipped row may share its path and
+//!   identity with a separately measured tree.
 //!
 //! Anything else drops the entry with a reason. Identity is never inferred
 //! from a matching `(device, inode)` alone, never followed to another path
@@ -54,6 +56,8 @@ pub enum Reason {
     /// Metadata or birth time is unavailable on either side: sameness
     /// cannot be established.
     Unverifiable,
+    /// A skipped row and a measured entry represent different scopes.
+    CoverageChanged,
 }
 
 impl Reason {
@@ -66,6 +70,7 @@ impl Reason {
             }
             Reason::Replaced => "a different object is at this path now",
             Reason::Unverifiable => "identity could not be established",
+            Reason::CoverageChanged => "scan coverage changed between skipped and measured",
         }
     }
 }
@@ -82,26 +87,25 @@ pub struct Dropped {
 pub struct Fingerprint {
     kind: Kind,
     object: Option<AllocId>,
-    /// Parent directory `(device, inode)`; `None` for a tree root or a
-    /// parent without metadata.
+    /// Parent directory `(device, inode)` from the tree or root resolution.
     parent: Option<(u64, u64)>,
+    skipped: bool,
 }
 
 impl Fingerprint {
     pub fn of(res: &ScanResult, id: NodeId) -> Fingerprint {
         let n = res.node(id);
-        let parent = n
-            .parent()
-            .map(|p| res.node(p))
-            .filter(|p| p.has_meta())
-            .map(|p| {
-                let f = p.file_id();
-                (f.dev, f.ino)
-            });
+        let parent = match n.parent() {
+            Some(p) => res.node(p).object_id(),
+            None => res
+                .root_parents(id)
+                .and_then(|chain| chain.first().copied()),
+        };
         Fingerprint {
             kind: n.kind(),
             object: n.object_id(),
-            parent,
+            parent: parent.map(|p| (p.dev, p.ino)),
+            skipped: n.state().skipped(),
         }
     }
 
@@ -122,11 +126,16 @@ impl Fingerprint {
         if o.btime != n.btime {
             return Err(Reason::Replaced);
         }
-        if self.kind != Kind::Dir
-            && let (Some(a), Some(b)) = (self.parent, new.parent)
-            && a != b
-        {
-            return Err(Reason::Replaced);
+        if self.kind != Kind::Dir {
+            let (Some(a), Some(b)) = (self.parent, new.parent) else {
+                return Err(Reason::Unverifiable);
+            };
+            if a != b {
+                return Err(Reason::Replaced);
+            }
+        }
+        if self.skipped != new.skipped {
+            return Err(Reason::CoverageChanged);
         }
         Ok(())
     }
@@ -520,6 +529,37 @@ mod tests {
             m(Kind::File, 4, 5),
         );
         assert_eq!(reasons(&carry(&old, &["/r/d/f"], &new)), [Reason::Replaced]);
+    }
+
+    #[test]
+    fn file_root_requires_parent_evidence_on_both_sides() {
+        let root = |known: bool| {
+            let mut b = ScanBuilder::new();
+            let id = b
+                .add_tree(b"/r/g", &m(Kind::File, 4, 5), State::Scanned)
+                .unwrap();
+            if known {
+                b.root_parents.insert(
+                    id,
+                    [AllocId {
+                        dev: 1,
+                        ino: 1,
+                        btime: 5,
+                    }]
+                    .into(),
+                );
+            }
+            b.finish(vec![], ScanInfo::default())
+        };
+        let known = root(true);
+        let unknown = root(false);
+        let tree = base();
+        for (old, new) in [(&tree, &known), (&known, &tree), (&known, &known)] {
+            assert_eq!(carry(old, &["/r/g"], new).kept.len(), 1);
+        }
+        for (old, new) in [(&known, &unknown), (&unknown, &known), (&unknown, &unknown)] {
+            assert_eq!(reasons(&carry(old, &["/r/g"], new)), [Reason::Unverifiable]);
+        }
     }
 
     #[test]

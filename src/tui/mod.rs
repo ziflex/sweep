@@ -28,6 +28,7 @@ pub mod review;
 pub mod state;
 mod sweep;
 pub(crate) use sweep::Affirmed;
+pub use sweep::Projection;
 pub mod terminal;
 pub mod text;
 pub mod views;

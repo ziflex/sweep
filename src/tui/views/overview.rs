@@ -20,7 +20,12 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
     let w = body.width as usize;
     let res = &d.result;
     let title = if d.default_targets() {
-        format!(" Default targets ({} present)", d.rows.len())
+        let count = if app.provisional() {
+            "shown"
+        } else {
+            "present"
+        };
+        format!(" Default targets ({} {count})", d.rows.len())
     } else {
         format!(" Requested locations ({})", d.rows.len())
     };
@@ -35,55 +40,88 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         context,
     );
 
-    let info = res.info();
-    let tot = res.totals();
+    let tot = d.projection.totals(res);
     let lb = !d.complete();
-    let state = if info.interrupted {
-        (
-            "INTERRUPTED: partial result, figures are lower bounds".to_string(),
-            true,
-        )
-    } else if !d.complete() {
-        (
+    let header: Vec<Line<'static>> = if app.provisional() {
+        let measured = app.sizes_visible() && !d.projection.unknown(None);
+        let summary = if measured {
             format!(
-                "INCOMPLETE: {}; ≥ marks lower bounds",
-                incomplete_reasons(d)
-            ),
-            true,
-        )
-    } else {
-        ("complete".to_string(), false)
-    };
-    let mut header: Vec<Line<'static>> = vec![
-        Line::from(vec![
-            Span::raw(format!(
-                " Scanned {} entries in {} · ",
+                " Estimated {} entries · {} files · {} dirs",
                 format_ucount(tot.entries()),
-                crate::report::units::go_duration(crate::report::units::round_ns(
-                    u64::try_from(info.duration.as_nanos()).unwrap_or(u64::MAX),
-                    10_000_000,
-                ))
-            )),
-            Span::styled(state.0, if state.1 { t.warn() } else { t.dim() }),
-        ]),
-        Line::from(Span::raw(text::fit(
-            &format!(
-                " Allocated {} · logical {} · unique {} · {} files · {} dirs (overlaps counted once)",
-                text::size(tot.allocated, lb),
-                text::size(tot.logical, lb),
-                text::size(tot.unique, lb),
                 format_ucount(tot.files),
                 format_ucount(tot.dirs)
-            ),
-            w,
-        ).into_owned())),
-        volumes_line(d, w, t),
-        Line::from(Span::styled(
-            text::fit(&not_present_line(d), w).into_owned(),
-            t.dim(),
-        )),
-    ];
-    header.truncate(HEADER_LINES);
+            )
+        } else {
+            " Entry counts and sizes need a fresh scan".into()
+        };
+        let sizes = if measured {
+            let unique = if d.projection.unique_pending() {
+                "pending".into()
+            } else {
+                text::size(tot.unique, lb)
+            };
+            format!(
+                " Allocated {} · logical {} · unique {unique}",
+                text::size(tot.allocated, lb),
+                text::size(tot.logical, lb)
+            )
+        } else {
+            String::new()
+        };
+        vec![
+            Line::raw(summary),
+            Line::raw(sizes),
+            Line::styled(" Based on the previous scan and report", t.dim()),
+            Line::styled(not_present_line(d), t.dim()),
+        ]
+    } else {
+        let info = res.info();
+        let state = if info.interrupted {
+            (
+                "INTERRUPTED: partial result, figures are lower bounds".to_string(),
+                true,
+            )
+        } else if !d.complete() {
+            (
+                format!(
+                    "INCOMPLETE: {}; ≥ marks lower bounds",
+                    incomplete_reasons(d)
+                ),
+                true,
+            )
+        } else {
+            ("complete".to_string(), false)
+        };
+        vec![
+            Line::from(vec![
+                Span::raw(format!(
+                    " Scanned {} entries in {} · ",
+                    format_ucount(tot.entries()),
+                    crate::report::units::go_duration(crate::report::units::round_ns(
+                        u64::try_from(info.duration.as_nanos()).unwrap_or(u64::MAX),
+                        10_000_000,
+                    ))
+                )),
+                Span::styled(state.0, if state.1 { t.warn() } else { t.dim() }),
+            ]),
+            Line::from(Span::raw(text::fit(
+                &format!(
+                    " Allocated {} · logical {} · unique {} · {} files · {} dirs (overlaps counted once)",
+                    text::size(tot.allocated, lb),
+                    text::size(tot.logical, lb),
+                    text::size(tot.unique, lb),
+                    format_ucount(tot.files),
+                    format_ucount(tot.dirs)
+                ),
+                w,
+            ).into_owned())),
+            volumes_line(d, w, t),
+            Line::from(Span::styled(
+                text::fit(&not_present_line(d), w).into_owned(),
+                t.dim(),
+            )),
+        ]
+    };
     let hdr = Rect::new(body.x, body.y, body.width, HEADER_LINES as u16);
     f.render_widget(Paragraph::new(header), hdr);
 
@@ -109,7 +147,14 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
     );
     if d.rows.is_empty() {
         f.render_widget(
-            Paragraph::new(Span::styled(" (no location was found to scan)", t.dim())),
+            Paragraph::new(Span::styled(
+                if app.provisional() {
+                    " (no locations to show until refreshed)"
+                } else {
+                    " (no location was found to scan)"
+                },
+                t.dim(),
+            )),
             list,
         );
         return;

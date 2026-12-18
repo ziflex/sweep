@@ -13,6 +13,6 @@
 
 
 
- In Explorer, press Space to select
+ Enter opens Overview · Space to mark
  Measurements refreshed                                                                        1 / 5
- ↑↓ scroll · 1 Overview · Enter/Esc back · q quit
+ ↑↓ scroll · 1 Overview · Esc back · q quit

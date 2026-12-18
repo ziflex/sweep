@@ -1,0 +1,10 @@
+ Explorer             Refresh incomplete
+ /r
+         Size Name
+*           ? keep
+
+
+
+
+ Press r to retry the same scope
+ Space mark  V report  r retry  q quit

@@ -5,6 +5,6 @@
  Operation order
  removed  /r/build/.hidden
  removed  /r/build/output
- In Explorer, press Space to select
+ Enter opens Overview · Space to mark
  Measurements refreshed            1 / 5
  ↑↓ scroll  1 Overview  Esc back  q quit

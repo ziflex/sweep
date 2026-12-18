@@ -1,0 +1,10 @@
+ Explorer   Refreshing · 22s · Estimated
+ /r
+         Size Name
+*    175.0 MB next/
+       4.1 MB src/
+
+
+
+ 1 selected · 175.0 MB allocated
+ Enter Space mark V report x stop q quit

@@ -28,6 +28,9 @@ fn classification_fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
     let Some(d) = app.data.as_ref() else {
         return Vec::new();
     };
+    if app.provisional() {
+        return vec![("Label", "pending a fresh scan".into())];
+    }
     let an = match &d.analysis {
         AnalysisState::Ready(a) => a,
         AnalysisState::Pending(_) => return vec![("Label", "classifying…".into())],
@@ -105,11 +108,12 @@ fn classification_fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
 
 /// `(label, value)` pairs for `id`.
 pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
-    let Some(res) = app.result() else {
+    let Some(d) = &app.data else {
         return Vec::new();
     };
+    let res = &d.result;
     let n = res.node(id);
-    let st = n.stats();
+    let st = d.projection.stats(&n);
     let lb = !st.complete();
     let mut path = Vec::new();
     n.path_bytes(&mut path);
@@ -121,7 +125,17 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
         v.push(("Name bytes", name.escape_ascii().to_string()));
     }
     v.push(("Type", kind_label(n.kind()).to_string()));
-    v.push(("State", state_label(n.state()).to_string()));
+    v.push((
+        if app.provisional() {
+            "Previous scan"
+        } else {
+            "State"
+        },
+        state_label(n.state()).to_string(),
+    ));
+    if let Some(status) = d.projection.status(id) {
+        v.push(("Last Sweep", format!("{status} · current presence unknown")));
+    }
     v.extend(classification_fields(app, id));
     if n.state().skipped() {
         // Policy-skipped entries contribute nothing: no size is shown as
@@ -130,10 +144,19 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
             "Size",
             "not measured (skipped by policy; not counted in any total)".into(),
         ));
+    } else if !app.sizes_visible() || d.projection.unknown(Some(id)) {
+        v.push(("Size", "unavailable until refreshed".into()));
     } else if n.is_dir() || n.child_count() > 0 {
         v.push(("Allocated", text::size(st.allocated, lb)));
         v.push(("Logical", text::size(st.logical, lb)));
-        v.push(("Unique (scan)", text::size(st.unique, lb)));
+        v.push((
+            "Unique (scan)",
+            if d.projection.unique_pending() {
+                "pending".into()
+            } else {
+                text::size(st.unique, lb)
+            },
+        ));
         v.push(("Contains", {
             let parts: Vec<String> = [
                 (st.files, "file", "files"),
@@ -178,7 +201,9 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
         v.push(("Logical", format_bytes(n.logical())));
         v.push((
             "Unique (scan)",
-            if n.counted() {
+            if d.projection.unique_pending() {
+                "pending".into()
+            } else if n.counted() {
                 format!(
                     "{} (this path owns the allocation)",
                     format_bytes(n.allocated())
@@ -194,7 +219,7 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
         let fid = n.file_id();
         v.push(("Device", fid.dev.to_string()));
         v.push(("Inode", fid.ino.to_string()));
-        if !n.is_dir() {
+        if !n.is_dir() && !app.provisional() {
             v.push(("Hard links", n.nlink().to_string()));
         }
         v.push(("Mode", format!("{:o}", n.mode())));

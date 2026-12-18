@@ -90,14 +90,19 @@ fn buttons(t: Theme, delete: bool) -> Line<'static> {
     ])
 }
 
-/// Status, guidance and keys follow the refresh. Only a finished refresh
-/// offers navigation (`1`, Enter and Esc).
+/// Navigation depends on the rendered report, independently of refresh.
+/// Keep the back action readable even at 40 columns.
 fn report_status(a: &App, t: Theme, room: usize) -> (Line<'static>, &'static str, Vec<Hint>) {
-    let mut keys = vec![scroll()];
+    let mut keys = vec![scroll(), hint("1 Overview").essential()];
+    let back = if a.sweep.replay {
+        "Enter/Esc back"
+    } else {
+        "Enter Overview · Esc back"
+    };
     let elapsed = a.elapsed().as_secs_f64();
     let (status, short, style, guidance) = match a.report_state() {
         ReportState::Refreshing => {
-            keys.push(hint("x/Ctrl+C stop").compact("x stop"));
+            keys.push(hint("x/Ctrl+C stop").compact("x stop").essential());
             let phase = match a.phase {
                 super::Phase::Discovering => "discovering",
                 super::Phase::Scanning(crate::scanner::Phase::Resolving) => "resolving",
@@ -105,56 +110,75 @@ fn report_status(a: &App, t: Theme, room: usize) -> (Line<'static>, &'static str
             };
             (
                 format!("Refreshing · {phase} · {elapsed:.0}s"),
-                format!("Refresh · {phase}"),
+                format!("Refreshing · {elapsed:.0}s"),
                 t.dim(),
-                "Overview available after refresh",
+                // The compact shortcut row only has room for x.
+                if a.size.0 >= 42 {
+                    back
+                } else if a.sweep.replay {
+                    "Enter/Esc back · Ctrl+C stop"
+                } else {
+                    "Enter Overview · Esc back · Ctrl+C stop"
+                },
             )
         }
         ReportState::Stopping => (
             format!("Stopping refresh · {elapsed:.0}s"),
             "Stopping refresh".into(),
             t.warn(),
-            "Browsing unavailable",
+            back,
         ),
         ReportState::Ready => {
-            keys.extend([
-                hint("1 Overview").essential(),
-                hint("Enter/Esc back").compact("Esc back"),
-            ]);
+            keys.push(
+                hint(if a.sweep.replay {
+                    "Enter/Esc back"
+                } else {
+                    "Esc back"
+                })
+                .compact("Esc back"),
+            );
             if a.data.as_ref().is_some_and(|d| d.complete()) {
                 (
                     "Measurements refreshed".into(),
                     "Measurements refreshed".into(),
                     t.plain(),
-                    "In Explorer, press Space to select",
+                    if a.sweep.replay {
+                        "Enter/Esc back · New marks are kept"
+                    } else {
+                        "Enter opens Overview · Space to mark"
+                    },
                 )
             } else {
                 (
                     "Refreshed · incomplete measurements".into(),
                     "Incomplete · lower bounds".into(),
                     t.warn(),
-                    "≥ marks lower bounds",
+                    if a.sweep.replay {
+                        "Enter/Esc back · ≥ marks lower bounds"
+                    } else {
+                        "Enter Overview · ≥ marks lower bounds"
+                    },
                 )
             }
         }
         ReportState::Retry => {
-            keys.push(hint("r retry refresh").compact("r retry"));
+            keys.push(hint("r retry refresh").compact("r retry").essential());
             let reason = match &a.phase {
-                super::Phase::Failed(reason) => reason.clone(),
-                _ => "Refresh failed".into(),
+                super::Phase::Failed(reason) => reason.as_str(),
+                _ => "Refresh failed",
             };
-            let short = if reason.starts_with("Refresh cancelled") {
-                "Refresh cancelled"
-            } else {
-                "Refresh failed"
-            };
-            (reason, short.into(), t.error(), "Browsing unavailable")
+            (
+                format!("Refresh incomplete · {reason}"),
+                "Refresh incomplete".into(),
+                t.error(),
+                back,
+            )
         }
         ReportState::ScannerStopped => (
-            "Scanner stopped · Restart Sweep".into(),
-            "Restart Sweep".into(),
+            "Refresh incomplete · Scanner stopped · Restart Sweep".into(),
+            "Refresh incomplete · Restart Sweep".into(),
             t.error(),
-            "Browsing unavailable",
+            back,
         ),
     };
     // While stopping, the next Ctrl+C quits instead of stopping again.

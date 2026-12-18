@@ -57,18 +57,22 @@ pub const KEYS: &[(&str, &str)] = &[
         "s when blocked",
         "review remaining · skip blocked folders and all marks inside",
     ),
-    ("V", "last Sweep report (outside Review)"),
+    ("V", "last Sweep report · Enter/Esc back · 1 Overview"),
     (
         "In report",
-        "after refresh, 1 Overview · Enter/Esc back · q quit",
+        "1 or Enter opens Overview immediately · Esc back · q quit",
     ),
     (
         "x / r",
-        "in report, stop refresh / retry after cancellation or failure",
+        "stop refresh (also Ctrl+C) / retry the same scan after a stop or failure",
     ),
     (
         "x / Ctrl+C",
         "cancel active Sweep · Ctrl+C while cancelling quits",
+    ),
+    (
+        "During refresh",
+        "browse and mark with estimated sizes · press W again after refresh",
     ),
     ("U", "clear the selection (asks first)"),
     (

@@ -12,6 +12,8 @@ use std::time::UNIX_EPOCH;
 #[path = "../../../tests/support/theme_frames.rs"]
 mod themes;
 
+mod refresh;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 fn config() -> Config {
@@ -164,6 +166,17 @@ fn first_call_uncertainty_is_not_no_effect() {
             stopped: Some((Some(id), engine::Error::Uncertain.into())),
             interrupted_step: None,
         });
+        let projection = Projection::build(&r, &record);
+        assert!(projection.unknown(Some(id)) && projection.unknown(Some(dir)));
+        assert!(projection.unknown(None));
+        assert!(!projection.hidden(id));
+        assert!(projection.status(id).unwrap().contains("uncertain"));
+        let other = ScanBuilder::new().finish(vec![], ScanInfo::default());
+        assert!(!projection.belongs_to(&other));
+        let foreign = Projection::build(&other, &record);
+        assert!(foreign.unknown(None) && !foreign.hidden(id));
+        let lost = Projection::build(&r, &Record::lost());
+        assert!(lost.unknown(Some(id)) && !lost.hidden(id));
         assert_eq!(record.outcome, Outcome::Uncertain);
         assert!(record.counts.contains("1 uncertain · 0 unattempted"));
         assert_eq!(record.counts.contains("1 failed calls"), failed);
@@ -265,7 +278,11 @@ fn case(behavior: Behavior, block: bool) -> Case {
 }
 
 fn fixture_case(fs: Arc<MemFs>, behavior: Behavior, block: bool) -> Case {
-    let mut t = Harness::new(Engine::new(fs.clone(), 2), config(), env(), 100, 18);
+    configured_case(fs, behavior, block, config())
+}
+
+fn configured_case(fs: Arc<MemFs>, behavior: Behavior, block: bool, cfg: Config) -> Case {
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, env(), 100, 18);
     assert!(t.settle());
     let calls = Arc::new(AtomicUsize::new(0));
     let (tx, entered) = bounded(1);
@@ -304,8 +321,7 @@ fn accept(t: &mut Harness) {
     t.key(KeyCode::Enter);
 }
 fn finished(t: &mut Harness) {
-    assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Report
-        && !a.sweep.refreshing));
+    assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Report && !a.refreshing()));
     assert!(t.settle());
 }
 
@@ -650,7 +666,7 @@ fn stop_during_snapshot_review_or_account_check() {
 }
 
 #[test]
-fn report_needs_fresh_navigation_after_refresh() {
+fn report_navigation_requires_a_rendered_frame() {
     let fs = Arc::new(MemFs::new());
     for i in 0..60 {
         fs.file(&format!("/r/build/{i:03}.o"), 10, 10);
@@ -661,7 +677,7 @@ fn report_needs_fresh_navigation_after_refresh() {
     let mut gate = fs.gate("/r");
     prompt(&mut t);
     accept(&mut t);
-    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    assert!(t.pump_until(WAIT, |a| a.refreshing()));
     gate.entered.recv_timeout(WAIT).unwrap();
     assert!(t.pump_until(WAIT, |a| a.phase
         == Phase::Scanning(crate::scanner::Phase::Traversing)));
@@ -672,8 +688,8 @@ fn report_needs_fresh_navigation_after_refresh() {
     let waiting = t.render();
     assert!(waiting.contains("Removal complete"), "{waiting}");
     assert!(waiting.contains("Refreshing · scanning · 17s"));
-    assert!(waiting.contains("Overview available after refresh"));
-    assert!(waiting.contains("x/Ctrl+C stop"));
+    assert!(waiting.contains("Enter Overview · Esc back"));
+    assert!(waiting.contains("1 Overview") && waiting.contains("x stop"));
     assert!(waiting.contains("059.o"));
     capture("waiting-40x10", &waiting);
     let top = t.app().sweep.report_top;
@@ -685,11 +701,21 @@ fn report_needs_fresh_navigation_after_refresh() {
     t.rt.app.clock = t.app().scan_started + Duration::from_secs(17);
     assert_eq!(t.render(), waiting);
     let early = Instant::now();
+    t.resize(40, 10);
     let navigate = [KeyCode::Char('1'), KeyCode::Enter, KeyCode::Esc];
     for code in navigate {
         t.key(code);
         assert_eq!(t.app().sweep.page, Page::Report);
-        assert!(t.app().result().is_none());
+        assert!(t.app().provisional());
+        assert_eq!(t.app().result().unwrap().identity(), &before);
+    }
+    t.rt.app.clock = t.app().scan_started + Duration::from_secs(17);
+    assert_eq!(t.render(), waiting);
+    for code in navigate {
+        assert!(
+            !t.app()
+                .accept_sweep_input(early, &Msg::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        );
     }
     gate.release();
     finished(&mut t);
@@ -768,41 +794,44 @@ fn cancelled_refresh_never_reinstalls_old_measurements() {
     let mut gate = fs.gate_resolve("/r");
     prompt(&mut t);
     accept(&mut t);
-    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    assert!(t.pump_until(WAIT, |a| a.refreshing()));
     gate.entered.recv_timeout(WAIT).unwrap();
     t.resize(40, 10);
     let waiting = t.render();
     assert!(waiting.lines().nth(8).unwrap().contains("Refresh"));
     let keys = waiting.lines().last().unwrap();
-    assert!(keys.contains("x/Ctrl+C stop") && keys.contains("q quit") && !keys.contains("Enter"));
+    assert!(keys.contains("x stop") && keys.contains("q quit") && keys.contains("1 Overview"));
     t.chars("x");
     let stopping = t.render();
     let keys = stopping.lines().last().unwrap();
-    assert!(keys.contains("Ctrl+C quit") && !keys.contains("stop"));
-    assert!(stopping.contains("Stopping refresh") && stopping.contains("Browsing unavailable"));
-    assert!(!stopping.contains("retry refresh") && !stopping.contains("1 Overview"));
-    t.chars("1");
+    assert!(
+        keys.contains("Ctrl+C quit") && !keys.contains("stop"),
+        "{stopping}"
+    );
+    assert!(stopping.contains("Stopping refresh") && stopping.contains("1 Overview"));
     t.key(KeyCode::Enter);
-    t.key(KeyCode::Esc);
-    assert_eq!(t.app().sweep.page, Page::Report);
+    assert_eq!(t.app().view, View::Overview);
+    assert_eq!(t.app().sweep.page, Page::Closed);
+    assert!(!t.app().sizes_visible());
     gate.release();
-    assert!(t.pump_until(WAIT, |a| !a.sweep.refreshing));
+    assert!(t.pump_until(WAIT, |a| !a.refreshing()));
     let screen = t.render();
     assert!(
-        screen.contains("Refresh cancelled") && screen.contains("3 confirmed removed"),
+        screen.contains("Refresh incomplete") && screen.contains("Refresh cancelled"),
         "{screen}"
     );
-    assert!(screen.contains("r retry refresh · q quit"));
-    t.chars("1");
-    t.key(KeyCode::Enter);
-    t.key(KeyCode::Esc);
-    assert_eq!(t.app().sweep.page, Page::Report);
-    assert!(t.app().result().is_none());
-    assert!(screen.lines().nth(8).unwrap().contains("Refresh cancelled"));
     assert!(screen.lines().last().unwrap().contains("r retry"));
+    t.key(KeyCode::Enter);
+    t.chars(" W");
+    assert_eq!(t.app().selection.set.len(), 1);
+    assert!(t.render().contains("Selection kept. Press r to retry."));
+    t.chars("V");
+    let report = t.render();
+    assert!(report.contains("3 confirmed removed") && report.contains("Refresh incomplete"));
     t.chars("r");
     finished(&mut t);
     assert_eq!(t.app().result().unwrap().totals().logical, 1);
+    assert_eq!(t.app().selection.totals.logical, 1);
 }
 
 #[test]
@@ -812,22 +841,28 @@ fn report_scanner_loss_and_quit() {
         let mut gate = fs.gate_resolve("/r");
         prompt(&mut t);
         accept(&mut t);
-        assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+        assert!(t.pump_until(WAIT, |a| a.refreshing()));
         gate.entered.recv_timeout(WAIT).unwrap();
         t.resize(40, 10);
         t.render();
         t.send(Msg::Lost(crate::tui::Component::Driver));
         let frame = t.render();
-        assert!(frame.contains("Removal complete") && frame.contains("Scanner stopped"));
-        assert!(frame.contains("Browsing unavailable") && frame.contains("Restart Sweep"));
-        assert!(!frame.contains("Retry refresh"));
+        assert!(
+            frame.contains("Removal complete") && frame.contains("Refresh incomplete"),
+            "{frame}"
+        );
+        assert!(frame.contains("Restart Sweep") && !frame.contains("r retry"));
         let generation = t.app().generation;
         t.chars("r1");
-        t.key(KeyCode::Esc);
+        assert_eq!(t.app().view, View::Overview);
         t.key(KeyCode::Enter);
+        t.chars(" WrRW");
+        assert!(t.render().contains("Selection kept. Restart Sweep."));
         assert_eq!(t.app().generation, generation);
-        assert!(t.app().result().is_none());
-        assert_eq!(t.app().sweep.page, Page::Report);
+        assert!(t.app().provisional());
+        assert_eq!(t.app().sweep.page, Page::Closed);
+        t.chars("V");
+        assert!(t.render().contains("Restart Sweep"));
         if undersized {
             t.resize(39, 9);
             assert!(t.render().contains("q quits"));
@@ -845,7 +880,7 @@ fn report_missing_folder_on_incomplete_refresh() {
         let mut gate = fs.gate_resolve("/r");
         prompt(&mut t);
         accept(&mut t);
-        assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+        assert!(t.pump_until(WAIT, |a| a.refreshing()));
         gate.entered.recv_timeout(WAIT).unwrap();
         fs.remove("/r");
         gate.release();
@@ -870,7 +905,7 @@ fn second_ctrl_c_during_refresh_quits() {
     let mut gate = fs.gate_resolve("/r");
     prompt(&mut t);
     accept(&mut t);
-    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    assert!(t.pump_until(WAIT, |a| a.refreshing()));
     gate.entered.recv_timeout(WAIT).unwrap();
     t.key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(t.app().phase, Phase::Cancelling);
@@ -1236,7 +1271,7 @@ fn validation_failure_partial_uncertain_and_worker_panic() {
         assert!(screen.contains(label), "{screen}");
         assert!(screen.contains(&format!("{untouched} unattempted")));
         assert!(t.app().selection.set.is_empty());
-        assert!(screen.contains("1 Overview · Enter/Esc back · q quit"));
+        assert!(screen.contains("1 Overview · Esc back · q quit"));
         t.chars("1");
         assert_eq!(t.app().view, View::Overview);
         assert_eq!(t.app().sweep.page, Page::Closed);
@@ -1256,9 +1291,9 @@ fn refresh_failure_retry_and_surviving_ancestor() {
     assert_eq!(t.app().sweep.preview.as_ref().unwrap().total, 3);
     assert_eq!(t.app().sweep.preview.as_ref().unwrap().roots.len(), 1);
     accept(&mut t);
-    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    assert!(t.pump_until(WAIT, |a| a.refreshing()));
     gate.entered.recv_timeout(WAIT).unwrap();
-    assert!(t.app().data.is_none());
+    assert!(t.app().provisional());
     let g = t.app().generation;
     t.send(Msg::Driver(super::super::driver::DriverEvent::Failed {
         generation: g,
@@ -1267,27 +1302,44 @@ fn refresh_failure_retry_and_surviving_ancestor() {
     }));
     let failure = t.render();
     assert!(failure.contains("Refresh failed · injected failure"));
-    assert!(
-        failure.contains("Browsing unavailable") && failure.contains("r retry refresh · q quit")
-    );
+    assert!(failure.contains("Refresh incomplete") && failure.contains("r retry refresh · q quit"));
     t.resize(40, 10);
     let failure = t.render();
-    assert!(failure.lines().nth(8).unwrap().contains("Refresh failed"));
+    assert!(
+        failure
+            .lines()
+            .nth(8)
+            .unwrap()
+            .contains("Refresh incomplete")
+    );
     let keys = failure.lines().last().unwrap();
-    assert!(keys.contains("r retry") && !keys.contains("Enter"));
-    t.chars("1");
-    t.key(KeyCode::Enter);
+    assert!(
+        keys.contains("r retry") && keys.contains("1 Overview"),
+        "{failure}"
+    );
     t.key(KeyCode::Esc);
-    assert_eq!(t.app().sweep.page, Page::Report);
+    assert_eq!(t.app().sweep.page, Page::Closed);
+    assert_eq!(t.app().view, View::Explorer);
+    assert!(
+        t.app()
+            .result()
+            .unwrap()
+            .node(t.app().explorer.dir.unwrap())
+            .path()
+            .ends_with("r")
+    );
     t.resize(100, 18);
-    assert!(t.app().data.is_none());
-    t.chars("W");
+    t.chars(" W");
+    let frame = t.render();
+    assert!(frame.contains("Selection kept") && frame.contains("r retry"));
+    assert!(!frame.contains("1 B") && !frame.contains("W Sweep"));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     gate.release();
     t.chars("r");
-    finished(&mut t);
-    t.render();
-    t.key(KeyCode::Enter);
+    assert_eq!(t.app().generation, g + 1);
+    assert!(t.settle());
+    assert!(!t.app().provisional());
+    assert_eq!(t.app().selection.totals.logical, 1);
     assert_eq!(t.app().view, View::Explorer);
     assert_eq!(
         t.app()
@@ -1315,7 +1367,7 @@ fn lost_scanner_keeps_restart_guidance_on_the_report() {
     let mut gate = fs.gate_resolve("/r");
     prompt(&mut t);
     accept(&mut t);
-    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    assert!(t.pump_until(WAIT, |a| a.refreshing()));
     gate.entered.recv_timeout(WAIT).unwrap();
     t.send(Msg::Lost(crate::tui::Component::Driver));
     gate.release();
@@ -1468,7 +1520,12 @@ fn narrow_report_exposes_every_continuation() {
     assert_eq!(t.render(), last);
     t.key(KeyCode::Enter);
     t.chars("V");
-    assert_eq!(t.render(), first);
+    let replay = t.render();
+    assert_eq!(
+        replay.lines().take(7).collect::<Vec<_>>(),
+        first.lines().take(7).collect::<Vec<_>>()
+    );
+    assert!(replay.contains("Enter/Esc back"));
 }
 
 #[test]
@@ -1510,7 +1567,7 @@ fn report_resize_preserves_the_last_page_until_navigation() {
     // The first call failed, so the same tree can produce a fresh report.
     t.key(KeyCode::End);
     assert_eq!(t.render(), last);
-    t.key(KeyCode::Enter);
+    t.key(KeyCode::Esc);
     t.chars("g ");
     prompt(&mut t);
     accept(&mut t);

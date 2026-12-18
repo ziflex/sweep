@@ -5,6 +5,6 @@
  removed  /r/build/058.o
  removed  /r/build/059.o
  removed  /r/build
- In Explorer, press Space to select
+ Enter opens Overview · Space to mark
  Measurements refreshed          59 / 63
  ↑↓ scroll  1 Overview  Esc back  q quit

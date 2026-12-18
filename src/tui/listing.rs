@@ -3,7 +3,8 @@
 //! sort, filter or name query and then only read by rendering, so frames
 //! never sort. Holds node ids (4 bytes per row), never copies of entries.
 
-use super::state::{Filter, Measure, Sort, SortKey, contains_folded, fold, kind_rank};
+use super::Projection;
+use super::state::{Filter, Measure, Sort, SortKey, contains_folded, fold};
 use crate::classify::{Classification, Tag};
 use crate::storage::{NodeId, ScanResult};
 
@@ -35,9 +36,18 @@ pub struct Listing {
 
 impl Listing {
     pub fn build(res: &ScanResult, key: ListingKey, cls: Option<&Classification>) -> Listing {
+        Self::projected(res, key, cls, &Projection::default())
+    }
+
+    pub(super) fn projected(
+        res: &ScanResult,
+        key: ListingKey,
+        cls: Option<&Classification>,
+        projection: &Projection,
+    ) -> Listing {
         let dir = res.node(key.dir);
         let m = key.measure;
-        let total = m.of(&dir.stats());
+        let total = m.of(&projection.stats(&dir));
         let q = fold(&key.query);
         let mut hidden = 0;
         let mut hidden_value = 0;
@@ -55,8 +65,11 @@ impl Listing {
                 cls.child_tags(res, key.dir, |_, t| tags.push(t)).is_ok()
             });
         for (i, c) in dir.children().enumerate() {
+            if projection.hidden(c) {
+                continue;
+            }
             let n = res.node(c);
-            let st = n.stats();
+            let st = projection.stats(&n);
             if !key.filter.accepts(&n, &st, m)
                 || !contains_folded(n.name_bytes(), &q)
                 || (label_filter && !key.filter.accepts_label(tags[i]))
@@ -65,18 +78,11 @@ impl Listing {
                 hidden_value += m.of(&st);
                 continue;
             }
-            let k = match key.sort.key {
-                SortKey::Size => m.of(&st),
-                SortKey::Name => 0,
-                SortKey::Modified => n.mtime_ns() as u64 ^ (1 << 63), // order-preserving
-                SortKey::Entries => st.entries(),
-                SortKey::Kind => u64::from(kind_rank(n.kind())),
-            };
-            keyed.push((k, c));
+            keyed.push((key.sort.key.value(&n, &st, m), c));
         }
         sort_keyed(&mut keyed, key.sort, |id| {
             if key.sort.key == SortKey::Kind {
-                m.of(&res.node(id).stats())
+                m.of(&projection.stats(&res.node(id)))
             } else {
                 0
             }
