@@ -647,6 +647,15 @@ class Repository(unittest.TestCase):
         self.assertIn("--draft", calls[0])
         self.assertIn("--verify-tag", calls[0])
 
+    def test_tag_recheck_peels_annotated_tags(self):
+        # GitHub's commits API returns the tagged commit for refs/tags/TAG
+        # and HTTP 422 for an annotated or signed tag named as tags/TAG.
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        lookups = [line.strip() for line in workflow.splitlines()
+                   if "gh api" in line and "/commits/" in line]
+        self.assertEqual(lookups, [
+            'remote=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)'])
+
     def test_user_docs_show_the_rehearsed_commands(self):
         steps = archive.STEPS
         readme = (ROOT / "README.md").read_text()

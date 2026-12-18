@@ -53,7 +53,9 @@ jobs:
             echo "::error::A release or draft already exists for $tag"
             exit 1
           fi
-          remote=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$tag" --jq .sha)
+          # The full ref peels annotated and signed tags. The tags/ shorthand
+          # answers 422 for them.
+          remote=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
           if [[ "$remote" != "$commit" ]]; then
             echo "::error::The tag no longer points to the packaged commit"
             exit 1
