@@ -206,8 +206,12 @@ already be gone.
 * Each materialized tree contributes once, independent of duplicate or
   covered requests. A tree root contributes its subtree statistics.
   A non-root also contributes its own entry to its ancestors' counts.
-  A matching skipped representation of a separately scanned root only
-  contributes to the skipped count.
+  A skipped row for a separately scanned root contributes only to the
+  skipped count. Removing the root also removes that count when the row
+  identifies the same directory, even under an alias. For other entries,
+  the parent identity, raw entry name, kind and object must all match.
+  A selection containing a skipped entry with no measurement shows
+  unavailable sizes during refresh.
 * Logical and allocated sizes still count each name. Removing one hard
   link keeps other names visible. If a removal or uncertainty could change
   attribution among observed names, scan-wide unique figures are pending.

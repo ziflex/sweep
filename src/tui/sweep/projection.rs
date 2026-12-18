@@ -4,7 +4,7 @@
 
 use super::{Record, engine};
 use crate::platform::Kind;
-use crate::storage::{Node, NodeId, ScanIdentity, ScanResult, Stats, locate};
+use crate::storage::{AllocId, Node, NodeId, ScanIdentity, ScanResult, Stats, locate};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -130,6 +130,36 @@ impl Record {
     }
 }
 
+// A covering tree may use a different spelling for any ancestor. Match
+// directories by object, but require the actual entry for other kinds:
+// allocation identity alone would also hide surviving hard links.
+#[derive(PartialEq, Eq, Hash)]
+enum Entry<'a> {
+    Directory(AllocId),
+    Named {
+        parent: AllocId,
+        name: &'a [u8],
+        kind: Kind,
+        object: AllocId,
+    },
+}
+
+impl<'a> Entry<'a> {
+    fn observed(scan: &ScanResult, n: Node<'a>) -> Option<Self> {
+        let object = n.object_id()?;
+        Some(if n.is_dir() {
+            Self::Directory(object)
+        } else {
+            Self::Named {
+                parent: engine::parent_id(scan, n).ok()?,
+                name: locate::components(n.name_bytes()).next_back()?,
+                kind: n.kind(),
+                object,
+            }
+        })
+    }
+}
+
 impl Changes {
     fn removed(&self, id: NodeId) -> bool {
         self.operations.get(&id) == Some(&Operation::Removed)
@@ -155,26 +185,7 @@ impl Changes {
                 self.unique_pending = true;
             }
         }
-        // A separately scanned nested root can also have a zero-byte
-        // placeholder in the covering tree. Only suppress a matching
-        // observation at a scanner-established spelling.
-        if scan.trees().len() > 1 && scan.trees().iter().any(|&id| self.removed(id)) {
-            for a in locate::attachments(scan) {
-                if self.removed(a.tree)
-                    && let Some(id) = a.representation
-                {
-                    let n = scan.node(id);
-                    let root = scan.node(a.tree);
-                    if n.state().skipped()
-                        && n.kind() == root.kind()
-                        && n.object_id().is_some()
-                        && n.object_id() == root.object_id()
-                    {
-                        self.operations.insert(id, Operation::Removed);
-                    }
-                }
-            }
-        }
+        self.hide_placeholders(scan);
 
         // The confirmed prefix is postorder. Subtract the stored stats of
         // each maximal removed subtree once, folding siblings before walking
@@ -213,6 +224,35 @@ impl Changes {
                     .or_insert_with(|| scan.node(id).stats());
                 subtract(stats, &delta);
             }
+        }
+    }
+
+    fn hide_placeholders(&mut self, scan: &ScanResult) {
+        if scan.trees().len() < 2 || scan.totals().skipped == 0 {
+            return;
+        }
+        let removed: HashSet<_> = scan
+            .trees()
+            .iter()
+            .copied()
+            .filter(|&id| self.removed(id))
+            .filter_map(|id| Entry::observed(scan, scan.node(id)))
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        // Use the scan's subtree counts to prune the walk. Record each
+        // matching placeholder before the single accounting pass above.
+        for &tree in scan.trees() {
+            scan.walk(tree, |n| {
+                if !n.state().skipped() {
+                    return n.is_dir() && n.stats().skipped != 0;
+                }
+                if Entry::observed(scan, n).is_some_and(|entry| removed.contains(&entry)) {
+                    self.operations.insert(n.id(), Operation::Removed);
+                }
+                false
+            });
         }
     }
 }

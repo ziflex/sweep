@@ -2,7 +2,7 @@
 //! The app holds display data. Only the runtime owns a prepared request.
 use super::{
     App, Runtime, TuiSlot, View,
-    app::{Mode, Phase},
+    app::{Confirm, Mode, Phase},
     locate, text,
 };
 use crate::classify::Analysis;
@@ -624,8 +624,8 @@ impl App {
         }
     }
 
-    pub(super) fn refreshed(&mut self) {
-        // No frame based on the old scan can enable a new review.
+    pub(super) fn invalidate_browsing_frame(&mut self) {
+        // A new scan or a newly actionable row needs its own frame.
         self.sweep.drawn = false;
         self.sweep.visible_since = None;
     }
@@ -647,47 +647,56 @@ impl App {
     // key stamped before the current frame reached the terminal must not act
     // on what that frame shows.
     pub(super) fn accept_sweep_input(&self, at: Instant, msg: &super::Msg) -> bool {
-        if self.sweep.page == Page::Blocked
-            && matches!(msg, super::Msg::Key(k) if k.code == KeyCode::Char('s'))
+        let super::Msg::Key(k) = msg else { return true };
+        let current = self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
+        let usable =
+            self.size.0 >= super::views::MIN_WIDTH && self.size.1 >= super::views::MIN_HEIGHT;
+        // Ctrl+C stops a running refresh in every mode. Always leave the
+        // second interrupt and the way out of an undersized terminal usable.
+        if usable
+            && k.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(k.code, KeyCode::Char('c' | 'C'))
+            && self.report_state() == ReportState::Refreshing
         {
-            return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
+            return current;
         }
         // A buffered stop must not cancel the next scan. Navigation,
         // retry, and actions re-enabled by a fresh result also need a frame.
-        if let super::Msg::Key(k) = msg {
-            let guarded = match self.sweep.page {
-                Page::Report => {
-                    matches!(
-                        k.code,
-                        KeyCode::Char('1' | 'r' | 'x') | KeyCode::Enter | KeyCode::Esc
-                    ) || (k.code == KeyCode::Char('q')
-                        && self.size.0 >= super::views::MIN_WIDTH
-                        && self.size.1 >= super::views::MIN_HEIGHT)
-                }
-                Page::Closed if self.mode == Mode::Normal => {
-                    self.sweep.record.is_some()
-                        && match self.report_state() {
-                            ReportState::Ready => {
-                                matches!(k.code, KeyCode::Char('W' | 'r' | 'R' | '7' | 'p'))
-                            }
-                            ReportState::Retry => k.code == KeyCode::Char('r'),
-                            _ => false,
-                        }
+        let guarded = match self.sweep.page {
+            Page::Blocked => k.code == KeyCode::Char('s'),
+            Page::Report => {
+                matches!(
+                    k.code,
+                    KeyCode::Char('1' | 'r' | 'x') | KeyCode::Enter | KeyCode::Esc
+                ) || (k.code == KeyCode::Char('q') && usable)
+            }
+            Page::Closed if self.sweep.record.is_some() => match self.mode {
+                Mode::Normal | Mode::Details => match k.code {
+                    KeyCode::Char(' ' | '-' | 'U') => true,
+                    KeyCode::Char('x') => self.report_state() == ReportState::Refreshing,
+                    KeyCode::Char('r') => {
+                        matches!(self.report_state(), ReportState::Retry | ReportState::Ready)
+                    }
+                    KeyCode::Char('W' | 'R' | '7' | 'p') | KeyCode::Tab | KeyCode::BackTab => {
+                        self.report_state() == ReportState::Ready
+                    }
+                    _ => false,
+                },
+                Mode::Confirm(Confirm::ClearSelection) => {
+                    matches!(k.code, KeyCode::Char('y' | 'Y') | KeyCode::Enter)
                 }
                 _ => false,
-            };
-            if guarded {
-                return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
-            }
+            },
+            _ => false,
+        };
+        if guarded {
+            return current;
         }
         // A key queued before the prompt or changed focus reached the
         // terminal must not select or activate the destructive button. Keys
         // that can move focus away from it always pass: `sweep_key` turns an
         // early one into a reset to Cancel instead of dropping it.
-        if self.sweep.page == Page::Confirm
-            && let super::Msg::Key(k) = msg
-        {
-            let current = self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
+        if self.sweep.page == Page::Confirm {
             return match k.code {
                 KeyCode::Enter | KeyCode::Right => current,
                 // The focus might have been drawn while this key waited

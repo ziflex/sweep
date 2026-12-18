@@ -6,6 +6,8 @@ use crate::scanner::ScanOptions;
 use crate::testkit::GateHandle;
 use crate::tui::{Component, View, driver::DriverEvent, query, reconcile::Reason};
 
+mod boundaries;
+
 fn node(t: &Harness, path: &str) -> NodeId {
     t.app()
         .result()
@@ -24,7 +26,11 @@ fn mark(t: &mut Harness, path: &str) -> NodeId {
 }
 
 fn blocked(t: &mut Harness, fs: &MemFs) -> GateHandle {
-    let gate = fs.gate_resolve("/r");
+    blocked_at(t, fs, "/r")
+}
+
+fn blocked_at(t: &mut Harness, fs: &MemFs, path: &str) -> GateHandle {
+    let gate = fs.gate_resolve(path);
     prompt(t);
     accept(t);
     assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Report && a.refreshing()));

@@ -420,15 +420,19 @@ There is no override. Read the
    need a fresh scan. `V` reopens the report. Enter or Esc returns to the
    originating view and `1` opens Overview. All three keep new marks.
 8. **Check the refreshed selection.** Sweep keeps your current view,
-   position and filters where possible. Search and Largest Files keep
-   Details open for a verified entry while the new list loads. If the
-   entry was replaced or no longer matches, Details closes. Only marks
+   position and filters where possible. Returning to Overview because the
+   folder disappeared closes its filter editor. Search and Largest Files
+   keep Details open for a verified entry while the new list loads. If the
+   entry was replaced or no longer matches, Details closes. This includes
+   rows hidden when Explorer's label filters resume. Only marks
    verified at the same path survive. In Selection, `D` explains dropped
    marks. Recreated paths can return unmarked. Missing roots and unreadable
    locations keep the ordinary incomplete-scan warnings. Press `W` again
    to review every marked folder, including any new files. Check the
    scope and explicitly confirm again. Pressing `W` while refreshing only
-   gives guidance. It never queues an action.
+   gives guidance. It never queues an action. Wait for the refreshed view
+   before editing the new selection or entering Cargo Review. Sweep ignores
+   keys for these actions queued before that view appeared.
 
 To stop refresh from the report or a list, press `x` or Ctrl+C. This
 cannot undo a removal. Ctrl+C again quits. If the scan stops or fails,
@@ -590,19 +594,21 @@ tick (250 ms, only while a scan runs) ────────┘
   removal, the explorer also checks the folder and highlighted child
   against their previous identities. The *selection* is carried by identity: before the new result is installed,
   each selected entry is fingerprinted in the old result (kind, object
-  identity `(dev, ino, birth time)`, parent directory `(dev, ino)`), its
+  identity `(dev, ino, birth time)`, parent directory `(dev, ino)` and
+  whether the entry was skipped), its
   path is resolved in the new result (`tui::locate`: the trees and every
   requested root matched to an entry, deepest first, then one binary search
   per component), and the fingerprints are compared:
 
   | Path in the new result | Fingerprint | Outcome | Reason shown |
   |---|---|---|---|
-  | found | same kind, same object, same parent (where both known) | **kept** | |
+  | found | same kind, object and skipped status, with matching parent identities for non-directories | **kept** | |
   | found | content changed in place (size, mtime) | **kept** (same object) | |
   | found | different kind (file → symlink, file → dir …) | dropped | a different object is at this path now |
   | found | different `(dev, ino)`, or same inode with another birth time (inode reuse) | dropped | a different object is at this path now |
   | found | a non-directory whose parent directory identity changed | dropped | a different object is at this path now |
-  | found | either side without metadata, or birth time 0 | dropped | identity could not be established |
+  | found | either side without metadata, birth time 0, or missing parent evidence for a non-directory | dropped | identity could not be established |
+  | found | a skipped row resolves to a measured entry or the reverse | dropped | scan coverage changed between skipped and measured |
   | not found, inside a fully read directory (or below a non-directory) | | dropped | path no longer exists |
   | the requested root it lies under no longer exists | | dropped | path no longer exists |
   | not found, below an unreadable / not-scanned / skipped directory | | dropped | not examined by the rescan (root or parent unavailable, or rescan interrupted) |
@@ -642,14 +648,16 @@ tick (250 ms, only while a scan runs) ────────┘
   tell "gone" from "not looked at", the reason is *not examined*. None of
   these outcomes keeps the selection.
 
-  The selection is **never transferred** to another path: a renamed entry
-  or another hard link of a selected file is not selected after the rescan.
-  The status line reports "Selection after rescan (N before): X kept · M
-  dropped: <reason> …" (path gone, outside the new scope, a different object
-  at the path, not examined by the rescan, identity not established) and `D` in the selection view lists every dropped
-  path with its reason until the next rescan. Directory identity
-  `(dev, ino)` is compared; directory birth times are compared when both
-  are known.
+  A mark never follows a rename or another hard link. For an explicit
+  file root, the scan records its parent during root resolution. Both
+  scans must identify the same parent even if the file appears as an
+  ordinary child in one scan and a root in the other.
+
+  An excluded row may have the same path and object as a separately
+  scanned root. If a mark on that row would select the measured tree
+  after refresh, Sweep drops the mark. Select the measured tree explicitly
+  to include it. The status line summarizes the reasons for dropped marks.
+  Press `D` in Selection to see each path and reason until the next rescan.
 
 ## Measures
 

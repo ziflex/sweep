@@ -45,6 +45,10 @@ fn selection_note(carried: usize, r: &reconcile::Reconciled) -> String {
         (r.count(Reason::Replaced), "a different object at the path"),
         (r.count(Reason::NotExamined), "not examined by the rescan"),
         (r.count(Reason::Unverifiable), "identity not established"),
+        (
+            r.count(Reason::CoverageChanged),
+            Reason::CoverageChanged.label(),
+        ),
     ] {
         if n > 0 {
             parts.push(format!("{n} dropped: {what}"));
@@ -952,7 +956,6 @@ impl App {
                         self.refresh_failed("Refresh failed · no new scan");
                     } else {
                         self.load(result, labels, locations);
-                        self.refreshed();
                     }
                 } else if self.data.is_some()
                     && (self.cancelled_rescan || result.info().interrupted)
@@ -1058,10 +1061,28 @@ impl App {
             if let Some(id) = row {
                 self.highlight(id);
             }
-        } else if self.view == View::Explorer {
-            self.view = View::Overview;
+        } else {
+            self.explorer_unavailable();
         }
         self.switch_view(self.view);
+    }
+
+    fn explorer_unavailable(&mut self) {
+        self.query.clear();
+        if self.view == View::Explorer {
+            self.view = View::Overview;
+            // The local controls disappear with their directory. Do not
+            // leave them consuming the Overview's shortcuts invisibly.
+            if matches!(
+                self.mode,
+                Mode::Input {
+                    kind: InputKind::Local,
+                    ..
+                } | Mode::Filter { .. }
+            ) {
+                self.mode = Mode::Normal;
+            }
+        }
     }
 
     /// Installs a new result. Position (directory, highlighted row) is
@@ -1179,14 +1200,15 @@ impl App {
             notes.push("Review cleared · p in Review prepares a new plan".into());
         }
         if !first {
+            self.invalidate_browsing_frame();
             if let Some(dir) = self.explorer.dir {
                 self.root_row_for(dir);
                 self.refresh_listing();
                 if let Some(id) = row {
                     self.highlight(id);
                 }
-            } else if self.view == View::Explorer {
-                self.view = View::Overview;
+            } else {
+                self.explorer_unavailable();
             }
             self.selection_changed();
             if let Some(i) =
@@ -1237,7 +1259,13 @@ impl App {
         if a.generation != gen_now {
             return;
         }
-        let inspected = self.pending_inspection();
+        let highlighted = self.highlighted();
+        let inspected =
+            if self.view == View::Explorer && (self.details || self.mode == Mode::Details) {
+                highlighted
+            } else {
+                self.pending_inspection()
+            };
         self.review_answer(a.id, &a.output);
         match a.output {
             Output::Search(rows) if self.search.list.pending == Some(a.id) => {
@@ -1299,6 +1327,11 @@ impl App {
         // its open details to a different match at the same list index.
         if inspected.is_some() && self.inspected() != inspected {
             self.dismiss_details();
+        }
+        // A result can be drawn before search, ranking or classification
+        // finishes. Its row is no longer the target of the next mark.
+        if self.sweep.page == super::sweep::Page::Closed && highlighted != self.highlighted() {
+            self.invalidate_browsing_frame();
         }
     }
 
@@ -2592,8 +2625,9 @@ impl App {
         };
         let Some(d) = self.data.as_ref() else { return };
         for id in &effective {
-            let st = d.projection.stats(&res.node(*id));
-            t.unknown |= d.projection.unknown(Some(*id));
+            let entry = res.node(*id);
+            let st = d.projection.stats(&entry);
+            t.unknown |= d.projection.unknown(Some(*id)) || entry.state().skipped();
             t.logical += st.logical;
             t.allocated += st.allocated;
             t.lower_bound |= !st.complete();
