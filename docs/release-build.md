@@ -46,7 +46,7 @@ logs that could expose local paths. Use the ordinary build for compiler
 diagnostics. Run `python3 -B scripts/test_release_candidate.py` for the
 portable checker controls.
 
-## Distribution handoff
+## Checking an existing executable
 
 Run the checker on the exact executable after each change to the distribution
 bytes, including extraction and installation. Supply additional original
@@ -75,8 +75,8 @@ This check makes no signing, notarization or minimum OS support claim.
 
 ## Local package rehearsal
 
-Rehearse the whole download path on the same kind of host. The output is a
-private rehearsal, not a release.
+The [tag workflow](#unsigned-github-release) uses this same command.
+Local runs stay private and never contact GitHub to create a release.
 
 ```sh
 python3 -B scripts/release_candidate.py --package DIR
@@ -89,8 +89,12 @@ above. Packaging inputs come from the same committed revision. There is no
 second build path. Then it:
 
 1. Records the evidence below and inspects the Mach-O load commands.
+   Requires `codesign --verify --strict`, `Signature=adhoc` and
+   `TeamIdentifier=not set`. The linker supplies the signature.
+   This route needs no Apple account, Developer ID or notarization.
 2. Checks [third-party notice](#third-party-notices) coverage and renders
-   `THIRD-PARTY-NOTICES.txt`.
+   `THIRD-PARTY-NOTICES.txt`. Requires zero open obligations and only
+   `None.` in the rendered `Open obligations` section.
 3. Stages exactly one `sweep-VERSION-aarch64-apple-darwin/` directory and
    records the size and SHA-256 of each approved input.
 4. Archives it once with `ditto -c -k --norsrc --noextattr --noqtn --noacl
@@ -110,16 +114,23 @@ second build path. Then it:
    unavailable confinement check blocks native qualification. The run
    finishes the independent checks, then fails.
 8. Creates `DIR` with mode 0700 and copies the ZIP, `SHA256SUMS` and
-   `symbols/sweep.dSYM` into it. Verifies them again and writes
-   `REHEARSAL-NOT-FOR-DISTRIBUTION.txt` last. A failure leaves no output.
+   `symbols/sweep.dSYM` into it without replacing anything. Verifies the
+   copies again, including the archive gate, and writes
+   the private `PACKAGE-REPORT.txt` last.
+
+The packager keeps rollback active through temporary build cleanup
+and the final console flush. On failure, the command removes the directory
+it created. A forced termination or a filesystem error can leave output
+behind. The command reports a failed rollback without printing local paths.
+Use the output only after a zero exit, even if the report exists.
 
 The built, staged, archived, extracted, installed and PTY-tested
-executables have one SHA-256. The ZIP digest is separate. Never attach the
-rehearsal ZIP to a release. It is unsigned, and the label file says so.
+executables have one SHA-256. The ZIP digest is separate. Only the tag
+workflow attaches the verified ZIP and `SHA256SUMS` to a draft.
 
 ### Evidence
 
-The label file and the final output record:
+The private report records:
 
 - the source SHA and date, and the `Cargo.lock` SHA-256
 - the notices SHA-256, graph and compilation counts, build-only entries
@@ -130,9 +141,10 @@ The label file and the final output record:
 - the linked libraries
 - the code signature type and flags, the Team ID and the result of
   `codesign --verify --strict`
-- the `spctl --assess` status, informational only
+- the `spctl --assess` status, informational only (the expected
+  rejection of an ad hoc signature does not block an unsigned release)
 
-They contain no local paths. The deployment target is the value the linker
+It contains no local paths. The deployment target is the value the linker
 recorded, currently Rust's default of 11.0. It is not a tested minimum. The
 oldest macOS tested is the build host until the
 [qualification](#qualifying-a-trusted-download) records more.
@@ -257,13 +269,10 @@ statically linked Rust standard library are rendered as plain text from
 the pinned toolchain's `share/doc/rust/COPYRIGHT-library.html`. macOS
 system libraries are not redistributed.
 
-**Coverage and open obligations are separate.** A successful check can
-still report unresolved entries. Compare its count with the rehearsal
-report and inspect the verified ZIP's `Open obligations` section. For this
-candidate the count must be zero and the section must contain only
-`None.` before the crate list.
-Compare the notice bytes with a fresh rendering from the same lockfile
-and compiler. Zero open entries alone gives no distribution approval.
+**Coverage and open obligations are separate.** A successful
+`--check-notices` can still report unresolved entries. They block
+`--package` and therefore prevent draft creation. Zero open entries
+alone gives no distribution approval.
 
 ### Why the dispatch backend was removed
 
@@ -333,12 +342,32 @@ on the build host. It does not show who published a download.
 - Other macOS versions, other Macs, a quarantined download and offline
   first launch remain untested.
 
-The README keeps the locked source install until a download is qualified.
+The README offers the locked source install and, when a release provides
+one, the [unsigned download](#unsigned-github-release). Its fallback is the
+source install at the matching revision.
 A manual install lives in `~/.local/bin`, and a Cargo install in
 `~/.cargo/bin`. `which -a sweep` shows which one runs first. Each is
 removed in its own way. First use is read-only. Permanent deletion is
 optional, needs an explicit confirmation in the explorer, and has no Trash,
 backup or undo.
+
+## Unsigned GitHub release
+
+1. Push a version tag such as `v0.1.0` on the reviewed commit. It must
+   match `v` followed by the package version in `Cargo.toml`.
+2. The [release workflow](../.github/workflows/release.yml) builds that
+   commit once on Apple silicon with the same `--package` command and
+   checks as the [local rehearsal](#local-package-rehearsal). It creates
+   a GitHub **draft** with the notes and exactly two attached files,
+   `sweep-VERSION-aarch64-apple-darwin.zip` and `SHA256SUMS`. GitHub adds
+   separate source archives. The report and symbols stay on the runner.
+3. Review the draft notes and both assets in GitHub. When ready, click
+   **Publish release**. Only a maintainer publishes.
+
+The job fails if a check fails, the tag moves, or a draft or published
+release already exists for the tag. A failed upload can leave an
+incomplete draft. Do not publish it. Inspect it before retrying.
+The workflow never replaces or deletes a release.
 
 ## Qualifying a trusted download
 

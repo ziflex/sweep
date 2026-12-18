@@ -20,6 +20,19 @@ Use `cargo uninstall sweep` for a Cargo installation. If you chose a custom
 root, supply the same `--root DIR` to install and uninstall. Building in the
 checkout alone does not install a command on your path.
 
+A release that provides the [Apple silicon download](../README.md#download-for-apple-silicon)
+needs no Rust. Check it with `shasum -a 256 -c SHA256SUMS` before you
+extract it, and stop on anything but `OK`. Its `INSTALL.txt` installs a
+manual copy in `~/.local/bin`. That copy is not signed with a Developer ID
+or notarized, so Gatekeeper may block it. If it does, remove it and use the
+source install at the commit that `INSTALL.txt` names. Never weaken
+security settings to run it.
+
+A manual copy and a Cargo copy can both be on your PATH. List them in the
+order the shell tries them with `which -a sweep`, and check the first with
+`sweep version`. Remove the manual copy with `rm "$HOME/.local/bin/sweep"`
+and the Cargo copy with `cargo uninstall sweep`.
+
 ## Choosing a command
 
 | Command | Without paths | Purpose |

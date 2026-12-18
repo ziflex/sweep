@@ -2,6 +2,7 @@
 """Build, verify and package the committed Sweep executable. See docs/release-build.md."""
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -20,7 +21,9 @@ from release_archive import MARKER, Failure, aliases, require  # noqa: F401 (re-
 
 ROOT = Path(__file__).resolve().parents[1]
 SMOKE = "tui::sweep::tests::pty::release::smoke"
-REPORT = "REHEARSAL-NOT-FOR-DISTRIBUTION.txt"
+REPORT = "PACKAGE-REPORT.txt"
+# V1 ships the linker's ad hoc signature: no Developer ID and no Team ID.
+AD_HOC = ("adhoc", "not set")
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 # The rehearsal shell may write only below its own directory.
 GUARD = """(version 1)
@@ -289,7 +292,10 @@ def field_lines(text):
 
 
 def platform_evidence(b, lock, tool_env):
-    """Sanitized facts about the build host and executable. No paths."""
+    """Sanitized facts about the build host and executable. No paths.
+
+    Also returns the signature kind and Team ID as codesign reports them.
+    """
     raw = b.binary.read_bytes()
     macho = archive.inspect_macho(raw)
     rustc = dict(line.split(": ", 1) for line in run(
@@ -311,7 +317,8 @@ def platform_evidence(b, lock, tool_env):
     require(checked.returncode == 0, "signature verification")
     assessed = capture("/usr/sbin/spctl", "--assess", "--type", "execute", str(b.binary),
                        cwd=b.lab, env=tool_env)
-    return {
+    signing = (fields.get("Signature", "?"), fields.get("TeamIdentifier", "?"))
+    return signing, {
         "Source": f"{b.sha} ({b.date})",
         "Version": b.version,
         "Cargo.lock SHA-256": hashlib.sha256(lock).hexdigest(),
@@ -480,16 +487,18 @@ def check_profile(r, home, steps):
     return expected
 
 
-def package(lab, dest):
+def package(lab, dest, rollback):
+    """Build and verify the same unsigned package locally and on tag pushes."""
     b = prepare(lab)
     print("version, help and JSON passed · packaging", flush=True)
     tool_env = {"PATH": SYSTEM_PATH, "HOME": str(b.home), "TMPDIR": str(b.tmp)}
     lock = (b.src / "Cargo.lock").read_bytes()
     inventory = archive.load_inventory((b.src / "packaging/third-party.toml").read_text())
     archive.check_lockfile(inventory, lock.decode(), b.version)
-    evidence = platform_evidence(b, lock, tool_env)
+    signing, evidence = platform_evidence(b, lock, tool_env)
     print(f"evidence · {evidence['Build host']} · SDK {evidence['SDK']} · "
           f"{evidence['Mach-O']}", flush=True)
+    require(signing == AD_HOC, "ad hoc signature")
 
     graph, linked, details, dirs = dependency_graph(b.cargo, b.src, b.env)
     # Independent observation: every registry crate the build compiled, from
@@ -513,10 +522,14 @@ def package(lab, dest):
           f"{len(compiled)} compiled crates in dep-info covered · "
           f"{len(blockers)} open obligations" + (f" ({', '.join(names)})" if names else ""),
           flush=True)
+    # --check-notices can succeed with open entries. A package cannot.
+    require(not blockers, f"open notice obligations ({len(blockers)})")
+    archive.require_no_open_obligations(notice_text)
 
     evidence["Notice coverage"] = (
         f"{len(graph)} crates ({len(linked)} linked, {len(graph) - len(linked)} build-time), "
         f"{len(compiled)} compiled")
+    evidence["Open notice obligations"] = len(blockers)
     if graph - compiled:
         evidence["Build-time entries absent from dep-info"] = ", ".join(
             archive.label(key) for key in sorted(graph - compiled))
@@ -525,7 +538,8 @@ def package(lab, dest):
     stage = lab / "stage"
     top = stage / archive.package_name(b.version)
     top.mkdir(parents=True)
-    guide = archive.render_guide((b.src / "packaging/INSTALL.txt.in").read_text(), b.version)
+    guide = archive.render_guide((b.src / "packaging/INSTALL.txt.in").read_text(), b.version,
+                                 b.sha)
     steps = archive.guide_steps(guide, b.version)
     shutil.copyfile(b.binary, top / "sweep")
     shutil.copyfile(b.src / "LICENSE", top / "LICENSE")
@@ -715,18 +729,18 @@ def package(lab, dest):
           "unrelated and competing files intact", flush=True)
     require(not blocked, "blocked: " + ", ".join(blocked))
 
-    report = rehearsal_report(b, evidence, zipped.name, size, zip_digest, blockers,
-                              inventory)
-    publish(dest, zipped, sums, b.symbols, report, zip_digest, tool_env)
-    print(report, end="")
-    print("published private rehearsal output")
+    report = package_report(b, evidence, zipped.name, size, zip_digest)
+    publish(dest, rollback, zipped, sums, b.symbols, report, zip_digest, tool_env,
+            lambda path: archive.inspect_zip(path, b.version, b.roots, approved))
+    return zipped.name
 
 
-def rehearsal_report(b, evidence, name, size, zip_digest, blockers, inventory):
+def package_report(b, evidence, name, size, zip_digest):
     lines = [
-        "LOCAL REHEARSAL - NOT FOR DISTRIBUTION",
-        "Unsigned (linker ad hoc signature only) and not notarized. Keep this",
-        "directory private. symbols/ holds private debugging symbols.",
+        "UNSIGNED PACKAGE - PRIVATE REPORT",
+        "Linker ad hoc signature only. No Developer ID or notarization.",
+        f"Tag workflow assets: {name} and SHA256SUMS",
+        "Keep this report, symbols/ and all local rehearsal output private.",
         "",
         f"Archive: {name}",
         f"Archive size: {size} bytes",
@@ -735,10 +749,6 @@ def rehearsal_report(b, evidence, name, size, zip_digest, blockers, inventory):
         f"  PTY-tested): {b.digest}",
     ]
     lines += [f"{key}: {value}" for key, value in evidence.items()]
-    lines.append(f"Open notice obligations (block distribution): {len(blockers)}")
-    for name in sorted({reason for _, reason in blockers}):
-        crates = ", ".join(label for label, reason in blockers if reason == name)
-        lines.append(f"  [{name}] {crates}")
     lines += [
         "Checks: version provenance, help, schema v1 scan, Mach-O load commands,",
         "  notices coverage, staging, ditto archive, SHA256SUMS (Python and shasum),",
@@ -750,27 +760,54 @@ def rehearsal_report(b, evidence, name, size, zip_digest, blockers, inventory):
     return "\n".join(lines) + "\n"
 
 
-def publish(dest, zipped, sums, symbols, report, zip_digest, tool_env):
-    """Write verified files only. Leave nothing that looks verified on failure."""
-    dest.mkdir(mode=0o700)
+def write_new(path, data):
+    """Create a file that must not exist yet. Never follows or replaces an entry."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+
+
+def check_published(directory, name, zip_digest, sums_bytes, tool_env, gate):
+    """The copies are the bytes that passed every package check."""
+    archive.check_sums(directory / "SHA256SUMS", directory / name)
+    require(digest_of(directory / name) == zip_digest, "published archive digest")
+    require((directory / "SHA256SUMS").read_bytes() == sums_bytes, "published checksum")
+    gate(directory / name)
+    require(run("checksum tool", "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS",
+                cwd=directory, env=tool_env) == f"{name}: OK\n".encode(),
+            "published checksum")
+
+
+def discard_package(dest, created):
     try:
-        shutil.copyfile(zipped, dest / zipped.name)
-        shutil.copyfile(sums, dest / "SHA256SUMS")
-        shutil.copytree(symbols, dest / "symbols/sweep.dSYM")
-        archive.check_sums(dest / "SHA256SUMS", dest / zipped.name)
-        require(digest_of(dest / zipped.name) == zip_digest, "published archive digest")
-        require(run("checksum tool", "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS",
-                    cwd=dest, env=tool_env) == f"{zipped.name}: OK\n".encode(),
-                "published checksum")
-        (dest / REPORT).write_text(report, encoding="utf-8")
-    except BaseException:
-        for name in (REPORT, zipped.name, "SHA256SUMS"):
-            if os.path.lexists(dest / name):
-                os.unlink(dest / name)
-        if os.path.lexists(dest / "symbols"):
-            shutil.rmtree(dest / "symbols")
-        dest.rmdir()
-        raise
+        if created is None:
+            # The initial stat failed before any files were written.
+            dest.rmdir()
+            return
+        # The destination may have been moved while the build lab was removed.
+        if not os.path.samestat(created, dest.lstat()):
+            raise Failure("package rollback failed · output directory changed")
+        shutil.rmtree(dest)
+    except OSError:
+        raise Failure("package rollback failed · discard any remaining output") from None
+
+
+def publish(dest, rollback, zipped, sums, symbols, report, zip_digest, tool_env, gate):
+    """Verify the final copies before writing the private report."""
+    # Only a successful exclusive mkdir gives this run ownership of dest.
+    created = None
+    dest.mkdir(mode=0o700)
+    rollback.callback(lambda: discard_package(dest, created))
+    created = dest.lstat()
+    names = (zipped.name, "SHA256SUMS")
+    sums_bytes = sums.read_bytes()
+    write_new(dest / zipped.name, zipped.read_bytes())
+    write_new(dest / "SHA256SUMS", sums_bytes)
+    shutil.copytree(symbols, dest / "symbols/sweep.dSYM")
+    check_published(dest, zipped.name, zip_digest, sums_bytes, tool_env, gate)
+    require(set(os.listdir(dest)) == {*names, "symbols"} and all(
+        stat.S_ISREG(os.lstat(dest / n).st_mode) for n in names), "release assets")
+    write_new(dest / REPORT, report.encode("utf-8"))
 
 
 def package_destination(path):
@@ -782,15 +819,25 @@ def package_destination(path):
     return dest
 
 
+def run_package(dest):
+    # Lab cleanup and buffered console writes can still fail after the copy.
+    with ExitStack() as rollback:
+        with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=MARKER) as lab:
+            name = package(Path(lab), dest, rollback)
+        print(f"verified tag workflow assets · {name} and SHA256SUMS")
+        print(f"keep {REPORT}, symbols/ and all local rehearsal output private")
+        sys.stdout.flush()
+        rollback.pop_all()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output", type=Path, help="keep verified files in a new directory")
     mode.add_argument("--check", type=Path, help="check existing executable bytes only")
     mode.add_argument("--package", type=Path,
-                      help="build, package and rehearse installation; write the "
-                           "private rehearsal ZIP, SHA256SUMS and symbols to a new "
-                           "directory outside the checkout")
+                      help="build and verify the unsigned ZIP and SHA256SUMS in a new "
+                           "directory outside the checkout. Keep local rehearsals private.")
     mode.add_argument("--check-notices", action="store_true",
                       help="check packaging/third-party.toml against the locked graph")
     parser.add_argument("--prefix", action="append", type=Path, default=[],
@@ -808,13 +855,12 @@ def main():
         else:
             require(not args.prefix, "prefix requires check mode")
             dest = None if args.package is None else package_destination(args.package)
-            if dest is not None:
-                os.umask(0o022)
-            with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=MARKER) as lab:
-                if dest is None:
+            if dest is None:
+                with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=MARKER) as lab:
                     candidate(Path(lab), args.output)
-                else:
-                    package(Path(lab), dest)
+            else:
+                os.umask(0o022)
+                run_package(dest)
     except Failure as error:
         print(f"FAIL · {error}", file=sys.stderr)
         return 1
