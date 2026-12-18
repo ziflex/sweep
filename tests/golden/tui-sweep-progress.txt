@@ -1,7 +1,7 @@
   Sweep · permanent deletion
- Deleting permanently
- 3 / 3 validated · 0 / 3 removed
- /r/build/.hidden
+ Verifying and deleting
+ 0 / 3 removed
+ /r/build
 
 
 

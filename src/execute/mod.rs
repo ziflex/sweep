@@ -19,6 +19,7 @@ pub(crate) enum Error {
     Empty,
     Stale,
     Incomplete,
+    UnverifiedEpoch,
     Changed,
     // Two marks reach one location through different spellings. A rescan
     // observes the same namespace again; only the selection can resolve it.
@@ -70,6 +71,10 @@ pub(crate) struct Request {
     selected: Selection,
     roots: Vec<NodeId>,
     order: Vec<NodeId>,
+    // Enter each directory immediately before its first postorder operation.
+    // Nested directories may share an offset, outermost first.
+    enter: Vec<(usize, NodeId)>,
+    directories: HashSet<crate::platform::FileId>,
 }
 
 // The production constructor consumes both the reviewed request and the
@@ -96,15 +101,14 @@ mod authority {
 }
 use authority::AuthorizedRequest;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CheckSource {
-    Snapshot,
     Entry,
     /// None for the recorded ancestry above the materialized tree.
     Enclosing(Option<NodeId>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InspectionFailure {
     pub source: CheckSource,
     pub error: Error,
@@ -117,24 +121,6 @@ impl From<Error> for InspectionFailure {
         }
     }
 }
-impl InspectionFailure {
-    // Invalid worker state and resource exhaustion are not evidence
-    // against the entry that happened to be under inspection.
-    fn local(self) -> Result<Self, Error> {
-        match self.error {
-            Error::Internal
-            | Error::Cancelled
-            | Error::Stale
-            | Error::Empty
-            | Error::Uncertain
-            | Error::Io(libc::EBADF | libc::EMFILE | libc::ENFILE | libc::ENOMEM) => {
-                Err(self.error)
-            }
-            _ => Ok(self),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct Finding {
     pub node: NodeId,
@@ -176,6 +162,30 @@ impl Request {
         self.selected.matches(scan, revision, ids)
     }
 
+    /// The account comes from the native backend after confirmation. Check
+    /// every enclosing root and every directory identity before issuing a
+    /// step, even when a protected location sorts after an ordinary tree.
+    pub(crate) fn protect_home(
+        &self,
+        home: &Path,
+        id: AllocId,
+        cancel: &CancelToken,
+    ) -> Result<(), Error> {
+        if self.directories.contains(&crate::platform::FileId {
+            dev: id.dev,
+            ino: id.ino,
+        }) {
+            return Err(Error::Protected);
+        }
+        for &root in &self.roots {
+            check(cancel)?;
+            if home.starts_with(self.scan.node(root).path()) {
+                return Err(Error::Protected);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn prepare(
         scan: Arc<ScanResult>,
@@ -183,7 +193,7 @@ impl Request {
         cancel: &CancelToken,
     ) -> Result<Self, Error> {
         // Tests that expect a partition must inspect `Preparation` itself.
-        match Self::prepare_with(scan, selected, cancel, |_| {}, |_| Ok(()))? {
+        match Self::prepare_with(scan, selected, cancel, |_| {})? {
             Preparation::Ready(req) => Ok(req),
             Preparation::Blocked(b) => {
                 panic!("expected a ready request or a request-wide error, got {b:?}")
@@ -198,7 +208,6 @@ impl Request {
         selected: Selection,
         cancel: &CancelToken,
         mut visiting: impl FnMut(NodeId),
-        mut inspect: impl FnMut(Node<'_>) -> Result<(), InspectionFailure>,
     ) -> Result<Preparation, Error> {
         check(cancel)?;
         if &selected.scan != scan.identity()
@@ -217,6 +226,7 @@ impl Request {
         let mut dirs = HashSet::new();
         let mut names = HashMap::new();
         let mut order = Vec::new();
+        let mut enter = Vec::new();
         let mut stack = Vec::new();
         let mut effective = Vec::new();
         let mut groups = Vec::new();
@@ -257,9 +267,16 @@ impl Request {
             // records every node for the overlap and panic checks.
             let vetoed = veto.is_some();
             let mut findings = Vec::new();
-            let mut failed_parents = HashSet::new();
-            stack.push((id, false, true));
-            while let Some((n, visited, reachable)) = stack.pop() {
+            if !vetoed && let Some(source) = unverified_ancestor(&scan, root, cancel)? {
+                findings.push(Finding {
+                    node: id,
+                    source,
+                    error: Error::Incomplete,
+                    unchecked_contents: root.is_dir(),
+                });
+            }
+            stack.push((id, false));
+            while let Some((n, visited)) = stack.pop() {
                 check(cancel)?;
                 let node = scan.node(n);
                 if visited {
@@ -276,65 +293,25 @@ impl Request {
                 if node.is_dir() && node.object_id().is_some() && !dirs.insert(node.file_id()) {
                     return Err(Error::Overlap);
                 }
-                // Snapshot facts remain available below a failed live
-                // binding, but never open a descendant through that binding.
-                let invalid = veto.take().or_else(|| validate(node).err());
-                // A caught provider panic is stored on an ordinary scan
-                // node. It invalidates this pass, even below another veto.
-                if invalid.is_some() && node.issues().iter().any(|i| i.err.sys == SysOp::Internal) {
+                // A caught provider panic invalidates the whole partition,
+                // including below a protected or otherwise blocked group.
+                if node.issues().iter().any(|i| i.err.sys == SysOp::Internal) {
                     return Err(Error::Internal);
                 }
-                let mut descend =
-                    reachable && !node.parent().is_some_and(|p| failed_parents.contains(&p));
-                let failure = if let Some(error) = invalid {
-                    Some(InspectionFailure {
-                        source: CheckSource::Snapshot,
+                if (!vetoed || n == id)
+                    && let Some(error) = veto.take().or_else(|| validate(node).err())
+                {
+                    findings.push(Finding {
+                        node: n,
                         error,
-                    })
-                } else if descend {
-                    inspect(node)
-                        .err()
-                        .map(InspectionFailure::local)
-                        .transpose()?
-                } else {
-                    None
-                };
-                if let Some(InspectionFailure { source, error }) = failure {
-                    descend = false;
-                    // A failed enclosing binding is not evidence against
-                    // any particular child. Stop inspecting that directory.
-                    let (affected, unchecked_contents) = match source {
-                        CheckSource::Enclosing(parent) if n != id => {
-                            // Within the group the parent was already bound.
-                            // A failure elsewhere cannot be isolated here.
-                            let p = parent
-                                .filter(|&p| Some(p) == node.parent())
-                                .ok_or(Error::Internal)?;
-                            failed_parents.insert(p);
-                            (p, true)
-                        }
-                        CheckSource::Enclosing(Some(p)) => {
-                            if !std::iter::successors(node.parent(), |&a| scan.node(a).parent())
-                                .any(|a| a == p)
-                            {
-                                return Err(Error::Internal);
-                            }
-                            (p, node.is_dir())
-                        }
-                        _ => (n, node.is_dir()),
-                    };
-                    if !vetoed || n == id {
-                        findings.push(Finding {
-                            node: affected,
-                            error,
-                            source,
-                            unchecked_contents,
-                        });
-                    }
+                        source: CheckSource::Entry,
+                        unchecked_contents: node.is_dir(),
+                    });
                 }
                 if node.is_dir() {
-                    stack.push((n, true, false));
-                    stack.extend(node.children().rev().map(|child| (child, false, descend)));
+                    enter.push((order.len(), n));
+                    stack.push((n, true));
+                    stack.extend(node.children().rev().map(|child| (child, false)));
                 } else {
                     order.push(n);
                 }
@@ -365,6 +342,8 @@ impl Request {
             selected,
             roots: effective,
             order,
+            enter,
+            directories: dirs,
         }))
     }
 }
@@ -458,12 +437,32 @@ fn check_isolation(
     Ok(())
 }
 
+// A missing ancestor is already known at review time. Live verification
+// must still rebind the recorded chain when execution reaches this branch.
+fn unverified_ancestor<'a>(
+    scan: &'a ScanResult,
+    mut node: Node<'a>,
+    cancel: &CancelToken,
+) -> Result<Option<CheckSource>, Error> {
+    while let Some(parent) = node.parent() {
+        check(cancel)?;
+        node = scan.node(parent);
+        if node.object_id().is_none_or(|id| id.weak()) {
+            return Ok(Some(CheckSource::Enclosing(Some(parent))));
+        }
+    }
+    Ok(scan
+        .root_parents(node.id())
+        .is_none_or(|chain| chain.iter().any(AllocId::weak))
+        .then_some(CheckSource::Enclosing(None)))
+}
+
 fn validate(n: Node<'_>) -> Result<(), Error> {
     if n.is_fs_boundary() {
         return Err(Error::Boundary);
     }
     if n.state() != State::Scanned
-        || n.object_id().is_none_or(|id| id.weak())
+        || !n.has_meta()
         || n.issues()
             .iter()
             .any(|i| i.err.class != ErrClass::SymlinkNotFollowed)
@@ -472,6 +471,13 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
     }
     if !matches!(n.kind(), Kind::File | Kind::Symlink | Kind::Dir) {
         return Err(Error::Unsupported);
+    }
+    // One reason for every zero creation time. Only a regular file can
+    // carry the explicit epoch evidence that admits it.
+    if n.btime_ns() == 0
+        && (n.kind() != Kind::File || !n.epoch_birth() || n.has_weak_allocation_peer())
+    {
+        return Err(Error::UnverifiedEpoch);
     }
     if n.parent().is_some() && !component(n.name_bytes()) {
         return Err(Error::Changed);
@@ -541,7 +547,6 @@ pub(crate) struct Attempt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
-    Validating,
     Removing,
     Finished,
 }
@@ -550,7 +555,6 @@ pub(crate) enum Phase {
 pub(crate) struct Progress {
     pub(crate) phase: Phase,
     pub(crate) current: Option<NodeId>,
-    pub(crate) checked: usize,
     pub(crate) removed: usize,
     pub(crate) total: usize,
 }
@@ -561,7 +565,7 @@ pub(crate) struct Report {
     // The first N entries in inclusive postorder were attempted. The
     // remainder is unattempted, never presumed still present.
     pub(crate) attempts: Vec<Attempt>,
-    pub(crate) stopped: Option<(Option<NodeId>, Error)>,
+    pub(crate) stopped: Option<(Option<NodeId>, InspectionFailure)>,
     pub(crate) removed: usize,
     // A panic inside apply can prevent the adapter from returning an
     // observation. Never count this entry as definitely unattempted.
@@ -591,57 +595,34 @@ impl<'a> Step<'a> {
 }
 
 pub(crate) trait Backend {
-    fn inspect(
+    fn begin(&mut self, request: &Request, cancel: &CancelToken) -> Result<(), Error>;
+    fn enter_directory(
         &mut self,
         scan: &ScanResult,
         n: Node<'_>,
         cancel: &CancelToken,
     ) -> Result<(), InspectionFailure>;
     // Err is only for stops before dispatch. Once issued, preserve the return.
-    fn apply(&mut self, step: Step<'_>, cancel: &CancelToken) -> Result<Attempt, Error>;
-}
-
-// Preview and execution each use a new backend. Never retain live
-// validation evidence across a user interaction.
-pub(crate) fn inspect(
-    request: &Request,
-    backend: &mut dyn Backend,
-    cancel: &CancelToken,
-    state: &mut Progress,
-    progress: &mut impl FnMut(Progress),
-) -> Result<(), Error> {
-    for &id in request.order.iter().rev() {
-        state.current = Some(id);
-        progress(*state);
-        check(cancel)?;
-        backend
-            .inspect(&request.scan, request.scan.node(id), cancel)
-            .map_err(|f| f.error)?;
-        state.checked += 1;
-    }
-    Ok(())
-}
-
-impl Progress {
-    pub(crate) fn new(request: &Request) -> Self {
-        Self {
-            phase: Phase::Validating,
-            current: None,
-            checked: 0,
-            removed: 0,
-            total: request.order.len(),
-        }
-    }
+    fn apply(&mut self, step: Step<'_>, cancel: &CancelToken)
+    -> Result<Attempt, InspectionFailure>;
 }
 
 pub(crate) fn confirmed(
     request: Request,
     decision: crate::tui::Affirmed,
     current: &Selection,
-    backend: Result<Box<dyn Backend>, Error>,
+    factory: impl FnOnce() -> Result<Box<dyn Backend>, Error>,
     cancel: &CancelToken,
     progress: impl FnMut(Progress),
 ) -> Report {
+    let backend = if &request.selected == current {
+        check(cancel).and_then(|_| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory))
+                .unwrap_or(Err(Error::Internal))
+        })
+    } else {
+        Err(Error::Stale)
+    };
     let grant = AuthorizedRequest::interactive(request, decision);
     match backend {
         Ok(mut backend) => run(grant, current, &mut *backend, cancel, progress),
@@ -649,7 +630,7 @@ pub(crate) fn confirmed(
             request: grant.consume(),
             attempts: Vec::new(),
             removed: 0,
-            stopped: Some((None, reason)),
+            stopped: Some((None, reason.into())),
             interrupted_step: None,
         },
     }
@@ -670,37 +651,50 @@ fn run(
     let request = grant.consume();
     let total = request.order.len();
     let mut attempts = Vec::with_capacity(total);
-    let mut state = Progress::new(&request);
+    let mut state = Progress {
+        phase: Phase::Removing,
+        current: None,
+        removed: 0,
+        total,
+    };
     let mut interrupted_step = None;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if &request.selected != current {
-            return Err(Error::Stale);
-        }
-        check(cancel)?;
-        let scan = &request.scan;
-        inspect(&request, backend, cancel, &mut state, &mut progress)?;
-        state.phase = Phase::Removing;
-        for &id in &request.order {
-            state.current = Some(id);
-            progress(state);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<(), InspectionFailure> {
+            if &request.selected != current {
+                return Err(Error::Stale.into());
+            }
             check(cancel)?;
-            interrupted_step = Some(id);
-            let attempt = backend.apply(Step { scan, id }, cancel);
-            interrupted_step = None;
-            let attempt = attempt?;
-            attempts.push(attempt);
-            attempt.call.map_err(Error::Io)?;
-            if let Some(reason) = attempt.uncertainty {
-                return Err(reason);
+            backend.begin(&request, cancel)?;
+            let scan = &request.scan;
+            let mut entries = request.enter.iter().peekable();
+            for (index, &id) in request.order.iter().enumerate() {
+                while let Some(&(_, dir)) = entries.next_if(|(at, _)| *at == index) {
+                    state.current = Some(dir);
+                    progress(state);
+                    check(cancel)?;
+                    backend.enter_directory(scan, scan.node(dir), cancel)?;
+                }
+                state.current = Some(id);
+                progress(state);
+                check(cancel)?;
+                interrupted_step = Some(id);
+                let attempt = backend.apply(Step { scan, id }, cancel);
+                interrupted_step = None;
+                let attempt = attempt?;
+                attempts.push(attempt);
+                attempt.call.map_err(Error::Io)?;
+                if let Some(reason) = attempt.uncertainty {
+                    return Err(reason.into());
+                }
+                if attempt.observed != Observation::Absent {
+                    return Err(Error::Uncertain.into());
+                }
+                state.removed += 1;
             }
-            if attempt.observed != Observation::Absent {
-                return Err(Error::Uncertain);
-            }
-            state.removed += 1;
-        }
-        Ok(())
-    }))
-    .unwrap_or(Err(Error::Internal));
+            Ok(())
+        },
+    ))
+    .unwrap_or(Err(Error::Internal.into()));
     let report = Report {
         interrupted_step,
         request,

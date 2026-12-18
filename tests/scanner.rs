@@ -1369,6 +1369,29 @@ fn filesystem_boundaries_are_counted_independently_of_workers() {
 }
 
 #[test]
+fn explicit_epoch_preserves_weak_identity_and_hard_link_accounting() {
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/archive/a", 50, 4096)
+            .link("/r/archive/a", "/r/b")
+            .reported_epoch("/r/archive/a")
+            .file("/r/c", 50, 4096)
+            .set_btime("/r/c", 0);
+        let scan = run(fs, &["/r"], workers);
+        let a = scan.node(find(&scan, "/r/archive/a"));
+        let b = scan.node(find(&scan, "/r/b"));
+        let c = scan.node(find(&scan, "/r/c"));
+        assert_eq!((a.mtime_ns(), a.btime_ns()), (0, 0));
+        assert!(a.alloc_id().unwrap().weak());
+        assert!(c.alloc_id().unwrap().weak());
+        assert_eq!(a.alloc_id(), b.alloc_id());
+        assert_ne!(a.alloc_id(), c.alloc_id());
+        assert_eq!(a.link_group().unwrap().paths, 2);
+        assert_eq!(scan.totals().allocated - scan.totals().unique, 4096);
+    }
+}
+
+#[test]
 fn birth_time_gaps_are_explicit_without_merging_allocations() {
     let fs = MemFs::new();
     fs.file("/r/weak", 50, 4096)

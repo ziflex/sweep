@@ -290,23 +290,53 @@ impl Session {
                 return screen;
             }
             assert!(Instant::now() < end, "waiting for {description}");
-            let interval = if let Some(peak) = self.peak.as_mut() {
-                let now = child_usage(self.child.id()).unwrap();
-                peak.0 = peak.0.max(now.0);
-                peak.1 = peak.1.max(now.1);
-                peak.2 = peak.2.max(now.2);
-                Duration::from_millis(5)
-            } else {
-                Duration::from_millis(100)
-            };
-            if let Ok(chunk) = self.p.rx.recv_timeout(interval) {
-                self.parser.process(&chunk);
-                // Keep only enough tail bytes to recognize a split frame boundary.
-                self.p.seen.extend(chunk);
-                self.p.seen.drain(..self.p.seen.len().saturating_sub(6));
-            } else if Instant::now() >= end || self.child.try_wait().unwrap().is_some() {
+            let interval = self.sample();
+            if !self.receive(interval)
+                && (Instant::now() >= end || self.child.try_wait().unwrap().is_some())
+            {
                 panic!("waiting for {description}:\n{screen}");
             }
+        }
+    }
+    fn sample(&mut self) -> Duration {
+        if let Some(peak) = self.peak.as_mut() {
+            let now = child_usage(self.child.id()).unwrap();
+            peak.0 = peak.0.max(now.0);
+            peak.1 = peak.1.max(now.1);
+            peak.2 = peak.2.max(now.2);
+            Duration::from_millis(5)
+        } else {
+            Duration::from_millis(100)
+        }
+    }
+    fn receive(&mut self, interval: Duration) -> bool {
+        let chunk = match self.p.rx.recv_timeout(interval) {
+            Ok(chunk) => chunk,
+            Err(RecvTimeoutError::Timeout) => return false,
+            Err(RecvTimeoutError::Disconnected) => panic!("PTY disconnected"),
+        };
+        self.parser.process(&chunk);
+        // Keep only enough tail bytes to recognize a split frame boundary.
+        self.p.seen.extend(chunk);
+        self.p.seen.drain(..self.p.seen.len().saturating_sub(6));
+        true
+    }
+    // Observe the fixture from the supervisor. ENOENT is an upper bound on
+    // the first unlink, independent of the child's progress frames.
+    fn first_absent(&mut self, first: &Path, start: Instant) -> Duration {
+        let mut next_sample = Duration::from_millis(5);
+        loop {
+            match fs::symlink_metadata(first) {
+                Ok(m) => assert!(m.is_file()),
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return start.elapsed(),
+                Err(e) => panic!("observing first file: {e}"),
+            }
+            let elapsed = start.elapsed();
+            assert!(elapsed < WAIT * 3, "first file still present");
+            if elapsed >= next_sample {
+                next_sample = elapsed + self.sample();
+            }
+            self.receive(Duration::from_micros(200));
         }
     }
     fn wait(&mut self, pattern: &str) -> String {
@@ -395,8 +425,9 @@ fn smoke() {
         s.arm();
         s.resize(40, 10);
         s.wait("[ Cancel ]    Delete");
+        s.wait("A stop won't undo earlier deletions.");
         s.resize(120, 24);
-        s.wait("Protection checks passed");
+        s.wait("as it goes. A stop won't undo earlier deletions.");
         s.sync();
         s.key(b"\r", "? help");
         assert!(tree.is_dir());
@@ -475,10 +506,18 @@ fn trial(s: &mut Session, tree: &Path, shape: &str, count: usize, trial: usize) 
     s.wait(&format!("{count} entries"));
     s.sync();
     s.arm();
+    // First leaf in snapshot byte order, known independently from workload().
+    let first = match shape {
+        "mixed" => tree.join("Documents/.notes/0000/000008-note.txt"),
+        "deep" => tree.join("d/".repeat(100)).join("000000-dep.rlib"),
+        "cancel" => tree.join("000000"),
+        _ => tree.join("000000-dep.rlib"),
+    };
+    assert!(fs::symlink_metadata(&first).unwrap().is_file());
     let start = Instant::now();
     s.p.send(b"\r");
+    let first_absent = s.first_absent(&first, start);
     let cancel = (shape == "cancel").then(|| {
-        s.wait("Deleting permanently");
         let at = Instant::now();
         s.p.send(b"x");
         at
@@ -527,12 +566,37 @@ fn trial(s: &mut Session, tree: &Path, shape: &str, count: usize, trial: usize) 
     peak.1 = peak.1.max(after.1);
     peak.2 = peak.2.max(after.2);
     println!(
-        "trial {shape} {trial} {count} preview_us={} execution_us={} stop_us={} refresh_us={} end_us={jump_us} base={base:?} peak={peak:?} after={after:?}",
+        "trial {shape} {trial} {count} preview_us={} first_absent_us={} execution_us={} stop_us={} refresh_us={} end_us={jump_us} base={base:?} peak={peak:?} after={after:?}",
         preview.as_micros(),
+        first_absent.as_micros(),
         report.duration_since(start).as_micros(),
         cancel.map_or(0, |t| report.duration_since(t).as_micros()),
         refresh.as_micros()
     );
+}
+
+fn measure_trial(shape: &str, files: usize, i: usize) {
+    let lab = Lab::new();
+    let tree = lab.wd.join("root/batch");
+    let count = if shape == "cancel" {
+        fs::create_dir_all(&tree).unwrap();
+        for n in 0..files {
+            fs::write(tree.join(format!("{n:06}")), b"x").unwrap();
+        }
+        files + 1
+    } else {
+        workload(&tree, shape, files)
+    };
+    let keep = lab.wd.join("root/control");
+    fs::write(&keep, b"keep").unwrap();
+    lab.run("one", |s| trial(s, &tree, shape, count, i));
+    assert_eq!(fs::read(&keep).unwrap(), b"keep");
+}
+
+#[test]
+#[ignore = "one confined mixed 10,000-file trial for paired local release timings"]
+fn measure_mixed_10000() {
+    measure_trial("mixed", 10_000, 1);
 }
 
 #[test]
@@ -547,21 +611,7 @@ fn measure() {
         ("cancel", 10000),
     ] {
         for i in 1..=3 {
-            let lab = Lab::new();
-            let tree = lab.wd.join("root/batch");
-            let count = if shape == "cancel" {
-                fs::create_dir_all(&tree).unwrap();
-                for n in 0..files {
-                    fs::write(tree.join(format!("{n:06}")), b"x").unwrap();
-                }
-                files + 1
-            } else {
-                workload(&tree, shape, files)
-            };
-            let keep = lab.wd.join("root/control");
-            fs::write(&keep, b"keep").unwrap();
-            lab.run("one", |s| trial(s, &tree, shape, count, i));
-            assert_eq!(fs::read(&keep).unwrap(), b"keep");
+            measure_trial(shape, files, i);
         }
     }
     let lab = Lab::new();

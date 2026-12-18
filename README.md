@@ -108,16 +108,18 @@ Cargo Review selections and live observations cannot start it.
 1. Mark entries with Space. Open `4` to check them and remove unwanted
    marks with `-`. **A directory includes hidden and filtered descendants.**
    A symlink mark covers the link itself. Nested marks count once.
-2. Outside Review, press `W` for a read-only preview. Check the effective
-   roots, operation count and warnings. Hard protections can block the
-   whole selection. If **Nothing deleted** offers `s` **Review remaining**,
-   press it to skip whole blocked groups, including marks inside them.
-   Review the exclusions and the freshly checked remainder. **Cancel**
-   starts focused. Enter or Esc cancels and restores the original marks.
+2. Outside Review, press `W` to review the loaded scan. Check the roots,
+   operation count and warnings. If **Nothing deleted** offers `s`
+   **Review remaining**, press it to exclude whole blocked groups, including
+   marks inside them. Both reviews use only the snapshot. Scroll to
+   **Details** for all paths with repeated reasons. **Cancel** starts
+   focused. Enter or Esc cancels and restores the original marks.
 3. **Deletion bypasses Trash. There is no backup, rollback or undo.**
    Read the [protections](docs/execution.md#hard-protections) and
    [filesystem risks](docs/execution.md#residual-risks). Concurrent changes
-   can cause unexpected loss. To proceed, use → or Tab to focus
+   can cause unexpected loss. After confirmation Sweep checks the account
+   and home, then verifies each entry as it goes. A later failure leaves
+   earlier deletions in place. To proceed, use → or Tab to focus
    **Delete**, wait for that focus to appear, then press Enter.
    Resizing resets the choice.
 4. Press `x` to request a stop. A running call may still finish. Read the

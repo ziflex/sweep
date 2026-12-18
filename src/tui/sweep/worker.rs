@@ -54,7 +54,8 @@ enum Work {
         u16,
     ),
     Commit(
-        engine::Request,
+        Factory,
+        Box<engine::Request>,
         engine::Selection,
         Affirmed,
         Sender<Arc<Record>>,
@@ -63,6 +64,8 @@ enum Work {
 }
 struct Job {
     work: Work,
+    #[cfg(test)]
+    prepare_gate: Option<(Sender<()>, Receiver<()>)>,
     cancel: CancelToken,
     progress: Sender<Snapshot>,
     stale: Receiver<Snapshot>,
@@ -91,9 +94,11 @@ pub(in crate::tui) struct Snapshot {
     counts: String,
 }
 
-fn serve(job: Job, factory: &Factory) {
+fn serve(job: Job) {
     let Job {
         work,
+        #[cfg(test)]
+        prepare_gate,
         cancel,
         progress,
         stale,
@@ -117,9 +122,13 @@ fn serve(job: Job, factory: &Factory) {
     };
     let reply = match work {
         Work::Prepare(scan, selection, analysis, width) => {
+            #[cfg(test)]
+            if let Some((entered, release)) = prepare_gate {
+                let _ = entered.try_send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
             let result = (|| {
                 engine::check(&cancel)?;
-                let mut backend = factory()?;
                 let mut visited = 0usize;
                 let prepared = engine::Request::prepare_with(
                     scan.clone(),
@@ -127,11 +136,10 @@ fn serve(job: Job, factory: &Factory) {
                     &cancel,
                     |id| {
                         visited += 1;
-                        send("Checking protections", Some(id), &|| {
+                        send("Reviewing snapshot", Some(id), &|| {
                             format!("{visited} visited")
                         });
                     },
-                    |node| backend.inspect(&scan, node, &cancel),
                 )?;
                 let req = match prepared {
                     engine::Preparation::Ready(req) => req,
@@ -161,21 +169,23 @@ fn serve(job: Job, factory: &Factory) {
             result
                 .unwrap_or_else(|e| Reply::Blocked(selection, blocked_reason(&scan, e, None), None))
         }
-        Work::Commit(req, selection, decision, retained, skipped) => {
-            let native = engine::check(&cancel).and_then(|_| factory());
-            let report = engine::confirmed(req, decision, &selection, native, &cancel, |p| {
-                let phase = match p.phase {
-                    engine::Phase::Validating => "Validating",
-                    engine::Phase::Removing => "Deleting permanently",
-                    engine::Phase::Finished => "Finishing report",
-                };
-                send(phase, p.current, &|| {
-                    format!(
-                        "{} / {} validated · {} / {} removed",
-                        p.checked, p.total, p.removed, p.total
-                    )
-                });
-            });
+        Work::Commit(factory, req, selection, decision, retained, skipped) => {
+            let report = engine::confirmed(
+                *req,
+                decision,
+                &selection,
+                || factory(),
+                &cancel,
+                |p| {
+                    let phase = match p.phase {
+                        engine::Phase::Removing => "Verifying and deleting",
+                        engine::Phase::Finished => "Finishing report",
+                    };
+                    send(phase, p.current, &|| {
+                        format!("{} / {} removed", p.removed, p.total)
+                    });
+                },
+            );
             let record = Arc::new(Record::new(report).with_skipped(skipped));
             let _ = retained.try_send(record.clone());
             Reply::Finished(record)
@@ -194,6 +204,8 @@ pub(in crate::tui) struct Controller {
     pub progress: Receiver<Snapshot>,
     #[cfg(test)]
     pub exited: Receiver<()>,
+    #[cfg(test)]
+    pub(super) prepare_gate: Option<(Sender<()>, Receiver<()>)>,
 }
 impl std::fmt::Debug for Controller {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -214,6 +226,8 @@ impl Default for Controller {
             progress: never(),
             #[cfg(test)]
             exited: never(),
+            #[cfg(test)]
+            prepare_gate: None,
         }
     }
 }
@@ -224,7 +238,6 @@ impl Controller {
             return Err("Sweep already active".into());
         }
         if self.jobs.is_none() {
-            let factory = self.factory.clone().ok_or("Sweep unavailable")?;
             let (tx, rx) = bounded(1);
             #[cfg(test)]
             let (alive, exited) = bounded::<()>(0);
@@ -235,7 +248,7 @@ impl Controller {
                     let _alive = alive;
                     for job in rx {
                         // A panic disconnects only this job's completion channel.
-                        let _ = catch_unwind(AssertUnwindSafe(|| serve(job, &factory)));
+                        let _ = catch_unwind(AssertUnwindSafe(|| serve(job)));
                     }
                 })
                 .map_err(|e| e.to_string())?;
@@ -249,6 +262,8 @@ impl Controller {
         let (done, reply) = bounded(1);
         let job = Job {
             work,
+            #[cfg(test)]
+            prepare_gate: self.prepare_gate.take(),
             cancel: cancel.clone(),
             progress,
             stale: stale.clone(),
@@ -335,6 +350,7 @@ impl Runtime {
                     .ok_or_else(|| reason(engine::Error::Stale))?;
                 let cancel = CancelToken::new();
                 if let Action::Commit(decision) = action {
+                    let factory = m.factory.clone().ok_or("Sweep unavailable")?;
                     let req = m
                         .pending
                         .take()
@@ -351,7 +367,8 @@ impl Runtime {
                     }
                     if let Err(e) = m.start(
                         Work::Commit(
-                            req,
+                            factory,
+                            Box::new(req),
                             engine::Selection::capture(r, a.sweep.revision, &a.selection.set),
                             decision,
                             tx,

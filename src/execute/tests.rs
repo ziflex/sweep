@@ -2,6 +2,12 @@ use super::*;
 use crate::platform::Meta;
 use crate::storage::{ChildSpec, ScanBuilder, ScanInfo};
 
+const TOP: AllocId = AllocId {
+    dev: 1,
+    ino: 99,
+    btime: 1,
+};
+
 fn tree(kind: Kind, state: State, mount: bool) -> Arc<ScanResult> {
     let mut b = ScanBuilder::new();
     let dir = Meta {
@@ -24,6 +30,7 @@ fn tree(kind: Kind, state: State, mount: bool) -> Arc<ScanResult> {
         ..dir
     };
     let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
     let sub = b
         .add_children(
             root,
@@ -77,6 +84,7 @@ fn exact_namespace_and_postorder() {
     let req = ready();
     assert_eq!(req.roots, [NodeId(1), NodeId(2)]);
     assert_eq!(req.selected.ids.len(), 3);
+    assert_eq!(req.enter, [(0, NodeId(1))]);
     assert_eq!(req.order, [NodeId(3), NodeId(4), NodeId(1), NodeId(2)]);
     assert_eq!(
         req.scan.node(NodeId(2)).alloc_id(),
@@ -97,18 +105,8 @@ fn refuse_unreviewed_descendants_and_mounts() {
         (Kind::Dir, State::Scanned, true, Error::Boundary),
     ] {
         let s = tree(kind, state, mount);
-        let mut inspected = vec![];
-        let result = Request::prepare_with(
-            s.clone(),
-            selection(&s),
-            &CancelToken::new(),
-            |_| {},
-            |n| {
-                inspected.push(n.id());
-                Ok(())
-            },
-        )
-        .unwrap();
+        let result =
+            Request::prepare_with(s.clone(), selection(&s), &CancelToken::new(), |_| {}).unwrap();
         let Preparation::Blocked(blocked) = result else {
             panic!("unreviewed descendant approved: {reason:?}")
         };
@@ -121,10 +119,9 @@ fn refuse_unreviewed_descendants_and_mounts() {
             .iter()
             .map(|f| (f.node, f.error, f.source))
             .collect();
-        assert_eq!(found, [(NodeId(4), reason, CheckSource::Snapshot)]);
+        assert_eq!(found, [(NodeId(4), reason, CheckSource::Entry)]);
         assert_eq!(blocked.remaining, [NodeId(2)].into());
         assert_eq!(blocked.remaining_roots, 1);
-        assert!(!inspected.contains(&NodeId(4)), "{reason:?}");
     }
 }
 
@@ -138,6 +135,7 @@ fn protected_tree(panic: bool) -> Arc<ScanResult> {
         ..Meta::default()
     };
     let root = b.add_tree(b"/private", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
     let var = b
         .add_children(
             root,
@@ -218,18 +216,7 @@ fn protected_root_blocks_only_its_group_without_live_checks() {
     assert_eq!(path(locked), Path::new("/private/var/locked"));
     assert_eq!(path(file), Path::new("/private/x/file"));
     let marks = Selection::capture(&scan, 1, &[var, cache, file].into());
-    let mut inspected = vec![];
-    let result = Request::prepare_with(
-        scan.clone(),
-        marks,
-        &CancelToken::new(),
-        |_| {},
-        |n| {
-            inspected.push(n.id());
-            Ok(())
-        },
-    )
-    .unwrap();
+    let result = Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {}).unwrap();
     let Preparation::Blocked(blocked) = result else {
         panic!("protected folder approved")
     };
@@ -242,18 +229,14 @@ fn protected_root_blocks_only_its_group_without_live_checks() {
         .iter()
         .map(|f| (f.node, f.error, f.source, f.unchecked_contents))
         .collect();
-    assert_eq!(
-        found,
-        [(var, Error::Protected, CheckSource::Snapshot, true)]
-    );
+    assert_eq!(found, [(var, Error::Protected, CheckSource::Entry, true)]);
     assert_eq!(blocked.remaining, [file].into());
     assert_eq!(blocked.remaining_roots, 1);
-    assert_eq!(inspected, [file]);
 
     // A provider panic below the protected root still refuses everything.
     let scan = protected_tree(true);
     let marks = Selection::capture(&scan, 1, &[var, cache, file].into());
-    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}, |_| Ok(()));
+    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {});
     assert_eq!(result.unwrap_err(), Error::Internal);
 }
 
@@ -269,6 +252,7 @@ fn unknown_parent_identity_refuses_the_whole_request() {
             ..Meta::default()
         };
         let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+        b.root_parents.insert(root, [TOP].into());
         let file = b
             .add_children(
                 root,
@@ -297,7 +281,7 @@ fn unknown_parent_identity_refuses_the_whole_request() {
         }
         let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
         let marks = Selection::capture(&scan, 1, &[file, other].into());
-        Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}, |_| Ok(()))
+        Request::prepare_with(scan, marks, &CancelToken::new(), |_| {})
     };
     // Without the directory above a marked tree root, no second spelling
     // of it can be recognized. Nothing may be split off.
@@ -341,8 +325,18 @@ fn component_and_protection_boundaries() {
     assert!(component(b".\xff"));
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Visit {
+    Begin,
+    Enter(NodeId),
+    Verify(NodeId),
+    Remove(NodeId),
+}
+
 #[derive(Default)]
 struct Fake {
+    trace: Vec<Visit>,
+    reject: Option<(NodeId, InspectionFailure)>,
     inspected: usize,
     calls: usize,
     fail: Option<Observation>,
@@ -350,23 +344,38 @@ struct Fake {
     veto: Option<Error>,
 }
 impl Backend for Fake {
-    fn inspect(
+    fn begin(&mut self, _: &Request, _: &CancelToken) -> Result<(), Error> {
+        self.trace.push(Visit::Begin);
+        if self.veto == Some(Error::Protected) {
+            return Err(Error::Protected);
+        }
+        Ok(())
+    }
+
+    fn enter_directory(
         &mut self,
         _: &ScanResult,
-        _: Node<'_>,
+        n: Node<'_>,
         _: &CancelToken,
     ) -> Result<(), InspectionFailure> {
+        assert!(n.is_dir());
+        self.trace.push(Visit::Enter(n.id()));
         self.inspected += 1;
-        if self.inspected == 4
-            && let Some(reason) = self.veto
-        {
+        if let Some(reason) = self.veto {
             return Err(reason.into());
         }
         Ok(())
     }
-    fn apply(&mut self, step: Step<'_>, _: &CancelToken) -> Result<Attempt, Error> {
-        assert_eq!(self.inspected, 4);
-        self.last = Some(step.entry().1.id());
+    fn apply(&mut self, step: Step<'_>, _: &CancelToken) -> Result<Attempt, InspectionFailure> {
+        let id = step.entry().1.id();
+        self.trace.push(Visit::Verify(id));
+        if let Some((target, failure)) = self.reject
+            && id == target
+        {
+            return Err(failure);
+        }
+        self.last = Some(id);
+        self.trace.push(Visit::Remove(id));
         self.calls += 1;
         let observed = if self.calls == 2 {
             self.fail.unwrap_or(Observation::Absent)
@@ -410,7 +419,7 @@ fn foreign_empty_stale_and_revised_selections() {
         &token,
         |_| {},
     );
-    assert_eq!(r.stopped, Some((None, Error::Stale)));
+    assert_eq!(r.stopped, Some((None, Error::Stale.into())));
     assert_eq!(fake.inspected, 0);
     assert_eq!(r.unattempted().len(), 4);
 }
@@ -452,7 +461,7 @@ fn whole_request_veto_and_cooperative_stop() {
         assert_eq!(fake.calls, if stop >= 5 { 0 } else { stop });
         assert_eq!(r.removed + r.unattempted().len(), 4);
         assert_eq!(
-            r.stopped.map(|x| x.1),
+            r.stopped.map(|x| x.1.error),
             match stop {
                 4 => None,
                 5 => Some(Error::Protected),
@@ -496,78 +505,103 @@ fn distinguish_failure_and_uncertain_success() {
                 } else {
                     Error::Uncertain
                 }
+                .into()
             ))
         );
     }
 }
 
 #[test]
-fn preview_scopes_failures_by_origin_and_stops_at_unverified_parent() {
-    let scan = tree(Kind::File, State::Scanned, false);
-    let cancel = CancelToken::new();
-    let mut checked = vec![];
-    let result = Request::prepare_with(
-        scan.clone(),
-        selection(&scan),
-        &cancel,
-        |_| {},
-        |n| {
-            checked.push(n.id());
-            if n.id() == NodeId(3) {
-                Err(InspectionFailure {
-                    source: CheckSource::Enclosing(n.parent()),
-                    error: Error::Changed,
-                })
-            } else {
-                Ok(())
-            }
-        },
-    )
-    .unwrap();
-    let Preparation::Blocked(blocked) = result else {
-        panic!("incomplete tree approved")
+fn branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix() {
+    use Visit::*;
+    let mut b = ScanBuilder::new();
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        kind: Kind::Dir,
+        ..Meta::default()
     };
-    assert_eq!(checked, [NodeId(1), NodeId(3), NodeId(2)]);
-    assert_eq!(blocked.groups.len(), 1);
-    let group = &blocked.groups[0];
-    assert_eq!(group.root, NodeId(1));
-    assert_eq!(group.findings.len(), 1);
-    assert_eq!(group.findings[0].node, group.root);
-    assert!(group.findings[0].unchecked_contents);
-    assert_eq!(blocked.remaining, [NodeId(2)].into());
-    for cause in [
-        Error::Internal,
-        Error::Cancelled,
-        Error::Stale,
-        Error::Io(libc::EBADF),
-    ] {
-        let result = Request::prepare_with(
-            scan.clone(),
-            selection(&scan),
-            &cancel,
-            |_| {},
-            |n| {
-                if n.id() == NodeId(2) {
-                    Err(cause.into())
-                } else {
-                    Err(Error::Protected.into())
-                }
-            },
-        );
-        assert_eq!(result.unwrap_err(), cause);
+    let mut ids = vec![];
+    for (path, ino) in [(b"/first".as_slice(), 1), (b"/later", 3)] {
+        let root = b
+            .add_tree(path, &Meta { ino, ..dir }, State::Scanned)
+            .unwrap();
+        b.root_parents.insert(root, [TOP].into());
+        let child = b
+            .add_children(
+                root,
+                [ChildSpec {
+                    name: b"file",
+                    kind: Kind::File,
+                    meta: Some(&Meta {
+                        kind: Kind::File,
+                        ino: ino + 1,
+                        nlink: 1,
+                        ..dir
+                    }),
+                    state: State::Scanned,
+                }],
+            )
+            .unwrap();
+        ids.push((root, child));
     }
-    let result = Request::prepare_with(
-        scan.clone(),
-        selection(&scan),
-        &cancel,
-        |_| {},
-        |n| {
-            if n.id() == NodeId(2) {
-                cancel.cancel();
-            }
-            Err(Error::Changed.into())
-        },
-    );
+    let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+    let [(first, a), (later, b)] = ids[..] else {
+        unreachable!()
+    };
+    let selected = Selection::capture(&scan, 1, &[first, a, later].into());
+    for failed in [a, b] {
+        let token = CancelToken::new();
+        let req = Request::prepare(scan.clone(), selected.clone(), &token).unwrap();
+        assert_eq!(req.enter, [(0, first), (2, later)]);
+        let mut fake = Fake {
+            reject: Some((failed, Error::Changed.into())),
+            ..Fake::default()
+        };
+        let r = run(
+            AuthorizedRequest::fixture(req),
+            &selected,
+            &mut fake,
+            &token,
+            |_| {},
+        );
+        assert_eq!(r.stopped, Some((Some(failed), Error::Changed.into())));
+        if failed == a {
+            assert_eq!(fake.trace, [Begin, Enter(first), Verify(a)]);
+            assert_eq!(r.removed, 0);
+            assert_eq!(r.unattempted(), [a, first, b, later]);
+        } else {
+            assert_eq!(
+                fake.trace,
+                [
+                    Begin,
+                    Enter(first),
+                    Verify(a),
+                    Remove(a),
+                    Verify(first),
+                    Remove(first),
+                    Enter(later),
+                    Verify(b)
+                ]
+            );
+            assert!(r.partial());
+            assert_eq!(r.removed, 2);
+            assert_eq!(r.unattempted(), [b, later]);
+        }
+        assert_eq!(r.attempts.len(), r.removed);
+    }
+}
+
+#[test]
+fn preparation_cancellation_discards_any_partition() {
+    let scan = tree(Kind::Other, State::Scanned, false);
+    let token = CancelToken::new();
+    let result = Request::prepare_with(scan.clone(), selection(&scan), &token, |id| {
+        if id == NodeId(2) {
+            token.cancel();
+        }
+    });
     assert_eq!(result.unwrap_err(), Error::Cancelled);
 }
 
@@ -575,29 +609,330 @@ fn preview_scopes_failures_by_origin_and_stops_at_unverified_parent() {
 fn enclosing_failure_identifies_the_directory_above_a_mark() {
     let scan = tree(Kind::File, State::Scanned, false);
     let marks = Selection::capture(&scan, 1, &[NodeId(2), NodeId(3)].into());
-    let result = Request::prepare_with(
-        scan,
-        marks,
-        &CancelToken::new(),
-        |_| {},
-        |n| {
-            if n.id() == NodeId(3) {
-                Err(InspectionFailure {
-                    source: CheckSource::Enclosing(n.parent()),
-                    error: Error::Io(libc::EACCES),
-                })
-            } else {
-                Ok(())
-            }
-        },
-    )
-    .unwrap();
-    let Preparation::Blocked(blocked) = result else {
-        panic!("failed binding approved")
+    let token = CancelToken::new();
+    let req = Request::prepare(scan, marks.clone(), &token).unwrap();
+    let failure = InspectionFailure {
+        source: CheckSource::Enclosing(Some(NodeId(1))),
+        error: Error::Io(libc::EACCES),
     };
-    assert_eq!(blocked.remaining, [NodeId(2)].into());
-    assert_eq!(blocked.groups[0].root, NodeId(3));
-    assert_eq!(blocked.groups[0].findings[0].node, NodeId(1));
+    let mut fake = Fake {
+        reject: Some((NodeId(3), failure)),
+        ..Fake::default()
+    };
+    let r = run(
+        AuthorizedRequest::fixture(req),
+        &marks,
+        &mut fake,
+        &token,
+        |_| {},
+    );
+    assert_eq!(r.stopped, Some((Some(NodeId(3)), failure)));
+    assert_eq!(r.unattempted(), [NodeId(3), NodeId(2)]);
+}
+
+#[test]
+fn unverifiable_ancestry_blocks_only_its_group() {
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        kind: Kind::Dir,
+        ..Meta::default()
+    };
+    let file = |ino| Meta {
+        ino,
+        kind: Kind::File,
+        nlink: 1,
+        ..dir
+    };
+    fn child<'a>(name: &'a [u8], kind: Kind, meta: &'a Meta) -> ChildSpec<'a> {
+        ChildSpec {
+            name,
+            kind,
+            meta: Some(meta),
+            state: State::Scanned,
+        }
+    }
+    // `/fixture/ok` beside `/fixture/weak/mid/f`.
+    let build = |weak: i64, chain: Option<&[AllocId]>| {
+        let mut b = ScanBuilder::new();
+        let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+        if let Some(chain) = chain {
+            b.root_parents.insert(root, chain.into());
+        }
+        let weak_dir = Meta {
+            ino: 3,
+            btime: weak,
+            ..dir
+        };
+        let ok = b
+            .add_children(
+                root,
+                [
+                    child(b"ok", Kind::File, &file(2)),
+                    child(b"weak", Kind::Dir, &weak_dir),
+                ],
+            )
+            .unwrap();
+        let folder = NodeId(ok.0 + 1);
+        let mid = b
+            .add_children(folder, [child(b"mid", Kind::Dir, &Meta { ino: 4, ..dir })])
+            .unwrap();
+        let f = b
+            .add_children(mid, [child(b"f", Kind::File, &file(5))])
+            .unwrap();
+        let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+        assert_eq!(scan.node(folder).name_bytes(), b"weak");
+        (scan, ok, folder, mid, f)
+    };
+    let review = |scan: &Arc<ScanResult>, marks: &[NodeId]| {
+        let marks = Selection::capture(scan, 1, &marks.iter().copied().collect());
+        Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {})
+    };
+    let found = |b: &Blockers| -> Vec<_> {
+        b.groups
+            .iter()
+            .flat_map(|g| {
+                g.findings
+                    .iter()
+                    .map(move |f| (g.root, f.node, f.error, f.source))
+            })
+            .collect()
+    };
+
+    // A weak directory above the parent blocks only the mark below it.
+    let (scan, ok, folder, mid, f) = build(0, Some(&[TOP]));
+    let Ok(Preparation::Blocked(blocked)) = review(&scan, &[ok, f]) else {
+        panic!("mark below a weak directory approved")
+    };
+    assert_eq!(
+        found(&blocked),
+        [(
+            f,
+            f,
+            Error::Incomplete,
+            CheckSource::Enclosing(Some(folder))
+        )]
+    );
+    assert!(!blocked.groups[0].findings[0].unchecked_contents);
+    assert_eq!(blocked.remaining, [ok].into());
+    assert_eq!(blocked.remaining_roots, 1);
+    // A weak immediate parent leaves no namespace key. Nothing is split off.
+    assert_eq!(review(&scan, &[ok, mid]).unwrap_err(), Error::Incomplete);
+    let (scan, ok, _, _, f) = build(1, Some(&[TOP]));
+    assert!(matches!(review(&scan, &[ok, f]), Ok(Preparation::Ready(_))));
+
+    // A missing or weak chain above the tree names no directory.
+    let weak_chain = [
+        TOP,
+        AllocId {
+            dev: 1,
+            ino: 98,
+            btime: 0,
+        },
+    ];
+    for chain in [None, Some(&weak_chain[..])] {
+        let (scan, ok, _, _, f) = build(1, chain);
+        let Ok(Preparation::Blocked(blocked)) = review(&scan, &[ok, f]) else {
+            panic!("mark below an unverifiable chain approved: {chain:?}")
+        };
+        let above = CheckSource::Enclosing(None);
+        assert_eq!(
+            found(&blocked),
+            [
+                (ok, ok, Error::Incomplete, above),
+                (f, f, Error::Incomplete, above)
+            ]
+        );
+        assert!(blocked.remaining.is_empty());
+        assert_eq!(blocked.remaining_roots, 0);
+    }
+}
+
+#[test]
+fn home_protection_matches_identity_or_enclosing_path() {
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        kind: Kind::Dir,
+        ..Meta::default()
+    };
+    let mut b = ScanBuilder::new();
+    let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
+    let folders = [Meta { ino: 5, ..dir }, Meta { ino: 7, ..dir }];
+    let home = b
+        .add_children(
+            root,
+            [(b"home".as_slice(), &folders[0]), (b"other", &folders[1])].map(|(name, meta)| {
+                ChildSpec {
+                    name,
+                    kind: Kind::Dir,
+                    meta: Some(meta),
+                    state: State::Scanned,
+                }
+            }),
+        )
+        .unwrap();
+    let other = NodeId(home.0 + 1);
+    for (parent, ino) in [(home, 6), (other, 8)] {
+        let file = Meta {
+            ino,
+            kind: Kind::File,
+            nlink: 1,
+            ..dir
+        };
+        b.add_children(
+            parent,
+            [ChildSpec {
+                name: b"f",
+                kind: Kind::File,
+                meta: Some(&file),
+                state: State::Scanned,
+            }],
+        )
+        .unwrap();
+    }
+    let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+    assert_eq!(scan.node(other).name_bytes(), b"other");
+    let token = CancelToken::new();
+    let marking = |id| {
+        Request::prepare(
+            scan.clone(),
+            Selection::capture(&scan, 1, &[id].into()),
+            &token,
+        )
+        .unwrap()
+    };
+    let (marked_home, marked_other) = (marking(home), marking(other));
+    let account = |dev, ino| AllocId {
+        dev,
+        ino,
+        btime: 42,
+    };
+    let check = |req: &Request, home: &str, id| req.protect_home(Path::new(home), id, &token);
+
+    // The selected directory is the home under another spelling. Birth
+    // time is not compared.
+    assert_eq!(
+        check(&marked_home, "/elsewhere/u", account(1, 5)),
+        Err(Error::Protected)
+    );
+    // A selected root encloses the home path, whatever its identity.
+    assert_eq!(
+        check(&marked_other, "/fixture/other/u", account(1, 99)),
+        Err(Error::Protected)
+    );
+    // Paths compare by component and identities by device and inode.
+    assert_eq!(
+        check(&marked_other, "/fixture/otherwise", account(1, 99)),
+        Ok(())
+    );
+    assert_eq!(check(&marked_home, "/elsewhere/u", account(2, 5)), Ok(()));
+    assert_eq!(check(&marked_home, "/elsewhere/u", account(1, 99)), Ok(()));
+}
+
+#[test]
+fn only_attested_regular_epoch_files_are_reviewable() {
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        kind: Kind::Dir,
+        btime: 1,
+        ..Meta::default()
+    };
+    for kind in [Kind::File, Kind::Dir, Kind::Symlink, Kind::Other] {
+        for epoch_birth in [false, true] {
+            let mut b = ScanBuilder::new();
+            let meta = Meta {
+                ino: 7,
+                kind,
+                btime: 0,
+                mtime: 0,
+                ctime: 12,
+                nlink: 1,
+                epoch_birth,
+                ..dir
+            };
+            let root = b.add_tree(b"/epoch", &meta, State::Scanned).unwrap();
+            b.root_parents.insert(root, [TOP].into());
+            let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+            assert!(scan.node(root).object_id().unwrap().weak());
+            let marks = Selection::capture(&scan, 1, &[root].into());
+            let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}).unwrap();
+            if epoch_birth && kind == Kind::File {
+                assert!(matches!(result, Preparation::Ready(_)));
+                continue;
+            }
+            let Preparation::Blocked(blocked) = result else {
+                panic!("unattested {kind:?} approved")
+            };
+            let errors: Vec<_> = blocked.groups[0].findings.iter().map(|f| f.error).collect();
+            // One reason for every zero creation time, but an unsupported
+            // object is still reported as unsupported.
+            let expected = if kind == Kind::Other {
+                Error::Unsupported
+            } else {
+                Error::UnverifiedEpoch
+            };
+            assert_eq!(errors, [expected], "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn epoch_links_must_agree_even_when_only_one_is_marked() {
+    let file = Meta {
+        dev: 1,
+        ino: 7,
+        kind: Kind::File,
+        nlink: 2,
+        ctime: 11,
+        epoch_birth: true,
+        ..Meta::default()
+    };
+    for peer in [
+        file,
+        Meta {
+            epoch_birth: false,
+            ..file
+        },
+        Meta { btime: 2, ..file },
+        Meta { nlink: 1, ..file },
+        Meta { ctime: 12, ..file },
+        Meta { size: 4, ..file },
+    ] {
+        let mut b = ScanBuilder::new();
+        let root = b
+            .add_tree(
+                b"/r",
+                &Meta {
+                    kind: Kind::Dir,
+                    ino: 2,
+                    btime: 1,
+                    ..file
+                },
+                State::Scanned,
+            )
+            .unwrap();
+        b.root_parents.insert(root, [TOP].into());
+        let first = b
+            .add_children(
+                root,
+                [(b"a", &file), (b"b", &peer)].map(|(name, m)| ChildSpec {
+                    name,
+                    kind: Kind::File,
+                    meta: Some(m),
+                    state: State::Scanned,
+                }),
+            )
+            .unwrap();
+        let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+        let marks = Selection::capture(&scan, 1, &[first].into());
+        let prepared = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}).unwrap();
+        assert_eq!(matches!(prepared, Preparation::Ready(_)), peer == file);
+    }
 }
 
 #[test]
@@ -611,6 +946,7 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
         ..Meta::default()
     };
     let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
     let folder = b
         .add_children(
             root,
@@ -646,18 +982,18 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     b.root_parents.insert(nested, chain.into());
     let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
     let marks = Selection::capture(&scan, 1, &[folder, NodeId(2), nested].into());
-    let result =
-        Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {}, |_| Ok(()));
+    let result = Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {});
     assert_eq!(result.unwrap_err(), Error::Overlap);
     // Unmarked, the nested tree is still attached inside the blocked scope.
     let marks = Selection::capture(&scan, 1, &[folder, NodeId(2)].into());
-    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}, |_| Ok(()));
+    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {});
     assert_eq!(result.unwrap_err(), Error::Overlap);
 
     // An already-visited alias and a marked file under the directory's
     // other spelling are not independent, even in one arena tree.
     let mut b = ScanBuilder::new();
     let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
     let same = Meta { ino: 2, ..dir };
     let alias = b
         .add_children(
@@ -695,6 +1031,6 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
         .unwrap();
     let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
     let marks = Selection::capture(&scan, 1, &[alias, child].into());
-    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}, |_| Ok(()));
+    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {});
     assert_eq!(result.unwrap_err(), Error::Overlap);
 }

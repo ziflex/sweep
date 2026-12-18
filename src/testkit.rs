@@ -70,6 +70,9 @@ impl GateHandle {
 /// Counters observed by tests.
 #[derive(Debug, Default)]
 pub struct MemStats {
+    /// Every provider entry point, including non-directory reads.
+    #[cfg(test)]
+    pub(crate) reads: AtomicUsize,
     pub opens: AtomicUsize,
     pub open_now: AtomicUsize,
     pub open_max: AtomicUsize,
@@ -516,6 +519,23 @@ impl MemFs {
             .walk(&nodes, path.as_bytes(), false, SysOp::Lstat)
             .expect("path");
         nodes[idx].meta.btime = btime;
+        nodes[idx].meta.epoch_birth = false;
+        drop(nodes);
+        self
+    }
+
+    /// Models a regular file whose creation and modification times were
+    /// both explicitly reported as the Unix epoch.
+    pub fn reported_epoch(&self, path: &str) -> &MemFs {
+        let mut nodes = self.nodes();
+        let (idx, _) = self
+            .walk(&nodes, path.as_bytes(), false, SysOp::Lstat)
+            .expect("path");
+        let meta = &mut nodes[idx].meta;
+        assert_eq!(meta.kind, Kind::File);
+        meta.btime = 0;
+        meta.mtime = 0;
+        meta.epoch_birth = true;
         drop(nodes);
         self
     }
@@ -530,6 +550,7 @@ impl MemFs {
             .expect("path");
         let mut meta = nodes[idx].meta;
         meta.btime += 1_000_000_000;
+        meta.epoch_birth = false;
         meta.nlink = 1;
         meta.size = allocated;
         meta.allocated = allocated;
@@ -688,6 +709,8 @@ impl Drop for MemDir {
 
 impl DirReader for MemDir {
     fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError> {
+        #[cfg(test)]
+        self.stats.reads.fetch_add(1, Ordering::SeqCst);
         let mut n = 0;
         while self.pos < self.entries.len() && n < max {
             if let Some((after, errno)) = self.fail_after
@@ -718,6 +741,8 @@ impl Provider for MemFs {
     type Dir = MemDir;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
+        #[cfg(test)]
+        self.stats.reads.fetch_add(1, Ordering::SeqCst);
         let raw = bytes(path);
         self.pass_gate(&self.resolve_gates, raw);
         let mut comps = split(raw);
@@ -784,6 +809,8 @@ impl Provider for MemFs {
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
+        #[cfg(test)]
+        self.stats.reads.fetch_add(1, Ordering::SeqCst);
         if let Some(e) = self.lstat_fault(bytes(path)) {
             return Err(e);
         }
@@ -793,6 +820,8 @@ impl Provider for MemFs {
     }
 
     fn open_dir(&self, path: &Path, expect: FileId) -> Result<MemDir, FsError> {
+        #[cfg(test)]
+        self.stats.reads.fetch_add(1, Ordering::SeqCst);
         let raw = bytes(path).to_vec();
         self.pass_gate(&self.gates, &raw);
         let panics = self.faults.lock().unwrap().panic_open.contains_key(&raw);

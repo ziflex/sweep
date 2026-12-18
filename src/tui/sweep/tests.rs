@@ -124,6 +124,15 @@ fn first_call_uncertainty_is_not_no_effect() {
         ..Default::default()
     };
     let dir = b.add_tree(b"/r", &meta, State::Scanned).unwrap();
+    b.root_parents.insert(
+        dir,
+        [crate::storage::AllocId {
+            dev: 1,
+            ino: 9,
+            btime: 1,
+        }]
+        .into(),
+    );
     let file = Meta {
         kind: Kind::File,
         ino: 2,
@@ -152,7 +161,7 @@ fn first_call_uncertainty_is_not_no_effect() {
                 uncertainty: Some(engine::Error::Uncertain),
             }],
             removed: 0,
-            stopped: Some((Some(id), engine::Error::Uncertain)),
+            stopped: Some((Some(id), engine::Error::Uncertain.into())),
             interrupted_step: None,
         });
         assert_eq!(record.outcome, Outcome::Uncertain);
@@ -181,7 +190,10 @@ struct Fake {
     gate: Option<(Sender<()>, Receiver<()>)>,
 }
 impl engine::Backend for Fake {
-    fn inspect(
+    fn begin(&mut self, _: &engine::Request, _: &CancelToken) -> Result<(), engine::Error> {
+        Ok(())
+    }
+    fn enter_directory(
         &mut self,
         _: &ScanResult,
         _: crate::storage::Node<'_>,
@@ -197,7 +209,10 @@ impl engine::Backend for Fake {
         &mut self,
         step: engine::Step<'_>,
         _: &CancelToken,
-    ) -> Result<engine::Attempt, engine::Error> {
+    ) -> Result<engine::Attempt, engine::InspectionFailure> {
+        if matches!(self.behavior, Behavior::Reject) {
+            return Err(engine::Error::Changed.into());
+        }
         let index = self.calls.fetch_add(1, Ordering::SeqCst);
         if let Some((entered, release)) = self.gate.take() {
             entered.send(()).unwrap();
@@ -248,13 +263,11 @@ fn fixture_case(fs: Arc<MemFs>, behavior: Behavior, block: bool) -> Case {
     let (release, rx) = bounded(1);
     let network = fs.clone();
     let counter = calls.clone();
-    let opens = AtomicUsize::new(0);
     t.rt.fixture_sweep(Arc::new(move || {
-        let first = opens.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(Box::new(Fake {
             fs: network.clone(),
             calls: counter.clone(),
-            behavior: if first { Behavior::Remove } else { behavior },
+            behavior,
             gate: block.then(|| (tx.clone(), rx.clone())),
         }))
     }));
@@ -331,7 +344,8 @@ fn confirmation_footer_owns_the_last_two_rows() {
             }
             right = col;
             if h == 10 {
-                assert!(rows[7].contains("Protection checks passed"), "{frame}");
+                assert!(rows[2].contains("checks each entry as it goes"), "{frame}");
+                assert!(rows[3].contains("won't undo earlier deletions"), "{frame}");
             }
         }
         t.resize(w, h + 1);
@@ -352,9 +366,9 @@ fn preview_pages_and_large_counters_preserve_both_choices() {
     prompt(&mut t);
     t.key(KeyCode::End);
     let last = t.render();
-    assert!(last.lines().nth(8).unwrap().ends_with("2 / 7"));
+    assert!(last.lines().nth(8).unwrap().ends_with("2 / 5"));
     t.resize(80, 24);
-    assert!(t.render().lines().nth(22).unwrap().ends_with("1 / 5"));
+    assert!(t.render().lines().nth(22).unwrap().ends_with("1 / 4"));
     t.resize(39, 9);
     t.resize(40, 10);
     assert_eq!(t.render(), last);
@@ -364,14 +378,14 @@ fn preview_pages_and_large_counters_preserve_both_choices() {
         t.rt.app.sweep.lines = (1..=len).map(|i| format!("line {i}")).collect();
         t.key(KeyCode::Home);
         t.key(KeyCode::PageDown);
-        assert_eq!(t.render().lines().nth(2), Some(" line 7"));
+        assert_eq!(t.render().lines().nth(4), Some(" line 5"));
         t.key(KeyCode::PageUp);
-        assert_eq!(t.render().lines().nth(2), Some(" line 1"));
+        assert_eq!(t.render().lines().nth(4), Some(" line 1"));
         t.key(KeyCode::End);
         t.key(KeyCode::Down);
         // Both buttons have the same width, so even five-digit counters
         // share their row in either focus state.
-        let counter = format!("{} / {len}", len - 5);
+        let counter = format!("{} / {len}", len - 3);
         for choice in [KeyCode::Right, KeyCode::Left] {
             t.key(choice);
             let screen = t.render();
@@ -493,7 +507,7 @@ fn blocked_identity_rescan_requires_confirmation_and_reconciles_marks() {
     assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Blocked));
     let screen = t.render();
     assert!(
-        screen.contains("file creation time unavailable"),
+        screen.contains("Creation time missing or epoch unverified"),
         "{screen}"
     );
     assert!(screen.contains("Blocked entry · /r/unknown"));
@@ -511,34 +525,36 @@ fn blocked_identity_rescan_requires_confirmation_and_reconciles_marks() {
 }
 
 #[test]
-fn review_is_separate_and_protections_cannot_be_confirmed() {
+fn cargo_review_is_separate_and_account_rejection_precedes_removal() {
     let Case { mut t, calls, .. } = case(Behavior::Remove, false);
     t.chars("7W");
     assert_eq!(t.app().sweep.page, Page::Closed);
     t.chars("2");
     t.rt.fixture_sweep(Arc::new(|| Err(engine::Error::Protected)));
-    t.chars("W");
-    assert!(t.pump_until(WAIT, |a| a.sweep.page == Page::Blocked));
-    assert!(t.render().contains("Protected location"));
-    t.key(KeyCode::Right);
-    t.key(KeyCode::Enter);
+    prompt(&mut t);
+    accept(&mut t);
+    finished(&mut t);
+    let screen = t.render();
+    assert!(screen.contains("Protected location") && screen.contains("3 unattempted"));
+    assert!(!screen.contains("Review remaining"));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-fn gated_preflight(preparing: bool) -> Case {
+fn gated_review_or_account_check(preparing: bool) -> Case {
     let mut c = case(Behavior::Remove, false);
     let (tx, entered) = bounded(1);
     let (release, rx) = bounded(1);
     c.entered = entered;
     c.release = release;
+    if preparing {
+        c.t.rt.manual.prepare_gate = Some((tx, rx));
+        return c;
+    }
     let fs = c.fs.clone();
     let calls = c.calls.clone();
-    let opens = AtomicUsize::new(0);
     c.t.rt.fixture_sweep(Arc::new(move || {
-        if opens.fetch_add(1, Ordering::SeqCst) == usize::from(!preparing) {
-            tx.send(()).unwrap();
-            rx.recv_timeout(WAIT).unwrap();
-        }
+        tx.send(()).unwrap();
+        rx.recv_timeout(WAIT).unwrap();
         Ok(Box::new(Fake {
             fs: fs.clone(),
             calls: calls.clone(),
@@ -557,7 +573,7 @@ fn rapid_prepare_cancel_keeps_one_outstanding_job() {
         release,
         calls,
         ..
-    } = gated_preflight(true);
+    } = gated_review_or_account_check(true);
     let marks = t.app().selection.set.clone();
     let revision = t.app().sweep.revision;
     t.chars("W");
@@ -592,7 +608,7 @@ fn rapid_prepare_cancel_keeps_one_outstanding_job() {
 }
 
 #[test]
-fn stop_before_or_after_confirmation_during_preflight() {
+fn stop_during_snapshot_review_or_account_check() {
     for preparing in [true, false] {
         let Case {
             mut t,
@@ -600,7 +616,7 @@ fn stop_before_or_after_confirmation_during_preflight() {
             release,
             calls,
             ..
-        } = gated_preflight(preparing);
+        } = gated_review_or_account_check(preparing);
         if preparing {
             t.chars("W");
         } else {
@@ -921,7 +937,7 @@ fn gated_call_retains_result_and_blocks_conflicts() {
     prompt(&mut t);
     accept(&mut t);
     entered.recv_timeout(WAIT).unwrap();
-    assert!(t.pump_until(WAIT, |a| a.sweep.progress == "Deleting permanently"));
+    assert!(t.pump_until(WAIT, |a| a.sweep.progress == "Verifying and deleting"));
     assert_eq!(t.rt.manual.progress.capacity(), Some(1));
     assert_eq!(t.rt.manual.done.capacity(), Some(1));
     t.chars("W rR7");
@@ -954,7 +970,7 @@ fn ctrl_c_escalates_only_on_press_while_cancelling() {
                 calls,
                 ..
             } = if preparing {
-                gated_preflight(true)
+                gated_review_or_account_check(true)
             } else {
                 case(Behavior::Remove, true)
             };

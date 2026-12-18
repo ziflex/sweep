@@ -1,10 +1,14 @@
 //! The only native mutation boundary. No arbitrary path or recursive primitive.
-use super::{live::mount_status, meta_from_stat};
-use crate::execute::{
-    Attempt, Backend, CheckSource, Error, InspectionFailure, Observation, Step, check, component,
-    parent_id, protected,
+use super::{
+    attributes::{self, LookupError},
+    live::mount_status,
+    meta_from_stat,
 };
-use crate::platform::{Meta, attrbuf};
+use crate::execute::{
+    Attempt, Backend, CheckSource, Error, InspectionFailure, Observation, Request, Step, check,
+    component, parent_id, protected,
+};
+use crate::platform::Meta;
 use crate::scanner::CancelToken;
 use crate::storage::{AllocId, Node, ScanResult};
 use rustix::fd::{AsRawFd, OwnedFd};
@@ -92,42 +96,6 @@ fn verify_path(fd: &OwnedFd, expected: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-// Exact spelling matters even on a case-insensitive, normalizing volume.
-// Query one binding rather than enumerating a wide parent for every unlink.
-fn spelling(fd: &OwnedFd, name: &CStr) -> Result<(), Error> {
-    let mut attrs = libc::attrlist {
-        bitmapcount: 5,
-        reserved: 0,
-        commonattr: libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME,
-        volattr: 0,
-        dirattr: 0,
-        fileattr: 0,
-        forkattr: 0,
-    };
-    let mut bytes = [0u8; 2048];
-    // SAFETY: name is terminated, the descriptor is live and both buffers are
-    // writable for the requested lengths. No pointers escape this call.
-    let rc = unsafe {
-        libc::getattrlistat(
-            fd.as_raw_fd(),
-            name.as_ptr(),
-            (&raw mut attrs).cast(),
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-            libc::FSOPT_NOFOLLOW.into(),
-        )
-    };
-    if rc != 0 {
-        return Err(last_io_error());
-    }
-    let mut out = Vec::with_capacity(1);
-    attrbuf::parse(&bytes, 1, &mut out).map_err(|_| Error::Incomplete)?;
-    if out.first().is_none_or(|x| x.name != name.to_bytes()) {
-        return Err(Error::Changed);
-    }
-    Ok(())
-}
-
 fn volume(fd: &OwnedFd) -> Result<[i32; 2], Error> {
     let v = fs::fstatfs(fd).map_err(io)?;
     if v.f_flags & (libc::MNT_LOCAL | libc::MNT_RDONLY) as u32 != libc::MNT_LOCAL as u32
@@ -161,6 +129,16 @@ pub(crate) struct Native {
     home_id: AllocId,
     parents: HashMap<AllocId, Stamp>,
     decrements: HashMap<AllocId, u32>,
+    #[cfg(test)]
+    pub(crate) visits: Visits,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Visits {
+    pub membership: usize,
+    pub emptiness: usize,
+    pub leaves: usize,
 }
 
 impl Native {
@@ -193,6 +171,8 @@ impl Native {
             home_id,
             parents: HashMap::new(),
             decrements: HashMap::new(),
+            #[cfg(test)]
+            visits: Visits::default(),
         })
     }
 
@@ -237,12 +217,19 @@ impl Native {
         {
             return Err(Error::Changed);
         }
-        if !removing && !self.parents.contains_key(&expected) {
+        if !self.parents.contains_key(&expected) {
             verify_chain(scan, n, parent, source, cancel)?;
         }
         check(cancel)?;
         *source = CheckSource::Entry;
-        spelling(&fd, &name)?;
+        // Look up the stored spelling without enumerating siblings. For an
+        // epoch file this same lookup must independently attest the times.
+        let attrs = attributes::named(&fd, &name, n.epoch_birth()).map_err(|e| match e {
+            LookupError::Io(errno) => Error::Io(errno),
+            LookupError::Changed => Error::Changed,
+            LookupError::Missing if n.epoch_birth() => Error::UnverifiedEpoch,
+            LookupError::Missing => Error::Incomplete,
+        })?;
         check(cancel)?;
         let m = entry(&fd, &name)?;
         if m.dev != before.dev {
@@ -250,6 +237,9 @@ impl Native {
         }
         if n.kind() != m.kind || n.object_id() != Some(object(m)) || n.mode() != m.mode {
             return Err(Error::Changed);
+        }
+        if n.epoch_birth() && !attributes::matches_epoch(attrs, m) {
+            return Err(Error::UnverifiedEpoch);
         }
         if n.is_dir() {
             check(cancel)?;
@@ -289,12 +279,22 @@ impl Native {
             if stamp(m, vol) != expected_dir {
                 return Err(Error::Changed);
             }
+            #[cfg(test)]
+            if removing {
+                self.visits.emptiness += 1;
+            } else {
+                self.visits.membership += 1;
+            }
             members(scan, n, &child, removing, cancel)?;
             check(cancel)?;
             if stamp(stat(&child)?, vol) != expected_dir {
                 return Err(Error::Changed);
             }
         } else {
+            #[cfg(test)]
+            {
+                self.visits.leaves += 1;
+            }
             let removed = self.decrements.get(&object(m)).copied().unwrap_or_default();
             if m.size != n.logical()
                 || m.mtime != n.mtime_ns()
@@ -323,13 +323,11 @@ impl Native {
         {
             return Err(Error::Changed);
         }
-        // A failed inspection must leave no partially verified parent
-        // stamp for a later sibling in the same read-only pass.
-        if !removing {
-            self.parents.insert(expected, current);
-            if n.is_dir() {
-                self.parents.insert(object(m), stamp(m, vol));
-            }
+        // A standalone file can be the first binding of its parent. Only
+        // publish verified stamps, including for a newly entered directory.
+        self.parents.entry(expected).or_insert(current);
+        if n.is_dir() && !removing {
+            self.parents.insert(object(m), stamp(m, vol));
         }
         Ok(Binding {
             fd,
@@ -432,7 +430,11 @@ struct Binding {
 }
 
 impl Backend for Native {
-    fn inspect(
+    fn begin(&mut self, request: &Request, cancel: &CancelToken) -> Result<(), Error> {
+        request.protect_home(&self.home, self.home_id, cancel)
+    }
+
+    fn enter_directory(
         &mut self,
         scan: &ScanResult,
         n: Node<'_>,
@@ -444,9 +446,16 @@ impl Backend for Native {
             .map_err(|error| InspectionFailure { source, error })
     }
 
-    fn apply(&mut self, step: Step<'_>, cancel: &CancelToken) -> Result<Attempt, Error> {
+    fn apply(
+        &mut self,
+        step: Step<'_>,
+        cancel: &CancelToken,
+    ) -> Result<Attempt, InspectionFailure> {
         let (scan, n) = step.entry();
-        let b = self.bind(scan, n, true, &mut CheckSource::Entry, cancel)?;
+        let mut source = CheckSource::Entry;
+        let b = self
+            .bind(scan, n, true, &mut source, cancel)
+            .map_err(|error| InspectionFailure { source, error })?;
         let flags = if n.is_dir() {
             AtFlags::REMOVEDIR
         } else {
