@@ -394,7 +394,11 @@ targets::tests::config_files
 targets::tests::malformed_configuration_falls_back
 targets::tests::probes_run_in_parallel
 
-native cli Presentation wording, column defaults and CLI dispatch use native CLI tests. Escaping is covered in text.
+A probe-admission Close admission against concurrent acquisition and drain only admitted supervisors, never a callback retained by a blocked read.
+cli::probes::tests::close_rejects_new_work_while_admitted_supervisors_drain
+cli::probes::tests::shutdown_ignores_a_callback_held_by_a_blocked_read
+
+native cliPresentation wording, column defaults and CLI dispatch use native CLI tests. Escaping is covered in text.
 cli::progress::tests::line_is_sanitized_truncated_and_abbreviated
 cli::progress::tests::width_from_columns
 cli::tests::report_only_options_select_the_report
@@ -416,6 +420,7 @@ targets::file::tests::sockets_devices_and_directories_are_rejected
 targets::file::tests::symlink_to_regular_file_is_followed
 
 native processes Requires native child processes, process groups, signals or descriptor accounting.
+targets::probe::tests::cancellation_either_side_of_spawn
 targets::probe::tests::cancellation_is_prompt
 targets::probe::tests::descendant_escaping_the_group_cannot_pin_the_probe
 targets::probe::tests::descendant_holding_stdout_does_not_pin_the_probe

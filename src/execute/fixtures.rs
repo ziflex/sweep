@@ -685,7 +685,7 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
         home: home.to_owned(),
         getenv: Arc::new(|_| None),
         read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
-        probe: Arc::new(|_, _| panic!("unexpected probe")),
+        probe: Arc::new(|_, _, _| panic!("unexpected probe")),
         volume_of: Arc::new(crate::platform::darwin::volume_of),
     };
     let mut t = Harness::new(Engine::new(Darwin::new(reader), 2), cfg, env, 120, 24);

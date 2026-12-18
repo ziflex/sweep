@@ -205,6 +205,8 @@ The toolchain is pinned in `rust-toolchain.toml`.
 |---|---|
 | Build | `cargo build --locked --release` |
 | Isolated arm64 candidate | `python3 -B scripts/release_candidate.py` ([scope and checks](docs/release-build.md)) |
+| Local package rehearsal | `python3 -B scripts/release_candidate.py --package DIR` (fresh DIR outside the checkout; [rehearsal](docs/release-build.md#local-package-rehearsal)) |
+| Third-party notices | `python3 -B scripts/release_candidate.py --check-notices` |
 | Format | `cargo fmt` (verify: `cargo fmt --check`) |
 | Lint | `cargo clippy --locked --all-targets --all-features -- -D warnings` |
 | Tests | `cargo test --locked --all-targets` |
@@ -219,6 +221,11 @@ The toolchain is pinned in `rust-toolchain.toml`.
 ## Verification requirements before a change is done
 
 * fmt, clippy `-D warnings`, all tests and the release build pass locally.
+* Dependency or toolchain changes update `packaging/third-party.toml` and
+  keep `--check-notices` green. Review the license files of every new
+  crate, and never mark an obligation resolved without its license
+  material. Changes to packaging keep `scripts/test_release_archive.py`
+  green and its fixtures synthetic: never execute a fixture binary.
 * For each new or renamed portable library test, review its invariant and
   update the exact ID in `scripts/miri.txt`. Run `python3 scripts/miri.py --check`
   to compare with Linux Miri discovery. Keep full native workloads and

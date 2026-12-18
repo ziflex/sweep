@@ -51,7 +51,7 @@ fn env() -> DriverEnv {
         home: PathBuf::from("/home/u"),
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
-        probe: Arc::new(|_: &str, _: &[&str]| -> Option<String> { panic!("probes must not run") }),
+        probe: Arc::new(|_, _, _| -> Option<String> { panic!("probes must not run") }),
         volume_of: Arc::new(|p: &Path| -> Result<Volume, FsError> {
             if p.starts_with("/r") || p.starts_with("/s") {
                 Ok(Volume {
@@ -1362,6 +1362,57 @@ fn ended(exited: &crossbeam_channel::Receiver<()>) -> bool {
 
 fn exits(t: &Harness) -> [crossbeam_channel::Receiver<()>; 2] {
     [t.rt.driver_exited().clone(), t.rt.queries_exited().clone()]
+}
+
+#[test]
+fn replacement_discovery_finishes_before_a_cancelled_probe_returns() {
+    use crossbeam_channel::bounded;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for interrupt in [true, false] {
+        let (enter, entered) = bounded(1);
+        let (release, gate) = bounded(0);
+        let (finish, finished) = bounded(1);
+        let first = AtomicBool::new(true);
+        let mut e = env();
+        e.probe = Arc::new(move |name, _, stopped| {
+            if name != "go" {
+                return None;
+            }
+            let path = if first.swap(false, Ordering::SeqCst) {
+                enter.send(()).unwrap();
+                gate.recv_timeout(WAIT).unwrap();
+                finish.send(stopped()).unwrap();
+                "/r/apps"
+            } else {
+                assert!(!stopped());
+                "/r/cache"
+            };
+            Some(format!("/go\n/mod\n{path}"))
+        });
+        let mut cfg = config(&["/r"]);
+        cfg.request.probe = true;
+        let mut t = Harness::new(Engine::new(fixture(), 2), cfg, e, 120, 30);
+        entered.recv_timeout(WAIT).unwrap();
+        if interrupt {
+            ctrl(&mut t, 'c');
+            assert!(t.pump_until(WAIT, |a| matches!(a.phase, Phase::Failed(_))));
+        }
+        // A replacement also cancels the old generation without Ctrl+C.
+        t.key(KeyCode::Char('r'));
+        assert!(t.settle());
+        let current = res(&t);
+        release.send_timeout((), WAIT).unwrap();
+        assert!(finished.recv_timeout(WAIT).unwrap());
+        // A new query exercises the UI after the old callback returned.
+        t.key(KeyCode::Char('6'));
+        assert!(t.settle());
+        assert_eq!(t.app().generation, 2);
+        assert!(Arc::ptr_eq(&current, &res(&t)));
+        let labels = &t.app().analysis().unwrap().classification;
+        let tag = |path| labels.tag(&current, node(&t, path)).unwrap();
+        assert_eq!(tag("/r/cache").unwrap().rule().id, "go.buildcache");
+        assert!(tag("/r/apps").is_none());
+    }
 }
 
 #[test]

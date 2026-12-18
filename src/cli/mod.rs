@@ -7,13 +7,16 @@
 //! [`Deps`], so the whole CLI runs in-process against the in-memory
 //! filesystem in tests.
 
+mod probes;
 mod progress;
+
+pub use probes::Probes;
 
 use crate::platform::{ErrClass, FsError, Provider, Volume};
 use crate::report::{self, Meta, Options, RootLabel, SortKey, TextOptions};
 use crate::scanner::{self, CancelToken, Engine, Exclude, ScanError, ScanOptions};
 use crate::storage::{RootStatus, ScanResult};
-use crate::targets::{self, Presence, ProbeFn};
+use crate::targets::{self, Presence};
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
@@ -28,6 +31,36 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_INTERRUPTED: i32 = 130;
+
+#[cfg(target_os = "macos")]
+pub use crate::platform::darwin::signals::Listener as SignalListener;
+
+/// Register once at process startup. Only the listener thread touches
+/// `repeated`. Keyboard Ctrl+C in raw mode stays in the input loop.
+/// Hold the returned listener until exit: dropping it leaves SIGINT,
+/// SIGTERM and SIGHUP ignored ([`SignalListener`]).
+#[cfg(target_os = "macos")]
+pub fn install_signals(
+    cancel: CancelToken,
+    slot: Arc<crate::tui::TuiSlot>,
+) -> std::io::Result<SignalListener> {
+    let mut repeated = false;
+    crate::platform::darwin::signals::listen(move || {
+        // Decide before waking the UI so this signal cannot force the
+        // report wait that its own cancellation just started.
+        let action = slot.on_signal(repeated);
+        repeated = true;
+        cancel.cancel();
+        if let crate::tui::terminal::Signal::Exit(summary) = action {
+            if let Some(summary) = summary {
+                let mut err = std::io::stderr().lock();
+                let _ = writeln!(err, "{summary}");
+                let _ = err.flush();
+            }
+            std::process::exit(EXIT_INTERRUPTED);
+        }
+    })
+}
 
 /// Build description.
 #[derive(Debug, Clone, Default)]
@@ -47,7 +80,7 @@ pub type GetEnv = Arc<dyn Fn(&str) -> Option<std::ffi::OsString> + Send + Sync>;
 /// Configuration file reader (see [`targets::ReadConfig`]).
 pub type ReadFile = Arc<targets::ReadConfig<'static>>;
 /// Tool query runner, used only with `--probe`.
-pub type Probe = Arc<ProbeFn<'static>>;
+pub type Probe = Arc<targets::DiscoveryProbe>;
 /// Volume of a path (`statfs`); shared because the explorer looks volumes
 /// up on the worker pool.
 pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
@@ -545,9 +578,13 @@ impl<P: Provider> Deps<'_, P> {
         let cancel = self.cancel.clone();
         engine
             .run_blocking(&self.cancel, move || {
-                targets::resolve_observed(home, &*getenv, &*read_file, probe_fn.as_deref(), &|| {
-                    cancel.is_cancelled()
-                })
+                targets::resolve_discovery(
+                    home,
+                    &*getenv,
+                    &*read_file,
+                    probe_fn.as_deref(),
+                    &|| cancel.is_cancelled(),
+                )
             })
             .map_err(|e| match e {
                 ScanError::Interrupted => Fail::Exit(

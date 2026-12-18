@@ -30,7 +30,7 @@ use std::sync::Arc;
 /// Environment lookup, configuration reader and probe for target discovery.
 pub type GetEnv = Arc<dyn Fn(&str) -> Option<std::ffi::OsString> + Send + Sync>;
 pub type ReadFile = Arc<targets::ReadConfig<'static>>;
-pub type Probe = Arc<targets::ProbeFn<'static>>;
+pub type Probe = Arc<targets::DiscoveryProbe>;
 /// `statfs` of the volume holding a path.
 pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
 
@@ -370,7 +370,7 @@ fn discover<P: Provider>(
     let probe = s.request.probe.then(|| env.probe.clone());
     let cancel = s.cancel.clone();
     let resolved = engine.run_blocking(&s.cancel, move || {
-        targets::resolve_observed(home, &*getenv, &*read_file, probe.as_deref(), &|| {
+        targets::resolve_discovery(home, &*getenv, &*read_file, probe.as_deref(), &|| {
             cancel.is_cancelled()
         })
     })?;

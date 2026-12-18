@@ -20,7 +20,8 @@
 mod config;
 pub(crate) mod file;
 mod observation;
-pub use observation::{ConfigRead, ReadConfig, Resolution, resolve_observed};
+pub(crate) use observation::resolve_discovery;
+pub use observation::{ConfigRead, DiscoveryProbe, ReadConfig, Resolution, resolve_observed};
 pub(crate) use observation::{Dependency, Evidence, InputState, Trace};
 mod probe;
 mod registry;

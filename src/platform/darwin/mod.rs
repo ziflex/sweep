@@ -25,6 +25,7 @@ pub mod live;
 pub mod processes;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub(crate) mod removal;
+pub(crate) mod signals;
 mod volumes;
 
 pub use volumes::{volume_of, volumes};

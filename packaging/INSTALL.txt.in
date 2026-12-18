@@ -1,0 +1,160 @@
+Sweep @VERSION@ for macOS on Apple silicon
+===========================================
+
+Sweep measures storage on your Mac and lets you explore it in a terminal.
+Scanning, reports, marks and Cargo Review only read. In the interactive
+explorer Sweep can also permanently delete entries you mark, but only after
+a preview and a separate confirmation. Deletion bypasses the Trash. There
+is no backup, rollback or undo.
+
+This folder contains:
+
+    sweep                     the program, for Apple silicon (arm64)
+    LICENSE                   the MIT license for Sweep
+    THIRD-PARTY-NOTICES.txt   licenses of the components built into sweep
+    INSTALL.txt               this guide
+
+You need an Apple silicon Mac and Terminal. You do not need Rust,
+developer tools, an administrator account or sudo.
+
+
+1. Check the download
+---------------------
+
+Open Terminal in the folder that holds the ZIP and the SHA256SUMS file from
+the same release, then run:
+
+    shasum -a 256 -c SHA256SUMS
+
+It must print "sweep-@VERSION@-aarch64-apple-darwin.zip: OK". Any other
+result means the file is damaged or different. Delete it and download it
+again. A matching checksum shows that the ZIP is intact, not who
+published it.
+
+
+2. Extract
+----------
+
+    ditto -x -k sweep-@VERSION@-aarch64-apple-darwin.zip .
+
+This creates the folder sweep-@VERSION@-aarch64-apple-darwin.
+
+
+3. Install for your account
+---------------------------
+
+These commands copy sweep into ~/.local/bin. They refuse to replace a file
+or link that is already there. To replace an older Sweep, see Upgrade.
+
+    mkdir -p "$HOME/.local/bin"
+    if [ -e "$HOME/.local/bin/sweep" ] || [ -L "$HOME/.local/bin/sweep" ]; then
+      echo "sweep: $HOME/.local/bin/sweep already exists; see Upgrade" >&2; false
+    else
+      cp sweep-@VERSION@-aarch64-apple-darwin/sweep "$HOME/.local/bin/sweep"
+    fi
+
+Do not remove the quarantine attribute or change macOS security settings
+to run Sweep. If macOS refuses to open it, stop and report the message.
+
+
+4. Put it on your PATH
+----------------------
+
+For the current Terminal session:
+
+    export PATH="$HOME/.local/bin:$PATH"
+
+To keep this for new sessions of zsh, the default macOS shell, add the
+same line to ~/.zprofile once. The initial newline keeps the export on
+its own line even if the file ends with a comment:
+
+    printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zprofile"
+
+Check which file runs and how it was built:
+
+    command -v sweep
+    sweep version
+
+The first command prints your home folder followed by /.local/bin/sweep.
+The second prints the version, source commit, build date, compiler and
+platform.
+
+
+5. First use
+------------
+
+Reports only read. Start with a small project folder:
+
+    sweep scan . --depth 1 --top 10
+    sweep explore .
+
+In the explorer, use the arrows and Enter, ? for help and q to quit.
+Permanent deletion needs marks, a preview and a deliberate confirmation.
+Read "Optional permanent deletion" in the Sweep README first.
+
+
+Cargo and manual installs
+-------------------------
+
+"cargo install" puts a separate copy in ~/.cargo/bin. Keep only one. To
+list every copy on your PATH, in the order the shell tries them:
+
+    which -a sweep
+
+Remove a Cargo copy with "cargo uninstall sweep". Remove this manual copy
+as shown under Uninstall.
+
+
+Upgrade
+-------
+
+Check and extract the new release as in steps 1 and 2. Then, in the folder
+that holds the new extracted folder, keep the current program as
+sweep.previous and install the new one:
+
+    if [ -e "$HOME/.local/bin/sweep.previous" ] || [ -L "$HOME/.local/bin/sweep.previous" ]; then
+      echo "sweep: move $HOME/.local/bin/sweep.previous aside first" >&2; false
+    else
+      mv "$HOME/.local/bin/sweep" "$HOME/.local/bin/sweep.previous" &&
+        cp sweep-@VERSION@-aarch64-apple-darwin/sweep "$HOME/.local/bin/sweep"
+    fi
+
+Run "sweep version" to confirm the new version.
+
+
+Roll back
+---------
+
+Only run this command if you successfully completed Upgrade above and
+that upgrade created sweep.previous from your previous installation:
+
+    mv "$HOME/.local/bin/sweep.previous" "$HOME/.local/bin/sweep"
+
+
+Uninstall
+---------
+
+Remove only the copy you installed manually:
+
+    rm "$HOME/.local/bin/sweep"
+
+A fresh install does not create sweep.previous. If you deliberately kept
+a previous version during an upgrade, inspect ~/.local/bin/sweep.previous
+and remove it separately when you no longer need it for rollback.
+
+If you added the PATH line to ~/.zprofile only for Sweep, remove it with a
+text editor. Sweep keeps no settings, caches or background services.
+
+
+Privacy
+-------
+
+Sweep reads names and metadata. To locate developer tools it can read a
+few Go, npm and Homebrew configuration files and keeps only their location
+settings. Its reports can include sensitive paths, so check them before
+you share them. Sweep runs no other programs unless you pass --probe, and
+it has no network features. macOS can ask before Sweep reads protected
+folders. Sweep never asks for administrator access.
+
+Report problems at https://github.com/ziflex/sweep/issues with the output
+of "sweep version" and your macOS version. Remove private paths first.

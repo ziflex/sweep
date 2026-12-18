@@ -736,7 +736,7 @@ fn review(c: &mut Criterion) {
         home: "/r".into(),
         getenv: Arc::new(|_| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
-        probe: Arc::new(|_, _| None),
+        probe: Arc::new(|_, _, _| None),
         volume_of: Arc::new(|_| {
             Err(sweep::platform::FsError::os(
                 sweep::platform::SysOp::Lstat,

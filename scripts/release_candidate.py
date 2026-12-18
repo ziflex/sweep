@@ -1,46 +1,40 @@
 #!/usr/bin/env python3
-"""Build and verify the committed Sweep executable. See docs/release-build.md."""
+"""Build, verify and package the committed Sweep executable. See docs/release-build.md."""
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
 
+import release_archive as archive
+from release_archive import MARKER, Failure, aliases, require  # noqa: F401 (re-exported)
+
 ROOT = Path(__file__).resolve().parents[1]
 SMOKE = "tui::sweep::tests::pty::release::smoke"
-MARKER = "sweep-candidate-"
-
-
-class Failure(Exception):
-    """Only fixed categories, never native error messages or paths."""
-
-
-def require(condition, category):
-    if not condition:
-        raise Failure(category)
+REPORT = "REHEARSAL-NOT-FOR-DISTRIBUTION.txt"
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+# The rehearsal shell may write only below its own directory.
+GUARD = """(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath (param "WRITABLE")) (literal "/dev/null"))
+"""
+INCOMPLETE_PLAN = b"sweep: scan incomplete (see scan_totals.skipped in the JSON output)\n"
 
 
 def run(category, *args, cwd=ROOT, env=None, data=None):
     result = subprocess.run(args, cwd=cwd, env=env, input=data, capture_output=True)
     require(result.returncode == 0, category)
     return result.stdout
-
-
-def aliases(path):
-    # rustc, Cargo and the linker may use different spellings of one root.
-    for root in {path.absolute(), path.resolve()}:
-        yield root
-        for prefix in ("tmp", "var", "etc"):
-            private = Path("/private") / prefix
-            if root.is_relative_to(private):
-                yield Path("/") / prefix / root.relative_to(private)
 
 
 def local_roots():
@@ -66,22 +60,14 @@ def check_paths(binary, roots):
     except OSError:
         raise Failure("binary input") from None
     require(raw, "empty binary")
-    matches = [
-        label for label, path in roots.items()
-        if any(os.fsencode(alias) in raw for alias in aliases(path))
-    ]
-    # Also catches shortened synthetic paths after the build lab is gone.
-    if MARKER.encode() in raw:
-        matches.append("synthetic prefix")
+    matches = archive.private_matches(raw, roots)
     require(not matches, "embedded paths (" + ", ".join(matches) + ")")
     return raw
 
 
 def verify(binary, roots):
     raw = check_paths(binary, roots)
-    # Little-endian, 64-bit Mach-O, CPU_TYPE_ARM64, MH_EXECUTE.
-    require(len(raw) >= 32 and raw[:8] == bytes.fromhex("cffaedfe0c000001")
-            and int.from_bytes(raw[12:16], "little") == 2, "arm64 Mach-O")
+    require(archive.is_arm64_executable(raw), "arm64 Mach-O")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -95,7 +81,27 @@ def remap(roots):
     return "\x1f".join(flags)
 
 
-def build(lab, output):
+@dataclass
+class Build:
+    lab: Path
+    src: Path
+    home: Path
+    cache: Path
+    tmp: Path
+    env: dict
+    roots: dict
+    cargo: list
+    sha: str
+    date: str
+    pin: str
+    version: str
+    binary: Path
+    symbols: Path
+    digest: str
+
+
+def prepare(lab):
+    """Export, build and check the committed revision. One build path only."""
     require(platform.system() == "Darwin" and platform.machine() == "arm64",
             "native macOS arm64 host")
     sha = run("revision", "git", "rev-parse", "HEAD").decode().strip()
@@ -107,8 +113,8 @@ def build(lab, output):
     tmp = lab / "sweep-candidate-temp"
     for directory in (src, home, cache, tmp):
         directory.mkdir()
-    archive = run("source export", "git", "archive", "--format=tar", sha)
-    run("source extraction", "/usr/bin/tar", "-xf", "-", cwd=src, data=archive)
+    archive_bytes = run("source export", "git", "archive", "--format=tar", sha)
+    run("source extraction", "/usr/bin/tar", "-xf", "-", cwd=src, data=archive_bytes)
     pin = tomllib.loads((src / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
     version = tomllib.loads((src / "Cargo.toml").read_text())["package"]["version"]
     roots = local_roots()
@@ -157,23 +163,623 @@ def build(lab, output):
             and len(children) == 1 and children[0]["name"] == "sample"
             and children[0]["logical_bytes"] == 5, "synthetic scan")
     require(verify(binary, roots) == digest, "pre-PTY digest")
-    print("version, help and JSON passed · checking confined PTY", flush=True)
+    return Build(lab, src, home, cache, tmp, env, roots, cargo, sha, date, pin, version,
+                 binary, symbols, digest)
 
+
+def smoke(b):
     # The supervisor needs the actual account home. Its existing sandbox
     # launcher supplies a different synthetic HOME to the production binary.
-    log = run("confined release PTY", *cargo, "test", "--locked", "--lib", SMOKE,
-              "--", "--ignored", "--exact", cwd=src,
-              env=dict(env, HOME=str(roots["home"])))
+    log = run("confined release PTY", *b.cargo, "test", "--locked", "--lib", SMOKE,
+              "--", "--ignored", "--exact", cwd=b.src,
+              env=dict(b.env, HOME=str(b.roots["home"])))
     require(f"test {SMOKE} ... ok".encode() in log.splitlines(), "missing PTY pass")
-    require(verify(binary, roots) == digest, "post-PTY digest")
+
+
+def candidate(lab, output):
+    b = prepare(lab)
+    print("version, help and JSON passed · checking confined PTY", flush=True)
+    smoke(b)
+    require(verify(b.binary, b.roots) == b.digest, "post-PTY digest")
     if output is not None:
         output.mkdir()
-        shutil.copytree(symbols, output / "symbols/sweep.dSYM")
+        shutil.copytree(b.symbols, output / "symbols/sweep.dSYM")
         (output / "bin").mkdir()
         saved = output / "bin/sweep"
-        shutil.copy2(binary, saved)
-        require(verify(saved, roots) == digest, "saved executable digest")
+        shutil.copy2(b.binary, saved)
+        require(verify(saved, b.roots) == b.digest, "saved executable digest")
     print("confined PTY passed · digest unchanged")
+
+
+# Third-party notices -----------------------------------------------------
+
+def dependency_graph(cargo, cwd, env):
+    """Locked target graph and package details. Paths stay internal."""
+    # Callers such as CI may force colour, which decorates the tree output.
+    env = dict(env, CARGO_TERM_COLOR="never")
+
+    def tree(edges):
+        return archive.parse_tree(run(
+            "dependency graph", *cargo, "tree", "--locked", "-e", edges, "--target",
+            archive.TARGET, "--prefix", "none", "--format", "{p}", cwd=cwd, env=env,
+        ).decode())
+    graph = tree("normal,build")
+    linked = tree("normal,no-proc-macro")
+    meta = json.loads(run("dependency metadata", *cargo, "metadata", "--locked",
+                          "--format-version", "1", "--filter-platform", archive.TARGET,
+                          cwd=cwd, env=env))
+    details, dirs = {}, {}
+    for package in meta["packages"]:
+        if not str(package.get("source") or "").startswith("registry+"):
+            continue
+        key = (package["name"], package["version"])
+        directory = Path(package["manifest_path"]).parent
+        dirs[directory] = key
+        if key not in graph:
+            continue
+        files = sorted(entry.name for entry in directory.iterdir()
+                       if archive.LICENSE_FILE.match(entry.name))
+        for name in files:
+            require((directory / name).is_file() and not (directory / name).is_symlink(),
+                    f"notice source ({archive.label(key)})")
+        details[key] = {
+            "license": package.get("license") or "",
+            "files": files,
+            "authors": package.get("authors") or [],
+            "repository": package.get("repository"),
+            "texts": {name: (directory / name).read_bytes() for name in files},
+        }
+    return graph, linked, details, dirs
+
+
+def notices(inventory, graph, linked, details, sysroot, version, lock_digest, *, pin):
+    blockers = archive.check_coverage(inventory, graph, linked, details, pin)
+    try:
+        std = archive.html_text((sysroot / inventory["std"]["notice"]).read_bytes())
+        fallbacks = {
+            name: archive.license_text(
+                (sysroot / "share/doc/rust/licenses" / f"{name}.txt").read_bytes(), name)
+            for name in {o["fallback"] for o in inventory["obligations"].values()}
+        }
+    except OSError:
+        raise Failure("toolchain notice") from None
+    text = archive.render_notices(version, inventory, details, std, fallbacks, lock_digest)
+    return blockers, text
+
+
+def check_notices():
+    """CI and local: the reviewed inventory covers the locked target graph."""
+    pin = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+    lock = (ROOT / "Cargo.lock").read_bytes()
+    inventory = archive.load_inventory((ROOT / "packaging/third-party.toml").read_text())
+    archive.check_lockfile(inventory, lock.decode(), version)
+    cargo = ["cargo", f"+{pin}"]
+    env = dict(os.environ)
+    graph, linked, details, _ = dependency_graph(cargo, ROOT, env)
+    missing = sorted(graph - inventory["packages"].keys())
+    for key in missing:
+        found = details.get(key, {})
+        role = "linked" if key in linked else "build-time"
+        files = ", ".join(json.dumps(f) for f in found.get("files", []))
+        print(f'suggested entry: {{ name = "{key[0]}", version = "{key[1]}", license = '
+              f'{json.dumps(found.get("license", ""))}, role = "{role}", files = [{files}] }}')
+    sysroot = Path(os.fsdecode(run("sysroot", "rustc", f"+{pin}", "--print", "sysroot",
+                                   env=env).strip()))
+    blockers, _ = notices(inventory, graph, linked, details, sysroot, version,
+                          hashlib.sha256(lock).hexdigest(), pin=pin)
+    print(f"notices cover {len(graph)} crates ({len(linked)} linked, "
+          f"{len(graph) - len(linked)} build-time) and the Rust standard library")
+    names = sorted({name for _, name in blockers})
+    print(f"open notice obligations: {len(blockers)} crates"
+          + (f" ({', '.join(names)}); they block distribution" if blockers else ""))
+
+
+# Package -----------------------------------------------------------------
+
+def capture(*args, cwd, env):
+    try:
+        return subprocess.run(args, cwd=cwd, env=env, capture_output=True)
+    except OSError:
+        raise Failure("native tool") from None
+
+
+def field_lines(text):
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+def platform_evidence(b, lock, tool_env):
+    """Sanitized facts about the build host and executable. No paths."""
+    raw = b.binary.read_bytes()
+    macho = archive.inspect_macho(raw)
+    rustc = dict(line.split(": ", 1) for line in run(
+        "compiler", "rustc", f"+{b.pin}", "-vV", cwd=b.src, env=b.env
+    ).decode().splitlines()[1:] if ": " in line)
+    cargo = run("cargo version", *b.cargo, "-V", cwd=b.src, env=b.env).decode().strip()
+    os_version = run("host OS", "/usr/bin/sw_vers", "-productVersion", env=tool_env)
+    os_build = run("host OS", "/usr/bin/sw_vers", "-buildVersion", env=tool_env)
+    sdk = run("SDK", "/usr/bin/xcrun", "--show-sdk-version", env=tool_env)
+    sdk_build = run("SDK", "/usr/bin/xcrun", "--show-sdk-build-version", env=tool_env)
+    shown = capture("/usr/bin/codesign", "-dv", "--verbose=2", str(b.binary),
+                    cwd=b.lab, env=tool_env)
+    require(shown.returncode == 0, "signature details")
+    fields = field_lines(shown.stderr.decode(errors="replace"))
+    directory = fields.get("CodeDirectory v", "")
+    flags = directory.split("flags=", 1)[1].split(" ", 1)[0] if "flags=" in directory else ""
+    checked = capture("/usr/bin/codesign", "--verify", "--strict", str(b.binary),
+                      cwd=b.lab, env=tool_env)
+    require(checked.returncode == 0, "signature verification")
+    assessed = capture("/usr/sbin/spctl", "--assess", "--type", "execute", str(b.binary),
+                       cwd=b.lab, env=tool_env)
+    return {
+        "Source": f"{b.sha} ({b.date})",
+        "Version": b.version,
+        "Cargo.lock SHA-256": hashlib.sha256(lock).hexdigest(),
+        "Compiler": f"rustc {rustc.get('release', '?')} ({rustc.get('commit-hash', '?')[:9]} "
+                    f"{rustc.get('commit-date', '?')}), LLVM {rustc.get('LLVM version', '?')}, "
+                    f"host {rustc.get('host', '?')}",
+        "Cargo": cargo,
+        "Build host": f"macOS {os_version.decode().strip()} ({os_build.decode().strip()}), "
+                      f"{platform.machine()}",
+        "SDK": f"{sdk.decode().strip()} ({sdk_build.decode().strip()})",
+        "Mach-O": f"{macho['architecture']} executable, deployment target "
+                  f"{macho['deployment_target']} (observed), SDK {macho['sdk']}, "
+                  f"linker tool version {macho['linker']}",
+        "Oldest macOS tested": f"{os_version.decode().strip()} (this build host only)",
+        "Linked libraries": ", ".join(macho["libraries"]),
+        "Signature": f"{fields.get('Signature', '?')}, flags {flags or '?'}, "
+                     f"TeamIdentifier {fields.get('TeamIdentifier', '?')}; "
+                     "codesign --verify --strict passed",
+        "Gatekeeper assessment (informational)":
+            "accepted" if assessed.returncode == 0
+            else f"rejected (spctl status {assessed.returncode})",
+    }
+
+
+def digest_of(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def snapshot(root):
+    """Include identity so replacing a file with identical bytes is visible."""
+    found = {}
+    for directory, dirs, files in os.walk(root):
+        for name in dirs + files:
+            path = Path(directory) / name
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                content = os.readlink(path)
+            elif stat.S_ISDIR(info.st_mode):
+                content = None
+            else:
+                require(stat.S_ISREG(info.st_mode), "rehearsal file type")
+                content = digest_of(path)
+            found[path.relative_to(root)] = (info.st_dev, info.st_ino, info.st_mode, content)
+    return found
+
+
+class Rehearsal:
+    """Synthetic homes and a write-confined shell. Nothing outside the lab."""
+
+    def __init__(self, lab):
+        self.base = lab / "rehearsal"
+        self.tmp = self.base / "tmp"
+        self.tmp.mkdir(parents=True)
+        self.outside = lab / "rehearsal-outside-probe"
+
+    def home(self, name):
+        home = self.base / name
+        (home / "Downloads").mkdir(parents=True)
+        (home / ".local/bin").mkdir(parents=True)
+        return home
+
+    def shell(self, home, script, *args, path=SYSTEM_PATH, cwd=None):
+        env = {"HOME": str(home), "PATH": path, "TMPDIR": str(self.tmp), "TERM": "dumb",
+               "SHELL": "/bin/zsh"}
+        result = capture("/usr/bin/sandbox-exec", "-D", f"WRITABLE={self.base}", "-p", GUARD,
+                         "/bin/zsh", "-f", "-e", "-c", script, "zsh", *args,
+                         cwd=cwd or home / "Downloads", env=env)
+        return result.returncode, result.stdout, result.stderr
+
+    def ok(self, category, home, script, *args, **kwargs):
+        code, out, err = self.shell(home, script, *args, **kwargs)
+        require(code == 0, category)
+        return out, err
+
+    def confine(self, home):
+        inside = self.base / "inside-probe"
+        script = 'if : > "$1" 2>/dev/null; then exit 97; fi\n: > "$2"\nprint -r -- "$PATH"'
+        out, _ = self.ok("rehearsal confinement", home, script, str(self.outside), str(inside))
+        require(out == f"{SYSTEM_PATH}\n".encode(), "rehearsal environment")
+        require(not os.path.lexists(self.outside) and inside.is_file(),
+                "rehearsal confinement")
+
+
+def json_report(category, out, err, kind):
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        raise Failure(category) from None
+    require(doc.get("schema_version") == 1 and doc.get("kind") == kind, category)
+    return doc
+
+
+def first_run(r, home, steps, b, expected_path):
+    """Version, help, scans and reports through PATH, with explicit paths."""
+    path = steps["path"] + "\n"
+    out, err = r.ok("installed version", home, path + steps["which"], cwd=home)
+    expected = f"sweep {b.version} (commit {b.sha[:12]}, {b.date}) rustc {b.pin} macos/aarch64"
+    require(out.decode() == f"{expected_path}\n{expected}\n" and not err,
+            "installed version provenance")
+    out, err = r.ok("installed help", home, path + "sweep --help", cwd=home)
+    require(b"Usage: sweep" in out and b"explore" in out and not err, "installed help")
+    out, err = r.ok("installed scan", home,
+                    path + "sweep scan fixture --json --no-progress", cwd=home)
+    doc = json_report("installed scan", out, err, "scan")
+    children = {c["name"]: c for c in doc["roots"][0]["entry"]["children"]}
+    require(doc["scan"]["complete"] and doc["totals"]["files"] == 5 and not err
+            and children.get("sample", {}).get("logical_bytes") == 5
+            and "project" in children, "installed scan")
+    out, err = r.ok("guide scan", home, path + steps["scan"], cwd=home / "fixture")
+    require(b"sample" in out and not err, "guide scan")
+    out, err = r.ok("artifacts report", home,
+                    path + "sweep artifacts fixture/project --json --no-progress", cwd=home)
+    doc = json_report("artifacts report", out, err, "artifacts")
+    require(doc["scan"]["complete"] and not err and any(
+        a["rule"] == "rust.target" and a["path"].endswith("/project/target")
+        and a["confidence"] == "recognized" for a in doc["artifacts"]), "artifacts report")
+    out, err = r.ok("plan report", home, path + "sweep plan fixture/project --json "
+                    "--no-progress --exclude omit.log", cwd=home)
+    doc = json_report("plan report", out, err, "plan")
+    require(doc["read_only"] is True and doc["scan"]["complete"] is False
+            and doc["scan_totals"]["skipped"] == 1 and doc["counts"]["potential"] == 1
+            and doc["issues"]["total"] == 0, "plan report")
+    require(err == INCOMPLETE_PLAN, "plan warning")
+
+
+def check_collision(r, home, source, steps, setup):
+    """The documented install refuses to replace what is already there."""
+    target = home / ".local/bin/sweep"
+    setup(target)
+    before = snapshot(home)
+    code, _, err = r.shell(home, steps["install"], cwd=source)
+    require(code != 0 and b"already exists" in err, "collision refusal")
+    require(snapshot(home) == before, "collision preserved")
+
+
+def check_backup(r, home, source, steps, setup, digest, *, try_upgrade):
+    """A backup path can belong to someone else even on a fresh install."""
+    installed = home / ".local/bin/sweep"
+    setup(installed.with_name("sweep.previous"))
+    before = snapshot(home)
+    r.ok("fresh install", home, steps["install"], cwd=source)
+    current = snapshot(home)
+    require(digest_of(installed) == digest
+            and current.keys() - before.keys() == {installed.relative_to(home)}
+            and before.items() <= current.items(), "fresh install preserved backup")
+    if try_upgrade:
+        code, _, err = r.shell(home, steps["upgrade"], cwd=source)
+        require(code != 0 and b"aside first" in err, "occupied backup refusal")
+        require(snapshot(home) == current, "occupied backup preserved")
+    r.ok("fresh uninstall", home, steps["uninstall"])
+    require(snapshot(home) == before, "fresh uninstall preserved backup")
+
+
+def check_profile(r, home, steps):
+    profile = home / ".zprofile"
+    before = profile.read_bytes() if profile.exists() else b""
+    expected = before + b'\nexport PATH="$HOME/.local/bin:$PATH"\n'
+    r.ok("guide profile", home, steps["profile"])
+    require(profile.read_bytes() == expected, "guide profile")
+    # Start a new shell with the original PATH. The session export would
+    # otherwise hide a profile line swallowed by a preceding comment.
+    out, _ = r.ok("profile PATH", home,
+                  '. "$HOME/.zprofile"\ncommand -v sweep\nprint -r -- "$PATH"')
+    directory = home / ".local/bin"
+    require(out == f"{directory}/sweep\n{directory}:{SYSTEM_PATH}\n".encode(), "profile PATH")
+    return expected
+
+
+def package(lab, dest):
+    b = prepare(lab)
+    print("version, help and JSON passed · packaging", flush=True)
+    tool_env = {"PATH": SYSTEM_PATH, "HOME": str(b.home), "TMPDIR": str(b.tmp)}
+    lock = (b.src / "Cargo.lock").read_bytes()
+    inventory = archive.load_inventory((b.src / "packaging/third-party.toml").read_text())
+    archive.check_lockfile(inventory, lock.decode(), b.version)
+    evidence = platform_evidence(b, lock, tool_env)
+    print(f"evidence · {evidence['Build host']} · SDK {evidence['SDK']} · "
+          f"{evidence['Mach-O']}", flush=True)
+
+    graph, linked, details, dirs = dependency_graph(b.cargo, b.src, b.env)
+    # Independent observation: every registry crate the build compiled, from
+    # the dependency file of each compilation unit.
+    registry = b.cache / "registry" / "src"
+    compiled = set()
+    for depfile in sorted((b.src / "target/release").rglob("*.d")):
+        for name in archive.depinfo_paths(depfile.read_text()):
+            path = Path(name)
+            if path.is_relative_to(registry):
+                parts = path.relative_to(registry).parts
+                require(len(parts) >= 3, "dependency info")
+                key = dirs.get(registry / parts[0] / parts[1])
+                require(key in graph, "dependency info coverage")
+                compiled.add(key)
+    require(linked <= compiled, "dependency info coverage")
+    blockers, notice_text = notices(inventory, graph, linked, details, b.roots["sysroot"],
+                                    b.version, hashlib.sha256(lock).hexdigest(), pin=b.pin)
+    names = sorted({name for _, name in blockers})
+    print(f"notices · {len(graph)} crates ({len(linked)} linked) · "
+          f"{len(compiled)} compiled crates in dep-info covered · "
+          f"{len(blockers)} open obligations" + (f" ({', '.join(names)})" if names else ""),
+          flush=True)
+
+    evidence["Notice coverage"] = (
+        f"{len(graph)} crates ({len(linked)} linked, {len(graph) - len(linked)} build-time), "
+        f"{len(compiled)} compiled")
+    if graph - compiled:
+        evidence["Build-time entries absent from dep-info"] = ", ".join(
+            archive.label(key) for key in sorted(graph - compiled))
+
+    # Stage the approved inputs.
+    stage = lab / "stage"
+    top = stage / archive.package_name(b.version)
+    top.mkdir(parents=True)
+    guide = archive.render_guide((b.src / "packaging/INSTALL.txt.in").read_text(), b.version)
+    steps = archive.guide_steps(guide, b.version)
+    shutil.copyfile(b.binary, top / "sweep")
+    shutil.copyfile(b.src / "LICENSE", top / "LICENSE")
+    (top / "INSTALL.txt").write_text(guide, encoding="utf-8")
+    (top / "THIRD-PARTY-NOTICES.txt").write_text(notice_text, encoding="utf-8")
+    for member, mode in archive.MODES.items():
+        os.chmod(top / member, mode)
+    os.chmod(top, archive.DIRECTORY_MODE)
+    approved = archive.inspect_tree(stage, b.version)
+    evidence["THIRD-PARTY-NOTICES.txt SHA-256"] = approved["THIRD-PARTY-NOTICES.txt"][1]
+    require(approved["sweep"][1] == b.digest and verify(top / "sweep", b.roots) == b.digest,
+            "staged executable digest")
+    for member in archive.MODES:
+        if member != archive.EXECUTABLE:
+            data = (top / member).read_bytes()
+            archive.check_text(data, member)
+            archive.require_clear(data, b.roots, member)
+
+    # Archive once, then check what will ship before anything extracts it.
+    out = lab / "out"
+    out.mkdir()
+    zipped = out / archive.archive_name(b.version)
+    run("archive creation", "/usr/bin/ditto", "-c", "-k", "--norsrc", "--noextattr",
+        "--noqtn", "--noacl", "--keepParent", str(top), str(zipped), cwd=stage, env=tool_env)
+    zip_digest = digest_of(zipped)
+    sums = out / "SHA256SUMS"
+    sums.write_text(archive.sums_text(zip_digest, zipped.name), encoding="ascii")
+    archive.check_sums(sums, zipped)
+    require(run("checksum tool", "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS",
+                cwd=out, env=tool_env) == f"{zipped.name}: OK\n".encode(), "checksum tool")
+    archive.inspect_zip(zipped, b.version, b.roots, approved)
+    size = zipped.stat().st_size
+    print(f"{zipped.name} · {size} bytes · ZIP SHA-256 {zip_digest} · gate passed", flush=True)
+
+    extracted = lab / "extracted"
+    extracted.mkdir()
+
+    def ditto(source, destination):
+        run("archive extraction", "/usr/bin/ditto", "-x", "-k", str(source),
+            str(destination), cwd=destination, env=tool_env)
+
+    archive.verify_then_extract(zipped, sums, b.version, b.roots, approved, extracted,
+                                ditto, reference=stage)
+    extracted_binary = extracted / archive.package_name(b.version) / "sweep"
+    require(verify(extracted_binary, b.roots) == b.digest, "extracted executable digest")
+    print("extracted with ditto · tree, modes and payloads match the staged inputs",
+          flush=True)
+
+    # Rehearse the packaged guide in synthetic homes.
+    r = Rehearsal(lab)
+    home = r.home("home")
+    r.confine(home)
+    downloads = home / "Downloads"
+    for source in (zipped, sums):
+        shutil.copyfile(source, downloads / source.name)
+    (home / ".zprofile").write_text("# existing profile\n")
+    (home / ".local/bin/unrelated-tool").write_text("unrelated\n")
+    competitor = home / "opt/bin/sweep"
+    competitor.parent.mkdir(parents=True)
+    competitor.write_text("#!/bin/sh\necho competing copy\nexit 1\n")  # never executed
+    os.chmod(competitor, 0o755)
+    fixture = home / "fixture"
+    (fixture / "project/target").mkdir(parents=True)
+    (fixture / "sample").write_bytes(b"sweep")
+    (fixture / "project/Cargo.toml").write_text('[package]\nname = "fixture"\n')
+    (fixture / "project/target/CACHEDIR.TAG").write_text(
+        "Signature: 8a477f597d28d172789f06886806bc55\n")
+    (fixture / "project/target/data").write_bytes(b"build bytes")
+    (fixture / "project/omit.log").write_bytes(b"excluded")
+    path_a, path_b = SYSTEM_PATH, f"{SYSTEM_PATH}:{home}/opt/bin"
+    installed_path = home / ".local/bin/sweep"
+    for tool in ("cargo", "rustup", "rustc", "sweep"):
+        require(shutil.which(tool, path=f"{home}/.local/bin:{path_a}") is None,
+                "minimal PATH")
+    r.ok("minimal PATH", home, 'for tool in cargo rustup rustc sweep; do\n'
+         '  if command -v "$tool" >/dev/null; then exit 98; fi\ndone')
+    out, _ = r.ok("competing copy", home, "command -v sweep", path=path_b)
+    require(out == f"{competitor}\n".encode(), "competing copy")
+    competitor_bytes = competitor.read_bytes()
+
+    archive.check_sums(downloads / "SHA256SUMS", downloads / zipped.name)
+    archive.inspect_zip(downloads / zipped.name, b.version, b.roots, approved)
+    out, err = r.ok("guide checksum", home, steps["verify"])
+    require(out == f"{zipped.name}: OK\n".encode() and not err, "guide checksum")
+    r.ok("guide extraction", home, steps["extract"])
+    archive.inspect_tree(downloads, b.version, approved, stage,
+                         siblings=(zipped.name, "SHA256SUMS"))
+    before = snapshot(home)
+    _, err = r.ok("guide install", home, steps["install"])
+    require(not err, "guide install")
+    info = os.lstat(installed_path)
+    require(info.st_uid == os.getuid() and oct(info.st_mode & 0o7777) == "0o755"
+            and info.st_nlink == 1 and os.path.isfile(installed_path)
+            and not os.path.islink(installed_path), "installed file")
+    require(verify(installed_path, b.roots) == b.digest, "installed executable digest")
+    identity = (info.st_dev, info.st_ino)
+    profile = check_profile(r, home, steps)
+    for name, initial in (("absent", None), ("unterminated", b"# existing profile")):
+        other = r.home(f"profile-{name}")
+        if initial is not None:
+            (other / ".zprofile").write_bytes(initial)
+        r.ok("profile install", other, steps["install"], cwd=downloads)
+        check_profile(r, other, steps)
+    out, _ = r.ok("PATH order", home, steps["path"] + "\n" + steps["copies"], path=path_b)
+    require(out == f"{installed_path}\n{competitor}\n".encode(), "PATH order")
+    first_run(r, home, steps, b, installed_path)
+    require(os.lstat(installed_path).st_ino == identity[1], "installed identity")
+    added = {Path(".local/bin/sweep")}
+    changed = {Path(".zprofile")}
+    now = snapshot(home)
+    require(set(now) - set(before) == added and not set(before) - set(now)
+            and {k for k in before if before[k] != now[k]} == changed,
+            "home changes after first use")
+    print("installed from the packaged guide · PATH resolves the installed copy · "
+          "first run and scan, artifacts and plan reports passed", flush=True)
+
+    # The supervisor launches target/release/sweep. Use the installed bytes.
+    blocked = []
+    replaced = os.lstat(b.binary)
+    b.binary.unlink()
+    shutil.copyfile(installed_path, b.binary)
+    os.chmod(b.binary, 0o755)
+    copied = os.lstat(b.binary)
+    require(copied.st_ino != replaced.st_ino
+            and b.binary.read_bytes() == installed_path.read_bytes(), "PTY copy")
+    require(verify(b.binary, b.roots) == b.digest, "pre-PTY digest")
+    try:
+        smoke(b)
+    except Failure as error:
+        blocked.append(str(error))
+        print(f"BLOCKED · {error} · continuing independent checks", flush=True)
+    require(os.lstat(b.binary).st_ino == copied.st_ino
+            and verify(b.binary, b.roots) == b.digest
+            and verify(installed_path, b.roots) == b.digest, "post-PTY digest")
+    if not blocked:
+        print("confined PTY on the installed bytes passed · digest unchanged", flush=True)
+
+    # Refuse silent replacement.
+    source = downloads
+    for name, setup in (
+        ("file", lambda t: (t.write_text("#!/bin/sh\necho existing\n"), os.chmod(t, 0o755))),
+        ("link", lambda t: (t.parent.parent.joinpath("decoy").mkdir(),
+                            t.parent.parent.joinpath("decoy/sweep").write_text("decoy\n"),
+                            t.symlink_to("../decoy/sweep"))),
+        ("dangling", lambda t: t.symlink_to("../missing/sweep")),
+    ):
+        check_collision(r, r.home(f"collision-{name}"), source, steps, setup)
+        check_backup(r, r.home(f"fresh-{name}"), source, steps, setup, b.digest,
+                     try_upgrade=False)
+        check_backup(r, r.home(f"upgrade-{name}"), source, steps, setup, b.digest,
+                     try_upgrade=True)
+
+    # Upgrade, roll back and uninstall with the packaged guide.
+    upgrade = downloads / "upgrade"
+    upgrade.mkdir()
+    for item in (zipped, sums):
+        shutil.copyfile(item, upgrade / item.name)
+    archive.check_sums(upgrade / "SHA256SUMS", upgrade / zipped.name)
+    archive.inspect_zip(upgrade / zipped.name, b.version, b.roots, approved)
+    r.ok("upgrade checksum", home, steps["verify"], cwd=upgrade)
+    r.ok("upgrade extraction", home, steps["extract"], cwd=upgrade)
+    archive.inspect_tree(upgrade, b.version, approved, stage,
+                         siblings=(zipped.name, "SHA256SUMS"))
+    r.ok("guide upgrade", home, steps["upgrade"], cwd=upgrade)
+    previous = home / ".local/bin/sweep.previous"
+    saved = os.lstat(previous)
+    upgraded = os.lstat(installed_path)
+    require((saved.st_dev, saved.st_ino) == identity
+            and (upgraded.st_dev, upgraded.st_ino) != identity
+            and verify(installed_path, b.roots) == b.digest, "upgrade result")
+    out, _ = r.ok("upgraded version", home, steps["path"] + "\nsweep version")
+    require(out.decode().startswith(f"sweep {b.version} "), "upgraded version")
+    r.ok("guide rollback", home, steps["rollback"])
+    restored = os.lstat(installed_path)
+    require((restored.st_dev, restored.st_ino) == identity
+            and not os.path.lexists(previous), "rollback result")
+    r.ok("guide uninstall", home, steps["uninstall"])
+    code, out, _ = r.shell(home, steps["path"] + "\ncommand -v sweep")
+    require(code != 0 and not out and not os.path.lexists(installed_path), "uninstall PATH")
+    out, _ = r.ok("competing copy survives", home, steps["path"] + "\ncommand -v sweep",
+                  path=path_b)
+    require(out == f"{competitor}\n".encode() and competitor.read_bytes() == competitor_bytes,
+            "competing copy survives")
+    require((home / ".local/bin/unrelated-tool").read_text() == "unrelated\n"
+            and (home / ".zprofile").read_bytes() == profile, "unrelated files survive")
+    print("collisions refused · occupied backups preserved · upgrade, rollback and uninstall passed · "
+          "unrelated and competing files intact", flush=True)
+    require(not blocked, "blocked: " + ", ".join(blocked))
+
+    report = rehearsal_report(b, evidence, zipped.name, size, zip_digest, blockers,
+                              inventory)
+    publish(dest, zipped, sums, b.symbols, report, zip_digest, tool_env)
+    print(report, end="")
+    print("published private rehearsal output")
+
+
+def rehearsal_report(b, evidence, name, size, zip_digest, blockers, inventory):
+    lines = [
+        "LOCAL REHEARSAL - NOT FOR DISTRIBUTION",
+        "Unsigned (linker ad hoc signature only) and not notarized. Keep this",
+        "directory private. symbols/ holds private debugging symbols.",
+        "",
+        f"Archive: {name}",
+        f"Archive size: {size} bytes",
+        f"Archive SHA-256: {zip_digest}",
+        "Executable SHA-256 (built, staged, archived, extracted, installed and",
+        f"  PTY-tested): {b.digest}",
+    ]
+    lines += [f"{key}: {value}" for key, value in evidence.items()]
+    lines.append(f"Open notice obligations (block distribution): {len(blockers)}")
+    for name in sorted({reason for _, reason in blockers}):
+        crates = ", ".join(label for label, reason in blockers if reason == name)
+        lines.append(f"  [{name}] {crates}")
+    lines += [
+        "Checks: version provenance, help, schema v1 scan, Mach-O load commands,",
+        "  notices coverage, staging, ditto archive, SHA256SUMS (Python and shasum),",
+        "  archive gate, ditto extraction, tree and payload comparison, guide",
+        "  checksum, extraction, install, PATH, profile, first run, scan, artifacts",
+        "  and plan reports, confined PTY smoke on installed bytes, collision",
+        "  refusals, occupied backup preservation, upgrade, rollback and uninstall.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def publish(dest, zipped, sums, symbols, report, zip_digest, tool_env):
+    """Write verified files only. Leave nothing that looks verified on failure."""
+    dest.mkdir(mode=0o700)
+    try:
+        shutil.copyfile(zipped, dest / zipped.name)
+        shutil.copyfile(sums, dest / "SHA256SUMS")
+        shutil.copytree(symbols, dest / "symbols/sweep.dSYM")
+        archive.check_sums(dest / "SHA256SUMS", dest / zipped.name)
+        require(digest_of(dest / zipped.name) == zip_digest, "published archive digest")
+        require(run("checksum tool", "/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS",
+                    cwd=dest, env=tool_env) == f"{zipped.name}: OK\n".encode(),
+                "published checksum")
+        (dest / REPORT).write_text(report, encoding="utf-8")
+    except BaseException:
+        for name in (REPORT, zipped.name, "SHA256SUMS"):
+            if os.path.lexists(dest / name):
+                os.unlink(dest / name)
+        if os.path.lexists(dest / "symbols"):
+            shutil.rmtree(dest / "symbols")
+        dest.rmdir()
+        raise
+
+
+def package_destination(path):
+    dest = path.absolute()
+    require(not os.path.lexists(dest), "output exists")
+    require(dest.parent.is_dir(), "output parent")
+    require(not dest.resolve().is_relative_to(ROOT), "output inside checkout")
+    require(os.geteuid() != 0, "ordinary account")
+    return dest
 
 
 def main():
@@ -181,6 +787,12 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--output", type=Path, help="keep verified files in a new directory")
     mode.add_argument("--check", type=Path, help="check existing executable bytes only")
+    mode.add_argument("--package", type=Path,
+                      help="build, package and rehearse installation; write the "
+                           "private rehearsal ZIP, SHA256SUMS and symbols to a new "
+                           "directory outside the checkout")
+    mode.add_argument("--check-notices", action="store_true",
+                      help="check packaging/third-party.toml against the locked graph")
     parser.add_argument("--prefix", action="append", type=Path, default=[],
                         help="additional build root to reject with --check, such as a "
                              "checkout outside your home directory (repeatable)")
@@ -190,10 +802,19 @@ def main():
             roots = local_roots()
             roots.update({f"extra-{i}": p for i, p in enumerate(args.prefix)})
             print("arm64 Mach-O · paths clear · SHA-256", verify(args.check, roots))
+        elif args.check_notices:
+            require(not args.prefix, "prefix requires check mode")
+            check_notices()
         else:
             require(not args.prefix, "prefix requires check mode")
+            dest = None if args.package is None else package_destination(args.package)
+            if dest is not None:
+                os.umask(0o022)
             with tempfile.TemporaryDirectory(dir="/private/tmp", prefix=MARKER) as lab:
-                build(Path(lab), args.output)
+                if dest is None:
+                    candidate(Path(lab), args.output)
+                else:
+                    package(Path(lab), dest)
     except Failure as error:
         print(f"FAIL · {error}", file=sys.stderr)
         return 1

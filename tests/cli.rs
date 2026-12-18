@@ -66,9 +66,8 @@ impl Env {
             .read_file
             .clone()
             .unwrap_or_else(|| Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())));
-        let probe: cli::Probe = Arc::new(|_: &str, _: &[&str]| -> Option<String> {
-            panic!("probe must not run in these tests")
-        });
+        let probe: cli::Probe =
+            Arc::new(|_, _, _| -> Option<String> { panic!("probe must not run in these tests") });
         let volume_of: cli::VolumeOf = Arc::new(|p: &Path| -> Result<Volume, FsError> {
             if p.starts_with("/home/u") {
                 Ok(Volume {
@@ -624,17 +623,17 @@ fn cancellation_during_target_discovery_is_prompt() {
     let mut e = Env::new();
     e.read_file = Some(Arc::new(move |_: &Path, _| {
         let _ = entered_tx.try_send(());
-        let _ = release_rx.recv(); // a read that never completes
+        let _ = release_rx.recv_timeout(Duration::from_secs(10)); // held past CLI return
         Err(sweep::targets::ConfigError::Cancelled)
     }));
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
     let canceller = std::thread::spawn(move || {
-        entered_rx.recv().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         c2.cancel();
     });
     let t = std::time::Instant::now();
-    assert_eq!(e.run_with(cancel, &["--json"]), 130);
+    assert_eq!(e.run_with(cancel, &["--json", "--probe"]), 130);
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     assert!(e.out.is_empty(), "no report without a scan: {}", e.out);
     assert!(
@@ -1053,49 +1052,137 @@ fn binary_exit_codes_and_clean_json() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("sweep 0.1.0"));
 }
 
-/// SIGINT during a scan: partial report on stdout, exit status 130. Scans
-/// `/usr` (read-only) with one worker so the scan is still running when the
-/// signal arrives.
+/// Wait for real scan progress on a PTY. A completed scan is never evidence
+/// of interruption. Keep enough work queued after the first progress tick
+/// using synthetic entries and nonmatching filters.
 #[cfg(target_os = "macos")]
 #[test]
 fn binary_sigint_returns_partial_report() {
-    // The first exec of a freshly built binary can take hundreds of
-    // milliseconds on macOS (signature assessment); a signal arriving before
-    // `main` installed its handler would kill the process instead of testing
-    // cancellation. Warm the binary up first.
-    let warm = bin().arg("version").output().unwrap();
-    assert!(warm.status.success());
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let (_temp, root) = tmp();
+    let mut cmd = bin();
+    cmd.env_clear()
+        .env("HOME", &root)
+        .env("TERM", "xterm")
+        .args(["scan", "--json", "--workers", "1", "--depth", "0"]);
+    for i in 0..512 {
+        cmd.arg("--exclude").arg(format!("*absent-{i}"));
+        let dir = root.join(format!("group-{i}"));
+        std::fs::create_dir(&dir).unwrap();
+        for j in 0..8 {
+            std::fs::write(dir.join(format!("{}-{j}", "entry".repeat(24))), []).unwrap();
+        }
+    }
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let mut slave = std::fs::OpenOptions::new()
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    // A runtime such as ASan can write diagnostics before the first tick.
+    // Include a prefix even in ordinary runs to exercise synchronization.
+    writeln!(slave, "fixture startup diagnostic").unwrap();
+    let child = cmd
+        .arg(&root)
+        .stdout(Stdio::piped())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    drop(cmd);
+    let mut reader = std::fs::File::from(master);
+    const PROGRESS: &[u8] = b"\r\x1b[KScanning...";
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut seen = Vec::new();
+    while !seen.windows(PROGRESS.len()).any(|w| w == PROGRESS) {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("scan progress");
+        let timeout = remaining.try_into().unwrap();
+        assert_eq!(
+            poll(&mut [PollFd::new(&reader, PollFlags::IN)], Some(&timeout)).unwrap(),
+            1,
+            "no scan progress"
+        );
+        let mut chunk = [0; 1024];
+        let n = reader.read(&mut chunk).unwrap();
+        assert!(n > 0, "terminal closed before scan progress");
+        seen.extend_from_slice(&chunk[..n]);
+        assert!(seen.len() <= 65536, "excessive output before scan progress");
+    }
+    let t = Instant::now();
+    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "cancellation took {:?}",
+        t.elapsed()
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).expect("partial JSON report on stdout");
+    assert_eq!(v["kind"], "scan");
+    assert_eq!(v["scan"]["interrupted"], true);
+    assert_eq!(v["scan"]["complete"], false);
+}
+
+/// The opt-in probe must not outlive an interrupted CLI process.
+#[cfg(target_os = "macos")]
+#[test]
+fn binary_hup_stops_a_running_probe() {
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    let (_temp, root) = tmp();
+    let tool = root.join("go");
+    std::fs::write(
+        &tool,
+        "#!/bin/sh\necho $$ > \"$HOME/ready\"\nexec /bin/sleep 15\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     let child = bin()
-        .args(["scan", "--json", "--no-progress", "--workers", "1", "/usr"])
+        .env_clear()
+        .env("HOME", &root)
+        .env("PATH", &root)
+        .env("GOENV", "off")
+        .env("HOMEBREW_CACHE", root.join("cache"))
+        .env("TERM", "xterm-256color")
+        .current_dir(&root)
+        .args(["targets", "--probe", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(250));
-    let _ = std::process::Command::new("kill")
-        .arg("-INT")
-        .arg(child.id().to_string())
-        .status();
-    let t = std::time::Instant::now();
-    let out = child.wait_with_output().unwrap();
-    match out.status.code() {
-        Some(130) => {
-            let v: Value =
-                serde_json::from_slice(&out.stdout).expect("partial JSON report on stdout");
-            assert_eq!(v["scan"]["interrupted"], true);
-            assert_eq!(v["scan"]["complete"], false);
-            assert!(
-                t.elapsed() < Duration::from_secs(2),
-                "cancellation took {:?}",
-                t.elapsed()
-            );
+    let start = Instant::now();
+    let pid = loop {
+        if let Ok(text) = std::fs::read_to_string(root.join("ready"))
+            && let Some(line) = text.strip_suffix('\n')
+        {
+            break Pid::from_raw(line.parse().unwrap()).unwrap();
         }
-        Some(0) => eprintln!("scan finished before the signal arrived; nothing to check"),
-        other => panic!(
-            "unexpected exit {other:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "probe did not start"
+        );
+        std::thread::yield_now();
+    };
+    kill_process(Pid::from_child(&child), Signal::HUP).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH),
+        "probe survived cancellation"
+    );
 }
 
 /// `sweep targets` and default scans never execute go/npm/brew unless
@@ -1124,14 +1211,15 @@ fn binary_runs_no_tools_without_probe() {
     }
     let home = d.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let path = format!("{}:/usr/bin:/bin", bin_dir.display());
     let run = |args: &[&str]| {
         bin()
             .args(args)
             .env_clear()
-            .env("PATH", &path)
+            .env("PATH", &bin_dir)
             .env("HOME", &home)
-            .env_remove("GOPATH")
+            .env("GOENV", "off")
+            .env("TERM", "xterm-256color")
+            .current_dir(&home)
             .env("HOMEBREW_CACHE", home.join("brew"))
             .output()
             .unwrap()
@@ -1155,16 +1243,33 @@ fn binary_runs_no_tools_without_probe() {
         ["files", "--probe", "--json"],
         ["scan", "--probe", "--json"],
     ] {
-        let out = bin()
+        let child = bin()
             .args(args)
             .arg(&home)
             .env_clear()
             .env("HOME", &home)
-            .env("PATH", &path)
-            .output()
+            .env("PATH", &bin_dir)
+            .env("GOENV", "off")
+            .env("TERM", "xterm-256color")
+            .current_dir(&home)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        assert!(out.stderr.is_empty());
+        // With only fixtures on PATH, macOS ASan cannot find atos. Accept
+        // precisely its startup diagnostic for this process, no other output.
+        let asan = format!(
+            "=={pid}==WARN: No external symbolizers found. Symbols may be missing or unreliable.\n\
+             =={pid}==HINT: Is PATH set? Does sandbox allow file-read of /usr/bin/atos?\n"
+        );
+        assert!(
+            out.stderr.is_empty() || out.stderr == asan.as_bytes(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&out.stdout).unwrap()["kind"],
             args[0]
@@ -1175,6 +1280,12 @@ fn binary_runs_no_tools_without_probe() {
     assert_eq!(plan.status.code(), Some(0));
     assert!(!log.exists(), "planning executed an external tool");
 
+    assert!(
+        run(&["targets", "--json", "--probe", "--no-probe"])
+            .status
+            .success()
+    );
+    assert!(!log.exists(), "--no-probe must override --probe");
     let out = run(&["targets", "--json", "--probe"]);
     assert_eq!(out.status.code(), Some(0));
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
