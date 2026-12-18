@@ -639,6 +639,32 @@ fn post_confirmation_drift_never_reduces_again() {
 }
 
 #[test]
+fn unverified_immediate_parent_names_the_directory_without_offering_a_split() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/weak/f", 5, 4096).file("/r/ok", 5, 4096);
+    fs.set_btime("/r/weak", 0);
+    let (mut t, log) = setup(fs.clone(), Behavior::Remove);
+    let reads = fs.stats.reads.load(Ordering::SeqCst);
+    let f = mark(&mut t, "/r/weak/f");
+    let ok = mark(&mut t, "/r/ok");
+    t.resize(120, 30);
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(blocked.contains("2 selected · Entire request blocked"));
+    assert!(
+        blocked
+            .contains("Enclosing directory · /r/weak · Creation time missing or epoch unverified"),
+        "{blocked}"
+    );
+    assert!(!blocked.contains("s Review remaining"));
+    t.chars("s");
+    assert_eq!(t.app().sweep.page, Page::Blocked);
+    assert_eq!(t.app().selection.set, [f, ok].into());
+    assert_eq!(fs.stats.reads.load(Ordering::SeqCst), reads);
+    assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+    assert!(log.attempts.lock().unwrap().is_empty());
+}
+
+#[test]
 fn unverifiable_ancestor_blocks_only_its_group() {
     let fs = Arc::new(MemFs::new());
     fs.file("/r/weak/mid/f", 5, 4096).file("/r/ok", 5, 4096);

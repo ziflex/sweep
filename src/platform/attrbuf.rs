@@ -220,6 +220,16 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     let mut c = Cursor { buf: entry, pos: 4 };
     let returned = [c.u32()?, c.u32()?, c.u32()?, c.u32()?, c.u32()?];
     let cmn = returned[0];
+    // Unknown fields would make the end of the fixed area ambiguous,
+    // including on a row that will need reinspection.
+    if cmn & !REQ_COMMON != 0
+        || returned[1] != 0
+        || returned[2] & !REQ_DIR != 0
+        || returned[3] & !REQ_FILE != 0
+        || returned[4] != 0
+    {
+        return Err(Malformed("unknown attribute layout"));
+    }
     let mut errno = 0;
     if cmn & ATTR_CMN_ERROR != 0 {
         errno = c.u32()?;
@@ -228,7 +238,7 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
         // An entry that cannot be named cannot be represented or re-examined.
         return Err(Malformed("entry without a name"));
     }
-    let (name, name_start, name_len) = {
+    let (name, name_start) = {
         let at = c.pos;
         let off = c.i32()?;
         let nlen = c.u32()? as usize;
@@ -237,12 +247,15 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
         let raw = entry
             .get(s..s.checked_add(nlen).ok_or(Malformed("name length"))?)
             .ok_or(Malformed("name past end"))?;
-        // The length includes the terminating NUL.
-        let name = match raw.iter().position(|&b| b == 0) {
-            Some(i) => &raw[..i],
-            None => raw,
-        };
-        (name, s, nlen)
+        // Even a partial row supplies the component for a relative stat.
+        // Never let a malformed reference select a different entry by prefix.
+        let name = raw
+            .strip_suffix(&[0])
+            .ok_or(Malformed("unterminated name"))?;
+        if name.is_empty() || name.iter().any(|&b| matches!(b, 0 | b'/')) {
+            return Err(Malformed("invalid name"));
+        }
+        (name, s)
     };
     let mut m = Meta::default();
     let mut objtype = 0;
@@ -309,6 +322,9 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     } else if let Some(t) = total {
         m.size = t;
     }
+    if name_start < c.pos {
+        return Err(Malformed("name overlaps fixed attributes"));
+    }
     // Only a complete, same-record observation can disambiguate zero.
     // Directory link counts and lengths do not have file semantics.
     m.epoch_birth = m.btime == 0
@@ -319,19 +335,10 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
         && match m.kind {
             Kind::File => file & EPOCH_FILE == EPOCH_FILE && data_length.is_some() && m.nlink != 0,
             Kind::Dir => {
-                // An ambiguous attribute layout or a truncated stored
-                // component cannot corroborate the name used by stat.
                 dir & ATTR_DIR_MOUNTSTATUS != 0
                     && !m.mount_point
-                    && cmn & !REQ_COMMON == 0
-                    && dir & !REQ_DIR == 0
-                    && returned[1] == 0
                     && file == 0
-                    && returned[4] == 0
-                    && name_start >= c.pos
-                    && name_len == name.len() + 1
-                    && !matches!(name, b"" | b"." | b"..")
-                    && !name.contains(&b'/')
+                    && !matches!(name, b"." | b"..")
             }
             _ => false,
         };
@@ -694,10 +701,6 @@ mod tests {
             |s| s.mount = DIR_MNTSTATUS_MNTPOINT,
             |s| s.dir = 0,
             |s| s.file = EPOCH_FILE,
-            |s| s.cmn |= 0x10,
-            |s| s.name = b"dir\0other".to_vec(),
-            |s| s.name = b"a/b".to_vec(),
-            |s| s.name.clear(),
         ];
         for edit in edits {
             let mut bad = dir.clone();
@@ -707,12 +710,33 @@ mod tests {
         let mut missing = encode(&dir);
         missing[4..8].copy_from_slice(&dir.cmn.to_ne_bytes());
         assert!(!parse_first(&missing).unwrap().0.meta.epoch_birth);
-        let mut truncated = encode(&dir);
-        // Attribute reference length excluding the terminating NUL.
-        truncated[28..32].copy_from_slice(&(dir.name.len() as u32).to_ne_bytes());
-        assert!(!parse_first(&truncated).unwrap().0.meta.epoch_birth);
         dir.times[0] = (-1, 1_000_000_000);
         assert!(parse_first(&encode(&dir)).is_err());
+    }
+
+    #[test]
+    fn stored_names_are_validated_even_on_partial_records() {
+        for missing in [ATTR_CMN_CRTIME, ATTR_CMN_OBJTYPE, 0] {
+            let mut dir = Spec::dir(b"d", 7);
+            dir.cmn &= !missing;
+            dir.times[0] = (0, 0);
+            assert_eq!(parse_first(&encode(&dir)).unwrap().0.name, b"d");
+            let mut unknown = dir.clone();
+            unknown.cmn |= 0x10;
+            assert!(parse_first(&encode(&unknown)).is_err());
+            let mut truncated = encode(&dir);
+            // Attribute reference length excluding the terminating NUL.
+            truncated[28..32].copy_from_slice(&(dir.name.len() as u32).to_ne_bytes());
+            assert!(parse_first(&truncated).is_err());
+            let mut overlap = encode(&dir);
+            // The reference points into the device field, which starts with 7, 0.
+            overlap[24..28].copy_from_slice(&8i32.to_ne_bytes());
+            assert!(parse_first(&overlap).is_err());
+            for name in [b"d\0other".as_slice(), b"a/b", b""] {
+                dir.name = name.to_vec();
+                assert!(parse_first(&encode(&dir)).is_err());
+            }
+        }
     }
 
     #[test]

@@ -237,7 +237,7 @@ fn protected_root_blocks_only_its_group_without_live_checks() {
     let scan = protected_tree(true);
     let marks = Selection::capture(&scan, 1, &[var, cache, file].into());
     let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {});
-    assert_eq!(result.unwrap_err(), Error::Internal);
+    assert_eq!(result.unwrap_err(), Error::Internal.into());
 }
 
 #[test]
@@ -285,7 +285,13 @@ fn unknown_parent_identity_refuses_the_whole_request() {
     };
     // Without the directory above a marked tree root, no second spelling
     // of it can be recognized. Nothing may be split off.
-    assert_eq!(build(false).unwrap_err(), Error::Incomplete);
+    assert_eq!(
+        build(false).unwrap_err(),
+        InspectionFailure {
+            source: CheckSource::Enclosing(None),
+            error: Error::Incomplete,
+        }
+    );
     assert!(matches!(build(true), Ok(Preparation::Ready(_))));
 }
 
@@ -602,7 +608,7 @@ fn preparation_cancellation_discards_any_partition() {
             token.cancel();
         }
     });
-    assert_eq!(result.unwrap_err(), Error::Cancelled);
+    assert_eq!(result.unwrap_err(), Error::Cancelled.into());
 }
 
 #[test]
@@ -720,7 +726,10 @@ fn unverifiable_ancestry_blocks_only_its_group() {
     // A weak immediate parent leaves no namespace key. Nothing is split off.
     assert_eq!(
         review(&scan, &[ok, mid]).unwrap_err(),
-        Error::UnverifiedEpoch
+        InspectionFailure {
+            source: CheckSource::Enclosing(Some(folder)),
+            error: Error::UnverifiedEpoch,
+        }
     );
     let (scan, ok, _, _, f) = build(1, Some(&[TOP]));
     assert!(matches!(review(&scan, &[ok, f]), Ok(Preparation::Ready(_))));
@@ -1098,11 +1107,11 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
     let marks = Selection::capture(&scan, 1, &[folder, NodeId(2), nested].into());
     let result = Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {});
-    assert_eq!(result.unwrap_err(), Error::Overlap);
+    assert_eq!(result.unwrap_err(), Error::Overlap.into());
     // Unmarked, the nested tree is still attached inside the blocked scope.
     let marks = Selection::capture(&scan, 1, &[folder, NodeId(2)].into());
     let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {});
-    assert_eq!(result.unwrap_err(), Error::Overlap);
+    assert_eq!(result.unwrap_err(), Error::Overlap.into());
 
     // An already-visited alias and a marked file under the directory's
     // other spelling are not independent, even in one arena tree.
@@ -1147,5 +1156,5 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
     let marks = Selection::capture(&scan, 1, &[alias, child].into());
     let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {});
-    assert_eq!(result.unwrap_err(), Error::Overlap);
+    assert_eq!(result.unwrap_err(), Error::Overlap.into());
 }

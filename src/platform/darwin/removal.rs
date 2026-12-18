@@ -302,9 +302,8 @@ impl Native {
         let parent_key = directory_key(expected, n.parent())?;
         let (fd, current) = self.open_parent(scan, parent, expected, parent_key, cancel)?;
         let vol = current.volume;
-        if !self.parents.contains_key(&parent_key) {
-            self.verify_chain(scan, n, parent, source, cancel)?;
-        }
+        let first_binding = !self.parents.contains_key(&parent_key);
+        self.verify_chain(scan, n, parent, first_binding, source, cancel)?;
         *source = CheckSource::Entry;
         let m = checked_entry(&fd, &name, n, expected.dev, || check(cancel))?;
         if n.is_dir() {
@@ -402,13 +401,15 @@ impl Native {
         })
     }
 
-    // Check the full recorded ancestry on first binding. Reopening a parent
-    // with NOFOLLOW_ANY and checking its descriptor path limits per-child work.
+    // A subtree can move under a replacement with the same spelling while
+    // the immediate parent's stamp stays intact. Recheck epoch evidence
+    // even on cache hits, including the first child after directory entry.
     fn verify_chain(
         &self,
         scan: &ScanResult,
         n: Node<'_>,
         parent: &Path,
+        first_binding: bool,
         source: &mut CheckSource,
         cancel: &CancelToken,
     ) -> Result<(), Error> {
@@ -425,9 +426,13 @@ impl Native {
                     continue;
                 }
                 self.open_parent(scan, path, expected, DirectoryKey::Epoch(id), cancel)?;
-            } else {
+            } else if first_binding {
                 verify_ancestor(Some(path), expected, cancel)?;
             }
+        }
+        if !first_binding {
+            // Review already excludes weak identities above the tree.
+            return Ok(());
         }
         *source = CheckSource::Enclosing(None);
         let anchors = scan.root_parents(tree.id()).ok_or(Error::Incomplete)?;

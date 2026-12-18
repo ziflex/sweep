@@ -665,7 +665,6 @@ mod tests {
             |s| s.times[1].1 += 1,
             |s| s.times[2].1 += 1,
             |s| s.file = a::ATTR_FILE_LINKCOUNT,
-            |s| s.name = b"d\0other".to_vec(),
         ];
         for edit in edits {
             let mut conflict = row.clone();
@@ -683,6 +682,34 @@ mod tests {
         let (l, err) = drain(src, 1);
         assert!(err.is_none());
         assert_eq!(l.entries()[0].meta, stat);
+    }
+
+    #[test]
+    fn malformed_directory_name_never_selects_a_prefix_for_stat() {
+        for missing in [a::ATTR_CMN_CRTIME, a::ATTR_CMN_OBJTYPE, 0] {
+            let mut row = Spec::dir(b"d\0other", 7);
+            row.times[0] = (0, 0);
+            row.cmn &= !missing;
+            let prefix = Meta {
+                epoch_birth: true,
+                mode: 0o644,
+                mtime: 20_000_000_002,
+                ctime: 30_000_000_003,
+                ..stat_meta(7, 128, 0, Kind::Dir)
+            };
+            let src = Fake {
+                fills: [Ok(vec![row])].into(),
+                stats: vec![(b"d".to_vec(), Ok(prefix))],
+                fallback: Some(listed(&["actual"])),
+                ..Fake::default()
+            };
+            let (listing, err) = drain(src, 1);
+            assert!(err.is_none());
+            assert_eq!(listing.len(), 1);
+            let entry = &listing.entries()[0];
+            assert_eq!(listing.name(entry), b"actual");
+            assert!(!entry.meta.epoch_birth);
+        }
     }
 
     #[test]

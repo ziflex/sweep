@@ -193,7 +193,7 @@ impl Request {
         cancel: &CancelToken,
     ) -> Result<Self, Error> {
         // Tests that expect a partition must inspect `Preparation` itself.
-        match Self::prepare_with(scan, selected, cancel, |_| {})? {
+        match Self::prepare_with(scan, selected, cancel, |_| {}).map_err(|failure| failure.error)? {
             Preparation::Ready(req) => Ok(req),
             Preparation::Blocked(b) => {
                 panic!("expected a ready request or a request-wide error, got {b:?}")
@@ -208,18 +208,18 @@ impl Request {
         selected: Selection,
         cancel: &CancelToken,
         mut visiting: impl FnMut(NodeId),
-    ) -> Result<Preparation, Error> {
+    ) -> Result<Preparation, InspectionFailure> {
         check(cancel)?;
         if &selected.scan != scan.identity()
             || selected.ids.iter().any(|id| id.index() >= scan.len())
         {
-            return Err(Error::Stale);
+            return Err(Error::Stale.into());
         }
         if selected.ids.is_empty() {
-            return Err(Error::Empty);
+            return Err(Error::Empty.into());
         }
         if scan.info().interrupted {
-            return Err(Error::Incomplete);
+            return Err(Error::Incomplete.into());
         }
 
         let (roots, covered) = effective_roots(&scan, &selected, cancel)?;
@@ -245,7 +245,10 @@ impl Request {
             } else {
                 // Without a namespace key a second spelling of this entry
                 // cannot be recognized. That is ambiguous overlap: no split.
-                let parent = parent_id(&scan, root)?;
+                let parent = parent_id(&scan, root).map_err(|error| InspectionFailure {
+                    source: CheckSource::Enclosing(root.parent()),
+                    error,
+                })?;
                 let key = (parent, path.file_name().ok_or(Error::Changed)?.to_owned());
                 if let Some(&previous) = names.get(&key) {
                     let other = scan.node(previous);
@@ -253,7 +256,7 @@ impl Request {
                         || other.object_id() != root.object_id()
                         || other.kind() != root.kind()
                     {
-                        return Err(Error::Changed);
+                        return Err(Error::Changed.into());
                     }
                     validate(root)?;
                     if remaining.contains(&previous) {
@@ -291,12 +294,12 @@ impl Request {
                     marks.push(n);
                 }
                 if node.is_dir() && node.object_id().is_some() && !dirs.insert(node.file_id()) {
-                    return Err(Error::Overlap);
+                    return Err(Error::Overlap.into());
                 }
                 // A caught provider panic invalidates the whole partition,
                 // including below a protected or otherwise blocked group.
                 if node.issues().iter().any(|i| i.err.sys == SysOp::Internal) {
-                    return Err(Error::Internal);
+                    return Err(Error::Internal.into());
                 }
                 if (!vetoed || n == id)
                     && let Some(error) = veto.take().or_else(|| validate(node).err())
@@ -335,7 +338,7 @@ impl Request {
             }));
         }
         if remaining != selected.ids {
-            return Err(Error::Stale);
+            return Err(Error::Stale.into());
         }
         Ok(Preparation::Ready(Self {
             scan,

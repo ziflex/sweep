@@ -347,6 +347,12 @@ attributes it actually returned. `platform::attrbuf::check` enforces:
 | accounting | `FILE_ALLOCSIZE`, and `FILE_DATALENGTH` or `FILE_TOTALSIZE` | non-directories | re-examine with `fstatat` |
 | descriptive | times, `ACCESSMASK`, link count | optional for accounting | stored as 0 when missing |
 
+The parser validates the name before any re-examination, even when
+attributes are missing. The name must be nonempty, follow the fixed
+fields, have exactly one terminating NUL and contain no slash. Unknown
+attribute layouts and malformed names trigger the existing bulk fallback.
+No lookup uses a truncated prefix.
+
 A per-entry error also means re-examination. A value whose bit *was* returned
 is trusted even when it is 0 (an empty file), so "missing" and "zero" are
 never confused. Re-examination is one descriptor-relative
@@ -374,8 +380,9 @@ The allocation sort withholds file evidence on conflicting link observations.
 Directories stay outside that sort. No lookup or listing runs at preview.
 
 Only [manual removal](execution.md#epoch-creation-times) consumes the
-flag. It requires fresh evidence for the entry and for any epoch directory
-used to verify the enclosing chain. An ancestor above the materialized tree
+flag. Every binding requires fresh evidence for the entry and all epoch
+directories in its enclosing chain, even after an earlier operation
+verified the same parent. An ancestor above the materialized tree
 has only an allocation identity and cannot supply that evidence.
 The allocation key, `AllocId::weak()` and accounting stay unchanged.
 

@@ -482,6 +482,99 @@ fn epoch_directory_drift_stops_at_the_reviewed_prefix() {
 }
 
 #[test]
+fn cached_parent_rechecks_higher_epoch_ancestors() {
+    supervise(
+        "execute::fixtures::cached_parent_rechecks_higher_epoch_ancestors",
+        |base| {
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                for epoch_parent in [false, true] {
+                    for case in ["before-first", "between", "timestamp"] {
+                        let tmp = tempfile::tempdir_in(base).unwrap();
+                        let home = tmp.path();
+                        let epoch = home.join("epoch");
+                        let branch = epoch.join("branch");
+                        let parent = branch.join("parent");
+                        let a = parent.join("a");
+                        let b = parent.join("b");
+                        let last = home.join("z");
+                        fs::create_dir_all(&parent).unwrap();
+                        for p in [&a, &b, &last] {
+                            fs::write(p, b"original").unwrap();
+                        }
+                        if epoch_parent {
+                            epoch_dir(&parent, false);
+                        }
+                        epoch_dir(&epoch, false);
+                        let s = scan(&[home], reader, 2);
+                        let id =
+                            |p: &Path| s.entry_points().find(p.as_os_str().as_bytes()).unwrap();
+                        let (req, target, prefix) = if case == "before-first" {
+                            // Entering the selected parent caches its stamp before a.
+                            (request(&s, &[&parent, &last]).unwrap(), id(&a), 0)
+                        } else {
+                            (request(&s, &[&a, &b, &last]).unwrap(), id(&b), 1)
+                        };
+                        let order = req.order.clone();
+                        let mut changed = false;
+                        let report = dispatch(home, req, &CancelToken::new(), |p| {
+                            if p.phase != Phase::Removing || p.current != Some(target) {
+                                return;
+                            }
+                            assert_eq!(p.removed, prefix);
+                            changed = true;
+                            let stamp = || {
+                                let m = fs::symlink_metadata(&parent).unwrap();
+                                (
+                                    m.ino(),
+                                    m.mode(),
+                                    m.mtime(),
+                                    m.mtime_nsec(),
+                                    m.ctime(),
+                                    m.ctime_nsec(),
+                                )
+                            };
+                            let before = stamp();
+                            if case == "timestamp" {
+                                epoch_dir(&epoch, true);
+                            } else {
+                                // Move the whole branch so the immediate parent
+                                // and both its path and stamp remain unchanged.
+                                let saved = home.join("saved");
+                                fs::rename(&epoch, &saved).unwrap();
+                                fs::create_dir(&epoch).unwrap();
+                                fs::rename(saved.join("branch"), &branch).unwrap();
+                                epoch_dir(&epoch, false);
+                                assert_ne!(
+                                    fs::symlink_metadata(&epoch).unwrap().ino(),
+                                    fs::symlink_metadata(&saved).unwrap().ino()
+                                );
+                            }
+                            assert_eq!(stamp(), before);
+                        });
+                        assert!(changed);
+                        let failure = InspectionFailure {
+                            source: CheckSource::Enclosing(Some(id(&epoch))),
+                            error: Error::Changed,
+                        };
+                        assert_eq!(
+                            report.stopped,
+                            Some((Some(target), failure)),
+                            "{reader:?} {case} epoch_parent={epoch_parent}"
+                        );
+                        assert_eq!((report.removed, report.attempts.len()), (prefix, prefix));
+                        assert_eq!(report.unattempted(), &order[prefix..]);
+                        assert_eq!(a.try_exists().unwrap(), prefix == 0);
+                        for p in [&b, &last] {
+                            assert_eq!(fs::read(p).unwrap(), b"original");
+                        }
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn later_replacement_keeps_confirmed_prefix_and_unattempted_suffix() {
     supervise(
         "execute::fixtures::later_replacement_keeps_confirmed_prefix_and_unattempted_suffix",

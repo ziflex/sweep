@@ -154,6 +154,7 @@ platform::attrbuf::tests::complete_file_is_accepted
 platform::attrbuf::tests::directory_mount_status_is_optional_but_explicit
 platform::attrbuf::tests::epoch_directory_needs_identity_times_and_explicit_mount_status
 platform::attrbuf::tests::epoch_proof_needs_a_complete_regular_file_record
+platform::attrbuf::tests::stored_names_are_validated_even_on_partial_records
 platform::attrbuf::tests::genuine_zero_values_are_accepted
 platform::attrbuf::tests::missing_identities_are_never_defaulted
 platform::attrbuf::tests::missing_optional_attributes_are_unknown_not_fatal
@@ -508,6 +509,7 @@ tui::sweep::tests::remaining::reduced_review_rejects_stale_membership_and_replie
 tui::sweep::tests::remaining::wrapped_exclusions_and_focus_survive_all_layouts
 tui::sweep::tests::remaining::post_confirmation_drift_never_reduces_again
 tui::sweep::tests::remaining::unverifiable_ancestor_blocks_only_its_group
+tui::sweep::tests::remaining::unverified_immediate_parent_names_the_directory_without_offering_a_split
 tui::sweep::tests::confirmation_footer_owns_the_last_two_rows
 tui::sweep::tests::preview_pages_and_large_counters_preserve_both_choices
 tui::sweep::tests::lost_scanner_keeps_restart_guidance_on_the_report

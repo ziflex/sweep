@@ -127,8 +127,9 @@ on the open parent. For a zero birth time from stat, including fallback
 and directly scanned roots, Sweep compares a parent-relative
 `getattrlistat` lookup using `FSOPT_NOFOLLOW`. It keeps the result on that
 entry in the immutable scan. A missing or contradictory proof blocks
-review. An unverifiable immediate parent still prevents a split because
-Sweep cannot rule out overlap.
+review. If Sweep cannot verify a marked entry's immediate parent, it
+names the recorded directory or identifies a gap outside the scan. The
+entire request stays blocked because Sweep cannot rule out overlap.
 
 After confirmation the named lookup must supply fresh evidence. A missing
 attribute stops verification. A different spelling, identity, mode or
@@ -139,8 +140,10 @@ account for earlier confirmed unlinks of other names.
 For example, selecting a file inside an epoch directory requires proof
 for its parent even if the directory stays unmarked. Sweep verifies the
 parent's own stored name against the opened directory, including its
-mode, times, volume and mount status. It also checks higher epoch ancestors
-when binding the chain. Before the first child, the timestamps must match
+mode, times, volume and mount status. At every directory entry and before
+each removal it also rechecks higher epoch ancestors. An intact subtree
+can move under a replacement while its immediate parent keeps the same
+path and timestamps. Before the first child, the timestamps must match
 the scan. After each successful child removal, Sweep checks absence and
 corroborates the parent again before saving its new timestamps for this
 specific node. Later children and final directory removal use the updated
@@ -201,6 +204,8 @@ The live driver consumes this order once.
    `O_DIRECTORY | O_NOFOLLOW_ANY`. Verify identity, descriptor path
    and writable local APFS. At the first binding of an enclosing parent
    verify each recorded ancestor, including those above the scan root.
+   On subsequent bindings, repeat the live checks for every epoch ancestor
+   even when the immediate parent has a cached stamp.
    Require the stored spelling via no-follow attributes. Record parent
    stamps only after verification, including for a standalone first file.
 3. Before changing a selected directory's contents, open it relative to
@@ -344,6 +349,11 @@ directory masks were `0x82021e0b` and `0x2d` for `getattrlistbulk`, and
 the required bits independently of optional attributes.
 `epoch_directory_drift_stops_at_the_reviewed_prefix`
 checks replacements, additions, cancellation and the unattempted suffix.
+`cached_parent_rechecks_higher_epoch_ancestors` moves the original branch
+under a replacement before the first child or between siblings. It also
+changes an ancestor timestamp between siblings. Both readers must stop
+at the affected child with the exact confirmed prefix, for ordinary and
+epoch parents alike.
 Only the disposable fixtures backdate timestamps.
 `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix`
 checks the actual partial result after a later replacement.
