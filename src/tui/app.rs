@@ -4,6 +4,7 @@
 //! a query, quit) for the runtime to carry out. It performs no I/O, so the
 //! whole interaction model is testable without a terminal.
 
+use super::Projection;
 use super::driver::{DriverEvent, ProgressEvent, ScanRequest, Scope};
 use super::listing::{Listing, ListingKey};
 use super::locate;
@@ -21,7 +22,7 @@ use crate::classify::{
 use crate::platform::Volume;
 use crate::report::{RootLabel, parse_size};
 use crate::scanner::{self, Progress};
-use crate::storage::{NodeId, RootStatus, ScanResult, Stats};
+use crate::storage::{NodeId, RootStatus, ScanResult};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -385,6 +386,7 @@ impl AnalysisState {
 pub struct Loaded {
     pub generation: u64,
     pub result: Arc<ScanResult>,
+    pub projection: Projection,
     pub labels: Arc<Vec<RootLabel>>,
     pub request: Arc<ScanRequest>,
     pub volumes: Option<Vec<Volume>>,
@@ -439,6 +441,38 @@ pub struct QueryList {
     /// The last query failed (shown instead of rows).
     pub error: Option<String>,
     pub cursor: Cursor,
+    /// The next answer will have a new order and possibly new node IDs.
+    restore: Option<(Cursor, Option<NodeId>)>,
+}
+
+impl QueryList {
+    fn reset_for(&mut self, resolve: impl FnOnce(NodeId) -> Option<NodeId>) {
+        let (cursor, row) = self.restore.unwrap_or_else(|| {
+            (
+                self.cursor,
+                self.rows
+                    .as_ref()
+                    .and_then(|r| r.rows.get(self.cursor.index).copied()),
+            )
+        });
+        *self = Self {
+            restore: Some((cursor, row.and_then(resolve))),
+            ..Self::default()
+        };
+    }
+
+    fn install(&mut self, rows: Rows, height: usize) {
+        if let Some((cursor, id)) = self.restore.take() {
+            self.cursor = cursor;
+            if let Some(index) = id.and_then(|id| rows.rows.iter().position(|&n| n == id)) {
+                self.cursor.index = index;
+            }
+        }
+        self.cursor.clamp(rows.rows.len(), height);
+        self.rows = Some(rows);
+        self.error = None;
+        self.pending = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -527,6 +561,7 @@ pub struct SelectionTotals {
     pub logical: u64,
     pub allocated: u64,
     pub lower_bound: bool,
+    pub unknown: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -729,6 +764,26 @@ impl App {
         self.sync_details();
     }
 
+    // While the new query is pending, load has already checked the
+    // inspected object in the fresh scan. It can keep its details, but
+    // there is no actionable row until the query actually returns it.
+    fn pending_inspection(&self) -> Option<NodeId> {
+        if !self.details && self.mode != Mode::Details {
+            return None;
+        }
+        let list = match self.view {
+            View::Files => &self.files.list,
+            View::Search => &self.search.list,
+            _ => return None,
+        };
+        list.pending?;
+        list.restore?.1.filter(|&id| self.details_entry == Some(id))
+    }
+
+    pub(super) fn inspected(&self) -> Option<NodeId> {
+        self.highlighted().or_else(|| self.pending_inspection())
+    }
+
     /// Keeps the details scroll position tied to the inspected entry
     /// (reset when it changes) and inside the content (after resizes).
     fn sync_details(&mut self) {
@@ -751,7 +806,7 @@ impl App {
             }
             _ => {}
         }
-        let h = self.highlighted();
+        let h = self.inspected();
         if h != self.details_entry {
             self.details_entry = h;
             self.details_scroll = 0;
@@ -777,7 +832,7 @@ impl App {
     /// Scrolls the details (focused panel or modal); `false` if `k` is not
     /// a scrolling key.
     fn details_key(&mut self, k: &KeyEvent) -> bool {
-        let Some(id) = self.highlighted() else {
+        let Some(id) = self.inspected() else {
             return false;
         };
         let Some((lines, height)) = super::views::details::line_count(self, id) else {
@@ -802,7 +857,7 @@ impl App {
                 }
                 self.scanner_lost = true;
                 self.discard_preview();
-                if self.sweep.refreshing {
+                if self.provisional() {
                     self.refresh_failed("Scanner stopped. Restart Sweep");
                     return;
                 }
@@ -887,9 +942,14 @@ impl App {
                 locations,
                 ..
             } if self.phase.scanning() => {
-                if self.sweep.refreshing {
+                if self.refreshing() {
                     if self.phase == Phase::Cancelling || result.info().interrupted {
                         self.refresh_failed("Refresh cancelled");
+                    } else if self
+                        .result()
+                        .is_some_and(|old| old.identity() == result.identity())
+                    {
+                        self.refresh_failed("Refresh failed · no new scan");
                     } else {
                         self.load(result, labels, locations);
                         self.refreshed();
@@ -907,8 +967,8 @@ impl App {
                 interrupted,
                 ..
             } if self.phase.scanning() => {
-                if self.sweep.refreshing {
-                    if interrupted {
+                if self.refreshing() {
+                    if interrupted || self.phase == Phase::Cancelling {
                         self.refresh_failed("Refresh cancelled");
                     } else {
                         self.refresh_failed(&format!("Refresh failed · {message}"));
@@ -945,6 +1005,65 @@ impl App {
         });
     }
 
+    /// Keep the arena and ordinary navigation. Invalidate every derived
+    /// row and pending answer that could reintroduce a confirmed removal.
+    pub(super) fn install_projection(&mut self, projection: Projection) {
+        self.invalidate_live();
+        self.invalidate_review();
+        self.dismiss_details();
+        for kind in [
+            QueryKind::Search,
+            QueryKind::Files,
+            QueryKind::Classify,
+            QueryKind::Selection,
+        ] {
+            self.effects.push(Effect::CancelQuery(kind));
+        }
+        self.selection = SelectionState::default();
+        self.artifacts = ArtifactsState::default();
+        let row = self.explorer_row();
+        let Some(d) = self.data.as_mut() else { return };
+        self.request = d.request.clone();
+        d.volumes = None;
+        d.analysis = AnalysisState::Pending(None);
+        let root = d.rows.get(self.overview.index).map(|r| r.root);
+        d.rows
+            .retain(|r| r.node.is_none_or(|n| !projection.hidden(n)));
+        if self.measure == Measure::Unique && projection.unique_pending() {
+            self.sweep.resume_measure = Some(self.measure);
+            self.measure = Measure::Allocated;
+        }
+        d.rows = sort_rows(
+            &d.result,
+            std::mem::take(&mut d.rows),
+            self.measure,
+            &projection,
+        );
+        if let Some(index) = d.rows.iter().position(|r| Some(r.root) == root) {
+            self.overview.index = index;
+        }
+        let visible = |id| (!projection.hidden(id)).then_some(id);
+        self.files.list.reset_for(visible);
+        self.search.list.reset_for(visible);
+        let dir = self.explorer.dir.and_then(|dir| {
+            std::iter::successors(Some(dir), |&id| d.result.node(id).parent()).find_map(visible)
+        });
+        d.projection = projection;
+        self.explorer.listing = None;
+        self.explorer.root_row = None;
+        self.explorer.dir = dir;
+        if let Some(dir) = dir {
+            self.root_row_for(dir);
+            self.refresh_listing();
+            if let Some(id) = row {
+                self.highlight(id);
+            }
+        } else if self.view == View::Explorer {
+            self.view = View::Overview;
+        }
+        self.switch_view(self.view);
+    }
+
     /// Installs a new result. Position (directory, highlighted row) is
     /// carried across by path; the selection only where the new result has
     /// the same object at the same path ([`super::reconcile`]).
@@ -956,75 +1075,138 @@ impl App {
     ) {
         self.discard_preview();
         self.sweep.revision += 1;
-        let carried = self.data.as_ref().map(|old| {
-            let r = &old.result;
-            let sel = reconcile::capture(r, self.selection.set.iter().copied());
-            let dir = self.explorer.dir.map(|d| locate::path_of(r, d));
-            let row = self.explorer_row().map(|d| locate::path_of(r, d));
-            (r.clone(), sel, dir, row)
-        });
-        // Review keeps the ordinary inspection suspended. Carry its entry
-        // by path like navigation, since node ids belong to one scan.
-        self.details_entry = self
-            .review
-            .origin
-            .filter(|&(_, modal)| modal || self.details)
-            .and(self.details_entry)
-            .and_then(|id| self.result().map(|old| locate::path_of(old, id)))
-            .and_then(|path| locate::find(&result, &path));
-        self.details_scroll = 0;
-        let request = self.request.clone();
+        // Capture at installation, never when the operation started. The
+        // user may have navigated or edited marks while the scan ran.
+        let refreshing = self.provisional();
+        if let Some(measure) = self.sweep.resume_measure.take() {
+            self.measure = measure;
+        }
+        let loaded = build_loaded(
+            self.generation,
+            result.clone(),
+            labels,
+            self.request.clone(),
+            locations,
+            self.measure,
+        );
+        let mut notes = Vec::new();
+        let first = self.data.is_none();
+        let mut explorer = Explorer::default();
+        let mut selection = SelectionState::default();
+        let mut row = None;
+        let mut selected_row = None;
+        if let Some(old) = &self.data {
+            let scan = &old.result;
+            let points = result.entry_points();
+            let find = |id| points.find(&locate::path_of(scan, id));
+            let surviving = |id| {
+                let new = find(id)?;
+                if refreshing {
+                    reconcile::Fingerprint::of(scan, id)
+                        .check(&reconcile::Fingerprint::of(&result, new))
+                        .ok()?;
+                }
+                Some(new)
+            };
+            let marks = reconcile::capture(scan, self.selection.set.iter().copied());
+            let carried = marks.len();
+            let reconciled = reconcile::reconcile(marks, scan, &result);
+            if !reconciled.dropped.is_empty() {
+                notes.push(selection_note(carried, &reconciled));
+            }
+            selection.set.extend(reconciled.kept);
+            selection.dropped = reconciled.dropped;
+            if refreshing {
+                explorer.cursor = self.explorer.cursor;
+                selection.cursor = self.selection.cursor;
+                selected_row = self
+                    .selection
+                    .rows
+                    .get(selection.cursor.index)
+                    .copied()
+                    .and_then(surviving);
+                if let Some(r) = old.rows.get(self.overview.index) {
+                    let requested = &scan.roots()[r.root].requested;
+                    if let Some(i) = loaded
+                        .rows
+                        .iter()
+                        .position(|r| &result.roots()[r.root].requested == requested)
+                    {
+                        self.overview.index = i;
+                    }
+                }
+                self.files.list.reset_for(find);
+                self.search.list.reset_for(find);
+                self.details_entry = self.details_entry.and_then(surviving);
+            } else {
+                self.overview = Cursor::default();
+                self.files.list = QueryList::default();
+                self.search.list = QueryList::default();
+                // Review keeps the ordinary inspection suspended.
+                self.details_entry = self
+                    .review
+                    .origin
+                    .filter(|&(_, modal)| modal || self.details)
+                    .and(self.details_entry)
+                    .and_then(find);
+                self.details_scroll = 0;
+            }
+            if let Some(dir) = self.explorer.dir {
+                explorer.dir = if refreshing {
+                    std::iter::successors(Some(dir), |&id| scan.node(id).parent())
+                        .find_map(surviving)
+                } else {
+                    find(dir)
+                };
+                row = self.explorer_row().and_then(surviving);
+            }
+        }
         let had_review = self.review.preparation != super::review::Preparation::NotPrepared;
         self.invalidate_review();
-        let loaded = build_loaded(self.generation, result, labels, request, locations);
-        let first = self.data.is_none();
         self.data = Some(loaded);
         self.start_analysis();
         self.phase = Phase::Browsing;
-        self.explorer = Explorer::default();
-        self.selection = SelectionState::default();
-        self.files.list = QueryList::default();
-        self.search.list = QueryList::default();
+        self.explorer = explorer;
+        self.selection = selection;
         self.artifacts.rows.clear();
         self.artifacts.groups.clear();
         self.artifacts.cursor = Cursor::default();
-        self.overview = Cursor::default();
-        let interrupted = self.result().is_some_and(|r| r.info().interrupted);
-
-        let mut notes = Vec::new();
+        let interrupted = result.info().interrupted;
         if !first && self.view == View::Review {
             notes.push("Rescan complete · new scan installed".into());
         }
         if had_review {
             notes.push("Review cleared · p in Review prepares a new plan".into());
         }
-        if let Some((old, sel, dir, row)) = carried {
-            let carried = sel.len();
-            if let Some(res) = self.result().cloned() {
-                let r = reconcile::reconcile(sel, &old, &res);
-                self.selection.set.extend(r.kept.iter().copied());
-                if !r.dropped.is_empty() {
-                    notes.push(selection_note(carried, &r));
+        if !first {
+            if let Some(dir) = self.explorer.dir {
+                self.root_row_for(dir);
+                self.refresh_listing();
+                if let Some(id) = row {
+                    self.highlight(id);
                 }
-                self.selection.dropped = r.dropped;
-                if let Some(d) = dir.and_then(|p| locate::find(&res, &p)) {
-                    self.explorer.dir = Some(d);
-                    self.refresh_listing();
-                    if let Some(rid) = row.and_then(|p| locate::find(&res, &p)) {
-                        self.highlight(rid);
-                    }
-                } else if self.view == View::Explorer {
-                    self.view = View::Overview;
-                }
+            } else if self.view == View::Explorer {
+                self.view = View::Overview;
             }
             self.selection_changed();
+            if let Some(i) =
+                selected_row.and_then(|id| self.selection.rows.iter().position(|&n| n == id))
+            {
+                self.selection.cursor.index = i;
+            }
             if self.view == View::Files {
                 self.run_files();
             }
             if self.view == View::Search {
                 self.run_search();
             }
-        } else if first {
+            if refreshing
+                && (self.details || self.mode == Mode::Details)
+                && (self.details_entry.is_none() || self.details_entry != self.inspected())
+            {
+                self.dismiss_details();
+            }
+        } else {
             // One explicit directory: straight into it.
             let single = self.data.as_ref().and_then(|d| {
                 (d.rows.len() == 1 && !d.default_targets())
@@ -1055,27 +1237,16 @@ impl App {
         if a.generation != gen_now {
             return;
         }
+        let inspected = self.pending_inspection();
         self.review_answer(a.id, &a.output);
         match a.output {
             Output::Search(rows) if self.search.list.pending == Some(a.id) => {
-                self.search.list.pending = None;
-                self.search.list.error = None;
-                let len = rows.rows.len();
-                self.search.list.rows = Some(rows);
-                self.search
-                    .list
-                    .cursor
-                    .clamp(len, super::views::list_rows_for(self, View::Search));
+                let height = super::views::list_rows_for(self, View::Search);
+                self.search.list.install(rows, height);
             }
             Output::Files(rows) if self.files.list.pending == Some(a.id) => {
-                self.files.list.pending = None;
-                self.files.list.error = None;
-                let len = rows.rows.len();
-                self.files.list.rows = Some(rows);
-                self.files
-                    .list
-                    .cursor
-                    .clamp(len, super::views::list_rows_for(self, View::Files));
+                let height = super::views::list_rows_for(self, View::Files);
+                self.files.list.install(rows, height);
             }
             Output::Selection(acc) if self.selection.pending == Some(a.id) => {
                 self.selection.pending = None;
@@ -1123,6 +1294,11 @@ impl App {
                 }
             }
             _ => {}
+        }
+        // The refreshed entry may no longer pass the filter. Never move
+        // its open details to a different match at the same list index.
+        if inspected.is_some() && self.inspected() != inspected {
+            self.dismiss_details();
         }
     }
 
@@ -1208,6 +1384,14 @@ impl App {
     /// Ctrl+C: cancel a running scan; quit otherwise (or when pressed again
     /// while a cancellation is pending).
     fn interrupt(&mut self) {
+        if self.provisional() {
+            if self.phase.scanning() && self.phase != Phase::Cancelling {
+                self.stop_refresh();
+            } else {
+                self.quit(EXIT_INTERRUPTED);
+            }
+            return;
+        }
         if self.data.is_some() && self.phase.scanning() && self.phase != Phase::Cancelling {
             self.cancelled_rescan = true;
             self.effects.push(Effect::Cancel);
@@ -1281,9 +1465,20 @@ impl App {
                 self.switch_view(View::ALL[i]);
             }
             KeyCode::Char('m') => {
+                self.sweep.resume_measure = None;
                 self.measure = self.measure.next();
+                if self.measure == Measure::Unique
+                    && self
+                        .data
+                        .as_ref()
+                        .is_some_and(|d| d.projection.unique_pending())
+                {
+                    self.measure = Measure::Allocated;
+                    self.message = Some("Unique needs a fresh scan".into());
+                }
                 self.measure_changed();
             }
+            KeyCode::Char(c @ ('r' | 'R' | 'x')) if self.provisional() => self.refresh_key(c),
             KeyCode::Char('r') => {
                 let r = self.request.clone();
                 self.request_rescan(r);
@@ -1704,7 +1899,7 @@ impl App {
 
     fn cycle_view(&mut self, forward: bool) {
         let i = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
-        let n = View::ALL.len();
+        let n = View::ALL.len() - usize::from(self.provisional());
         let next = if forward {
             (i + 1) % n
         } else {
@@ -1751,6 +1946,11 @@ impl App {
             }
             View::Files if self.files.list.rows.is_none() && self.files.list.pending.is_none() => {
                 self.run_files()
+            }
+            View::Search
+                if self.search.list.rows.is_none() && self.search.list.pending.is_none() =>
+            {
+                self.run_search()
             }
             View::Artifacts if self.artifacts.rows.is_empty() => self.rebuild_artifacts(),
             _ => {}
@@ -1910,6 +2110,9 @@ impl App {
             self.open_dir(id);
         } else if n.is_dir() {
             self.message = Some(match n.state() {
+                crate::storage::State::Scanned if self.provisional() => {
+                    "No children in the previous scan".into()
+                }
                 crate::storage::State::Scanned => "Empty directory".into(),
                 s => format!("Directory not read ({})", state_label(s)),
             });
@@ -2029,10 +2232,11 @@ impl App {
                 .as_ref()
                 .is_some_and(|l| l.key.dir == dir)
         });
-        let listing = Listing::build(
+        let listing = Listing::projected(
             &d.result,
             key,
             d.analysis.ready().map(|a| &a.classification),
+            &d.projection,
         );
         self.explorer.listing = Some(listing);
         let h = super::views::list_rows_for(self, View::Explorer);
@@ -2125,7 +2329,7 @@ impl App {
         self.refresh_listing();
         self.rebuild_artifacts();
         if let Some(d) = self.data.as_ref() {
-            let rows = sort_rows(&d.result, d.rows.clone(), self.measure);
+            let rows = sort_rows(&d.result, d.rows.clone(), self.measure, &d.projection);
             if let Some(d) = self.data.as_mut() {
                 d.rows = rows;
             }
@@ -2279,6 +2483,7 @@ impl App {
             id,
             generation: d.generation,
             result: d.result.clone(),
+            projection: d.projection.clone(),
             spec,
         }));
         Some(id)
@@ -2385,8 +2590,10 @@ impl App {
             nested: self.selection.set.len() - effective.len(),
             ..SelectionTotals::default()
         };
+        let Some(d) = self.data.as_ref() else { return };
         for id in &effective {
-            let st: Stats = res.node(*id).stats();
+            let st = d.projection.stats(&res.node(*id));
+            t.unknown |= d.projection.unknown(Some(*id));
             t.logical += st.logical;
             t.allocated += st.allocated;
             t.lower_bound |= !st.complete();
@@ -2500,6 +2707,7 @@ fn build_loaded(
     labels: Arc<Vec<RootLabel>>,
     request: Arc<ScanRequest>,
     locations: Arc<RegistryContext>,
+    measure: Measure,
 ) -> Loaded {
     let defaults = request.scope == Scope::Defaults;
     let roots = result.roots();
@@ -2535,8 +2743,10 @@ fn build_loaded(
             via,
         });
     }
-    let rows = sort_rows(&result, rows, Measure::Allocated);
+    let projection = Projection::default();
+    let rows = sort_rows(&result, rows, measure, &projection);
     Loaded {
+        projection,
         generation,
         result,
         labels,
@@ -2552,15 +2762,20 @@ fn build_loaded(
 /// Overview order: independent roots by size, then covered and duplicate
 /// roots (whose bytes are already inside another root), then the rest;
 /// request order breaks ties.
-fn sort_rows(res: &ScanResult, mut rows: Vec<OverviewRow>, m: Measure) -> Vec<OverviewRow> {
+fn sort_rows(
+    res: &ScanResult,
+    mut rows: Vec<OverviewRow>,
+    m: Measure,
+    projection: &Projection,
+) -> Vec<OverviewRow> {
     let group = |r: &OverviewRow| match r.status {
         RootStatus::Scanned | RootStatus::Inaccessible | RootStatus::NotScanned => 0,
         RootStatus::Covered | RootStatus::Duplicate => 1,
         RootStatus::Missing => 2,
     };
     rows.sort_by(|a, b| {
-        let va = a.node.map_or(0, |n| m.of(&res.node(n).stats()));
-        let vb = b.node.map_or(0, |n| m.of(&res.node(n).stats()));
+        let va = a.node.map_or(0, |n| m.of(&projection.stats(&res.node(n))));
+        let vb = b.node.map_or(0, |n| m.of(&projection.stats(&res.node(n))));
         group(a)
             .cmp(&group(b))
             .then(vb.cmp(&va))

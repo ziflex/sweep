@@ -85,7 +85,7 @@ pub(in crate::tui) enum Reply {
         String,
         Option<(Diagnostics, BTreeSet<NodeId>, usize)>,
     ),
-    Finished(Arc<Record>),
+    Finished(Arc<Record>, Projection),
 }
 #[derive(Debug)]
 pub(in crate::tui) struct Snapshot {
@@ -170,6 +170,7 @@ fn serve(job: Job) {
                 .unwrap_or_else(|e| Reply::Blocked(selection, blocked_reason(&scan, e, None), None))
         }
         Work::Commit(factory, req, selection, decision, retained, skipped) => {
+            let scan = req.scan().clone();
             let report = engine::confirmed(
                 *req,
                 decision,
@@ -188,7 +189,10 @@ fn serve(job: Job) {
             );
             let record = Arc::new(Record::new(report).with_skipped(skipped));
             let _ = retained.try_send(record.clone());
-            Reply::Finished(record)
+            // The retained receipt is already deliverable on early exit.
+            // Build the sparse adjustments here, off the terminal thread.
+            let projection = Projection::build(&scan, &record);
+            Reply::Finished(record, projection)
         }
     };
     let _ = done.try_send(reply);
@@ -340,7 +344,7 @@ impl Runtime {
                     return Err(reason(engine::Error::Stale));
                 };
                 let r = &d.result;
-                if !a.sweep_matches() || a.phase != Phase::Browsing || a.scanner_lost {
+                if !a.sweep_matches() || !a.sweep_eligible() {
                     return Err(reason(engine::Error::Stale));
                 }
                 let selected = a
@@ -431,10 +435,17 @@ impl Runtime {
         }
         self.manual.reset();
         if self.app.sweep.page == Page::Running {
-            self.app.swept(match reply {
-                Ok(Reply::Finished(record)) => record,
-                _ => Arc::new(Record::lost().with_skipped(self.app.sweep.skipped.clone())),
-            });
+            let (record, projection) = match reply {
+                Ok(Reply::Finished(record, projection)) => (record, projection),
+                _ => (
+                    Arc::new(Record::lost().with_skipped(self.app.sweep.skipped.clone())),
+                    Projection::default(),
+                ),
+            };
+            // A final native call may have outlasted the last progress
+            // message. The refresh clock starts with this outcome.
+            self.app.clock = Instant::now();
+            self.app.swept(record, projection);
             self.apply_effects();
         } else if self.app.sweep.page == Page::Preparing {
             if self.app.sweep.cancelling {
@@ -443,10 +454,7 @@ impl Runtime {
                 self.apply_effects();
                 return;
             }
-            if !self.app.sweep_matches()
-                || self.app.scanner_lost
-                || self.app.phase != Phase::Browsing
-            {
+            if !self.app.sweep_matches() || !self.app.sweep_eligible() {
                 self.app.block_sweep(reason(engine::Error::Stale), None);
                 return;
             }

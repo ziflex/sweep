@@ -325,7 +325,7 @@ fn report_controls_at_every_size() {
     let mut gate = fs.gate_resolve("/r");
     prompt(&mut t);
     accept(&mut t);
-    assert!(t.pump_until(WAIT, |a| a.sweep.refreshing));
+    assert!(t.pump_until(WAIT, |a| a.refreshing()));
     gate.entered.recv_timeout(WAIT).unwrap();
     for ready in [false, true] {
         if ready {
@@ -347,16 +347,17 @@ fn report_controls_at_every_size() {
             let keys = text.lines().last().unwrap();
             if ready {
                 assert!(text.contains("Measurements refreshed"));
-                assert!(text.contains("In Explorer, press Space to select"));
+                assert!(text.contains("Enter opens Overview · Space to mark"));
                 for key in ["↑↓ scroll", "1 Overview", "Esc back", "q quit"] {
                     assert!(keys.contains(key), "{key}\n{text}");
                 }
             } else {
-                assert!(text.contains("Overview available after refresh"));
-                for key in ["↑↓ scroll", "x/Ctrl+C stop", "q quit"] {
+                assert!(text.contains("Enter Overview · Esc back"));
+                assert!(text.contains("Ctrl+C stop"), "{text}");
+                let stop = if w == 40 { "x stop" } else { "x/Ctrl+C stop" };
+                for key in ["↑↓ scroll", "1 Overview", stop, "q quit"] {
                     assert!(keys.contains(key), "{key}\n{text}");
                 }
-                assert!(!text.contains("1 Overview"));
             }
         }
     }

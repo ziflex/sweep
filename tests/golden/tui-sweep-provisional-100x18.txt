@@ -1,0 +1,18 @@
+ Explorer   allocated · sort size ↓                               Refreshing · 22s · Estimated sizes
+ /r
+         Size                 % Type  Name                                          Items Modified
+*    175.0 MB █████████▊  97.7% dir   next/                                            25 2024-01-02
+       4.1 MB ▎            2.3% dir   src/                                          4,040 2024-01-02
+
+
+
+
+
+
+
+
+
+
+
+ 1 selected · 175.0 MB allocated
+ ↑↓ move  ← up  Enter  Space mark  V report  / filter  f filters  s/S sort  ? help  x stop  q quit

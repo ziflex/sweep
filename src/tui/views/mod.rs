@@ -154,8 +154,7 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             });
         }
     } else {
-        let (main, panel) = if app.details && app.details_as_panel() && app.highlighted().is_some()
-        {
+        let (main, panel) = if app.details && app.details_as_panel() && app.inspected().is_some() {
             let pw = PANEL_WIDTH.min(w / 2);
             (
                 Rect::new(body.x, body.y, w - pw, body.height),
@@ -173,7 +172,7 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             View::Artifacts => artifacts::render(f, app, t, context, main),
             View::Review => {}
         }
-        if let (Some(p), Some(id)) = (panel, app.highlighted()) {
+        if let (Some(p), Some(id)) = (panel, app.inspected()) {
             let counts = details::render_panel(f, app, t, p, id);
             if app.mode == Mode::Normal {
                 position = if app.details_focus {
@@ -188,7 +187,7 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
     match &app.mode {
         Mode::Help { scroll } => help::render(f, t, content, *scroll),
         Mode::Details => {
-            if let Some(id) = app.highlighted() {
+            if let Some(id) = app.inspected() {
                 position = details::render_modal(f, app, t, area, id);
             }
         }
@@ -211,6 +210,38 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
         Paragraph::new(footer::line(t, &hints(app), w as usize)),
         layout.keys,
     );
+}
+
+fn refresh_status(app: &App, room: usize) -> String {
+    use super::sweep::ReportState;
+    let seconds = app.elapsed().as_secs();
+    let status = match app.report_state() {
+        ReportState::Refreshing => {
+            let label = if app.sizes_visible() {
+                "Estimated sizes"
+            } else {
+                "Sizes hidden"
+            };
+            let status = format!("Refreshing · {seconds}s · {label}");
+            if text::width(&status) <= room {
+                status
+            } else if app.sizes_visible() && room >= 28 {
+                format!("Refreshing · {seconds}s · Estimated")
+            } else {
+                let short = if app.sizes_visible() {
+                    "Est."
+                } else {
+                    "Sizes ?"
+                };
+                format!("Refreshing {seconds}s · {short}")
+            }
+        }
+        ReportState::Stopping => "Stopping refresh".into(),
+        ReportState::ScannerStopped if room >= 34 => "Refresh incomplete · Restart Sweep".into(),
+        ReportState::ScannerStopped | ReportState::Retry => "Refresh incomplete".into(),
+        ReportState::Ready => String::new(),
+    };
+    text::fit(&status, room).into_owned()
 }
 
 fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
@@ -237,6 +268,17 @@ fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
             View::Explorer => app.sort.label(),
         }
     );
+    if app.provisional() {
+        let title = app.view.title();
+        let room = w.saturating_sub(text::width(title) + 3);
+        let status = refresh_status(app, room);
+        let left = if text::width(&right) + text::width(&status) <= room {
+            format!(" {title}  {right}")
+        } else {
+            format!(" {title}")
+        };
+        return footer::right(Line::styled(left, t.bold()), status, w, t);
+    }
     let room = w.saturating_sub(text::width(brand) + text::width(&right));
     let full: usize = View::ALL.iter().map(|v| text::width(v.title()) + 4).sum();
     let mut used = 0;
@@ -304,7 +346,7 @@ pub fn completeness(app: &App) -> Option<(&'static str, bool)> {
 }
 
 fn rescan_status(app: &App) -> Option<String> {
-    if app.data.is_none() || !app.phase.scanning() {
+    if app.data.is_none() || app.provisional() || !app.phase.scanning() {
         return None;
     }
     Some(if app.phase == Phase::Cancelling {
@@ -324,6 +366,17 @@ fn rescan_status(app: &App) -> Option<String> {
 }
 
 fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
+    if app.provisional()
+        && matches!(
+            app.mode,
+            Mode::Help { .. } | Mode::Details | Mode::Confirm(_) | Mode::Filter { error: None, .. }
+        )
+    {
+        return Line::styled(
+            format!(" {}", refresh_status(app, w.saturating_sub(1))),
+            t.warn(),
+        );
+    }
     if let Mode::Filter { error, .. } = &app.mode {
         let msg = error.as_deref().unwrap_or("Filters never change totals.");
         return Line::styled(
@@ -340,6 +393,19 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
     if (app.view != View::Review || app.review.input.is_none())
         && let Some(message) = rescan_status(app).or_else(|| app.message.clone())
     {
+        let message =
+            if app.provisional() && message == app.refresh_guidance() && text::width(&message) >= w
+            {
+                use super::sweep::ReportState;
+                match app.report_state() {
+                    ReportState::ScannerStopped => "Selection kept. Restart Sweep.",
+                    ReportState::Retry => "Selection kept. Press r to retry.",
+                    ReportState::Stopping => "Selection kept. Retry after stop.",
+                    _ => "Selection kept. Sweep after refresh.",
+                }
+            } else {
+                &message
+            };
         return Line::from(Span::styled(
             text::fit(&format!(" {message}"), w).into_owned(),
             if t.retro()
@@ -379,6 +445,40 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
                 ),
             ],
             w,
+        );
+    }
+    if app.provisional() {
+        let totals = app.selection.totals;
+        let mut parts = Vec::new();
+        if totals.selected > 0 {
+            parts.push(format!("{} selected", totals.selected));
+            if app.sizes_visible() && !totals.unknown {
+                parts.push(format!(
+                    "{} allocated",
+                    text::size(totals.allocated, totals.lower_bound)
+                ));
+            }
+        }
+        if app.scanner_lost {
+            parts.push("Restart Sweep".into());
+        } else if app.view == View::Explorer {
+            if app.filter.needs_labels() {
+                parts.push("Label filters pending".into());
+            }
+            if let Some(l) = &app.explorer.listing
+                && l.hidden > 0
+            {
+                parts.push(format!("{} hidden", l.hidden));
+            }
+        }
+        if parts.is_empty()
+            && let Phase::Failed(reason) = &app.phase
+        {
+            parts.push(reason.clone());
+        }
+        return Line::styled(
+            text::fit(&format!(" {}", parts.join(" · ")), w).into_owned(),
+            t.mark(),
         );
     }
     let mut parts: Vec<String> = Vec::new();
@@ -711,7 +811,12 @@ fn browse_hints(app: &App) -> Vec<Hint> {
     let mut keys = Vec::new();
     let entry = app.highlighted().is_some();
     if app.list_len() > 0 {
-        keys.push(hint("↑↓ move"));
+        let movement = hint("↑↓ move");
+        keys.push(if app.provisional() {
+            movement.secondary()
+        } else {
+            movement
+        });
     }
     if app.view == View::Explorer {
         keys.push(hint("← up").secondary());
@@ -721,21 +826,22 @@ fn browse_hints(app: &App) -> Vec<Hint> {
             keys.push(hint("Enter sources").compact("Enter open"));
         }
     } else if entry {
-        keys.push(match app.view {
+        let open = match app.view {
             View::Explorer | View::Overview => hint("Enter open"),
             _ => hint("Enter go to"),
-        });
-        keys.push(if app.view == View::Selection {
+        };
+        let mark = if app.view == View::Selection {
             hint("Space/- unmark").compact("- unmark")
         } else {
             hint("Space select").compact("Space mark")
-        });
+        };
+        if app.provisional() {
+            keys.extend([open.compact("Enter"), mark.essential()]);
+        } else {
+            keys.extend([open, mark]);
+        }
     }
-    if app.sweep.available
-        && !app.scanner_lost
-        && app.phase == Phase::Browsing
-        && !app.selection.set.is_empty()
-    {
+    if app.sweep_eligible() && !app.selection.set.is_empty() {
         keys.push(
             hint("W Sweep selected")
                 .compact("W Sweep")
@@ -762,7 +868,12 @@ fn browse_hints(app: &App) -> Vec<Hint> {
             }
         }
         View::Search if !app.queries_lost => {
-            keys.push(hint("/ edit query").compact("/ edit").essential())
+            let edit = hint("/ edit query").compact("/ edit");
+            keys.push(if app.provisional() && entry {
+                edit
+            } else {
+                edit.essential()
+            });
         }
         View::Files if !app.queries_lost => {
             keys.extend([hint("t threshold"), hint("/ filter").secondary()]);
@@ -792,15 +903,27 @@ fn browse_hints(app: &App) -> Vec<Hint> {
         keys.push(hint("F search").secondary());
     }
     if !app.scanner_lost && !app.phase.scanning() {
-        keys.push(hint("r rescan").secondary());
+        keys.push(if app.provisional() {
+            hint("r retry refresh").compact("r retry").essential()
+        } else {
+            hint("r rescan").secondary()
+        });
     }
-    keys.push(hint("? help").essential());
+    keys.push(if app.provisional() {
+        hint("? help")
+    } else {
+        hint("? help").essential()
+    });
     if app.details && entry {
         keys.push(hint("Esc close panel").compact("Esc close").essential());
     } else if app.view == View::Artifacts && app.artifacts.mode != ArtMode::Groups {
         keys.push(hint("Esc back").essential());
     }
-    progress::rescan_keys(app, &mut keys);
+    if app.refreshing() && app.phase != Phase::Cancelling {
+        keys.push(hint("x/Ctrl+C stop").compact("x stop").essential());
+    } else {
+        progress::rescan_keys(app, &mut keys);
+    }
     keys.push(hint("q quit").essential());
     keys
 }

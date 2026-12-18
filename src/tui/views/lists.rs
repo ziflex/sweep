@@ -39,7 +39,10 @@ fn draw_rows(
     cols: Cols,
 ) {
     let w = area.width as usize;
-    let base = app.result().map_or(0, |r| app.measure.of(r.totals()));
+    let base = app
+        .data
+        .as_ref()
+        .map_or(0, |d| app.measure.of(d.projection.totals(&d.result)));
     let nw = cols.name_width(w);
     let end = (c.offset + area.height as usize).min(rows.len());
     let lines: Vec<Line<'static>> = rows[c.offset.min(end)..end]
@@ -48,10 +51,11 @@ fn draw_rows(
         .map(|(i, id)| {
             // A later hard link of a file: its allocation is attributed
             // to another path (unique 0).
-            let link = app.result().is_some_and(|res| {
-                let n = res.node(*id);
-                !n.is_dir() && n.has_meta() && !n.counted()
-            });
+            let link = !app.provisional()
+                && app.result().is_some_and(|res| {
+                    let n = res.node(*id);
+                    !n.is_dir() && n.has_meta() && !n.counted()
+                });
             let suffix = if link { " (link)" } else { "" };
             let mut name =
                 text::fit_left(&path_name(app, *id), nw.saturating_sub(suffix.len())).into_owned();
@@ -143,7 +147,16 @@ pub(super) fn render_files(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect
                 (_, Some(_)) => s.push_str(" · searching…"),
                 (Some(r), None) => {
                     s.push_str(&format!(" · {}", files(r.rows.len() as u64)));
-                    let total = format!(" · {}", format_bytes(r.value));
+                    let total = if app.sizes_visible()
+                        && !app
+                            .data
+                            .as_ref()
+                            .is_some_and(|d| d.projection.unknown(None))
+                    {
+                        format!(" · {}", format_bytes(r.value))
+                    } else {
+                        " · sizes unavailable".into()
+                    };
                     if text::width(&s) + text::width(&total) <= w {
                         s.push_str(&total);
                     }
@@ -267,7 +280,9 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
     f.render_widget(
         Paragraph::new(Span::styled(
             text::fit(
-                if app.sweep.available {
+                if app.provisional() {
+                    " Selected entries · Sweep needs a fresh scan"
+                } else if app.sweep.available {
                     " Selected entries · Sweep permanently deletes after confirmation"
                 } else {
                     " Selected entries · Sweep unavailable"
@@ -275,7 +290,7 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
                 context.width as usize,
             )
             .into_owned(),
-            if t.retro() && app.sweep.available {
+            if t.retro() && app.sweep.available && !app.provisional() {
                 t.error()
             } else {
                 t.bold()
@@ -286,13 +301,26 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
     let w = body.width as usize;
     let tt = &sel.totals;
     let lb = tt.lower_bound;
-    let line1 = format!(
-        " {} selected ({} inside a selected directory, counted once) · logical {} · allocated {} (per path)",
-        format_ucount(tt.selected as u64),
-        format_ucount(tt.nested as u64),
-        text::size(tt.logical, lb),
-        text::size(tt.allocated, lb),
-    );
+    let line1 = if app.provisional() {
+        if !app.sizes_visible() || tt.unknown {
+            format!(" {} selected · sizes unavailable", tt.selected)
+        } else {
+            format!(
+                " {} selected · {} allocated · {} logical",
+                tt.selected,
+                text::size(tt.allocated, lb),
+                text::size(tt.logical, lb)
+            )
+        }
+    } else {
+        format!(
+            " {} selected ({} inside a selected directory, counted once) · logical {} · allocated {} (per path)",
+            format_ucount(tt.selected as u64),
+            format_ucount(tt.nested as u64),
+            text::size(tt.logical, lb),
+            text::size(tt.allocated, lb),
+        )
+    };
     let (line2, line3) = match (&sel.local, sel.pending) {
         _ if tt.selected == 0 => (
             " Mark entries in a storage list.".to_string(),
@@ -305,6 +333,22 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
                 )
             },
         ),
+        _ if app.provisional() => {
+            let unique = if app.sizes_visible() && !tt.unknown {
+                sel.local
+                    .as_ref()
+                    .map(|a| {
+                        format!(
+                            " Unique within selection {}",
+                            text::size(a.unique, lb || a.no_identity > 0)
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (unique, " Sharing needs a fresh scan".into())
+        }
         _ if sel.error.is_some() => (
             format!(
                 " Unique within the selection: {}",

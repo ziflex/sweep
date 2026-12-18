@@ -586,6 +586,7 @@ fn review(c: &mut Criterion) {
         })
     });
     let rowq = query::Query {
+        projection: Default::default(),
         id: 42,
         generation: 1,
         result: res.clone(),
@@ -604,6 +605,7 @@ fn review(c: &mut Criterion) {
         b.iter(|| query::execute(&rowq, &never))
     });
     let aq = query::Query {
+        projection: Default::default(),
         id: 43,
         generation: 1,
         result: res.clone(),

@@ -58,6 +58,18 @@ pub enum SortKey {
 }
 
 impl SortKey {
+    /// Directory listings and global queries rank the same visible stats.
+    /// A stable sort preserves the original name order on ties.
+    pub(super) fn value(self, n: &Node<'_>, stats: &Stats, measure: Measure) -> u64 {
+        match self {
+            Self::Size => measure.of(stats),
+            Self::Name => 0,
+            Self::Modified => n.mtime_ns() as u64 ^ (1 << 63), // preserve signed order
+            Self::Entries => stats.entries(),
+            Self::Kind => u64::from(kind_rank(n.kind())),
+        }
+    }
+
     pub fn next(self) -> SortKey {
         match self {
             SortKey::Size => SortKey::Name,

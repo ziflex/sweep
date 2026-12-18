@@ -50,7 +50,7 @@ impl Cols {
             .data
             .as_ref()
             .is_some_and(|d| !matches!(d.analysis, crate::tui::app::AnalysisState::Failed(_)));
-        if labels && w >= 80 {
+        if labels && !app.provisional() && w >= 80 {
             c.label = if w >= 120 { 22 } else { 16 };
         }
         c
@@ -155,18 +155,21 @@ pub(super) fn entry_line(
     w: usize,
     cursor: bool,
 ) -> Line<'static> {
-    let Some(res) = app.result() else {
+    let Some(d) = &app.data else {
         return Line::default();
     };
-    let n = res.node(id);
-    let st = n.stats();
+    let n = d.result.node(id);
+    let st = d.projection.stats(&n);
+    let status = d.projection.status(id);
+    let show_size = app.sizes_visible() && !d.projection.unknown(Some(id));
     let v = app.measure.of(&st);
     let state = n.state();
     // Directory rows still report the lower bound from any observed children.
     let unknown = !state.skipped() && !n.has_meta() && !n.is_dir() && n.child_count() == 0;
+    let show_share = show_size && !unknown && !d.projection.unknown(None);
     let incomplete = !st.complete();
     let mark = sel_mark(app, id);
-    let warn = if incomplete || st.errors > 0 {
+    let warn = if status.is_some() || incomplete || st.errors > 0 {
         '!'
     } else {
         ' '
@@ -176,6 +179,7 @@ pub(super) fn entry_line(
         State::OtherFs => "other fs".to_string(),
         State::AlreadyVisited => "visited".to_string(),
         _ if unknown => "unknown".to_string(),
+        _ if !show_size => "?".into(),
         _ => text::size(v, incomplete),
     };
     let row = t.row(cursor);
@@ -192,7 +196,7 @@ pub(super) fn entry_line(
         ),
     ];
     if cols.bar > 0 {
-        let frac = if unknown || base == 0 {
+        let frac = if !show_share || base == 0 {
             0.0
         } else {
             v as f64 / base as f64
@@ -203,13 +207,13 @@ pub(super) fn entry_line(
         ));
     }
     if cols.pct {
-        let pct = if unknown {
-            String::new()
-        } else {
+        let percent = if show_share {
             text::percent(v, base)
+        } else {
+            String::new()
         };
         spans.push(Span::styled(
-            format!("{} ", text::rpad(&pct, 6)),
+            format!("{} ", text::rpad(&percent, 6)),
             row.secondary,
         ));
     }
@@ -228,12 +232,19 @@ pub(super) fn entry_line(
     }
     let nw = cols.name_width(w);
     let name_style = if n.is_dir() { t.bold() } else { t.plain() };
+    let annotated;
+    let name = if let Some(status) = status {
+        annotated = format!("[{status}] {name}");
+        &annotated
+    } else {
+        name
+    };
     spans.push(Span::styled(
         text::pad(&text::fit(name, nw), nw),
         name_style,
     ));
     if cols.extra {
-        let items = if n.is_dir() {
+        let items = if n.is_dir() && show_size {
             crate::report::format_ucount(st.entries())
         } else {
             String::new()
@@ -320,6 +331,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
                 crate::tui::app::state_label(n.state())
             ),
             _ if l.hidden > 0 => format!(" ({} entries hidden by filters)", l.hidden),
+            _ if app.provisional() => " (no entries to show until refreshed)".to_string(),
             _ => " (empty directory)".to_string(),
         };
         f.render_widget(

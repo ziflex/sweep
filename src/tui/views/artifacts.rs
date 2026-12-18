@@ -54,6 +54,17 @@ fn notice(
 
 pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
     let Some(d) = app.data.as_ref() else { return };
+    if app.provisional() {
+        return notice(
+            f,
+            t,
+            context,
+            body,
+            " Artifacts".into(),
+            "Labels and groups need a fresh scan.",
+            false,
+        );
+    }
     let an = match &d.analysis {
         AnalysisState::Ready(a) => a.clone(),
         AnalysisState::Pending(_) => {

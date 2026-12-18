@@ -244,14 +244,32 @@ logical items (summary, optional detail, heading and operations), so it
 can stay the same for several rows of one path. Home and End show the first
 and last page. Navigation formats only the required entries.
 
-Every dispatched outcome clears ordinary and Review state and triggers
-a fresh scan of the same request if the session remains active. The old
-scan is retained for the last report. A deleted explicit root appears as
-missing in a fresh, incomplete result, even when all requested roots have
-gone. Surviving independent roots remain usable. Failed or cancelled refresh
-leaves the report available and measurements unavailable. On early exit
-the runtime requests cancellation. After terminal restoration the session waits
-at most 5 seconds for an outstanding result before printing its summary.
+Every dispatched outcome consumes the active request, clears the completed
+batch, previews and Cargo Review, and starts one automatic scan of the same
+scope while the session and scanner remain available. The old arena and
+receipt support [provisional browsing](tui.md#manual-sweep) and report
+replay. They confer no authority. A pre-dispatch rejection still leaves the
+original marks available and starts no refresh.
+
+The first rendered report enables navigation. A new `W` while browsing
+provisional data explains the current state and keeps any new marks. It
+cannot submit or queue work. The runtime separately checks eligibility
+before preparation, accepting a prepared request and dispatch. Retry
+requires a rendered control and starts only the same scan. On cancellation,
+failure or scanner loss, sizes stay hidden. Browsing and replay continue.
+
+Only a new, non-interrupted result of the active generation can end
+provisional browsing. Reconciliation uses the latest selection and the
+[ordinary identity checks](tui.md#selection-contract). A removed explicit root can
+appear as missing, even if all roots have gone. An unrelated unreadable
+location retains its warning and leaves other entries subject to the
+ordinary checks. Only a new `W` can start review of the new snapshot,
+including the current contents of any retained folder. The new prompt
+starts on Cancel and requires fresh explicit confirmation.
+
+On early exit the runtime requests cancellation. After terminal
+restoration the session waits at most 5 seconds for an outstanding result
+before printing its summary.
 Cancellation stops further steps but cannot recall a native call already
 in progress. Without a report in time, the summary states that the
 outcome is unknown and that deletion may have occurred, and the process

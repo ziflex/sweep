@@ -189,6 +189,38 @@ both orders; a link removed during the scan; external links; inconsistent
 counts; no metadata; inode reuse with a different birth time; birth time 0;
 a whole-scan selection) and `storage::tests::link_groups_record_every_path_of_a_possibly_shared_identity`.
 
+## Estimates during background refresh
+
+After a manual Sweep, the explorer can display the previous snapshot
+adjusted for confirmed removals until the new measurements arrive. The
+header identifies these figures as estimates. Nothing here measures a
+change in free space. A path can reappear and an unattempted name can
+already be gone.
+
+* Only the confirmed prefix of the postorder operation list disappears.
+  A removed directory already includes its children, so subtract its stored
+  subtree statistics once. For a partial operation, use the highest
+  confirmed subtrees whose parent remains visible. For example, removing
+  the 3 MB file from a folder containing 3 MB and 7 MB files leaves an
+  estimated 7 MB of file data plus the folder's own allocation.
+* Each materialized tree contributes once, independent of duplicate or
+  covered requests. A tree root contributes its subtree statistics.
+  A non-root also contributes its own entry to its ancestors' counts.
+  A matching skipped representation of a separately scanned root only
+  contributes to the skipped count.
+* Logical and allocated sizes still count each name. Removing one hard
+  link keeps other names visible. If a removal or uncertainty could change
+  attribution among observed names, scan-wide unique figures are pending.
+  The explorer temporarily uses allocated size when unique is unavailable.
+  It restores unique after refresh unless you change measures with `m`.
+  The selection walk skips removed subtrees and counts each selected allocation
+  once. Sharing claims await the next scan.
+* A call with uncertain effects hides the affected size and ancestor
+  totals. An unavailable receipt hides all estimates. Stopping or failing
+  refresh hides measurements through retry. Existing search and filter
+  thresholds are user inputs. The next usable scan supplies all replacement
+  figures, including any recreated paths.
+
 ## Cleanup planning estimates
 
 The planning layer reports the scan's logical, allocated and attributed

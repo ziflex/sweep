@@ -70,6 +70,7 @@ fn list_filters_are_presentation_only_and_follow_cli_order() {
         },
     };
     let q = Query {
+        projection: Default::default(),
         id: 1,
         generation: 1,
         result: scan,
@@ -92,6 +93,7 @@ fn cancelled_review_queries_publish_nothing_and_foreign_scan_is_rejected() {
         revision: 1,
     });
     let q = Query {
+        projection: Default::default(),
         id: 1,
         generation: 1,
         result: scan,
@@ -162,6 +164,7 @@ fn competing_views_keep_their_measurements_in_review_and_cannot_be_selected() {
     app.take_effects();
     app.review.spec.category = Category::All;
     let q = Query {
+        projection: Default::default(),
         id: 78,
         generation: 1,
         result: scan,
@@ -224,6 +227,7 @@ fn review_diagnostics_and_cli_summary_use_the_same_candidate_observation_counts(
         p.0.diagnostic_summaries().len()
     );
     let q = Query {
+        projection: Default::default(),
         id: 1,
         generation: 1,
         result: scan,

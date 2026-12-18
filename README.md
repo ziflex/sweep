@@ -125,12 +125,15 @@ Cargo Review selections and live observations cannot start it.
 4. Press `x` to request a stop. A running call may still finish. Read the
    report for confirmed removals, failures, uncertain effects and unattempted
    entries. A stop can leave partial changes. An uncertain result can mean an entry was deleted even with zero confirmed removals.
-5. Every dispatched outcome clears both selections and starts a fresh scan
-   if the session stays open. Wait for the report to show **1 Overview**.
-   Press `1` to choose another location, or Enter or Esc to go back.
-   If refresh fails or you stop it, browsing stays unavailable. Press
-   `r` to retry when offered. Restart Sweep if the scanner stopped.
-   Outside Review, `V` reopens the latest report in this session.
+5. **Keep browsing.** As soon as the report appears, press `1` or Enter
+   for Overview, or Esc to go back. Sweep clears the old batch and
+   refreshes the same locations in the background. Search and mark the
+   next batch with Space. Confirmed removals disappear and sizes are
+   estimates. Press `V` to revisit the report without losing marks.
+6. When refresh finishes, check the marks that survived and press `W`
+   for a new review. Cleanup never starts automatically. If refresh stops or
+   fails, keep browsing with sizes hidden. Press `r` to retry, or restart
+   Sweep if the scanner stopped.
 
 See the [manual Sweep walkthrough](docs/tui.md#manual-sweep) for screens,
 cancellation and shutdown behavior.

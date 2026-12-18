@@ -1549,6 +1549,39 @@ fn cancelled_refresh_then_retry_measures_survivors_and_keeps_old_evidence() {
 }
 
 #[test]
+fn retry_after_cancelled_root_resolution_counts_recreated_entries_once() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a/item", 3, 3)
+        .file("/r/a/keep", 7, 7)
+        .link("/r/a/item", "/r/link");
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let scope = opts(&["/r", "/r/a", "/r/a"]);
+    let old = engine.scan(&scope, &CancelToken::new(), None).unwrap();
+    let old_id = old.node(find(&old, "/r/a/item")).alloc_id();
+    assert_eq!((old.totals().allocated, old.totals().unique), (13, 10));
+
+    fs.remove("/r/a/item");
+    fs.set_nlink("/r/link", 1);
+    let mut gate = fs.gate_resolve("/r");
+    let refresh = engine.spawn_scan(scope.clone());
+    gate.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    refresh.cancel();
+    let partial = refresh.join().unwrap();
+    assert!(partial.info().interrupted);
+    fs.file("/r/a/item", 11, 11);
+    gate.release();
+
+    let fresh = engine.scan(&scope, &CancelToken::new(), None).unwrap();
+    assert!(!fresh.info().interrupted);
+    assert_ne!(fresh.identity(), partial.identity());
+    assert_ne!(fresh.node(find(&fresh, "/r/a/item")).alloc_id(), old_id);
+    assert_eq!(fresh.node(find(&fresh, "/r/link")).alloc_id(), old_id);
+    assert_eq!(stats(&fresh, "/r/a").allocated, 18);
+    assert_eq!((fresh.totals().allocated, fresh.totals().unique), (21, 21));
+    assert_eq!(stats(&old, "/r/a").allocated, 10);
+}
+
+#[test]
 fn live_mount_findings_are_independent_of_scan_workers_and_cross_devices() {
     use std::sync::atomic::Ordering;
     use sweep::{

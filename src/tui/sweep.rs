@@ -2,11 +2,8 @@
 //! The app holds display data. Only the runtime owns a prepared request.
 use super::{
     App, Runtime, TuiSlot, View,
-    app::{Explorer, Mode, Phase, QueryList, SelectionState},
-    locate,
-    query::QueryKind,
-    reconcile::Fingerprint,
-    text,
+    app::{Mode, Phase},
+    locate, text,
 };
 use crate::classify::Analysis;
 use crate::execute as engine;
@@ -18,6 +15,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod projection;
+pub use projection::Projection;
 mod rows;
 mod worker;
 pub(super) use worker::{Controller, Retained, SHUTDOWN_WAIT};
@@ -48,7 +47,7 @@ pub(super) enum Page {
     Report,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ReportState {
     Refreshing,
     Stopping,
@@ -538,23 +537,7 @@ impl Record {
             return self.skipped.as_ref()?.detail(i - operations.len());
         }
         let id = operations[i];
-        let state = if i < r.removed {
-            "removed"
-        } else if r.interrupted_step == Some(id) {
-            "uncertain"
-        } else if let Some(a) = r.attempts.get(i) {
-            if a.call.is_err() {
-                if a.uncertainty.is_some() {
-                    "failed, uncertain"
-                } else {
-                    "failed"
-                }
-            } else {
-                "uncertain"
-            }
-        } else {
-            "unattempted"
-        };
+        let state = Self::operation_label(r, i);
         Some(format!("{state}  {}", path(r.request.scan(), id)))
     }
 }
@@ -583,54 +566,82 @@ pub(super) struct Sweep {
     report_anchor: rows::Position,
     pub report_top: rows::Position,
     pub lines: Vec<String>,
-    pub refreshing: bool,
+    pub replay: bool,
+    // A retry never brings back estimates suspended by a stop or failure.
+    estimates: bool,
+    // A provisional fallback lasts until a new scan or an explicit change.
+    pub resume_measure: Option<super::state::Measure>,
     pub revision: u64,
     binding: Option<Arc<engine::Selection>>,
     drawn: bool,
     visible_since: Option<Instant>,
     action: Option<Action>,
-    navigation: Option<Navigation>,
-}
-
-#[derive(Debug)]
-struct Navigation {
-    dir: Vec<(Vec<u8>, Fingerprint)>,
-    row: Option<(Vec<u8>, Fingerprint)>,
-    index: usize,
 }
 
 impl App {
+    pub(super) fn provisional(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d.projection.active())
+    }
+
+    pub(super) fn refreshing(&self) -> bool {
+        self.provisional() && self.phase.scanning()
+    }
+
+    pub(super) fn sweep_eligible(&self) -> bool {
+        self.sweep.available
+            && !self.scanner_lost
+            && self.phase == Phase::Browsing
+            && self
+                .data
+                .as_ref()
+                .is_some_and(|d| !d.projection.active() && !d.result.info().interrupted)
+    }
+
     pub(super) fn report_state(&self) -> ReportState {
-        if self.sweep.refreshing {
-            if self.phase == Phase::Cancelling {
-                ReportState::Stopping
-            } else {
-                ReportState::Refreshing
-            }
-        } else if self.data.is_some() {
+        if !self.provisional() {
             ReportState::Ready
         } else if self.scanner_lost {
             ReportState::ScannerStopped
+        } else if self.phase == Phase::Cancelling {
+            ReportState::Stopping
+        } else if self.phase.scanning() {
+            ReportState::Refreshing
         } else {
             ReportState::Retry
         }
     }
 
-    pub(super) fn sweep_drawn(&mut self, size: (u16, u16), at: Instant) {
-        let waiting = self.sweep.page == Page::Report && self.report_state() != ReportState::Ready;
-        let s = &mut self.sweep;
-        // A waiting frame counts for quit, but cannot enable navigation.
-        if waiting {
-            s.visible_since = None;
-        } else if !s.drawn || s.visible_since.is_none() {
-            s.visible_since = Some(at);
+    pub(super) fn sizes_visible(&self) -> bool {
+        !self.provisional() || self.sweep.estimates
+    }
+
+    pub(super) fn refresh_guidance(&self) -> &'static str {
+        match self.report_state() {
+            ReportState::ScannerStopped => "Selection kept. Restart Sweep to scan again.",
+            ReportState::Retry => "Selection kept. Press r to retry refresh.",
+            ReportState::Stopping => "Selection kept. Retry after refresh stops.",
+            _ => "Selection kept. You can sweep when refresh finishes.",
         }
-        s.drawn = size == self.size
+    }
+
+    pub(super) fn refreshed(&mut self) {
+        // No frame based on the old scan can enable a new review.
+        self.sweep.drawn = false;
+        self.sweep.visible_since = None;
+    }
+
+    pub(super) fn sweep_drawn(&mut self, size: (u16, u16), at: Instant) {
+        let s = &mut self.sweep;
+        let usable = size == self.size
             && size.0 >= super::views::MIN_WIDTH
             && size.1 >= super::views::MIN_HEIGHT;
-        if !s.drawn {
+        if !usable {
+            s.visible_since = None;
             s.delete = false;
+        } else if !s.drawn {
+            s.visible_since = Some(at);
         }
+        s.drawn = usable;
     }
     // The runtime drains a batch of queued keys after each state change. A
     // key stamped before the current frame reached the terminal must not act
@@ -641,12 +652,33 @@ impl App {
         {
             return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
         }
-        // Navigate only after the refreshed report controls were drawn.
-        if self.sweep.page == Page::Report
-            && let super::Msg::Key(k) = msg
-            && matches!(k.code, KeyCode::Char('1') | KeyCode::Enter | KeyCode::Esc)
-        {
-            return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
+        // A buffered stop must not cancel the next scan. Navigation,
+        // retry, and actions re-enabled by a fresh result also need a frame.
+        if let super::Msg::Key(k) = msg {
+            let guarded = match self.sweep.page {
+                Page::Report => {
+                    matches!(
+                        k.code,
+                        KeyCode::Char('1' | 'r' | 'x') | KeyCode::Enter | KeyCode::Esc
+                    ) || (k.code == KeyCode::Char('q')
+                        && self.size.0 >= super::views::MIN_WIDTH
+                        && self.size.1 >= super::views::MIN_HEIGHT)
+                }
+                Page::Closed if self.mode == Mode::Normal => {
+                    self.sweep.record.is_some()
+                        && match self.report_state() {
+                            ReportState::Ready => {
+                                matches!(k.code, KeyCode::Char('W' | 'r' | 'R' | '7' | 'p'))
+                            }
+                            ReportState::Retry => k.code == KeyCode::Char('r'),
+                            _ => false,
+                        }
+                }
+                _ => false,
+            };
+            if guarded {
+                return self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
+            }
         }
         // A key queued before the prompt or changed focus reached the
         // terminal must not select or activate the destructive button. Keys
@@ -784,7 +816,7 @@ impl App {
         if !self.sweep.drawn || self.sweep.remaining.is_none() {
             return;
         }
-        if !self.sweep_matches() || self.scanner_lost || self.phase != Phase::Browsing {
+        if !self.sweep_matches() || !self.sweep_eligible() {
             self.block_sweep(reason(engine::Error::Stale), None);
             return;
         }
@@ -812,13 +844,15 @@ impl App {
         self.begin_sweep();
     }
     fn begin_sweep(&mut self) {
-        let error = if !self.sweep.available {
+        let error = if self.provisional() {
+            Some(self.refresh_guidance())
+        } else if !self.sweep.available {
             Some(
                 "Sweep unavailable · requires the native Apple silicon explorer and writable local APFS",
             )
         } else if self.scanner_lost {
             Some("Sweep unavailable · scanner stopped")
-        } else if self.phase != Phase::Browsing {
+        } else if !self.sweep_eligible() {
             Some("Finish scanning before Sweep")
         } else if self.selection.set.is_empty() {
             Some("Select entries before starting Sweep")
@@ -869,8 +903,14 @@ impl App {
                     return false;
                 }
                 match k.code {
+                    // A just-installed result may not have reached the
+                    // terminal yet. Its first W must follow that frame.
+                    Char('W')
+                        if self.sweep.record.is_some()
+                            && self.sweep.visible_since.is_none()
+                            && self.sweep_eligible() => {}
                     Char('W') => self.begin_sweep(),
-                    Char('V') if self.sweep.record.is_some() => self.open_report(),
+                    Char('V') if self.sweep.record.is_some() => self.open_report(true),
                     _ => return false,
                 }
             }
@@ -953,8 +993,7 @@ impl App {
                     && (ctrl_c || k.code == Char('x'))
                 {
                     if state == ReportState::Refreshing {
-                        self.effects.push(super::app::Effect::Cancel);
-                        self.phase = Phase::Cancelling;
+                        self.stop_refresh();
                     } else if ctrl_c {
                         // As elsewhere in the explorer: Ctrl+C again quits.
                         self.quit(super::EXIT_INTERRUPTED);
@@ -965,16 +1004,20 @@ impl App {
                     && (k.code == Char('q') || ctrl_c)
                 {
                     self.quit(if ctrl_c { super::EXIT_INTERRUPTED } else { 0 });
-                } else if state == ReportState::Retry && k.code == Char('r') {
-                    self.start_refresh();
-                } else if state == ReportState::Ready
+                } else if state == ReportState::Retry
                     && press
+                    && self.sweep.drawn
+                    && k.code == Char('r')
+                {
+                    self.start_refresh();
+                } else if press
                     && self.sweep.drawn
                     && self.sweep.visible_since.is_some()
                     && matches!(k.code, Char('1') | Esc | Enter)
                 {
                     self.sweep.page = Page::Closed;
-                    if k.code == Char('1') {
+                    self.sweep.drawn = false;
+                    if k.code == Char('1') || (k.code == Enter && !self.sweep.replay) {
                         self.switch_view(View::Overview);
                     }
                 } else {
@@ -1002,98 +1045,74 @@ impl App {
     }
 
     fn start_refresh(&mut self) {
-        self.sweep.refreshing = true;
-        self.start_scan(self.request.clone());
+        let Some(d) = &self.data else { return };
+        self.sweep.drawn = false;
+        self.message = None;
+        self.start_scan(d.request.clone());
     }
 
-    fn open_report(&mut self) {
+    pub(super) fn stop_refresh(&mut self) {
+        if self.report_state() == ReportState::Refreshing {
+            self.effects.push(super::app::Effect::Cancel);
+            self.phase = Phase::Cancelling;
+            self.sweep.estimates = false;
+            self.message = None;
+        }
+    }
+
+    pub(super) fn refresh_key(&mut self, key: char) {
+        match (key, self.report_state()) {
+            ('x', _) => self.stop_refresh(),
+            ('r', ReportState::Retry) if self.sweep.drawn => self.start_refresh(),
+            (_, ReportState::ScannerStopped) => {
+                self.message = Some("Scanner stopped. Restart Sweep".into())
+            }
+            (_, ReportState::Retry) => {
+                self.message = Some("Press r to retry the same scope".into())
+            }
+            _ => self.message = Some("Refresh already in progress".into()),
+        }
+    }
+
+    fn open_report(&mut self, replay: bool) {
         self.sweep.page = Page::Report;
+        self.sweep.replay = replay;
         self.sweep.report_anchor = Default::default();
         self.sweep.report_top = Default::default();
         self.sweep_resize();
     }
 
-    fn swept(&mut self, record: Arc<Record>) {
-        self.sweep.original = None;
-        self.sweep.skipped = None;
-        self.sweep.record = Some(record);
-        self.open_report();
-        self.sweep.preview = None;
-        self.sweep.binding = None;
-        self.sweep.cancelling = false;
-        // The old arena now belongs to the report, never to live views.
-        if let Some(d) = self.data.take() {
-            let r = &d.result;
-            let capture = |id| (locate::path_of(r, id), Fingerprint::of(r, id));
-            let mut dir = Vec::new();
-            let mut cur = self.explorer.dir;
-            while let Some(id) = cur {
-                dir.push(capture(id));
-                cur = r.node(id).parent();
-            }
-            self.sweep.navigation = Some(Navigation {
-                dir,
-                row: self.explorer_row().map(capture),
-                index: self.explorer.cursor.index,
-            });
-            self.request = d.request;
+    fn swept(&mut self, record: Arc<Record>, projection: Projection) {
+        // The controller has consumed the request. Retain only the receipt
+        // and the ability to start a *new* review after a fresh scan.
+        self.sweep = Sweep {
+            available: self.sweep.available,
+            revision: self.sweep.revision + 1,
+            estimates: record.report.is_some(),
+            record: Some(record.clone()),
+            ..Sweep::default()
+        };
+        self.open_report(false);
+        if let Some(scan) = self.result() {
+            let projection = if projection.active() && projection.belongs_to(scan) {
+                projection
+            } else {
+                Projection::build(scan, &record)
+            };
+            self.install_projection(projection);
         }
-        self.invalidate_live();
-        self.invalidate_review();
-        for kind in [
-            QueryKind::Search,
-            QueryKind::Files,
-            QueryKind::Classify,
-            QueryKind::Selection,
-        ] {
-            self.effects.push(super::app::Effect::CancelQuery(kind));
-        }
-        self.selection = SelectionState::default();
-        self.sweep.revision += 1;
-        self.explorer = Explorer::default();
-        self.overview = Default::default();
-        self.files.list = QueryList::default();
-        self.search.list = QueryList::default();
-        self.artifacts = Default::default();
-        self.view = View::Overview;
-        self.dismiss_details();
         if self.scanner_lost {
             self.refresh_failed("Scanner stopped. Restart Sweep")
         } else {
             self.start_refresh();
         }
     }
+
     pub(super) fn refresh_failed(&mut self, msg: &str) {
-        self.sweep.refreshing = false;
+        self.sweep.estimates = false;
+        self.sweep.drawn = false;
+        self.message = None;
         self.phase = Phase::Failed(msg.into());
-    }
-    pub(super) fn refreshed(&mut self) {
-        let Some(r) = self.result().cloned() else {
-            return;
-        };
-        self.sweep.refreshing = false;
-        self.sweep.visible_since = None;
-        let Some(nav) = self.sweep.navigation.take() else {
-            return;
-        };
-        let points = r.entry_points();
-        let find = |(p, fp): &(Vec<u8>, Fingerprint)| {
-            let id = points.find(p)?;
-            fp.check(&Fingerprint::of(&r, id)).ok().map(|_| id)
-        };
-        if let Some(id) = nav.dir.iter().find_map(find) {
-            self.root_row_for(id);
-            self.open_dir(id);
-            self.view = View::Explorer;
-            let len = self.list_len();
-            let h = self.list_height();
-            self.explorer.cursor.set(nav.index, len, h);
-            if let Some(row) = nav.row.as_ref().and_then(find) {
-                self.highlight(row);
-            }
-        } else if !nav.dir.is_empty() {
-            self.view = View::Overview;
-        }
     }
 }
 
@@ -1109,7 +1128,7 @@ impl App {
         self.sweep.page == Page::Report
     }
     pub(crate) fn sweep_refreshed(&self) -> bool {
-        self.sweep_reported() && !self.sweep.refreshing
+        self.sweep_reported() && !self.provisional()
     }
     pub(crate) fn sweep_removing(&self) -> bool {
         self.sweep.page == Page::Running && self.sweep.progress == "Verifying and deleting"

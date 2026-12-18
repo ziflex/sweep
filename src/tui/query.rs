@@ -9,6 +9,7 @@
 //! * Read-only: queries read the shared immutable [`ScanResult`]; they never
 //!   touch the filesystem and never copy the result.
 
+use super::Projection;
 use super::listing::sort_keyed;
 use super::state::{Measure, Sort, TypeFilter, contains_folded, fold};
 use crate::classify::{Analysis, RegistryContext};
@@ -103,6 +104,8 @@ pub struct Query {
     pub id: u64,
     pub generation: u64,
     pub result: Arc<ScanResult>,
+    /// The same browsing overlay as the requesting view. Empty on a fresh scan.
+    pub projection: Projection,
     pub spec: Spec,
 }
 
@@ -374,13 +377,22 @@ fn worker(mb: &Mailbox, wake: &Receiver<()>, out: &Sender<Answer>, exec: &ExecFn
 
 /// Runs one query against its result.
 pub fn execute(q: &Query, cancelled: &dyn Fn() -> bool) -> Option<Output> {
+    let projection = &q.projection;
+    if !projection.belongs_to(&q.result) {
+        return None;
+    }
     match &q.spec {
+        Spec::Search(s) => {
+            search_projected(&q.result, s, projection, cancelled).map(Output::Search)
+        }
+        Spec::Files(s) => files_projected(&q.result, s, projection, cancelled).map(Output::Files),
+        Spec::Selection(s) => {
+            selection_projected(&q.result, s, projection, cancelled).map(Output::Selection)
+        }
+        _ if projection.active() => None,
         Spec::PreparePlan(_) | Spec::ReviewRows(_) | Spec::ReviewAccounting(_) => {
             super::review::execute(q, cancelled)
         }
-        Spec::Search(s) => search(&q.result, s, cancelled).map(Output::Search),
-        Spec::Files(s) => largest_files(&q.result, s, cancelled).map(Output::Files),
-        Spec::Selection(s) => selection(&q.result, s, cancelled).map(Output::Selection),
         // Built from `q.result` itself, so the only failure is cancellation.
         Spec::Classify(s) => {
             Analysis::compute_registry(&q.result, s.locations.clone(), q.generation, cancelled)
@@ -438,6 +450,7 @@ pub fn walk_paths(
 
 fn finish_rows(
     res: &ScanResult,
+    projection: &Projection,
     mut keyed: Vec<(u64, NodeId)>,
     sort: Sort,
     m: Measure,
@@ -445,9 +458,11 @@ fn finish_rows(
 ) -> Rows {
     let value = keyed
         .iter()
-        .map(|(_, id)| m.of(&res.node(*id).stats()))
+        .map(|(_, id)| m.of(&projection.stats(&res.node(*id))))
         .sum();
-    sort_keyed(&mut keyed, sort, |id| m.of(&res.node(id).stats()));
+    sort_keyed(&mut keyed, sort, |id| {
+        m.of(&projection.stats(&res.node(id)))
+    });
     Rows {
         rows: keyed.into_iter().map(|(_, id)| id).collect(),
         value,
@@ -455,33 +470,34 @@ fn finish_rows(
     }
 }
 
-fn sort_value(n: &Node<'_>, sort: Sort, m: Measure) -> u64 {
-    use super::state::SortKey;
-    match sort.key {
-        SortKey::Size => m.of(&n.stats()),
-        SortKey::Name => 0,
-        SortKey::Modified => n.mtime_ns() as u64 ^ (1 << 63),
-        SortKey::Entries => n.stats().entries(),
-        SortKey::Kind => u64::from(super::state::kind_rank(n.kind())),
-    }
-}
-
 /// Global search. Rows are collected in preorder (path order), then sorted.
 pub fn search(res: &ScanResult, s: &SearchSpec, cancelled: &dyn Fn() -> bool) -> Option<Rows> {
+    search_projected(res, s, &Projection::default(), cancelled)
+}
+
+fn search_projected(
+    res: &ScanResult,
+    s: &SearchSpec,
+    projection: &Projection,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Rows> {
     let t0 = Instant::now();
     let needle = fold(&s.text);
     let mut keyed = Vec::new();
     let done = walk_paths(res, res.trees(), s.by_path, cancelled, |n, path| {
+        if projection.hidden(n.id()) {
+            return false;
+        }
         let hay = if s.by_path { path } else { n.name_bytes() };
-        if s.kind.accepts(n.kind())
-            && contains_folded(hay, &needle)
-            && (s.min_size == 0 || s.measure.of(&n.stats()) >= s.min_size)
-        {
-            keyed.push((sort_value(&n, s.sort, s.measure), n.id()));
+        if s.kind.accepts(n.kind()) && contains_folded(hay, &needle) {
+            let stats = projection.stats(&n);
+            if s.measure.of(&stats) >= s.min_size {
+                keyed.push((s.sort.key.value(&n, &stats, s.measure), n.id()));
+            }
         }
         true
     });
-    done.then(|| finish_rows(res, keyed, s.sort, s.measure, t0))
+    done.then(|| finish_rows(res, projection, keyed, s.sort, s.measure, t0))
 }
 
 /// Largest measured regular files at or above the threshold in the measure.
@@ -492,23 +508,33 @@ pub fn largest_files(
     s: &FilesSpec,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Rows> {
+    files_projected(res, s, &Projection::default(), cancelled)
+}
+
+fn files_projected(
+    res: &ScanResult,
+    s: &FilesSpec,
+    projection: &Projection,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Rows> {
     let t0 = Instant::now();
     let needle = fold(&s.text);
     let with_path = !needle.is_empty();
     let mut keyed = Vec::new();
     let done = walk_paths(res, res.trees(), with_path, cancelled, |n, path| {
-        if n.state().skipped() {
+        if n.state().skipped() || projection.hidden(n.id()) {
             return false;
         }
-        if n.is_measured_file()
-            && s.measure.of(&n.stats()) >= s.min_size
-            && (!with_path || contains_folded(path, &needle))
-        {
-            keyed.push((sort_value(&n, s.sort, s.measure), n.id()));
+        if n.is_measured_file() {
+            let stats = projection.stats(&n);
+            if s.measure.of(&stats) >= s.min_size && (!with_path || contains_folded(path, &needle))
+            {
+                keyed.push((s.sort.key.value(&n, &stats, s.measure), n.id()));
+            }
         }
         true
     });
-    done.then(|| finish_rows(res, keyed, s.sort, s.measure, t0))
+    done.then(|| finish_rows(res, projection, keyed, s.sort, s.measure, t0))
 }
 
 /// Selection-local accounting: the storage attribution rule restricted to
@@ -520,6 +546,15 @@ pub fn selection(
     s: &SelectionSpec,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<SelectionAccounting> {
+    selection_projected(res, s, &Projection::default(), cancelled)
+}
+
+fn selection_projected(
+    res: &ScanResult,
+    s: &SelectionSpec,
+    projection: &Projection,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<SelectionAccounting> {
     let t0 = Instant::now();
     let mut acc = SelectionAccounting {
         scan_incomplete: !res.totals().complete() || res.info().interrupted,
@@ -528,7 +563,7 @@ pub fn selection(
     // Only identities that may be shared: (paths in the selection, bytes, group).
     let mut seen: HashMap<AllocId, (u32, u64, LinkGroup)> = HashMap::new();
     let done = walk_paths(res, &s.roots, false, cancelled, |n, _| {
-        if n.state().skipped() {
+        if n.state().skipped() || projection.hidden(n.id()) {
             return false;
         }
         acc.entries += 1;
@@ -551,9 +586,9 @@ pub fn selection(
         return None;
     }
     for (id, (in_sel, bytes, g)) in &seen {
-        if id.weak() {
-            // Without a birth time, equal (dev, ino) may be a reused inode:
-            // neither observed nor inferred sharing can be stated.
+        if projection.active() || id.weak() {
+            // Link counts precede the operation. A missing birth time
+            // also prevents an affirmative claim about sharing.
             acc.uncertain.add(*bytes);
             continue;
         }
@@ -1038,6 +1073,7 @@ mod tests {
             text: String::new(),
         });
         w.submit(Query {
+            projection: Default::default(),
             id: 1,
             generation: 1,
             result: res.clone(),
@@ -1050,6 +1086,7 @@ mod tests {
             a.output
         );
         w.submit(Query {
+            projection: Default::default(),
             id: 2,
             generation: 1,
             result: res,
@@ -1096,6 +1133,7 @@ mod tests {
         };
         for id in 1..=3 {
             w.submit(Query {
+                projection: Default::default(),
                 id,
                 generation: 1,
                 result: res.clone(),

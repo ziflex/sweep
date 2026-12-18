@@ -544,14 +544,30 @@ the viewport or move. End works backwards from the final item. No worker
 writes to the terminal. A disconnect during execution yields an uncertain
 outcome. Cancellation never starts replacement work over a running call.
 
-Each dispatched result retires the measurement, clears both selections,
-invalidates queries and uses the existing scan driver to refresh the same
-scope. The report retains the old immutable arena for diagnostics only.
-A fresh generation installs a single new measurement. Navigation uses
-raw path and reconciliation fingerprints for a surviving directory and
-row, falling back to an ancestor or Overview. Failures leave measurements
-unavailable until retry. Details and captures are in
-[manual Sweep](tui.md#manual-sweep).
+Each dispatched result clears the completed selection, Cargo Review,
+prepared work, analysis, volumes and pending query IDs. After sending the
+retained receipt, the same worker builds a sparse `tui::sweep::Projection`
+from the confirmed prefix, other operation statuses and affected ancestor
+statistics. The UI shares it with list and selection queries over the
+same immutable arena. See [the accounting limits](accounting.md#estimates-during-background-refresh).
+The report can remain open over any view. Its first rendered frame enables
+navigation independently of the scan. Input timestamps also protect retry
+and newly enabled controls.
+
+The existing driver starts one refresh of the same request. While the
+projection is present, the underlying scan generation stays available for
+queries with new IDs. Events from a previous driver generation and answers
+without a matching loaded generation and pending query ID are ignored.
+The projection itself prevents preparation and dispatch in both the app
+and the runtime, even after a scan has stopped.
+
+Only a new, uninterrupted result of the current generation replaces the
+arena. Installation reconciles the latest marks, folder, cursor and scroll
+before returning to input. Search and Largest Files carry the highlighted
+entry into their next answer by path. Labels are computed for the new
+scan. The last report retains its own evidence for replay. A cancelled
+or failed refresh suspends estimates through any retry. See the
+[manual Sweep walkthrough](tui.md#manual-sweep).
 
 #### Terminal ownership
 

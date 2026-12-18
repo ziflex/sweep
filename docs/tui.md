@@ -305,11 +305,13 @@ result.
 | `s` on a blocked Sweep, when offered | skip entire blocked groups and review the remainder |
 | `x` or Ctrl+C during manual Sweep preparation or execution | request cancellation. Press Ctrl+C while cancelling to quit |
 | `V` outside Review | reopen the latest Sweep report in this session |
-| `1` in a refreshed Sweep report | open Overview from any scroll position |
-| Enter or Esc in a refreshed Sweep report | return to the restored location or the view that opened the report |
-| `x` / `r` in the Sweep report | stop the refresh / retry a cancelled or failed refresh when offered |
+| `1` in any Sweep report | open Overview from any scroll position |
+| Enter / Esc in the initial report | open Overview / return to the previous view |
+| Enter or Esc in a replay | return to the view that opened the report |
+| `x` or Ctrl+C during refresh | stop the scan from the report or while browsing. Ctrl+C again quits |
+| `r` after an incomplete refresh | retry the same scope with the current marks |
 | `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
-| `r` / `R` | rescan the same locations / rescan only the highlighted directory (asks first when something is selected) |
+| `r` / `R` on an ordinary scan | rescan the same locations / rescan only the highlighted directory (asks first when something is selected) |
 | Ctrl+C | stop an initial scan and browse its partial result; cancel a rescan and keep the original; again, or when idle: quit |
 | `q` | quit (in a dialog: answers/closes it) |
 | `?` · Esc | help · close a dialog or leave an input |
@@ -401,25 +403,39 @@ There is no override. Read the
    size restores your position, including within a wrapped path. Scrolling
    sets a new position from the visible page. Reopening the report starts
    at the summary. The report never claims a number of bytes freed.
-6. **Wait for new measurements.** Every dispatched outcome clears ordinary
-   and Review selections and starts a fresh scan of the same scope.
-   **Removal complete** describes a successful removal. The footer shows
-   the separate refresh phase and elapsed time. You can scroll while you
-   wait. Press `x` or Ctrl+C to stop the refresh. This cannot undo removal.
-   Ctrl+C again quits. If the refresh stops or fails, browsing stays
-   unavailable. Press `r` to retry the scan, or restart Sweep if the scanner
-   stopped. Press `q` to quit from the report.
-7. **Select more entries.** The report stays open after refresh. Once
-   **1 Overview** appears, press `1` from any position to choose a location.
-   Open it with Enter and use Space to mark entries. Enter or Esc on the
-   report instead returns to the surviving directory, its nearest surviving
-   ancestor or Overview. Earlier key presses do not carry over. Incomplete
-   measurements show lower bounds. Overview marks a deleted explicit root
-   missing and keeps other requested roots available.
+6. **Resume browsing immediately.** Every dispatched outcome clears the
+   completed batch and Cargo Review and starts one refresh of the same
+   locations. The report stays open until you dismiss it, even if the scan
+   finishes first. From any scroll position, press `1` or Enter for
+   Overview. Esc goes back to the previous view. If the current folder was
+   removed, you return to the nearest surviving ancestor or Overview.
+   Press `q` to quit. Keys queued before the report appeared cannot open
+   another view.
+7. **Mark the next batch.** Open a location with Enter, use Space to
+   mark or unmark and `4` to see Selection. Search, Largest Files, sorting,
+   filters and Details work during refresh. The header shows elapsed time
+   and flags [estimated sizes](accounting.md#estimates-during-background-refresh).
+   Only confirmed removals disappear. Other operations show their last
+   outcome. Labels, label filters, artifact groups and sharing information
+   need a fresh scan. `V` reopens the report. Enter or Esc returns to the
+   originating view and `1` opens Overview. All three keep new marks.
+8. **Check the refreshed selection.** Sweep keeps your current view,
+   position and filters where possible. Search and Largest Files keep
+   Details open for a verified entry while the new list loads. If the
+   entry was replaced or no longer matches, Details closes. Only marks
+   verified at the same path survive. In Selection, `D` explains dropped
+   marks. Recreated paths can return unmarked. Missing roots and unreadable
+   locations keep the ordinary incomplete-scan warnings. Press `W` again
+   to review every marked folder, including any new files. Check the
+   scope and explicitly confirm again. Pressing `W` while refreshing only
+   gives guidance. It never queues an action.
 
-Outside Review, press `V` to reopen the latest report in this session.
-Enter or Esc returns to the view you opened it from. `1` opens Overview.
-Both routes keep any new marks.
+To stop refresh from the report or a list, press `x` or Ctrl+C. This
+cannot undo a removal. Ctrl+C again quits. If the scan stops or fails,
+**Refresh incomplete** appears. You can keep browsing, marking and reading
+the report. Sizes stay hidden until a fresh scan arrives. Press `r` to
+retry the same scope. If the scanner stopped, restart Sweep. A new cleanup
+and Cargo Review stay unavailable during provisional browsing.
 
 ### Screenshots
 
@@ -451,9 +467,9 @@ while the refresh runs and after it finishes.
  removed  /r/build/058.o
  removed  /r/build/059.o
  removed  /r/build
- Overview available after refresh
+ Enter Overview · Esc back · Ctrl+C stop
  Refreshing · scanning · 17s     59 / 63
- ↑↓ scroll · x/Ctrl+C stop · q quit
+ ↑↓ scroll  1 Overview  x stop  q quit
 ```
 
 ```text
@@ -464,9 +480,37 @@ while the refresh runs and after it finishes.
  removed  /r/build/058.o
  removed  /r/build/059.o
  removed  /r/build
- In Explorer, press Space to select
+ Enter opens Overview · Space to mark
  Measurements refreshed          59 / 63
  ↑↓ scroll  1 Overview  Esc back  q quit
+```
+
+Here the scanner is deliberately blocked after 661 confirmed removals.
+The next folder is already marked. These are the
+[40×10](../tests/golden/tui-sweep-provisional-40x10.txt) and
+[100×18](../tests/golden/tui-sweep-provisional-100x18.txt) frames with
+blank rows omitted. The fixture clock is set to 22 seconds for the display.
+See also the [stopped refresh](../tests/golden/tui-sweep-incomplete-40x10.txt)
+and [measured response times](performance.md#background-refresh).
+
+```text
+ Explorer   Refreshing · 22s · Estimated
+ /r
+         Size Name
+*    175.0 MB next/
+       4.1 MB src/
+ 1 selected · 175.0 MB allocated
+ Enter Space mark V report x stop q quit
+```
+
+```text
+ Explorer   allocated · sort size ↓                               Refreshing · 22s · Estimated sizes
+ /r
+         Size                 % Type  Name                                          Items Modified
+*    175.0 MB █████████▊  97.7% dir   next/                                            25 2024-01-02
+       4.1 MB ▎            2.3% dir   src/                                          4,040 2024-01-02
+ 1 selected · 175.0 MB allocated
+ ↑↓ move  ← up  Enter  Space mark  V report  / filter  f filters  s/S sort  ? help  x stop  q quit
 ```
 
 ![Explorer after returning to the surviving directory](screens/sweep-refreshed.png)
@@ -481,15 +525,18 @@ while the refresh runs and after it finishes.
 | Scanning (finalizing) | `ScanBuilder::finish`: bounded CPU, not interruptible | initial: message only; rescan: discard replacement when it arrives |
 | Cancelling | cancellation sent; partial initial result or retained original follows promptly | quit at once (exit 130) |
 | Browsing | a result is shown; no scan running | quit |
-| Failed | no result could be produced (message + `r` retries) | quit |
+| Failed | an initial scan failed, or a post-removal refresh left a browsable view with sizes hidden | quit |
 
 The progress screen shows entries, directories read, allocated so far (hard
 links counted per path), reads in flight and queued, errors, elapsed time,
 the current path and stalled reads ("waiting Ns on …", e.g. a privacy
 prompt or a slow volume). There is **no percentage**: the size of the tree
 is unknown until it has been read. During a rescan the previous result stays
-browsable and the progress appears in the status line. The mandatory
-refresh after a manual Sweep always retires the old measurement.
+browsable and the progress appears in the status line. During the
+mandatory refresh after a manual Sweep, the previous arena supports
+provisional browsing only. The header keeps refresh status visible when
+the status line shows the selection or a message. A retry uses the same
+scan request. Changing views or replaying the report never starts a scan.
 
 An interrupted or incomplete result is labelled `PARTIAL: interrupted` /
 `INCOMPLETE`. Search and Largest files keep this label visible even when
@@ -534,12 +581,14 @@ tick (250 ms, only while a scan runs) ────────┘
   query that panics is caught on the worker and answered with a failure the
   view shows ("could not be computed"); the worker keeps serving.
 * **Navigation never rescans** (`navigation_never_rescans` counts directory
-  opens). Listings are rebuilt only when (directory, sort, measure, filter,
-  name query, generation) changes; sorting uses precomputed keys, ties by
-  name bytes.
+  opens). Listings are rebuilt when the directory, sort, measure, filter,
+  name query, classification or scan changes, or when the removal overlay
+  replaces ordinary browsing. Sorting uses precomputed keys and breaks
+  ties by name bytes.
 * **Rescan reconciliation** (`tui::reconcile`). Navigation (the current
-  directory and the highlighted entry) is carried by path bytes. The
-  *selection* is carried by identity: before the new result is installed,
+  directory and the highlighted entry) is carried by path bytes. After
+  removal, the explorer also checks the folder and highlighted child
+  against their previous identities. The *selection* is carried by identity: before the new result is installed,
   each selected entry is fingerprinted in the old result (kind, object
   identity `(dev, ino, birth time)`, parent directory `(dev, ino)`), its
   path is resolved in the new result (`tui::locate`: the trees and every
