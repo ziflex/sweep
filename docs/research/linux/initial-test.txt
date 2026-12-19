@@ -1,0 +1,13 @@
+cargo test --locked --all-targets
+Initial library failure excerpt, thread ID omitted. See REPRODUCE.md for the controlled rerun.
+
+---- targets::probe::tests::descendant_holding_stdout_does_not_pin_the_probe stdout ----
+
+thread 'targets::probe::tests::descendant_holding_stdout_does_not_pin_the_probe' (thread ID omitted) panicked at src/targets/probe.rs:311:9:
+background descendant must be killed
+
+
+failures:
+    targets::probe::tests::descendant_holding_stdout_does_not_pin_the_probe
+
+test result: FAILED. 419 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.25s

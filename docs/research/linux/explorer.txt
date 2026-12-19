@@ -1,0 +1,112 @@
+Sweep edd8180ac1b1148f01b3b7b0c3a29ee93d35e05c
+Cargo.lock SHA-256 01931c6d3999efaa7504bfd10b54a37061a1c8eed6bd2360d8a111077200905e
+Linux 6.18.64 x86_64 glibc 2.41 Debian GNU/Linux 13 (trixie)
+rustc 1.100.1 (20ddd0171 2026-11-25) cargo 1.100.1 (3acc79c0c 2026-11-05)
+host: x86_64-unknown-linux-gnu
+du (GNU coreutils) 9.7 fixture storage overlayfs
+E. Explorer, MemFs, two workers, TestBackend, fresh home per arm
+Patch SHA-256 326a5c0b5da208584b24eb1495244dbd12965bd55bc7f621a88ad57061a8625c
+Disposable copy: M src/tui/driver.rs
+Clean baseline = instrumented normal control; discover entries verified
+calls defaults g1 discovery=1 env=26 config=4 probes=3 volume=1 opens=1
+same defaults g1 logical/allocated/unique=0/0/0 issues=[]
+calls dot g1 discovery=1 env=26 config=4 probes=0 volume=1 opens=12
+same dot g1 logical/allocated/unique=451500310/451516384/451516384 issues=[]
+calls dot g2 discovery=1 env=26 config=4 probes=0 volume=1 opens=12
+same dot g2 logical/allocated/unique=51500310/51516384/51516384 issues=[]
+same dot Enter, Enter, mark target, search and mark node_modules, Selection, rescan: marks=2 allocated=450504096->50504096
+calls two g1 discovery=1 env=26 config=4 probes=0 volume=2 opens=3
+same two g1 logical/allocated/unique=720015000/720027392/420024064 issues=[]
+normal Finished browsable while volume callback blocked
+calls browse g1 discovery=1 env=26 config=4 probes=0 volume=1 opens=5
+same browse g1 logical/allocated/unique=720018000/720035584/420032256 issues=[]
+same browse search=deep.log largest=big.bin,hl,data link scan=300003328/0 alone=300003328 pair=300003328 marks=3 nested=1 logical/allocated/local=600010000/600018944/300015616
+calls labels g1 discovery=1 env=26 config=4 probes=0 volume=1 opens=15
+same labels g1 logical/allocated/unique=903620338/903657440/453654496 issues=[]
+label /r/app project.rust inferred project-marker matched this entry
+label /r/app/target rust.target recognized project-marker matched this entry
+label /r/web project.node inferred project-marker matched this entry
+label /r/web/node_modules node.node-modules inferred project-marker matched this entry
+label /r/lone/target unclassified
+label /r/tools rust.cargo-home recognized registered-location matched this entry
+label /r/tools/registry rust.registry recognized layout matched this entry
+label /r/tools/registry/pkg rust.registry inferred layout inherited from /r/tools/registry (1 level up)
+label /r/tools/registry/pkg/target rust.registry inferred layout inherited from /r/tools/registry (2 levels up)
+groups logical/allocated/unique=452620138/452646304/452646304 unclassified=451000200/451011136/1008192 all groupings reconcile
+same compare target=452007040 node_modules=500000 selected=452507040
+Review nested registry target=None total potential=1
+calls missing g1 discovery=1 env=26 config=4 probes=0 volume=1 opens=1
+same missing g1 logical/allocated/unique=0/0/0 issues=[("/r/denied", Lstat, Permission)]
+same threshold=0 rows=2 value=0 INCOMPLETE=Overview+Explorer, absent in Largest Files | ! ≥ 0 B /r/denied | 0 B /r/empty 2024-01-02 | details: unavailable (metadata could not be read) vs 0 B
+same unavailable size: Explorer and Search ≥ 0 B, Selection without metadata (size unknown)
+calls rescan g1 discovery=1 env=26 config=4 probes=0 volume=1 opens=11
+same rescan g1 logical/allocated/unique=3500310/3516384/3516384 issues=[]
+label /r/app/target rust.target recognized project-marker matched this entry
+calls rescan g2 discovery=1 env=26 config=4 probes=0 volume=1 opens=11
+same rescan g2 logical/allocated/unique=4508392/4516384/4516384 issues=[]
+label /r/app/target rust.target inferred project-marker matched this entry
+calls rescan g3 discovery=1 env=26 config=4 probes=0 volume=1 opens=4
+same rescan g3 logical/allocated/unique=3008302/3016384/3016384 issues=[]
+label /r/app/target rust.target recognized project-marker matched this entry
+same rescan strong modified kept, Replaced + Unverifiable, narrowed /r/app OutsideScope, stale analysis/result/volume rejected
+calls rescan g4 discovery=1 env=26 config=4 probes=0 volume=0 opens=0
+same cancel g4 during resolution -> retained g3 scan, analysis, scope and marked path
+calls rescan g5 discovery=1 env=26 config=4 probes=0 volume=0 opens=0
+same quit g5 during resolution -> both session threads exited before gate release
+calls actions g1 discovery=1 env=26 config=4 probes=0 volume=1 opens=7
+same actions g1 logical/allocated/unique=11003/11264/9216 issues=[("/r/blocked/target/denied", Readdir, Permission)]
+same actions help=7/p,L,W footer=W absent W=unavailable Review=Tab,p,7 potential=2 blocked=1 ordinary=1 review=2 L hint -> stub=1 native=0
+Explicit Overview: /fixture capacity after every load, stale reply and cancellation
+same all sessions: browsing delta=0, q=0, shutdown twice, driver/query exited, no late calls, no open directories
+Explicit bypass; discover entries verified
+calls defaults g1 discovery=1 env=26 config=4 probes=3 volume=1 opens=1
+same defaults g1 logical/allocated/unique=0/0/0 issues=[]
+calls dot g1 discovery=0 env=0 config=0 probes=0 volume=0 opens=12
+same dot g1 logical/allocated/unique=451500310/451516384/451516384 issues=[]
+calls dot g2 discovery=0 env=0 config=0 probes=0 volume=0 opens=12
+same dot g2 logical/allocated/unique=51500310/51516384/51516384 issues=[]
+same dot Enter, Enter, mark target, search and mark node_modules, Selection, rescan: marks=2 allocated=450504096->50504096
+calls two g1 discovery=0 env=0 config=0 probes=0 volume=0 opens=3
+same two g1 logical/allocated/unique=720015000/720027392/420024064 issues=[]
+calls browse g1 discovery=0 env=0 config=0 probes=0 volume=0 opens=5
+same browse g1 logical/allocated/unique=720018000/720035584/420032256 issues=[]
+same browse search=deep.log largest=big.bin,hl,data link scan=300003328/0 alone=300003328 pair=300003328 marks=3 nested=1 logical/allocated/local=600010000/600018944/300015616
+calls labels g1 discovery=0 env=0 config=0 probes=0 volume=0 opens=15
+same labels g1 logical/allocated/unique=903620338/903657440/453654496 issues=[]
+label /r/app project.rust inferred project-marker matched this entry
+label /r/app/target rust.target recognized project-marker matched this entry
+label /r/web project.node inferred project-marker matched this entry
+label /r/web/node_modules node.node-modules inferred project-marker matched this entry
+label /r/lone/target unclassified
+label /r/tools unclassified
+label /r/tools/registry unclassified
+label /r/tools/registry/pkg project.rust inferred project-marker matched this entry
+label /r/tools/registry/pkg/target rust.target recognized project-marker matched this entry
+groups logical/allocated/unique=452620120/452638112/452638112 unclassified=451000218/451019328/1016384 all groupings reconcile
+same compare target=452007040 node_modules=500000 selected=452507040
+Review nested registry target=Some(Potential) total potential=2
+calls missing g1 discovery=0 env=0 config=0 probes=0 volume=0 opens=1
+same missing g1 logical/allocated/unique=0/0/0 issues=[("/r/denied", Lstat, Permission)]
+same threshold=0 rows=2 value=0 INCOMPLETE=Overview+Explorer, absent in Largest Files | ! ≥ 0 B /r/denied | 0 B /r/empty 2024-01-02 | details: unavailable (metadata could not be read) vs 0 B
+same unavailable size: Explorer and Search ≥ 0 B, Selection without metadata (size unknown)
+calls rescan g1 discovery=0 env=0 config=0 probes=0 volume=0 opens=11
+same rescan g1 logical/allocated/unique=3500310/3516384/3516384 issues=[]
+label /r/app/target rust.target recognized project-marker matched this entry
+calls rescan g2 discovery=0 env=0 config=0 probes=0 volume=0 opens=11
+same rescan g2 logical/allocated/unique=4508392/4516384/4516384 issues=[]
+label /r/app/target rust.target inferred project-marker matched this entry
+calls rescan g3 discovery=0 env=0 config=0 probes=0 volume=0 opens=4
+same rescan g3 logical/allocated/unique=3008302/3016384/3016384 issues=[]
+label /r/app/target rust.target recognized project-marker matched this entry
+same rescan strong modified kept, Replaced + Unverifiable, narrowed /r/app OutsideScope, stale analysis/result/volume rejected
+calls rescan g4 discovery=0 env=0 config=0 probes=0 volume=0 opens=0
+same cancel g4 during resolution -> retained g3 scan, analysis, scope and marked path
+calls rescan g5 discovery=0 env=0 config=0 probes=0 volume=0 opens=0
+same quit g5 during resolution -> both session threads exited before gate release
+calls actions g1 discovery=0 env=0 config=0 probes=0 volume=0 opens=7
+same actions g1 logical/allocated/unique=11003/11264/9216 issues=[("/r/blocked/target/denied", Readdir, Permission)]
+same actions help=7/p,L,W footer=W absent W=unavailable Review=Tab,p,7 potential=2 blocked=1 ordinary=1 review=2 L hint -> stub=1 native=0
+Explicit Overview: Volumes: unavailable after every load, stale reply and cancellation
+same all sessions: browsing delta=0, q=0, shutdown twice, driver/query exited, no late calls, no open directories
+PASS matched invariants, clean patch reversal
+Verified unchanged checkout
