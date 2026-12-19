@@ -47,8 +47,9 @@ merge or delete it from here.
    only `&self` accessors. Do not add `Mutex`/`RwLock`/interior mutability to
    scan state.
 6. **Bounded resources.** One fixed worker pool per `Engine`, no
-   thread-per-directory, directory descriptors ≤ workers, the frontier holds
-   paths only. New concurrency needs a test that bounds it.
+   thread-per-directory, open directories ≤ workers (on Linux each worker
+   also holds one `O_PATH` descriptor while it opens a directory, so
+   descriptors ≤ 2 × workers), the frontier holds paths only. New concurrency needs a test that bounds it.
 7. **Platform isolation and `unsafe`.** OS-specific code lives in
    `src/platform/darwin` and `src/platform/linux` (plus
    `src/platform/localtime.rs`). Other modules stay OS-agnostic and testable

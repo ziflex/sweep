@@ -88,7 +88,11 @@ through `tui::Harness` on ratatui's `TestBackend`).
   descriptors are bounded by `workers` no matter how many scans are cancelled
   (`repeated_cancelled_scans_stay_bounded`).
 * **Workers** own only the job they execute: one open directory (an
-  `OwnedFd`, closed on drop) and the `Listing` they build. They never see the
+  `OwnedFd`, closed on drop) and the `Listing` they build. On Linux, opening
+  that directory briefly holds a second descriptor, the `O_PATH` reference
+  that is checked for automounts and identity before `"."` is opened through
+  it; it is closed before `open_dir` returns, so descriptors stay ≤ 2 ×
+  `workers` (`descriptors_bounded_by_workers`). They never see the
   tree. Before each job and between batches of 256 entries they check whether
   their scan is still live; a job from a finished scan is skipped.
 * **Coordinator.** The calling thread alone owns `ScanBuilder`. For each
@@ -333,16 +337,38 @@ The provider exists and is tested natively; the Linux binary does not use it
 yet and still refuses every command (LINUX.1b wires `scan`).
 
 * **Mandatory capabilities.** `Linux::new` probes `openat2` with
-  `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID` (Linux 5.8). A missing
-  or refused call (`ENOSYS`, a seccomp `EPERM`, a mask without the mount ID)
-  fails construction with an error naming the call and the requirement. There
-  is no fallback: a final-component check misses ancestor links (L2).
-* `openat2(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, RESOLVE_NO_SYMLINKS)`
-  rejects a link in *any* component (`ELOOP`, and `ENOTDIR` for a replaced
-  directory → class `changed`). `RESOLVE_NO_XDEV` is never used: an explicit
-  root may lie across a mount (L3). `fstat` on the descriptor must return the
-  recorded `(dev, ino)`; device numbers from `fstat` and `statx` share one
-  64-bit encoding (`makedev`).
+  `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID` (Linux 5.8) on an
+  `O_PATH` descriptor of `/`, which needs no read permission. A missing or
+  refused call (`ENOSYS`, a seccomp `EPERM`, `EINVAL`/`E2BIG`, a mask without
+  the mount ID) fails construction with an error naming the call and the
+  requirement. Any other failure (`EACCES` from a security module, `EIO`)
+  also fails construction, reported as a check that could not be made rather
+  than as an old kernel. There is no fallback: a final-component check misses
+  ancestor links (L2).
+* **Open.** `openat2(path, O_PATH | O_CLOEXEC, RESOLVE_NO_SYMLINKS)` rejects a
+  link in *any* component (`ELOOP`, and `ENOTDIR` for a replaced directory →
+  class `changed`). `RESOLVE_NO_XDEV` is never used: an explicit root may lie
+  across a mount (L3). `statx(AT_EMPTY_PATH)` on that descriptor must report a
+  directory with the recorded `(dev, ino)` (one 64-bit `makedev` encoding) and
+  gives its mount ID. Only then is `"."` opened relative to it with `O_RDONLY |
+  O_DIRECTORY | O_CLOEXEC`: the same object, never looked up again. `"."` is
+  a lookup and needs search permission, so a directory that is readable but
+  not searchable is reopened through `/proc/self/fd/N` instead (a jump to the
+  object, read permission only; the one open without `RESOLVE_NO_SYMLINKS`)
+  and its kind, identity and mount ID are verified again. Without procfs it
+  is `permission_denied`.
+* **Automounts are never triggered.** `AT_NO_AUTOMOUNT` protects examination
+  only: any open with `O_DIRECTORY` or an open intent mounts an untriggered
+  automount point (systemd `.automount`, autofs maps, NFS referrals), possibly
+  blocking on the network. `O_PATH` without `O_DIRECTORY` does not. A
+  directory whose `O_PATH` descriptor is on autofs (`fstatfs`) or carries
+  `STATX_ATTR_AUTOMOUNT` (set for referrals; autofs does not set it) is not
+  opened: it is `unreadable` with class `automount_not_triggered`, as a root
+  or during traversal, with or without `--cross-devices`. A listed entry with
+  `STATX_ATTR_AUTOMOUNT` is flagged as a mount point (`other_filesystem`
+  without `--cross-devices`). Limitation: directories are opened by absolute
+  path, so an automounted *ancestor* that expires during a scan is mounted
+  again by the kernel when a directory below it is opened.
 * **Listing (L1).** One `getdents64` per refill into a 32 KiB buffer that is
   drained completely before the next call; names wait in an owned queue across
   `read_batch` calls, so no batch limit discards records. End of directory is
@@ -912,8 +938,9 @@ Failures never abort a scan. Each is an `Issue` on the node (`op`, class,
 `operation_not_permitted` (EPERM, which has [several possible causes](accounting.md#access-errors-and-prompts)),
 `vanished` (ENOENT/ENOTDIR at `lstat`), `changed` (identity mismatch or a
 symbolic link appeared: the entry changed while being scanned and was not
-followed), `symlink_not_followed` (a requested root is a symbolic link) and
-`error`. A file vanishing between listing and `lstat` is a warning. The CLI
+followed), `symlink_not_followed` (a requested root is a symbolic link),
+`automount_not_triggered` (Linux: a directory that opening would mount; not
+entered) and `error`. A file vanishing between listing and `lstat` is a warning. The CLI
 exits 0 for permission-limited scans and states the incompleteness in the
 report (and on stderr for JSON); 130 for interruption.
 

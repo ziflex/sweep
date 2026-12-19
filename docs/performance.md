@@ -1371,9 +1371,13 @@ are in [the ext4 qualification](research/linux/ext4.md).
 | hardlink (8,004) | 0.011 s | 0.012 s | 0.008 s | 0.008 s | ≤ 11.2 MB |
 | sparse (200) | 0.002 s | 0.002 s | 0.003 s | 0.003 s | ≤ 11.2 MB |
 
-* Per directory the provider makes one `openat2`, one `fstat`, one
-  `statx(AT_EMPTY_PATH)` for the mount ID, one `getdents64` per 32 KiB of
+* Per directory the provider makes one `openat2(O_PATH)`, one
+  `statx(AT_EMPTY_PATH)` for kind, identity and mount ID, one `fstatfs`
+  (automount check), one `openat2(".")`, one `getdents64` per 32 KiB of
   names and one `statx` per entry. There is no bulk attribute call on Linux.
+  The figures above were measured with the earlier open sequence (`openat2`,
+  `fstat`, `statx`): one call more per directory now, against one `statx`
+  per entry.
 * On tree, 8 workers are 3.9× faster than one and 1.6× faster than `du -s`.
   A single directory is listed by one worker, so wide does not scale.
 * On Linux a child's `ru_maxrss` includes the peak of the process image it

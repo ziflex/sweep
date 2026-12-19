@@ -24,7 +24,7 @@
 //! from it.
 
 use crate::platform::{FsError, Kind, Meta, SysOp};
-use rustix::fs::{Statx, StatxFlags, StatxTimestamp};
+use rustix::fs::{Statx, StatxAttributes, StatxFlags, StatxTimestamp};
 
 /// Fields requested for every entry.
 pub(crate) const REQUEST: StatxFlags = StatxFlags::TYPE
@@ -76,6 +76,8 @@ pub(crate) struct Record {
     pub dev_major: u32,
     pub dev_minor: u32,
     pub mnt_id: u64,
+    /// `stx_attributes`: flags the kernel sets only when they hold.
+    pub attributes: u64,
     pub atime: Time,
     pub mtime: Time,
     pub ctime: Time,
@@ -94,6 +96,7 @@ impl From<&Statx> for Record {
             dev_major: x.stx_dev_major,
             dev_minor: x.stx_dev_minor,
             mnt_id: x.stx_mnt_id,
+            attributes: x.stx_attributes.bits(),
             atime: Time::from(&x.stx_atime),
             mtime: Time::from(&x.stx_mtime),
             ctime: Time::from(&x.stx_ctime),
@@ -102,17 +105,25 @@ impl From<&Statx> for Record {
     }
 }
 
-/// The device identity of `major:minor`, all 64 bits of the glibc
-/// encoding. Every device sweep compares on Linux passes through here, from
-/// `statx` (major and minor) or `fstat` ([`device_of_st_dev`]), because
-/// identity checks compare one with the other.
-pub(crate) fn device(major: u32, minor: u32) -> u64 {
-    rustix::fs::makedev(major, minor)
+impl Record {
+    /// The entry is an automount or referral point (`S_AUTOMOUNT`: NFS, AFS
+    /// and CIFS referrals). Opening it could mount a filesystem.
+    ///
+    /// The attribute is honoured whether or not `stx_attributes_mask`
+    /// reports it: the kernel only ever sets the bit when it holds, and a
+    /// refusal is the conservative reading. autofs does not set it; the
+    /// provider recognizes autofs by its filesystem type instead.
+    pub(crate) fn automount_trigger(&self) -> bool {
+        StatxAttributes::from_bits_retain(self.attributes).contains(StatxAttributes::AUTOMOUNT)
+    }
 }
 
-/// [`device`] of an `st_dev` value.
-pub(crate) fn device_of_st_dev(dev: u64) -> u64 {
-    device(rustix::fs::major(dev), rustix::fs::minor(dev))
+/// The device identity of `major:minor`, all 64 bits of the glibc
+/// encoding (`makedev`), which is also what `st_dev` holds: identities
+/// from discovery and from the opened descriptor are both `statx` records,
+/// and the native tests compare them with `lstat`.
+pub(crate) fn device(major: u32, minor: u32) -> u64 {
+    rustix::fs::makedev(major, minor)
 }
 
 /// The kind encoded in `st_mode`.
@@ -211,6 +222,7 @@ pub(crate) mod tests {
             dev_major: 8,
             dev_minor: 1,
             mnt_id: MNT,
+            attributes: 0,
             atime: Time { sec: 3, nsec: 30 },
             mtime: Time { sec: 2, nsec: 20 },
             ctime: Time { sec: 4, nsec: 40 },
@@ -307,6 +319,19 @@ pub(crate) mod tests {
         assert!(!m.epoch_birth, "a reported epoch birth stays weak on Linux");
     }
 
+    /// The automount attribute is not an observation of size, so it never
+    /// makes an entry unexaminable; it only marks the entry.
+    #[test]
+    fn automount_attribute_marks_the_record() {
+        let mut r = record(Kind::Dir, 1);
+        assert!(!r.automount_trigger());
+        r.attributes = StatxAttributes::AUTOMOUNT.bits();
+        assert!(r.automount_trigger());
+        assert!(meta_of(&r).is_ok());
+        r.attributes = (StatxAttributes::MOUNT_ROOT | StatxAttributes::IMMUTABLE).bits();
+        assert!(!r.automount_trigger(), "other attributes are not triggers");
+    }
+
     #[test]
     fn allocation_overflow_is_rejected() {
         let mut r = record(Kind::File, 1);
@@ -323,11 +348,8 @@ pub(crate) mod tests {
         assert!(wide > u64::from(u32::MAX), "{wide:#x}");
         assert_eq!(rustix::fs::major(wide), 0x1_2345);
         assert_eq!(rustix::fs::minor(wide), 0xab_cdef);
-        assert_eq!(device_of_st_dev(wide), wide);
         // The kernel's own 32-bit encoding of small numbers is the same value.
         assert_eq!(device(8, 1), 0x801);
-        assert_eq!(device_of_st_dev(0x801), device(8, 1));
-        assert_eq!(device(259, 0x12345), device_of_st_dev(device(259, 0x12345)));
         let mut r = record(Kind::File, 1);
         (r.dev_major, r.dev_minor) = (0x1_2345, 0xab_cdef);
         assert_eq!(meta_of(&r).unwrap().0.dev, wide);

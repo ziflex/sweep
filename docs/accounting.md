@@ -453,6 +453,10 @@ the kernel marks as returned are used:
 * **Shared and compressed extents.** `statx` reports neither reflinks (btrfs,
   XFS, `cp --reflink`) nor compression: like APFS clones, shared extents
   **overcount physical usage**. Neither filesystem is qualified.
+* **Automounts.** Sweep never triggers an automount (systemd `.automount`,
+  autofs maps, NFS referrals): such a directory is `unreadable` with class
+  `automount_not_triggered`, even with `--cross-devices` or as a root, and
+  what it would mount is not measured. Mount it first, then scan its path.
 * **Mounted entries.** A bind mount keeps the device number, so mounts are
   recognized by mount ID. Without `--cross-devices`, a mounted directory *or
   non-directory* (a bind-mounted file) is `other_filesystem`: it contributes

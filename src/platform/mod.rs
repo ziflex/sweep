@@ -132,6 +132,10 @@ pub enum ErrClass {
     Changed = 4,
     /// A requested root is a symbolic link; it was recorded, not followed.
     SymlinkNotFollowed = 5,
+    /// The directory is an automount point that is not mounted, or lies on
+    /// an automount filesystem (autofs). Opening it could mount a
+    /// filesystem, possibly over the network, so it was not entered.
+    AutomountNotTriggered = 6,
 }
 
 impl ErrClass {
@@ -144,6 +148,7 @@ impl ErrClass {
             ErrClass::Vanished => "vanished",
             ErrClass::Changed => "changed",
             ErrClass::SymlinkNotFollowed => "symlink_not_followed",
+            ErrClass::AutomountNotTriggered => "automount_not_triggered",
         }
     }
 
@@ -222,6 +227,16 @@ impl FsError {
         }
     }
 
+    /// The directory was not opened because opening it could trigger an
+    /// automount.
+    pub fn automount_not_triggered() -> FsError {
+        FsError {
+            sys: SysOp::Open,
+            class: ErrClass::AutomountNotTriggered,
+            errno: 0,
+        }
+    }
+
     /// From a `std::io::Error` (falls back to class `error`).
     pub fn from_io(sys: SysOp, e: &std::io::Error) -> FsError {
         match e.raw_os_error() {
@@ -252,6 +267,10 @@ impl FsError {
             (_, ErrClass::Changed) => "directory changed between discovery and reading".to_string(),
             (_, ErrClass::SymlinkNotFollowed) => {
                 "symbolic link not followed (scan its target explicitly)".to_string()
+            }
+            (_, ErrClass::AutomountNotTriggered) => {
+                "automount point not entered (sweep never triggers a mount; mount it, then scan its path)"
+                    .to_string()
             }
             _ => "internal error".to_string(),
         }
@@ -507,6 +526,15 @@ mod tests {
             FsError::identity_changed()
                 .message()
                 .starts_with("verify: directory changed")
+        );
+        let automount = FsError::automount_not_triggered();
+        assert_eq!(automount.class.as_str(), "automount_not_triggered");
+        assert!(
+            automount
+                .message()
+                .starts_with("open: automount point not entered"),
+            "{}",
+            automount.message()
         );
         assert_eq!(
             FsError::os(SysOp::Getattrlistbulk, libc::ENOTSUP).message(),
