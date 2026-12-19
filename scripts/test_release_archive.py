@@ -369,6 +369,17 @@ class MachO(unittest.TestCase):
                 self.assertEqual(self.check(macho(libraries=LIBRARIES + [library])),
                                  "unexpected runtime dependency")
 
+    def test_core_foundation_capacity_link_is_exact(self):
+        cf = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+        libraries = LIBRARIES + [cf]
+        self.assertEqual(archive.inspect_macho(macho(libraries=libraries))["libraries"],
+                         sorted(libraries))
+        for other in (cf.replace("Versions/A/", "Versions/B/"), cf.replace("/System", ""),
+                      "@rpath/CoreFoundation", cf):
+            with self.subTest(library=other):
+                self.assertEqual(self.check(macho(libraries=libraries + [other])),
+                                 "unexpected runtime dependency")
+
     def test_rejections(self):
         self.assertEqual(self.check(macho(libraries=LIBRARIES + ["/opt/homebrew/lib/libx.dylib"])),
                          "unexpected runtime dependency")

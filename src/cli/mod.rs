@@ -104,6 +104,7 @@ pub struct Deps<'a, P: Provider> {
     pub progress: bool,
     pub cancel: CancelToken,
     pub volume_of: VolumeOf,
+    pub important_capacity: Option<crate::platform::ImportantCapacity>,
     pub volumes: &'a dyn Fn() -> Result<Vec<Volume>, FsError>,
     /// stdin and stdout are an interactive terminal (`TERM` is not `dumb`):
     /// bare `sweep` opens the explorer, and `sweep explore` can run.
@@ -283,8 +284,11 @@ Review still requires live qualification."
     },
     /// Report volume capacity and free space
     #[command(
-        long_about = "Report capacity, usage and free space for the volume containing each path.
-Without arguments: the volume holding your home directory plus external local volumes."
+        long_about = "Report free space, capacity and usage for the volume containing each path.
+Without arguments: the volume holding your home directory plus external local volumes.
+
+Free now is the filesystem reading. macOS may also count space it can free automatically, such as cached data.
+An estimate for important writes already includes Free now. JSON v1 keeps the filesystem reading in available_bytes."
     )]
     Disk {
         /// Machine-readable JSON on stdout
@@ -700,6 +704,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         read_file: d.read_file.clone(),
         probe: d.probe.clone(),
         volume_of: d.volume_of.clone(),
+        important_capacity: d.important_capacity.clone(),
     };
     let tty = (d.terminal_fd)()
         .map_err(|e| Fail::Exit(EXIT_ERROR, format!("cannot use the terminal: {e}")))?;
@@ -1230,6 +1235,9 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
     }
     for v in external {
         add(v);
+    }
+    if !json && let Some(read) = &d.important_capacity {
+        crate::capacity::Estimates::default().fill(&mut vols, read, &d.cancel);
     }
     let rep = report::build_disk(&vols, &d.meta());
     d.emit(&rep, json, |r, w, o| report::write_disk_text(r, w, o))

@@ -3,7 +3,8 @@
 //!
 //! A generation is: target discovery (on the engine's
 //! pool via [`Engine::run_blocking`]) → [`Engine::spawn_scan`] (the scanner's
-//! own [`crate::scanner::ScanHandle`]) → volume lookups (pool again). Every
+//! own [`crate::scanner::ScanHandle`]) → basic volume lookups (pool again)
+//! → optional estimates (one serial reader off the scanner pool). Every
 //! event carries its generation number; the application ignores events of a
 //! generation it has replaced, so a late result can never overwrite a newer
 //! one. Generations run one after another (no overlapping scans): starting a
@@ -15,8 +16,9 @@
 //! bounded(1) latest-wins (a slow UI sees the newest snapshot, never a
 //! backlog).
 
+use crate::capacity::Estimates;
 use crate::classify::RegistryContext;
-use crate::platform::{FsError, Provider, Volume};
+use crate::platform::{FsError, ImportantCapacity, Provider, Volume};
 use crate::report::RootLabel;
 use crate::scanner::{CancelToken, Engine, Exclude, Progress, ScanError, ScanOptions};
 use crate::storage::ScanResult;
@@ -63,6 +65,7 @@ pub struct DriverEnv {
     pub read_file: ReadFile,
     pub probe: Probe,
     pub volume_of: VolumeOf,
+    pub important_capacity: Option<ImportantCapacity>,
 }
 
 impl std::fmt::Debug for DriverEnv {
@@ -159,6 +162,7 @@ impl Driver {
                     progress: ptx,
                     stale,
                 };
+                let mut estimates = Estimates::default();
                 while let Ok(s) = cmd_rx.recv() {
                     if s.abort.is_cancelled() {
                         continue; // superseded before it began
@@ -166,18 +170,19 @@ impl Driver {
                     // A bug in a generation must not take the session's
                     // scanner down silently: it becomes that generation's
                     // failure and the driver serves the next one.
-                    let ran =
-                        catch_unwind(AssertUnwindSafe(|| generation(&engine, &env, &s, &out)))
-                            .unwrap_or_else(|p| {
-                                out.send(DriverEvent::Failed {
-                                    generation: s.generation,
-                                    message: format!(
-                                        "internal error in the scan driver: {}",
-                                        super::panic_text(&*p)
-                                    ),
-                                    interrupted: false,
-                                })
-                            });
+                    let ran = catch_unwind(AssertUnwindSafe(|| {
+                        generation(&engine, &env, &s, &out, &mut estimates)
+                    }))
+                    .unwrap_or_else(|p| {
+                        out.send(DriverEvent::Failed {
+                            generation: s.generation,
+                            message: format!(
+                                "internal error in the scan driver: {}",
+                                super::panic_text(&*p)
+                            ),
+                            interrupted: false,
+                        })
+                    });
                     if !ran {
                         return; // the UI is gone
                     }
@@ -258,7 +263,13 @@ impl Out {
 }
 
 /// Runs one generation; `false` if the UI went away.
-fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start, out: &Out) -> bool {
+fn generation<P: Provider>(
+    engine: &Arc<Engine<P>>,
+    env: &DriverEnv,
+    s: &Start,
+    out: &Out,
+    estimates: &mut Estimates,
+) -> bool {
     let g = s.generation;
     let failed = |message: String, interrupted: bool| DriverEvent::Failed {
         generation: g,
@@ -348,13 +359,26 @@ fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start, 
         });
         vols
     });
-    match looked_up {
-        Ok(volumes) => out.send(DriverEvent::Volumes {
+    let Ok(mut volumes) = looked_up else {
+        return true;
+    };
+    let publish = |volumes| {
+        out.send(DriverEvent::Volumes {
             generation: g,
             volumes,
-        }),
-        Err(_) => true,
+        })
+    };
+    let Some(read) = &env.important_capacity else {
+        return publish(volumes);
+    };
+    // Publish the basic reading before waiting for any optional service.
+    if !publish(volumes.clone()) {
+        return false;
     }
+    if estimates.fill(&mut volumes, read, &s.abort) && !s.abort.is_cancelled() {
+        return publish(volumes);
+    }
+    true
 }
 
 type Discovered = (Vec<PathBuf>, Vec<RootLabel>, RegistryContext);

@@ -526,6 +526,7 @@ tui::sweep::tests::refresh::removed_explicit_root_disappears_and_recreated_path_
 tui::sweep::tests::refresh::removed_nested_tree_also_hides_its_matching_excluded_row
 tui::sweep::tests::refresh::search_details_never_transfer_to_a_replacement_or_the_next_match
 tui::sweep::tests::refresh::temporary_measure_for_shared_allocations_respects_later_input
+tui::sweep::tests::refresh::volume_figures_require_a_fresh_lookup_after_manual_sweep
 tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
 tui::sweep::tests::remaining::epoch_directory_reviews_use_only_the_bound_scan
 tui::sweep::tests::remaining::live_epoch_parent_failures_preserve_the_prefix_and_explain_the_stop
@@ -560,6 +561,7 @@ tui::sweep::tests::validation_failure_partial_uncertain_and_worker_panic
 tui::sweep::tests::refresh_failure_retry_and_surviving_ancestor
 tui::sweep::tests::successful_refresh_and_screens
 tui::sweep::tests::themes::explorer_and_confirmation
+tui::sweep::tests::themes::volume_capacity
 tui::sweep::tests::themes::views_and_overlays
 tui::sweep::tests::themes::scan_motif_obeys_lifecycle
 tui::sweep::tests::second_ctrl_c_during_refresh_quits

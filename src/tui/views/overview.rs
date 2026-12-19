@@ -2,7 +2,8 @@
 
 use super::explorer::{Cols, SIZE_W, sel_mark};
 use super::{Theme, completeness};
-use crate::report::{format_bytes, format_ucount};
+use crate::platform::Volume;
+use crate::report::{self, format_bytes, format_ucount};
 use crate::storage::RootStatus;
 use crate::tui::app::{App, Loaded, OverviewRow};
 use crate::tui::text;
@@ -25,7 +26,12 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         } else {
             "present"
         };
-        format!(" Default targets ({} {count})", d.rows.len())
+        let absent = if d.not_present.is_empty() {
+            String::new()
+        } else {
+            format!(", {} absent", d.not_present.len())
+        };
+        format!(" Default targets ({} {count}{absent})", d.rows.len())
     } else {
         format!(" Requested locations ({})", d.rows.len())
     };
@@ -72,7 +78,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             Line::raw(summary),
             Line::raw(sizes),
             Line::styled(" Based on the previous scan and report", t.dim()),
-            Line::styled(not_present_line(d), t.dim()),
+            Line::styled(exclusions(d), t.dim()),
         ]
     } else {
         let info = res.info();
@@ -92,6 +98,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         } else {
             ("complete".to_string(), false)
         };
+        let (volume, note) = volume_lines(d, w, t);
         vec![
             Line::from(vec![
                 Span::raw(format!(
@@ -115,11 +122,8 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
                 ),
                 w,
             ).into_owned())),
-            volumes_line(d, w, t),
-            Line::from(Span::styled(
-                text::fit(&not_present_line(d), w).into_owned(),
-                t.dim(),
-            )),
+            volume,
+            note,
         ]
     };
     let hdr = Rect::new(body.x, body.y, body.width, HEADER_LINES as u16);
@@ -268,55 +272,89 @@ fn row_line(
     }
 }
 
-fn volumes_line(d: &Loaded, w: usize, t: Theme) -> Line<'static> {
-    let s = match &d.volumes {
-        None => " Volumes: looking up…".to_string(),
-        Some(v) if v.is_empty() => " Volumes: unavailable".to_string(),
-        Some(v) => {
-            let parts: Vec<String> = v
-                .iter()
-                .map(|v| {
-                    format!(
-                        "{} {} capacity, {} available",
-                        text::display(v.mount_point.as_os_str().as_bytes()),
-                        format_bytes(v.total),
-                        format_bytes(v.available)
-                    )
-                })
-                .collect();
-            format!(
-                " Volumes: {} (per volume; APFS volumes share their container's space, never summed)",
-                parts.join(" · ")
-            )
-        }
-    };
-    Line::from(Span::styled(text::fit(&s, w).into_owned(), t.dim()))
+pub(super) fn free_now(v: &Volume) -> String {
+    format!(
+        "Free now {} of {}",
+        format_bytes(v.available),
+        format_bytes(v.total)
+    )
 }
 
-fn not_present_line(d: &Loaded) -> String {
-    let mut parts = Vec::new();
-    if !d.not_present.is_empty() {
-        parts.push(format!(
-            "{} default targets not present on this machine",
-            d.not_present.len()
-        ));
-    }
-    if !d.request.exclude_raw.is_empty() {
-        parts.push(format!(
-            "excluding {}",
-            d.request
-                .exclude_raw
-                .iter()
-                .map(|e| text::display(e.as_bytes()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    if parts.is_empty() {
-        String::new()
+/// Keep the figures whole even at 40 columns. Help lists every full mount.
+fn volume_lines(d: &Loaded, w: usize, t: Theme) -> (Line<'static>, Line<'static>) {
+    let dim = |s: &str| Line::styled(text::fit(s, w).into_owned(), t.dim());
+    let mut note = exclusions(d);
+    let Some(volumes) = &d.volumes else {
+        return (dim(" Volumes: looking up…"), dim(&note));
+    };
+    let Some(v) = volumes.first() else {
+        return (dim(" Volumes: unavailable"), dim(&note));
+    };
+    let prefix = format!(" {} · ", free_now(v));
+    let mut suffix = if volumes.len() > 1 {
+        format!(" +{}", volumes.len() - 1)
     } else {
-        format!(" {}", parts.join(" · "))
+        String::new()
+    };
+    let mut mount = text::display(v.mount_point.as_os_str().as_bytes());
+    let room = w.saturating_sub(text::width(&prefix) + text::width(&suffix));
+    if text::width(&mount) > room
+        && let Some(name) = v.mount_point.file_name()
+    {
+        mount = format!("…/{}", text::display(name.as_bytes()));
     }
+    let estimate =
+        report::important_estimate(v).map(|s| format!("{} {s}", report::IMPORTANT_LABEL));
+    let mut inline = false;
+    if let Some(label) = &estimate
+        && text::width(&mount) + 3 + text::width(label) <= room
+    {
+        suffix.push_str(&format!(" · {label}"));
+        inline = true;
+    }
+    let name = text::fit_left(&mount, room);
+    let line = Line::from(vec![
+        Span::styled(prefix, t.bold()),
+        Span::styled(name.into_owned(), t.plain()),
+        Span::styled(suffix, t.dim()),
+    ]);
+    if note.is_empty() {
+        note = if let Some(estimate) = estimate.filter(|_| !inline) {
+            let mut s = format!(" {estimate}");
+            let explanation = " · Includes space macOS may free";
+            if text::width(&s) + text::width(explanation) <= w {
+                s.push_str(explanation);
+            }
+            s
+        } else if volumes.len() > 1 {
+            " ? for all volumes and free space".into()
+        } else if text::width(report::MACOS_SPACE) < w {
+            let mut s = format!(" {}", report::MACOS_SPACE);
+            let overlap = " Estimate includes Free now.";
+            if inline && text::width(&s) + text::width(overlap) <= w {
+                s.push_str(overlap);
+            }
+            s
+        } else {
+            " macOS may count caches it can clear".into()
+        };
+    }
+    (line, dim(&note))
+}
+
+fn exclusions(d: &Loaded) -> String {
+    if d.request.exclude_raw.is_empty() {
+        return String::new();
+    }
+    format!(
+        " excluding {}",
+        d.request
+            .exclude_raw
+            .iter()
+            .map(|e| text::display(e.as_bytes()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// Why a (non-interrupted) result is incomplete, counted per cause.

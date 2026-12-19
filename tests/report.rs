@@ -532,6 +532,7 @@ fn targets_and_disk_goldens() {
             total: 994_662_584_320,
             used: 743_000_000_000,
             available: 229_000_000_000,
+            important: None,
             read_only: false,
             local: true,
         },
@@ -542,6 +543,7 @@ fn targets_and_disk_goldens() {
             total: 1_000_000,
             used: 1_000_000,
             available: 0,
+            important: None,
             read_only: true,
             local: true,
         },
@@ -551,6 +553,20 @@ fn targets_and_disk_goldens() {
     let mut out = Vec::new();
     report::write_disk_text(&dr, &mut out, &TextOptions::default()).unwrap();
     golden("disk.golden.txt", &String::from_utf8(out).unwrap());
+
+    let mut data = vols[0].clone();
+    data.available = 258_855_690_240;
+    data.used = 735_806_894_080;
+    let original = json(&report::build_disk(std::slice::from_ref(&data), &meta()));
+    data.important = Some(332_514_689_342);
+    let estimated = report::build_disk(&[data], &meta());
+    assert_eq!(json(&estimated), original);
+    let mut out = Vec::new();
+    report::write_disk_text(&estimated, &mut out, &TextOptions::default()).unwrap();
+    golden(
+        "disk-important.golden.txt",
+        &String::from_utf8(out).unwrap(),
+    );
 }
 
 #[test]

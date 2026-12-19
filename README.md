@@ -119,6 +119,14 @@ The [explorer guide](docs/tui.md) covers all controls.
 
 ## Read the numbers
 
+**Free now** in Overview and `sweep disk` is what the filesystem makes
+available to your account. macOS may also count space it can free
+automatically, such as caches. **Estimated for important writes**, when
+shown, already includes Free now. Don't add them. Press **?** in Overview
+for the full mount paths and the [meaning of each figure](docs/accounting.md#free-now-and-macos-availability-rust).
+
+The scan measures the paths you chose separately.
+
 - **Allocated** counts the blocks reported for each path. Hard links can count the same file more than once.
 - **Logical** measures apparent length. A sparse file can look much larger than its allocation.
 - **Unique** counts a hard-linked allocation once across the scan. It cannot predict how much space deletion would free. Links outside the scan, APFS clones, snapshots and purgeable space complicate that estimate.

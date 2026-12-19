@@ -185,7 +185,7 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
     }
     let content = layout.content;
     match &app.mode {
-        Mode::Help { scroll } => help::render(f, t, content, *scroll),
+        Mode::Help { scroll, page } => page.render(f, t, content, *scroll),
         Mode::Details => {
             if let Some(id) = app.inspected() {
                 position = details::render_modal(f, app, t, area, id);

@@ -282,6 +282,7 @@ pub enum Mode {
     Confirm(Confirm),
     Help {
         scroll: usize,
+        page: super::views::help::Page,
     },
     /// Details as a modal (narrow terminals). Scrolls like the focused
     /// panel ([`App::details_scroll`]).
@@ -742,9 +743,7 @@ impl App {
             Msg::Resize(w, h) => {
                 self.size = (w, h);
                 self.sweep_resize();
-                if let Mode::Help { scroll } = &mut self.mode {
-                    *scroll = (*scroll).min(super::views::help::bounds(self.size).1);
-                }
+                self.refresh_help();
                 self.clamp_all();
             }
             Msg::Tick => {}
@@ -929,6 +928,12 @@ impl App {
         });
     }
 
+    fn refresh_help(&mut self) {
+        if let Mode::Help { scroll, .. } = self.mode {
+            self.mode = super::views::help::open(self, scroll);
+        }
+    }
+
     fn driver(&mut self, e: DriverEvent) {
         if e.generation() != self.generation {
             return; // a replaced generation: never overwrites newer state
@@ -989,6 +994,7 @@ impl App {
                     && d.generation == self.generation
                 {
                     d.volumes = Some(volumes);
+                    self.refresh_help();
                 }
             }
             _ => {}
@@ -1065,6 +1071,7 @@ impl App {
             self.explorer_unavailable();
         }
         self.switch_view(self.view);
+        self.refresh_help();
     }
 
     fn explorer_unavailable(&mut self) {
@@ -1249,6 +1256,7 @@ impl App {
             );
         }
         self.message = (!notes.is_empty()).then(|| notes.join("; "));
+        self.refresh_help();
         self.clamp_all();
     }
 
@@ -1358,14 +1366,14 @@ impl App {
                 error,
             } => self.key_filter(field, min_text, error, k),
             Mode::Confirm(c) => self.key_confirm(c, k),
-            Mode::Help { scroll } => match k.code {
+            Mode::Help { scroll, page } => match k.code {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
                     self.mode = Mode::Normal
                 }
                 _ => {
-                    let (page, max) = super::views::help::bounds(self.size);
-                    if let Some(scroll) = scroll_key(&k, scroll, page, max) {
-                        self.mode = Mode::Help { scroll };
+                    let (height, max) = page.bounds(self.size.1);
+                    if let Some(scroll) = scroll_key(&k, scroll, height, max) {
+                        self.mode = Mode::Help { scroll, page };
                     }
                 }
             },
@@ -1490,7 +1498,7 @@ impl App {
         match k.code {
             KeyCode::Char('p') => self.enter_review(true),
             KeyCode::Char('q') => self.quit(0),
-            KeyCode::Char('?') => self.mode = Mode::Help { scroll: 0 },
+            KeyCode::Char('?') => self.mode = super::views::help::open(self, 0),
             KeyCode::Tab => self.cycle_view(true),
             KeyCode::BackTab => self.cycle_view(false),
             KeyCode::Char(c @ '1'..='7') => {

@@ -21,6 +21,7 @@ fn from_statfs(s: &libc::statfs) -> Volume {
         total: s.f_blocks.saturating_mul(bs),
         used: s.f_blocks.saturating_sub(s.f_bfree).saturating_mul(bs),
         available: s.f_bavail.saturating_mul(bs),
+        important: None,
         read_only: s.f_flags & libc::MNT_RDONLY as u32 != 0,
         local: s.f_flags & libc::MNT_LOCAL as u32 != 0,
     }
