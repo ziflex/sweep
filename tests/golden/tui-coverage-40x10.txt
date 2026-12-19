@@ -1,0 +1,10 @@
+ sweep          allocated · sort size ↓
+ Scanning /r, /r/group, /r/./group, /lo…
+   Phase       scanning · <t>
+   Entries     281
+   Allocated   4.1 KB seen so far
+   Reads       1 in flight · 0 queued
+   Coverage    275 unreadable entries
+   Waiting <t> on /r/pending
+ Nothing is modified.
+ Ctrl+C stop scan · q quit

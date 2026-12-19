@@ -1,0 +1,24 @@
+ Diagnostics
+ Incomplete · ≥ means at least the amount shown
+ One unreadable folder can hide an entire subtree.
+ A missing file size is unknown. 0 B is a measurement.
+ 275 unreadable entries · 2 root issues · 3 warnings
+ 1 skipped
+    280  All issues
+     92  Permission denied
+     92  Operation not permitted
+      2  Changed during scan
+      1  Missing root
+      1  Symlink not followed
+     92  Other read failure
+
+
+
+
+
+
+
+
+
+ All roots                                                                 1 / 7
+ ↑↓ move · Enter list · f root · PgUp/PgDn page · Home/End · ? help · Esc back

@@ -6,6 +6,7 @@
 
 mod artifacts;
 pub mod details;
+pub(super) mod diagnostics;
 mod explorer;
 mod footer;
 pub(super) mod help;
@@ -125,13 +126,31 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
         manual::render(f, app, t, area);
         return;
     }
+    let layout = footer::layout(area);
+    let status = if app.mode == Mode::Diagnostics {
+        diagnostics::render(f, app, t, layout.content)
+    } else {
+        render_browsing(f, app, t, area, layout.content)
+    };
+    f.render_widget(Paragraph::new(status), layout.status);
+    f.render_widget(
+        Paragraph::new(footer::line(t, &hints(app), area.width as usize)),
+        layout.keys,
+    );
+}
+
+fn render_browsing(
+    f: &mut Frame<'_>,
+    app: &App,
+    t: Theme,
+    area: Rect,
+    content: Rect,
+) -> Line<'static> {
     let mut position = None;
     let w = area.width;
     let header = Rect::new(area.x, area.y, w, 1);
     let context = Rect::new(area.x, area.y + 1, w, 1);
     let body = body_rect(area);
-    let layout = footer::layout(area);
-
     f.render_widget(Paragraph::new(header_line(app, t, w as usize)), header);
     if app.data.is_none() {
         progress::render(f, app, t, context, body);
@@ -183,7 +202,6 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
             }
         }
     }
-    let content = layout.content;
     match &app.mode {
         Mode::Help { scroll } => help::render(f, t, content, *scroll),
         Mode::Details => {
@@ -196,20 +214,15 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
         } => filter_form(f, app, t, content, *field, min_text),
         Mode::Confirm(c) => confirm(f, t, content, c),
         Mode::Dropped { scroll } => position = dropped(f, app, t, content, *scroll),
-        Mode::Normal | Mode::Input { .. } => {}
+        Mode::Normal | Mode::Diagnostics | Mode::Input { .. } => {}
     }
     let width = usize::from(w);
-    let status = if let Some(position) = position {
+    if let Some(position) = position {
         let room = width.saturating_sub(text::width(&position) + 1);
         footer::right(status_line(app, t, room), position, width, t)
     } else {
         status_line(app, t, width)
-    };
-    f.render_widget(Paragraph::new(status), layout.status);
-    f.render_widget(
-        Paragraph::new(footer::line(t, &hints(app), w as usize)),
-        layout.keys,
-    );
+    }
 }
 
 fn refresh_status(app: &App, room: usize) -> String {
@@ -418,9 +431,6 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         ));
     }
     if app.data.is_none() && app.phase.scanning() {
-        if app.progress.as_ref().is_some_and(|p| !p.stalled.is_empty()) && app.size.1 < 15 {
-            return Line::styled(text::fit(&progress::summary(app), w).into_owned(), t.warn());
-        }
         return Line::styled(" Nothing is modified.", t.dim());
     }
     if app.view == View::Review {
@@ -760,6 +770,7 @@ fn hints(app: &App) -> Vec<Hint> {
     let ends = hint("Home/End first/last").secondary();
     let close = hint("Esc close").essential();
     match &app.mode {
+        Mode::Diagnostics => diagnostics::hints(app),
         Mode::Input { kind, .. } => match kind {
             InputKind::Search => vec![
                 hint("↑↓ move"),
@@ -909,6 +920,14 @@ fn browse_hints(app: &App) -> Vec<Hint> {
             hint("r rescan").secondary()
         });
     }
+    if app.view == View::Overview
+        && app
+            .data
+            .as_ref()
+            .is_some_and(|d| d.projection.totals(&d.result).warnings > 0 || !d.complete())
+    {
+        keys.push(hint("e Diagnostics").essential());
+    }
     keys.push(if app.provisional() {
         hint("? help")
     } else {
@@ -916,6 +935,8 @@ fn browse_hints(app: &App) -> Vec<Hint> {
     });
     if app.details && entry {
         keys.push(hint("Esc close panel").compact("Esc close").essential());
+    } else if app.diagnostics.visiting() {
+        keys.push(hint("Esc Diagnostics").compact("Esc back").essential());
     } else if app.view == View::Artifacts && app.artifacts.mode != ArtMode::Groups {
         keys.push(hint("Esc back").essential());
     }

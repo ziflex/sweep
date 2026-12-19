@@ -160,7 +160,7 @@ duplicate roots are dimmed and never added), volumes.
      720.0 MB ████████████████ 100.0% /r
      420.0 MB █████████▍        58.3% /r/cache  (included in /r)
  !           ? /nope  (missing)
- ↑↓ move · Enter open · Space select · Tab views · m measure · i/I details · F search · r rescan · ? help · q quit
+ ↑↓ move  Enter open  Space select  Tab views  m measure  i/I details  F search  r rescan  e Diagnostics  ? help  q quit
 ```
 
 Largest files and selection (80×24): `+` marks an entry included through a
@@ -280,6 +280,93 @@ result.
  ↑↓ move · Enter go to · Space select · m measure · i/I details · F search · r rescan · ? help · Esc back · q quit
 ```
 
+## Scan diagnostics
+
+**Coverage** counts entries Sweep could not read during traversal. A
+waiting read is still pending. One unreadable folder may hide an entire
+subtree. A file with missing metadata has an unknown size. A measured
+`0 B` is a real value. **≥** means at least the displayed amount. The
+count cannot tell you how many bytes are missing.
+
+![The pending read and the completed Diagnostics summary at 40×10 in Mono](screens/diagnostics-40x10.png)
+
+After the scan, press **e** in any ordinary browsing view. Overview shows
+the shortcut when there are issues or incomplete results. A clean scan
+has an empty summary. Cargo Review keeps its own **D** diagnostics.
+
+1. Choose **All issues** or one cause and press Enter. To narrow the list
+   first, press **f** on the summary, choose a requested root and press
+   Enter. A nested or duplicate request can include the same records as
+   another request. **All roots** counts each recorded issue once.
+2. Move with the arrows or page keys. End goes to the last issue, even
+   beyond the 200 details included in CLI reports. A wider list previews
+   the selected record. Press **i** at any width for the full, scrollable
+   path, operation, reason and effect on measurements. Permission denied
+   and operation not permitted are separate causes. The latter can reflect
+   privacy controls, a sandbox or another rule. The error alone cannot
+   identify which one applies.
+3. Press Enter to visit the recorded entry in Explorer. If only the folder
+   was recorded for a vanished child, Enter shows that folder. A root
+   symlink stays in Overview. A failed root lookup has no entry to open,
+   so Enter shows its record. Sweep never looks up a replacement by name.
+4. Esc retraces the visit, record and list back to the original view.
+   The visit temporarily sets aside Explorer's filters and cursor. If you
+   change the measure during the visit, the cursor follows the original
+   entry through reordering. If the restored filter hides that entry,
+   its Details panel closes. Marks stay in the ordinary selection.
+   Use **i** to inspect a single entry, or **f** in Explorer to show only
+   incomplete entries.
+
+![The cause counts and an inaccessible requested root at 80×24 in Midnight](screens/diagnostics-80x24.png)
+
+### Why 275 can lead to 280 records
+
+In the [80×24 scan capture](screens/coverage-80x24.png), one read is
+pending and 275 entries are unreadable. The finished fixture contains
+the following evidence.
+
+| Evidence | Count | Effect |
+|---|---:|---|
+| Traversal failures | 275 | File metadata, directory opens or directory listings failed. Affected totals are lower bounds. |
+| Requested root issues | 2 | One inaccessible root and one missing explicit root could not be measured. Absent optional defaults are listed separately. |
+| Warnings | 3 | Two children disappeared from the same folder and one requested symlink was recorded without following it. Warnings alone leave coverage intact. |
+| Skipped boundary | 1 | Outside the scan scope. Exclusions and boundaries count as skipped, outside the 280 issues. |
+
+An interrupted scan counts unvisited entries and unvisited requested
+roots separately, even with no read failures. On small screens these
+counts take priority over explanatory text. During a post-Sweep refresh,
+**Prior scan** identifies the source. Confirmed removals are hidden.
+The refresh status and stop or retry keys remain available. If the refresh
+stops or fails, the summary and issue list still show the selected root
+on the status row. A new result dismisses the old Diagnostics
+and invalidates its destinations. Cancelling an ordinary rescan keeps the
+original result.
+
+![The old issues close when the new result arrives. The mark and cursor remain on keep.](screens/diagnostics-refresh.png)
+
+This refresh fixture uses a simulated removal worker. The unreadable
+folder `problem` has become a new file. The mark and cursor remain on
+`keep`. The scan is still incomplete because another explicitly requested
+root is now missing.
+
+The images show synthetic Ratatui `TestBackend` frames with captions
+outside the terminal. The [mixed fixture](../tests/support/diagnostic_fixture.rs)
+also drives the [full list test](../tests/support/diagnostics.rs) and
+[provider counter](../src/tui/sweep/tests/refresh/diagnostics.rs). To
+print the cells and reproduce the read count, run
+
+```sh
+SWEEP_CAPTURE_THEMES=1 cargo test --locked --lib --test tui -- \
+  diagnostics::live_count diagnostics::every_diagnostic \
+  diagnostics::projection_hides --test-threads=1 --nocapture
+```
+
+The provider counter covers every `MemFs` entry point. In this fixture it
+stayed at 23 through 280 detail visits, narrowing, a jump through a hidden
+entry and the return to the original listing. The scan stayed at generation
+1 with the same single mark. The counter measures the inspection after the
+scan has settled. The separate post-Sweep refresh runs its own scan.
+
 ## Keymap
 
 | Key | Action |
@@ -288,6 +375,8 @@ result.
 | Enter → l | open directory · go to an entry's location (lists) · details of a file |
 | ← h Backspace | parent directory (from a top-level location: overview) |
 | `[` `]` | previous / next requested location |
+| `e` while browsing | open [scan Diagnostics](#scan-diagnostics) |
+| In Diagnostics | `f` choose a root · Enter list or reveal · `i` full record · Esc back |
 | Tab Shift+Tab · `1`–`7` | views: overview, explorer, largest files, selection, search, artifacts, review |
 | `m` | measure: allocated → logical → unique |
 | `s` / `S` | sort key (size, name, modified, entries, type) / reverse |
@@ -538,10 +627,10 @@ and [measured response times](performance.md#background-refresh).
 | Failed | an initial scan failed, or a post-removal refresh left a browsable view with sizes hidden | quit |
 
 The progress screen shows entries, directories read, allocated so far (hard
-links counted per path), reads in flight and queued, errors, elapsed time,
-the current path and stalled reads ("waiting Ns on …", e.g. a privacy
-prompt or a slow volume). There is **no percentage**: the size of the tree
-is unknown until it has been read. During a rescan the previous result stays
+links counted per path), reads in flight and queued, Coverage, elapsed time,
+the current path and pending reads ("Waiting Ns on …"). Optional details
+give way to Coverage in a small terminal. Sweep has no percentage to show
+because the size of the tree is unknown. During a rescan the previous result stays
 browsable and the progress appears in the status line. During the
 mandatory refresh after a manual Sweep, the previous arena supports
 provisional browsing only. The header keeps refresh status visible when
@@ -585,11 +674,20 @@ tick (250 ms, only while a scan runs) ────────┘
   the partial result browsable within milliseconds
   (`cancellation_mid_scan_leaves_a_browsable_partial_result`, with a read
   blocked at a gate).
-* **Queries** (global search, largest files, selection-local accounting)
+* **Queries** (including global search, largest files, selection-local accounting and Diagnostics)
   run on one long-lived worker with a latest-wins mailbox per kind; a
   superseded query stops at its next check and its answer is dropped. A
   query that panics is caught on the worker and answered with a failure the
   view shows ("could not be computed"); the worker keeps serving.
+* **Scan Diagnostics** builds its index on first use from
+  `ScanResult::issue_records()` and the root records admitted by Overview.
+  The worker sorts failures before warnings, then by raw path and operation
+  with technical tie breakers. It indexes causes and walks only the affected
+  entries' ancestry to find matching requested roots. Repeated warnings
+  remain distinct. The app checks the loaded generation, query ID and
+  scan identity before installing an answer. Paging reuses the index and
+  formats only visible records. Installing a removal projection or replacing
+  the scan discards the index and cancels any pending request.
 * **Navigation never rescans** (`navigation_never_rescans` counts directory
   opens). Listings are rebuilt when the directory, sort, measure, filter,
   name query, classification or scan changes, or when the removal overlay
@@ -907,6 +1005,12 @@ without a timer; the 250 ms tick runs only while a scan is in progress.
 
 ## Known limitations
 
+* The first Diagnostics request stores a path and issue per record, plus
+  row indices for each matching root and cause. Dense issue sets and many
+  nested requested roots cost more memory. A jump uses the usual Explorer
+  listing for the destination directory. To time a sparse 100,000-file
+  tree and a dense 50,000-issue list, run
+  `cargo test --release --locked --lib diagnostics::sparse_and_dense -- --nocapture`.
 * Search results are not capped: a query matching most of a 1M-entry scan
   keeps one `NodeId` (4 bytes) per match; only visible rows are rendered.
 * The listing of a directory is rebuilt (and re-sorted) when the sort,
