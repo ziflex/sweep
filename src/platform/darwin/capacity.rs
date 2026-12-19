@@ -109,4 +109,24 @@ mod tests {
             assert_eq!(read(Path::new(path)), None);
         }
     }
+
+    #[test]
+    fn the_containing_mount_answers_through_core_foundation() {
+        // Metadata only: the mount holding a disposable directory. A
+        // sandbox may answer with a numeric zero, which is still an answer;
+        // the display bounds are applied later by `checked_important`.
+        let dir = tempfile::tempdir().unwrap();
+        let volume = volume_of(dir.path()).unwrap();
+        let bytes = read(&volume.mount_point);
+        // The estimate includes Free now. A wrong CFNumber type still
+        // "succeeds" with a truncated value, so check the magnitude too,
+        // allowing 1% of capacity for the reads happening at different times.
+        let plausible =
+            |n: u64| n == 0 || (n <= volume.total && n + volume.total / 100 >= volume.available);
+        assert!(bytes.is_some_and(plausible), "{bytes:?} {volume:?}");
+        if volume.local && !volume.read_only {
+            let checked = important_capacity(&volume);
+            assert!(checked.is_some_and(plausible), "{checked:?} {volume:?}");
+        }
+    }
 }

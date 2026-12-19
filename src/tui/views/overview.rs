@@ -282,12 +282,19 @@ pub(super) fn free_now(v: &Volume) -> String {
 
 /// Keep the figures whole even at 40 columns. Help lists every full mount.
 fn volume_lines(d: &Loaded, w: usize, t: Theme) -> (Line<'static>, Line<'static>) {
+    const OVERLAP: &str = " Estimate includes Free now.";
     let dim = |s: &str| Line::styled(text::fit(s, w).into_owned(), t.dim());
     let mut note = exclusions(d);
     let Some(volumes) = &d.volumes else {
         return (dim(" Volumes: looking up…"), dim(&note));
     };
-    let Some(v) = volumes.first() else {
+    // Lead with a mount that can be written to. Basic flags only, so the
+    // headline stays put when the optional estimates arrive.
+    let Some(v) = volumes
+        .iter()
+        .find(|v| v.local && !v.read_only)
+        .or_else(|| volumes.first())
+    else {
         return (dim(" Volumes: unavailable"), dim(&note));
     };
     let prefix = format!(" {} · ", free_now(v));
@@ -327,17 +334,30 @@ fn volume_lines(d: &Loaded, w: usize, t: Theme) -> (Line<'static>, Line<'static>
             }
             s
         } else if volumes.len() > 1 {
-            " ? for all volumes and free space".into()
+            let mut s = String::from(" ? for all volumes and free space");
+            if inline && text::width(&s) + 2 + text::width(OVERLAP) <= w {
+                s.push_str(" ·");
+                s.push_str(OVERLAP);
+            }
+            s
         } else if text::width(report::MACOS_SPACE) < w {
             let mut s = format!(" {}", report::MACOS_SPACE);
-            let overlap = " Estimate includes Free now.";
-            if inline && text::width(&s) + text::width(overlap) <= w {
-                s.push_str(overlap);
+            if inline && text::width(&s) + text::width(OVERLAP) <= w {
+                s.push_str(OVERLAP);
             }
             s
         } else {
             " macOS may count caches it can clear".into()
         };
+    } else if let Some(estimate) = estimate.filter(|_| !inline) {
+        // Exclusions keep their line; add the estimate, or a pointer to
+        // Help, only where it fits whole.
+        for extra in [format!(" · {estimate}"), " · ? estimate".into()] {
+            if text::width(&note) + text::width(&extra) <= w {
+                note.push_str(&extra);
+                break;
+            }
+        }
     }
     (line, dim(&note))
 }

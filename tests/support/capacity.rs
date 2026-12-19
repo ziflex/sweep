@@ -156,6 +156,37 @@ fn help_wraps_full_escaped_mount_points_and_keeps_exclusions_visible() {
 }
 
 #[test]
+fn exclusions_keep_their_line_and_still_carry_the_estimate() {
+    let mut cfg = config(&["/r"]);
+    cfg.request.exclude_raw = vec!["*.o".into()];
+    let mut t = Harness::new(Engine::new(fixture(), 1), cfg, env(), 100, 18);
+    assert!(t.settle());
+    t.chars("1");
+    let mut v = data();
+    v.important = Some(332_514_689_342);
+    publish(&mut t, vec![v]);
+    for (w, h, shown) in [
+        (100, 18, "Estimated for important writes 332.5 GB"),
+        (40, 10, "excluding *.o · ? estimate"),
+    ] {
+        t.resize(w, h);
+        let frame = t.render();
+        assert!(
+            frame.contains("excluding *.o") && frame.contains(shown),
+            "{frame}"
+        );
+        assert!(frame.lines().last().unwrap().contains("? help"), "{frame}");
+    }
+    // Room on the exclusions line: the estimate itself follows them.
+    t.resize(64, 10);
+    let frame = t.render();
+    assert!(
+        frame.contains("excluding *.o · Estimated for important writes 332.5 GB"),
+        "{frame}"
+    );
+}
+
+#[test]
 fn lookups_scale_with_mounts_and_rendering_does_no_io() {
     let fs = fixture();
     for i in 0..500 {
@@ -216,7 +247,14 @@ fn lookups_scale_with_mounts_and_rendering_does_no_io() {
     assert_eq!(second.0, Path::new("/Volumes/Work"));
     assert_ne!(first.1, std::thread::current().id());
     assert_eq!(first.1, second.1);
-    assert!(t.render().contains("+4"));
+    let overview = t.render();
+    // The read-only "/" sorts first; the writable Data mount leads instead,
+    // with its estimate inline and the caveat that it includes Free now.
+    assert!(
+        overview.contains("/System/Volumes/Data +4 · Estimated for important writes 332.5 GB")
+            && overview.contains("Estimate includes Free now."),
+        "{overview}"
+    );
     t.chars("?");
     let help = t.render();
     assert_eq!(

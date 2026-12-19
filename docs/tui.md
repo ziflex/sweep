@@ -172,10 +172,12 @@ even on a volume with plenty of free space. See the
 [measurements and display rules](accounting.md#free-now-and-macos-availability-rust).
 
 Press **?** in Overview for the explanation, then scroll for every full,
-escaped mount path and its figures. A `+N` beside the first mount counts
+escaped mount path and its figures. Overview leads with the first
+writable local mount (otherwise the first mount); a `+N` beside it counts
 additional mounts. APFS volumes in one container share capacity. Sweep
 never sums them. A narrow screen shortens the name first. Exclusions
-retain their line and the last row always shows the active shortcuts.
+retain their line, followed by the estimate or `? estimate` where it
+fits, and the last row always shows the active shortcuts.
 After a manual Sweep, both figures disappear during refresh and stay
 hidden after a stop or failure until a fresh scan and volume lookup succeed.
 No change in capacity is attributed to the operation.
