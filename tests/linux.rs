@@ -946,4 +946,14 @@ fn mounts_cross_devices_measures_mounted_entries() {
     }
     assert_eq!(r.totals().files, 4);
     assert_eq!(r.totals().skipped, 0);
+    // `leaf` is `src/g` mounted over a name, and `bind/g` is the same file
+    // through the directory bind mount: one allocation under two names
+    // counts per name in `allocated` and once in `unique`.
+    let g = r.node(find(&r, &tree.join("bind/g")));
+    let leaf = r.node(find(&r, &tree.join("leaf")));
+    assert!(g.alloc_id().is_some());
+    assert_eq!(g.alloc_id(), leaf.alloc_id());
+    assert!(g.allocated() > 0);
+    let s = r.node(find(&r, &tree)).stats();
+    assert_eq!(s.allocated - s.unique, g.allocated());
 }

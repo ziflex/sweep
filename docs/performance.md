@@ -1354,3 +1354,31 @@ allocation attribution with an independent single-worker scan. A separate
 test stops a nested batch at each of eight possible points and compares
 visibility and estimated statistics with the subsequent stable scan.
 The gate establishes the order of events. Timeouts only bound test waits.
+
+## Native Linux provider (LINUX.1a)
+
+`platform::linux` on an ext4 Firecracker microVM (4 vCPUs, kernel 6.18,
+Ubuntu 24.04), measured through the `examples/linux_scan` harness with the
+same fixtures and `scripts/runone.py` method as above. The binary does not
+dispatch to the provider yet. The full record, accounting checks and host
+are in [the ext4 qualification](research/linux/ext4.md).
+
+| Case | du -s | 1 worker | 4 workers | 8 workers | Peak RSS at 8 workers |
+|---|---:|---:|---:|---:|---:|
+| tree (224,693) | 0.544 s | 1.342 s | 0.430 s | **0.345 s** | 28.7 MB |
+| wide (200,000) | 0.375 s | 0.351 s | 0.340 s | 0.354 s | 45.1 MB |
+| deep (800) | 0.004 s | 0.026 s | 0.023 s | 0.025 s | ≤ 11.2 MB |
+| hardlink (8,004) | 0.011 s | 0.012 s | 0.008 s | 0.008 s | ≤ 11.2 MB |
+| sparse (200) | 0.002 s | 0.002 s | 0.003 s | 0.003 s | ≤ 11.2 MB |
+
+* Per directory the provider makes one `openat2`, one `fstat`, one
+  `statx(AT_EMPTY_PATH)` for the mount ID, one `getdents64` per 32 KiB of
+  names and one `statx` per entry. There is no bulk attribute call on Linux.
+* On tree, 8 workers are 3.9× faster than one and 1.6× faster than `du -s`.
+  A single directory is listed by one worker, so wide does not scale.
+* On Linux a child's `ru_maxrss` includes the peak of the process image it
+  replaced at `exec`. Measurements therefore go through the small
+  `runone.py` process, whose own 11.2 MB is the floor.
+* The VM is shared: the `du -s` median on tree varied from 0.37 to 0.54 s
+  between complete runs. The comparison with the APFS figures above is not
+  like for like (other hardware, filesystem and kernel).
