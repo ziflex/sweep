@@ -169,6 +169,28 @@ platform::tests::errno_text_is_stable_and_clean
 platform::tests::listing_sorts_bytewise
 platform::tests::messages_match_go_wording
 
+A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow and decide the capability probe from returned masks.
+platform::linux::statx::tests::allocation_overflow_is_rejected
+platform::linux::statx::tests::complete_records_convert_by_kind
+platform::linux::statx::tests::devices_keep_all_bits_and_share_one_encoding
+platform::linux::statx::tests::every_required_field_is_required
+platform::linux::statx::tests::missing_birth_time_is_the_weak_sentinel
+platform::linux::statx::tests::optional_fields_outside_the_mask_are_not_observations
+platform::linux::tests::capabilities_are_required
+
+A linux-listing Index borrowed directory names across refills, batch limits, partial failures, retries and the sticky end without loss or duplication.
+platform::linux::reader::tests::dot_entries_are_not_entries
+platform::linux::reader::tests::end_of_directory_is_sticky
+platform::linux::reader::tests::every_name_once_across_fills_and_batch_limits
+platform::linux::reader::tests::failed_examinations_keep_only_the_listed_kind
+platform::linux::reader::tests::failure_after_a_partial_listing_keeps_what_was_read
+platform::linux::reader::tests::interrupted_fills_are_retried_within_a_bound
+platform::linux::reader::tests::other_mount_ids_are_mount_points
+platform::linux::reader::tests::removed_directory_is_an_error_not_an_empty_listing
+
+C linux-wording The capability message is a static text search. Its errno wording is covered by platform::tests::errno_text_is_stable_and_clean under Miri.
+platform::linux::tests::capability_errors_explain_the_requirement
+
 A policy-model Check byte formats, bit positions, enum ordering and version representation.
 policy::model::tests::member_name_formats_match_bytes_exactly
 policy::model::tests::names_round_trip_and_order_is_explicit
