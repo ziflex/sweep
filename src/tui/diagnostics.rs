@@ -445,7 +445,7 @@ impl App {
                 }
                 Char('?') => {
                     self.diagnostics.help = true;
-                    self.mode = Mode::Help { scroll: 0 };
+                    self.mode = super::views::help::open(self, 0);
                     return;
                 }
                 Char(c @ ('x' | 'r')) if self.provisional() => return self.refresh_key(c),

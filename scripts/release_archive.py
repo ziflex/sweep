@@ -82,11 +82,13 @@ def require_clear(raw, roots, where):
 
 # Mach-O ------------------------------------------------------------------
 
-# The system runtime and the standard library's iconv dependency.
+# The system runtime, the standard library's iconv dependency and the
+# public Core Foundation capacity API.
 # A new entry needs review in release-build.md.
 SYSTEM_LIBRARIES = frozenset({
     "/usr/lib/libSystem.B.dylib",
     "/usr/lib/libiconv.2.dylib",
+    "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
 })
 ARM64_HEADER = bytes.fromhex("cffaedfe0c000001")
 LC_LOAD_DYLIB, LC_LOAD_DYLINKER, LC_CODE_SIGNATURE = 0xC, 0xE, 0x1D

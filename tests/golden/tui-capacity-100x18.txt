@@ -1,0 +1,18 @@
+ sweep  Overview  2  3  4  5  6  7                                          allocated · sort size ↓
+ Requested locations (2)  INCOMPLETE
+ Scanned 7 entries in <t> · INCOMPLETE: 1 location could not be read, 1 requested location is
+ Allocated ≥ 300.0 MB · logical ≥ 300.0 MB · unique ≥ 300.0 MB · 4 files · 3 dirs (overlaps counted…
+ Free now 258.9 GB of 994.7 GB · /System/Volumes/Data · Estimated for important writes 332.5 GB
+ macOS may count purgeable space, like caches it clears automatically. Estimate includes Free now.
+         Size                 % Location
+ ! ≥ 300.0 MB ██████████ 100.0% /r
+ !           ? /missing  (missing)
+
+
+
+
+
+
+
+
+ ↑↓ move  Enter open  Space select  Tab views  m measure  i/I details  e Diagnostics  ? help  q quit

@@ -203,7 +203,7 @@ fn render_browsing(
         }
     }
     match &app.mode {
-        Mode::Help { scroll } => help::render(f, t, content, *scroll),
+        Mode::Help { scroll, page } => page.render(f, t, content, *scroll),
         Mode::Details => {
             if let Some(id) = app.inspected() {
                 position = details::render_modal(f, app, t, area, id);

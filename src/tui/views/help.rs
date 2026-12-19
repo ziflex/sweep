@@ -1,10 +1,13 @@
 //! Keyboard reference and the meaning of the measurements.
 
-use super::{Theme, centered};
+use super::{App, Mode, Theme, View, centered, details, overview, text};
+use crate::report;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
+use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
 
 /// The key map (also documented in docs/tui.md).
 pub const KEYS: &[(&str, &str)] = &[
@@ -148,56 +151,146 @@ const NOTES: &[&str] = &[
     "Cargo Review stays read-only.",
 ];
 
-// Measure and render the same display rows, including the border and
-// the two rows outside the dialog. Do not scroll past a full last page.
-fn rows(t: Theme, width: u16) -> Vec<Line<'static>> {
-    let inner = usize::from(width.min(100).saturating_sub(2));
-    let mut lines = Vec::new();
-    for &(key, value) in KEYS {
-        let danger = t.retro() && key == "W";
+/// Wrap once when Help opens, the terminal resizes or the volume list
+/// changes. Scrolling and rendering only visit the visible rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page(Arc<[Row]>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Row {
+    Key {
+        label: String,
+        value: String,
+        danger: bool,
+    },
+    Body(String),
+    Mount(String),
+    Note(String),
+}
+
+impl Row {
+    fn line(&self, t: Theme) -> Line<'_> {
+        match self {
+            Self::Key {
+                label,
+                value,
+                danger,
+            } => {
+                let warn = t.retro() && *danger;
+                Line::from(vec![
+                    Span::styled(label.as_str(), if warn { t.error() } else { t.accent() }),
+                    Span::styled(value.as_str(), if warn { t.error() } else { t.plain() }),
+                ])
+            }
+            Self::Body(s) => Line::styled(s.as_str(), t.plain()),
+            Self::Mount(s) => Line::styled(s.as_str(), t.accent()),
+            Self::Note(s) => Line::styled(s.as_str(), t.dim()),
+        }
+    }
+}
+
+pub(in crate::tui) fn open(app: &App, scroll: usize) -> Mode {
+    let inner = usize::from(app.size.0.min(100).saturating_sub(2));
+    let width = inner.saturating_sub(1);
+    let mut rows = Vec::new();
+    for (index, &(key, value)) in KEYS.iter().enumerate() {
+        // Keep the two exit keys and the explanation on the first 40×10 page.
+        if index == 2 && app.view == View::Overview {
+            volume_help(app, width, &mut rows);
+        }
         let column = if inner < 60 { 10 } else { 18 };
         let prefix = format!(" {key:<column$} ");
-        let indent = super::text::width(&prefix);
-        for (i, part) in super::details::wrap(value, inner.saturating_sub(indent))
+        let indent = text::width(&prefix);
+        for (i, part) in details::wrap(value, inner.saturating_sub(indent))
             .into_iter()
             .enumerate()
         {
-            let label = if i == 0 {
-                prefix.clone()
-            } else {
-                " ".repeat(indent)
-            };
-            lines.push(Line::from(vec![
-                Span::styled(label, if danger { t.error() } else { t.accent() }),
-                Span::styled(part, if danger { t.error() } else { t.plain() }),
-            ]));
+            rows.push(Row::Key {
+                label: if i == 0 {
+                    prefix.clone()
+                } else {
+                    " ".repeat(indent)
+                },
+                value: part,
+                danger: key == "W",
+            });
         }
     }
-    lines.push(Line::default());
+    rows.push(Row::Note(String::new()));
     for note in NOTES {
-        for part in super::details::wrap(note, inner.saturating_sub(1)) {
-            lines.push(Line::from(Span::styled(format!(" {part}"), t.dim())));
+        for part in details::wrap(note, width) {
+            rows.push(Row::Note(format!(" {part}")));
         }
     }
-    lines
+    let page = Page(rows.into());
+    Mode::Help {
+        scroll: scroll.min(page.bounds(app.size.1).1),
+        page,
+    }
 }
 
-pub(in crate::tui) fn bounds((w, h): (u16, u16)) -> (usize, usize) {
-    let height = usize::from(h.saturating_sub(4));
-    (height, rows(Theme::Mono, w).len().saturating_sub(height))
+fn volume_help(app: &App, width: usize, rows: &mut Vec<Row>) {
+    let mut add = |s: &str, row: fn(String) -> Row| {
+        for line in details::wrap(s, width) {
+            rows.push(row(format!(" {line}")));
+        }
+    };
+    add(report::FREE_NOW, Row::Body);
+    add(report::MACOS_SPACE, Row::Body);
+    if !app.provisional()
+        && let Some(volumes) = app.data.as_ref().and_then(|d| d.volumes.as_deref())
+    {
+        if volumes
+            .iter()
+            .any(|v| report::important_estimate(v).is_some())
+        {
+            add(report::IMPORTANT_SPACE, Row::Note);
+        }
+        if volumes.iter().any(|v| v.fs_type == "apfs") {
+            add(report::APFS_SPACE, Row::Note);
+        }
+        for v in volumes {
+            add(
+                &text::display(v.mount_point.as_os_str().as_bytes()),
+                Row::Mount,
+            );
+            add(&overview::free_now(v), Row::Body);
+            if let Some(amount) = report::important_estimate(v) {
+                let label = report::IMPORTANT_LABEL;
+                if text::width(label) + 1 + text::width(&amount) <= width {
+                    add(&format!("{label} {amount}"), Row::Body);
+                } else {
+                    add(label, Row::Body);
+                    add(&amount, Row::Body);
+                }
+            }
+        }
+    }
+    rows.push(Row::Note(String::new()));
 }
 
-pub(super) fn render(f: &mut Frame<'_>, t: Theme, area: Rect, scroll: usize) {
-    let r = centered(area, 100, area.height);
-    let lines = rows(t, r.width);
-    let title = " Help ";
-    t.clear(f, r);
-    f.render_widget(
-        Paragraph::new(lines.into_iter().skip(scroll).collect::<Vec<_>>())
-            .block(Block::bordered().title(title)),
-        r,
-    );
-    if scroll == 0 {
-        super::broom(f, t, Block::bordered().inner(r), false);
+impl Page {
+    pub(in crate::tui) fn bounds(&self, height: u16) -> (usize, usize) {
+        // Border plus the two rows outside the dialog.
+        let height = usize::from(height.saturating_sub(4));
+        (height, self.0.len().saturating_sub(height))
+    }
+
+    pub(super) fn render(&self, f: &mut Frame<'_>, t: Theme, area: Rect, scroll: usize) {
+        let r = centered(area, 100, area.height);
+        let block = Block::bordered().title(" Help ");
+        let inner = block.inner(r);
+        let lines: Vec<_> = self
+            .0
+            .iter()
+            .skip(scroll)
+            .take(inner.height.into())
+            .map(|row| row.line(t))
+            .collect();
+        t.clear(f, r);
+        f.render_widget(Paragraph::new(lines).block(block), r);
+        if scroll == 0 {
+            super::broom(f, t, inner, false);
+        }
     }
 }

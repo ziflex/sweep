@@ -1,0 +1,8 @@
+   FREE NOW        SIZE        USED  USE%  TYPE     MOUNTED ON
+   258.9 GB    994.7 GB    735.8 GB   74%  apfs     /System/Volumes/Data
+  Estimated for important writes 332.5 GB
+
+Free now shows filesystem space available to your account.
+macOS may count purgeable space, like caches it clears automatically.
+The estimate includes Free now and space macOS may free. Do not add the two.
+APFS volumes in the same container share space. Do not add their figures.

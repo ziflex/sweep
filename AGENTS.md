@@ -50,9 +50,11 @@ merge or delete it from here.
    thread-per-directory, directory descriptors ≤ workers, the frontier holds
    paths only. New concurrency needs a test that bounds it.
 7. **Platform isolation and `unsafe`.** OS-specific code lives in
-   `src/platform/darwin` (plus `src/platform/localtime.rs`). Other modules stay
-   OS-agnostic and testable with `testkit::MemFs`. `unsafe` is allowed
-   only there, one operation per block (`multiple_unsafe_ops_per_block`), each
+   `src/platform/darwin` and `src/platform/linux` (plus
+   `src/platform/localtime.rs`). Other modules stay OS-agnostic and testable
+   with `testkit::MemFs`. `unsafe` is allowed only in `src/platform/darwin`
+   and `localtime.rs` (`src/platform/linux` forbids it and never falls back
+   to weaker link or mount checks), one operation per block (`multiple_unsafe_ops_per_block`), each
    with a `// SAFETY:` comment (`undocumented_unsafe_blocks`), and listed in the
    unsafe inventory in architecture.md.
 8. **Identity over names — three identities, never conflated.** *Directory
@@ -212,6 +214,8 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Lint | `cargo clippy --locked --all-targets --all-features -- -D warnings` |
 | Tests | `cargo test --locked --all-targets` |
 | Darwin long tests | `cargo test --test darwin -- --ignored` (reads `/usr`, `/Library/Apple`; metadata only) |
+| Linux provider tests | `cargo test --locked --test linux` (permission cases run only as a non-root user) |
+| Linux mount suite | `sudo scripts/linux_mounts.sh setup DIR "$(id -u):$(id -g)"`, `SWEEP_LINUX_MOUNTS=DIR cargo test --locked --test linux -- --ignored`, `sudo scripts/linux_mounts.sh teardown DIR` |
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |
 | Dependency policy | `cargo deny check` |
@@ -234,7 +238,11 @@ The toolchain is pinned in `rust-toolchain.toml`.
 * New behaviour has tests that use `tempfile` or `MemFs`. Tests must not read
   the developer's real data or depend on installed tools; `tests/darwin.rs`
   creates its own fixtures (the only exceptions are the `#[ignore]` qualification
-  tests that read system directories).
+  tests that read system directories). `tests/linux.rs` likewise; it reads only
+  the metadata of `/`, `/proc`, `/proc/self` and `/dev/null`, lists its own
+  `/proc/self/fd`, and its ignored mount suite uses only the fixtures of
+  `scripts/linux_mounts.sh`. GNU `du` is used by the qualification script
+  only, never by a test.
 * Concurrency tests use gates/barriers in `MemFs`, not sleeps.
 * Explorer behaviour is tested without a terminal through `tui::Harness`
   (real runtime, `Engine<MemFs>`, ratatui `TestBackend`); never set

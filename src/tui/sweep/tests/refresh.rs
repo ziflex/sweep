@@ -622,6 +622,72 @@ fn removed_explicit_root_disappears_and_recreated_path_returns_unmarked() {
 }
 
 #[test]
+fn volume_figures_require_a_fresh_lookup_after_manual_sweep() {
+    let Case { mut t, fs, .. } = case(Behavior::Remove, false);
+    let reading = |generation, available| {
+        Msg::Driver(DriverEvent::Volumes {
+            generation,
+            volumes: vec![crate::platform::Volume {
+                mount_point: "/Volumes/Test".into(),
+                fs_type: "apfs".into(),
+                local: true,
+                total: 1000,
+                available,
+                important: Some(931),
+                ..Default::default()
+            }],
+        })
+    };
+    let original = t.app().generation;
+    t.send(reading(original, 762));
+    t.chars("1");
+    assert!(t.render().contains("Free now 762 B"));
+    t.chars("2");
+    let mut gate = blocked(&mut t, &fs);
+    t.render();
+    t.chars("1");
+    let check = |t: &mut Harness| {
+        t.send(reading(original, 762));
+        t.send(reading(t.app().generation, 765));
+        assert!(t.app().data.as_ref().unwrap().volumes.is_none());
+        for key in ["", "?"] {
+            t.chars(key);
+            let frame = t.render();
+            for value in [
+                "762 B",
+                "765 B",
+                "931 B",
+                "/Volumes/Test",
+                "important writes",
+            ] {
+                assert!(!frame.contains(value), "{frame}");
+            }
+        }
+        t.key(KeyCode::Esc);
+    };
+    check(&mut t);
+    t.chars("x");
+    assert!(t.pump_until(WAIT, |a| a.report_state() == ReportState::Retry));
+    check(&mut t);
+    let cancelled = t.app().generation;
+    let mut retry = fs.gate_resolve("/r");
+    gate.release();
+    t.chars("r");
+    retry.entered.recv_timeout(WAIT).unwrap();
+    check(&mut t);
+    retry.release();
+    assert!(t.settle());
+    t.send(reading(cancelled, 762));
+    assert!(!t.render().contains("762 B"));
+    t.send(reading(t.app().generation, 753));
+    let frame = t.render();
+    assert!(
+        frame.contains("Free now 753 B") && frame.contains("931 B"),
+        "{frame}"
+    );
+}
+
+#[test]
 fn late_queries_and_cancelled_generations_cannot_restore_removed_rows() {
     let Case {
         mut t, fs, calls, ..

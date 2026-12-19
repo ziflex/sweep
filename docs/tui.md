@@ -147,21 +147,52 @@ and modification date.
  ↑↓ move  ← up  Enter open  Space mark  / filter  f filters  s/S sort  m measure  i/I details  F search  ? help  q quit
 ```
 
-Overview: totals, requested locations with their status (covered and
-duplicate roots are dimmed and never added), volumes.
+Overview lists the requested locations and their scan totals. Covered and
+duplicate roots are dimmed and never added. The next two lines after the
+scan figures describe the volume independently.
 
 ```text
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
  Requested locations (3)  INCOMPLETE
  Scanned 11 entries in <t> · INCOMPLETE: 1 requested location is missing; ≥ marks lower bounds
  Allocated ≥ 720.0 MB · logical ≥ 720.0 MB · unique ≥ 420.0 MB · 7 files · 4 dirs (overlaps counted once)
- Volumes: / 500.0 GB capacity, 200.0 GB available (per volume; APFS volumes share their container's space, never summed)
+ Free now 200.0 GB of 500.0 GB · /
+ macOS may count purgeable space, like caches it clears automatically.
          Size                       % Location
      720.0 MB ████████████████ 100.0% /r
      420.0 MB █████████▍        58.3% /r/cache  (included in /r)
  !           ? /nope  (missing)
  ↑↓ move  Enter open  Space select  Tab views  m measure  i/I details  F search  r rescan  e Diagnostics  ? help  q quit
 ```
+
+**Free now** shows the filesystem space available to your account.
+**Estimated for important writes** includes that space and space macOS
+may free automatically. Never add the two. The estimate can be absent
+even on a volume with plenty of free space. See the
+[measurements and display rules](accounting.md#free-now-and-macos-availability-rust).
+
+Press **?** in Overview for the explanation, then scroll for every full,
+escaped mount path and its figures. Overview leads with the first
+writable local mount (otherwise the first mount); a `+N` beside it counts
+additional mounts. APFS volumes in one container share capacity. Sweep
+never sums them. A narrow screen shortens the name first. Exclusions
+retain their line, followed by the estimate or `? estimate` where it
+fits, and the last row always shows the active shortcuts.
+After a manual Sweep, both figures disappear during refresh and stay
+hidden after a stop or failure until a fresh scan and volume lookup succeed.
+No change in capacity is attributed to the operation.
+
+The following terminal captures use the production renderer with synthetic
+paths. The 100×16 Midnight view uses the [same Data figures as the disk
+report](cli.md#reading-sweep-disk).
+
+![Overview showing Free now and the separate estimate](screens/capacity.png)
+
+At 40×10, the monochrome fallback and its first Help page fit without
+losing the final row. The [narrow estimate](../tests/golden/tui-capacity-40x10.txt)
+uses the second line.
+
+![Monochrome Overview and Help at 40×10](screens/capacity-narrow.png)
 
 Largest files and selection (80×24): `+` marks an entry included through a
 selected directory; the second hard link is marked `(link)`.
@@ -657,10 +688,11 @@ tick (250 ms, only while a scan runs) ────────┘
    App::update(msg) → effects (start/cancel scan, query, quit) → draw
 ```
 
-* **One `Engine` per session**, owned by the driver thread; its fixed pool
-  serves every generation, target discovery and volume lookups
-  (`Engine::run_blocking`), so nothing filesystem-related runs on the UI
-  thread and rendering performs no I/O.
+* **One `Engine` per session** belongs to the driver. Its fixed pool
+  handles each scan, discovery and basic volume lookup. The driver sends
+  the filesystem readings first. A [single optional reader](architecture.md#volume-capacity)
+  can then supply estimates for the same generation. Help wraps its rows
+  on open, resize or a change of data. Rendering performs no I/O.
 * **Generations.** Each scan request increments a generation number; every
   driver event and progress snapshot carries it, and `App` ignores events of
   a generation it has replaced. A rescan cancels the running generation

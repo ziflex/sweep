@@ -460,6 +460,30 @@ impl MemFs {
         self
     }
 
+    /// Creates a regular file the kernel reports as mounted over its name
+    /// (a bind-mounted file, Linux only). `dev` 0 keeps the parent's
+    /// device (a bind mount within one filesystem); another value is a
+    /// file from another filesystem, such as a mounted `/dev/null`.
+    pub fn mount_leaf(&self, path: &str, dev: u64, logical: u64, allocated: u64) -> &MemFs {
+        if let Some((parent, _)) = path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            self.mkdir_all(parent);
+        }
+        let m = Meta {
+            kind: Kind::File,
+            mode: 0o644,
+            dev,
+            nlink: 1,
+            size: logical,
+            allocated,
+            mount_point: true,
+            ..times()
+        };
+        self.insert(path, m, b"");
+        self
+    }
+
     /// Opening the directory fails with `errno`.
     pub fn fail_open(&self, path: &str, errno: i32) -> &MemFs {
         self.faults

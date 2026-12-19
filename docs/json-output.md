@@ -274,6 +274,14 @@ file, see targets.md) and `status` ∈ `present|missing|inaccessible`
 available_bytes, used_percent, read_only, local}]` and `notes` (what the figures
 exclude, e.g. purgeable space).
 
+`available_bytes` is **Free now** (`f_bavail × f_bsize`).
+`total_bytes` uses `f_blocks` and `used_bytes` uses `f_blocks − f_bfree`,
+both scaled by the same block size. Each is a filesystem reading in bytes.
+APFS mounts may share capacity. Never sum their space. The optional
+[important-write estimate](accounting.md#free-now-and-macos-availability-rust)
+is for human display only. JSON v1 skips the query and keeps its original
+fields and notes.
+
 ## Exit codes
 
 | Code | Meaning |

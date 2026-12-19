@@ -1,0 +1,10 @@
+ sweep          allocated · sort size ↓
+ Requested locations (2)  INCOMPLETE
+ Scanned 7 entries in <t> · INCOM
+ Allocated ≥ 300.0 MB · logical ≥ 300.0…
+ Free now 265.2 GB of 994.7 GB · …/Data
+ macOS may count caches it can clear
+         Size Location
+ ! ≥ 300.0 MB /r
+
+ ↑↓ move  e Diagnostics  ? help  q quit

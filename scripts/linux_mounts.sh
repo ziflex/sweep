@@ -1,0 +1,84 @@
+#!/bin/bash
+# Privileged fixtures for the ignored mount suite in tests/linux.rs
+# (LINUX.0a finding L3). Needs root; the tests themselves do not.
+#
+# usage: sudo scripts/linux_mounts.sh setup DIR OWNER   (OWNER is uid:gid)
+#        sudo scripts/linux_mounts.sh teardown DIR
+#
+# setup mounts a fresh 64 MiB ext4 image (DIR.ext4) at DIR and builds:
+#
+#   DIR/tree/plain/f   an ordinary file
+#   DIR/tree/tmp/      a tmpfs (another device) holding the file t
+#   DIR/src/g          an ordinary file
+#   DIR/tree/bind/     DIR/src bind-mounted (same device, another mount)
+#   DIR/tree/leaf      DIR/src/g bind-mounted over a file
+#
+# Then: SWEEP_LINUX_MOUNTS=DIR cargo test --locked --test linux -- --ignored
+#
+# Nothing outside DIR and DIR.ext4 is created, mounted or removed. teardown
+# unmounts in reverse order, detaches the loop device and removes both; it
+# succeeds on a partial setup and can be repeated.
+set -euo pipefail
+
+usage() {
+  echo "usage: $0 setup DIR OWNER | teardown DIR" >&2
+  exit 2
+}
+
+[ "$(id -u)" -eq 0 ] || { echo "$0: needs root (mount, losetup)" >&2; exit 1; }
+[ $# -ge 2 ] || usage
+cmd=$1
+dir=$(realpath -m -- "$2")
+img="$dir.ext4"
+
+mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
+
+teardown() {
+  local m
+  for m in "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
+    while mounted "$m"; do umount -- "$m"; done
+  done
+  # `mount -o loop` sets autoclear; detach explicitly in case it did not.
+  if [ -e "$img" ]; then
+    losetup -j "$img" -O NAME -n | while read -r loop; do
+      losetup -d "$loop"
+    done
+    rm -f -- "$img"
+  fi
+  if [ -d "$dir" ]; then rmdir -- "$dir"; fi
+}
+
+setup() {
+  local owner=$1
+  case $owner in *:*) ;; *) echo "$0: OWNER must be uid:gid" >&2; exit 2 ;; esac
+  if [ -e "$img" ] || { [ -e "$dir" ] && [ -n "$(ls -A -- "$dir")" ]; }; then
+    echo "$0: $dir or $img already exists; run teardown first" >&2
+    exit 1
+  fi
+  trap 'teardown' ERR
+  mkdir -p -- "$dir"
+  truncate -s 64M -- "$img"
+  mkfs.ext4 -q -F -- "$img"
+  mount -o loop,nosuid,nodev -- "$img" "$dir"
+
+  mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src"
+  printf 'plain\n' >"$dir/tree/plain/f"
+  printf 'source\n' >"$dir/src/g"
+  : >"$dir/tree/leaf"
+  chown -R -- "$owner" "$dir"
+
+  mount -t tmpfs -o size=1m,mode=0755,nosuid,nodev -- sweep-fixture "$dir/tree/tmp"
+  printf 'tmpfs\n' >"$dir/tree/tmp/t"
+  chown -R -- "$owner" "$dir/tree/tmp"
+
+  mount --bind -- "$dir/src" "$dir/tree/bind"
+  mount --bind -- "$dir/src/g" "$dir/tree/leaf"
+  trap - ERR
+  findmnt -R -o TARGET,FSTYPE,SOURCE -- "$dir"
+}
+
+case $cmd in
+  setup) [ $# -eq 3 ] || usage; setup "$3" ;;
+  teardown) [ $# -eq 2 ] || usage; teardown ;;
+  *) usage ;;
+esac

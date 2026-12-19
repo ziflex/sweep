@@ -106,6 +106,26 @@ jobs:
         run: |
           cargo test --locked --all-targets | tee "$RUNNER_TEMP/native.log"
           python3 scripts/miri.py --native-log "$RUNNER_TEMP/native.log"
+      - name: Linux provider (mount fixtures, unprivileged native suite)
+        # The fixtures need root; the suite runs as the runner user so the
+        # permission cases execute. Any skipped case fails the step.
+        shell: bash
+        run: |
+          mounts="$RUNNER_TEMP/mounts"
+          log="$RUNNER_TEMP/linux.log"
+          sudo scripts/linux_mounts.sh setup "$mounts" "$(id -u):$(id -g)"
+          SWEEP_LINUX_MOUNTS="$mounts" cargo test --locked --test linux -- \
+            --include-ignored --nocapture 2>&1 | tee "$log"
+          for t in mounts_boundaries_are_skipped mounts_explicit_roots_are_scanned \
+            mounts_cross_devices_measures_mounted_entries \
+            mode_zero_directory_is_permission_denied \
+            unsearchable_directory_lists_unreadable_entries; do
+            grep -q "test $t ... ok" "$log" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          if grep -q "skipping:" "$log"; then echo "::error::a case was skipped"; exit 1; fi
+      - name: Remove mount fixtures
+        if: always()
+        run: sudo scripts/linux_mounts.sh teardown "$RUNNER_TEMP/mounts"
       - name: Build
         run: cargo build --locked --release
 
@@ -149,3 +169,21 @@ jobs:
         run: >
           cargo +nightly test --target aarch64-apple-darwin
           --lib --test darwin --test scanner --test cli --test tui --test qualification
+
+  asan-linux:
+    name: AddressSanitizer (Linux provider + scanner)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nightly
+        run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Tests under ASan
+        # The Linux provider has no unsafe code of its own; this exercises
+        # rustix's getdents64 and statx buffers and the threaded engine on
+        # real fixtures, as the runner user (permission cases included).
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          RUSTDOCFLAGS: -Zsanitizer=address
+        run: >
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu
+          --lib --test linux --test scanner

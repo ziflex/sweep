@@ -1,8 +1,9 @@
 //! The boundary between sweep's portable code and the operating system.
 //!
 //! This module holds only types, traits and a portable error classifier. The
-//! macOS implementation lives in [`darwin`]; an in-memory implementation with
-//! fault injection lives in [`crate::testkit`]. The [`Provider`] trait is
+//! macOS implementation lives in `darwin`, the Linux implementation in
+//! `linux`; an in-memory implementation with fault injection lives in
+//! [`crate::testkit`]. The [`Provider`] trait is
 //! deliberately read-only: it has no method that can create, modify or delete
 //! anything, and [`Provider::open_dir`] can only open directories, so reading
 //! the contents of a regular file is impossible through it.
@@ -10,6 +11,8 @@
 pub mod attrbuf;
 #[cfg(target_os = "macos")]
 pub mod darwin;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(unix)]
 pub mod localtime;
 
@@ -94,7 +97,9 @@ pub struct Meta {
     /// Never infer this from a zero-valued stat field.
     pub epoch_birth: bool,
     /// The entry is a mount point of another filesystem. Set by providers
-    /// that can tell (the bulk backend); otherwise derived from `dev`.
+    /// that can tell: the Darwin backends for directories, the Linux
+    /// provider for any kind (a bind-mounted file is a mount point too).
+    /// The scanner also compares devices.
     pub mount_point: bool,
 }
 
@@ -453,7 +458,10 @@ pub trait DirReader: Send {
     fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError>;
 }
 
-/// Mounted filesystem, for `sweep disk`.
+/// Optional public macOS estimate for a volume, separate from its block counts.
+pub type ImportantCapacity = std::sync::Arc<dyn Fn(&Volume) -> Option<u64> + Send + Sync>;
+
+/// Mounted filesystem, for `sweep disk` and the explorer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Volume {
     pub mount_point: PathBuf,
@@ -462,6 +470,8 @@ pub struct Volume {
     pub total: u64,
     pub used: u64,
     pub available: u64,
+    /// Total capacity estimated for important writes, including current free space.
+    pub important: Option<u64>,
     pub read_only: bool,
     pub local: bool,
 }
