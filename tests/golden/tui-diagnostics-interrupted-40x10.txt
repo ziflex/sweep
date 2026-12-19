@@ -1,0 +1,10 @@
+ Diagnostics
+ Interrupted · ≥ means at least
+ Unknown size ≠ a measured 0 B.
+ 0 unreadable entries · 0 root issues
+ 1 warning · 1 skipped
+ 1 unvisited · 1 unvisited root
+      1  All issues
+      1  Changed during scan
+ All roots                         1 / 2
+ ↑↓ · Enter list · f root · ? · Esc back

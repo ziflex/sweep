@@ -191,6 +191,9 @@ fn summary(
             groups.roots,
             plural(groups.roots)
         );
+        if text::width(&counts) >= w {
+            counts = format!("Unreadable {} · Roots {}", groups.unreadable, groups.roots);
+        }
     }
     let warnings = format!("{} warning{}", groups.warnings, plural(groups.warnings));
     let mut skipped = Vec::new();
@@ -206,18 +209,47 @@ fn summary(
     if stats.skipped > 0 {
         skipped.push(format!("{} skipped", stats.skipped));
     }
-    if stats.not_scanned > 0 {
-        skipped.push(format!("{} unvisited", stats.not_scanned));
+    // Pack three groups into at most three rows. Borrow explanation
+    // rows as needed so the cause list keeps its full navigation area.
+    let mut skipped = skipped.join(" · ");
+    if text::width(&skipped) >= w {
+        skipped = format!("{} warn · {} skipped", groups.warnings, stats.skipped);
     }
+    let mut secondary = vec![skipped];
+    let mut add = |group: String| {
+        if let Some(row) = secondary.last_mut() {
+            let sep = if row.is_empty() { "" } else { " · " };
+            if text::width(row) + text::width(sep) + text::width(&group) < w {
+                row.push_str(sep);
+                row.push_str(&group);
+                return;
+            }
+        }
+        secondary.push(group);
+    };
+    let unvisited = stats.not_scanned;
     if unvisited_roots > 0 {
-        skipped.push(format!(
+        let roots = format!(
             "{unvisited_roots} unvisited root{}",
             plural(unvisited_roots)
-        ));
+        );
+        let both = format!("{unvisited} unvisited · {roots}");
+        add(if unvisited == 0 {
+            roots
+        } else if text::width(&both) < w {
+            both
+        } else {
+            format!(
+                "Unvisited {unvisited} · {unvisited_roots} root{}",
+                plural(unvisited_roots)
+            )
+        });
+    } else if unvisited > 0 {
+        add(format!("{unvisited} unvisited"));
     }
     if root.is_none() && !data.not_present.is_empty() {
         let n = data.not_present.len();
-        skipped.push(format!("{n} optional root{} absent", plural(n)));
+        add(format!("{n} optional root{} absent", plural(n)));
     }
     let line = |s: &str, style| Line::styled(text::fit(&format!(" {s}"), w).into_owned(), style);
     let mut lines = vec![line(
@@ -225,9 +257,14 @@ fn summary(
         if complete { t.mark() } else { t.warn() },
     )];
     if !clean {
-        lines.extend([line(folder, t.plain()), line(file, t.plain())]);
+        if secondary.len() == 1 {
+            lines.extend([line(folder, t.plain()), line(file, t.plain())]);
+        } else if secondary.len() == 2 {
+            lines.push(line("Unknown size ≠ a measured 0 B.", t.plain()));
+        }
     }
-    lines.extend([line(&counts, t.bold()), line(&skipped.join(" · "), t.dim())]);
+    lines.push(line(&counts, t.bold()));
+    lines.extend(secondary.iter().map(|row| line(row, t.dim())));
     lines
 }
 
@@ -429,7 +466,18 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect) -> Line
     let w = usize::from(area.width);
     let (lines, scope, position) = content(app, t, w);
     let room = w.saturating_sub(text::width(&position) + 2);
-    let status = if let Phase::Failed(reason) = &app.phase {
+    let status = if let Phase::Failed(reason) = &app.phase
+        && app.diagnostics.root.is_some()
+        && app.diagnostics.page != Page::Details
+    {
+        // The header already reports an incomplete refresh. Keep the
+        // filter visible even when its path needs the entire status row.
+        let mut line = Line::styled(format!(" {}", text::fit_left(&scope, room)), t.dim());
+        if text::width(&scope) + 3 + text::width(reason) <= room {
+            line.push_span(Span::styled(format!(" · {reason}"), t.error()));
+        }
+        line
+    } else if let Phase::Failed(reason) = &app.phase {
         Line::styled(format!(" {}", text::fit(reason, room)), t.error())
     } else if let Some(msg) = &app.message {
         Line::styled(format!(" {}", text::fit(msg, room)), t.warn())

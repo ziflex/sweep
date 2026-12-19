@@ -451,6 +451,20 @@ pub struct QueryList {
 }
 
 impl QueryList {
+    /// A measure change during a Diagnostics visit may have reordered the
+    /// visible rows, or the replacement order may still be on the worker.
+    pub(super) fn restore_entry(&mut self, id: NodeId) {
+        if let Some(rows) = &self.rows
+            && rows.rows.get(self.cursor.index) != Some(&id)
+            && let Some(index) = rows.rows.iter().position(|&n| n == id)
+        {
+            self.cursor.index = index;
+        }
+        if self.pending.is_some() {
+            self.restore = Some((self.cursor, Some(id)));
+        }
+    }
+
     fn reset_for(&mut self, resolve: impl FnOnce(NodeId) -> Option<NodeId>) {
         let (cursor, row) = self.restore.unwrap_or_else(|| {
             (

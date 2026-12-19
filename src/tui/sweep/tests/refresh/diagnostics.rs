@@ -183,6 +183,10 @@ fn stop_retry_and_replacement_preserve_refresh_guards_in_diagnostics() {
     let keep = mark(&mut t, "/r/keep");
     t.chars("e");
     assert!(t.pump_until(WAIT, |a| a.diagnostics.pending.is_none()));
+    t.chars("f");
+    t.key(Down);
+    t.key(Enter);
+    assert_eq!(t.app().diagnostics.root, Some(0));
     t.key(Enter);
     let original = t.app().diagnostics.index.clone().unwrap();
     assert!(t.render().contains("Prior scan"));
@@ -202,6 +206,16 @@ fn stop_retry_and_replacement_preserve_refresh_guards_in_diagnostics() {
         "{stopped}"
     );
     themes::frames(&mut t, "diagnostics-retry");
+    for width in [80, 40] {
+        t.resize(width, 10);
+        for key in [Esc, Enter] {
+            t.key(key);
+            let screen = t.render();
+            let status = screen.lines().nth(8).unwrap();
+            assert!(status.contains("/r") && status.contains("1 / "), "{screen}");
+            assert!(screen.contains("Refresh incomplete") && screen.contains("r retry"));
+        }
+    }
     let key = |c| Msg::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     assert!(!t.app().accept_sweep_input(queued, &key('r')));
     t.key(Enter);

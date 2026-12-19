@@ -301,6 +301,134 @@ fn narrow_by_root_and_cause_reveal_hidden_entry_and_retrace_every_step() {
 }
 
 #[test]
+fn visit_returns_to_the_requested_root_after_measure_reorders_overview() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a", 10, 1000)
+        .file("/s/b", 2000, 20)
+        .file("/s/bad", 1, 1)
+        .fail_lstat("/s/bad", libc::EACCES);
+    let mut t = ready(&fs, &["/r", "/s"], 120, 24);
+    let root = node(&t, "/r");
+    assert_eq!(t.app().highlighted(), Some(root));
+    t.key(Enter);
+    t.chars("1i");
+    open(&mut t);
+    t.key(Enter);
+    t.key(Enter);
+    assert_eq!(highlighted_path(&t), "/s/bad");
+    t.chars("m");
+    for _ in 0..3 {
+        t.key(Esc);
+    }
+    assert_eq!(t.app().measure, Measure::Logical);
+    assert_eq!(t.app().view, View::Overview);
+    assert_eq!(t.app().highlighted(), Some(root));
+    assert_eq!(t.app().overview.index, 1);
+    assert_eq!(t.app().explorer.root_row, Some(1));
+    assert!(t.app().details && t.render().contains("Path           /r "));
+    t.chars(" ");
+    assert!(t.settle());
+    assert_eq!(t.app().selection.set, [root].into());
+}
+
+#[test]
+fn visit_restores_the_same_file_before_and_after_a_ranking_answer() {
+    for (input, view) in [("3t0", View::Files), ("F.dat", View::Search)] {
+        for pending in [false, true] {
+            let fs = Arc::new(MemFs::new());
+            fs.file("/r/a.dat", 10, 1000)
+                .file("/r/b.dat", 2000, 400)
+                .file("/r/bad", 1, 1)
+                .fail_lstat("/r/bad", libc::EACCES);
+            let mut t = ready(&fs, &["/r"], 120, 20);
+            t.chars(input);
+            t.key(Enter);
+            assert!(t.settle());
+            assert_eq!(highlighted_path(&t), "/r/a.dat");
+            t.chars("i");
+            open(&mut t);
+            t.key(Enter);
+            t.key(Enter);
+            t.chars("m");
+            // Harness delivers answers only when pumped.
+            if !pending {
+                assert!(t.settle());
+            }
+            for _ in 0..3 {
+                t.key(Esc);
+            }
+            assert!(t.settle());
+            assert_eq!(t.app().view, view);
+            assert_eq!(highlighted_path(&t), "/r/a.dat");
+            assert!(t.app().details);
+            t.chars(" ");
+            assert!(t.settle());
+            assert_eq!(t.app().selection.set, [node(&t, "/r/a.dat")].into());
+        }
+    }
+}
+
+#[test]
+fn visit_dismisses_details_if_the_restored_filter_hides_the_entry() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a", 10, 1000)
+        .file("/r/b", 2000, 400)
+        .file("/r/bad", 1, 1)
+        .fail_lstat("/r/bad", libc::EACCES);
+    let mut cfg = config(&["/r"]);
+    cfg.min_size = 100;
+    let mut t = Harness::new(Engine::new(fs, 2), cfg, env(), 120, 20);
+    assert!(t.settle());
+    assert_eq!(highlighted_path(&t), "/r/a");
+    t.chars("i");
+    assert!(t.app().details);
+    open(&mut t);
+    t.key(Enter);
+    t.key(Enter);
+    assert_eq!(highlighted_path(&t), "/r/bad");
+    t.chars("m");
+    for _ in 0..3 {
+        t.key(Esc);
+    }
+    assert_eq!(t.app().view, View::Explorer);
+    assert_eq!(t.app().filter.min_size, 100);
+    assert_eq!(highlighted_path(&t), "/r/b");
+    assert!(!t.app().details, "{}", t.render());
+    assert!(t.app().selection.set.is_empty());
+}
+
+#[test]
+fn interrupted_summary_keeps_all_counts_at_minimum_size() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/slow/deep/file", 1, 1)
+        .mount("/r/boundary", 88)
+        .file("/r/gone", 1, 1)
+        .vanish_on_lstat("/r/gone");
+    let mut gate = fs.gate("/r/slow");
+    let mut t = harness(&fs, &["/r", "/r/slow/deep"], 40, 10);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    ctrl(&mut t, 'c');
+    assert!(t.settle());
+    gate.release();
+    open(&mut t);
+    let screen = t.render();
+    for count in [
+        "1 warning",
+        "1 skipped",
+        "1 unvisited root",
+        "1  All issues",
+    ] {
+        assert!(screen.contains(count), "{screen}");
+    }
+    assert_eq!(screen.matches("1 unvisited").count(), 2);
+    golden("diagnostics-interrupted-40x10", &screen);
+    t.key(End);
+    assert!(t.render().contains("Changed during scan"));
+    t.key(Enter);
+    assert!(t.render().contains("Warning"));
+}
+
+#[test]
 fn warnings_keep_coverage_and_reveal_only_the_recorded_parent() {
     let fs = Arc::new(MemFs::new());
     fs.file("/r/folder/vanished", 100, 100)

@@ -310,9 +310,12 @@ has an empty summary. Cargo Review keeps its own **D** diagnostics.
    symlink stays in Overview. A failed root lookup has no entry to open,
    so Enter shows its record. Sweep never looks up a replacement by name.
 4. Esc retraces the visit, record and list back to the original view.
-   The visit temporarily sets aside Explorer's filters and cursor. Marks
-   stay in the ordinary selection. Use **i** there to inspect a single
-   entry, or **f** in Explorer to show only incomplete entries.
+   The visit temporarily sets aside Explorer's filters and cursor. If you
+   change the measure during the visit, the cursor follows the original
+   entry through reordering. If the restored filter hides that entry,
+   its Details panel closes. Marks stay in the ordinary selection.
+   Use **i** to inspect a single entry, or **f** in Explorer to show only
+   incomplete entries.
 
 ![The cause counts and an inaccessible requested root at 80×24 in Midnight](screens/diagnostics-80x24.png)
 
@@ -329,10 +332,13 @@ the following evidence.
 | Warnings | 3 | Two children disappeared from the same folder and one requested symlink was recorded without following it. Warnings alone leave coverage intact. |
 | Skipped boundary | 1 | Outside the scan scope. Exclusions and boundaries count as skipped, outside the 280 issues. |
 
-An interrupted scan identifies unvisited work separately, even with no
-read failures. During a post-Sweep refresh, **Prior scan** identifies the
-source. Confirmed removals are hidden. The refresh status and stop or
-retry keys remain available. A new result dismisses the old Diagnostics
+An interrupted scan counts unvisited entries and unvisited requested
+roots separately, even with no read failures. On small screens these
+counts take priority over explanatory text. During a post-Sweep refresh,
+**Prior scan** identifies the source. Confirmed removals are hidden.
+The refresh status and stop or retry keys remain available. If the refresh
+stops or fails, the summary and issue list still show the selected root
+on the status row. A new result dismisses the old Diagnostics
 and invalidates its destinations. Cancelling an ordinary rescan keeps the
 original result.
 

@@ -1,7 +1,7 @@
 //! Read-only scan evidence. Build a sparse index on the existing query worker.
 //! The app keeps only cursors and a reference to that scan's finished index.
 
-use super::app::{App, Cursor, Effect, Explorer, Loaded, Mode, View, scroll_key};
+use super::app::{App, ArtRow, Cursor, Effect, Explorer, Loaded, Mode, View, scroll_key};
 use super::query::{QueryKind, Spec};
 use super::state::Filter;
 use super::{Projection, locate};
@@ -219,12 +219,15 @@ pub(super) enum Page {
 struct Origin {
     view: View,
     overview: Cursor,
+    overview_root: Option<usize>,
+    explorer_root: Option<usize>,
+    entry: Option<NodeId>,
+    artifact: Option<ArtRow>,
     explorer: Explorer,
     filter: Filter,
     query: String,
     details: bool,
     details_scroll: usize,
-    details_entry: Option<NodeId>,
 }
 
 #[derive(Debug, Default)]
@@ -319,15 +322,23 @@ impl App {
         } else {
             None
         };
+        let root_at = |i: usize| data.rows.get(i).map(|row| row.root);
         self.diagnostics.origin = Some(Box::new(Origin {
             view: self.view,
             overview: self.overview,
+            overview_root: root_at(self.overview.index),
+            explorer_root: self.explorer.root_row.and_then(root_at),
+            entry: self.inspected(),
+            artifact: self
+                .artifacts
+                .rows
+                .get(self.artifacts.cursor.index)
+                .copied(),
             explorer: std::mem::take(&mut self.explorer),
             filter: std::mem::take(&mut self.filter),
             query: std::mem::take(&mut self.query),
             details: self.details,
             details_scroll: self.details_scroll,
-            details_entry: self.details_entry,
         }));
         self.mode = Mode::Normal;
         self.dismiss_details();
@@ -351,15 +362,49 @@ impl App {
         self.view = origin.view;
         self.overview = origin.overview;
         self.explorer = origin.explorer;
+        // A measure change can reorder the requested roots. Duplicate
+        // requests share a node but must keep their own Overview rows.
+        if let Some(data) = &self.data {
+            let row_for = |root| data.rows.iter().position(|r| r.root == root);
+            if let Some(i) = origin.overview_root.and_then(row_for) {
+                self.overview.index = i;
+            }
+            self.explorer.root_row = origin.explorer_root.and_then(row_for);
+        }
         self.query = origin.query;
         self.filter = origin.filter;
         self.details = origin.details;
         self.details_scroll = origin.details_scroll;
-        self.details_entry = origin.details_entry;
+        self.details_entry = origin.entry;
         self.mode = Mode::Diagnostics;
-        // Classification may have completed, or the viewport changed.
+        // refresh_listing retains the original Explorer child by node.
         self.refresh_listing();
+        if let Some(id) = origin.entry {
+            match self.view {
+                View::Files => self.files.list.restore_entry(id),
+                View::Search => self.search.list.restore_entry(id),
+                View::Selection => {
+                    if let Some(i) = self.selection.rows.iter().position(|&n| n == id) {
+                        self.selection.cursor.index = i;
+                    }
+                }
+                View::Artifacts => {
+                    if let Some(i) = self
+                        .artifacts
+                        .rows
+                        .iter()
+                        .position(|&r| Some(r) == origin.artifact)
+                    {
+                        self.artifacts.cursor.index = i;
+                    }
+                }
+                _ => {}
+            }
+        }
         self.clamp_all();
+        if self.details && (origin.entry.is_none() || self.inspected() != origin.entry) {
+            self.dismiss_details();
+        }
         self.resize_diagnostics();
     }
 
