@@ -20,6 +20,7 @@
 
 mod attributes;
 mod bulk;
+mod capacity;
 pub mod config;
 pub mod live;
 pub mod processes;
@@ -28,6 +29,7 @@ pub(crate) mod removal;
 pub(crate) mod signals;
 mod volumes;
 
+pub use capacity::important_capacity;
 pub use volumes::{volume_of, volumes};
 
 use super::{DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, SysOp};

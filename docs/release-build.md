@@ -149,10 +149,23 @@ recorded, currently Rust's default of 11.0. It is not a tested minimum. The
 oldest macOS tested is the build host until the
 [qualification](#qualifying-a-trusted-download) records more.
 
-The executable may link only the macOS system runtime
-`/usr/lib/libSystem.B.dylib` and the Rust standard library's dependency
-`/usr/lib/libiconv.2.dylib`. Removing the Apple dispatch backend dropped
-libobjc and Foundation. The inspector rejects both. Dispatch semaphore
+The executable may link three exact macOS system install names.
+
+- `/usr/lib/libSystem.B.dylib` provides the system runtime.
+- `/usr/lib/libiconv.2.dylib` is a Rust standard library dependency.
+- `/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation`
+  provides the public C API for the [important-write capacity key](https://developer.apple.com/documentation/corefoundation/kcfurlvolumeavailablecapacityforimportantusagekey).
+  The key is available from macOS 10.13, before the current 11.0 deployment
+  target. The OS supplies the framework. No library is bundled and the
+  locked crate graph and notice coverage are unchanged.
+
+Sweep displays disk capacity locally. It ships as a standalone macOS CLI.
+Apple flags [the capacity API](https://developer.apple.com/documentation/foundation/urlresourcekey/volumeavailablecapacityforimportantusagekey)
+for required reasons. Reassess the [privacy manifest requirements](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api)
+before distributing this code in an app or third-party SDK.
+
+Removing the Apple dispatch backend dropped direct links to libobjc
+and Foundation. The inspector still rejects both. Dispatch semaphore
 imports still resolve through libSystem. The packaged executable calls
 them from Rust thread creation, scoped thread completion and
 `park_timeout`. The pinned standard library imports them independently

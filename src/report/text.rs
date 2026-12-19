@@ -1,4 +1,4 @@
-//! Plain-text renderers (layout identical to the Go prototype).
+//! Plain-text renderers.
 
 use super::units::{format_bytes, format_ucount, go_duration, round_ns, safe};
 use super::{
@@ -374,22 +374,30 @@ pub fn write_disk_text<W: Write>(r: &DiskReport, w: W, o: &TextOptions) -> io::R
     writeln!(
         t.w,
         "{:>11} {:>11} {:>11} {:>5}  {:<8} MOUNTED ON",
-        "SIZE", "USED", "AVAILABLE", "USE%", "TYPE"
+        "FREE NOW", "SIZE", "USED", "USE%", "TYPE"
     )?;
     for v in &r.volumes {
         let mp = t.display(v.mount_point.as_bytes());
         writeln!(
             t.w,
             "{:>11} {:>11} {:>11} {:>4.0}%  {:<8} {mp}",
+            format_bytes(v.available_bytes),
             format_bytes(v.total_bytes),
             format_bytes(v.used_bytes),
-            format_bytes(v.available_bytes),
             v.used_percent.0,
-            v.fs_type
+            safe(v.fs_type.as_bytes())
         )?;
+        if let Some(estimate) = &v.important_estimate {
+            writeln!(t.w, "  {} {estimate}", super::IMPORTANT_LABEL)?;
+        }
     }
-    for n in &r.notes {
-        write!(t.w, "\n{n}")?;
+    writeln!(t.w, "\n{}", super::FREE_NOW)?;
+    writeln!(t.w, "{}", super::MACOS_SPACE)?;
+    if r.volumes.iter().any(|v| v.important_estimate.is_some()) {
+        writeln!(t.w, "{}", super::IMPORTANT_SPACE)?;
     }
-    writeln!(t.w)
+    if r.volumes.iter().any(|v| v.fs_type == "apfs") {
+        writeln!(t.w, "{}", super::APFS_SPACE)?;
+    }
+    Ok(())
 }

@@ -1,0 +1,10 @@
+┌ Help ────────────────────────────────┐
+│ q          quit (close dialogs first)│
+│ Esc        back or close dialog      │
+│ Free now shows filesystem space      │
+│ available to your account.           │
+│ macOS may count purgeable space,     │
+│ like caches it clears automatically. │
+└──────────────────────────────────────┘
+
+ ↑↓ scroll · PgUp/PgDn page · Esc close

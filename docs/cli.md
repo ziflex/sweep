@@ -44,7 +44,7 @@ and the Cargo copy with `cargo uninstall sweep`.
 | `sweep artifacts [PATH...]` | Home directory | [Groups, labels and supporting evidence](classification.md) |
 | `sweep plan [PATH...]` | Home directory | [Snapshot assessments](planning.md) and potential whole Cargo units |
 | `sweep targets` | Takes no paths | [Registered locations](targets.md), sources and presence |
-| `sweep disk [PATH...]` | Home volume and external local volumes | Capacity and availability per volume |
+| `sweep disk [PATH...]` | Home volume and external local volumes | Free now, capacity and usage per volume |
 | `sweep version` | Takes no paths | Package version, available build metadata and platform |
 
 Bare `sweep` requires terminal input **and** output with `TERM` other than
@@ -73,6 +73,28 @@ sweep plan ~/Developer --top 0 --json
 sweep disk ~/Developer
 sweep targets --json
 ```
+
+### Reading `sweep disk`
+
+Each mount appears once. **Free now** is the filesystem reading for your
+account. The text report may also show Apple's estimate for important
+writes on a writable local APFS volume. For example, the [second Data
+sample](accounting.md#three-read-only-samples) gives this output.
+
+```text
+   FREE NOW        SIZE        USED  USE%  TYPE     MOUNTED ON
+   258.9 GB    994.7 GB    735.8 GB   74%  apfs     /System/Volumes/Data
+  Estimated for important writes 332.5 GB
+
+Free now shows filesystem space available to your account.
+macOS may count purgeable space, like caches it clears automatically.
+The estimate includes Free now and space macOS may free. Do not add the two.
+APFS volumes in the same container share space. Do not add their figures.
+```
+
+If the estimate is unavailable, inconsistent or too slow, the filesystem
+figures and explanation remain. `sweep disk --json` skips the estimate.
+Its `available_bytes` field still means Free now.
 
 Multiple paths share one scan. Overlapping trees contribute once to totals.
 A missing explicit root is an error. Missing default targets are omitted.

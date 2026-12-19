@@ -388,6 +388,9 @@ pub struct VolumeInfo {
     pub used_percent: GoFloat,
     pub read_only: bool,
     pub local: bool,
+    /// Explanatory text only. JSON v1 reports filesystem block counts.
+    #[serde(skip)]
+    pub important_estimate: Option<String>,
 }
 
 /// The document produced by `sweep disk`.
@@ -402,11 +405,27 @@ pub struct DiskReport {
     pub notes: Vec<&'static str>,
 }
 
-/// Attached to every disk report.
+/// Part of the JSON v1 contract. Human output has its own wording below.
 pub const DISK_NOTES: [&str; 2] = [
     "Figures come from statfs(2) and describe the whole APFS container's free space as seen by an unprivileged user.",
     "Purgeable space (local snapshots, evictable caches) is not included; macOS Finder may report more available space.",
 ];
+
+pub(crate) const FREE_NOW: &str = "Free now shows filesystem space available to your account.";
+pub(crate) const MACOS_SPACE: &str =
+    "macOS may count purgeable space, like caches it clears automatically.";
+pub(crate) const IMPORTANT_LABEL: &str = "Estimated for important writes";
+pub(crate) const IMPORTANT_SPACE: &str =
+    "The estimate includes Free now and space macOS may free. Do not add the two.";
+pub(crate) const APFS_SPACE: &str =
+    "APFS volumes in the same container share space. Do not add their figures.";
+
+/// Suppress a second number that would look identical at display precision.
+pub(crate) fn important_estimate(v: &Volume) -> Option<String> {
+    let bytes = v.checked_important(v.important)?;
+    let estimate = format_bytes(bytes);
+    (estimate != format_bytes(v.available)).then_some(estimate)
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -858,6 +877,7 @@ pub fn build_disk(vols: &[Volume], m: &Meta) -> DiskReport {
                     used_percent: GoFloat(((pct * 10.0 + 0.5) as i64) as f64 / 10.0),
                     read_only: v.read_only,
                     local: v.local,
+                    important_estimate: important_estimate(v),
                 }
             })
             .collect(),

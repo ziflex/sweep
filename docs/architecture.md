@@ -19,6 +19,7 @@ One Cargo package: a library with a thin binary.
 src/main.rs                 signals, real dependencies, exit status (no logic)
 src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer; probe admission
 src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
+src/capacity.rs             bounded optional volume estimates for human output
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
 src/storage/                arena builder, immutable ScanResult, aggregation, path location (no OS code)
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
@@ -30,7 +31,7 @@ src/qualify/                plan-bound live evidence and scoped classifier/polic
 src/execute/                private scan-bound manual requests, serial execution and outcomes
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
-src/platform/darwin/        macOS implementation (rustix + libc), volumes, bulk reader, termination signals
+src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader, termination signals
 src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; not dispatched yet
 src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
@@ -551,12 +552,42 @@ independently of report filters. The report ranks rows by profile and
 status, then measurement and lossless path, and builds detail only for
 displayed rows. See [Planning](planning.md).
 
+### Volume capacity
+
+The disk command and explorer keep the same `platform::Volume` block
+counts. The explorer's driver takes the materialized tree roots after
+`Finished`, calls `volume_of` on the engine pool, deduplicates by mount
+and publishes the sorted readings immediately. The disk command uses its
+existing path or home and external mount list. Neither adds a scan.
+
+For human display only, `capacity::Estimates` queries the distinct
+writable local APFS mounts. A fresh Core Foundation file URL avoids
+reusing cached properties. The adapter checks the mount, device, type,
+flags and total again after the read. An unusable result drops the
+estimate alone. See [accounting](accounting.md#free-now-and-macos-availability-rust)
+for the bounds and interpretation. Scan totals, policy, cleanup and
+JSON v1 never consume it.
+
+The public property read is synchronous. A blocked call on the scanner
+pool could take the sole worker needed for a rescan. Instead the CLI or
+session starts at most one serial reader on demand, using the existing
+crossbeam channels and cancellation token. A rendezvous channel holds no
+backlog. One 500 ms budget covers dispatch and replies for the entire
+batch. Cancellation or expiry drops the pending reply receiver. Each
+request has its own one-slot reply, so a later scan cannot receive an
+old answer. The driver publishes any accepted figures under the same
+generation. The app also checks the loaded generation. Dropping the
+sender lets the worker exit when the current call returns. The system
+call itself may outlast the budget. No joins or replacement readers
+can delay teardown or accumulate on retry.
+
 ### Explorer session (`tui`)
 
 ```
 main thread: crossbeam select! over ──┬─ input thread (crossterm poll/read, bounded 64)
   App::update → effects → draw        ├─ driver thread: owns Arc<Engine>; generations:
   (blocks when idle; 250 ms tick      │    discovery (run_blocking) → spawn_scan → volumes
+                                      │    optional capacity reader (serial, no queue)
    only while a scan runs)            │    events bounded 16, progress bounded 1 latest-wins
                                       ├─ query thread: search / largest files /
                                       │    selection accounting / classification
@@ -739,7 +770,7 @@ reverse order: runtime (cancels), input (joined; 200 ms poll), guard
 (restores). `Runtime::shutdown` is idempotent and also runs on `Drop`:
 
 1. cancel and abort the current generation's token (scan, discovery,
-   volume lookups on the pool);
+   basic volume lookups on the pool and optional capacity waits);
 2. invalidate every query and stop the query worker (its mailbox is
    cleared and its wake channel dropped);
 3. drop the command sender and swap the driver's receivers for `never()`;
@@ -913,6 +944,7 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 |---|---|---|
 | `platform/darwin/bulk.rs` | `getattrlistbulk` | valid owned fd; live `attrlist`; buffer pointer/length describe an initialised exclusive allocation; nothing retained |
 | `platform/darwin/volumes.rs` (3) | `getfsstat` count; `getfsstat` fill; `Vec::set_len` | buffer capacity ≥ byte size passed; length set to the count the kernel filled (≤ capacity); `statfs` is plain data |
+| `platform/darwin/capacity.rs` (7) | `CFURLCreateFromFileSystemRepresentation`, exported key, `CFURLCopyResourcePropertyForKey`, `CFGetTypeID`, `CFNumberGetValue`, two `CFRelease` calls | Live absolute path bytes and checked length, process-lifetime key, pointer-sized output, type-checked signed 64-bit conversion. Release each non-null owned Create/Copy result exactly once. |
 | `platform/darwin/live.rs` | `fcntl(F_GETPATH)`, `fgetattrlist`, `fsid_t` representation conversion | An owned directory fd stays open for the call. Fixed native buffers have the documented alignment and capacity. Check the returned length, bit and spelling. Darwin fsid consists of two 32-bit words. |
 | `platform/darwin/processes.rs` | `proc_listpids`, `proc_pidinfo` (records and FD list), `proc_pidfdinfo`, `MaybeUninit::assume_init` | Byte capacities bound each write. Fixed records use matching integer-only C layouts and zero-initialized storage. Accept full records or whole array elements only. No pointer outlives the call. |
 | Darwin process sampler (release PTY tests only) | proc_pidinfo task and descriptor samples | The supervisor samples its own child. Require a full task record and whole descriptor records within a fixed array. Reject saturated samples. |
@@ -945,6 +977,7 @@ configuration or runtime dependencies.
 |---|---|---|
 | Concurrency | std threads + `crossbeam-channel` (`select!` over results, cancel, ticker) | Blocking syscalls are the workload; an async runtime (Tokio) adds nothing and cannot interrupt them either. `rayon` cannot abandon blocked tasks; `walkdir`/`jwalk` offer neither identity verification nor abandonment. |
 | File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers; on Linux `openat2`, `statx` and `RawDir` over `getdents64`); `libc` for native interfaces in the unsafe inventory above | minimal `unsafe`, none on Linux. `rustix::fs::Dir` is not used on Linux: it reports a `getdents64` `ENOENT` as the end of the directory (LINUX.0a L1) |
+| Important writes | [macOS Core Foundation](release-build.md#evidence) public C API | Direct access to the documented capacity estimate with no shell, Objective-C bridge crate or new Cargo dependency |
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
 | JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
@@ -1047,8 +1080,9 @@ configuration or runtime dependencies.
 * A file renamed during a scan can appear under both names (old name in one
   listing, new name in another); `logical`/`allocated` then count it twice,
   `unique_bytes` once (allocation identity).
-* `sweep disk` (`statfs` of volumes) still runs on the CLI thread; it reads no
-  directory and is not part of the scan lifecycle.
+* The basic `sweep disk` mount and `statfs` lookups still run on the CLI
+  thread outside the scan lifecycle. Only the optional estimate has
+  the [batch timeout](#volume-capacity).
 * `ScanResult::finish` is not interruptible (bounded CPU; see the lifecycle
   table).
 * Inode reuse during a scan (delete + create) can merge two files' identities

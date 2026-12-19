@@ -20,6 +20,7 @@ struct Env {
     vars: HashMap<String, String>,
     /// Configuration reader for target discovery (default: no files).
     read_file: Option<cli::ReadFile>,
+    important_capacity: Option<sweep::platform::ImportantCapacity>,
     cancel_after_scan: bool,
     out: String,
     err: String,
@@ -48,6 +49,7 @@ impl Env {
             fs: Arc::new(fs),
             vars: HashMap::new(),
             read_file: None,
+            important_capacity: None,
             cancel_after_scan: false,
             out: String::new(),
             err: String::new(),
@@ -77,6 +79,7 @@ impl Env {
                     total: 1000,
                     used: 400,
                     available: 600,
+                    important: None,
                     read_only: false,
                     local: true,
                 })
@@ -108,6 +111,7 @@ impl Env {
                 progress: self.cancel_after_scan,
                 cancel,
                 volume_of,
+                important_capacity: self.important_capacity.clone(),
                 volumes: &volumes,
                 interactive: false,
                 tui: sweep::tui::TuiSlot::new(),
@@ -933,7 +937,7 @@ fn disk_command() {
     let mut e = Env::new();
     assert_eq!(e.run(&["disk"]), 0);
     assert!(
-        e.out.contains("MOUNTED ON") && e.out.contains("Purgeable"),
+        e.out.contains("MOUNTED ON") && e.out.contains("purgeable") && e.out.contains("FREE NOW"),
         "{}",
         e.out
     );
@@ -943,6 +947,58 @@ fn disk_command() {
     assert_eq!(doc["volumes"].as_array().unwrap().len(), 1);
     assert_eq!(doc["volumes"][0]["used_percent"], 40);
     assert_eq!(e.run(&["disk", "/elsewhere"]), 1);
+}
+
+#[test]
+fn disk_estimates_only_add_information_to_text_once_per_mount() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (value, shown) in [
+        (None, false),
+        (Some(0), false),
+        (Some(599), false),
+        (Some(600), false),
+        (Some(1001), false),
+        (Some(850), true),
+    ] {
+        let mut e = Env::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        e.important_capacity = Some(Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            value
+        }));
+        assert_eq!(e.run(&["disk", "/home/u", "/home/u/proj"]), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(e.out.matches("600 B").count(), 1);
+        assert_eq!(
+            e.out.contains("Estimated for important writes 850 B"),
+            shown
+        );
+        assert_eq!(e.out.contains("Do not add the two"), shown);
+        assert_eq!(e.out.contains("Estimated"), shown);
+        assert!(e.out.contains("macOS") && e.out.contains("caches"));
+        assert_eq!(e.run(&["disk", "--json"]), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut baseline = Env::new();
+        assert_eq!(baseline.run(&["disk", "--json"]), 0);
+        assert_eq!(baseline.out, e.out);
+    }
+}
+
+#[test]
+fn disk_returns_the_basic_reading_while_the_estimate_is_blocked() {
+    let (release, gate) = crossbeam_channel::bounded::<()>(0);
+    let (send, entered) = crossbeam_channel::bounded(1);
+    let mut e = Env::new();
+    e.important_capacity = Some(Arc::new(move |_| {
+        send.send(()).unwrap();
+        let _ = gate.recv_timeout(Duration::from_secs(10));
+        Some(900)
+    }));
+    assert_eq!(e.run(&["disk"]), 0);
+    entered.try_recv().unwrap();
+    assert!(e.out.contains("600 B") && !e.out.contains("900 B"));
+    drop(release);
 }
 
 #[test]
