@@ -315,6 +315,56 @@ fn filesystem_boundary() {
     assert_eq!((s.files, s.skipped), (2, 0));
 }
 
+/// LINUX.1a: admission checked mounts for directories only, but a
+/// non-directory can be mounted too (a bind-mounted file, a mounted
+/// `/dev/null`). It is another filesystem's object: skipped like a mount
+/// point directory unless `--cross-devices`, never measured as local.
+#[test]
+fn mounted_non_directories_are_other_filesystems() {
+    let make = || {
+        let fs = MemFs::new();
+        fs.file("/r/f", 10, 4096);
+        // Same device as its parent (a bind mount within one filesystem)
+        // and another device (a mounted device node).
+        fs.mount_leaf("/r/same", 0, 100, 8192);
+        fs.mount_leaf("/r/sub/other", 7, 1000, 16384);
+        fs
+    };
+    let mut seen: Option<String> = None;
+    for workers in [1, 2, 8] {
+        let r = run(make(), &["/r"], workers);
+        for p in ["/r/same", "/r/sub/other"] {
+            let n = r.node(find(&r, p));
+            assert_eq!(n.state(), State::OtherFs, "{p}");
+            assert_eq!(n.kind(), Kind::File, "{p}");
+            assert!(n.mount_point(), "{p}");
+            assert!(n.is_fs_boundary(), "{p}");
+            assert_eq!(n.stats().allocated, 0, "{p} contributes no size");
+        }
+        let s = stats(&r, "/r");
+        assert_eq!((s.files, s.skipped), (1, 2));
+        assert_eq!((s.logical, s.allocated, s.unique), (10, 4096, 4096));
+        assert_eq!(r.node(find(&r, "/r")).fs_boundaries_below(), 2);
+        assert!(r.complete(), "a skipped boundary is policy, not a gap");
+        let d = dump(&r);
+        match &seen {
+            None => seen = Some(d),
+            Some(s) => assert_eq!(s, &d, "workers {workers}"),
+        }
+    }
+
+    let mut o = opts(&["/r"]);
+    o.cross_devices = true;
+    let r = run_with(&Engine::new(make(), 2), &o);
+    for p in ["/r/same", "/r/sub/other"] {
+        assert_eq!(r.node(find(&r, p)).state(), State::Scanned, "{p}");
+    }
+    let s = stats(&r, "/r");
+    assert_eq!((s.files, s.skipped), (3, 0));
+    assert_eq!(s.logical, 1110);
+    assert_eq!(s.allocated, 4096 + 8192 + 16384);
+}
+
 #[test]
 fn exclusions() {
     let fs = MemFs::new();
