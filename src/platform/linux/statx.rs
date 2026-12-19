@@ -5,8 +5,15 @@
 //! lacks a required field is reported as unexaminable, never completed with
 //! defaults:
 //!
-//! * every entry needs its type, mode, inode number and mount ID;
-//! * every non-directory also needs its size and allocated blocks.
+//! * every entry needs its type, mode, inode number, mount ID, size and
+//!   allocated blocks. Directories are no exception: an unreported
+//!   directory size is not a size of 0, and the entry becomes `unreadable`
+//!   (the totals around it are lower bounds).
+//!
+//! The link count is descriptive, as on Darwin (architecture.md, *Bulk
+//! attribute contract*): without `STATX_NLINK` it is stored as 0, which
+//! means "not reported". Reports omit counts of 0 and 1 alike, and sharing
+//! figures come from allocation identity, never from the link count.
 //!
 //! Birth time is optional. Without it the entry keeps the weak-identity
 //! sentinel 0 (the change time is never substituted), and the JSON report
@@ -32,14 +39,13 @@ pub(crate) const REQUEST: StatxFlags = StatxFlags::TYPE
     .union(StatxFlags::BTIME)
     .union(StatxFlags::MNT_ID);
 
-/// Required of every entry.
+/// Required of every entry, directories included.
 pub(crate) const REQUIRED: StatxFlags = StatxFlags::TYPE
     .union(StatxFlags::MODE)
     .union(StatxFlags::INO)
-    .union(StatxFlags::MNT_ID);
-
-/// Additionally required of every non-directory.
-pub(crate) const REQUIRED_SIZES: StatxFlags = StatxFlags::SIZE.union(StatxFlags::BLOCKS);
+    .union(StatxFlags::MNT_ID)
+    .union(StatxFlags::SIZE)
+    .union(StatxFlags::BLOCKS);
 
 /// A `statx` timestamp.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -147,21 +153,10 @@ pub(crate) fn meta_of(r: &Record) -> Result<(Meta, u64), FsError> {
         return Err(incomplete());
     }
     let kind = kind_of(r.mode);
-    if kind != Kind::Dir && !has.contains(REQUIRED_SIZES) {
-        return Err(incomplete());
-    }
-    let size = if has.contains(StatxFlags::SIZE) {
-        r.size
-    } else {
-        0
-    };
-    let allocated = if has.contains(StatxFlags::BLOCKS) {
-        r.blocks
-            .checked_mul(512)
-            .ok_or(FsError::os(SysOp::Lstat, libc::EOVERFLOW))?
-    } else {
-        0
-    };
+    let allocated = r
+        .blocks
+        .checked_mul(512)
+        .ok_or(FsError::os(SysOp::Lstat, libc::EOVERFLOW))?;
     let time = |bit: StatxFlags, t: Time| if has.contains(bit) { ns(t) } else { 0 };
     let meta = Meta {
         kind,
@@ -173,7 +168,7 @@ pub(crate) fn meta_of(r: &Record) -> Result<(Meta, u64), FsError> {
         } else {
             0
         },
-        size,
+        size: r.size,
         allocated,
         mtime: time(StatxFlags::MTIME, r.mtime),
         atime: time(StatxFlags::ATIME, r.atime),
@@ -274,6 +269,8 @@ pub(crate) mod tests {
                 StatxFlags::MODE,
                 StatxFlags::INO,
                 StatxFlags::MNT_ID,
+                StatxFlags::SIZE,
+                StatxFlags::BLOCKS,
             ] {
                 let e = meta_of(&without(record(kind, 1), bit)).unwrap_err();
                 assert_eq!(
@@ -282,26 +279,13 @@ pub(crate) mod tests {
                 );
                 assert_eq!(e.message(), "lstat: operation not supported");
             }
-            for bit in [StatxFlags::SIZE, StatxFlags::BLOCKS] {
-                let r = meta_of(&without(record(kind, 1), bit));
-                if kind == Kind::Dir {
-                    let (m, _) = r.unwrap();
-                    assert_eq!(
-                        m.size + m.allocated,
-                        if bit == StatxFlags::SIZE { 4096 } else { 10 },
-                        "an unreported directory size counts as 0"
-                    );
-                } else {
-                    assert_eq!(r.unwrap_err().errno, libc::ENOTSUP, "{kind:?} {bit:?}");
-                }
-            }
         }
     }
 
     #[test]
     fn optional_fields_outside_the_mask_are_not_observations() {
         let mut r = record(Kind::File, 1);
-        r.mask = (REQUIRED | REQUIRED_SIZES).bits();
+        r.mask = REQUIRED.bits();
         let (m, _) = meta_of(&r).unwrap();
         assert_eq!(
             (m.nlink, m.mtime, m.atime, m.ctime, m.btime),

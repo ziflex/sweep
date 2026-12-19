@@ -434,7 +434,7 @@ the kernel marks as returned are used:
 
 | Figure | Source | When the kernel does not return it |
 |---|---|---|
-| Logical | `stx_size` | required for non-directories; a directory counts 0 |
+| Logical | `stx_size` | required for every kind, directories included: the entry is `unreadable` (`lstat`, `ENOTSUP`) and the totals around it are lower bounds |
 | Allocated | `stx_blocks × 512`, overflow-checked | as logical |
 | Identity | `stx_ino` and the full 64-bit device `makedev(stx_dev_major, stx_dev_minor)` | required: the entry is `unreadable` (`lstat`, `ENOTSUP`) without size |
 | Birth time | `stx_btime`, only with `STATX_BTIME` | the weak zero sentinel; `created_at` is omitted; the change time is never used |

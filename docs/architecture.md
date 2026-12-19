@@ -352,8 +352,8 @@ yet and still refuses every command (LINUX.1b wires `scan`).
   `EINTR` is retried a bounded number of times.
 * **Examination.** One `statx(dirfd, name, AT_SYMLINK_NOFOLLOW |
   AT_NO_AUTOMOUNT)` per entry, relative to the verified descriptor. Required
-  fields are type, mode, inode and mount ID, plus size and blocks for
-  non-directories; an entry missing one is `unreadable` (`lstat`, `ENOTSUP`)
+  fields are type, mode, inode, mount ID, size and blocks, for directories
+  too (an unreported directory size is not 0); an entry missing one is `unreadable` (`lstat`, `ENOTSUP`)
   without identity or size (rule 12). Allocation is `stx_blocks × 512`,
   checked. Birth time comes only from `STATX_BTIME`, otherwise it is the weak
   zero sentinel; the change time is never substituted. A failed examination
