@@ -3,9 +3,9 @@
 //! test reads the developer's data: outside the fixtures only the metadata
 //! of `/`, `/proc`, `/proc/self` and `/dev/null` is examined. The ignored
 //! `mounts_*` tests use privileged fixtures that
-//! `scripts/linux_mounts.sh` prepares beforehand (`SWEEP_LINUX_MOUNTS`); the
-//! ignored automount test needs an untriggered automount point
-//! (`SWEEP_LINUX_AUTOMOUNT`, see its documentation).
+//! `scripts/linux_mounts.sh` prepares beforehand (`SWEEP_LINUX_MOUNTS`),
+//! including an untriggered systemd automount when systemd is running; the
+//! automount test compares `/proc/self/mountinfo` before and after.
 #![cfg(target_os = "linux")]
 // Tests must create fixtures; the read-only guard applies to library code.
 #![allow(clippy::disallowed_methods)]
@@ -974,37 +974,39 @@ fn mounts_cross_devices_measures_mounted_entries() {
 
 // ------------------------------------------------------------- automounts
 
-/// Mount points as `/proc/self/mountinfo` lists them (mount point field).
-fn mount_points() -> BTreeSet<Vec<u8>> {
+/// Every mount `/proc/self/mountinfo` lists, as (mount ID, mount point):
+/// a filesystem mounted over an autofs point has the same mount point but
+/// a new ID.
+fn mounts_now() -> BTreeSet<(Vec<u8>, Vec<u8>)> {
     fs::read("/proc/self/mountinfo")
         .unwrap()
         .split(|&b| b == b'\n')
-        .filter_map(|line| line.split(|&b| b == b' ').nth(4).map(<[u8]>::to_vec))
+        .filter_map(|line| {
+            let f: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
+            Some((f.first()?.to_vec(), f.get(4)?.to_vec()))
+        })
         .collect()
 }
 
 /// An untriggered automount point is never mounted by a scan: not as a
 /// boundary, not with `--cross-devices`, not as a requested root.
-///
-/// Needs `SWEEP_LINUX_AUTOMOUNT=DIR`, where DIR is an automount point that
-/// is not mounted, for example (as root, on a host running systemd):
-///
-/// ```sh
-/// truncate -s 16M /var/tmp/am.img && mkfs.ext4 -q /var/tmp/am.img
-/// mkdir -p /var/tmp/am/point
-/// systemd-mount --automount=yes --timeout-idle-sec=1h /var/tmp/am.img /var/tmp/am/point
-/// SWEEP_LINUX_AUTOMOUNT=/var/tmp/am/point cargo test --locked --test linux -- --ignored automount
-/// systemd-mount --umount /var/tmp/am/point
-/// ```
+/// `DIR/auto/point` is the systemd automount of `scripts/linux_mounts.sh`;
+/// without systemd the fixture does not exist and the case is skipped
+/// (which fails the CI step, where systemd runs).
 #[test]
-#[ignore = "needs an untriggered automount point (SWEEP_LINUX_AUTOMOUNT)"]
+#[ignore = "needs privileged mount fixtures (scripts/linux_mounts.sh)"]
 fn automount_points_are_never_triggered() {
-    let Some(point) = std::env::var_os("SWEEP_LINUX_AUTOMOUNT").map(PathBuf::from) else {
-        eprintln!("skipping: SWEEP_LINUX_AUTOMOUNT is not set");
+    let Some(m) = mounts() else { return };
+    let point = m.join("auto/point");
+    let p = linux();
+    // Not `Path::exists`: std's `statx` omits AT_NO_AUTOMOUNT and would
+    // mount the point itself.
+    if p.lstat(&point).is_err() {
+        eprintln!("skipping: no automount fixture (needs systemd when the fixtures are prepared)");
         return;
-    };
+    }
     let parent = point.parent().unwrap().to_path_buf();
-    let before = mount_points();
+    let before = mounts_now();
 
     let r = scan(&[&parent], 2);
     let n = r.node(find(&r, &point));
@@ -1026,11 +1028,10 @@ fn automount_points_are_never_triggered() {
     assert_eq!(n.state(), State::Unreadable);
     assert_eq!(n.issues()[0].class(), ErrClass::AutomountNotTriggered);
 
-    let p = linux();
     let e = p
         .open_dir(&point, p.lstat(&point).unwrap().id())
         .unwrap_err();
     assert_eq!(e, FsError::automount_not_triggered());
 
-    assert_eq!(mount_points(), before, "a scan mounted a filesystem");
+    assert_eq!(mounts_now(), before, "a scan mounted a filesystem");
 }

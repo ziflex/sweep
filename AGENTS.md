@@ -241,8 +241,9 @@ The toolchain is pinned in `rust-toolchain.toml`.
   creates its own fixtures (the only exceptions are the `#[ignore]` qualification
   tests that read system directories). `tests/linux.rs` likewise; it reads only
   the metadata of `/`, `/proc`, `/proc/self` and `/dev/null`, lists its own
-  `/proc/self/fd`, and its ignored mount suite uses only the fixtures of
-  `scripts/linux_mounts.sh`. GNU `du` is used by the qualification script
+  `/proc/self/fd` and `/proc/self/mountinfo`, and its ignored mount suite
+  uses only the fixtures of `scripts/linux_mounts.sh` (including its systemd
+  automount, which no test may trigger). GNU `du` is used by the qualification script
   only, never by a test.
 * Concurrency tests use gates/barriers in `MemFs`, not sleeps.
 * Explorer behaviour is tested without a terminal through `tui::Harness`
