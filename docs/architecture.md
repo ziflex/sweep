@@ -32,11 +32,12 @@ src/execute/                private scan-bound manual requests, serial execution
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
 src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader, termination signals
+src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; not dispatched yet
 src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
 ```
 
-Dependency direction: `cli → report → storage ← scanner → platform ← darwin`,
+Dependency direction: `cli → report → storage ← scanner → platform ← darwin/linux`,
 `cli → tui → report/storage/scanner/targets/classify`; `classify → storage/targets`
 (registered locations only: `targets` types, never the filesystem); `policy → classify/storage`
 (never the reverse: `classify` does not import `policy`); `cli/report → plan →
@@ -49,6 +50,7 @@ through `tui::Harness` on ratatui's `TestBackend`).
 |---|---|---|
 | `platform` | Define how the scanner reads a filesystem: `resolve_root`, `lstat`, `open_dir(path, expected identity)` → `DirReader::read_batch` | contain OS code; expose any mutating operation |
 | `platform::darwin` | Implement the provider and native observers with read-only system calls | expose removal through a provider or observer |
+| `platform::linux` | Implement the provider with read-only system calls after a mandatory capability probe | contain `unsafe`; fall back to weaker link or mount checks; expose any mutating operation |
 | `execute` and `platform::darwin::removal` | Consume an authorized manual request and apply verified serial steps | infer authority, accept a public grant, follow links, modify permissions or delegate |
 | `scanner` | Build the tree concurrently under fixed bounds; honour cancellation | decide what is "junk"; print anything |
 | `storage` | Hold the tree, aggregate it, answer queries; resolve a path to an entry (`storage::locate`, the only path-to-node contract) | touch the filesystem |
@@ -323,6 +325,43 @@ this guarantee. See [execution](execution.md).
   `DIR_MNTSTATUS_MNTPOINT`. (Without this, scanning `/System/Volumes` walks
   the entire data volume and reaches the `auto_home` automount — found during
   qualification.)
+
+### Identity-verified reads (`platform::linux`)
+
+LINUX.1a, from the findings of the [Linux study](research/linux/README.md).
+The provider exists and is tested natively; the Linux binary does not use it
+yet and still refuses every command (LINUX.1b wires `scan`).
+
+* **Mandatory capabilities.** `Linux::new` probes `openat2` with
+  `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID` (Linux 5.8). A missing
+  or refused call (`ENOSYS`, a seccomp `EPERM`, a mask without the mount ID)
+  fails construction with an error naming the call and the requirement. There
+  is no fallback: a final-component check misses ancestor links (L2).
+* `openat2(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, RESOLVE_NO_SYMLINKS)`
+  rejects a link in *any* component (`ELOOP`, and `ENOTDIR` for a replaced
+  directory → class `changed`). `RESOLVE_NO_XDEV` is never used: an explicit
+  root may lie across a mount (L3). `fstat` on the descriptor must return the
+  recorded `(dev, ino)`; device numbers from `fstat` and `statx` share one
+  64-bit encoding (`makedev`).
+* **Listing (L1).** One `getdents64` per refill into a 32 KiB buffer that is
+  drained completely before the next call; names wait in an owned queue across
+  `read_batch` calls, so no batch limit discards records. End of directory is
+  only a zero-length `getdents64`. Any error, including `ENOENT` for a
+  directory removed after open (which `rustix::fs::Dir` would report as the
+  end), keeps the entries already listed and makes the directory `unreadable`.
+  `EINTR` is retried a bounded number of times.
+* **Examination.** One `statx(dirfd, name, AT_SYMLINK_NOFOLLOW |
+  AT_NO_AUTOMOUNT)` per entry, relative to the verified descriptor. Required
+  fields are type, mode, inode and mount ID, plus size and blocks for
+  non-directories; an entry missing one is `unreadable` (`lstat`, `ENOTSUP`)
+  without identity or size (rule 12). Allocation is `stx_blocks × 512`,
+  checked. Birth time comes only from `STATX_BTIME`, otherwise it is the weak
+  zero sentinel; the change time is never substituted. A failed examination
+  keeps only the `d_type` kind.
+* **Mount boundaries.** A child whose mount ID differs from the open
+  directory's is a mount point, *whatever its kind*: bind mounts keep the
+  device number, and a file can be mounted over a name. The device comparison
+  of the scanner still applies.
 
 ### Metadata backends
 
@@ -820,7 +859,7 @@ pointer nodes):
 | `unreadable` | open/list/stat failed — size **unknown, not zero** | **yes** |
 | `not_scanned` | not reached before cancellation | **yes** |
 | `excluded` | matched `--exclude` | no (policy) |
-| `other_filesystem` | boundary not entered | no (policy) |
+| `other_filesystem` | boundary not entered (a mounted directory, or a mounted non-directory the provider flags) | no (policy) |
 | `already_visited` | a directory identity seen before (rename, alias) | no (policy) |
 
 Policy-skipped nodes keep their metadata for display but contribute **no
@@ -840,8 +879,9 @@ filesystem-boundary counts). Details and limitations:
 
 ### Filesystem boundaries
 
-An entry is a *filesystem boundary* (`Node::is_fs_boundary`) when it is a
-directory the kernel reported as a mount point, an entry whose device
+An entry is a *filesystem boundary* (`Node::is_fs_boundary`) when the
+provider reported it as a mount point (Darwin flags directories only; Linux
+flags any kind by mount ID), an entry whose device
 differs from its parent's (both examined; an entry without metadata has no
 device to compare), or an `other_filesystem` placeholder. Either signal
 suffices: the device id alone misses a mount of the same device (a bind or
@@ -858,6 +898,13 @@ attachment: the cleanup policy counts one when the nested root is a mount
 point, is on another device than its anchor, or is attached `Below`,
 unless the representation already stands for the boundary.
 
+Without `--cross-devices`, a mounted **non-directory** (a bind-mounted file,
+a device node mounted over a name) is an `other_filesystem` placeholder like a
+mounted directory: it contributes no bytes, counts in `skipped` and leaves the
+scan complete. With it, the entry is examined and counted. Only a provider
+that flags non-directories triggers this rule, so Darwin results do not
+change (`mounted_non_directories_are_other_filesystems`).
+
 ## Partial scans and errors
 
 Failures never abort a scan. Each is an `Issue` on the node (`op`, class,
@@ -872,14 +919,21 @@ report (and on stderr for JSON); 130 for interruption.
 
 ## Platform boundaries
 
-macOS code is confined to `platform::darwin` and `platform::localtime`.
-Everything else is portable and tested on Linux in CI against `MemFs`, which
-injects permission errors, vanishing entries, partial listings, extra
-devices, directory aliases, case-insensitive and normalisation-insensitive
-lookup, runtime renames and symlink swaps, and **gates** that block a reader
-inside `open_dir` until the test releases it (deterministic race tests
-without sleeps). On other operating systems the binary prints that only macOS
-is supported.
+macOS code is confined to `platform::darwin` and `platform::localtime`, Linux
+code to `platform::linux`. Everything else is portable and tested on Linux in
+CI against `MemFs`, which injects permission errors, vanishing entries,
+partial listings, extra devices, directory aliases, case-insensitive and
+normalisation-insensitive lookup, runtime renames and symlink swaps, and
+**gates** that block a reader inside `open_dir` until the test releases it
+(deterministic race tests without sleeps).
+
+The Linux provider is qualified natively by `tests/linux.rs` on `tempfile`
+fixtures and, in CI, by an ignored mount suite whose fixtures
+`scripts/linux_mounts.sh` prepares as root (an ext4 loop image with a tmpfs
+and directory and file bind mounts); the suite itself runs unprivileged. No
+command dispatches to it yet: on Linux and other operating systems the binary
+prints that only macOS is supported (LINUX.1b and 1c add `scan PATH…` and
+`explore PATH…`).
 
 ### `unsafe` inventory
 
@@ -902,14 +956,18 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
+The Linux provider has none either: `#![forbid(unsafe_code)]`, and every
+call it makes is a safe `rustix` wrapper (`tests/readonly.rs` checks both).
 
 ### Interpreter qualification
 
 [Portable qualification](miri.md) checks the exact Linux library inventory
 against both Miri discovery and the passing ordinary Linux suite. Miri
 exercises portable representation, ownership, synchronization and
-state transitions, including the parser's borrowed buffer boundary.
-Darwin calls still require native fixtures and the macOS sanitizer gate.
+state transitions, including the parser's borrowed buffer boundary and the
+Linux reader's name queue and statx record contract (on a synthetic source).
+Darwin calls still require native fixtures and the macOS sanitizer gate;
+Linux calls require `tests/linux.rs`.
 Selection belongs to verification tooling and introduces no product
 configuration or runtime dependencies.
 
@@ -918,7 +976,7 @@ configuration or runtime dependencies.
 | Need | Choice | Why / alternatives |
 |---|---|---|
 | Concurrency | std threads + `crossbeam-channel` (`select!` over results, cancel, ticker) | Blocking syscalls are the workload; an async runtime (Tokio) adds nothing and cannot interrupt them either. `rayon` cannot abandon blocked tasks; `walkdir`/`jwalk` offer neither identity verification nor abandonment. |
-| File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers); `libc` for native interfaces in the unsafe inventory above | minimal `unsafe` |
+| File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers; on Linux `openat2`, `statx` and `RawDir` over `getdents64`); `libc` for native interfaces in the unsafe inventory above | minimal `unsafe`, none on Linux. `rustix::fs::Dir` is not used on Linux: it reports a `getdents64` `ENOENT` as the end of the directory (LINUX.0a L1) |
 | Important writes | [macOS Core Foundation](release-build.md#evidence) public C API | Direct access to the documented capacity estimate with no shell, Objective-C bridge crate or new Cargo dependency |
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
@@ -1040,6 +1098,27 @@ configuration or runtime dependencies.
 * Filesystem boundaries are as complete as the metadata: with the `fstatat`
   backend a volume mounted after the provider was created *and* sharing its
   parent's device id carries no mount flag and is not a boundary.
+
+**Linux provider (LINUX.1a; not yet dispatched).**
+
+* Directories are opened by absolute path: beyond 4095 bytes `openat2` fails
+  with `ENAMETOOLONG` and the directory is `unreadable`
+  (`paths_near_the_limit_and_beyond`).
+* Names are compared byte for byte. Case-folded ext4 or tmpfs directories
+  are not qualified: a requested root's final component is taken as given.
+* Without `STATX_BTIME` (procfs, some network and older filesystems) birth
+  time is the weak zero sentinel: allocation identity can merge a reused
+  inode, `created_at` is omitted and explorer marks are dropped on rescan.
+* A btrfs subvolume reports its own device number, so the scanner's device
+  comparison is expected to make it an `other_filesystem` boundary unless
+  `--cross-devices` is given; reflinked extents and compressed allocation are
+  invisible, as clones are on APFS. Neither btrfs nor OverlayFS is qualified
+  (an OverlayFS entry may report a lower layer's device).
+* `open_dir` verifies `(dev, ino)` only: a same-object remount between
+  discovery and reopening is not detected, and concurrent mount changes are
+  not isolated.
+* A filesystem that omits a required `statx` field makes those entries
+  `unreadable` with `ENOTSUP`; nothing is defaulted.
 
 ### Interactive review ownership and work (Task 6)
 

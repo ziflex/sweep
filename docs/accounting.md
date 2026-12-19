@@ -425,12 +425,47 @@ A blocked system call may continue while the scanner finalizes its partial
 result. See [cancellation](architecture.md#cancellation-contract) and
 [command-specific output](json-output.md#exit-codes).
 
+## Linux provider (LINUX.1a)
+
+The Linux provider is qualified but not yet reachable from the `sweep`
+binary. Every entry is examined with one `statx(AT_SYMLINK_NOFOLLOW |
+AT_NO_AUTOMOUNT)` relative to its verified parent descriptor, and only fields
+the kernel marks as returned are used:
+
+| Figure | Source | When the kernel does not return it |
+|---|---|---|
+| Logical | `stx_size` | required for non-directories; a directory counts 0 |
+| Allocated | `stx_blocks × 512`, overflow-checked | as logical |
+| Identity | `stx_ino` and the full 64-bit device `makedev(stx_dev_major, stx_dev_minor)` | required: the entry is `unreadable` (`lstat`, `ENOTSUP`) without size |
+| Birth time | `stx_btime`, only with `STATX_BTIME` | the weak zero sentinel; `created_at` is omitted; the change time is never used |
+| Mount | `stx_mnt_id`, compared with the open directory's | required |
+
+* **Agreement on ext4.** On the [qualification fixtures](research/linux/ext4.md)
+  `unique_bytes` equals `du -s -B1`, `allocated_bytes` equals
+  `du -s -B1 --count-links`, and `logical_bytes` and every entry count
+  equal an independent `lstat` walk. GNU coreutils 9.4 `du --apparent-size`
+  omits directory lengths; the difference is exactly their sum. The LINUX.0a
+  [B5 experiment](research/linux/README.md#accounting-evidence) found the
+  same on OverlayFS and tmpfs.
+* **Birth times.** ext4 and tmpfs report them; procfs does not. Without one,
+  allocation identity is `(dev, ino, 0)`: an inode freed and reused during a
+  scan can merge two files, as with the epoch sentinel on Darwin.
+* **Shared and compressed extents.** `statx` reports neither reflinks (btrfs,
+  XFS, `cp --reflink`) nor compression: like APFS clones, shared extents
+  **overcount physical usage**. Neither filesystem is qualified.
+* **Mounted entries.** A bind mount keeps the device number, so mounts are
+  recognized by mount ID. Without `--cross-devices`, a mounted directory *or
+  non-directory* (a bind-mounted file) is `other_filesystem`: it contributes
+  no bytes and counts in `skipped`. With it, the mounted entry is measured,
+  so a file bind-mounted inside the scanned tree counts once per name in
+  `allocated_bytes` and once in `unique_bytes`.
+
 ## Long paths
 
 Directories are opened by absolute path, so a directory whose path exceeds
-`PATH_MAX` (1024 bytes on macOS) cannot be opened (`ENAMETOOLONG`). It is
-reported `unreadable` with class `error` — the totals become lower bounds,
-nothing is silently skipped.
+`PATH_MAX` (1024 bytes on macOS; 4095 bytes on Linux, where `openat2` is
+used) cannot be opened (`ENAMETOOLONG`). It is reported `unreadable` with
+class `error` — the totals become lower bounds, nothing is silently skipped.
 
 Interactive cleanup review uses these exact planner estimates. The selected-unit
 summary includes filtered-out units. It clears an obsolete aggregate as soon as

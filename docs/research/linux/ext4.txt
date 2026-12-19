@@ -1,0 +1,163 @@
+# LINUX.1a provider qualification record
+
+## Host
+
+| Distribution | Ubuntu 24.04.5 LTS |
+| Kernel | 6.18.44-fc-v3140 (x86_64) |
+| glibc | glibc 2.39 |
+| Filesystem under test | ext4 |
+| Birth time on the filesystem under test | reported |
+| Birth time on /dev/shm | reported (tmpfs) |
+| Birth time on /proc | not reported |
+| CPUs | 4 |
+| User | unprivileged |
+| GNU du | du (GNU coreutils) 9.4 |
+
+## Accounting and determinism
+
+### objects
+
+| Figure | linux_scan | lstat walk | GNU du |
+|---|---:|---:|---:|
+| Logical | 17,965,357 | 17,965,357 | 17,862,957 (apparent, links counted) |
+| Per-path allocation | 1,224,704 | 1,224,704 | 1,224,704 (`--count-links`) |
+| Unique allocation | 1,208,320 | — | 1,208,320 |
+| Files / dirs / symlinks / others | 16 / 24 / 4 / 2 | 16 / 24 / 4 / 2 | |
+
+  [ok] objects: complete, no issues
+  [ok] objects: no warnings or errors
+  [ok] objects: logical equals the lstat walk
+  [ok] objects: per-path allocation equals lstat and du --count-links
+  [ok] objects: unique allocation equals lstat (dev, ino) and du
+  [ok] objects: entry counts equal the lstat walk
+  logical − du apparent = 102,400; directory lengths in the walk = 102,400
+  [ok] objects: du --apparent-size differs only by directory lengths
+  [ok] objects: identical normalized JSON at 1, 4 and 8 workers
+
+### tree
+
+| Figure | linux_scan | lstat walk | GNU du |
+|---|---:|---:|---:|
+| Logical | 154,327,329 | 154,327,329 | 936,225 (apparent, links counted) |
+| Per-path allocation | 920,346,624 | 920,346,624 | 920,346,624 (`--count-links`) |
+| Unique allocation | 920,346,624 | — | 920,346,624 |
+| Files / dirs / symlinks / others | 187,245 / 37,448 / 0 / 0 | 187,245 / 37,448 / 0 / 0 | |
+
+  [ok] tree: complete, no issues
+  [ok] tree: no warnings or errors
+  [ok] tree: logical equals the lstat walk
+  [ok] tree: per-path allocation equals lstat and du --count-links
+  [ok] tree: unique allocation equals lstat (dev, ino) and du
+  [ok] tree: entry counts equal the lstat walk
+  logical − du apparent = 153,391,104; directory lengths in the walk = 153,391,104
+  [ok] tree: du --apparent-size differs only by directory lengths
+  [ok] tree: identical normalized JSON at 1, 4 and 8 workers
+
+### wide
+
+| Figure | linux_scan | lstat walk | GNU du |
+|---|---:|---:|---:|
+| Logical | 4,619,584 | 4,619,584 | 200,000 (apparent, links counted) |
+| Per-path allocation | 823,619,584 | 823,619,584 | 823,619,584 (`--count-links`) |
+| Unique allocation | 823,619,584 | — | 823,619,584 |
+| Files / dirs / symlinks / others | 200,000 / 0 / 0 / 0 | 200,000 / 0 / 0 / 0 | |
+
+  [ok] wide: complete, no issues
+  [ok] wide: no warnings or errors
+  [ok] wide: logical equals the lstat walk
+  [ok] wide: per-path allocation equals lstat and du --count-links
+  [ok] wide: unique allocation equals lstat (dev, ino) and du
+  [ok] wide: entry counts equal the lstat walk
+  logical − du apparent = 4,419,584; directory lengths in the walk = 4,419,584
+  [ok] wide: du --apparent-size differs only by directory lengths
+  [ok] wide: identical normalized JSON at 1, 4 and 8 workers
+
+### deep
+
+| Figure | linux_scan | lstat walk | GNU du |
+|---|---:|---:|---:|
+| Logical | 1,642,896 | 1,642,896 | 400 (apparent, links counted) |
+| Per-path allocation | 3,280,896 | 3,280,896 | 3,280,896 (`--count-links`) |
+| Unique allocation | 3,280,896 | — | 3,280,896 |
+| Files / dirs / symlinks / others | 400 / 400 / 0 / 0 | 400 / 400 / 0 / 0 | |
+
+  [ok] deep: complete, no issues
+  [ok] deep: no warnings or errors
+  [ok] deep: logical equals the lstat walk
+  [ok] deep: per-path allocation equals lstat and du --count-links
+  [ok] deep: unique allocation equals lstat (dev, ino) and du
+  [ok] deep: entry counts equal the lstat walk
+  logical − du apparent = 1,642,496; directory lengths in the walk = 1,642,496
+  [ok] deep: du --apparent-size differs only by directory lengths
+  [ok] deep: identical normalized JSON at 1, 4 and 8 workers
+
+### hardlink
+
+| Figure | linux_scan | lstat walk | GNU du |
+|---|---:|---:|---:|
+| Logical | 80,151,552 | 80,151,552 | 80,000,000 (apparent, links counted) |
+| Per-path allocation | 98,471,936 | 98,471,936 | 98,471,936 (`--count-links`) |
+| Unique allocation | 24,743,936 | — | 24,743,936 |
+| Files / dirs / symlinks / others | 8,000 / 4 / 0 / 0 | 8,000 / 4 / 0 / 0 | |
+
+  [ok] hardlink: complete, no issues
+  [ok] hardlink: no warnings or errors
+  [ok] hardlink: logical equals the lstat walk
+  [ok] hardlink: per-path allocation equals lstat and du --count-links
+  [ok] hardlink: unique allocation equals lstat (dev, ino) and du
+  [ok] hardlink: entry counts equal the lstat walk
+  logical − du apparent = 151,552; directory lengths in the walk = 151,552
+  [ok] hardlink: du --apparent-size differs only by directory lengths
+  [ok] hardlink: identical normalized JSON at 1, 4 and 8 workers
+
+### sparse
+
+| Figure | linux_scan | lstat walk | GNU du |
+|---|---:|---:|---:|
+| Logical | 13,421,776,896 | 13,421,776,896 | 13,421,772,800 (apparent, links counted) |
+| Per-path allocation | 823,296 | 823,296 | 823,296 (`--count-links`) |
+| Unique allocation | 823,296 | — | 823,296 |
+| Files / dirs / symlinks / others | 200 / 0 / 0 / 0 | 200 / 0 / 0 / 0 | |
+
+  [ok] sparse: complete, no issues
+  [ok] sparse: no warnings or errors
+  [ok] sparse: logical equals the lstat walk
+  [ok] sparse: per-path allocation equals lstat and du --count-links
+  [ok] sparse: unique allocation equals lstat (dev, ino) and du
+  [ok] sparse: entry counts equal the lstat walk
+  logical − du apparent = 4,096; directory lengths in the walk = 4,096
+  [ok] sparse: du --apparent-size differs only by directory lengths
+  [ok] sparse: identical normalized JSON at 1, 4 and 8 workers
+
+## Timing (warm cache, one warm-up, median of 5)
+
+Peak RSS cannot be measured below the measuring process's own size: `true` reports 11.2 MB, so a value near it means at most that.
+
+| Case | Implementation | Wall (s) | min–max | CPU (s) | Peak RSS (MB) |
+|---|---|---:|---:|---:|---:|
+| tree (224,693) | du -s | 0.544 | 0.516–0.562 | 0.54 | 11.2 |
+| tree (224,693) | linux_scan, 1 worker | 1.342 | 1.186–1.414 | 1.52 | 28.1 |
+| tree (224,693) | linux_scan, 4 workers | 0.430 | 0.411–0.439 | 1.09 | 28.4 |
+| tree (224,693) | linux_scan, 8 workers | 0.345 | 0.318–0.404 | 1.05 | 28.7 |
+| wide (200,000) | du -s | 0.375 | 0.366–0.414 | 0.37 | 29.5 |
+| wide (200,000) | linux_scan, 1 worker | 0.351 | 0.331–0.377 | 0.35 | 45.0 |
+| wide (200,000) | linux_scan, 4 workers | 0.340 | 0.332–0.360 | 0.34 | 44.9 |
+| wide (200,000) | linux_scan, 8 workers | 0.354 | 0.349–0.357 | 0.35 | 45.1 |
+| deep (800) | du -s | 0.004 | 0.004–0.005 | 0.00 | 11.2 |
+| deep (800) | linux_scan, 1 worker | 0.026 | 0.024–0.027 | 0.02 | 11.2 |
+| deep (800) | linux_scan, 4 workers | 0.023 | 0.023–0.025 | 0.02 | 11.2 |
+| deep (800) | linux_scan, 8 workers | 0.025 | 0.025–0.028 | 0.02 | 11.2 |
+| hardlink (8,004) | du -s | 0.011 | 0.010–0.012 | 0.01 | 11.2 |
+| hardlink (8,004) | linux_scan, 1 worker | 0.012 | 0.011–0.012 | 0.01 | 11.2 |
+| hardlink (8,004) | linux_scan, 4 workers | 0.008 | 0.007–0.009 | 0.01 | 11.2 |
+| hardlink (8,004) | linux_scan, 8 workers | 0.008 | 0.007–0.009 | 0.01 | 11.2 |
+| sparse (200) | du -s | 0.002 | 0.002–0.002 | 0.00 | 11.2 |
+| sparse (200) | linux_scan, 1 worker | 0.002 | 0.002–0.003 | 0.00 | 11.2 |
+| sparse (200) | linux_scan, 4 workers | 0.003 | 0.003–0.003 | 0.00 | 11.2 |
+| sparse (200) | linux_scan, 8 workers | 0.003 | 0.003–0.004 | 0.00 | 11.2 |
+
+## Read-only
+
+  [ok] names, modes, inodes, sizes, mtime and ctime unchanged by every scan
+
+Result: PASS (0 failed checks)

@@ -630,6 +630,12 @@ impl<'a> Coordinator<'a> {
                 } else {
                     State::NotScanned // pending until its own listing is committed
                 }
+            } else if !cross && m.mount_point {
+                // A mounted non-directory (a bind-mounted file, a device
+                // node mounted over a name) belongs to another mount, like a
+                // mount-point directory. Only providers that can tell flag
+                // it (Linux mount IDs); Darwin flags directories only.
+                State::OtherFs
             } else {
                 State::Scanned
             };

@@ -208,6 +208,131 @@ fn directories_are_opened_read_only() {
     assert!(src.contains("DIRECTORY"));
 }
 
+/// Product code of the Linux provider (inline unit tests cut off).
+fn linux_sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src/platform/linux"), &mut files);
+    files.sort();
+    files
+        .iter()
+        .map(|f| {
+            let rel = f.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let code = code_only(&std::fs::read_to_string(f).unwrap());
+            let product = match code.find("#[cfg(test)]") {
+                Some(i) => code[..i].to_owned(),
+                None => code,
+            };
+            (rel, product)
+        })
+        .collect()
+}
+
+/// The argument lists of every call to `callee` in `code`.
+fn call_args<'a>(code: &'a str, callee: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for (start, _) in code.match_indices(callee) {
+        let args = &code[start + callee.len()..];
+        let mut depth = 1usize;
+        let end = args
+            .char_indices()
+            .find(|&(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            })
+            .map_or(args.len(), |(i, _)| i);
+        out.push(&args[..end]);
+    }
+    out
+}
+
+/// LINUX.0a L2: every directory the Linux provider opens is opened
+/// read-only with `openat2(RESOLVE_NO_SYMLINKS)` (no component of the path
+/// may be a symbolic link), never with `RESOLVE_NO_XDEV`, which would turn
+/// a mount on the path into an error instead of a measured boundary. Every
+/// examination refuses to follow the final link or trigger an automount.
+#[test]
+fn linux_directories_are_opened_read_only() {
+    let sources = linux_sources();
+    assert!(sources.len() >= 3, "Linux provider sources not found");
+    let mut opens = 0;
+    let mut examinations = 0;
+    for (rel, code) in &sources {
+        assert!(!code.contains("NO_XDEV"), "{rel} uses RESOLVE_NO_XDEV");
+        for open in [
+            "::openat(",
+            "::open(",
+            "OpenOptions",
+            "File::open",
+            "Dir::read_from",
+        ] {
+            assert!(!code.contains(open), "{rel} opens with {open}");
+        }
+        for args in call_args(code, "rustix::fs::openat2(") {
+            opens += 1;
+            for flag in [
+                "OFlags::RDONLY",
+                "OFlags::DIRECTORY",
+                "ResolveFlags::NO_SYMLINKS",
+            ] {
+                assert!(args.contains(flag), "{rel}: openat2 without {flag}: {args}");
+            }
+        }
+        for args in call_args(code, "rustix::fs::statx(") {
+            examinations += 1;
+            assert!(
+                args.contains("NO_AUTOMOUNT"),
+                "{rel}: statx may automount: {args}"
+            );
+            assert!(
+                args.contains("SYMLINK_NOFOLLOW") || args.contains("EMPTY_PATH"),
+                "{rel}: statx may follow a link: {args}"
+            );
+        }
+    }
+    // The capability probe and `open_dir`; the probe, `stat_path`, the
+    // opened directory's mount ID and the per-entry examination.
+    assert_eq!((opens, examinations), (2, 4));
+}
+
+/// Rule 7: only the Darwin provider and `localtime.rs` may contain `unsafe`.
+#[test]
+fn linux_provider_has_no_unsafe_code() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let module = std::fs::read_to_string(root.join("src/platform/linux/mod.rs")).unwrap();
+    assert!(module.contains("#![forbid(unsafe_code)]"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src/platform/linux"), &mut files);
+    for f in files {
+        let code = code_only(&std::fs::read_to_string(&f).unwrap());
+        let code = code.replace("forbid(unsafe_code)", "");
+        assert!(!code.contains("unsafe"), "{} contains unsafe", f.display());
+    }
+}
+
+/// The mutation scan covers the Linux provider (its product code, without
+/// any exemption), including the unit-test helpers that are not cut off.
+#[test]
+fn mutation_scan_covers_the_linux_provider() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let linux: Vec<String> = files
+        .iter()
+        .map(|f| f.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+        .filter(|rel| rel.starts_with("src/platform/linux/"))
+        .collect();
+    for name in ["mod.rs", "reader.rs", "statx.rs"] {
+        let rel = format!("src/platform/linux/{name}");
+        assert!(linux.contains(&rel), "{rel} is not scanned");
+        assert!(!EXEMPT.contains(&rel.as_str()), "{rel} is exempt");
+    }
+}
+
 /// The cleanup-policy layer is pure (docs/policy.md, *Layering*): no
 /// filesystem, process, thread, environment or global state, and no path
 /// to the scanner, the target registry or the platform layer.
@@ -242,6 +367,7 @@ fn assert_pure_layer(module: &str) {
         "crate::tui",
         "crate::cli",
         "platform::darwin",
+        "platform::linux",
         "Provider",
         "unsafe",
         // No execution surface (A18): sweep never delegates cleanup.

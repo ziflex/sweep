@@ -46,6 +46,9 @@ sessions require native execution. Isolated probes rejected `localtime_r`,
 the scanner fixture's realtime clock and opening the device used for a failed
 write. Miri does cover synthetic bulk records, including borrowed names and
 malformed offsets. It cannot qualify the Darwin system calls themselves.
+The Linux provider's listing buffer and statx record contract run under Miri
+through a synthetic directory source; its `openat2`, `statx` and `getdents64`
+calls are qualified natively by `tests/linux.rs` and the mount suite.
 The default scheduler exercises a subset of possible interleavings. Keep
 gated concurrency tests and native ASan coverage.
 

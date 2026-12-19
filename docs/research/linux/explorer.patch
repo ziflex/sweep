@@ -1,0 +1,43 @@
+diff --git a/src/tui/driver.rs b/src/tui/driver.rs
+index e15f932..7836122 100644
+--- a/src/tui/driver.rs
++++ b/src/tui/driver.rs
+@@ -272,11 +272,16 @@ fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start,
+     // locations instead of preventing it.
+-    let discovered = discover(engine, env, s);
+-    let (roots, labels, locations) = match (&s.request.scope, discovered) {
+-        (_, Err(ScanError::Interrupted)) => {
+-            return out.send(failed("interrupted during target discovery".into(), true));
+-        }
+-        (Scope::Paths(p), Ok((_, _, locs))) => (p.clone(), Vec::new(), locs),
+-        (Scope::Paths(p), Err(_)) => (p.clone(), Vec::new(), RegistryContext::default()),
+-        (Scope::Defaults, Ok((roots, labels, locs))) => (roots, labels, locs),
+-        (Scope::Defaults, Err(e)) => return out.send(failed(e.to_string(), false)),
++    // LINUX.0a only. Keep the original path as an instrumented control.
++    let direct =
++        matches!(s.request.scope, Scope::Paths(_)) && option_env!("SWEEP_STUDY_DIRECT").is_some();
++    let (roots, labels, locations) = match &s.request.scope {
++        Scope::Paths(p) if direct => (p.clone(), Vec::new(), RegistryContext::default()),
++        scope => match (scope, discover(engine, env, s)) {
++            (_, Err(ScanError::Interrupted)) => {
++                return out.send(failed("interrupted during target discovery".into(), true));
++            }
++            (Scope::Paths(p), Ok((_, _, locs))) => (p.clone(), Vec::new(), locs),
++            (Scope::Paths(p), Err(_)) => (p.clone(), Vec::new(), RegistryContext::default()),
++            (Scope::Defaults, Ok(resolved)) => resolved,
++            (Scope::Defaults, Err(e)) => return out.send(failed(e.to_string(), false)),
++        },
+     };
+@@ -332,2 +337,8 @@ fn generation<P: Provider>(engine: &Arc<Engine<P>>, env: &DriverEnv, s: &Start,
+     }
++    if direct {
++        return out.send(DriverEvent::Volumes {
++            generation: g,
++            volumes: Vec::new(),
++        });
++    }
+     let volume_of = env.volume_of.clone();
+@@ -366,2 +377,3 @@ fn discover<P: Provider>(
+ ) -> Result<Discovered, ScanError> {
++    eprintln!("discover {}", s.generation);
+     let home = env.home.clone();
