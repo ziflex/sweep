@@ -184,6 +184,65 @@ fn frames(t: &mut Harness, name: &str) -> [Buffer; 4] {
 }
 
 #[test]
+fn volume_capacity() {
+    use crate::platform::Volume;
+    use crate::tui::driver::DriverEvent;
+
+    let fs = Arc::new(MemFs::new());
+    let mut cfg = config();
+    let mut paths = Vec::new();
+    for (path, mb) in [
+        ("/Projects", 12_500),
+        ("/Builds", 8_000),
+        ("/Archives", 3_200),
+        ("/Packages", 1_100),
+        ("/Logs", 200),
+    ] {
+        fs.file(&format!("{path}/data"), mb * 1_000_000, mb * 1_000_000);
+        paths.push(path.into());
+    }
+    cfg.request.scope = Scope::Paths(paths);
+    let mut t = Harness::new(Engine::new(fs, 1), cfg, env(), 100, 16);
+    assert!(t.settle());
+    let mut data = Volume {
+        mount_point: "/System/Volumes/Data".into(),
+        fs_type: "apfs".into(),
+        local: true,
+        total: 994_662_584_320,
+        used: 735_806_894_080,
+        available: 258_855_690_240,
+        important: Some(332_514_689_342),
+        ..Volume::default()
+    };
+    let publish = |t: &mut Harness, volume| {
+        t.send(Msg::Driver(DriverEvent::Volumes {
+            generation: t.app().generation,
+            volumes: vec![volume],
+        }));
+    };
+    publish(&mut t, data.clone());
+    for (width, height, name) in [(100, 16, "capacity"), (40, 10, "capacity-narrow")] {
+        t.resize(width, height);
+        for b in frames(&mut t, name) {
+            assert!(label(&b, 4, "Free now").modifier.contains(Modifier::BOLD));
+            assert!(screen_text(&b).contains("Estimated for important writes 332.5 GB"));
+        }
+    }
+    data.available = 265_200_000_000;
+    data.used = 729_462_584_320;
+    data.important = None;
+    publish(&mut t, data);
+    for b in frames(&mut t, "capacity-fallback") {
+        assert!(screen_text(&b).contains("Free now 265.2 GB"));
+        assert!(!screen_text(&b).contains("important writes"));
+    }
+    t.chars("?");
+    for b in frames(&mut t, "capacity-help") {
+        assert!(screen_text(&b).contains("purgeable"));
+    }
+}
+
+#[test]
 fn explorer_and_confirmation() {
     let Case { mut t, calls, .. } = sample();
     let [terminal, mono, dark, light] = frames(&mut t, "explorer");

@@ -1009,6 +1009,7 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
         read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
         probe: Arc::new(|_, _, _| panic!("unexpected probe")),
         volume_of: Arc::new(crate::platform::darwin::volume_of),
+        important_capacity: None,
     };
     let mut t = Harness::new(Engine::new(Darwin::new(reader), 2), cfg, env, 120, 24);
     let account = home.to_owned();

@@ -580,6 +580,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
         probe: Arc::new(|_, _, _| None),
+        important_capacity: None,
         volume_of: Arc::new(|_: &Path| {
             Err(sweep::platform::FsError::os(
                 sweep::platform::SysOp::Lstat,

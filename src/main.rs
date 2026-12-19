@@ -68,6 +68,7 @@ fn run() -> i32 {
         progress,
         cancel,
         volume_of: Arc::new(darwin::volume_of),
+        important_capacity: Some(Arc::new(darwin::important_capacity)),
         volumes: &darwin::volumes,
         interactive,
         tui,

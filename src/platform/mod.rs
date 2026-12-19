@@ -453,7 +453,10 @@ pub trait DirReader: Send {
     fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError>;
 }
 
-/// Mounted filesystem, for `sweep disk`.
+/// Optional public macOS estimate for a volume, separate from its block counts.
+pub type ImportantCapacity = std::sync::Arc<dyn Fn(&Volume) -> Option<u64> + Send + Sync>;
+
+/// Mounted filesystem, for `sweep disk` and the explorer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Volume {
     pub mount_point: PathBuf,
@@ -462,6 +465,8 @@ pub struct Volume {
     pub total: u64,
     pub used: u64,
     pub available: u64,
+    /// Total capacity estimated for important writes, including current free space.
+    pub important: Option<u64>,
     pub read_only: bool,
     pub local: bool,
 }

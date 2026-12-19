@@ -28,6 +28,81 @@ only removes hard-link double counting inside the scanned roots. Clones,
 snapshots, compression and links from outside the scan (below) all make the
 bytes freed by a deletion differ from it.
 
+## Free now and macOS availability (Rust)
+
+**Free now** is the space the filesystem currently makes available to your
+account. macOS can show more *available* storage because it may count
+purgeable space, such as cached data it can clear automatically.
+[Disk Utility explains the distinction](https://support.apple.com/guide/disk-utility/get-detailed-information-about-a-disk-dskutl1005/mac).
+For example, Sweep showed **265.2 GB free now** on Data and macOS Storage
+showed **339.44 GB available** on Macintosh HD. Both capacities round to
+994.7 GB. The displays were rounded differently and read at different
+times. How much of the roughly 74.24 GB gap was purgeable is unknown.
+Sweep never estimates purgeable bytes by subtracting capacity readings.
+
+* Darwin reads `statfs` for the containing volume. Free now is
+  `f_bavail × f_bsize`, capacity is `f_blocks × f_bsize`, and used stays
+  `(f_blocks − f_bfree) × f_bsize` with saturating arithmetic. Reserved
+  blocks can make used plus Free now differ from capacity. The comparison
+  with `df` below covers its **Available** column only.
+* **Estimated for important writes** is Apple's estimate for user-requested
+  or essential data. It includes Free now and space macOS may make available
+  on demand. **Do not add the figures.** The estimate can change and does
+  not guarantee a write, reproduce Finder or Storage, or predict the effect
+  of a Sweep. [Apple distinguishes important and opportunistic writes](https://developer.apple.com/documentation/foundation/checking-volume-storage-capacity).
+* APFS volumes can draw on the same container. Read each mount separately,
+  never sum their capacities or free space. Scanned paths, hard links, file
+  rankings and unreadable directories affect the scan totals and their
+  **≥** markers independently of these volume readings.
+
+### Three read-only samples
+
+One Apple silicon Mac (Mac14,6, macOS 26.7.3 build 25G342, Darwin 25.6.0,
+arm64), 2026-12-19 UTC. The same non-root helper ran once inside the
+development sandbox and twice in ordinary user processes outside it.
+Each invocation had a six-second alarm and an eight-second outer timeout.
+For each mount it read `statfs` and queried a fresh directory `NSURL` for
+`volumeTotalCapacityKey`, `volumeAvailableCapacityKey`,
+`volumeAvailableCapacityForImportantUsageKey` and
+`volumeAvailableCapacityForOpportunisticUsageKey`. Then
+`df -kP / /System/Volumes/Data` ran once per round. No files were scanned,
+allocated to create pressure, purged or removed for this comparison.
+
+System was `/` (`/dev/disk3s1s1`, read-only) and Data was
+`/System/Volumes/Data` (`/dev/disk3s5`, writable). Both were local APFS.
+All three sources gave 994662584320 bytes total on each mount
+(242837545 filesystem blocks of 4096 bytes). Times mark the start of each
+mount read. The last five columns are bytes, including `df` counts × 1024.
+
+| Round | UTC | Mount | `f_bavail` = `f_bfree` (blocks) | Free now | `df` available | Ordinary | Important | Opportunistic |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1 sandbox | 00:36:25.075 | System | 63197468 | 258856828928 | 258856828928 | 258856828928 | 0 | 0 |
+| 1 sandbox | 00:36:25.101 | Data | 63197468 | 258856828928 | 258856828928 | 258856828928 | 0 | 0 |
+| 2 ordinary | 00:36:29.619 | System | 63197191 | 258855694336 | 258855690240 | 258855690240 | 332514689342 | 296942159842 |
+| 2 ordinary | 00:36:29.659 | Data | 63197190 | 258855690240 | 258855690240 | 258855690240 | 332514689342 | 296942159842 |
+| 3 ordinary | 00:36:41.219 | System | 63196925 | 258854604800 | 258854522880 | 258854604800 | 332513603902 | 296941062114 |
+| 3 ordinary | 00:36:41.247 | Data | 63196921 | 258854588416 | 258854522880 | 258854588416 | 332513521982 | 296940992482 |
+
+`df` finished by 00:36:25.118, 00:36:29.675 and 00:36:41.263. The reads
+were sequential. Ordinary availability, `df` and Free now agreed within
+20 filesystem blocks. The helper checked failure, missing value and numeric
+value separately. Every key returned a number. Both usage-specific zeros
+in the sandbox were genuine numeric responses despite 258.9 GB free.
+The context difference repeated across the two mounts. Its cause and the
+concurrent Storage panel value were unverified.
+
+**Decision.** In both ordinary runs important writes rounded to 332.5 GB
+and opportunistic writes to 296.9 GB. Only the former answers the question
+about writing essential data. Sweep queries its
+[public Core Foundation equivalent](https://developer.apple.com/documentation/corefoundation/kcfurlvolumeavailablecapacityforimportantusagekey)
+once per distinct writable local APFS mount in human reports. It must
+exceed Free now even at display precision and stay within capacity.
+Missing, invalid, failed, late or inconsistent readings leave the explanation
+and the original Free now value, including a genuine **0 B**. A failed
+filesystem lookup supplies no number. No source here directly measured
+purgeable bytes. Other machines, OS releases and filesystem types were
+outside this comparison.
+
 ## Hard links and file identity
 
 Every non-directory entry is attributed by identity **(Rust)**: after the scan,
@@ -312,11 +387,9 @@ Experiments run read-only against scratch files (`cp -c`, `ditto
   `~/Library/CloudStorage` / iCloud report a logical size with little or no
   allocation; they are not on disk. Listing such directories can trigger
   network enumeration and be slow.
-* **Snapshots and purgeable space.** Local APFS snapshots and purgeable caches
-  hold blocks that no file walk attributes to a path. Free space from `sweep
-  disk` is `statfs` available space for an unprivileged process; Finder may
-  report more because it adds purgeable space. A volume group shares its
-  container, so `df` of one volume is not "the sum of its files".
+* **Snapshots and purgeable space.** Snapshots can retain blocks after a path
+  disappears. A walk can find a cache file without knowing whether macOS
+  will clear it. See [Free now and macOS availability](#free-now-and-macos-availability-rust).
 * **Firmlinks / volume groups.** `/Users`, `/usr/local` and other paths are
   firmlinks into the Data volume; the firmlinked path and
   `/System/Volumes/Data/...` have the same `(dev, ino)` through `lstat`, which

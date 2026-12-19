@@ -22,6 +22,9 @@ use sweep::tui::{Config, DriverEnv, Harness, Msg, ScanRequest, Scope, View, loca
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[path = "support/capacity.rs"]
+mod capacity;
+
 fn request(roots: &[&str]) -> ScanRequest {
     ScanRequest {
         scope: Scope::Paths(roots.iter().map(PathBuf::from).collect()),
@@ -52,6 +55,7 @@ fn env() -> DriverEnv {
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
         probe: Arc::new(|_, _, _| -> Option<String> { panic!("probes must not run") }),
+        important_capacity: None,
         volume_of: Arc::new(|p: &Path| -> Result<Volume, FsError> {
             if p.starts_with("/r") || p.starts_with("/s") {
                 Ok(Volume {
@@ -61,6 +65,7 @@ fn env() -> DriverEnv {
                     total: 500_000_000_000,
                     used: 300_000_000_000,
                     available: 200_000_000_000,
+                    important: None,
                     read_only: false,
                     local: true,
                 })

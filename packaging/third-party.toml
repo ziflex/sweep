@@ -2,6 +2,8 @@
 # aarch64-apple-darwin `sweep` executable. See docs/release-build.md,
 # "Third-party notices". `python3 -B scripts/release_candidate.py
 # --check-notices` compares it with the locked dependency graph.
+# macOS supplies Core Foundation for the volume capacity estimate.
+# System libraries are reviewed in docs/release-build.md and never bundled.
 #
 # role "linked": compiled into the executable. role "build-time": runs only
 # while compiling (procedural macros, build-script dependencies and their
