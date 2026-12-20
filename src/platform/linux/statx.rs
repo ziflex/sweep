@@ -172,6 +172,7 @@ pub(crate) fn meta_of(r: &Record) -> Result<(Meta, u64), FsError> {
     let meta = Meta {
         kind,
         mode: r.mode & 0o7777,
+        mode_missing: false,
         dev: device(r.dev_major, r.dev_minor),
         ino: r.ino,
         nlink: if has.contains(StatxFlags::NLINK) {
@@ -244,6 +245,7 @@ pub(crate) mod tests {
             Meta {
                 kind: Kind::File,
                 mode: 0o644,
+                mode_missing: false,
                 dev: 0x801,
                 ino: 7,
                 nlink: 1,
@@ -257,6 +259,9 @@ pub(crate) mod tests {
                 mount_point: false,
             }
         );
+        let mut zero = record(Kind::File, 7);
+        zero.mode &= !0o7777;
+        assert_eq!(meta_of(&zero).unwrap().0, Meta { mode: 0, ..m });
         for (fmt, kind) in [
             (libc::S_IFDIR, Kind::Dir),
             (libc::S_IFLNK, Kind::Symlink),

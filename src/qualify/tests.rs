@@ -712,6 +712,73 @@ fn q7a_07_10_12_partial_listing_and_recheck_keep_contradictions() {
 }
 
 #[test]
+fn reported_zero_mode_is_a_value_in_both_observations() {
+    let observations = [(0, 0), (0o644, 0), (0, 0o644)].map(|(old, new)| {
+        let mut f = Fixture::new();
+        f.file().mode = old;
+        let plan = f.plan(&Locations::default());
+        f.file().mode = new;
+        let unit = run(&request(&plan), &f, &Inventory::default());
+        assert!(
+            !unit
+                .findings
+                .iter()
+                .any(|f| matches!(f.reason, Reason::MetadataUnavailable | Reason::WeakIdentity))
+        );
+        let complete = check(
+            &unit,
+            Requirement::Policy(Precondition::ObservationComplete),
+        );
+        (complete.state, complete.reason.clone(), unit.needs_new_plan)
+    });
+    assert_eq!(
+        observations,
+        [
+            (Q::Satisfied, Reason::Matched, false),
+            (Q::Unsatisfied, Reason::MetadataChanged, true),
+            (Q::Unsatisfied, Reason::MetadataChanged, true),
+        ]
+    );
+}
+
+#[test]
+fn missing_fields_remain_unknown_with_zero_mode() {
+    for missing_at_scan in [true, false] {
+        let mut f = Fixture::new();
+        f.file().mode = 0;
+        f.file().mode_missing = missing_at_scan;
+        let plan = f.plan(&Locations::default());
+        f.file().mode_missing = !missing_at_scan;
+        let unit = run(&request(&plan), &f, &Inventory::default());
+        let complete = check(
+            &unit,
+            Requirement::Policy(Precondition::ObservationComplete),
+        );
+        assert_eq!(complete.state, Q::Indeterminate);
+        assert_eq!(complete.reason, Reason::MetadataUnavailable);
+        assert!(!unit.needs_new_plan);
+    }
+
+    let mut f = Fixture::new();
+    f.file().mode = 0;
+    let plan = f.plan(&Locations::default());
+    f.file().ctime = 0;
+    let unit = run(&request(&plan), &f, &Inventory::default());
+    assert!(
+        unit.findings
+            .iter()
+            .any(|f| f.reason == Reason::MetadataUnavailable)
+    );
+    f.file().btime = 0;
+    let weak = run(&request(&plan), &f, &Inventory::default());
+    assert!(
+        weak.findings
+            .iter()
+            .any(|f| f.reason == Reason::WeakIdentity)
+    );
+}
+
+#[test]
 fn q7a_10_metadata_gap_and_changed_links_are_independent() {
     let mut f = Fixture::new();
     let p = f.plan(&Locations::default());

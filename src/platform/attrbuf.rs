@@ -80,7 +80,7 @@ pub(crate) const EPOCH_FILE: u32 = ATTR_FILE_DATALENGTH | ATTR_FILE_LINKCOUNT;
 /// | traversal | `NAME` (else the buffer is malformed), `OBJTYPE`; `DIR_MOUNTSTATUS` for directories (else the mount table decides) | all entries |
 /// | identity | `DEVID`, `FILEID` | non-directories |
 /// | accounting | `FILE_ALLOCSIZE` and `FILE_DATALENGTH` or `FILE_TOTALSIZE` | non-directories |
-/// | descriptive | times, `ACCESSMASK`, link count | optional for accounting, missing values stored as 0 |
+/// | descriptive | times, `ACCESSMASK`, link count | optional for accounting, missing values stored as 0 with a separate flag for absent permissions |
 ///
 /// Directories are always re-examined with `fstatat` (see `darwin::bulk`),
 /// so their identity and sizes are never taken from the bulk buffer.
@@ -279,6 +279,8 @@ fn parse_entry(entry: &[u8]) -> Result<BulkEntry<'_>, Malformed> {
     }
     if cmn & ATTR_CMN_ACCESSMASK != 0 {
         m.mode = (c.u32()? & 0o7777) as u16;
+    } else {
+        m.mode_missing = true;
     }
     if cmn & ATTR_CMN_FILEID != 0 {
         m.ino = c.u64()?;
@@ -616,6 +618,7 @@ mod tests {
         s.mode = 0;
         match verdict(&s) {
             Verdict::Complete(m) => {
+                assert_eq!((m.mode, m.mode_missing), (0, false));
                 assert_eq!(
                     (m.dev, m.ino, m.size, m.allocated, m.mtime),
                     (0, 0, 0, 0, 0)
@@ -775,6 +778,7 @@ mod tests {
         s.file &= !ATTR_FILE_LINKCOUNT;
         match verdict(&s) {
             Verdict::Complete(m) => {
+                assert_eq!((m.mode, m.mode_missing), (0, true));
                 assert_eq!(
                     (m.btime, m.mtime, m.ctime, m.atime, m.nlink),
                     (0, 0, 0, 0, 0)

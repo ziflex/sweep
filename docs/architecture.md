@@ -455,7 +455,7 @@ attributes it actually returned. `platform::attrbuf::check` enforces:
 | traversal | `DIR_MOUNTSTATUS` | directories | mount table decides |
 | identity | `DEVID`, `FILEID` | non-directories | re-examine with `fstatat` |
 | accounting | `FILE_ALLOCSIZE`, and `FILE_DATALENGTH` or `FILE_TOTALSIZE` | non-directories | re-examine with `fstatat` |
-| descriptive | times, `ACCESSMASK`, link count | optional for accounting | stored as 0 when missing |
+| descriptive | times, `ACCESSMASK`, link count | optional for accounting | stored as 0 when missing, with a separate flag for absent permissions |
 
 The parser validates the name before any re-examination, even when
 attributes are missing. The name must be nonempty, follow the fixed

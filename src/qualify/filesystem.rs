@@ -107,13 +107,11 @@ fn compare(n: Node<'_>, m: &Meta, path: &Path, observed: &mut Evidence) -> Resul
         }
     }
     // Access time can change due to this inspection itself.
-    let mut changed = n.logical() != m.size || n.allocated() != m.allocated;
-    let mut unavailable = false;
-    for (old, new) in [
-        (n.ctime_ns(), m.ctime),
-        (n.mtime_ns(), m.mtime),
-        (i64::from(n.mode()), i64::from(m.mode)),
-    ] {
+    let mode_known = n.has_mode() && !m.mode_missing;
+    let mut changed =
+        n.logical() != m.size || n.allocated() != m.allocated || (mode_known && n.mode() != m.mode);
+    let mut unavailable = !mode_known;
+    for (old, new) in [(n.ctime_ns(), m.ctime), (n.mtime_ns(), m.mtime)] {
         if old == 0 || new == 0 {
             unavailable = true;
         } else {
