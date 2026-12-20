@@ -532,9 +532,9 @@ impl Platform {
         matches!(self, Platform::Darwin | Platform::Linux)
     }
 
-    /// The explorer describes its manual Sweep (keys, help, Selection
-    /// header). Wording only: whether a session may dispatch one is decided
-    /// separately (`tui::sweep`), and on Linux nothing is ever deleted.
+    /// Controls manual Sweep hints and whether the explorer may start
+    /// preparation. Dispatch also requires a native session and executor.
+    /// Linux currently refuses the request before preparation.
     pub const fn manual_sweep(self) -> bool {
         matches!(self, Platform::Darwin)
     }

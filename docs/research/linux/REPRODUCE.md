@@ -1,6 +1,6 @@
 # Reproduce the Linux feasibility study
 
-[Decision and next implementation task](README.md) · [OverlayFS log](overlayfs.txt) · [tmpfs log](tmpfs.txt) · [Explorer comparison](#linux0a-explorer-comparison)
+[Historical scope assessment](README.md) · [OverlayFS log](overlayfs.txt) · [tmpfs log](tmpfs.txt) · [Explorer comparison](#linux0a-explorer-comparison)
 
 ## Original seven tests
 

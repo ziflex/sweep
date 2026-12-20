@@ -2,11 +2,11 @@
 
 The keyboard-driven explorer uses one immutable result to navigate, sort,
 filter, search, inspect and mark entries. Marking changes nothing on disk.
-Only [manual Sweep](#manual-sweep) can delete entries, after explicit
-confirmation. Rescans and live inspections make new observations.
-Cargo Review is separate and cannot delete anything. On Linux the explorer
-is read-only: it offers no Sweep, and live inspection reads metadata and
-`/proc` only ([Linux](#linux)).
+Only [manual Sweep](#manual-sweep) on Apple silicon with writable local
+APFS can delete entries, after explicit confirmation. Rescans and live
+inspections make new observations. Cargo Review cannot delete anything.
+The [Linux explorer](#linux) is currently read-only. Its live inspection
+reads metadata, the mount table and `/proc`.
 
 ```bash
 sweep                         # explore the default targets in Midnight
@@ -33,9 +33,9 @@ sweep: 'explore' needs an interactive terminal (stdin and stdout must be a TTY a
 and writes nothing to stdout. Progress requires a terminal on stderr with
 `TERM` other than `dumb`. Redirected streams receive no terminal controls.
 
-Options shared with `scan`: `--exclude`, `--cross-devices`, `--workers`,
-`--probe`; `--sort allocated|logical` sets the initial measure and
-`--min-size` the initial explorer filter.
+Both platforms share `--exclude`, `--workers` and `--probe` with `scan`.
+macOS also accepts `--cross-devices`. Use `--sort allocated|logical`
+to set the initial measure and `--min-size` to set the initial filter.
 
 ## Themes
 
@@ -401,6 +401,10 @@ entry and the return to the original listing. The scan stayed at generation
 scan has settled. The separate post-Sweep refresh runs its own scan.
 
 ## Keymap
+
+The manual Sweep, report replay and post-removal refresh controls below
+apply to the [native Apple silicon workflow](#manual-sweep). On [Linux](#linux),
+`W` explains that removal is unavailable and never starts preparation.
 
 | Key | Action |
 |---|---|
@@ -956,6 +960,26 @@ to find a listed file even when its size is unknown.
   names (NFC `é` and NFD `e◌́`) are distinct entries that look alike; the
   details panel shows their raw name bytes.
 
+## Testing the explorer
+
+Use `tui::Harness` with the real runtime, `Engine<MemFs>` and ratatui
+`TestBackend` for [in-process behavior](../tests/tui.rs). Never enable
+`Deps::interactive` there. It could put the developer's terminal in raw mode.
+Exercise shutdown with discovery, scans, follow-up work and queries blocked,
+stopped driver and query threads, and repeated runtimes. Keep pure Review
+cases in [Miri](miri.md) and runtime cases in the sanitizer gate.
+Regenerate screens deliberately with `UPDATE_GOLDEN=1 cargo test --locked --test tui`
+and review every changed frame.
+
+On macOS arm64 and Linux run `cargo test --locked --test tui_pty --test probe_pty`.
+Use a pseudoterminal and inject panics, writer failures and multiple sessions
+by re-executing the test binary with `SWEEP_PTY_CHILD`. Keep fault hooks
+out of the product. Verify restoration on exit, including during live
+inspection. Only run the ignored bare invocation on an isolated host
+(`cargo test --locked --test tui_pty -- --ignored`). It reads system default
+targets even with a synthetic home. For confirmed removal follow the
+[confined release procedure](execution.md#production-release-on-a-pseudoterminal).
+
 ## Performance
 
 Synthetic results built with `ScanBuilder` (`benches/tui.rs`), so the
@@ -1046,7 +1070,7 @@ Files (`3`), the artifacts view with Linux labels (`6`) and Cargo Review
 (`7`, `p`). The ecosystem filter cycles through the ecosystems that can
 occur on Linux. Terminal handling, signals and restoration are the same.
 
-The explorer is read-only on Linux:
+The current Linux explorer is read-only.
 
 * **No Sweep.** Marks build a selection for its figures only. The
   Selection header says nothing is deleted, the footer offers no `W`, and

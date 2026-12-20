@@ -1,10 +1,13 @@
 # Architecture
 
+macOS and Linux are equal product targets. Aim for equivalent workflows,
+using each system's APIs, filesystem evidence and terminology. Explain
+differences and their resolution in [project status](../README.md#status-and-contributing).
+
 Analysis, discovery, classification, reports, ordinary marking, planning
-and Cargo Review (including live inspection) are read-only. In the explorer a user
-can explicitly confirm
-permanent removal of a reviewed ordinary selection through the
-[private manual executor](execution.md) on Apple silicon with writable local APFS.
+and Cargo Review (including live inspection) are read-only. Only a confirmed
+ordinary selection can reach the [private manual executor](execution.md).
+Its current adapter requires Apple silicon and writable local APFS.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
 the Go prototype (ziflex/sweep#1, commit `2d31372`), whose design this document
@@ -45,16 +48,16 @@ Dependency direction: `cli → report → storage ← scanner → platform ← d
 (registered locations only: `targets` types, never the filesystem); `policy → classify/storage`
 (never the reverse: `classify` does not import `policy`); `cli/report → plan →
 policy/classify/storage`; `targets` stands alone.
-`storage`, `report`, `scanner`, `tui` and `platform/mod.rs` contain no
-operating-system calls and are tested against `testkit::MemFs` (the explorer
-through `tui::Harness` on ratatui's `TestBackend`).
+Test portable behavior against `testkit::MemFs` and drive the explorer
+through `tui::Harness` on ratatui's `TestBackend`. Keep native integration
+at the [platform boundaries](#platform-boundaries).
 
 | Component | Responsibility | Must not |
 |---|---|---|
-| `platform` | Define how the scanner reads a filesystem: `resolve_root`, `lstat`, `open_dir(path, expected identity)` → `DirReader::read_batch` | contain OS code; expose any mutating operation |
-| `platform::darwin` | Implement the provider and native observers with read-only system calls | expose removal through a provider or observer |
-| `platform::linux` | Implement the provider with read-only system calls after a mandatory capability probe | contain `unsafe`; fall back to weaker link or mount checks; expose any mutating operation |
-| `execute` and `platform::darwin::removal` | Consume an authorized manual request and apply verified serial steps | infer authority, accept a public grant, follow links, modify permissions or delegate |
+| `platform::Provider` and `DirReader` | Define read-only `resolve_root`, `lstat`, `open_dir(path, expected identity)` and `read_batch` | expose mutation or read regular file contents |
+| Darwin and Linux providers and observers | Use native read-only calls, verify capabilities and respect link, mount and automount boundaries | expose removal, invent missing evidence or fall back to weaker checks |
+| `qualify` | Collect interval-scoped evidence for selected plan handles | grant permission or transfer evidence to the executor |
+| `execute` and private native removal adapters | Consume a confirmed manual request and apply verified serial steps. Today only `platform::darwin::removal` implements this role. | infer authority, accept a public grant, follow links, modify permissions or delegate |
 | `scanner` | Build the tree concurrently under fixed bounds; honour cancellation | decide what is "junk"; print anything |
 | `storage` | Hold the tree, aggregate it, answer queries; resolve a path to an entry (`storage::locate`, the only path-to-node contract) | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
@@ -88,7 +91,7 @@ through `tui::Harness` on ratatui's `TestBackend`).
 * **Engine.** Owns a fixed pool of worker threads fed by a bounded channel.
   Created once per process (a TUI keeps one across scans). Threads blocked in
   the kernel on behalf of a cancelled scan stay in the pool, so threads and
-  descriptors are bounded by `workers` no matter how many scans are cancelled
+  open directories stay bounded by `workers` across repeated cancellations
   (`repeated_cancelled_scans_stay_bounded`).
 * **Workers** own only the job they execute: one open directory (an
   `OwnedFd`, closed on drop) and the `Listing` they build. On Linux, opening
@@ -98,8 +101,8 @@ through `tui::Harness` on ratatui's `TestBackend`).
   `workers` (`descriptors_bounded_by_workers`). They never see the
   tree. Before each job and between batches of 256 entries they check whether
   their scan is still live; a job from a finished scan is skipped.
-* **Coordinator.** The calling thread alone owns `ScanBuilder`. For each
-  listing it receives it, in one single-threaded step: sorts entries
+* **Coordinator.** The calling thread alone owns `ScanBuilder`. Keep locks
+  and interior mutability out of scan state. For each owned listing it sorts entries
   bytewise, applies exclusions, the filesystem boundary and directory-identity
   dedupe, appends the children contiguously, marks the directory `scanned`,
   and admits the child directories. It keeps at most two jobs per worker
@@ -189,13 +192,13 @@ A path names an *entry*; an entry refers to an *object*; an object owns an
 
 Consequences: two hard links `a.txt` and `b.txt` requested as roots are two
 entries (both `scanned`, two trees, logical and allocated bytes counted for
-each) sharing one allocation (`unique_bytes` once). `f`, `./f`, a case variant
-or an NFD spelling of `f` name the same entry (`duplicate`). The *stored* name
-comes from `realpath`, which on APFS returns the directory entry's own name
+each) sharing one allocation (`unique_bytes` once). `f` and `./f` name the same
+entry (`duplicate`). Linux compares final names byte for byte. On APFS,
+`realpath` returns the directory entry's own stored name
 for the link that was looked up — including case and normalisation aliases of
-a multiply-linked file (experiment in accounting.md); it is accepted only if
-it resolves to the same identity under the same parent, otherwise the
-requested name is used.
+a multiply-linked file (experiment in accounting.md). Accept it only if
+it resolves to the same identity under the same parent. Otherwise use
+the requested name.
 
 ### Roots and overlap (identity is authoritative)
 
@@ -206,8 +209,8 @@ requested name is used.
    `symlink_not_followed` warning (the Go prototype silently scanned the
    target).
 2. A root with the same namespace-entry identity as an earlier one is a
-   `duplicate` (case variants, NFC/NFD spellings, firmlinks of directories;
-   aliases of the same file entry). Distinct hard links are not duplicates.
+   `duplicate`. Examples include APFS case and normalization aliases and
+   directory firmlinks. Distinct hard links are not duplicates.
 3. A root whose ancestor (found by `lstat`ing the resolved path's ancestors)
    has the traversal identity of another root is **nested**: it is not
    traversed again. A nested directory root is bound (`covered`) to the
@@ -360,16 +363,16 @@ admits.
   object, read permission only; the one open without `RESOLVE_NO_SYMLINKS`)
   and its kind, identity and mount ID are verified again. Without procfs it
   is `permission_denied`.
-* **Automounts are never triggered.** `AT_NO_AUTOMOUNT` protects examination
+* **Automount checks before opening a directory.** `AT_NO_AUTOMOUNT` protects examination
   only: any open with `O_DIRECTORY` or an open intent mounts an untriggered
   automount point (systemd `.automount`, autofs maps, NFS referrals), possibly
   blocking on the network. `O_PATH` without `O_DIRECTORY` does not. A
   directory whose `O_PATH` descriptor is on autofs (`fstatfs`) or carries
   `STATX_ATTR_AUTOMOUNT` (set for referrals; autofs does not set it) is not
   opened: it is `unreadable` with class `automount_not_triggered`, as a root
-  or during traversal, with or without `--cross-devices`. A listed entry with
-  `STATX_ATTR_AUTOMOUNT` is flagged as a mount point (`other_filesystem`
-  without `--cross-devices`). Limitation: directories are opened by absolute
+  or during traversal if admitted by the scanner. A listed entry with
+  `STATX_ATTR_AUTOMOUNT` is flagged as a mount point and normally skipped
+  as `other_filesystem`. Limitation: directories are opened by absolute
   path, so an automounted *ancestor* that expires during a scan is mounted
   again by the kernel when a directory below it is opened. The
   configuration walk (`platform::linux::config`) opens its directory
@@ -386,7 +389,7 @@ admits.
   AT_NO_AUTOMOUNT)` per entry, relative to the verified descriptor. Required
   fields are type, mode, inode, mount ID, size and blocks, for directories
   too (an unreported directory size is not 0); an entry missing one is `unreadable` (`lstat`, `ENOTSUP`)
-  without identity or size (rule 12). Allocation is `stx_blocks × 512`,
+  without identity or size. Allocation is `stx_blocks × 512`,
   checked. Birth time comes only from `STATX_BTIME`, otherwise it is the weak
   zero sentinel; the change time is never substituted. A failed examination
   keeps only the `d_type` kind.
@@ -428,6 +431,9 @@ on Linux with the same read-only calls as the provider
   parsers live in the portable `platform::procfs` and run under Miri.
 
 ### Metadata backends
+
+The two backends below implement Darwin metadata reads. Linux uses the
+[`statx` contract](#identity-verified-reads-platformlinux).
 
 | Backend | Calls per directory | Notes |
 |---|---|---|
@@ -708,8 +714,10 @@ has no native factory. Fixture injection is compiled only for tests.
 the non-cloneable request. It checks the scan identity, membership
 revision and exact marked set at handoff. Selection changes and scan
 replacement discard preparation. Only a confirmed job carries a backend
-factory. Neither review path has a live inspection phase. The source guard confines the executor import to
-`tui::sweep` and the single mutation statement to the Darwin adapter.
+factory. Manual preparation uses the snapshot. Cargo Review can inspect
+live evidence separately and has no execution path. The [source guard](../tests/readonly.rs)
+confines the executor import to `tui::sweep` and the single mutation
+statement to the Darwin adapter.
 
 One lazy serial worker takes one job at a time on a capacity-one channel.
 It prepares the request from the snapshot, groups blockers, summarizes labels
@@ -975,6 +983,10 @@ filesystem-boundary counts). Details and limitations:
 
 ### Filesystem boundaries
 
+The scanner supports both boundary modes. The [CLI](cli.md#options) currently
+offers `--cross-devices` on macOS. Linux mount tests exercise the engine
+directly, including the mode the Linux CLI refuses.
+
 An entry is a *filesystem boundary* (`Node::is_fs_boundary`) when the
 provider reported it as a mount point (Darwin flags directories only; Linux
 flags any kind by mount ID), an entry whose device
@@ -1016,20 +1028,17 @@ report (and on stderr for JSON); 130 for interruption.
 
 ## Platform boundaries
 
-macOS code is confined to `platform::darwin` and `platform::localtime`, Linux
-code to `platform::linux`; `platform::signals` serves both. Everything else is portable and tested on Linux in
-CI against `MemFs`, which injects permission errors, vanishing entries,
-partial listings, extra devices, directory aliases, case-insensitive and
-normalisation-insensitive lookup, runtime renames and symlink swaps, and
-**gates** that block a reader inside `open_dir` until the test releases it
-(deterministic race tests without sleeps).
+Keep native filesystem calls in `platform::darwin` and `platform::linux`.
+Both systems use `platform::signals` and the Unix `platform::localtime`.
+Select native dependencies at composition points such as `main`, explorer
+session setup, live observer selection and the private executor factory.
+Pass conventions as data where needed. Keep discovery rules, classification,
+accounting, policy and views testable on either host without target checks.
+Other operating systems report that Sweep supports macOS and Linux.
 
-The Linux provider is qualified natively by `tests/linux.rs` on `tempfile`
-fixtures and, in CI, by an ignored mount suite whose fixtures
-`scripts/linux_mounts.sh` prepares as root (an ext4 loop image with a
-tmpfs, directory and file bind mounts, and a tmpfs stacked on a bind
-mount); the suite itself runs unprivileged.
-Other operating systems print that only macOS and Linux are supported.
+Use `MemFs` for permission errors, vanishing entries, partial listings, extra
+devices, aliases, case and normalization differences, renames and symlink
+swaps. Block readers with gates for deterministic race tests without sleeps.
 
 ### Platforms and routes
 
@@ -1037,26 +1046,22 @@ Other operating systems print that only macOS and Linux are supported.
 follows. `main` chooses it and passes it in `cli::Deps`; portable code
 receives it as a value and never asks the OS, so each platform's help,
 wording and tables are testable on every host and under Miri. Capability
-helpers (`metadata_backends`, `cross_devices`) are true only for Darwin;
-`live_inspection` is true for both platforms.
+helpers describe current routes. `metadata_backends` and `cross_devices` are
+true for Darwin, and `live_inspection` is true for both platforms.
+`manual_sweep` controls hints and admission to preparation. It cannot enable
+native dispatch by itself (see [execution](execution.md#confirmation-boundary)).
 
 `cli::run` parses with the same clap definition everywhere and then applies
 the route gate (`cli::routes::gate`) before it creates a provider, reads
 configuration, discovers targets or touches the terminal. A route the
 platform does not offer is a usage error (exit 2, nothing on stdout). On
-Linux, `--metadata-backend` and `--cross-devices` are always refused, and
-this release offers `version`, help, `scan` (default targets or paths),
-`files`, `artifacts`, `plan`, `targets`, `disk` and the explorer, with
-`--probe`. `tui::Config` carries the platform: on Linux the session
-installs the Linux live inspector (`platform::linux::{live, processes}`), `W`
-explains that nothing is deleted (`enable_native` is compiled for macOS on
-Apple silicon only), and help, the Selection header, the stall text and the
-capacity notes use the Linux wording. macOS wording is keyed on the
-platform, not on Sweep availability, so it is unchanged. Classification rules that describe one platform's
-convention carry it (`Rule::only`), and `classify::Locations` carries the
-run's platform from the target resolution, so a macOS rule never fires in a
-Linux context and the reverse (docs/classification.md, *Platforms*). Help on Linux describes Linux and names no macOS location; macOS help
-is the derived text, unchanged.
+Linux, the CLI currently refuses `--metadata-backend` and `--cross-devices`
+and offers all [commands](cli.md#linux). The Linux explorer installs its
+native live inspector. It refuses `W` before preparation. Help, selection
+headers, stall diagnostics and capacity notes follow platform conventions
+independently of session eligibility. [Classification rules](classification.md#platforms)
+use `Rule::only` and the run's platform from `classify::Locations` so
+platform-specific layouts apply only in the corresponding context.
 
 The provider factory returns `cli::ProviderError`: `Usage` for a rejected
 `--metadata-backend` value (exit 2) and `Unavailable` when the kernel lacks
@@ -1065,8 +1070,11 @@ exit 1 with the requirement).
 
 ### `unsafe` inventory
 
-All in platform integration; each block has a `SAFETY:` comment; clippy
-denies undocumented unsafe blocks and multiple unsafe operations per block.
+Prefer safe Rust on every target. Require a concrete native need and narrow
+review before changing an unsafe-code boundary, including Linux's current
+module ban. Document each operation's invariants here and in a `// SAFETY:`
+comment, and cover it with native tests. Clippy denies undocumented blocks
+and multiple unsafe operations per block.
 
 | Location | Call | Invariant |
 |---|---|---|
@@ -1085,10 +1093,52 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
-The Linux provider has none either: `#![forbid(unsafe_code)]`, and every
-call it makes is a safe `rustix` wrapper (`tests/readonly.rs` checks both),
-its live observers included. The only Linux `unsafe` is the fixture child's
-`mmap` in `tests/linux_processes.rs`, outside the product.
+The Linux module, including live observers, uses safe wrappers and
+`#![forbid(unsafe_code)]`. The [source guard](../tests/readonly.rs)
+checks this ban and the allowed forms of opening and examining entries.
+The Linux process fixture's `mmap` is outside the product. Shared Unix
+local time conversion is listed separately above.
+
+### Native verification
+
+Use disposable fixtures. Run permission tests as an ordinary user. Keep
+both native CI jobs, both sanitizer jobs, Miri and cargo-deny. The
+[CI workflow](../.github/workflows/ci.yml) owns exact selectors, skip checks
+and release-binary CLI smoke commands. The smoke checks use the checkout
+and read target and volume metadata.
+
+- **macOS arm64** — `cargo test --locked --test darwin` creates its own
+  fixtures. The ignored qualification cases (`-- --ignored`) also read
+  metadata under `/usr` and `/Library/Apple`. Use the [confined sandbox and
+  release PTY procedures](execution.md#reproduction) for actual removal.
+- **Linux** — `cargo test --locked --test linux` exercises the native
+  provider. Outside fixtures limit it to metadata of `/`, `/proc`,
+  `/proc/self` and `/dev/null`, listing its own `/proc/self/fd` and reading
+  `/proc/self/mountinfo`. Capacity tests may read `statvfs` figures of listed
+  local mounts, never their contents. GNU `du` belongs only in the
+  [qualification experiment](research/linux/ext4.md).
+- **Linux mounts** — Use a disposable host with loop devices, ext4 tools
+  and tmpfs. Full coverage needs systemd automounts and ext4 casefold.
+  Reserve a fresh absolute `DIR` and its sibling image paths `DIR.ext4` and
+  `DIR.fold.ext4` for the [fixture script](../scripts/linux_mounts.sh).
+  Never trigger the automount. As in CI, use root only for fixture setup
+  and teardown. Run the suite unprivileged and always tear down even after
+  a partial setup or failed test.
+
+```sh
+(
+  set -e
+  parent=$(mktemp -d /tmp/sweep-mounts.XXXXXXXX)
+  DIR="$parent/mounts"
+  trap 'sudo scripts/linux_mounts.sh teardown "$DIR" && rmdir "$parent"' EXIT
+  sudo scripts/linux_mounts.sh setup "$DIR" "$(id -u):$(id -g)"
+  SWEEP_LINUX_MOUNTS="$DIR" cargo test --locked --test linux -- --ignored --nocapture
+)
+```
+
+Check for skipped cases. CI requires the entire suite, including permission
+cases, and fails on skips. See [observer fixtures](qualification.md#linux-regression-map)
+for process privacy, restricted procfs and live filesystem prerequisites.
 
 ### Interpreter qualification
 
@@ -1107,12 +1157,12 @@ configuration or runtime dependencies.
 | Need | Choice | Why / alternatives |
 |---|---|---|
 | Concurrency | std threads + `crossbeam-channel` (`select!` over results, cancel, ticker) | Blocking syscalls are the workload; an async runtime (Tokio) adds nothing and cannot interrupt them either. `rayon` cannot abandon blocked tasks; `walkdir`/`jwalk` offer neither identity verification nor abandonment. |
-| File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers; on Linux `openat2`, `statx` and `RawDir` over `getdents64`); `libc` for native interfaces in the unsafe inventory above | minimal `unsafe`, none on Linux. `rustix::fs::Dir` is not used on Linux: it reports a `getdents64` `ENOENT` as the end of the directory (LINUX.0a L1) |
+| File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers; on Linux `openat2`, `statx` and `RawDir` over `getdents64`); `libc` for native interfaces in the unsafe inventory above | minimal `unsafe`, none in the Linux provider. `rustix::fs::Dir` is not used on Linux: it reports a `getdents64` `ENOENT` as the end of the directory (LINUX.0a L1) |
 | Important writes | [macOS Core Foundation](release-build.md#evidence) public C API | Direct access to the documented capacity estimate with no shell, Objective-C bridge crate or new Cargo dependency |
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
 | JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
-| Signals | `signal-hook` 0.3.18, macOS only, default features off, `iterator` explicit | Reuses Crossterm's existing version and features for safe delivery on one thread. This removes the Apple dispatch backend and its [notice gap](release-build.md#why-the-dispatch-backend-was-removed). |
+| Signals | `signal-hook` 0.3.18, macOS and Linux, default features off, `iterator` explicit | Reuses Crossterm's existing version and features for safe delivery on one thread. This removes the Apple dispatch backend and its [notice gap](release-build.md#why-the-dispatch-backend-was-removed). |
 | Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). Crossterm uses `mio` and the same `signal-hook` for SIGWINCH only |
 | Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |
 | Licences | `deny.toml` additionally allows `Zlib` | required by `foldhash`, pulled in through `hashbrown` by ratatui's layout solver (`kasuari`) and cache (`lru`); permissive, OSI-approved |
@@ -1120,7 +1170,7 @@ configuration or runtime dependencies.
 | Errors | `thiserror` | |
 | In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
 | Not adopted | `tracing` (the explorer reports through its own state; no log consumer), `loom` (the shared protocols are channels plus atomic flags; scan state transitions happen on the coordinator thread and explorer state on the UI thread — nothing custom to model) | |
-| Read-only guard | clippy `disallowed-methods` (every mutating `std::fs`, `rustix::fs`, `libc` call) denied by default with one statement exception in the private Darwin executor and explicit fixture-only allowances | replaces Go's `internal/guard` |
+| Read-only guard | Clippy denies the [listed calls](../clippy.toml) with one product exception in the private Darwin adapter and narrow fixture allowances. [Source tests](../tests/readonly.rs) check the exception and access to the executor. | replaces Go's `internal/guard` |
 
 ## How future components consume the data
 
@@ -1199,9 +1249,9 @@ configuration or runtime dependencies.
 
 ## Known limitations
 
-* Directories are opened by absolute path: paths longer than `PATH_MAX`
-  (1024 bytes) fail with `ENAMETOOLONG` and are reported `unreadable`
-  (never silently skipped). `openat` relative to a parent descriptor would lift
+* On macOS, directories are opened by absolute path. Paths beyond the
+  system limit (`PATH_MAX` is 1024 bytes) fail with `ENAMETOOLONG` and
+  are reported `unreadable` (never silently skipped). `openat` relative to a parent descriptor would lift
   this but requires holding parent descriptors (bounded-fd design); follow-up.
 * The `fstatat` backend's mount table is captured when the provider is
   created; volumes mounted later are still detected by `st_dev`, except
@@ -1231,7 +1281,7 @@ configuration or runtime dependencies.
   backend a volume mounted after the provider was created *and* sharing its
   parent's device id carries no mount flag and is not a boundary.
 
-**Linux provider (LINUX.1a; dispatched for `scan PATH…`).**
+**Linux provider**
 
 * Directories are opened by absolute path: beyond 4095 bytes `openat2` fails
   with `ENAMETOOLONG` and the directory is `unreadable`
@@ -1242,8 +1292,8 @@ configuration or runtime dependencies.
   time is the weak zero sentinel: allocation identity can merge a reused
   inode, `created_at` is omitted and explorer marks are dropped on rescan.
 * A btrfs subvolume reports its own device number, so the scanner's device
-  comparison is expected to make it an `other_filesystem` boundary unless
-  `--cross-devices` is given; reflinked extents and compressed allocation are
+  comparison is expected to make it an `other_filesystem` boundary in the
+  Linux CLI. Reflinked extents and compressed allocation are
   invisible, as clones are on APFS. Neither btrfs nor OverlayFS is qualified
   (an OverlayFS entry may report a lower layer's device).
 * `open_dir` verifies `(dev, ino)` only: a same-object remount between

@@ -1,5 +1,9 @@
 # LINUX.1a · ext4 qualification of the Linux provider
 
+> Historical qualification of the provider before CLI integration.
+> The dispatch limitations below describe that revision. See [current Linux
+> commands](../../cli.md#linux).
+
 **Status: the provider passes on one ext4 host.** `platform::linux` measured
 every fixture exactly like an independent `lstat` walk and GNU du. It
 produced the same report at 1, 4 and 8 workers, left the fixtures unchanged

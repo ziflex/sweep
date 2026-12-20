@@ -1,7 +1,8 @@
 //! Qualification harness for the Linux provider (LINUX.1a). It scans the
 //! given paths with `Engine<Linux>` and prints the scan report (JSON v1) on
-//! stdout. It is not the product: the `sweep` binary refuses every command
-//! on Linux until LINUX.1b. `docs/research/linux/qualify.py` drives it.
+//! stdout. `docs/research/linux/qualify.py` drives this harness directly.
+//! It exercises both engine boundary modes. The Linux product CLI currently
+//! rejects `--cross-devices`.
 //!
 //! ```text
 //! cargo run --release --example linux_scan -- [--workers N] [--cross-devices] PATH...

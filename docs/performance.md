@@ -5,6 +5,10 @@ for interpreter costs and runner time. The benchmarks below measure the product.
 
 ## Setup
 
+Use `cargo test --locked --benches` for smoke coverage and `cargo bench`
+for measurements. The [Go and du comparison](../scripts/bench.sh) below
+uses the two macOS metadata backends.
+
 | | |
 |---|---|
 | Hardware | Apple M2 Max (8 performance + 4 efficiency cores), 96 GB, internal SSD |
@@ -1382,8 +1386,8 @@ The gate establishes the order of events. Timeouts only bound test waits.
 
 `platform::linux` on an ext4 Firecracker microVM (4 vCPUs, kernel 6.18,
 Ubuntu 24.04), measured through the `examples/linux_scan` harness with the
-same fixtures and `scripts/runone.py` method as above. The binary does not
-dispatch to the provider yet. The full record, accounting checks and host
+same fixtures and `scripts/runone.py` method as above. The measured revision predates
+Linux CLI dispatch. The full record, accounting checks and host
 are in [the ext4 qualification](research/linux/ext4.md).
 
 | Case | du -s | 1 worker | 4 workers | 8 workers | Peak RSS at 8 workers |

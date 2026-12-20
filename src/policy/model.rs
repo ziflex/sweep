@@ -10,8 +10,8 @@
 //! nothing in this module, or anywhere in the crate, turns either into an
 //! authorization (docs/policy.md, *Invariants*). Sweep never delegates
 //! cleanup to a tool: what a tool does itself is recorded as
-//! [`Lifecycle`] *evidence* and has no execution surface (AGENTS.md
-//! principle 19).
+//! [`Lifecycle`] *evidence* and has no execution surface (docs/policy.md,
+//! *Native-only cleanup*).
 
 use crate::classify::model::{Ecosystem, Rule, name_enum};
 
@@ -76,7 +76,7 @@ impl Disposition {
 name_enum! {
     /// Whether sweep has a sufficiently understood approach of its *own*
     /// to remove one unit of the artifact. Sweep never delegates cleanup to
-    /// an external tool, command or application (AGENTS.md principle 19).
+    /// an external tool, command or application.
     /// Policy describes capability and cannot authorize an operation.
     Capability {
         /// Removal can be expressed as sweep-controlled filesystem
@@ -527,9 +527,9 @@ name_enum! {
 
 /// What a tool does with an artifact by itself. **Research evidence about
 /// the artifact's lifecycle, never an operation**: sweep does not execute
-/// commands, change settings or drive applications (AGENTS.md principle
-/// 19). There is deliberately no method on this type, and assessments do
-/// not carry it; the planner must not turn it into an operation.
+/// commands, change settings or drive applications for cleanup. This type
+/// has no methods and assessments do not carry it. The planner must not
+/// turn it into an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lifecycle {
     pub kind: LifecycleKind,

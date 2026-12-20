@@ -2,8 +2,9 @@
 
 What a future cleanup planner (Task 5) and executor (Tasks 6–7) would have
 to establish **against the live system** before proposing or performing
-any removal. The original research below predates implementation. The
-[Task 7a experiments](#task-7a-native-experiments) record the supported subset. The policy layer ([../policy.md](../policy.md))
+any removal. The original research below predates implementation. Numbered principles
+refer to the [earlier contributor guide](https://github.com/ziflex/sweep/blob/288e893a5474d1bf2bf2a7ba1fb52e832f935ae5/AGENTS.md).
+The [Task 7a experiments](#task-7a-native-experiments) record the supported subset. The policy layer ([../policy.md](../policy.md))
 names these requirements as *preconditions*; this document says how each
 could be established and how far the answer can be trusted.
 

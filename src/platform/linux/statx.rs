@@ -1,4 +1,4 @@
-//! The metadata contract for `statx` records (AGENTS.md rule 12).
+//! The metadata contract for `statx` records.
 //!
 //! `statx` reports which fields it filled in `stx_mask`. A field outside the
 //! returned mask is not an observation, whatever its value. An entry that

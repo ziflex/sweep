@@ -1,7 +1,9 @@
 # Storage research
 
-[Linux feasibility](linux/README.md) recommends read-only scans and a
-[limited explorer](linux/EXPLORER.md) for explicit paths after v1.0.0.
+The [Linux feasibility study](linux/README.md) and [explorer comparison](linux/EXPLORER.md)
+record historical recommendations before native Linux support. See
+[project status](../../README.md#status-and-contributing) for current targets
+and [Linux commands](../cli.md#linux) for implemented workflows.
 The [reproduction guide](linux/REPRODUCE.md) covers the native filesystem
 experiments, portable CLI controls and paired explorer runs.
 [The ext4 qualification](linux/ext4.md) records LINUX.1a: the read-only

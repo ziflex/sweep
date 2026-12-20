@@ -509,7 +509,7 @@ sweep artifacts ~ --json
 ```
 
 It scans once (the same engine and traversal flags as `sweep scan`:
-`--exclude`, `--cross-devices`, `--workers`, `--probe`, `--no-progress`),
+`--exclude`, `--workers`, `--probe`, `--no-progress` and, on macOS, `--cross-devices`),
 classifies the immutable result and prints the grouped summary followed by the
 artifact roots. Target discovery, existence checks and root resolution run on
 the engine's pool. Interrupted traversal or classification can leave no report.
@@ -627,9 +627,10 @@ artifact.
 
 ## Safety contract
 
-* The classification code has no mutating call (`clippy.toml` bans them for the
-  whole crate) and no `unsafe`; it never opens a file or directory, never
-  starts a process and never calls `git` or a build tool.
+* Classification has no mutating call or `unsafe`. The [private removal
+  exception](execution.md#guarding-the-native-operation) cannot be used here.
+  Classification never opens a file or directory, starts a process or calls
+  `git` or a build tool.
 * Credential labels require the expected name, location and metadata.
   Classification never reads contents. [Target discovery](targets.md#configuration-read-contract)
   can separately read supported tool configuration files.

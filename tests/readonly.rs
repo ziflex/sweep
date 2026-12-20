@@ -428,7 +428,7 @@ fn linux_directories_are_opened_read_only() {
     assert_eq!(ioctls, ["src/platform/linux/live.rs"]);
 }
 
-/// Rule 7: only the Darwin provider and `localtime.rs` may contain `unsafe`.
+/// Keep the Linux module’s unsafe-code ban in force across its entire source tree.
 #[test]
 fn linux_provider_has_no_unsafe_code() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
