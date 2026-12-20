@@ -10,7 +10,9 @@
 //!   read whole, at most 8 MiB (a larger table is rejected, never
 //!   truncated), and parsed strictly (`platform::mountinfo`). A table that
 //!   fails to parse is read again (a concurrent mount change can make
-//!   successive reads disagree), at most three times.
+//!   successive reads disagree), at most three times. A descriptor that is
+//!   not procfs's, or a table that never parses, is
+//!   [`FsError::mount_table`], never an errno a filesystem could return.
 //! * A path's filesystem is the mount whose ID `statx` reports for it
 //!   (`AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT` on the canonical path), so a
 //!   stacked mount resolves to the visible one and a bind mount to its own
@@ -72,7 +74,7 @@ fn read_table() -> Result<Vec<u8>, FsError> {
     if fs.f_type != rustix::fs::PROC_SUPER_MAGIC
         || FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
     {
-        return Err(FsError::os(SysOp::Verify, libc::EBADMSG));
+        return Err(FsError::mount_table());
     }
     let mut out = Vec::new();
     let mut chunk = vec![0u8; CHUNK];
@@ -98,7 +100,7 @@ fn table() -> Result<Vec<Mount>, FsError> {
             return Ok(t);
         }
     }
-    mountinfo::parse(&read_table()?).map_err(|_| FsError::os(SysOp::Verify, libc::EBADMSG))
+    mountinfo::parse(&read_table()?).map_err(|_| FsError::mount_table())
 }
 
 /// The ID of the mount `path` names (never following its final link or

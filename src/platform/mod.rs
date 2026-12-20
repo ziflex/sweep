@@ -202,7 +202,7 @@ pub struct FsError {
     pub sys: SysOp,
     pub class: ErrClass,
     /// OS error number, or 0 when the failure is not an OS error (identity
-    /// mismatch, internal error).
+    /// mismatch, an unreliable mount table, internal error).
     pub errno: i32,
 }
 
@@ -221,6 +221,18 @@ impl FsError {
         FsError {
             sys: SysOp::Verify,
             class: ErrClass::Changed,
+            errno: 0,
+        }
+    }
+
+    /// The mount table could not be read reliably: it is not the kernel's,
+    /// or it does not parse (`platform::mountinfo`). Only `sweep disk`'s
+    /// readings fail this way; never an errno, which a filesystem can return
+    /// for other reasons (ext4 and XFS report checksum errors as `EBADMSG`).
+    pub fn mount_table() -> FsError {
+        FsError {
+            sys: SysOp::Verify,
+            class: ErrClass::Other,
             errno: 0,
         }
     }
@@ -255,6 +267,9 @@ impl FsError {
             (_, ErrClass::Changed) => "directory changed between discovery and reading".to_string(),
             (_, ErrClass::SymlinkNotFollowed) => {
                 "symbolic link not followed (scan its target explicitly)".to_string()
+            }
+            (SysOp::Verify, ErrClass::Other) => {
+                "the mount table could not be read reliably".to_string()
             }
             _ => "internal error".to_string(),
         }
@@ -559,6 +574,12 @@ mod tests {
             FsError::os(SysOp::Getattrlistbulk, libc::ENOTSUP).message(),
             "getattrlistbulk: operation not supported"
         );
+        // Not an errno: `EBADMSG` would read as a filesystem checksum error.
+        assert_eq!(
+            FsError::mount_table().reason(),
+            "the mount table could not be read reliably"
+        );
+        assert_eq!(FsError::mount_table().errno, 0);
     }
 
     /// The table, not the host, defines the wording of reported errors, and

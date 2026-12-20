@@ -571,6 +571,10 @@ On Linux, `platform::linux::mounts` reads `/proc/self/mountinfo` through a
 verified procfs descriptor (at most 8 MiB, rejected rather than truncated)
 and parses it with the OS-free `platform::mountinfo`, which rejects a
 malformed record, a repeated mount ID or a table without a final newline.
+Only the mount source may be empty: the kernel prints the source a mount
+was created with, which can be the empty string. A table that is not
+procfs's or never parses is `FsError::mount_table` ("the mount table
+could not be read reliably"), never an errno.
 `volume_of` canonicalizes the path, takes its mount ID from `statx`,
 measures with `statvfs` and checks the mount ID again. `volumes` measures
 only visible mounts of allowlisted local types with a `/dev/` source and

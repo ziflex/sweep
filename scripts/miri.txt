@@ -195,7 +195,7 @@ platform::linux::reader::tests::interrupted_fills_are_retried_within_a_bound
 platform::linux::reader::tests::other_mount_ids_are_mount_points
 platform::linux::reader::tests::removed_directory_is_an_error_not_an_empty_listing
 
-A mountinfo Parse mount table records strictly: optional fields, octal escapes to raw bytes, stacked and bind records, large tables, and whole-table rejection of malformed, truncated or repeated records.
+A mountinfo Parse mount table records strictly: optional fields, octal escapes to raw bytes, an empty mount source as the only empty field, stacked and bind records, large tables, and whole-table rejection of malformed, truncated or repeated records.
 platform::mountinfo::tests::escapes_decode_to_raw_bytes
 platform::mountinfo::tests::large_tables_parse_in_order
 platform::mountinfo::tests::malformed_tables_are_rejected

@@ -292,7 +292,8 @@ fields and notes.
 
 On Linux the shape is the same ([Free now on Linux](accounting.md#free-now-on-linux-rust)).
 The figures come from `statvfs(3)` scaled by `f_frsize`. `mount_point`,
-`device` (the mount source, such as `/dev/sda1`) and `fs_type` come from
+`device` (the mount source, such as `/dev/sda1`; empty for a mount created
+without one) and `fs_type` come from
 `/proc/self/mountinfo`. `local` is true for an allowlisted local filesystem
 type, never for network, FUSE or overlay filesystems. `read_only` reflects
 `ST_RDONLY`. `notes` holds three Linux sentences: reserved blocks, quotas,

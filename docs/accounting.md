@@ -148,6 +148,11 @@ a change is an error rather than another mount's figures.
   only local mounts with a `/dev/` source, so it never touches a network
   share or an automount point.
 * Linux has no estimate for important writes.
+* A mount table that is not procfs's, or that does not parse after three
+  reads, fails the reading with "the mount table could not be read
+  reliably" rather than attributing a figure to a mount it may not
+  describe. A mount created with an empty source is an ordinary record
+  (its `device` is empty).
 
 ### A Linux sample
 

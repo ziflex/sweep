@@ -8,6 +8,10 @@
 //! rather than being skipped, so a figure is never attributed to the wrong
 //! mount.
 //!
+//! Every field is non-empty except the mount source (10): the kernel prints
+//! the source a mount was created with, and that may be the empty string
+//! (`mount -t tmpfs '' DIR` gives `... - tmpfs  rw`).
+//!
 //! Record layout (space-separated; fields 4, 5 and 9 to 11 escape space, tab,
 //! newline and backslash as `\040`, `\011`, `\012`, `\134`):
 //!
@@ -87,7 +91,12 @@ fn record(line: &[u8]) -> Option<Mount> {
     if sep < 6 || fields.len() != sep + 4 {
         return None;
     }
-    if fields.iter().any(|f| f.is_empty()) {
+    let source = sep + 2;
+    if fields
+        .iter()
+        .enumerate()
+        .any(|(i, f)| f.is_empty() && i != source)
+    {
         return None;
     }
     let (major, minor) = device(fields[2])?;
@@ -105,7 +114,7 @@ fn record(line: &[u8]) -> Option<Mount> {
         mount_point,
         options: unescape(fields[5])?,
         fs_type: unescape(fields[sep + 1])?,
-        source: unescape(fields[sep + 2])?,
+        source: unescape(fields[source])?,
         super_options: unescape(fields[sep + 3])?,
     })
 }
@@ -155,9 +164,10 @@ mod tests {
     fn records_and_optional_fields() {
         let t = b"22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n\
             30 22 0:26 / /proc rw,nosuid,nodev,noexec - proc proc rw\n\
-            41 22 8:17 /data /mnt/d ro,relatime master:3 propagate_from:2 unbindable - xfs /dev/sdb1 rw,attr2\n";
+            41 22 8:17 /data /mnt/d ro,relatime master:3 propagate_from:2 unbindable - xfs /dev/sdb1 rw,attr2\n\
+            83 22 0:42 / /mnt/anon rw,relatime - tmpfs  rw\n";
         let m = parse(t).unwrap();
-        assert_eq!(m.len(), 3);
+        assert_eq!(m.len(), 4);
         assert_eq!(
             m[0],
             Mount {
@@ -181,6 +191,11 @@ mod tests {
         assert_eq!(m[2].mount_point, b"/mnt/d");
         assert!(m[2].read_only(), "per-mount options decide");
         assert_eq!(m[2].super_options, b"rw,attr2");
+        // A mount created with an empty source: only that field is empty.
+        assert_eq!(m[3].source, b"");
+        assert_eq!(m[3].mount_point, b"/mnt/anon");
+        assert_eq!(m[3].fs_type, b"tmpfs");
+        assert_eq!(m[3].super_options, b"rw");
     }
 
     #[test]
@@ -232,6 +247,11 @@ mod tests {
             (b"22 1 8:2 / /a\\x41 rw - ext4 /dev/sda2 rw\n", 1),
             (b"22 1 8:2 / /a\\ rw - ext4 /dev/sda2 rw\n", 1),
             (b"22  1 8:2 / / rw - ext4 /dev/sda2 rw\n", 1),
+            // Only the source may be empty.
+            (b"22 1 8:2 / / rw -  /dev/sda2 rw\n", 1),
+            (b"22 1 8:2 / / rw - ext4 /dev/sda2 \n", 1),
+            (b"22 1 8:2 / / rw - ext4 \n", 1),
+            (b"22 1 8:2 / /  rw - ext4 /dev/sda2 rw\n", 1),
             (b"22 1 8:2 / / rw - ext4 /dev/sda2 rw\n\n", 2),
             (
                 b"22 1 8:2 / / rw - ext4 /dev/sda2 rw\n23 22 8:3 / /b rw\n",

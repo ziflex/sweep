@@ -27,6 +27,8 @@ struct Env {
     /// Mounted filesystems (default: none). A path in one of them resolves
     /// to the most specific; others fall back to the APFS home volume.
     volumes: Vec<Volume>,
+    /// When set, every capacity reading fails with it.
+    volume_error: Option<FsError>,
     cancel_after_scan: bool,
     out: String,
     err: String,
@@ -59,6 +61,7 @@ impl Env {
             read_file: None,
             important_capacity: None,
             volumes: Vec::new(),
+            volume_error: None,
             cancel_after_scan: false,
             out: String::new(),
             err: String::new(),
@@ -86,8 +89,11 @@ impl Env {
         let probe: cli::Probe =
             Arc::new(|_, _, _| -> Option<String> { panic!("probe must not run in these tests") });
         let mounted = self.volumes.clone();
+        let volume_error = self.volume_error;
         let volume_of: cli::VolumeOf = Arc::new(move |p: &Path| -> Result<Volume, FsError> {
-            if let Some(v) = mounted
+            if let Some(e) = volume_error {
+                Err(e)
+            } else if let Some(v) = mounted
                 .iter()
                 .filter(|v| p.starts_with(&v.mount_point))
                 .max_by_key(|v| v.mount_point.as_os_str().len())
@@ -1092,6 +1098,23 @@ fn linux_disk_lists_home_and_removable_mounts_once_per_device() {
     mac.vars.insert("USER".into(), "u".into());
     assert_eq!(mac.run(&["disk", "--json"]), 0, "{}", mac.err);
     assert_eq!(points(&mac), ["/", "/Volumes/Ext"]);
+}
+
+/// A mount table that cannot be read reliably fails `disk` with that
+/// reason, not with an errno a filesystem could return for something else.
+#[test]
+fn linux_disk_names_an_unreadable_mount_table() {
+    let mut e = Env::new();
+    e.platform = Platform::Linux;
+    e.volume_error = Some(FsError::mount_table());
+    for args in [&["disk"][..], &["disk", "--json"], &["disk", "/home/u"]] {
+        assert_eq!(e.run(args), 1, "{args:?}");
+        assert!(e.out.is_empty(), "{args:?}: {}", e.out);
+        assert_eq!(
+            e.err, "sweep: /home/u: the mount table could not be read reliably\n",
+            "{args:?}"
+        );
+    }
 }
 
 #[test]

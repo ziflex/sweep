@@ -14,6 +14,8 @@
 #   DIR/tree/leaf      DIR/src/g bind-mounted over a file
 #   DIR/stack/         DIR/src bind-mounted, then hidden by a 2 MiB tmpfs
 #                      (source sweep-upper) stacked on the same path
+#   DIR/anon/          a 1 MiB tmpfs mounted with an empty source, which the
+#                      mount table prints as an empty field
 #
 # DIR's mount is made private first, so none of these mounts propagates to
 # another path (on systemd hosts and CI runners `/` is a shared mount).
@@ -40,7 +42,7 @@ mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
 
 teardown() {
   local m
-  for m in "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
+  for m in "$dir/anon" "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
     while mounted "$m"; do umount -- "$m"; done
   done
   # `mount -o loop` sets autoclear; detach explicitly in case it did not.
@@ -70,7 +72,8 @@ setup() {
   # appear over DIR/src and DIR/tree/bind and hide their files.
   mount --make-private -- "$dir"
 
-  mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src" "$dir/stack"
+  mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src" "$dir/stack" \
+    "$dir/anon"
   printf 'plain\n' >"$dir/tree/plain/f"
   printf 'source\n' >"$dir/src/g"
   : >"$dir/tree/leaf"
@@ -84,6 +87,7 @@ setup() {
   mount --bind -- "$dir/src/g" "$dir/tree/leaf"
   mount --bind -- "$dir/src" "$dir/stack"
   mount -t tmpfs -o size=2m,mode=0755,nosuid,nodev -- sweep-upper "$dir/stack"
+  mount -t tmpfs -o size=1m,mode=0755,nosuid,nodev -- '' "$dir/anon"
 
   # The fixtures the suite expects, and nothing hidden by propagation.
   if [ ! -f "$dir/src/g" ] || [ ! -f "$dir/tree/bind/g" ] || [ -e "$dir/stack/g" ]; then

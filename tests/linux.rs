@@ -995,7 +995,9 @@ fn mounts_capacity_of_the_loop_image() {
 }
 
 /// LINUX.2e. A path under two mounts stacked on one mount point belongs to
-/// the visible (later) one; a tmpfs is local but has no device.
+/// the visible (later) one; a tmpfs is local but has no device. A mount
+/// created with an empty source (an empty field in the mount table) is
+/// measured like any other and leaves every other reading intact.
 #[test]
 #[ignore = "needs privileged mount fixtures (scripts/linux_mounts.sh)"]
 fn mounts_stacked_mount_resolves_to_the_visible_one() {
@@ -1012,4 +1014,17 @@ fn mounts_stacked_mount_resolves_to_the_visible_one() {
     let t = mounts::volume_of(&m.join("tree/tmp/t")).unwrap();
     assert_eq!(t.mount_point, m.join("tree/tmp"));
     assert_eq!((t.device.as_str(), t.total), ("sweep-fixture", 1 << 20));
+    let anon = mounts::volume_of(&m.join("anon")).unwrap();
+    assert_eq!(anon.mount_point, m.join("anon"));
+    assert_eq!(
+        (anon.device.as_str(), anon.fs_type.as_str(), anon.total),
+        ("", "tmpfs", 1 << 20),
+        "{anon:?}"
+    );
+    assert!(
+        mounts::volumes()
+            .unwrap()
+            .iter()
+            .all(|v| v.mount_point != m.join("anon"))
+    );
 }
