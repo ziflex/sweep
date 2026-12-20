@@ -103,10 +103,11 @@ jobs:
             elf: ARM aarch64
     steps:
       - uses: actions/checkout@v4
-      - name: Record runner (architecture, kernel, glibc, filesystems)
+      - name: Record runner (architecture, CPU, kernel, glibc, filesystems)
         run: |
           uname -a
           test "$(uname -m)" = "${{ matrix.uname }}"
+          lscpu | grep -E '^(Vendor ID|Model name|CPU\(s\)):'
           getconf GNU_LIBC_VERSION
           echo "page size $(getconf PAGESIZE)"
           for p in . "$RUNNER_TEMP" /tmp; do echo "$p: $(findmnt -no FSTYPE,SOURCE -T "$p")"; done
