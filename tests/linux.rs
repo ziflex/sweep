@@ -30,6 +30,9 @@ use sweep::scanner::{CancelToken, Engine, ScanOptions};
 use sweep::storage::{IssueOp, NodeId, RootStatus, ScanResult, State};
 use sweep::targets::ConfigError;
 
+#[path = "support/driver.rs"]
+mod driver;
+
 fn linux() -> Linux {
     Linux::new().expect("this host offers openat2 and statx mount IDs")
 }
@@ -357,38 +360,18 @@ fn duplicate_and_nested_roots_add_nothing() {
 /// Run the real driver through its last volume event, even if there are
 /// no eligible roots. Discovery must never consult the host's settings.
 fn explorer_volumes(roots: &[&Path], lookup: sweep::tui::driver::VolumeOf) -> Vec<PathBuf> {
-    use sweep::tui::driver::{Driver, DriverEnv, DriverEvent, ScanRequest, Scope, Start};
-    let env = DriverEnv {
-        platform: sweep::platform::Platform::Linux,
-        home: "/fixture".into(),
-        getenv: Arc::new(|_| None),
-        read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
-        probe: Arc::new(|_, _, _| unreachable!()),
-        volume_of: lookup,
-        important_capacity: None,
-    };
-    let driver = Driver::spawn(Arc::new(Engine::new(linux(), 1)), env).unwrap();
-    assert!(driver.start(Start {
-        generation: 1,
-        request: Arc::new(ScanRequest {
-            scope: Scope::Paths(roots.iter().map(|p| p.to_path_buf()).collect()),
-            exclude: Default::default(),
-            exclude_raw: Vec::new(),
-            cross_devices: false,
-            probe: false,
-        }),
-        cancel: CancelToken::new(),
-        abort: CancelToken::new(),
-    }));
-    let next = || {
-        driver
-            .events()
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap()
-    };
-    assert!(matches!(next(), DriverEvent::Discovered { .. }));
-    assert!(matches!(next(), DriverEvent::Finished { .. }));
-    let DriverEvent::Volumes { volumes, .. } = next() else {
+    use sweep::tui::driver::DriverEvent;
+    let driver = driver::spawn(Arc::new(Engine::new(linux(), 1)), lookup);
+    assert!(driver.start(driver::start(1, roots)));
+    assert!(matches!(
+        driver::next(&driver),
+        DriverEvent::Discovered { .. }
+    ));
+    assert!(matches!(
+        driver::next(&driver),
+        DriverEvent::Finished { .. }
+    ));
+    let DriverEvent::Volumes { volumes, .. } = driver::next(&driver) else {
         panic!("missing volume event");
     };
     volumes.into_iter().map(|v| v.mount_point).collect()

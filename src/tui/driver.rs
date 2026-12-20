@@ -23,7 +23,7 @@ use crate::report::RootLabel;
 use crate::scanner::{CancelToken, Engine, Exclude, Progress, ScanError, ScanOptions};
 use crate::storage::{ScanResult, State};
 use crate::targets;
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select, select_biased};
 use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -358,9 +358,15 @@ fn generation<P: Provider>(
         return false;
     }
     let volume_of = env.volume_of.clone();
+    let abort = s.abort.clone();
     let looked_up = engine.run_blocking(&s.abort, move || {
         let mut vols: Vec<Volume> = Vec::new();
         for p in &paths {
+            // run_blocking can stop waiting while a lookup is in the
+            // kernel. Release the pool slot when it returns.
+            if abort.is_cancelled() {
+                return None;
+            }
             if let Ok(v) = volume_of(p)
                 && !vols.iter().any(|x| x.mount_point == v.mount_point)
             {
@@ -373,16 +379,21 @@ fn generation<P: Provider>(
                 .as_bytes()
                 .cmp(b.mount_point.as_os_str().as_bytes())
         });
-        vols
+        Some(vols)
     });
-    let Ok(mut volumes) = looked_up else {
+    let Ok(Some(mut volumes)) = looked_up else {
         return true;
     };
     let publish = |volumes| {
-        out.send(DriverEvent::Volumes {
+        // Completion and abort can both be ready, even on the last root.
+        let event = DriverEvent::Volumes {
             generation: g,
             volumes,
-        })
+        };
+        select_biased! {
+            recv(s.abort.waiter()) -> _ => true,
+            send(out.events, event) -> sent => sent.is_ok(),
+        }
     };
     let Some(read) = &env.important_capacity else {
         return publish(volumes);
@@ -391,7 +402,7 @@ fn generation<P: Provider>(
     if !publish(volumes.clone()) {
         return false;
     }
-    if estimates.fill(&mut volumes, read, &s.abort) && !s.abort.is_cancelled() {
+    if !s.abort.is_cancelled() && estimates.fill(&mut volumes, read, &s.abort) {
         return publish(volumes);
     }
     true

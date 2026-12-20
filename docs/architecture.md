@@ -634,6 +634,9 @@ counts. The explorer's driver takes the materialized tree roots, skipping
 final symlinks, directories still awaiting admission, changed roots and
 refused automounts. After `Finished` it calls `volume_of` on the engine pool,
 deduplicates by mount and publishes the sorted readings immediately.
+Supersession or shutdown stops the driver waiting and prevents the worker
+from starting another lookup when a blocked call returns. Ctrl+C during
+traversal still permits readings for the partial result.
 Explicit `disk` paths follow final links. Neither command adds a scan.
 
 On Linux, `platform::linux::mounts` reads `/proc/self/mountinfo` through a
