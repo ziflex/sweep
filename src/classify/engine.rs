@@ -28,9 +28,16 @@ const CHECK_EVERY: u32 = 4096;
 /// Plain data: building it touches no filesystem.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Locations {
+    /// The platform whose conventions apply: platform rules
+    /// ([`Rule::only`](crate::classify::model::Rule::only)) fire only in a
+    /// context of their platform. `None` (bare locations) fires none of them.
+    pub platform: Option<crate::platform::Platform>,
     /// The user's home directory (pseudo-location `home`), absolute.
     pub home: Vec<u8>,
-    /// Registered targets: stable id, resolved absolute path, and how the path was resolved.
+    /// Registered targets: stable id, resolved absolute path, and how the path
+    /// was resolved; then the platform's context locations (personal folders,
+    /// `Source::Config`), whose path is empty when the configuration does not
+    /// establish them. One entry per registry evidence trace, in its order.
     pub targets: Vec<(&'static str, Vec<u8>, Source)>,
 }
 
@@ -44,7 +51,7 @@ pub struct RegistryContext {
 impl From<&crate::targets::Resolution> for RegistryContext {
     fn from(r: &crate::targets::Resolution) -> Self {
         Self {
-            locations: Locations::from_targets(&r.home, &r.targets),
+            locations: Locations::from_resolution(r),
             evidence: Some(r.evidence.clone()),
         }
     }
@@ -58,14 +65,29 @@ impl From<Locations> for RegistryContext {
     }
 }
 impl Locations {
-    pub fn from_targets(home: &Path, targets: &[Target]) -> Locations {
+    pub fn from_targets(
+        platform: crate::platform::Platform,
+        home: &Path,
+        targets: &[Target],
+    ) -> Locations {
         Locations {
+            platform: Some(platform),
             home: home.as_os_str().as_bytes().to_vec(),
             targets: targets
                 .iter()
                 .map(|t| (t.id, t.path.as_os_str().as_bytes().to_vec(), t.source))
                 .collect(),
         }
+    }
+
+    /// Targets, then context locations (an unresolved one has an empty path).
+    fn from_resolution(r: &crate::targets::Resolution) -> Locations {
+        let mut locations = Locations::from_targets(r.platform, &r.home, &r.targets);
+        locations.targets.extend(r.context.iter().map(|c| {
+            let path = c.path.as_ref().map(|p| p.as_os_str().as_bytes().to_vec());
+            (c.id, path.unwrap_or_default(), Source::Config)
+        }));
+        locations
     }
 
     fn location(&self, anchor: &str) -> Option<(&[u8], Option<Source>)> {
@@ -75,6 +97,7 @@ impl Locations {
         self.targets
             .iter()
             .find(|(id, _, _)| *id == anchor)
+            .filter(|(_, p, _)| !p.is_empty())
             .map(|(_, p, source)| (p.as_slice(), Some(*source)))
     }
 }
@@ -381,6 +404,9 @@ fn locations(
                 continue;
             }
             let rule = c.rule(lr.rule);
+            if rule.only.is_some() && rule.only != locs.platform {
+                continue;
+            }
             let pat: Vec<&[u8]> = acomps.iter().chain(lr.path.iter()).copied().collect();
             claimed.clear();
             best.clear();

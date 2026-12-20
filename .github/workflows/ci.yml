@@ -101,11 +101,21 @@ jobs:
         run: python3 -B scripts/release_candidate.py --check-notices
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
-      - name: Tests
+      - name: Tests (CLI, explorer goldens, pseudoterminal and probe suites included)
         shell: bash
         run: |
-          cargo test --locked --all-targets | tee "$RUNNER_TEMP/native.log"
+          cargo test --locked --all-targets 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 scripts/miri.py --native-log "$RUNNER_TEMP/native.log"
+          # The terminal suites compile to nothing on an unsupported target:
+          # require that they ran here.
+          for t in explore_draws_and_q_restores_the_terminal \
+            forced_exit_waits_for_a_restoration_in_progress \
+            terminal_capabilities_control_report_progress_and_exploration \
+            linux_explorer_offers_every_view_and_never_sweeps; do
+            grep -q "test $t ... ok" "$RUNNER_TEMP/native.log" || { echo "::error::$t did not pass"; exit 1; }
+          done
+          grep -q "probe_pty: selection contract held" "$RUNNER_TEMP/native.log" \
+            || { echo "::error::probe_pty did not run"; exit 1; }
       - name: Linux provider (mount fixtures, unprivileged native suite)
         # The fixtures need root; the suite runs as the runner user so the
         # permission cases execute. Any skipped case fails the step.
@@ -118,6 +128,7 @@ jobs:
             --include-ignored --nocapture 2>&1 | tee "$log"
           for t in mounts_boundaries_are_skipped mounts_explicit_roots_are_scanned \
             mounts_cross_devices_measures_mounted_entries \
+            mounts_capacity_of_the_loop_image mounts_stacked_mount_resolves_to_the_visible_one \
             automount_points_are_never_triggered \
             mode_zero_directory_is_permission_denied \
             unsearchable_directory_lists_unreadable_entries; do
@@ -129,6 +140,39 @@ jobs:
         run: sudo scripts/linux_mounts.sh teardown "$RUNNER_TEMP/mounts"
       - name: Build
         run: cargo build --locked --release
+      - name: CLI smoke (release binary, read-only parity)
+        shell: bash
+        run: |
+          set -u
+          B=target/release/sweep
+          $B version
+          $B --help >/dev/null
+          $B targets
+          $B targets --json | jq -e '.schema_version == 1 and .kind == "targets" and (.targets | length) == 26'
+          $B scan . --depth 1 --no-progress
+          $B scan . --json --no-progress | jq -e '.schema_version == 1 and .kind == "scan" and .scan.follow_symlinks == false'
+          $B files . --min-size 0 --top 5 --json | jq -e '(.files | length) == 5'
+          $B artifacts . --json --no-progress | jq -e '.schema_version == 1'
+          $B plan . --json --no-progress | jq -e '.schema_version == 1 and .kind == "plan" and .read_only and .selection.units == 0'
+          $B disk --json | jq -e '.schema_version == 1 and (.volumes | length) > 0'
+          expect() { want=$1; shift; set +e; "$@" >/dev/null 2>&1; got=$?; set -e; echo "$* -> $got"; test "$got" -eq "$want"; }
+          expect 2 $B scan . --follow-symlinks
+          expect 2 $B scan . --metadata-backend fstatat
+          expect 2 $B scan . --cross-devices
+          expect 2 $B explore . --cross-devices
+          expect 2 $B scan . --min-size lots
+          expect 2 $B --no-such-flag
+          expect 1 $B scan /nonexistent/sweep-ci
+          # Explorer: needs a terminal; never writes escape sequences to
+          # redirected output.
+          expect 1 $B explore . </dev/null
+          test -z "$($B explore . </dev/null 2>/dev/null)"
+          grep -q 'needs an interactive terminal' <<<"$($B explore . </dev/null 2>&1)"
+          for args in "scan . --no-progress" "scan . --json --no-progress" "files . --min-size 0" "plan . --no-progress" "disk"; do
+            read -r -a argv <<<"$args"
+            n=$($B "${argv[@]}" </dev/null 2>/dev/null | LC_ALL=C grep -c $'\x1b' || true)
+            echo "$args -> $n escape bytes"; test "$n" -eq 0
+          done
 
   deny:
     name: cargo-deny (advisories, licenses, bans, sources)
@@ -187,4 +231,4 @@ jobs:
           RUSTDOCFLAGS: -Zsanitizer=address
         run: >
           cargo +nightly test --locked --target x86_64-unknown-linux-gnu
-          --lib --test linux --test scanner
+          --lib --test linux --test scanner --test cli

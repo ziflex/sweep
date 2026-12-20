@@ -1,6 +1,7 @@
 //! Passive configuration. Parse only the keys still in contention.
 //! Each value and its evidence travel separately through the same resolver.
 use super::{ConfigError, Dependency, InputState, ReadConfig, Trace, observation::Inputs};
+use crate::platform::Platform;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -18,7 +19,19 @@ enum Syntax {
     Go,
     Npm,
     Brew,
+    UserDirs,
 }
+
+/// The `user-dirs.dirs` entries read on Linux: configuration key and
+/// `XDG_<TYPE>_DIR` type (registry `XDG_USER_DIRS`).
+const USER_DIRS: [(&str, &str); 6] = [
+    ("xdg:DESKTOP", "DESKTOP"),
+    ("xdg:DOWNLOAD", "DOWNLOAD"),
+    ("xdg:DOCUMENTS", "DOCUMENTS"),
+    ("xdg:MUSIC", "MUSIC"),
+    ("xdg:PICTURES", "PICTURES"),
+    ("xdg:VIDEOS", "VIDEOS"),
+];
 struct File {
     path: PathBuf,
     selector: Option<&'static str>,
@@ -27,6 +40,7 @@ struct File {
 }
 
 pub(super) fn read_all(
+    platform: Platform,
     home: &Path,
     env: &Inputs,
     read: &ReadConfig<'_>,
@@ -104,15 +118,24 @@ pub(super) fn read_all(
         home.join("Library/Application Support/go/env"),
         Syntax::Go,
     );
-    if file.selector.is_none() && !cfg!(target_os = "macos") {
-        let xdg = select(&["XDG_CONFIG_HOME"], home.join(".config"), Syntax::Go);
-        file.invalid |= xdg.invalid;
-        if xdg.path.is_absolute() {
-            file.path = xdg.path.join("go/env");
-            file.selector = xdg.selector;
-        } else {
-            file.path = home.join(".config/go/env");
+    // Linux: `os.UserConfigDir()/go/env`.
+    let xdg_config = |syntax, rel: &str| {
+        let mut xdg = select(&["XDG_CONFIG_HOME"], home.join(".config"), syntax);
+        // A relative value is invalid: Go and the XDG specification reject
+        // it, so the default stands in with a gap.
+        if !xdg.path.is_absolute() {
+            xdg.invalid = true;
+            xdg.selector = None;
+            xdg.path = home.join(".config");
         }
+        xdg.path.push(rel);
+        xdg
+    };
+    if file.selector.is_none() && platform == Platform::Linux {
+        let xdg = xdg_config(Syntax::Go, "go/env");
+        file.invalid |= xdg.invalid;
+        file.path = xdg.path;
+        file.selector = xdg.selector;
     }
     observe(&mut out, file, &go);
     let mut npm = Vec::new();
@@ -154,6 +177,13 @@ pub(super) fn read_all(
             );
         }
     }
+    if platform == Platform::Linux {
+        observe(
+            &mut out,
+            xdg_config(Syntax::UserDirs, "user-dirs.dirs"),
+            &USER_DIRS,
+        );
+    }
     out
 }
 
@@ -164,6 +194,9 @@ fn parse(
     home: &Path,
     stop: &dyn Fn() -> bool,
 ) -> (Option<String>, InputState) {
+    if let Syntax::UserDirs = syntax {
+        return user_dir(text, name, home, stop);
+    }
     let mut found = None;
     let mut malformed = false;
     for (i, raw) in text.lines().enumerate() {
@@ -172,7 +205,7 @@ fn parse(
         }
         let line = match syntax {
             Syntax::Go => raw.strip_suffix('\r').unwrap_or(raw),
-            Syntax::Npm | Syntax::Brew => raw.trim(),
+            Syntax::Npm | Syntax::Brew | Syntax::UserDirs => raw.trim(),
         };
         if matches!(syntax, Syntax::Npm) && line.starts_with('[') {
             break;
@@ -217,7 +250,7 @@ fn parse(
     let value = match syntax {
         // Preserve the original verbatim value, including probe suppression.
         Syntax::Go => Some(raw.to_owned()),
-        Syntax::Brew => raw.starts_with('/').then(|| raw.to_owned()),
+        Syntax::Brew | Syntax::UserDirs => raw.starts_with('/').then(|| raw.to_owned()),
         Syntax::Npm => {
             let v = raw.trim();
             let unquoted = v
@@ -245,4 +278,104 @@ fn parse(
             unsupported
         },
     )
+}
+
+/// One `XDG_<ty>_DIR` entry of `user-dirs.dirs`, read as
+/// `xdg_user_dir_lookup_with_fallback` (xdg-user-dirs 0.20,
+/// `xdg-user-dir-lookup.c`) reads it: 511-byte `fgets` pieces without the
+/// newline, leading blanks, `XDG_<ty>_DIR`, blanks, `=`, blanks, then a
+/// quoted value that starts with `$HOME/` (joined to the home directory) or
+/// `/`, copied up to the closing quote with backslash escapes; the last
+/// such line wins and other lines are ignored.
+///
+/// A matching assignment the reference skips or reads differently from the
+/// shell syntax the file imitates makes the entry `Unsupported`: an
+/// unquoted, `${HOME}`, `~`, relative or unterminated value, a NUL, or text
+/// after the closing quote. A directory equal to the home directory is how
+/// `xdg-user-dirs-update` disables an entry: `Disabled`, no location.
+pub(super) fn user_dir(
+    text: &str,
+    ty: &str,
+    home: &Path,
+    stop: &dyn Fn() -> bool,
+) -> (Option<String>, InputState) {
+    use std::os::unix::ffi::OsStrExt;
+    /// `char buffer[512]` read with `fgets`.
+    const PIECE: usize = 511;
+    let blanks = |p: &[u8]| -> usize { p.iter().take_while(|&&b| b == b' ' || b == b'\t').count() };
+    let unsupported = InputState::Error(ConfigError::Unsupported);
+    let mut found = None;
+    let mut rejected = false;
+    let pieces = text
+        .as_bytes()
+        .split(|&b| b == b'\n')
+        .flat_map(|line| line.chunks(PIECE));
+    for (i, piece) in pieces.enumerate() {
+        if i % 256 == 0 && stop() {
+            return (None, InputState::Error(ConfigError::Cancelled));
+        }
+        let p = &piece[blanks(piece)..];
+        let Some(p) = p
+            .strip_prefix(b"XDG_")
+            .and_then(|p| p.strip_prefix(ty.as_bytes()))
+            .and_then(|p| p.strip_prefix(b"_DIR"))
+        else {
+            continue;
+        };
+        let p = &p[blanks(p)..];
+        let Some(p) = p.strip_prefix(b"=") else {
+            continue;
+        };
+        let p = &p[blanks(p)..];
+        let (mut value, p) = match p.strip_prefix(b"\"") {
+            Some(q) if q.starts_with(b"$HOME/") => {
+                let mut v = home.as_os_str().as_bytes().to_vec();
+                v.push(b'/');
+                (v, &q[6..])
+            }
+            Some(q) if q.starts_with(b"/") => (Vec::new(), q),
+            _ => {
+                rejected = true;
+                continue;
+            }
+        };
+        let mut rest = None;
+        let mut j = 0;
+        while j < p.len() {
+            match p[j] {
+                b'"' => {
+                    rest = Some(&p[j + 1..]);
+                    break;
+                }
+                b'\\' if j + 1 < p.len() => {
+                    value.push(p[j + 1]);
+                    j += 2;
+                }
+                b => {
+                    value.push(b);
+                    j += 1;
+                }
+            }
+        }
+        let trailing = rest.is_none_or(|r| r.iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r')));
+        if trailing || value.contains(&0) {
+            rejected = true;
+            continue;
+        }
+        found = Some(value);
+    }
+    if rejected {
+        return (None, unsupported);
+    }
+    let Some(value) = found else {
+        return (None, InputState::NoKey);
+    };
+    let Ok(value) = String::from_utf8(value) else {
+        return (None, unsupported);
+    };
+    let path = super::clean(&value);
+    if home.to_str().is_some_and(|h| super::clean(h) == path) {
+        return (None, InputState::Disabled);
+    }
+    (path.to_str().map(str::to_owned), InputState::Value)
 }

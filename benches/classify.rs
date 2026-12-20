@@ -230,6 +230,7 @@ fn build(root: Dir, s: &Shape) -> Arc<ScanResult> {
 
 fn locations() -> Locations {
     Locations {
+        platform: Some(sweep::platform::Platform::Darwin),
         home: b"/r/home".to_vec(),
         targets: Vec::new(),
     }
@@ -501,6 +502,7 @@ fn explorer(res: &Arc<ScanResult>, locs: &Locations) -> App {
         home: PathBuf::from("/home/u"),
         now: std::time::UNIX_EPOCH + Duration::from_secs(1_700_100_000),
         theme: sweep::tui::Theme::Terminal,
+        platform: sweep::platform::Platform::Darwin,
     };
     let mut a = App::new(cfg, Instant::now());
     a.update(Msg::Resize(200, 60), Instant::now());
@@ -767,12 +769,17 @@ fn path_result(
 /// Registered locations as target discovery resolves them for `/r/home`.
 fn registered_locations() -> Locations {
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/r/home"),
         getenv: &|_| None,
         read_file: &|_| None,
         probe: None,
     });
-    Locations::from_targets(std::path::Path::new("/r/home"), &targets)
+    Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/r/home"),
+        &targets,
+    )
 }
 
 /// Resolution of registered locations: a large home with several tool

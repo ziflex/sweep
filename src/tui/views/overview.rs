@@ -98,7 +98,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         } else {
             ("complete".to_string(), false)
         };
-        let (volume, note) = volume_lines(d, w, t);
+        let (volume, note) = volume_lines(d, w, t, app.platform);
         vec![
             Line::from(vec![
                 Span::raw(format!(
@@ -281,7 +281,12 @@ pub(super) fn free_now(v: &Volume) -> String {
 }
 
 /// Keep the figures whole even at 40 columns. Help lists every full mount.
-fn volume_lines(d: &Loaded, w: usize, t: Theme) -> (Line<'static>, Line<'static>) {
+fn volume_lines(
+    d: &Loaded,
+    w: usize,
+    t: Theme,
+    platform: crate::platform::Platform,
+) -> (Line<'static>, Line<'static>) {
     const OVERLAP: &str = " Estimate includes Free now.";
     let dim = |s: &str| Line::styled(text::fit(s, w).into_owned(), t.dim());
     let mut note = exclusions(d);
@@ -340,14 +345,25 @@ fn volume_lines(d: &Loaded, w: usize, t: Theme) -> (Line<'static>, Line<'static>
                 s.push_str(OVERLAP);
             }
             s
-        } else if text::width(report::MACOS_SPACE) < w {
-            let mut s = format!(" {}", report::MACOS_SPACE);
-            if inline && text::width(&s) + text::width(OVERLAP) <= w {
-                s.push_str(OVERLAP);
-            }
-            s
         } else {
-            " macOS may count caches it can clear".into()
+            // What Free now leaves out, at most one line.
+            let (full, short) = match platform {
+                crate::platform::Platform::Darwin => {
+                    (report::MACOS_SPACE, " macOS may count caches it can clear")
+                }
+                crate::platform::Platform::Linux => {
+                    (report::LINUX_SPACE, " Reserved space is not in Free now")
+                }
+            };
+            if text::width(full) < w {
+                let mut s = format!(" {full}");
+                if inline && text::width(&s) + text::width(OVERLAP) <= w {
+                    s.push_str(OVERLAP);
+                }
+                s
+            } else {
+                short.into()
+            }
         };
     } else if let Some(estimate) = estimate.filter(|_| !inline) {
         // Exclusions keep their line; add the estimate, or a pointer to

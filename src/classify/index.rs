@@ -257,6 +257,12 @@ pub struct Classification {
 }
 
 impl Classification {
+    /// The platform whose conventions labelled the result (its location
+    /// context's; `None`: only platform-neutral rules fired).
+    pub fn platform(&self) -> Option<crate::platform::Platform> {
+        self.locations.locations.platform
+    }
+
     pub(crate) fn new(
         scan: ScanIdentity,
         generation: u64,

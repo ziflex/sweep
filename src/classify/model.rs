@@ -61,6 +61,7 @@ name_enum! {
         Personal => "personal",
         Cloud => "cloud",
         Generic => "generic",
+        Linux => "linux",
     }
 }
 
@@ -84,6 +85,27 @@ impl Ecosystem {
             Ecosystem::Personal => "Personal data",
             Ecosystem::Cloud => "Cloud storage",
             Ecosystem::Generic => "Generic",
+            Ecosystem::Linux => "Linux system and application data",
+        }
+    }
+
+    /// The ecosystems whose rules can describe something on `platform`, in
+    /// declaration order: macOS never offers `linux`, and Linux offers
+    /// neither `macos` nor `cloud` (every rule of theirs describes a macOS
+    /// location).
+    pub fn offered(platform: crate::platform::Platform) -> &'static [Ecosystem] {
+        use Ecosystem::*;
+        const DARWIN: &[Ecosystem] = &[
+            Codex, Claude, Rust, Go, Node, Jvm, Python, Cpp, Apple, Homebrew, Testing, Ide, Git,
+            Macos, Personal, Cloud, Generic,
+        ];
+        const LINUX: &[Ecosystem] = &[
+            Codex, Claude, Rust, Go, Node, Jvm, Python, Cpp, Apple, Homebrew, Testing, Ide, Git,
+            Personal, Generic, Linux,
+        ];
+        match platform {
+            crate::platform::Platform::Darwin => DARWIN,
+            crate::platform::Platform::Linux => LINUX,
         }
     }
 }
@@ -467,6 +489,10 @@ pub struct Rule {
     /// Below a match, project discovery stops: contents of dependency
     /// stores, build outputs and caches are not projects of their own.
     pub opaque: bool,
+    /// The only platform whose conventions the rule describes; `None`: every
+    /// platform. A platform rule fires only in a context of that platform
+    /// (`Locations::platform`); a context without a platform fires none.
+    pub only: Option<crate::platform::Platform>,
     pub place: Place,
     /// The kind of entry the rule describes. A path or name occupied by an
     /// entry of another kind (a file where a directory is documented, a
@@ -480,6 +506,18 @@ pub struct Rule {
 impl Rule {
     pub const fn opaque(mut self) -> Rule {
         self.opaque = true;
+        self
+    }
+
+    /// Describes a macOS convention only.
+    pub const fn darwin(mut self) -> Rule {
+        self.only = Some(crate::platform::Platform::Darwin);
+        self
+    }
+
+    /// Describes a Linux convention only.
+    pub const fn linux(mut self) -> Rule {
+        self.only = Some(crate::platform::Platform::Linux);
         self
     }
 

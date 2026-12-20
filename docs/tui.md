@@ -4,7 +4,9 @@ The keyboard-driven explorer uses one immutable result to navigate, sort,
 filter, search, inspect and mark entries. Marking changes nothing on disk.
 Only [manual Sweep](#manual-sweep) can delete entries, after explicit
 confirmation. Rescans and live inspections make new observations.
-Cargo Review is separate and cannot delete anything.
+Cargo Review is separate and cannot delete anything. On Linux the explorer
+is read-only: it offers neither Sweep nor live inspection
+([Linux](#linux)).
 
 ```bash
 sweep                         # explore the default targets in Midnight
@@ -1035,6 +1037,47 @@ appear while the interface keeps responding.
 When idle (no scan running, no input) the event loop blocks in `select!`
 without a timer; the 250 ms tick runs only while a scan is in progress.
 
+## Linux
+
+`sweep explore` and bare `sweep` on an interactive terminal open the same
+explorer on Linux, over the [Linux default targets](targets.md#linux) or
+the directories you name. All seven views are offered, including Largest
+Files (`3`), the artifacts view with Linux labels (`6`) and Cargo Review
+(`7`, `p`). The ecosystem filter cycles through the ecosystems that can
+occur on Linux. Terminal handling, signals and restoration are the same.
+
+The explorer is read-only on Linux:
+
+* **No Sweep.** Marks build a selection for its figures only. The
+  Selection header says nothing is deleted, the footer offers no `W`, and
+  `W` leaves the selection and the screen unchanged with the message
+  `Sweep is not available on Linux · the explorer is read-only`.
+* **No live inspection.** Review prepares, filters, selects and summarizes
+  potential Cargo units as on macOS, but `L` is not offered and shows
+  `Review is read-only on Linux · live inspection is not available`; no
+  inspector is installed, so live requirements stay outstanding.
+* **Help** omits the Sweep, report, refresh and `L` keys, and its notes
+  name reflinks instead of APFS clones.
+* **Diagnostics** (`e`) works as on macOS. *Operation not permitted*
+  names a security module (SELinux, AppArmor), a sandbox or another
+  system rule instead of privacy controls. An immutable or append-only
+  attribute can also cause it. *Automount not entered* lists directories
+  sweep did not open because opening them would mount a filesystem
+  (`automount_not_triggered`); mount one, then scan its path.
+* **Capacity.** Overview and Help show Free now from `statvfs` with the
+  [Linux notes](accounting.md#free-now-on-linux-rust): space reserved for
+  the superuser is in neither Free now nor Used, user and group quotas are
+  not reflected, mounts of one device share space, and Btrfs free space is
+  an estimate. There is no estimate for important writes.
+
+`--cross-devices` and `--metadata-backend` are usage errors on Linux, as
+for every command.
+
+The pseudoterminal suites (`tests/tui_pty.rs`, `tests/probe_pty.rs`) run on
+Linux as on Apple silicon. Linux checks `3`, `4`, `7`, `V`, `L`, `W` and help
+on a real terminal. Its capability test names its paths, because bare `sweep`
+reads the fixed `/tmp` and `/var/tmp` targets, which no fake `HOME` hides.
+
 ## Known limitations
 
 * The first Diagnostics request stores a path and issue per record, plus
@@ -1050,7 +1093,7 @@ without a timer; the 250 ms tick runs only while a scan is in progress.
 * Unique figures depend on the scan's first-sighting attribution
   ([accounting.md](accounting.md)); the selection-local figure does not.
 * The terminal must support the alternate screen and bracketed paste (all
-  common macOS terminals do). Mouse input is not used.
+  common macOS and Linux terminal emulators do). Mouse input is not used.
 * A result is a snapshot: entries changed after the scan are not reflected
   until `r`. A selection is not revalidated against the filesystem between
   scans.

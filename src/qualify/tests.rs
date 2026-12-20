@@ -441,6 +441,7 @@ fn q21_to_27_writer_and_coverage_are_independent() {
 fn q16_new_protected_registered_content_is_reported() {
     let mut f = Fixture::new();
     let locs = Locations {
+        platform: Some(crate::platform::Platform::Darwin),
         home: b"/home/synthetic".to_vec(),
         targets: vec![(
             "ai.codex.home",
@@ -504,6 +505,7 @@ fn mount_evidence_and_policy_drift_only_contradict_their_own_checks() {
     );
     f.failed = None;
     f.locations = Some(Locations {
+        platform: Some(crate::platform::Platform::Darwin),
         home: b"/changed".to_vec(),
         targets: vec![],
     });
@@ -742,6 +744,7 @@ fn q7a_11_sibling_failure_keeps_protected_evidence() {
     let p = f.plan(&Locations::default());
     f.denied = Some(target.join("zzz"));
     f.locations = Some(Locations {
+        platform: Some(crate::platform::Platform::Darwin),
         home: b"/home/synthetic".to_vec(),
         targets: vec![(
             "ai.codex.home",
@@ -939,6 +942,7 @@ fn context(
 ) -> RegistryContext {
     use crate::targets::*;
     let r = resolve_observed(
+        crate::platform::Platform::Darwin,
         "/home/fixture".into(),
         &|k| vars.iter().find(|v| v.0 == k).map(|v| v.1.into()),
         &|p, _| {
@@ -1269,6 +1273,7 @@ fn r2a_protection_survives_rebinding() {
     ] {
         let mut f = rebound_fixture();
         f.locations = Some(Locations {
+            platform: Some(crate::platform::Platform::Darwin),
             home: b"/fixture".to_vec(),
             targets: vec![(
                 "ai.codex.home",
@@ -1481,6 +1486,7 @@ fn r2_forest_and_projection_agree() {
             records.reverse();
         }
         f.locations = Some(Locations {
+            platform: Some(crate::platform::Platform::Darwin),
             home: b"/fixture".to_vec(),
             targets: vec![(
                 "rust.cargo",
@@ -1612,6 +1618,7 @@ fn r2_exact_and_unobserved_attachments() {
         // The live registry assigns a protected rule through only the alias.
         // No directory in the unrecorded gap is available to this observer.
         f.locations = Some(Locations {
+            platform: Some(crate::platform::Platform::Darwin),
             home: b"/fixture".to_vec(),
             targets: vec![(
                 "ai.codex.home",
@@ -1664,6 +1671,7 @@ fn r2_alias_drift_and_independent_gaps() {
     );
     f.next_mounts = None;
     f.locations = Some(Locations {
+        platform: Some(crate::platform::Platform::Darwin),
         home: b"/fixture".to_vec(),
         targets: vec![(
             "rust.cargo",
@@ -1690,6 +1698,7 @@ fn r2_alias_drift_and_independent_gaps() {
     assert_ne!(protection(&u), Q::Satisfied);
     f.dirs.get_mut(alias).unwrap().meta.btime = 0;
     f.locations = Some(Locations {
+        platform: Some(crate::platform::Platform::Darwin),
         home: b"/different".to_vec(),
         targets: vec![],
     });
@@ -1766,6 +1775,7 @@ fn r2_cancellation_and_competing_view() {
     // The unrelated spelling now reaches the reviewed unit. Replay under
     // that fresh binding can reveal positive evidence even during conflict.
     f.locations = Some(Locations {
+        platform: Some(crate::platform::Platform::Darwin),
         home: b"/fixture".to_vec(),
         targets: vec![(
             "ai.codex.home",

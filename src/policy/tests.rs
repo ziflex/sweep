@@ -247,6 +247,38 @@ fn p3_protected_credentials_and_configuration() {
 }
 
 #[test]
+fn personal_folders_named_by_user_dirs_are_protected_on_linux() {
+    let mut fx = Fx::new(LINUX_HOME);
+    fx.file(b"Docs/report.txt", 4)
+        .file(b"Bilder/a.png", 4)
+        .file(b"Documents/notes.txt", 4)
+        .file(b".cache/app/blob", 4);
+    let res = fx.build();
+    let c = classify(&res, &linux_locations(), 1, &cancel_never).unwrap();
+    let reg = builtin();
+    for p in ["/home/u/Docs", "/home/u/Bilder"] {
+        let a = assess_in(&res, &c, &reg, p);
+        assert_eq!(a.disposition, Protected, "{p}: {a:?}");
+        assert_eq!(policy_ids(&reg, &a), ["personal-data.xdg"], "{p}");
+        assert!(a.preconditions.contains(P::LossAcknowledged));
+        assert_eq!(a.capability, Capability::Unsupported);
+        check_invariants(&a);
+    }
+    // The home directory holds them, so it is protected too.
+    let a = assess_in(&res, &c, &reg, "/home/u");
+    assert_eq!(a.disposition, Protected, "{a:?}");
+    // Negative controls: a folder with a macOS personal name is not
+    // personal on Linux without user-dirs.dirs, and the XDG cache has no
+    // policy.
+    for p in ["/home/u/Documents", "/home/u/.cache"] {
+        let a = assess_in(&res, &c, &reg, p);
+        assert_eq!(a.disposition, Unknown, "{p}: {a:?}");
+        assert!(policy_ids(&reg, &a).is_empty(), "{p}");
+        check_invariants(&a);
+    }
+}
+
+#[test]
 fn p4_ambiguous_classification_is_never_affirmative() {
     let mut fx = Fx::new(HOME);
     fx.file(b"mix/Cargo.toml", 1)

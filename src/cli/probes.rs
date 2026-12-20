@@ -94,6 +94,7 @@ mod tests {
         let task = std::thread::spawn(move || {
             let stop = || cancel.is_cancelled();
             targets::resolve_observed(
+                crate::platform::Platform::Darwin,
                 "/fixture".into(),
                 &|_| None,
                 &|_, _| {

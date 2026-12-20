@@ -52,8 +52,9 @@ merge or delete it from here.
    descriptors ≤ 2 × workers), the frontier holds paths only. New concurrency needs a test that bounds it.
 7. **Platform isolation and `unsafe`.** OS-specific code lives in
    `src/platform/darwin` and `src/platform/linux` (plus
-   `src/platform/localtime.rs`). Other modules stay OS-agnostic and testable
-   with `testkit::MemFs`. `unsafe` is allowed only in `src/platform/darwin`
+   `src/platform/localtime.rs` and the shared `src/platform/signals.rs`).
+   Other modules stay OS-agnostic and testable with `testkit::MemFs`; they
+   receive `platform::Platform` as a value and never test the build target. `unsafe` is allowed only in `src/platform/darwin`
    and `localtime.rs` (`src/platform/linux` forbids it and never falls back
    to weaker link or mount checks), one operation per block (`multiple_unsafe_ops_per_block`), each
    with a `// SAFETY:` comment (`undocumented_unsafe_blocks`), and listed in the
@@ -222,7 +223,8 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Dependency policy | `cargo deny check` |
 | Miri (portable library) | `python3 scripts/miri.py` ([qualification and inventory](docs/miri.md)) |
 | Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
-| Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
+| Explorer pty tests | `cargo test --test tui_pty` and `cargo test --test probe_pty` (macOS arm64 and Linux; `-- --ignored` adds bare `sweep`, which reads system default targets) |
+| Linux CLI smoke | the *CLI smoke* step of the `linux` job in `.github/workflows/ci.yml` (release binary on the checkout; `targets` and `disk` read metadata only) |
 
 ## Verification requirements before a change is done
 
@@ -243,8 +245,10 @@ The toolchain is pinned in `rust-toolchain.toml`.
   the metadata of `/`, `/proc`, `/proc/self` and `/dev/null`, lists its own
   `/proc/self/fd` and `/proc/self/mountinfo`, and its ignored mount suite
   uses only the fixtures of `scripts/linux_mounts.sh` (including its systemd
-  automount, which no test may trigger). GNU `du` is used by the qualification script
-  only, never by a test.
+  automount, which no test may trigger). The Linux capacity tests
+  (`platform::linux::mounts` and the mount suite) also read the `statvfs`
+  figures of the local mounts that table lists, never their contents. GNU
+  `du` is used by the qualification script only, never by a test.
 * Concurrency tests use gates/barriers in `MemFs`, not sleeps.
 * Explorer behaviour is tested without a terminal through `tui::Harness`
   (real runtime, `Engine<MemFs>`, ratatui `TestBackend`); never set

@@ -246,11 +246,22 @@ mod tests {
         Pid::from_raw(raw).expect("non-zero pid")
     }
 
-    /// The process has gone (killed and reaped by init) within `PROMPT`.
+    /// The process has gone within `PROMPT`: killed and reaped by init, or
+    /// a zombie that an init which does not reap (in some containers) keeps
+    /// (Linux `/proc/<pid>/stat` state `Z` or `X`).
     fn gone(pid: Pid) -> bool {
+        let zombie = || {
+            std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero()))
+                .ok()
+                .and_then(|s| {
+                    s.rsplit_once(')')
+                        .map(|(_, state)| state.trim_start().starts_with(['Z', 'X']))
+                })
+                .unwrap_or(false)
+        };
         let end = Instant::now() + PROMPT;
         while Instant::now() < end {
-            if rustix::process::test_kill_process(pid) == Err(Errno::SRCH) {
+            if rustix::process::test_kill_process(pid) == Err(Errno::SRCH) || zombie() {
                 return true;
             }
             std::thread::yield_now();

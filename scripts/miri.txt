@@ -5,8 +5,11 @@ classify::model::tests::names_round_trip
 
 A rule-table Check typed anchors, descriptor kinds and rule keys before indexed lookups.
 classify::rules::tests::anchors_exist_in_the_target_registry
+classify::rules::tests::applicable_rules_count_each_platform
 classify::rules::tests::described_entry_kinds_are_audited
 classify::rules::tests::ids_are_unique_and_well_formed
+classify::rules::tests::location_rules_on_linux_cite_linux_evidence
+classify::rules::tests::offered_ecosystems_match_the_rules
 
 C rule-docs Repeated Markdown searches check published rule IDs and sources. The live rule table stays covered.
 classify::rules::tests::rules_are_documented
@@ -64,9 +67,12 @@ classify::tests::generic_names_are_never_classified_alone
 classify::tests::git_directories_and_worktree_files_are_both_repository_data
 classify::tests::gradle_build_needs_gradle_markers
 classify::tests::incorrectly_typed_corroboration_does_not_raise_confidence
+classify::tests::linux_rules_describe_a_linux_context
+classify::tests::linux_temporary_directories_are_labelled
 classify::tests::markers_without_metadata_prove_nothing
 classify::tests::nested_projects_and_monorepos
 classify::tests::node_modules_by_evidence
+classify::tests::platform_rules_fire_only_in_their_platform_context
 classify::tests::project_markers_inside_opaque_stores_do_not_create_projects
 classify::tests::registered_locations_and_layouts
 classify::tests::registered_locations_occupied_by_the_wrong_kind_are_not_labelled
@@ -88,6 +94,7 @@ classify::tests::derived_data_is_bound_to_one_scan_result
 classify::tests::effective_agrees_with_the_summary_walk_on_every_entry
 classify::tests::engine_reads_only_the_result
 classify::tests::every_consumer_agrees_with_effective_on_every_entry
+classify::tests::linux_classification_is_independent_of_tree_layout
 classify::tests::review_classification_rejects_foreign_point_lookups
 classify::tests::shared_and_cloned_representations_keep_their_binding
 
@@ -169,7 +176,8 @@ platform::tests::errno_text_is_stable_and_clean
 platform::tests::listing_sorts_bytewise
 platform::tests::messages_match_go_wording
 
-A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow, refuse automounts and other objects before a directory is opened, and decide the capability probe from returned errors and masks.
+A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow, refuse automounts and other objects before a directory is opened or a configuration prefix is bound through, and decide the capability probe from returned errors and masks.
+platform::linux::config::tests::automount_prefixes_are_never_bound_through
 platform::linux::statx::tests::allocation_overflow_is_rejected
 platform::linux::statx::tests::automount_attribute_marks_the_record
 platform::linux::statx::tests::complete_records_convert_by_kind
@@ -190,6 +198,13 @@ platform::linux::reader::tests::failure_after_a_partial_listing_keeps_what_was_r
 platform::linux::reader::tests::interrupted_fills_are_retried_within_a_bound
 platform::linux::reader::tests::other_mount_ids_are_mount_points
 platform::linux::reader::tests::removed_directory_is_an_error_not_an_empty_listing
+
+A mountinfo Parse mount table records strictly: optional fields, octal escapes to raw bytes, an empty mount source as the only empty field, stacked and bind records, large tables, and whole-table rejection of malformed, truncated or repeated records.
+platform::mountinfo::tests::escapes_decode_to_raw_bytes
+platform::mountinfo::tests::large_tables_parse_in_order
+platform::mountinfo::tests::malformed_tables_are_rejected
+platform::mountinfo::tests::records_and_optional_fields
+platform::mountinfo::tests::stacked_and_bind_mounts_are_separate_records
 
 C linux-wording The capability message is a static text search. Its errno wording is covered by platform::tests::errno_text_is_stable_and_clean under Miri.
 platform::linux::tests::capability_errors_explain_the_requirement
@@ -274,6 +289,7 @@ policy::tests::p6_inherited_classification_is_never_regenerable
 policy::tests::p7_contextual_labels_never_qualify_the_enclosing_artifact
 policy::tests::p8_unknown_tool_version_requires_establishing_it
 policy::tests::p9_unverified_layouts_stay_conditional_or_restrictive
+policy::tests::personal_folders_named_by_user_dirs_are_protected_on_linux
 policy::tests::policies_follow_the_kind_of_what_they_describe
 
 C debug-text A4 scans derived Debug strings. The unrelated-trees metamorphic test assesses the same rich scan with the same release.
@@ -391,7 +407,8 @@ tui::text::tests::hostile_names_are_escaped
 tui::views::details::tests::wrap_respects_width_and_never_splits_wide_characters
 tui::views::tests::broom_requires_clear_space
 
-A scan-diagnostics Keep sparse issue ownership, raw path order, warning flags and cancellation independent of rendered names.
+A scan-diagnostics Keep sparse issue ownership, raw path order, warning flags and cancellation independent of rendered names; give an automount refusal its own cause.
+tui::diagnostics::tests::automount_refusal_is_its_own_cause
 tui::diagnostics::tests::raw_order_warning_flags_and_cancellation_preserve_distinct_sources
 
 A query-index Traverse path stacks and account for shared and uncertain links in the query layer.
@@ -422,8 +439,24 @@ tui::terminal::tests::the_owner_does_not_wait_for_its_own_operation
 
 A target-input Exercise valid and malformed configuration parsing and scoped parallel callbacks with fake probes.
 targets::tests::config_files
+targets::tests::linux_configuration_files
+targets::tests::linux_context_locations_come_from_user_dirs
 targets::tests::malformed_configuration_falls_back
 targets::tests::probes_run_in_parallel
+targets::tests::user_dirs_syntax
+
+A config-walk Bind configuration paths component by component over an in-memory namespace: step and link bounds, link destinations, absence, rejected kinds, changes between steps, cancellation and error meaning.
+targets::walk::tests::a_missing_birth_time_makes_the_observation_incomplete
+targets::walk::tests::a_missing_destination_is_not_absence
+targets::walk::tests::cancellation_is_observed_at_every_step
+targets::walk::tests::changes_between_steps_are_detected
+targets::walk::tests::errors_map_by_meaning
+targets::walk::tests::links_are_followed_by_destination_and_recorded
+targets::walk::tests::only_regular_files_are_read
+targets::walk::tests::present_and_absent_files
+targets::walk::tests::relative_paths_resolve_against_the_working_directory
+targets::walk::tests::stages_are_reported_in_order
+targets::walk::tests::walks_are_bounded
 
 A probe-admission Close admission against concurrent acquisition and drain only admitted supervisors, never a callback retained by a blocked read.
 cli::probes::tests::close_rejects_new_work_while_admitted_supervisors_drain
@@ -432,6 +465,10 @@ cli::probes::tests::shutdown_ignores_a_callback_held_by_a_blocked_read
 native cliPresentation wording, column defaults and CLI dispatch use native CLI tests. Escaping is covered in text.
 cli::progress::tests::line_is_sanitized_truncated_and_abbreviated
 cli::progress::tests::width_from_columns
+cli::routes::tests::darwin_offers_every_route
+cli::routes::tests::help_describes_the_platform
+cli::routes::tests::linux_offers_every_route_without_darwin_only_flags
+cli::routes::tests::linux_refuses_darwin_only_flags_on_every_route
 cli::tests::report_only_options_select_the_report
 
 A explorer-theme Resolve injected OS strings, including invalid Unicode and conflicting no-colour settings.
@@ -441,6 +478,11 @@ native calendar The local date conversion requires localtime_r, unavailable in i
 platform::localtime::tests::formats_a_date
 
 native files Requires real descriptors, file replacement, FIFOs, sockets or symlink fixtures.
+platform::linux::config::tests::binding_and_content_races
+platform::linux::config::tests::links_absence_and_rejections
+platform::linux::config::tests::missing_birth_time_is_incomplete
+platform::linux::config::tests::relative_paths_follow_the_working_directory
+platform::linux::config::tests::search_only_prefixes_bind
 targets::file::tests::concurrent_replacement_is_detected
 targets::file::tests::fifo_without_writer_does_not_block
 targets::file::tests::growing_while_read_is_rejected
@@ -450,7 +492,13 @@ targets::file::tests::small_empty_and_exact_limit
 targets::file::tests::sockets_devices_and_directories_are_rejected
 targets::file::tests::symlink_to_regular_file_is_followed
 
+native mounts Reads this process's procfs mount table, statx mount IDs and statvfs figures of real mounts. The table parser runs under Miri in mountinfo.
+platform::linux::mounts::tests::a_directory_reports_the_figures_of_its_filesystem
+platform::linux::mounts::tests::the_listing_measures_only_local_visible_mounts
+platform::linux::mounts::tests::the_table_describes_this_process
+
 native processes Requires native child processes, process groups, signals or descriptor accounting.
+platform::signals::tests::one_worker_drains_distinct_pending_signals_and_stops
 targets::probe::tests::cancellation_either_side_of_spawn
 targets::probe::tests::cancellation_is_prompt
 targets::probe::tests::descendant_escaping_the_group_cannot_pin_the_probe
@@ -469,6 +517,9 @@ targets::tests::env_overrides
 targets::tests::fixed_brew_cache_skips_only_shadowed_sources
 targets::tests::garbage_probe_output_is_ignored
 targets::tests::go_clean_semantics
+targets::tests::linux_defaults
+targets::tests::linux_registry_invariants
+targets::tests::linux_xdg_overrides
 targets::tests::no_probe_runs_without_a_probe_function
 targets::tests::npmrc_env_expansion_is_not_reproduced
 targets::tests::probe_skipped_when_config_file_answers
@@ -498,6 +549,7 @@ tui::terminal::tests::a_failed_write_is_reported_once
 A registry-observation Check key selection, input ownership, parser boundaries, historical provenance and independent contradictions.
 targets::tests::registry_shadowing_and_derived_dependencies
 targets::tests::observation_gaps_are_typed_and_local
+targets::tests::linux_invalid_xdg_values_fall_back_with_a_gap
 qualify::tests::registry_provenance_and_historical_fallback
 qualify::tests::registry_gap_keeps_drift_protection_and_mount_evidence
 

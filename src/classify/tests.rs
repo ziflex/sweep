@@ -1239,6 +1239,216 @@ fn nothing_in_the_vocabulary_makes_a_policy_claim() {
     }
 }
 
+// ---------------------------------------------------------------------
+// Platforms
+
+/// A Linux home with XDG layouts, editor data and folders that are
+/// personal on macOS by name.
+fn linux_home() -> Fx {
+    let mut fx = Fx::new(LINUX_HOME);
+    fx.file(b".cache/fontconfig/x", 3)
+        .file(b".cache/JetBrains/IntelliJIdea2026.1/caches/c", 5)
+        .file(b".cache/JetBrains/IntelliJIdea2026.1/log/idea.log", 2)
+        .file(b".cache/ms-playwright/chromium/x", 4)
+        .file(b".config/JetBrains/IntelliJIdea2026.1/options/x.xml", 1)
+        .file(b".config/Code/User/settings.json", 1)
+        .file(b".config/Code/Cache/data_0", 6)
+        .file(b".config/Code/CachedData/abc/x", 6)
+        .file(b".config/Code/CachedExtensionVSIXs/e.vsix", 6)
+        .file(b".config/Code/logs/main.log", 1)
+        .file(b".config/app/conf", 1)
+        .file(b".local/share/JetBrains/IntelliJIdea2026.1/plugin/p.jar", 7)
+        .file(b".local/share/app/db", 2)
+        .file(b".local/state/app/history", 2)
+        .file(b".vscode/extensions/ext-1.0/package.json", 1)
+        .file(b".cargo/registry/cache/x.crate", 3)
+        .file(b"Docs/report.txt", 4)
+        .file(b"Bilder/a.png", 4)
+        .file(b"Documents/notes.txt", 4)
+        .file(b"Desktop/todo.txt", 1)
+        .file(b"Library/Mobile Documents/x", 1);
+    fx
+}
+
+#[test]
+fn linux_rules_describe_a_linux_context() {
+    let res = linux_home().build();
+    let c = classify(&res, &linux_locations(), 1, &cancel_never).unwrap();
+    let at = |p: &str| primary(&res, &c, &format!("/home/u/{p}"));
+    assert_eq!(at(".cache"), Some(("linux.xdg-cache", Recognized, true)));
+    assert_eq!(at(".config"), Some(("linux.xdg-config", Recognized, true)));
+    assert_eq!(
+        at(".local/share"),
+        Some(("linux.xdg-data", Recognized, true))
+    );
+    assert_eq!(
+        at(".local/state"),
+        Some(("linux.xdg-state", Recognized, true))
+    );
+    assert_eq!(
+        at(".cache/fontconfig/x"),
+        Some(("linux.xdg-cache", Inferred, false))
+    );
+    assert_eq!(
+        at(".cache/JetBrains"),
+        Some(("ide.jetbrains-cache-xdg", Inferred, true))
+    );
+    assert_eq!(
+        at(".cache/JetBrains/IntelliJIdea2026.1/log"),
+        Some(("ide.jetbrains-logs-xdg", Inferred, true))
+    );
+    assert_eq!(
+        at(".cache/ms-playwright"),
+        Some(("testing.playwright-xdg", Recognized, true))
+    );
+    assert_eq!(
+        at(".config/JetBrains"),
+        Some(("ide.jetbrains-config-xdg", Inferred, true))
+    );
+    assert_eq!(
+        at(".local/share/JetBrains"),
+        Some(("ide.jetbrains-data-xdg", Inferred, true))
+    );
+    for (p, id) in [
+        (".config/Code", "ide.vscode-data-xdg"),
+        (".config/Code/Cache", "ide.vscode-cache-xdg"),
+        (".config/Code/CachedData", "ide.vscode-cached-data-xdg"),
+        (
+            ".config/Code/CachedExtensionVSIXs",
+            "ide.vscode-vsix-cache-xdg",
+        ),
+        (".config/Code/logs", "ide.vscode-logs-xdg"),
+        (".vscode/extensions", "ide.vscode-extensions-linux"),
+    ] {
+        assert_eq!(at(p), Some((id, Inferred, true)), "{p}");
+    }
+    assert_eq!(
+        at(".config/Code/User/settings.json"),
+        Some(("ide.vscode-data-xdg", Inferred, false))
+    );
+    // Personal folders come only from user-dirs.dirs, under the names it
+    // gives; an unresolved entry labels nothing.
+    assert_eq!(
+        at("Docs"),
+        Some(("personal.xdg-documents", Recognized, true))
+    );
+    assert_eq!(
+        at("Bilder"),
+        Some(("personal.xdg-pictures", Recognized, true))
+    );
+    // Negative controls: the macOS names are not personal folders on
+    // Linux, and macOS-only layouts do not fire.
+    assert_eq!(at("Documents"), None);
+    assert_eq!(at("Desktop"), None);
+    assert_eq!(at("Library/Mobile Documents"), None);
+    assert_eq!(at(".cargo/registry").map(|p| p.0), Some("rust.registry"));
+    for i in 0..res.len() {
+        if let Some(e) = c.primary(&res, NodeId::from_index(i)).unwrap() {
+            assert_ne!(
+                e.rule().only,
+                Some(crate::platform::Platform::Darwin),
+                "{}",
+                e.rule().id
+            );
+        }
+    }
+}
+
+#[test]
+fn linux_temporary_directories_are_labelled() {
+    for (root, id) in [(&b"/tmp"[..], "linux.tmp"), (b"/var/tmp", "linux.var-tmp")] {
+        let mut fx = Fx::new(root);
+        fx.file(b"f", 1);
+        let res = fx.build();
+        let c = classify(&res, &linux_locations(), 1, &cancel_never).unwrap();
+        let p = std::str::from_utf8(root).unwrap();
+        assert_eq!(primary(&res, &c, p), Some((id, Recognized, true)), "{p}");
+    }
+    // Negative control: the macOS rule for /var/tmp needs the macOS
+    // registration, and the Linux one does not fire in a macOS context.
+    let mut fx = Fx::new(b"/var/tmp");
+    fx.file(b"f", 1);
+    let res = fx.build();
+    let mut mac = linux_locations();
+    mac.platform = Some(crate::platform::Platform::Darwin);
+    let c = classify(&res, &mac, 1, &cancel_never).unwrap();
+    assert_eq!(primary(&res, &c, "/var/tmp"), None);
+}
+
+#[test]
+fn platform_rules_fire_only_in_their_platform_context() {
+    let res = linux_home().build();
+    // The same tree and locations in a macOS context: macOS rules fire,
+    // Linux rules do not.
+    let mut mac = linux_locations();
+    mac.platform = Some(crate::platform::Platform::Darwin);
+    let c = classify(&res, &mac, 1, &cancel_never).unwrap();
+    let at = |c: &Classification, p: &str| primary(&res, c, &format!("/home/u/{p}"));
+    assert_eq!(
+        at(&c, ".cache"),
+        Some(("macos.unix-cache", Recognized, true))
+    );
+    assert_eq!(
+        at(&c, ".cache/JetBrains").map(|p| p.0),
+        Some("macos.unix-cache")
+    );
+    assert_eq!(at(&c, ".config"), None);
+    assert_eq!(at(&c, "Docs"), None);
+    assert_eq!(
+        at(&c, "Documents"),
+        Some(("personal.documents", Recognized, true))
+    );
+    assert_eq!(
+        at(&c, ".vscode/extensions"),
+        Some(("ide.vscode-extensions", Inferred, true))
+    );
+    // Platform-neutral rules fire in both.
+    assert_eq!(
+        at(&c, ".cache/ms-playwright").map(|p| p.0),
+        Some("testing.playwright-xdg")
+    );
+    // A context without a platform fires no platform rule, and the
+    // neutral rules still apply.
+    let mut none = linux_locations();
+    none.platform = None;
+    let c = classify(&res, &none, 1, &cancel_never).unwrap();
+    assert_eq!(at(&c, ".cache"), None);
+    assert_eq!(at(&c, "Documents"), None);
+    assert_eq!(at(&c, "Docs"), None);
+    assert_eq!(at(&c, ".vscode/extensions"), None);
+    assert_eq!(
+        at(&c, ".cache/ms-playwright").map(|p| p.0),
+        Some("testing.playwright-xdg")
+    );
+    assert_eq!(
+        at(&c, ".cargo/registry").map(|p| p.0),
+        Some("rust.registry")
+    );
+}
+
+#[test]
+fn linux_classification_is_independent_of_tree_layout() {
+    // Breadth-first and depth-first node orders give the same labels.
+    let a = linux_home().build();
+    let b = linux_home().build_depth_first();
+    let ca = classify(&a, &linux_locations(), 1, &cancel_never).unwrap();
+    let cb = classify(&b, &linux_locations(), 1, &cancel_never).unwrap();
+    for i in 0..a.len() {
+        let n = NodeId::from_index(i);
+        let path = a.node(n).path();
+        let m = find_node(&b, path.as_os_str().as_encoded_bytes()).unwrap();
+        let ea = ca
+            .primary(&a, n)
+            .unwrap()
+            .map(|e| (e.rule().id, e.confidence));
+        let eb = cb
+            .primary(&b, m)
+            .unwrap()
+            .map(|e| (e.rule().id, e.confidence));
+        assert_eq!(ea, eb, "{}", path.display());
+    }
+}
+
 #[test]
 fn engine_reads_only_the_result() {
     // The engine has no filesystem or process access of its own: this test
@@ -1247,6 +1457,7 @@ fn engine_reads_only_the_result() {
     fx.file(b"p/Cargo.toml", 1).file(b"p/target/x", 1);
     let res = fx.build();
     let locs = Locations {
+        platform: Some(crate::platform::Platform::Darwin),
         home: b"/nonexistent/sweep-test-root".to_vec(),
         targets: Vec::new(),
     };
@@ -3004,6 +3215,7 @@ fn review_claude_global_config_needs_the_resolved_override() {
     ] {
         let home = std::path::Path::new("/Users/u");
         let targets = crate::targets::resolve(&crate::targets::Env {
+            platform: crate::platform::Platform::Darwin,
             home: home.into(),
             getenv: &|k| {
                 override_dir
@@ -3015,7 +3227,7 @@ fn review_claude_global_config_needs_the_resolved_override() {
         });
         let c = classify(
             &res,
-            &Locations::from_targets(home, &targets),
+            &Locations::from_targets(crate::platform::Platform::Darwin, home, &targets),
             1,
             &cancel_never,
         )

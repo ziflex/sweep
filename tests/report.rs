@@ -496,11 +496,56 @@ fn json_schema_shape() {
     }
 }
 
+/// The Linux table with every presence state: 26 targets, no macOS
+/// location or wording, and the same JSON schema as on macOS.
+#[test]
+fn linux_targets_goldens() {
+    use sweep::targets::{self, Env, Presence};
+    let ts = targets::resolve(&Env {
+        platform: sweep::platform::Platform::Linux,
+        home: PathBuf::from("/home/u"),
+        getenv: &|_| None,
+        read_file: &|_| None,
+        probe: None,
+    });
+    assert_eq!(ts.len(), 26);
+    let st: Vec<Presence> = ts
+        .iter()
+        .enumerate()
+        .map(|(i, _)| [Presence::Present, Presence::Missing, Presence::Inaccessible][i % 3])
+        .collect();
+    let tr = report::build_targets(&ts, &st, &meta(), sweep::platform::Platform::Linux);
+    let doc = json(&tr);
+    golden("targets-linux.golden.json", &doc);
+    let mut out = Vec::new();
+    report::write_targets_text(
+        &tr,
+        &mut out,
+        &TextOptions {
+            home: Some("/home/u".into()),
+        },
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    golden("targets-linux.golden.txt", &text);
+    for s in [&doc, &text] {
+        assert!(!s.contains("macOS") && !s.contains("Library"), "{s}");
+    }
+    // The same keys as the macOS document.
+    let darwin = report::build_targets(&ts, &st, &meta(), sweep::platform::Platform::Darwin);
+    let keys = |d: &str| {
+        let v: serde_json::Value = serde_json::from_str(d).unwrap();
+        v.as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&doc), keys(&json(&darwin)));
+}
+
 #[test]
 fn targets_and_disk_goldens() {
     use sweep::platform::Volume;
     use sweep::targets::{self, Env, Presence};
     let ts = targets::resolve(&Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/home/u"),
         getenv: &|_| None,
         read_file: &|_| None,
@@ -511,7 +556,7 @@ fn targets_and_disk_goldens() {
         .enumerate()
         .map(|(i, _)| [Presence::Present, Presence::Missing, Presence::Inaccessible][i % 3])
         .collect();
-    let tr = report::build_targets(&ts, &st, &meta());
+    let tr = report::build_targets(&ts, &st, &meta(), sweep::platform::Platform::Darwin);
     golden("targets.golden.json", &json(&tr));
     let mut out = Vec::new();
     report::write_targets_text(
@@ -548,7 +593,7 @@ fn targets_and_disk_goldens() {
             local: true,
         },
     ];
-    let dr = report::build_disk(&vols, &meta());
+    let dr = report::build_disk(&vols, &meta(), sweep::platform::Platform::Darwin);
     golden("disk.golden.json", &json(&dr));
     let mut out = Vec::new();
     report::write_disk_text(&dr, &mut out, &TextOptions::default()).unwrap();
@@ -557,9 +602,13 @@ fn targets_and_disk_goldens() {
     let mut data = vols[0].clone();
     data.available = 258_855_690_240;
     data.used = 735_806_894_080;
-    let original = json(&report::build_disk(std::slice::from_ref(&data), &meta()));
+    let original = json(&report::build_disk(
+        std::slice::from_ref(&data),
+        &meta(),
+        sweep::platform::Platform::Darwin,
+    ));
     data.important = Some(332_514_689_342);
-    let estimated = report::build_disk(&[data], &meta());
+    let estimated = report::build_disk(&[data], &meta(), sweep::platform::Platform::Darwin);
     assert_eq!(json(&estimated), original);
     let mut out = Vec::new();
     report::write_disk_text(&estimated, &mut out, &TextOptions::default()).unwrap();
@@ -567,6 +616,77 @@ fn targets_and_disk_goldens() {
         "disk-important.golden.txt",
         &String::from_utf8(out).unwrap(),
     );
+}
+
+/// `sweep disk` on Linux: the home filesystem, a removable disk, a bind
+/// mount of the home device (explicit paths are not deduplicated by
+/// device) and Btrfs; the same JSON v1 shape with the Linux notes.
+#[test]
+fn linux_disk_goldens() {
+    use sweep::platform::{Platform, Volume};
+    let vol =
+        |mount_point: &str, device: &str, fs_type: &str, total: u64, used: u64, available: u64| {
+            Volume {
+                mount_point: mount_point.into(),
+                device: device.into(),
+                fs_type: fs_type.into(),
+                total,
+                used,
+                available,
+                important: None,
+                read_only: false,
+                local: true,
+            }
+        };
+    let vols = [
+        vol(
+            "/",
+            "/dev/nvme0n1p2",
+            "ext4",
+            502_468_108_288,
+            201_000_000_000,
+            275_000_000_000,
+        ),
+        vol(
+            "/media/u/USB",
+            "/dev/sdb1",
+            "exfat",
+            64_000_000_000,
+            1_000_000,
+            63_999_000_000,
+        ),
+        vol(
+            "/srv/bind",
+            "/dev/nvme0n1p2",
+            "ext4",
+            502_468_108_288,
+            201_000_000_000,
+            275_000_000_000,
+        ),
+        vol(
+            "/mnt/pool",
+            "/dev/sdc1",
+            "btrfs",
+            4_000_000_000_000,
+            1_000_000_000_000,
+            2_900_000_000_000,
+        ),
+    ];
+    let dr = report::build_disk(&vols, &meta(), Platform::Linux);
+    golden("disk-linux.golden.json", &json(&dr));
+    let mut out = Vec::new();
+    report::write_disk_text(&dr, &mut out, &TextOptions::default()).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("macOS") && !text.contains("APFS"), "{text}");
+    golden("disk-linux.golden.txt", &text);
+    // Same keys as the macOS document: only the notes differ.
+    let darwin = report::build_disk(&vols, &meta(), Platform::Darwin);
+    let keys = |d: &str| {
+        let v: serde_json::Value = serde_json::from_str(d).unwrap();
+        v.as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&json(&dr)), keys(&json(&darwin)));
+    assert_ne!(dr.notes, darwin.notes);
 }
 
 #[test]
@@ -627,12 +747,17 @@ fn artifacts_report_of(
     use sweep::classify::{Locations, Summary, classify};
     let res = scan_fs(fs, roots);
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/h"),
         getenv: &|_| None,
         read_file: &|_| None,
         probe: None,
     });
-    let locs = Locations::from_targets(std::path::Path::new("/h"), &targets);
+    let locs = Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/h"),
+        &targets,
+    );
     let cls = classify(&res, &locs, 1, &|| false).unwrap();
     let sum = Summary::compute(&res, &cls, &|| false).unwrap();
     report::build_artifacts(
@@ -669,6 +794,7 @@ fn artifacts_report_respects_claude_config_override() {
         Some("/h/wrong"),
     ] {
         let targets = sweep::targets::resolve(&sweep::targets::Env {
+            platform: sweep::platform::Platform::Darwin,
             home: "/h".into(),
             getenv: &|k| {
                 override_dir
@@ -678,7 +804,11 @@ fn artifacts_report_respects_claude_config_override() {
             read_file: &|_| None,
             probe: None,
         });
-        let locs = Locations::from_targets(std::path::Path::new("/h"), &targets);
+        let locs = Locations::from_targets(
+            sweep::platform::Platform::Darwin,
+            std::path::Path::new("/h"),
+            &targets,
+        );
         let cls = classify(&res, &locs, 1, &|| false).unwrap();
         let sum = Summary::compute(&res, &cls, &|| false).unwrap();
         let opts = report::ArtifactOptions {
@@ -720,7 +850,11 @@ fn artifacts_report_refuses_derived_data_of_another_scan() {
     let a = scan_fs(artifacts_fixture(), &["/h"]);
     let b = scan_fs(artifacts_fixture(), &["/h"]);
     assert_eq!(a.len(), b.len());
-    let locs = Locations::from_targets(std::path::Path::new("/h"), &[]);
+    let locs = Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/h"),
+        &[],
+    );
     let (ca, cb) = (
         classify(&a, &locs, 1, &|| false).unwrap(),
         classify(&b, &locs, 1, &|| false).unwrap(),
@@ -940,7 +1074,11 @@ fn pl26_and_pl27_plan_report_goldens_and_lossless_paths() {
         .file("/work/inferred/Cargo.toml", 2, 128)
         .mkdir_all("/work/inferred/target");
     let scan = scan_fs(fs, &["/work"]);
-    let loc = sweep::classify::Locations::from_targets(std::path::Path::new("/work"), &[]);
+    let loc = sweep::classify::Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/work"),
+        &[],
+    );
     let cls = sweep::classify::classify(&scan, &loc, 0, &|| false).unwrap();
     let plan = sweep::plan::Plan::build(&scan, &cls, &|| false).unwrap();
     let mut selection = plan.selection();
@@ -1047,6 +1185,7 @@ fn pa18_empty_and_diagnostic_only_plans() {
         }
         let scan = scan_fs(fs, &["/home"]);
         let loc = sweep::classify::Locations {
+            platform: Some(sweep::platform::Platform::Darwin),
             home: b"/home".to_vec(),
             targets: vec![(
                 "ai.codex.home",

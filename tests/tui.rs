@@ -48,11 +48,13 @@ fn config(roots: &[&str]) -> Config {
         home: PathBuf::from("/home/u"),
         now,
         theme: sweep::tui::Theme::Mono,
+        platform: sweep::platform::Platform::Darwin,
     }
 }
 
 fn env() -> DriverEnv {
     DriverEnv {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/home/u"),
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
@@ -4131,6 +4133,7 @@ fn blocked_registry_keeps_search_and_shutdown_independent() {
         }
         fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<RegistryContext> {
             let r = targets::resolve_observed(
+                sweep::platform::Platform::Darwin,
                 "/fixture".into(),
                 &|_| None,
                 &|_, stop| {
@@ -4195,4 +4198,289 @@ fn blocked_registry_keeps_search_and_shutdown_independent() {
     assert!(ended(&driver) && ended(&queries));
     release.send(()).unwrap();
     assert!(finished.recv_timeout(WAIT).unwrap());
+}
+
+// ------------------------------------------------------------ Linux sessions
+
+fn linux_harness(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
+    use sweep::platform::Platform;
+    let cfg = Config {
+        platform: Platform::Linux,
+        ..config(roots)
+    };
+    let env = DriverEnv {
+        platform: Platform::Linux,
+        volume_of: Arc::new(|p: &Path| -> Result<Volume, FsError> {
+            if p.starts_with("/r") {
+                Ok(Volume {
+                    mount_point: "/".into(),
+                    device: "/dev/nvme0n1p2".into(),
+                    fs_type: "ext4".into(),
+                    total: 500_000_000_000,
+                    used: 280_000_000_000,
+                    available: 195_000_000_000,
+                    important: None,
+                    read_only: false,
+                    local: true,
+                })
+            } else {
+                Err(FsError::os(SysOp::Lstat, libc::ENOENT))
+            }
+        }),
+        ..env()
+    };
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, env, w, h);
+    assert!(t.settle(), "scan did not finish: {:?}", t.app().phase);
+    t
+}
+
+/// LINUX.1c: every view is offered, Largest Files ranks the scan, and the
+/// session never offers or starts a Sweep.
+#[test]
+fn linux_explorer_offers_every_view_and_never_sweeps() {
+    let fs = fixture();
+    let mut t = linux_harness(&fs, &["/r", "/s"], 100, 30);
+    for (key, view) in [
+        ('1', View::Overview),
+        ('2', View::Explorer),
+        ('3', View::Files),
+        ('4', View::Selection),
+        ('5', View::Search),
+        ('6', View::Artifacts),
+        ('7', View::Review),
+        ('1', View::Overview),
+    ] {
+        t.key(KeyCode::Char(key));
+        assert!(t.settle());
+        assert_eq!(t.app().view, view, "{key}");
+        t.key(KeyCode::Esc);
+        t.key(KeyCode::Char(key));
+        assert_eq!(t.app().view, view, "{key} again");
+    }
+    let overview = t.render();
+    assert!(
+        overview.contains("Space reserved for the superuser"),
+        "{overview}"
+    );
+    assert!(!overview.contains("macOS"), "{overview}");
+
+    t.key(KeyCode::Char('3'));
+    assert!(t.settle());
+    t.chars("t0");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    assert_eq!(t.app().files.min_size, 0);
+    for (w, h) in [(40, 10), (60, 16), (100, 30)] {
+        t.resize(w, h);
+        golden(&format!("linux-files-{w}x{h}"), &t.render());
+    }
+    t.resize(100, 30);
+
+    // Mark an entry: the Selection view says nothing is deleted, the
+    // footer has no Sweep, and W changes nothing but the message.
+    t.key(KeyCode::Char('2'));
+    t.key(KeyCode::Enter);
+    t.key(KeyCode::Char(' '));
+    assert!(t.settle());
+    assert_eq!(t.app().selection.set.len(), 1);
+    assert!(!footer_keys(&mut t).contains("W Sweep"));
+    t.key(KeyCode::Char('4'));
+    let selection = t.render();
+    assert!(
+        selection.contains("Selected entries · read-only on Linux, nothing is deleted"),
+        "{selection}"
+    );
+    for view in ['2', '4'] {
+        t.key(KeyCode::Char(view));
+        t.key(KeyCode::Char('W'));
+        assert_eq!(t.app().mode, Mode::Normal);
+        assert_eq!(
+            t.app().message.as_deref(),
+            Some("Sweep is not available on Linux · the explorer is read-only")
+        );
+        assert!(!t.render().contains("Confirm"));
+        assert!(!footer_keys(&mut t).contains("V report"));
+    }
+    assert_eq!(t.app().selection.set.len(), 1, "the selection is kept");
+}
+
+/// Linux help lists no Sweep or live-inspection key and explains the
+/// Linux capacity figures; macOS help is unchanged.
+#[test]
+fn linux_help_describes_a_read_only_explorer() {
+    let fs = fixture();
+    let mut t = linux_harness(&fs, &["/r", "/s"], 100, 200);
+    t.key(KeyCode::Char('?'));
+    let help = t.render();
+    for absent in [
+        " W ",
+        "L inspect",
+        "permanent deletion",
+        "cancel active Sweep",
+        "last Sweep report",
+        "macOS",
+        "APFS",
+    ] {
+        assert!(!help.contains(absent), "{absent}: {help}");
+    }
+    for present in [
+        "Free now shows filesystem space available to your account.",
+        "Space reserved for the superuser is in neither Free now nor Used.",
+        "User and group quotas are not reflected.",
+        "Stop Review preparation",
+        "Nothing is deleted on Linux",
+        "reflinks",
+        "Cargo Review stays read-only.",
+    ] {
+        assert!(help.contains(present), "{present}: {help}");
+    }
+    golden("linux-help-100x200", &help);
+
+    let mut mac = ready(&fs, &["/r", "/s"], 100, 200);
+    mac.key(KeyCode::Char('?'));
+    let help = mac.render();
+    for present in [" W ", "L inspect", "macOS may count purgeable space"] {
+        assert!(help.contains(present), "{present}: {help}");
+    }
+}
+
+/// LINUX.1c: Review opens through 7 and p and stays read-only; L never
+/// reaches an inspector.
+#[test]
+fn linux_review_refuses_live_inspection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fs = review_fixture();
+    let mut t = linux_harness(&fs, &["/r"], 120, 30);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    t.rt.set_inspector(sweep::tui::live::Inspect(Arc::new(move |_, _, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Err("must not run".into())
+    })));
+    open_review(&mut t);
+    assert_eq!(t.app().view, View::Review);
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    assert_eq!(t.app().review.selected(), 2);
+    t.key(KeyCode::Char('V'));
+    assert!(!footer_keys(&mut t).contains("L inspect"));
+    for _ in 0..3 {
+        t.key(KeyCode::Char('L'));
+        assert!(t.settle());
+    }
+    assert_eq!(
+        t.app().message.as_deref(),
+        Some("Review is read-only on Linux · live inspection is not available")
+    );
+    assert!(t.app().review.active_live.is_none());
+    assert!(t.app().review.live_report.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // `p` on a highlighted artifact opens the same read-only Review.
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Char('2'));
+    t.key(KeyCode::Enter);
+    assert_eq!(highlighted_path(&t), "/r/a/target");
+    t.key(KeyCode::Char('p'));
+    assert!(t.settle());
+    assert_eq!(t.app().view, View::Review);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// Diagnostics explain "Operation not permitted" without macOS privacy
+/// controls on Linux; macOS keeps its sentence (control).
+#[test]
+fn linux_diagnostics_explain_operation_not_permitted_without_privacy_controls() {
+    const LINUX: &str = "A security module, a sandbox or another system rule may apply.";
+    const DARWIN: &str = "Privacy controls, a sandbox or another system rule may apply.";
+    for linux in [true, false] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/denied.dat", 4, 4)
+            .fail_lstat("/r/denied.dat", libc::EPERM);
+        let mut t = if linux {
+            linux_harness(&fs, &["/r"], 120, 30)
+        } else {
+            harness(&fs, &["/r"], 120, 30)
+        };
+        assert!(t.settle());
+        t.chars("e");
+        assert!(t.settle());
+        assert_eq!(t.app().mode, Mode::Diagnostics);
+        t.key(KeyCode::Enter);
+        assert!(t.settle());
+        // The issue preview, then the full record.
+        let preview = t.render();
+        t.chars("i");
+        let record = t.render();
+        let (shown, hidden) = if linux {
+            (LINUX, DARWIN)
+        } else {
+            (DARWIN, LINUX)
+        };
+        for screen in [&preview, &record] {
+            assert!(screen.contains("Operation not permitted"), "{screen}");
+            assert!(screen.contains(shown), "{screen}");
+            assert!(!screen.contains(hidden), "{screen}");
+        }
+        if linux {
+            assert!(!record.contains("Privacy"), "{record}");
+        }
+    }
+}
+
+/// A directory the Linux provider refused to open because opening it would
+/// trigger an automount has its own Diagnostics cause and explanation,
+/// never an unexpected read failure.
+#[test]
+fn linux_diagnostics_explain_an_automount_that_was_not_entered() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/auto/x.dat", 4, 4)
+        .file("/r/kept.dat", 4, 4)
+        .fail_open_with("/r/auto", FsError::automount_not_triggered());
+    let mut t = linux_harness(&fs, &["/r"], 120, 30);
+    assert!(t.settle());
+    t.chars("e");
+    assert!(t.settle());
+    assert_eq!(t.app().mode, Mode::Diagnostics);
+    let summary = t.render();
+    assert!(summary.contains("Automount not entered"), "{summary}");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    // The issue preview, then the full record.
+    let preview = t.render();
+    t.chars("i");
+    let record = t.render();
+    for screen in [&preview, &record] {
+        assert!(screen.contains("Automount not entered"), "{screen}");
+        assert!(screen.contains("Sweep never triggers a mount"), "{screen}");
+        assert!(!screen.contains("unexpected read failure"), "{screen}");
+        assert!(!screen.contains("Other read failure"), "{screen}");
+    }
+}
+
+/// The ecosystem filter offers what can occur on the platform.
+#[test]
+fn ecosystem_filter_offers_the_platform_ecosystems() {
+    use sweep::classify::Ecosystem;
+    use sweep::platform::Platform;
+    let fs = dev();
+    let cycle = |t: &mut Harness| {
+        open_filter_field(t, 4);
+        let mut seen = Vec::new();
+        for _ in 0..=Ecosystem::ALL.len() {
+            t.key(KeyCode::Char(' '));
+            match t.app().filter.ecosystem {
+                Some(e) => seen.push(e),
+                None => break,
+            }
+        }
+        t.key(KeyCode::Esc);
+        seen
+    };
+    let mut mac = classified(&fs, 120, 30);
+    assert_eq!(cycle(&mut mac), Ecosystem::offered(Platform::Darwin));
+    let mut linux = linux_harness(&fs, &["/r"], 120, 30);
+    assert_eq!(cycle(&mut linux), Ecosystem::offered(Platform::Linux));
+    assert!(Ecosystem::offered(Platform::Linux).contains(&Ecosystem::Linux));
+    assert!(!Ecosystem::offered(Platform::Darwin).contains(&Ecosystem::Linux));
 }

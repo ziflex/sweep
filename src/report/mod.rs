@@ -344,8 +344,8 @@ pub struct TargetInfo {
     pub path: String,
     /// `env`, `config`, `tool` or `default`.
     pub source: &'static str,
-    /// `present`, `missing` or `inaccessible` (macOS refused to answer: the
-    /// location may exist).
+    /// `present`, `missing` or `inaccessible` (the system refused to answer:
+    /// the location may exist).
     pub status: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
     pub notes: &'static str,
@@ -359,6 +359,9 @@ pub struct TargetsReport {
     pub tool: ToolInfo,
     pub generated_at: String,
     pub targets: Vec<TargetInfo>,
+    /// Selects the wording of the text notes; not part of the JSON.
+    #[serde(skip)]
+    pub platform: crate::platform::Platform,
 }
 
 /// A float encoded like Go's `encoding/json` (integers without `.0`).
@@ -403,6 +406,9 @@ pub struct DiskReport {
     pub volumes: Vec<VolumeInfo>,
     /// What the figures do not include.
     pub notes: Vec<&'static str>,
+    /// Selects the wording of the text notes; not part of the JSON.
+    #[serde(skip)]
+    pub platform: crate::platform::Platform,
 }
 
 /// Part of the JSON v1 contract. Human output has its own wording below.
@@ -411,7 +417,31 @@ pub const DISK_NOTES: [&str; 2] = [
     "Purgeable space (local snapshots, evictable caches) is not included; macOS Finder may report more available space.",
 ];
 
+/// The Linux notes of the JSON document (`statvfs` figures).
+pub const LINUX_DISK_NOTES: [&str; 3] = [
+    "Figures come from statvfs(3) for the filesystem containing each path, as seen by an unprivileged user: blocks reserved for the superuser are not available.",
+    "User and group quotas are not reflected; an ext4 project quota on a named directory can lower its figures.",
+    "Mounts of the same filesystem (bind mounts, Btrfs subvolumes) report the same space; on copy-on-write filesystems such as Btrfs free space is an estimate.",
+];
+
 pub(crate) const FREE_NOW: &str = "Free now shows filesystem space available to your account.";
+pub(crate) const LINUX_SPACE: &str =
+    "Space reserved for the superuser is in neither Free now nor Used.";
+pub(crate) const QUOTA_SPACE: &str = "User and group quotas are not reflected.";
+/// Two listed mounts are of one block device (bind mounts, Btrfs
+/// subvolumes), so their figures describe the same space.
+pub(crate) fn shares_a_device<'a>(devices: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    devices
+        .into_iter()
+        .filter(|d| d.starts_with("/dev/"))
+        .any(|d| !seen.insert(d))
+}
+
+pub(crate) const SHARED_SPACE: &str =
+    "Mounts of the same device share space. Do not add their figures.";
+pub(crate) const BTRFS_SPACE: &str =
+    "Btrfs free space is an estimate: subvolumes and snapshots share it.";
 pub(crate) const MACOS_SPACE: &str =
     "macOS may count purgeable space, like caches it clears automatically.";
 pub(crate) const IMPORTANT_LABEL: &str = "Estimated for important writes";
@@ -830,8 +860,14 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
 }
 
 /// Builds the targets report; `status` is parallel to `targets`.
-pub fn build_targets(targets: &[Target], status: &[Presence], m: &Meta) -> TargetsReport {
+pub fn build_targets(
+    targets: &[Target],
+    status: &[Presence],
+    m: &Meta,
+    platform: crate::platform::Platform,
+) -> TargetsReport {
     TargetsReport {
+        platform,
         schema_version: SCHEMA_VERSION,
         kind: "targets",
         tool: tool(m),
@@ -852,8 +888,8 @@ pub fn build_targets(targets: &[Target], status: &[Presence], m: &Meta) -> Targe
     }
 }
 
-/// Builds the disk report.
-pub fn build_disk(vols: &[Volume], m: &Meta) -> DiskReport {
+/// Builds the disk report; `platform` selects the notes.
+pub fn build_disk(vols: &[Volume], m: &Meta, platform: crate::platform::Platform) -> DiskReport {
     DiskReport {
         schema_version: SCHEMA_VERSION,
         kind: "disk",
@@ -881,7 +917,11 @@ pub fn build_disk(vols: &[Volume], m: &Meta) -> DiskReport {
                 }
             })
             .collect(),
-        notes: DISK_NOTES.to_vec(),
+        notes: match platform {
+            crate::platform::Platform::Darwin => DISK_NOTES.to_vec(),
+            crate::platform::Platform::Linux => LINUX_DISK_NOTES.to_vec(),
+        },
+        platform,
     }
 }
 

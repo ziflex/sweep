@@ -37,8 +37,9 @@ never says what may be deleted.
 14. [Safety contract](#safety-contract)
 15. [Adding or changing a rule](#adding-or-changing-a-rule)
 16. [Rule inventory](#rule-inventory)
-17. [Source and evidence inventory](#source-and-evidence-inventory)
-18. [Known limitations](#known-limitations)
+17. [Platforms](#platforms)
+18. [Source and evidence inventory](#source-and-evidence-inventory)
+19. [Known limitations](#known-limitations)
 
 ## Design in one page
 
@@ -656,7 +657,7 @@ artifact.
 
 ## Rule inventory
 
-Every rule appears here (the unit test `rules_are_documented` fails when one is missing, and `sources_are_inventoried` when a source key is not in the evidence inventory below). Rules are listed in table order, which is also the tie-break order. *Scope* `entry` rules describe only the matched entry; `opaque` rules stop project discovery below them.
+Every rule appears here (the unit test `rules_are_documented` fails when one is missing, and `sources_are_inventoried` when a source key is not in the evidence inventory below). Rules are listed in table order, which is also the tie-break order. *Scope* `entry` rules describe only the matched entry; `opaque` rules stop project discovery below them. Rules marked *(macOS only)* or *(Linux only)* fire only in a context of that platform ([Platforms](#platforms)).
 
 #### Claude Code
 
@@ -820,7 +821,7 @@ Every rule appears here (the unit test `rules_are_documented` fails when one is 
 | `homebrew.cache` | Homebrew download cache | registered `pkg.homebrew.cache` | homebrew/cache | recognized | subtree, opaque | `homebrew-docs` |
 | `homebrew.prefix` | Homebrew installation | registered `pkg.homebrew.prefix` | homebrew/home | recognized | subtree | `homebrew-docs` |
 | `homebrew.cellar` | Homebrew installed packages | `Cellar` below `pkg.homebrew.prefix` | homebrew/dependency | recognized | subtree, opaque | `homebrew-docs` |
-| `homebrew.caskroom` | Homebrew installed casks | `Caskroom` below `pkg.homebrew.prefix` | homebrew/dependency | recognized | subtree, opaque | `homebrew-docs` |
+| `homebrew.caskroom` | Homebrew installed casks | `Caskroom` below `pkg.homebrew.prefix` (macOS only) | homebrew/dependency | recognized | subtree, opaque | `homebrew-docs` |
 
 #### Apple development
 
@@ -861,7 +862,7 @@ Every rule appears here (the unit test `rules_are_documented` fails when one is 
 | `ide.vscode-cached-data` | VS Code cached data | `Code/CachedData` below `macos.appsupport` | ide/cache | inferred | subtree | `ide-observed` |
 | `ide.vscode-vsix-cache` | VS Code downloaded extensions | `Code/CachedExtensionVSIXs` below `macos.appsupport` | ide/cache | inferred | subtree | `ide-observed` |
 | `ide.vscode-logs` | VS Code logs | `Code/logs` below `macos.appsupport` | ide/log | inferred | subtree | `ide-observed` |
-| `ide.vscode-extensions` | VS Code extensions | `.vscode/extensions` below `home` | ide/plugin | inferred | subtree, opaque | `ide-observed` |
+| `ide.vscode-extensions` | VS Code extensions | `.vscode/extensions` below `home` (macOS only) | ide/plugin | inferred | subtree, opaque | `ide-observed` |
 
 #### macOS system and application data
 
@@ -869,7 +870,7 @@ Every rule appears here (the unit test `rules_are_documented` fails when one is 
 |---|---|---|---|---|---|---|
 | `macos.app-caches` | Application caches | registered `macos.caches.user` | macos/cache | recognized | subtree | `targets.md` |
 | `macos.system-caches` | System caches | registered `macos.caches.system` | macos/cache | recognized | subtree | `targets.md` |
-| `macos.unix-cache` | XDG/Unix cache | registered `unix.cache` | macos/cache | recognized | subtree | `targets.md` |
+| `macos.unix-cache` | XDG/Unix cache | registered `unix.cache` (macOS only) | macos/cache | recognized | subtree | `targets.md` |
 | `macos.app-logs` | Application logs | registered `macos.logs.user` | macos/log | recognized | subtree | `targets.md` |
 | `macos.system-logs` | System logs | registered `macos.logs.system` | macos/log | recognized | subtree | `targets.md` |
 | `macos.crash-reports` | Diagnostic and crash reports | `DiagnosticReports` below `macos.logs.user` | macos/log | inferred | subtree | `macos-conventions` |
@@ -891,19 +892,19 @@ Every rule appears here (the unit test `rules_are_documented` fails when one is 
 | `personal.device-backups` | iOS device backups | registered `personal.mobilesync` | personal/backup | recognized | subtree | `targets.md` |
 | `personal.messages` | Messages | registered `personal.messages` | personal/messages | recognized | subtree | `targets.md` |
 | `personal.mail` | Mail | registered `personal.mail` | personal/mail | recognized | subtree | `targets.md` |
-| `personal.documents` | Documents folder | `Documents` below `home` | personal/documents | recognized | subtree | `macos-conventions` |
-| `personal.desktop` | Desktop folder | `Desktop` below `home` | personal/documents | recognized | subtree | `macos-conventions` |
-| `personal.downloads` | Downloads folder | `Downloads` below `home` | personal/documents | recognized | subtree | `macos-conventions` |
-| `personal.pictures` | Pictures folder | `Pictures` below `home` | personal/documents | recognized | subtree | `macos-conventions` |
-| `personal.movies` | Movies folder | `Movies` below `home` | personal/documents | recognized | subtree | `macos-conventions` |
-| `personal.music` | Music folder | `Music` below `home` | personal/documents | recognized | subtree | `macos-conventions` |
+| `personal.documents` | Documents folder | `Documents` below `home` (macOS only) | personal/documents | recognized | subtree | `macos-conventions` |
+| `personal.desktop` | Desktop folder | `Desktop` below `home` (macOS only) | personal/documents | recognized | subtree | `macos-conventions` |
+| `personal.downloads` | Downloads folder | `Downloads` below `home` (macOS only) | personal/documents | recognized | subtree | `macos-conventions` |
+| `personal.pictures` | Pictures folder | `Pictures` below `home` (macOS only) | personal/documents | recognized | subtree | `macos-conventions` |
+| `personal.movies` | Movies folder | `Movies` below `home` (macOS only) | personal/documents | recognized | subtree | `macos-conventions` |
+| `personal.music` | Music folder | `Music` below `home` (macOS only) | personal/documents | recognized | subtree | `macos-conventions` |
 
 #### Cloud storage
 
 | Rule | Label | Where | Ecosystem / kind | Confidence | Scope | Source |
 |---|---|---|---|---|---|---|
 | `cloud.provider-storage` | Cloud storage (File Provider) | registered `cloud.storage` | cloud/cloud | recognized | subtree | `targets.md` |
-| `cloud.icloud-drive` | iCloud Drive | `Library/Mobile Documents` below `home` | cloud/cloud | inferred | subtree | `macos-conventions` |
+| `cloud.icloud-drive` | iCloud Drive | `Library/Mobile Documents` below `home` (macOS only) | cloud/cloud | inferred | subtree | `macos-conventions` |
 
 #### Project roots
 
@@ -930,6 +931,76 @@ Every rule appears here (the unit test `rules_are_documented` fails when one is 
 | `git.repository` | Git repository data | `.git` beside `.git` | git/repository | inferred | subtree, opaque | `git-docs` |
 
 
+#### Linux
+
+Every rule in this table is *(Linux only)*.
+
+| Rule | Label | Where | Ecosystem / kind | Confidence | Scope | Source |
+|---|---|---|---|---|---|---|
+| `linux.xdg-cache` | XDG cache | registered `unix.cache` | linux/cache | recognized | subtree | `targets.md` |
+| `linux.xdg-config` | XDG configuration | registered `unix.config` | linux/config | recognized | subtree | `targets.md` |
+| `linux.xdg-data` | XDG application data | registered `unix.data` | linux/app-data | recognized | subtree | `targets.md` |
+| `linux.xdg-state` | XDG application state | registered `unix.state` | linux/state | recognized | subtree | `targets.md` |
+| `linux.tmp` | System temporary storage (/tmp) | registered `tmp.tmp` | linux/temp | recognized | subtree | `targets.md` |
+| `linux.var-tmp` | Persistent temporary storage (/var/tmp) | registered `linux.var-tmp` | linux/temp | recognized | subtree | `targets.md` |
+| `personal.xdg-desktop` | Desktop folder (user-dirs.dirs) | context `xdg.desktop` | personal/documents | recognized | subtree | `xdg-user-dirs` |
+| `personal.xdg-download` | Download folder (user-dirs.dirs) | context `xdg.download` | personal/documents | recognized | subtree | `xdg-user-dirs` |
+| `personal.xdg-documents` | Documents folder (user-dirs.dirs) | context `xdg.documents` | personal/documents | recognized | subtree | `xdg-user-dirs` |
+| `personal.xdg-music` | Music folder (user-dirs.dirs) | context `xdg.music` | personal/documents | recognized | subtree | `xdg-user-dirs` |
+| `personal.xdg-pictures` | Pictures folder (user-dirs.dirs) | context `xdg.pictures` | personal/documents | recognized | subtree | `xdg-user-dirs` |
+| `personal.xdg-videos` | Videos folder (user-dirs.dirs) | context `xdg.videos` | personal/documents | recognized | subtree | `xdg-user-dirs` |
+| `ide.jetbrains-cache-xdg` | JetBrains caches (XDG cache) | `JetBrains` below `unix.cache` | ide/cache | inferred | subtree, opaque | `jetbrains-source` |
+| `ide.jetbrains-logs-xdg` | JetBrains logs (XDG cache) | `JetBrains/*/log` below `unix.cache` | ide/log | inferred | subtree | `jetbrains-source` |
+| `ide.jetbrains-config-xdg` | JetBrains settings (XDG configuration) | `JetBrains` below `unix.config` | ide/config | inferred | subtree | `jetbrains-source` |
+| `ide.jetbrains-data-xdg` | JetBrains plugins and data (XDG data) | `JetBrains` below `unix.data` | ide/state | inferred | subtree | `jetbrains-source` |
+| `ide.vscode-data-xdg` | VS Code user data (XDG configuration) | `Code` below `unix.config` | ide/state | inferred | subtree | `vscode-source` |
+| `ide.vscode-cache-xdg` | VS Code cache (XDG configuration) | `Code/Cache` below `unix.config` | ide/cache | inferred | subtree | `electron-convention` |
+| `ide.vscode-cached-data-xdg` | VS Code cached data (XDG configuration) | `Code/CachedData` below `unix.config` | ide/cache | inferred | subtree | `vscode-source` |
+| `ide.vscode-vsix-cache-xdg` | VS Code downloaded extensions (XDG configuration) | `Code/CachedExtensionVSIXs` below `unix.config` | ide/cache | inferred | subtree | `vscode-source` |
+| `ide.vscode-logs-xdg` | VS Code logs (XDG configuration) | `Code/logs` below `unix.config` | ide/log | inferred | subtree | `vscode-source` |
+| `ide.vscode-extensions-linux` | VS Code extensions | `.vscode/extensions` below `home` | ide/plugin | inferred | subtree, opaque | `vscode-source` |
+
+The six personal folders have no default: a label exists only where the
+user's `user-dirs.dirs` names the folder ([targets.md](targets.md#personal-folders));
+a folder disabled there (`"$HOME"`) or a file that cannot be read completely
+labels nothing, and the English names are never assumed.
+
+### Platforms
+
+The rule tables are shared; a rule that describes one platform's convention
+says so (`Rule::only`, set by `.darwin()` or `.linux()`). The engine skips a
+location rule whose platform differs from the context's
+(`Locations::platform`, taken from the target resolution); a context with no
+platform fires no platform rule. Project, signature and naming rules hold on
+every platform.
+
+*macOS only*: the rules that rest on `macos-conventions` for a path below the
+home directory (`personal.documents`, `personal.desktop`,
+`personal.downloads`, `personal.pictures`, `personal.movies`,
+`personal.music`, `cloud.icloud-drive`), `macos.unix-cache` (the shared
+`unix.cache` registration, labelled as a macOS application location),
+`homebrew.caskroom` (casks are a macOS feature of Homebrew) and
+`ide.vscode-extensions` (its evidence, `ide-observed`, is a macOS
+observation; `ide.vscode-extensions-linux` describes the same path from the
+VS Code source). Rules anchored at a location only the macOS registry has
+(`macos.*`, `apple.*`, `personal.mobilesync`, ...) cannot fire elsewhere.
+
+*Evidence that holds on Linux.* A location rule that can fire on Linux
+(anchored at the home directory or at a location the Linux registry or its
+context table has) cites one of: `claude-code-docs` (the configuration
+directory reference names `~/.claude` without a macOS or Linux distinction;
+only Windows maps it elsewhere, read 2026-12-20), `codex-source`,
+`codex-unverified` (`CODEX_HOME` defaults to `~/.codex` on every Unix),
+`cargo-book`, `rustup-book`, `go-docs`, `npm-docs`, `pnpm-docs`,
+`yarn-docs`, `bun-docs`, `gradle-docs`, `maven-docs`, `pip-docs`,
+`uv-docs`, `clangd-docs`, `homebrew-docs` (Homebrew on Linux),
+`playwright-docs`, `xdg-user-dirs`, `jetbrains-source`, `vscode-source`,
+`electron-convention`, or `targets.md` for the registered location itself.
+The unit test `location_rules_on_linux_cite_linux_evidence` keeps this list
+and the rules consistent, and `offered_ecosystems_match_the_rules` keeps the
+ecosystems listed in each platform's help (`Ecosystem::offered`): macOS does
+not list `linux`, Linux lists neither `macos` nor `cloud`.
+
 ### Source and evidence inventory
 
 Every rule names its evidence in its `source` key. "Verified" means the
@@ -945,7 +1016,7 @@ unclassified or fall back to the generic state label of the tool's home.
 | `claude-code-docs` | Claude Code documentation (`code.claude.com/docs`: settings, memory, plugins, sessions) for the layout of the user configuration directory (`~/.claude`, or `CLAUDE_CONFIG_DIR`) and `~/.claude.json`; project `.claude/` and agent worktrees | **verified** against the documentation | `~/.claude/projects` (session transcripts), `history.jsonl`, `settings.json`, `plugins`, `skills`, `commands`, `agents`, `CLAUDE.md`, `.credentials.json` as documented; the remaining names (`debug`, `shell-snapshots`, `session-env`, `file-history`, `paste-cache`, `plans`, `tasks`, `uploads`, `backups`, legacy `todos`, `statsig`) are directories Claude Code creates but whose layout is an implementation detail; unknown names fall back to `claude.home`. |
 | `codex-source` | `openai/codex` open-source repository: `CODEX_HOME` defaulting to `~/.codex`, and the `history.jsonl` file | **verified** against the source for these names only | The official documentation host could not be reached while writing the rules. |
 | `codex-unverified` | Other names under `~/.codex` (`sessions`, `archived_sessions`, `log`, `memories`, `skills`, `prompts`, `worktrees`, `config.toml`, `auth.json`) | **not verified** | Capped at `inferred`; names are conventions seen in the tool's own documentation and discussions, not compared with its source. |
-| `electron-convention` | Claude Desktop under `~/Library/Application Support/Claude`: Electron's standard `Cache`, `Code Cache`, `GPUCache`, `Local Storage`, `IndexedDB`, `logs` | **not verified** (the application is closed source; this is the Electron convention) | Capped at `inferred`; app-specific names (conversation or project stores) are deliberately not labelled. |
+| `electron-convention` | Claude Desktop under `~/Library/Application Support/Claude`: Electron's standard `Cache`, `Code Cache`, `GPUCache`, `Local Storage`, `IndexedDB`, `logs`; on Linux, the Chromium `Cache` in VS Code's user data directory | **not verified** (the application is closed source; this is the Electron convention) | Capped at `inferred`; app-specific names (conversation or project stores) are deliberately not labelled. |
 | `targets.md` | This repository's [targets.md](targets.md): the registered location and its stated purpose | documented (in this repository) | Evidence about *where* the tool keeps data. |
 | `cargo-book` | The Cargo Book: `CARGO_HOME` (`registry`, `git`, `bin`, `config.toml`, `credentials.toml`), build `target/`, `CACHEDIR.TAG` | documented | `CACHEDIR.TAG` and `.rustc_info.json` inside `target` raise `target` to `recognized`. |
 | `rustup-book` | The rustup book: `RUSTUP_HOME` (`toolchains`, `downloads`, `tmp`, `settings.toml`) | documented | |
@@ -969,7 +1040,10 @@ unclassified or fall back to the generic state label of the tool's home.
 | `playwright-docs` | Playwright documentation: browser cache (`ms-playwright`), `playwright-report`, `test-results` | documented | |
 | `tool-defaults` | Default output names of common test tools (`coverage` with `lcov.info`, `htmlcov` with `index.html`) and Python tool caches | observed | Only with a project marker (and, where listed, a tool-created file) or a tool-specific name. |
 | `xcode-observed` | Xcode and CoreSimulator data (`DerivedData`, `Archives`, `iOS DeviceSupport`, `CoreSimulator`, SwiftPM and Xcode caches) | observed (not a published contract); **not exercised on macOS in this work** | |
-| `ide-observed` | JetBrains caches, logs and settings; VS Code and Cursor-style data, extensions and caches | observed; **not exercised on macOS in this work** | |
+| `ide-observed` | JetBrains caches, logs and settings; VS Code and Cursor-style data, extensions and caches | observed; **not exercised on macOS in this work** | macOS only. |
+| `jetbrains-source` | `JetBrains/intellij-community` at `69f3bd2fc1129de9078ffd2540ab0cd0ef5b9e6e`, `platform/util/src/com/intellij/openapi/application/PathManager.java`: on Linux the configuration directory is `$XDG_CONFIG_HOME` (or `~/.config`) `/JetBrains/<selector>` (L531), plugins `$XDG_DATA_HOME` (or `~/.local/share`) `/JetBrains/<selector>` (L587), the system (cache) directory `$XDG_CACHE_HOME` (or `~/.cache`) `/JetBrains/<selector>` (L638) and logs its `log` child (L691); the vendor directory defaults to `JetBrains` (L1112–1126) | **verified** against the source for these paths | Capped at `inferred`: an IDE can be configured elsewhere (`idea.properties`), a product can carry another vendor name, and the contents of `<selector>` are not labelled. JetBrains uses a relative `XDG_*` value as given; the registry falls back to the default ([targets.md](targets.md#linux)). |
+| `vscode-source` | `microsoft/vscode` at `efda38e70c05a91a89e6d8261990aa2463b935bd`: `src/vs/platform/environment/node/userDataPath.ts` L98–100 (on Linux the user data directory is `$XDG_CONFIG_HOME` or `~/.config`, joined with the product name), `src/mainImpl.ts` L60 (the product name is `nameShort`) and L676 (`CachedData`), `src/vs/platform/environment/common/environmentService.ts` L82 (`logs`), L133 (`CachedExtensionVSIXs`) and L153 (extensions in `~/<dataFolderName>/extensions`); the documentation `microsoft/vscode-docs` at `21b07591b1100a7a86ba60b3b62d1abebe1c5c8e` for the names of Microsoft's build on Linux: `docs/configure/settings.md` L154 (`$HOME/.config/Code/User/settings.json`) and `docs/configure/extensions/extension-marketplace.md` L319 (`~/.vscode/extensions`) | **verified** against the source (layout) and the documentation (the names `Code` and `.vscode`) | The repository's own `product.json` names `Code - OSS` and `.vscode-oss`; other builds use other names and are not labelled. Capped at `inferred`: `VSCODE_PORTABLE`, `VSCODE_APPDATA` and `--user-data-dir` move the directory. |
+| `xdg-user-dirs` | xdg-user-dirs 0.20 (`src/xdg-user-dir-lookup.c`, README): the location and syntax of `user-dirs.dirs` and that `"$HOME/"` disables an entry ([targets.md](targets.md#linux-sources)) | **verified** against the source | The folders it names are the user's own (Desktop, Download, Documents, Music, Pictures, Videos); labels come only from the user's file. |
 | `macos-conventions` | macOS conventions: `~/Library/Caches`, `Logs`, `Application Support`, `Containers`, `Group Containers`, `Saved Application State`, `/var/folders`, user folders | documented by Apple, as conventions | Labels the *role* of a location, not what an application stores there. |
 
 ## Known limitations
@@ -1004,7 +1078,12 @@ unclassified or fall back to the generic state label of the tool's home.
 * **macOS and Linux.** The engine is OS-agnostic and tested on Linux with
   in-memory fixtures. The macOS locations in the rule tables were not exercised
   against a real macOS home directory while writing this layer (see
-  [performance.md](performance.md) for what was measured and where).
+  [performance.md](performance.md) for what was measured and where), and the
+  Linux editor layouts were read in source, not observed in a desktop
+  session.
+* **Personal folders on Linux** are labelled only from `user-dirs.dirs`. A
+  desktop without the file (or with it unreadable, or with an unsupported
+  value) has no personal-folder labels, even where `~/Documents` exists.
 * **Hard-link attribution** follows the scan's first-path attribution, not
   a "primary owner" notion; the same allocation can be unique in a different
   group in a scan with a different root order.

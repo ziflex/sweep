@@ -2,6 +2,7 @@
 //! are formatted. Full paths have a separate, vertically scrollable view.
 
 use super::{Hint, Theme, footer, hint, text};
+use crate::platform::Platform;
 use crate::storage::{IssueOp, RootStatus};
 use crate::tui::app::{App, Loaded, Phase};
 use crate::tui::diagnostics::{Cause, Groups, Index, Page, Record, Source};
@@ -27,19 +28,29 @@ pub(in crate::tui) fn height(size: (u16, u16), page: Page) -> usize {
     usize::from(size.1.saturating_sub(4 + extra)).max(1)
 }
 
-fn explanation(r: &Record) -> &'static str {
+fn explanation(r: &Record, platform: Platform) -> &'static str {
     if r.parent_only() {
         return "A child disappeared before its metadata was read. Only the containing folder was recorded.";
     }
     match r.cause() {
         Cause::Permission => "Access was denied to this entry or a folder on the way to it.",
-        Cause::Privacy => {
-            "Privacy controls, a sandbox or another system rule may apply. The error cannot tell us which."
-        }
+        // EPERM: macOS privacy controls (TCC) are a common source; on
+        // Linux it is a security module, an inode attribute or a sandbox.
+        Cause::Privacy => match platform {
+            Platform::Darwin => {
+                "Privacy controls, a sandbox or another system rule may apply. The error cannot tell us which."
+            }
+            Platform::Linux => {
+                "A security module, a sandbox or another system rule may apply. The error cannot tell us which."
+            }
+        },
         Cause::Changed if r.issue.warning => "This folder was already visited under another name.",
         Cause::Changed => "The entry changed or disappeared during the scan.",
         Cause::Missing => "Sweep could not find the requested location.",
         Cause::Symlink => "Sweep recorded the link itself and did not follow its target.",
+        Cause::Automount => {
+            "Sweep never triggers a mount, so this folder was not opened. Mount it, then scan its path."
+        }
         Cause::Other => "An unexpected read failure prevented measurement.",
         Cause::Internal => "Sweep encountered an internal error while reading this location.",
     }
@@ -69,7 +80,7 @@ pub(in crate::tui) fn details(app: &App) -> Vec<String> {
     let mut lines = Vec::new();
     let mut add = |s: &str| lines.extend(super::details::wrap(s, width));
     add(impact(r));
-    add(explanation(r));
+    add(explanation(r, app.platform));
     match r.source {
         Source::Root(_) => add("No scanned entry is available to open."),
         Source::Node(_) if r.parent_only() => add("Enter shows the recorded folder."),
@@ -451,7 +462,7 @@ fn content(app: &App, t: Theme, w: usize) -> (Vec<Line<'static>>, String, String
         let reason = format!("Reason · {}", r.issue.message());
         for (s, style) in [
             (impact(r), t.bold()),
-            (explanation(r), t.plain()),
+            (explanation(r, app.platform), t.plain()),
             (&reason, t.dim()),
         ] {
             for part in super::details::wrap(s, w - 2) {

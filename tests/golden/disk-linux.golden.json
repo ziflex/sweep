@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "kind": "disk",
+  "tool": {
+    "name": "sweep",
+    "version": "test"
+  },
+  "generated_at": "2026-12-06T10:00:00Z",
+  "volumes": [
+    {
+      "mount_point": "/",
+      "device": "/dev/nvme0n1p2",
+      "fs_type": "ext4",
+      "total_bytes": 502468108288,
+      "used_bytes": 201000000000,
+      "available_bytes": 275000000000,
+      "used_percent": 40,
+      "read_only": false,
+      "local": true
+    },
+    {
+      "mount_point": "/media/u/USB",
+      "device": "/dev/sdb1",
+      "fs_type": "exfat",
+      "total_bytes": 64000000000,
+      "used_bytes": 1000000,
+      "available_bytes": 63999000000,
+      "used_percent": 0,
+      "read_only": false,
+      "local": true
+    },
+    {
+      "mount_point": "/srv/bind",
+      "device": "/dev/nvme0n1p2",
+      "fs_type": "ext4",
+      "total_bytes": 502468108288,
+      "used_bytes": 201000000000,
+      "available_bytes": 275000000000,
+      "used_percent": 40,
+      "read_only": false,
+      "local": true
+    },
+    {
+      "mount_point": "/mnt/pool",
+      "device": "/dev/sdc1",
+      "fs_type": "btrfs",
+      "total_bytes": 4000000000000,
+      "used_bytes": 1000000000000,
+      "available_bytes": 2900000000000,
+      "used_percent": 25,
+      "read_only": false,
+      "local": true
+    }
+  ],
+  "notes": [
+    "Figures come from statvfs(3) for the filesystem containing each path, as seen by an unprivileged user: blocks reserved for the superuser are not available.",
+    "User and group quotas are not reflected; an ext4 project quota on a named directory can lower its figures.",
+    "Mounts of the same filesystem (bind mounts, Btrfs subvolumes) report the same space; on copy-on-write filesystems such as Btrfs free space is an estimate."
+  ]
+}

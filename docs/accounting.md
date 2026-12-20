@@ -103,6 +103,79 @@ filesystem lookup supplies no number. No source here directly measured
 purgeable bytes. Other machines, OS releases and filesystem types were
 outside this comparison.
 
+## Free now on Linux (Rust)
+
+On Linux, `sweep disk` reads the mount table (`/proc/self/mountinfo`) and
+`statvfs(3)`. A path's filesystem is the mount that `statx` reports for it
+(`STATX_MNT_ID`), so a stacked mount resolves to the visible one and a bind
+mount to its own record. The mount ID is checked again after `statvfs`, and
+a change is an error rather than another mount's figures.
+
+* Size is `f_blocks × f_frsize`, Used `(f_blocks − f_bfree) × f_frsize` and
+  Free now `f_bavail × f_frsize`, all saturating. These are the figures
+  `df` prints.
+* **Reserved space.** `f_bavail` is what an unprivileged process may
+  allocate. ext4 subtracts the blocks reserved for the superuser (`mkfs.ext4
+  -m`, 5% by default) and its own reserved clusters (2% of the blocks or
+  4096 clusters, whichever is smaller) from `f_bfree`
+  (`ext4_statfs` and `ext4_set_resv_clusters` in `fs/ext4/super.c`, Linux
+  v6.18 at `f7b88edb52c8`). That space is in neither Free now nor Used, so
+  Used plus Free now is less than Size. A process running as root may write
+  more than Free now.
+* **Size is the filesystem's figure, not the device's.** With the default
+  `bsddf` mount option ext4 leaves its metadata overhead out of `f_blocks`.
+* **Quotas.** User and group quotas are not reflected: Sweep does not query
+  them, and a write can fail before Free now is used up. ext4 caps the
+  figures of a directory that inherits a project quota (`PROJINHERIT`) to
+  that quota's limit (`ext4_statfs_project`, same source), so a named
+  directory can report less than its filesystem's root.
+* **One filesystem, several mounts.** Bind mounts and Btrfs subvolumes of
+  one device report the same space. **Never add their figures.** Without
+  paths, `sweep disk` lists each device once: the listing omits a bind mount
+  of a subtree when the filesystem's root is mounted visibly, and the CLI
+  skips a further mount of a device already listed. Named paths are listed
+  per mount point, and the text report then says that mounts of one device
+  share space.
+* **Copy-on-write filesystems.** On Btrfs, free space depends on the data
+  and metadata profiles, unallocated space, snapshots and compression;
+  `statvfs` gives an estimate, and the text report says so when a Btrfs
+  mount is listed. This is a documented limitation: no Btrfs fixture was
+  measured.
+* `local` is true for an allowlisted local filesystem type (ext2/3/4, XFS,
+  Btrfs, bcachefs, F2FS, JFS, ReiserFS, NILFS2, FAT, exFAT, NTFS, HFS/HFS+,
+  UDF, ISO 9660, SquashFS, EROFS, ZFS, tmpfs, ramfs). Network, FUSE,
+  overlay and unknown types are not local. The default listing measures
+  only local mounts with a `/dev/` source, so it never touches a network
+  share or an automount point.
+* Linux has no estimate for important writes.
+* A mount table that is not procfs's, or that does not parse after three
+  reads, fails the reading with "the mount table could not be read
+  reliably" rather than attributing a figure to a mount it may not
+  describe. A mount created with an empty source is an ordinary record
+  (its `device` is empty).
+
+### A Linux sample
+
+A Linux 6.18 x86-64 virtual machine, 2026-12-20 UTC: a 4 GiB loop image
+formatted by `mkfs.ext4` with defaults (1048576 blocks of 4096 bytes, 52325
+reserved for the superuser according to `tune2fs -l`) and mounted without
+options. Nothing was written to it beyond the empty filesystem.
+
+| Source | Size | Used | Free now / Available |
+|---|---:|---:|---:|
+| `statvfs` (blocks of 4096 bytes) | 932522 | 932522 − 932520 = 2 | `f_bavail` 876099 (`f_bfree` 932520) |
+| `sweep disk --json` (bytes) | 3819610112 | 8192 | 3588501504 |
+| `df -B1` (bytes) | 3819610112 | 8192 | 3588501504 |
+
+`f_bfree − f_bavail` is 56421 blocks: the 52325 reserved blocks plus 4096
+reserved clusters (the image's 2% exceeds 4096). Size is 116054 blocks
+below the image's block count, the metadata overhead. In CI, the ignored
+mount suite (`mounts_capacity_of_the_loop_image`) asserts Used plus Free
+now below Size on its 64 MiB ext4 fixture, identical figures for a bind
+mount, and that only the image's root mount is listed;
+`mounts_stacked_mount_resolves_to_the_visible_one` resolves a path below a
+tmpfs stacked on a bind mount to the tmpfs.
+
 ## Hard links and file identity
 
 Every non-directory entry is attributed by identity **(Rust)**: after the scan,

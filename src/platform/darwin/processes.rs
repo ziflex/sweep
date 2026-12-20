@@ -668,6 +668,7 @@ mod tests {
         )
         .unwrap();
         let resolved = targets::resolve_observed(
+            crate::platform::Platform::Darwin,
             home.to_owned(),
             &|k| std::env::var_os(k),
             &crate::platform::darwin::config::discover,

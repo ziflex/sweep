@@ -23,16 +23,18 @@ src/capacity.rs             bounded optional volume estimates for human output
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
 src/storage/                arena builder, immutable ScanResult, aggregation, path location (no OS code)
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
-src/targets/                registry of well-known locations, passive resolution, opt-in probes
+src/targets/                registry of well-known locations (one table per platform), passive resolution, configuration walk, opt-in probes
 src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
 src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code, library only)
 src/plan/                   snapshot cleanup candidates, review selection and allocation estimates
 src/qualify/                plan-bound live evidence and scoped classifier/policy replay
 src/execute/                private scan-bound manual requests, serial execution and outcomes
-src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
+src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError, Platform (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
-src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader, termination signals
-src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; not dispatched yet
+src/platform/mountinfo.rs   strict parser for the Linux mount table              (no OS code)
+src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader
+src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; configuration reads; mounts
+src/platform/signals.rs     termination signal listener (signal-hook), macOS and Linux
 src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
 ```
@@ -333,8 +335,8 @@ this guarantee. See [execution](execution.md).
 ### Identity-verified reads (`platform::linux`)
 
 LINUX.1a, from the findings of the [Linux study](research/linux/README.md).
-The provider exists and is tested natively; the Linux binary does not use it
-yet and still refuses every command (LINUX.1b wires `scan`).
+The Linux binary uses it for the routes the [platform gate](#platforms-and-routes)
+admits.
 
 * **Mandatory capabilities.** `Linux::new` probes `openat2` with
   `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID` (Linux 5.8) on an
@@ -368,7 +370,10 @@ yet and still refuses every command (LINUX.1b wires `scan`).
   `STATX_ATTR_AUTOMOUNT` is flagged as a mount point (`other_filesystem`
   without `--cross-devices`). Limitation: directories are opened by absolute
   path, so an automounted *ancestor* that expires during a scan is mounted
-  again by the kernel when a directory below it is opened.
+  again by the kernel when a directory below it is opened. The
+  configuration walk (`platform::linux::config`) opens its directory
+  prefixes with the same `O_PATH` call and never binds through one on autofs
+  or carrying `STATX_ATTR_AUTOMOUNT` ([targets](targets.md#configuration-read-contract)).
 * **Listing (L1).** One `getdents64` per refill into a 32 KiB buffer that is
   drained completely before the next call; names wait in an owned queue across
   `read_batch` calls, so no batch limit discards records. End of directory is
@@ -473,10 +478,14 @@ truncated buffers on every platform (and under Miri in CI).
 
 ### Registry observations
 
-`targets::resolve_observed` runs the static definitions in
-`targets/registry.rs` once over captured inputs and the supported parsers.
+`targets::resolve_observed` runs the static definitions of the platform's
+table in `targets/registry.rs` once over captured inputs and the supported
+parsers. The platform is a value (`platform::Platform`) passed by the
+caller, never the build target, so both tables are testable on every host.
 `Resolution` pairs ordinary target values with per-target dependency evidence
-in registry order. `classify::RegistryContext` shares the locations and this
+in registry order, followed by the platform's context locations (Linux
+personal folders from `user-dirs.dirs`), which classification can anchor at
+but which are never scanned or listed. `classify::RegistryContext` shares the locations and this
 evidence immutably through classification and the plan. Only the values
 feed the rules. Neither the scanner nor the policy assessor reads a file
 for resolution. Classification from bare `Locations` remains available
@@ -484,9 +493,10 @@ without evidence of original discovery.
 
 Discovery runs on the existing engine pool. Live reconstruction uses the
 separate qualification worker once per candidate, without a probe, expected
-locations or a cross-unit cache. The Darwin configuration observer holds at
-most one parent and one file descriptor at once and releases both before
-replay. Only this reader resolves configuration links. Namespace checks
+locations or a cross-unit cache. The configuration walk (`targets::walk`,
+over the Darwin or Linux metadata calls) holds at most one parent and one
+file descriptor at once and releases both before replay. Only this reader
+resolves configuration links. Namespace checks
 and scanner traversal retain their no-follow contract. See the
 [read and privacy limits](targets.md#configuration-read-contract) and
 [comparison rules](qualification.md#registry-comparison).
@@ -585,6 +595,22 @@ counts. The explorer's driver takes the materialized tree roots after
 `Finished`, calls `volume_of` on the engine pool, deduplicates by mount
 and publishes the sorted readings immediately. The disk command uses its
 existing path or home and external mount list. Neither adds a scan.
+
+On Linux, `platform::linux::mounts` reads `/proc/self/mountinfo` through a
+verified procfs descriptor (at most 8 MiB, rejected rather than truncated)
+and parses it with the OS-free `platform::mountinfo`, which rejects a
+malformed record, a repeated mount ID or a table without a final newline.
+Only the mount source may be empty: the kernel prints the source a mount
+was created with, which can be the empty string. A table that is not
+procfs's or never parses is `FsError::mount_table` ("the mount table
+could not be read reliably"), never an errno.
+`volume_of` canonicalizes the path, takes its mount ID from `statx`,
+measures with `statvfs` and checks the mount ID again. `volumes` measures
+only visible mounts of allowlisted local types with a `/dev/` source and
+omits a subtree bind mount when the filesystem's root is mounted visibly.
+The disk command's default listing adds mounts at or below `/media`,
+`/mnt` and `/run/media/$USER` and skips a device already listed. Linux has
+no important-write estimate. See [accounting](accounting.md#free-now-on-linux-rust).
 
 For human display only, `capacity::Estimates` queries the distinct
 writable local APFS mounts. A fresh Core Foundation file URL avoids
@@ -761,7 +787,7 @@ or failed refresh suspends estimates through any retry. See the
 
 #### Process signals
 
-Before CLI dispatch, `platform::darwin::signals` registers SIGINT, SIGTERM
+Before CLI dispatch, `platform::signals` (macOS and Linux) registers SIGINT, SIGTERM
 and SIGHUP together with [signal-hook's iterator](https://docs.rs/signal-hook/0.3.18/signal_hook/iterator/struct.SignalsInfo.html).
 Registration or thread startup failure drops the registrations and the
 binary exits 1 before raw mode. Sweep never continues with partial coverage.
@@ -958,7 +984,7 @@ report (and on stderr for JSON); 130 for interruption.
 ## Platform boundaries
 
 macOS code is confined to `platform::darwin` and `platform::localtime`, Linux
-code to `platform::linux`. Everything else is portable and tested on Linux in
+code to `platform::linux`; `platform::signals` serves both. Everything else is portable and tested on Linux in
 CI against `MemFs`, which injects permission errors, vanishing entries,
 partial listings, extra devices, directory aliases, case-insensitive and
 normalisation-insensitive lookup, runtime renames and symlink swaps, and
@@ -967,11 +993,42 @@ normalisation-insensitive lookup, runtime renames and symlink swaps, and
 
 The Linux provider is qualified natively by `tests/linux.rs` on `tempfile`
 fixtures and, in CI, by an ignored mount suite whose fixtures
-`scripts/linux_mounts.sh` prepares as root (an ext4 loop image with a tmpfs
-and directory and file bind mounts); the suite itself runs unprivileged. No
-command dispatches to it yet: on Linux and other operating systems the binary
-prints that only macOS is supported (LINUX.1b and 1c add `scan PATH…` and
-`explore PATH…`).
+`scripts/linux_mounts.sh` prepares as root (an ext4 loop image with a
+tmpfs, directory and file bind mounts, and a tmpfs stacked on a bind
+mount); the suite itself runs unprivileged.
+Other operating systems print that only macOS and Linux are supported.
+
+### Platforms and routes
+
+`platform::Platform` (`Darwin`, `Linux`) names the conventions a run
+follows. `main` chooses it and passes it in `cli::Deps`; portable code
+receives it as a value and never asks the OS, so each platform's help,
+wording and tables are testable on every host and under Miri. Capability
+helpers (`metadata_backends`, `cross_devices`, `live_inspection`) are true
+only for Darwin.
+
+`cli::run` parses with the same clap definition everywhere and then applies
+the route gate (`cli::routes::gate`) before it creates a provider, reads
+configuration, discovers targets or touches the terminal. A route the
+platform does not offer is a usage error (exit 2, nothing on stdout). On
+Linux, `--metadata-backend` and `--cross-devices` are always refused, and
+this release offers `version`, help, `scan` (default targets or paths),
+`files`, `artifacts`, `plan`, `targets`, `disk` and the explorer, with
+`--probe`. `tui::Config` carries the platform: on Linux the session
+installs no live inspector, Review refuses `L` before any effect, `W`
+explains that nothing is deleted (`enable_native` is compiled for macOS on
+Apple silicon only), and help, the Selection header, the stall text and the
+capacity notes use the Linux wording. macOS wording is keyed on the
+platform, not on Sweep availability, so it is unchanged. Classification rules that describe one platform's
+convention carry it (`Rule::only`), and `classify::Locations` carries the
+run's platform from the target resolution, so a macOS rule never fires in a
+Linux context and the reverse (docs/classification.md, *Platforms*). Help on Linux describes Linux and names no macOS location; macOS help
+is the derived text, unchanged.
+
+The provider factory returns `cli::ProviderError`: `Usage` for a rejected
+`--metadata-backend` value (exit 2) and `Unavailable` when the kernel lacks
+a mandatory interface (`Linux::new` without `openat2` or `STATX_MNT_ID`,
+exit 1 with the requirement).
 
 ### `unsafe` inventory
 
@@ -1023,7 +1080,7 @@ configuration or runtime dependencies.
 | Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). Crossterm uses `mio` and the same `signal-hook` for SIGWINCH only |
 | Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |
 | Licences | `deny.toml` additionally allows `Zlib` | required by `foldhash`, pulled in through `hashbrown` by ratatui's layout solver (`kasuari`) and cache (`lru`); permissive, OSI-approved |
-| Pseudoterminal tests | `rustix` dev-features `pty`, `termios` | safe PTY API. The Apple silicon tests use `vt100` to reconstruct the current screen from fragmented cursor updates. Matching an old prompt anywhere in the byte stream could authorize a test step on the wrong frame. |
+| Pseudoterminal tests | `rustix` dev-features `pty`, `termios` | safe PTY API. The pseudoterminal suites (Apple silicon and Linux) use `vt100` to reconstruct the current screen from fragmented cursor updates. Matching an old prompt anywhere in the byte stream could authorize a test step on the wrong frame. |
 | Errors | `thiserror` | |
 | In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
 | Not adopted | `tracing` (the explorer reports through its own state; no log consumer), `loom` (the shared protocols are channels plus atomic flags; scan state transitions happen on the coordinator thread and explorer state on the UI thread — nothing custom to model) | |
@@ -1118,8 +1175,9 @@ configuration or runtime dependencies.
 * A file renamed during a scan can appear under both names (old name in one
   listing, new name in another); `logical`/`allocated` then count it twice,
   `unique_bytes` once (allocation identity).
-* The basic `sweep disk` mount and `statfs` lookups still run on the CLI
-  thread outside the scan lifecycle. Only the optional estimate has
+* The basic `sweep disk` mount and `statfs` (Linux: mount table, `statx`
+  and `statvfs`) lookups still run on the CLI thread outside the scan
+  lifecycle. Only the optional estimate has
   the [batch timeout](#volume-capacity).
 * `ScanResult::finish` is not interruptible (bounded CPU; see the lifecycle
   table).
@@ -1137,7 +1195,7 @@ configuration or runtime dependencies.
   backend a volume mounted after the provider was created *and* sharing its
   parent's device id carries no mount flag and is not a boundary.
 
-**Linux provider (LINUX.1a; not yet dispatched).**
+**Linux provider (LINUX.1a; dispatched for `scan PATH…`).**
 
 * Directories are opened by absolute path: beyond 4095 bytes `openat2` fails
   with `ENAMETOOLONG` and the directory is `unreadable`

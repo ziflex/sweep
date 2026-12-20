@@ -1,5 +1,6 @@
 //! The self-overwriting progress line on stderr (interactive terminals only).
 
+use crate::platform::Platform;
 use crate::report::{format_bytes, format_ucount};
 use crate::scanner::Progress;
 use std::io::Write;
@@ -14,19 +15,36 @@ pub(super) fn terminal_width(getenv: &dyn Fn(&str) -> Option<String>) -> usize {
         .unwrap_or(100)
 }
 
+/// Why a directory read may be waiting, by platform.
+fn stall_hint(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Darwin => {
+            "is macOS asking for permission, or is a network/cloud volume slow? Ctrl+C to stop"
+        }
+        Platform::Linux => "is a network filesystem or a slow device not answering? Ctrl+C to stop",
+    }
+}
+
 pub(super) struct Printer<'a> {
     w: &'a mut dyn Write,
     home: PathBuf,
     width: usize,
+    platform: Platform,
     drawn: bool,
 }
 
 impl<'a> Printer<'a> {
-    pub(super) fn new(w: &'a mut dyn Write, home: PathBuf, width: usize) -> Printer<'a> {
+    pub(super) fn new(
+        w: &'a mut dyn Write,
+        home: PathBuf,
+        width: usize,
+        platform: Platform,
+    ) -> Printer<'a> {
         Printer {
             w,
             home,
             width,
+            platform,
             drawn: false,
         }
     }
@@ -48,9 +66,10 @@ impl<'a> Printer<'a> {
         }
         let line = match p.stalled.first() {
             Some(s) => format!(
-                "Waiting {:.0}s on {} (is macOS asking for permission, or is a network/cloud volume slow? Ctrl+C to stop)",
+                "Waiting {:.0}s on {} ({})",
                 s.waiting.as_secs_f64(),
-                self.abbreviate(&s.path)
+                self.abbreviate(&s.path),
+                stall_hint(self.platform)
             ),
             None => format!(
                 "Scanning... {} entries, {}, {:.0}s  {}",
@@ -109,7 +128,7 @@ mod tests {
     fn line_is_sanitized_truncated_and_abbreviated() {
         let mut out = Vec::new();
         {
-            let mut p = Printer::new(&mut out, PathBuf::from("/Users/bob"), 40);
+            let mut p = Printer::new(&mut out, PathBuf::from("/Users/bob"), 40, Platform::Darwin);
             p.update(&Progress {
                 entries: 1234,
                 current: Some(PathBuf::from("/Users/bob/evil\x1b[2Jname")),
@@ -124,21 +143,27 @@ mod tests {
         assert!(body.ends_with('…'));
         assert!(body.contains("1,234"));
 
-        let mut out = Vec::new();
-        {
-            let mut p = Printer::new(&mut out, PathBuf::from("/Users/bob"), 200);
-            p.update(&Progress {
-                stalled: vec![Stall {
-                    path: PathBuf::from("/Users/bobby/x"),
-                    waiting: Duration::from_secs(4),
-                }],
-                ..Progress::default()
-            });
-            p.clear();
-        }
-        let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("Waiting 4s on /Users/bobby/x"), "{s}");
+        let stalled = |platform, home: &str, path: &str| {
+            let mut out = Vec::new();
+            {
+                let mut p = Printer::new(&mut out, PathBuf::from(home), 200, platform);
+                p.update(&Progress {
+                    stalled: vec![Stall {
+                        path: PathBuf::from(path),
+                        waiting: Duration::from_secs(4),
+                    }],
+                    ..Progress::default()
+                });
+                p.clear();
+            }
+            String::from_utf8(out).unwrap()
+        };
+        let s = stalled(Platform::Darwin, "/Users/bob", "/Users/bobby/x");
+        assert!(s.contains("Waiting 4s on /Users/bobby/x (is macOS asking for permission, or is a network/cloud volume slow? Ctrl+C to stop)"), "{s}");
         assert!(s.ends_with("\r\x1b[K"));
+        let s = stalled(Platform::Linux, "/home/bob", "/home/bob/x");
+        assert!(s.contains("Waiting 4s on ~/x (is a network filesystem or a slow device not answering? Ctrl+C to stop)"), "{s}");
+        assert!(!s.contains("macOS"), "{s}");
     }
 
     #[test]

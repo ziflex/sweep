@@ -1,0 +1,11 @@
+   FREE NOW        SIZE        USED  USE%  TYPE     MOUNTED ON
+   275.0 GB    502.5 GB    201.0 GB   40%  ext4     /
+    64.0 GB     64.0 GB      1.0 MB    0%  exfat    /media/u/USB
+   275.0 GB    502.5 GB    201.0 GB   40%  ext4     /srv/bind
+     2.9 TB      4.0 TB      1.0 TB   25%  btrfs    /mnt/pool
+
+Free now shows filesystem space available to your account.
+Space reserved for the superuser is in neither Free now nor Used.
+User and group quotas are not reflected.
+Mounts of the same device share space. Do not add their figures.
+Btrfs free space is an estimate: subvolumes and snapshots share it.

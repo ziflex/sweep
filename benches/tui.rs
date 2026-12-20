@@ -189,6 +189,7 @@ fn app(res: &Arc<ScanResult>) -> App {
         home: PathBuf::from("/home/u"),
         now: UNIX_EPOCH + Duration::from_secs(1_700_100_000),
         theme: sweep::tui::Theme::Terminal,
+        platform: sweep::platform::Platform::Darwin,
     };
     let mut a = App::new(cfg, Instant::now());
     a.update(Msg::Resize(200, 60), Instant::now());
@@ -486,6 +487,7 @@ fn review(c: &mut Criterion) {
             .unwrap(),
     );
     let loc = Locations {
+        platform: Some(sweep::platform::Platform::Darwin),
         home: b"/r".to_vec(),
         targets: vec![(
             "ai.claude.home",
@@ -735,6 +737,7 @@ fn review(c: &mut Criterion) {
     // Includes mailbox, worker scheduling, answer application and list/accounting
     // publication after scanning; classification is already available.
     let env = DriverEnv {
+        platform: sweep::platform::Platform::Darwin,
         home: "/r".into(),
         getenv: Arc::new(|_| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
@@ -760,6 +763,7 @@ fn review(c: &mut Criterion) {
         home: "/r".into(),
         now: UNIX_EPOCH,
         theme: sweep::tui::Theme::Mono,
+        platform: sweep::platform::Platform::Darwin,
     };
     let mut h = Harness::new(Engine::new(fs, 4), cfg, env, 200, 60);
     assert!(h.settle());

@@ -5,7 +5,7 @@
 //! Fixtures are temporary directories; `HOME` points into one, so nothing
 //! reads the developer's data. Waiting is bounded by channel timeouts on
 //! the terminal output, not by sleeps.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 #![allow(clippy::disallowed_methods)] // builds its own fixtures
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, bounded, unbounded};
@@ -70,7 +70,7 @@ fn explore_draws_and_q_restores_the_terminal() {
             .is_some_and(|k| k.contains("q quit") && !k.contains("W Sweep"))
     });
     pty.send(b"W");
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         pty.wait_for(b"Select entries before starting Sweep");
         pty.send(b" ");
@@ -78,8 +78,10 @@ fn explore_draws_and_q_restores_the_terminal() {
             s.lines().nth(29).is_some_and(|k| k.contains("W Sweep"))
         });
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
     pty.wait_for(b"Sweep unavailable");
+    #[cfg(target_os = "linux")]
+    linux_read_only_explorer(&mut pty);
     // Raw mode while running: no echo, no line buffering.
     let during = tcgetattr(&pty.slave).unwrap();
     assert_ne!(modes(&during), modes(&before), "raw mode while running");
@@ -89,6 +91,40 @@ fn explore_draws_and_q_restores_the_terminal() {
     pty.drain();
     assert_eq!(status.code(), Some(0));
     assert_restored(&pty, &before);
+}
+
+/// Linux: `W` and `L` explain that the explorer is read-only, with or
+/// without a selection; Largest Files, Review and help stay available.
+#[cfg(target_os = "linux")]
+fn linux_read_only_explorer(pty: &mut Pty) {
+    let footer = |s: &str| s.lines().nth(29).unwrap_or_default().to_owned();
+    pty.wait_screen(100, 30, |s| s.contains("Sweep is not available on Linux"));
+    pty.send(b" ");
+    pty.send(b"4");
+    pty.wait_screen(100, 30, |s| {
+        s.contains("read-only on Linux, nothing is deleted") && s.contains("big.bin")
+    });
+    pty.send(b"W");
+    pty.wait_screen(100, 30, |s| {
+        s.contains("Sweep is not available on Linux") && !footer(s).contains("W Sweep")
+    });
+    pty.send(b"3");
+    pty.send(b"t0\r");
+    pty.wait_screen(100, 30, |s| s.contains("big.bin") && s.contains("main.rs"));
+    pty.send(b"7");
+    pty.wait_screen(100, 30, |s| {
+        s.contains("READ-ONLY") && !s.contains("L inspect")
+    });
+    pty.send(b"V");
+    pty.send(b"L");
+    pty.wait_screen(100, 30, |s| s.contains("live inspection is not available"));
+    // A lone Esc followed at once by a key would read as an Alt chord.
+    pty.send(b"\x1b");
+    pty.wait_screen(100, 30, |s| s.contains("READ-ONLY REVIEW"));
+    pty.send(b"?");
+    pty.wait_screen(100, 30, |s| s.contains("\u{250c} Help"));
+    pty.send(b"\x1b");
+    pty.wait_screen(100, 30, |s| !s.contains("\u{250c} Help"));
 }
 
 #[test]
@@ -197,6 +233,7 @@ fn explore_uses_midnight_by_default_and_respects_overrides() {
 
 // HOME does not redirect the four fixed macOS targets. Keep their
 // metadata and contents outside this test, even on a developer machine.
+#[cfg(target_os = "macos")]
 fn restricted_defaults(home: &Path, term: &str) -> Command {
     let mut c = Command::new("/usr/bin/sandbox-exec");
     c.args([
@@ -220,6 +257,7 @@ fn restricted_defaults(home: &Path, term: &str) -> Command {
     c
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn terminal_capabilities_control_report_progress_and_exploration() {
     let d = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -301,9 +339,84 @@ fn terminal_capabilities_control_report_progress_and_exploration() {
     }
 }
 
+/// Linux: the same capability decisions on named paths. Bare `sweep` reads
+/// the fixed system targets (`/tmp`, `/var/tmp`), which a fake `HOME`
+/// cannot redirect and no unprivileged sandbox hides; the ignored test
+/// below covers it.
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_capabilities_control_report_progress_and_exploration() {
+    let (_d, h) = home();
+    for (term, args, progress, code) in [
+        ("dumb", &["scan", "proj"][..], false, 0),
+        ("dumb", &["explore", "--no-theme", "proj"], false, 1),
+        ("dumb", &["explore", "proj"], false, 1),
+        ("xterm", &["scan", "proj"], true, 0),
+        ("xterm", &["scan", "proj", "--no-progress"], false, 0),
+    ] {
+        let mut p = Pty::open(100, 30);
+        let before = tcgetattr(&p.slave).unwrap();
+        let child = sweep(&h)
+            .env("TERM", term)
+            .args(args)
+            .stdin(p.stdio())
+            .stdout(p.stdio())
+            .stderr(p.stdio())
+            .spawn()
+            .unwrap();
+        assert_eq!(wait_exit(child).code(), Some(code), "{term} {args:?}");
+        p.drain();
+        assert_eq!(modes(&before), modes(&tcgetattr(&p.slave).unwrap()));
+        assert!(!contains(&p.seen, ENTER_ALT));
+        assert!(contains(
+            &p.seen,
+            if code == 0 {
+                b"Scanned "
+            } else {
+                b"interactive terminal"
+            }
+        ));
+        assert_eq!(contains(&p.seen, b"\x1b[K"), progress, "{term} {args:?}");
+        assert_eq!(p.seen.contains(&0x1b), progress, "{term} {args:?}");
+    }
+
+    // Report on a pipe, progress on the terminal's standard error.
+    for term in ["xterm", "dumb"] {
+        let mut p = Pty::open(100, 30);
+        let out = sweep(&h)
+            .env("TERM", term)
+            .args(["scan", "proj"])
+            .stdin(p.stdio())
+            .stdout(Stdio::piped())
+            .stderr(p.stdio())
+            .output()
+            .unwrap();
+        p.drain();
+        assert!(out.status.success() && contains(&out.stdout, b"Scanned "));
+        assert!(!out.stdout.contains(&0x1b));
+        assert_eq!(p.seen.contains(&0x1b), term == "xterm");
+    }
+
+    // A piped standard input refuses the explorer before any terminal setup.
+    let mut p = Pty::open(100, 30);
+    let before = tcgetattr(&p.slave).unwrap();
+    let out = sweep(&h)
+        .args(["explore", "proj"])
+        .stdin(Stdio::piped())
+        .stdout(p.stdio())
+        .stderr(p.stdio())
+        .output()
+        .unwrap();
+    p.drain();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(contains(&p.seen, b"interactive terminal"));
+    assert!(!p.seen.contains(&0x1b));
+    assert_eq!(modes(&before), modes(&tcgetattr(&p.slave).unwrap()));
+}
+
 /// Ignored by default: bare `sweep` scans the default targets, and some of
-/// them are system locations (`/Library/Caches`, `/opt/homebrew`, ...) that
-/// a fake `HOME` cannot redirect. Metadata only; it quits after the first
+/// them are system locations (`/Library/Caches`, `/opt/homebrew`, ... on
+/// macOS; `/tmp`, `/var/tmp` on Linux) that a fake `HOME` cannot redirect. Metadata only; it quits after the first
 /// frame. Run with `cargo test --test tui_pty -- --ignored`.
 #[test]
 #[ignore = "reads system default targets (metadata only)"]
@@ -413,6 +526,11 @@ fn session_restore_undoes_only_what_was_changed() {
 /// non-blocking open (its own open file description, so the session's
 /// descriptor stays blocking): the next write to the terminal blocks until
 /// the master side reads. Filler bytes contain no escape and no newline.
+///
+/// Linux moves queued output to the master's line discipline from a kernel
+/// worker, which frees room after `EAGAIN` without waking writers (`poll`
+/// stays quiet). The queue is full once a round of writes, a moment after
+/// the previous one, accepts nothing.
 fn fill_output(path: &Path) {
     use std::os::unix::fs::OpenOptionsExt;
     let mut nb = std::fs::OpenOptions::new()
@@ -422,11 +540,23 @@ fn fill_output(path: &Path) {
         .unwrap();
     let filler = [b'.'; 512];
     loop {
-        match nb.write(&filler) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
-            Err(e) => panic!("filling the terminal: {e}"),
+        let mut accepted = 0;
+        // Linux takes a request of at most 256 bytes from recycled buffers
+        // past the queue's memory limit: large writes stop first, single
+        // bytes exhaust what remains.
+        for chunk in [&filler[..], &filler[..1]] {
+            loop {
+                match nb.write(chunk) {
+                    Ok(n) => accepted += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("filling the terminal: {e}"),
+                }
+            }
         }
+        if accepted == 0 {
+            return;
+        }
+        let _ = crossbeam_channel::after(Duration::from_millis(100)).recv();
     }
 }
 
@@ -574,8 +704,10 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         home: PathBuf::from("/home/u"),
         now: std::time::SystemTime::now(),
         theme: sweep::tui::Theme::Mono,
+        platform: sweep::platform::Platform::Darwin,
     };
     let env = DriverEnv {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/home/u"),
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
@@ -607,6 +739,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
                 rt.set_inspector(sweep::tui::live::Inspect(Arc::new(|_, stop, progress| {
                     progress(sweep::qualify::Progress::Processes);
                     let _ = sweep::targets::resolve_observed(
+                        sweep::platform::Platform::Darwin,
                         "/fixture".into(),
                         &|_| None,
                         &|_, _| {

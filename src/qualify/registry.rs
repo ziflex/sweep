@@ -65,7 +65,7 @@ pub(super) fn compare(
     } else if before.home != after.home {
         changed = true;
     }
-    if before.targets.len() != after.targets.len() {
+    if before.targets.len() != after.targets.len() || before.platform != after.platform {
         changed = true;
     }
     let mut established = Vec::new();

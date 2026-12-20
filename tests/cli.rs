@@ -11,16 +11,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sweep::cli::{self, Deps, Version};
-use sweep::platform::{FsError, SysOp, Volume};
+use sweep::platform::{FsError, Platform, SysOp, Volume};
 use sweep::scanner::CancelToken;
 use sweep::testkit::MemFs;
 
 struct Env {
+    platform: Platform,
     fs: Arc<MemFs>,
+    /// Providers created (the route gate refuses before creating one).
+    providers: Arc<std::sync::atomic::AtomicUsize>,
     vars: HashMap<String, String>,
     /// Configuration reader for target discovery (default: no files).
     read_file: Option<cli::ReadFile>,
     important_capacity: Option<sweep::platform::ImportantCapacity>,
+    /// Mounted filesystems (default: none). A path in one of them resolves
+    /// to the most specific; others fall back to the APFS home volume.
+    volumes: Vec<Volume>,
+    /// When set, every capacity reading fails with it.
+    volume_error: Option<FsError>,
     cancel_after_scan: bool,
     out: String,
     err: String,
@@ -46,10 +54,14 @@ impl Env {
 
     fn with(fs: MemFs) -> Env {
         Env {
+            platform: Platform::Darwin,
             fs: Arc::new(fs),
+            providers: Arc::default(),
             vars: HashMap::new(),
             read_file: None,
             important_capacity: None,
+            volumes: Vec::new(),
+            volume_error: None,
             cancel_after_scan: false,
             out: String::new(),
             err: String::new(),
@@ -58,9 +70,15 @@ impl Env {
 
     fn run_with(&mut self, cancel: CancelToken, args: &[&str]) -> i32 {
         let fs = self.fs.clone();
+        let providers = self.providers.clone();
         let factory = move |b: Option<&str>| match b {
-            None => Ok(fs.clone()),
-            Some(x) => Err(format!("unknown metadata backend {x:?}")),
+            None => {
+                providers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(fs.clone())
+            }
+            Some(x) => Err(cli::ProviderError::Usage(format!(
+                "unknown metadata backend {x:?}"
+            ))),
         };
         let vars = self.vars.clone();
         let getenv: cli::GetEnv = Arc::new(move |k: &str| vars.get(k).cloned().map(Into::into));
@@ -70,8 +88,18 @@ impl Env {
             .unwrap_or_else(|| Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())));
         let probe: cli::Probe =
             Arc::new(|_, _, _| -> Option<String> { panic!("probe must not run in these tests") });
-        let volume_of: cli::VolumeOf = Arc::new(|p: &Path| -> Result<Volume, FsError> {
-            if p.starts_with("/home/u") {
+        let mounted = self.volumes.clone();
+        let volume_error = self.volume_error;
+        let volume_of: cli::VolumeOf = Arc::new(move |p: &Path| -> Result<Volume, FsError> {
+            if let Some(e) = volume_error {
+                Err(e)
+            } else if let Some(v) = mounted
+                .iter()
+                .filter(|v| p.starts_with(&v.mount_point))
+                .max_by_key(|v| v.mount_point.as_os_str().len())
+            {
+                Ok(v.clone())
+            } else if p.starts_with("/home/u") {
                 Ok(Volume {
                     mount_point: "/".into(),
                     device: "/dev/disk1".into(),
@@ -87,7 +115,8 @@ impl Env {
                 Err(FsError::os(SysOp::Lstat, libc::ENOENT))
             }
         });
-        let volumes = || Ok(Vec::new());
+        let listed = self.volumes.clone();
+        let volumes = move || Ok(listed.clone());
         let mut out = Vec::new();
         let mut err = Diagnostics {
             bytes: Vec::new(),
@@ -95,6 +124,7 @@ impl Env {
         };
         let code = {
             let mut d = Deps {
+                platform: self.platform,
                 provider: &factory,
                 stdout: &mut out,
                 stderr: &mut err,
@@ -622,9 +652,16 @@ fn missing_default_targets_are_not_present_not_incomplete() {
 /// first Ctrl+C. Discovery is now a cancellable pool task.
 #[test]
 fn cancellation_during_target_discovery_is_prompt() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        discovery_cancellation(platform);
+    }
+}
+
+fn discovery_cancellation(platform: Platform) {
     let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(16);
     let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
     let mut e = Env::new();
+    e.platform = platform;
     e.read_file = Some(Arc::new(move |_: &Path, _| {
         let _ = entered_tx.try_send(());
         let _ = release_rx.recv_timeout(Duration::from_secs(10)); // held past CLI return
@@ -653,9 +690,16 @@ fn cancellation_during_target_discovery_is_prompt() {
 /// blocked check does not prevent cancellation.
 #[test]
 fn cancellation_during_target_presence_checks() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        presence_cancellation(platform);
+    }
+}
+
+fn presence_cancellation(platform: Platform) {
     let fs = fixture();
     let mut gate = fs.gate_resolve("/home/u/.cache");
     let mut e = Env::with(fs);
+    e.platform = platform;
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
     let entered = gate.entered.clone();
@@ -949,6 +993,130 @@ fn disk_command() {
     assert_eq!(e.run(&["disk", "/elsewhere"]), 1);
 }
 
+fn mounted(at: &str, device: &str, fs_type: &str, local: bool) -> Volume {
+    Volume {
+        mount_point: at.into(),
+        device: device.into(),
+        fs_type: fs_type.into(),
+        total: 1000,
+        used: 300,
+        available: 500,
+        important: None,
+        read_only: false,
+        local,
+    }
+}
+
+fn linux_mounts() -> Vec<Volume> {
+    vec![
+        mounted("/", "/dev/sda1", "ext4", true),
+        mounted("/media/u/usb", "/dev/sdc1", "vfat", true),
+        mounted("/mnt", "/dev/sdg1", "xfs", true),
+        mounted("/mnt/bind", "/dev/sdb1", "ext4", true),
+        mounted("/mnt/data", "/dev/sdb1", "ext4", true),
+        mounted("/mnt/home", "/dev/sda1", "ext4", true),
+        mounted("/mnt/net", "server:/export", "nfs4", false),
+        mounted("/mntx", "/dev/sdf1", "ext4", true),
+        mounted("/run/media/other/disk", "/dev/sde1", "ext4", true),
+        mounted("/run/media/u/disk", "/dev/sdd1", "exfat", true),
+        mounted("/srv", "/dev/sdh1", "ext4", true),
+    ]
+}
+
+/// Without paths, Linux lists the home filesystem plus local mounts at or
+/// below /media, /mnt and /run/media/$USER, each device once.
+#[test]
+fn linux_disk_lists_home_and_removable_mounts_once_per_device() {
+    let points = |e: &Env| -> Vec<String> {
+        e.json()["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["mount_point"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut e = Env::new();
+    e.platform = Platform::Linux;
+    e.volumes = linux_mounts();
+    e.vars.insert("USER".into(), "u".into());
+    assert_eq!(e.run(&["disk", "--json"]), 0, "{}", e.err);
+    assert_eq!(
+        points(&e),
+        [
+            "/",
+            "/media/u/usb",
+            "/mnt",
+            "/mnt/bind",
+            "/run/media/u/disk"
+        ]
+    );
+    let notes = e.json()["notes"].clone();
+    assert_eq!(notes.as_array().unwrap().len(), 3, "{notes}");
+    assert!(notes[1].as_str().unwrap().contains("quotas"), "{notes}");
+
+    for user in [None, Some(""), Some("../u"), Some("u/disk"), Some("..")] {
+        match user {
+            Some(u) => e.vars.insert("USER".into(), u.into()),
+            None => e.vars.remove("USER"),
+        };
+        assert_eq!(e.run(&["disk", "--json"]), 0, "{}", e.err);
+        assert_eq!(
+            points(&e),
+            ["/", "/media/u/usb", "/mnt", "/mnt/bind"],
+            "{user:?}"
+        );
+    }
+
+    assert_eq!(e.run(&["disk"]), 0, "{}", e.err);
+    assert!(
+        e.out.contains("Space reserved for the superuser"),
+        "{}",
+        e.out
+    );
+    assert!(!e.out.contains("macOS") && !e.out.contains("purgeable"));
+    assert!(!e.out.contains("share space"), "{}", e.out);
+
+    // Named paths are listed per mount point; mounts of one device are
+    // flagged rather than merged.
+    assert_eq!(e.run(&["disk", "/mnt/data/x", "/mnt/bind", "/home/u"]), 0);
+    let lines: Vec<&str> = e.out.lines().collect();
+    assert!(lines[1].ends_with(" /mnt/data"), "{}", e.out);
+    assert!(lines[2].ends_with(" /mnt/bind"), "{}", e.out);
+    assert!(lines[3].ends_with(" /"), "{}", e.out);
+    assert!(
+        e.out
+            .contains("Mounts of the same device share space. Do not add their figures."),
+        "{}",
+        e.out
+    );
+
+    // macOS lists only /Volumes beside the home volume.
+    let mut mac = Env::new();
+    mac.volumes = linux_mounts();
+    mac.volumes
+        .push(mounted("/Volumes/Ext", "/dev/disk4s1", "apfs", true));
+    mac.vars.insert("USER".into(), "u".into());
+    assert_eq!(mac.run(&["disk", "--json"]), 0, "{}", mac.err);
+    assert_eq!(points(&mac), ["/", "/Volumes/Ext"]);
+}
+
+/// A mount table that cannot be read reliably fails `disk` with that
+/// reason, not with an errno a filesystem could return for something else.
+#[test]
+fn linux_disk_names_an_unreadable_mount_table() {
+    let mut e = Env::new();
+    e.platform = Platform::Linux;
+    e.volume_error = Some(FsError::mount_table());
+    for args in [&["disk"][..], &["disk", "--json"], &["disk", "/home/u"]] {
+        assert_eq!(e.run(args), 1, "{args:?}");
+        assert!(e.out.is_empty(), "{args:?}: {}", e.out);
+        assert_eq!(
+            e.err, "sweep: /home/u: the mount table could not be read reliably\n",
+            "{args:?}"
+        );
+    }
+}
+
 #[test]
 fn disk_estimates_only_add_information_to_text_once_per_mount() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1057,21 +1225,382 @@ fn json_never_follows_symlinks() {
     assert_eq!(e.json()["scan"]["follow_symlinks"], false);
 }
 
+/// Linux refuses the flags it does not offer as a usage error decided
+/// before any dependency is used.
+#[test]
+fn linux_refuses_routes_before_any_dependency() {
+    let refused: &[&[&str]] = &[
+        &["explore", "/home/u/proj", "--cross-devices"],
+        &["explore", "--metadata-backend", "bulk"],
+        &["artifacts", "/home/u/proj", "--cross-devices"],
+        &["plan", "/home/u/proj", "--metadata-backend", "bulk"],
+        &["--metadata-backend", "bulk"],
+        &["scan", "/home/u/proj", "--metadata-backend", "bulk"],
+        &["scan", "/home/u/proj", "--cross-devices"],
+        &["--cross-devices", "--probe"],
+    ];
+    for args in refused {
+        let mut e = Env::new();
+        e.platform = Platform::Linux;
+        e.read_file = Some(Arc::new(|p, _| panic!("configuration read: {p:?}")));
+        assert_eq!(e.run(args), 2, "{args:?}");
+        assert!(e.out.is_empty(), "{args:?}: {}", e.out);
+        assert!(e.err.starts_with("sweep: "), "{args:?}: {}", e.err);
+        assert!(
+            e.err.ends_with("Run 'sweep --help' for usage.\n"),
+            "{}",
+            e.err
+        );
+        assert!(!e.err.contains("macOS"), "{}", e.err);
+        assert_eq!(e.providers.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+    // The explorer is offered; without a terminal it fails before a
+    // provider or discovery, as on macOS.
+    for platform in [Platform::Linux, Platform::Darwin] {
+        let mut e = Env::new();
+        e.platform = platform;
+        e.read_file = Some(Arc::new(|p, _| panic!("configuration read: {p:?}")));
+        assert_eq!(e.run(&["explore", "/home/u/proj"]), 1, "{platform:?}");
+        assert!(e.out.is_empty());
+        assert!(e.err.contains("terminal"), "{}", e.err);
+        assert_eq!(e.providers.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+}
+
+/// Default targets on Linux: the Linux table, XDG overrides and the
+/// configuration files of the Linux layout, read through the injected reader.
+#[test]
+fn linux_discovers_and_scans_default_targets() {
+    let fs = MemFs::new();
+    fs.file("/home/u/.cache/app/blob", 10, 4096)
+        .file("/home/u/xdg/cache/pip/http/p", 20, 4096)
+        .file("/home/u/.config/app.conf", 30, 4096)
+        .file("/home/u/cfg/go/pkg/mod/m", 40, 4096)
+        .file("/tmp/t", 50, 4096)
+        .file("/home/u/Library/Caches/c", 60, 4096);
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut e = Env::with(fs);
+    e.platform = Platform::Linux;
+    e.vars = HashMap::from([("XDG_CACHE_HOME".into(), "/home/u/xdg/cache".into())]);
+    let log = reads.clone();
+    e.read_file = Some(Arc::new(move |p: &Path, _: &dyn Fn() -> bool| {
+        log.lock().unwrap().push(p.to_owned());
+        Ok(if p == Path::new("/home/u/.config/go/env") {
+            sweep::targets::ConfigRead::present("GOPATH=/home/u/cfg/go\n".into())
+        } else {
+            sweep::targets::ConfigRead::absent()
+        })
+    }));
+    assert_eq!(e.run(&["targets", "--json"]), 0, "{}", e.err);
+    let v = e.json();
+    let targets = v["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 26);
+    let by_id = |id: &str| targets.iter().find(|t| t["id"] == id).unwrap().clone();
+    assert_eq!(by_id("go.gopath")["source"], "config");
+    assert_eq!(by_id("go.gopath")["path"], "/home/u/cfg/go");
+    assert_eq!(by_id("pkg.pip")["path"], "/home/u/xdg/cache/pip");
+    assert_eq!(by_id("pkg.pip")["source"], "env");
+    assert_eq!(by_id("pkg.pip")["status"], "present");
+    assert_eq!(by_id("tmp.tmp")["status"], "present");
+    assert!(
+        targets
+            .iter()
+            .all(|t| !t["id"].as_str().unwrap().starts_with("macos."))
+    );
+    let read: Vec<PathBuf> = reads.lock().unwrap().drain(..).collect();
+    for p in [
+        "/home/u/.config/go/env",
+        "/home/u/.npmrc",
+        "/home/u/.homebrew/brew.env",
+        "/etc/homebrew/brew.env",
+        "/home/u/.config/user-dirs.dirs",
+    ] {
+        assert!(read.contains(&PathBuf::from(p)), "{p} not read: {read:?}");
+    }
+    assert!(
+        !read.iter().any(|p| p.starts_with("/home/u/Library")),
+        "{read:?}"
+    );
+
+    assert_eq!(e.run(&["--json"]), 0, "{}", e.err);
+    let v = e.json();
+    assert_eq!(v["kind"], "scan");
+    let roots: Vec<&str> = v["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap())
+        .collect();
+    for want in [
+        "/home/u/.config",
+        "/home/u/xdg/cache",
+        "/home/u/cfg/go",
+        "/home/u/xdg/cache/pip",
+        "/tmp",
+    ] {
+        assert!(roots.contains(&want), "{want} not scanned: {roots:?}");
+    }
+    assert!(!roots.iter().any(|r| r.contains("Library")), "{roots:?}");
+    assert_eq!(e.run(&["scan"]), 0, "{}", e.err);
+    assert!(e.out.contains("XDG/Unix configuration"), "{}", e.out);
+    assert!(e.out.contains("System temp (/tmp)"), "{}", e.out);
+}
+
+#[test]
+fn linux_scans_named_paths_like_darwin() {
+    let run = |platform, args: &[&str]| {
+        let mut e = Env::new();
+        e.platform = platform;
+        e.read_file = Some(Arc::new(|p, _| panic!("configuration read: {p:?}")));
+        let code = e.run(args);
+        // Wall-clock fields differ between runs.
+        let stable = |s: &str| {
+            s.lines()
+                .filter(|l| {
+                    !l.contains("\"started_at\"")
+                        && !l.contains("\"duration_ms\"")
+                        && !l.starts_with("Scanned ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        (code, stable(&e.out), stable(&e.err))
+    };
+    for args in [
+        &["scan", "/home/u/proj", "--json"][..],
+        &["scan", "/home/u/proj", "/home/u/.cache", "--depth", "2"],
+        &["scan", "/home/u/Library", "--json"],
+        &["scan", "/home/u/missing"],
+        &["files", "--json"],
+        &["files", "/home/u", "--min-size", "0", "--top", "2"],
+        &[
+            "files",
+            "/home/u/proj",
+            "--sort",
+            "logical",
+            "--json",
+            "--probe",
+        ],
+        &["version"],
+    ] {
+        let darwin = run(Platform::Darwin, args);
+        assert_eq!(run(Platform::Linux, args), darwin, "{args:?}");
+    }
+    let mut e = Env::new();
+    e.platform = Platform::Linux;
+    assert_eq!(e.run(&["scan", "/home/u/proj", "--top", "-1"]), 2);
+    assert!(e.err.contains("--top must not be negative"), "{}", e.err);
+    assert_eq!(
+        e.run(&["scan", "/home/u/proj", "--follow-symlinks"]),
+        2,
+        "{}",
+        e.err
+    );
+}
+
+/// `dev_fixture` with Linux layouts: the XDG directories, editor data,
+/// a folder `user-dirs.dirs` names, a folder with a macOS personal name,
+/// and a crate with its own `target` in the Cargo registry.
+fn linux_dev_fixture() -> MemFs {
+    let fs = dev_fixture();
+    fs.file("/home/u/.cache/JetBrains/Idea/log/idea.log", 3_000, 4096)
+        .file("/home/u/.cache/fontconfig/f", 2_000, 4096)
+        .file("/home/u/.config/Code/CachedData/c/x", 6_000, 8192)
+        .file("/home/u/.local/share/app/db", 1_000, 4096)
+        .file("/home/u/Docs/report.txt", 5_000, 8192)
+        .file("/home/u/Documents/notes.txt", 5_000, 8192)
+        .file(
+            "/home/u/.cargo/registry/src/idx/dep-1.0/Cargo.toml",
+            100,
+            4096,
+        )
+        .file(
+            "/home/u/.cargo/registry/src/idx/dep-1.0/target/CACHEDIR.TAG",
+            10,
+            4096,
+        )
+        .file(
+            "/home/u/.cargo/registry/src/idx/dep-1.0/target/debug/d",
+            90_000,
+            90_112,
+        );
+    fs
+}
+
+fn linux_env(fs: MemFs) -> Env {
+    let mut e = Env::with(fs);
+    e.platform = Platform::Linux;
+    e.read_file = Some(Arc::new(|p: &Path, _: &dyn Fn() -> bool| {
+        Ok(if p == Path::new("/home/u/.config/user-dirs.dirs") {
+            sweep::targets::ConfigRead::present("XDG_DOCUMENTS_DIR=\"$HOME/Docs\"\n".into())
+        } else {
+            sweep::targets::ConfigRead::absent()
+        })
+    }));
+    e
+}
+
+#[test]
+fn linux_artifacts_label_linux_layouts_and_reconcile() {
+    let mut e = linux_env(linux_dev_fixture());
+    let code = e.run(&["artifacts", "/home/u", "--json", "--top", "0"]);
+    assert_eq!(code, 0, "{}", e.err);
+    let j = e.json();
+    assert_eq!(j["accounting"]["reconciles"], true);
+    assert_eq!(
+        j["classification"]["rules"],
+        sweep::classify::rules::applicable(Some(Platform::Linux))
+    );
+    let mut sum = j["accounting"]["unclassified"]["allocated_bytes"]
+        .as_u64()
+        .unwrap();
+    for g in j["accounting"]["groups"].as_array().unwrap() {
+        sum += g["allocated_bytes"].as_u64().unwrap();
+    }
+    assert_eq!(sum, j["totals"]["allocated_bytes"].as_u64().unwrap());
+    let rows = j["artifacts"].as_array().unwrap();
+    let rule = |p: &str| {
+        rows.iter()
+            .find(|r| r["path"] == p)
+            .map(|r| r["rule"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(rule("/home/u/.cache").as_deref(), Some("linux.xdg-cache"));
+    assert_eq!(
+        rule("/home/u/.cache/JetBrains").as_deref(),
+        Some("ide.jetbrains-cache-xdg")
+    );
+    assert_eq!(
+        rule("/home/u/.config/Code/CachedData").as_deref(),
+        Some("ide.vscode-cached-data-xdg")
+    );
+    assert_eq!(
+        rule("/home/u/Docs").as_deref(),
+        Some("personal.xdg-documents")
+    );
+    assert_eq!(rule("/home/u/Documents"), None);
+    assert_eq!(
+        rule("/home/u/work/app/target").as_deref(),
+        Some("rust.target")
+    );
+    assert_eq!(
+        rule("/home/u/.cargo/registry").as_deref(),
+        Some("rust.registry")
+    );
+    // A crate's own build directory inside the registry is the registry's
+    // contents, not a project artifact.
+    assert_eq!(rule("/home/u/.cargo/registry/src/idx/dep-1.0/target"), None);
+    assert!(
+        rows.iter()
+            .all(|r| !r["rule"].as_str().unwrap().starts_with("macos.")),
+        "{rows:?}"
+    );
+    let linux = j["accounting"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "linux")
+        .unwrap_or_else(|| panic!("no linux group: {j}"));
+    assert_eq!(linux["label"], "Linux system and application data");
+
+    assert_eq!(
+        e.run(&["artifacts", "/home/u", "--json", "--ecosystem", "linux"]),
+        0
+    );
+    let only = e.json();
+    for r in only["artifacts"].as_array().unwrap() {
+        assert_eq!(r["ecosystem"], "linux", "{r}");
+    }
+    assert_eq!(e.run(&["artifacts", "/home/u", "--top", "0"]), 0);
+    assert!(e.out.contains("XDG cache"), "{}", e.out);
+    assert!(!e.out.contains("macOS"), "{}", e.out);
+}
+
+/// Planning does not depend on the platform: the same Cargo units, with
+/// the same evidence, on macOS and Linux; a crate's `target` inside the
+/// Cargo registry is no unit.
+#[test]
+fn linux_plan_matches_darwin_for_cargo_units() {
+    let plan = |platform| {
+        let mut e = linux_env(linux_dev_fixture());
+        e.platform = platform;
+        assert_eq!(
+            e.run(&["plan", "/home/u/work", "--json", "--top", "0"]),
+            0,
+            "{}",
+            e.err
+        );
+        let mut j = e.json();
+        j["scan"]["started_at"] = Value::Null;
+        j["scan"]["duration_ms"] = Value::Null;
+        j
+    };
+    let linux = plan(Platform::Linux);
+    assert_eq!(linux, plan(Platform::Darwin));
+    assert_eq!(linux["read_only"], true);
+    assert_eq!(linux["counts"]["potential"], 1);
+    assert_eq!(linux["candidates"][0]["path"], "/home/u/work/app/target");
+
+    let mut e = linux_env(linux_dev_fixture());
+    assert_eq!(e.run(&["plan", "--json", "--top", "0"]), 0, "{}", e.err);
+    let home = e.json();
+    assert_eq!(home["counts"]["potential"], 1, "{home}");
+    assert!(
+        home["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| !c["path"].as_str().unwrap().contains("/registry/")),
+        "{home}"
+    );
+}
+
+#[test]
+fn linux_help_names_no_macos_location() {
+    let mut e = Env::new();
+    e.platform = Platform::Linux;
+    for args in [
+        &["--help"][..],
+        &["scan", "--help"],
+        &["help", "scan"],
+        &["artifacts", "--help"],
+        &["plan", "--help"],
+        &["explore", "--help"],
+        &["disk", "--help"],
+        &["targets", "--help"],
+        &["files", "--help"],
+    ] {
+        assert_eq!(e.run(args), 0, "{args:?}");
+        assert!(e.err.is_empty(), "{}", e.err);
+        for word in [
+            "macOS",
+            "Library",
+            "APFS",
+            "Full Disk Access",
+            "--cross-devices",
+            "Developer",
+        ] {
+            assert!(!e.out.contains(word), "{args:?} mentions {word}: {}", e.out);
+        }
+    }
+    assert_eq!(e.run(&["--bogus"]), 2);
+    assert!(e.out.is_empty());
+}
+
 // ------------------------------------------------------------ real binary
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn bin() -> std::process::Command {
     std::process::Command::new(env!("CARGO_BIN_EXE_sweep"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn tmp() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let p = std::fs::canonicalize(d.path()).unwrap();
     (d, p)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn binary_exit_codes_and_clean_json() {
     let (_d, root) = tmp();
@@ -1108,14 +1637,362 @@ fn binary_exit_codes_and_clean_json() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("sweep 0.1.0"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_routes_and_streams() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (_d, root) = tmp();
+    let odd = root.join(std::ffi::OsStr::from_bytes(b"d\xffx"));
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(odd.join("f"), b"xy").unwrap();
+    let run = |args: &[&std::ffi::OsStr]| {
+        bin()
+            .env_clear()
+            .env("HOME", &root)
+            .env("TERM", "dumb")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+
+    let out = run(&[os("--help")]);
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("on Linux"), "{help}");
+    assert!(!help.contains("macOS"), "{help}");
+    let out = run(&[os("version")]);
+    let version = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        version.ends_with(" linux/x86_64\n") || version.contains(" linux/"),
+        "{version}"
+    );
+
+    for args in [
+        &[os("--bogus")][..],
+        &[os("explore"), root.as_os_str(), os("--cross-devices")],
+        &[os("plan"), root.as_os_str(), os("--cross-devices")],
+        &[os("--cross-devices")],
+        &[
+            os("scan"),
+            root.as_os_str(),
+            os("--metadata-backend"),
+            os("bulk"),
+        ],
+        &[os("scan"), root.as_os_str(), os("--cross-devices")],
+        &[os("scan"), root.as_os_str(), os("--follow-symlinks")],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(!err.is_empty() && !err.contains('\x1b'), "{args:?}: {err}");
+    }
+
+    // Without a terminal the explorer exits 1 before touching it.
+    for args in [&[os("explore"), root.as_os_str()][..], &[os("explore")]] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("interactive terminal"), "{err}");
+        assert!(!err.contains('\x1b'), "{err}");
+    }
+
+    // A non-UTF-8 argument is passed through byte for byte.
+    let out = run(&[os("scan"), os("--json"), odd.as_os_str()]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r = &v["roots"][0];
+    use base64_free::encode;
+    assert_eq!(r["path_b64"], encode(odd.as_os_str().as_bytes()));
+    assert_eq!(r["entry"]["files"], 1);
+
+    // Diagnostics go to stderr only, so stdout stays clean JSON.
+    let missing = root.join("missing");
+    let out = run(&[
+        os("scan"),
+        os("--json"),
+        odd.as_os_str(),
+        missing.as_os_str(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["roots"][1]["status"], "missing");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("no such file or directory"), "{err}");
+}
+
+/// Discovery with the native configuration reader: XDG and home-relative
+/// configuration files (through a link), and a FIFO that must neither block
+/// nor answer.
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_targets_read_configuration() {
+    let (_d, root) = tmp();
+    let home = root.join("home");
+    let cfg = home.join("cfg");
+    std::fs::create_dir_all(cfg.join("go")).unwrap();
+    std::fs::create_dir_all(cfg.join("homebrew")).unwrap();
+    std::fs::create_dir_all(home.join("dots")).unwrap();
+    std::fs::write(
+        cfg.join("go/env"),
+        format!("GOPATH={}\n", root.join("gp").display()),
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.join("homebrew/brew.env"),
+        format!("HOMEBREW_CACHE={}\n", root.join("bc").display()),
+    )
+    .unwrap();
+    std::fs::write(home.join("dots/npmrc"), "cache=~/npmc\n").unwrap();
+    std::os::unix::fs::symlink("dots/npmrc", home.join(".npmrc")).unwrap();
+    let birth = std::fs::metadata(home.join("dots/npmrc"))
+        .and_then(|m| m.created())
+        .is_ok();
+    let run = || {
+        let out = bin()
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("PATH", &root)
+            .env("TERM", "dumb")
+            .current_dir(&root)
+            .args(["targets", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let targets = v["targets"].as_array().unwrap().clone();
+        assert_eq!(targets.len(), 26);
+        let by_id: HashMap<String, Value> = targets
+            .into_iter()
+            .map(|t| (t["id"].as_str().unwrap().to_owned(), t))
+            .collect();
+        by_id
+    };
+    let t = run();
+    if !birth {
+        eprintln!("skipped: the temporary directory reports no birth time");
+        return;
+    }
+    let path = |p: &Path| Value::from(p.to_str().unwrap());
+    assert_eq!(t["go.gopath"]["source"], "config");
+    assert_eq!(t["go.gopath"]["path"], path(&root.join("gp")));
+    assert_eq!(t["pkg.homebrew.cache"]["source"], "config");
+    assert_eq!(t["pkg.homebrew.cache"]["path"], path(&root.join("bc")));
+    assert_eq!(t["pkg.npm"]["source"], "config");
+    assert_eq!(t["pkg.npm"]["path"], path(&home.join("npmc")));
+    assert_eq!(t["unix.config"]["source"], "env");
+
+    // A FIFO in place of the linked file: rejected before it is opened.
+    std::fs::remove_file(home.join("dots/npmrc")).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        home.join("dots/npmrc"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o644),
+        0,
+    )
+    .unwrap();
+    let t = run();
+    assert_eq!(t["pkg.npm"]["source"], "default");
+    assert_eq!(t["pkg.npm"]["path"], path(&home.join(".npm")));
+    assert_eq!(t["go.gopath"]["source"], "config");
+}
+
+/// `files` on ext4 fixtures: only measured regular files are ranked, the
+/// allocated threshold applies under either sort, hard-link paths are
+/// marked, and `--top` never changes the match figures.
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_files_ranks_measured_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let (_d, root) = tmp();
+    let write = |name: &str, len: usize| {
+        let p = root.join(name);
+        std::fs::write(&p, vec![7u8; len]).unwrap();
+        p
+    };
+    let a = write("a-data", 3 * 65536);
+    write("b-data", 2 * 65536);
+    write("c-data", 65536);
+    std::fs::hard_link(&a, root.join("d-link")).unwrap();
+    write("e-empty", 0);
+    let sparse = std::fs::File::create(root.join("f-sparse")).unwrap();
+    sparse.set_len(1 << 20).unwrap();
+    drop(sparse);
+    // Read the expected figures back; never assume a block size.
+    let alloc = |name: &str| std::fs::symlink_metadata(root.join(name)).unwrap().blocks() * 512;
+    assert_eq!(
+        alloc("f-sparse"),
+        0,
+        "the fixture filesystem must support holes"
+    );
+    assert_eq!(alloc("e-empty"), 0);
+
+    let files = |args: &[&str]| {
+        let out = bin()
+            .env_clear()
+            .env("HOME", &root)
+            .arg("files")
+            .arg(&root)
+            .args(args)
+            .args(["--json", "--no-progress"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let paths = |doc: &Value| -> Vec<String> {
+        doc["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                f["path"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+
+    let all = files(&["--min-size", "0", "--top", "0"]);
+    assert_eq!(all["kind"], "files");
+    assert_eq!(all["scan"]["complete"], true);
+    assert_eq!(all["issues"]["total"], 0);
+    assert_eq!(
+        paths(&all),
+        [
+            "a-data", "d-link", "b-data", "c-data", "f-sparse", "e-empty"
+        ]
+    );
+    let total: u64 = ["a-data", "a-data", "b-data", "c-data"]
+        .iter()
+        .map(|n| alloc(n))
+        .sum();
+    assert_eq!(all["matched"]["count"], 6);
+    assert_eq!(all["matched"]["allocated_bytes"], total);
+    let rows = all["files"].as_array().unwrap();
+    assert_eq!(rows[0]["nlink"], 2);
+    assert!(rows[0].get("duplicate_link").is_none());
+    assert_eq!(rows[1]["nlink"], 2);
+    assert_eq!(rows[1]["duplicate_link"], true);
+    // Equal allocated sizes rank by logical size.
+    assert_eq!(rows[4]["logical_bytes"], 1 << 20);
+    assert_eq!(rows[4]["allocated_bytes"], 0);
+    assert_eq!(rows[5]["logical_bytes"], 0);
+
+    // --top truncates the rows only.
+    let top = files(&["--min-size", "0", "--top", "2"]);
+    assert_eq!(paths(&top), ["a-data", "d-link"]);
+    assert_eq!(top["matched"], all["matched"]);
+
+    // The threshold is allocated bytes, also when sorting by logical size.
+    let logical = files(&["--min-size", "1", "--sort", "logical"]);
+    assert!(!paths(&logical).contains(&"f-sparse".to_owned()));
+    assert!(!paths(&logical).contains(&"e-empty".to_owned()));
+    assert_eq!(logical["matched"]["count"], 4);
+
+    // A denied entry is never ranked as an empty file. Permission checks do
+    // not apply to root, so that part needs an unprivileged user.
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped the denied-entry case: running as root");
+        return;
+    }
+    let locked = root.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("g"), b"").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = bin()
+        .env_clear()
+        .env("HOME", &root)
+        .arg("files")
+        .arg(&root)
+        .args(["--min-size", "0", "--json", "--no-progress"])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), INCOMPLETE);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["scan"]["complete"], false);
+    assert_eq!(doc["issues"]["by_class"]["permission_denied"], 1);
+    assert_eq!(doc["matched"], all["matched"]);
+    assert_eq!(paths(&doc), paths(&all));
+}
+
+/// Standard base64, to check `path_b64` without a dependency.
+#[cfg(target_os = "linux")]
+mod base64_free {
+    pub fn encode(bytes: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn binary_sigint_returns_partial_report() {
+    interrupted_scan_returns_partial_report(rustix::process::Signal::INT);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn binary_sigterm_returns_partial_report() {
+    interrupted_scan_returns_partial_report(rustix::process::Signal::TERM);
+}
+
 /// Wait for real scan progress on a PTY. A completed scan is never evidence
 /// of interruption. Keep enough work queued after the first progress tick
 /// using synthetic entries and nonmatching filters.
-#[cfg(target_os = "macos")]
-#[test]
-fn binary_sigint_returns_partial_report() {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn interrupted_scan_returns_partial_report(signal: rustix::process::Signal) {
     use rustix::event::{PollFd, PollFlags, poll};
-    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::process::{Pid, kill_process};
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     use std::io::{Read, Write};
     use std::process::Stdio;
@@ -1174,7 +2051,7 @@ fn binary_sigint_returns_partial_report() {
         assert!(seen.len() <= 65536, "excessive output before scan progress");
     }
     let t = Instant::now();
-    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+    kill_process(Pid::from_child(&child), signal).unwrap();
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(130));
     assert!(
@@ -1188,11 +2065,23 @@ fn binary_sigint_returns_partial_report() {
     assert_eq!(v["scan"]["complete"], false);
 }
 
+/// `pid` no longer runs: it was reaped, or it is a zombie that an init which
+/// does not reap (in some containers) keeps (Linux `/proc/<pid>/stat`).
+fn gone(pid: rustix::process::Pid) -> bool {
+    rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+        || std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero()))
+            .ok()
+            .and_then(|s| {
+                s.rsplit_once(')')
+                    .map(|(_, state)| state.trim_start().starts_with(['Z', 'X']))
+            })
+            .unwrap_or(false)
+}
+
 /// The opt-in probe must not outlive an interrupted CLI process.
-#[cfg(target_os = "macos")]
 #[test]
 fn binary_hup_stops_a_running_probe() {
-    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+    use rustix::process::{Pid, Signal, kill_process};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
@@ -1234,16 +2123,11 @@ fn binary_hup_stops_a_running_probe() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(130));
     assert!(out.stdout.is_empty());
-    assert_eq!(
-        test_kill_process(pid),
-        Err(rustix::io::Errno::SRCH),
-        "probe survived cancellation"
-    );
+    assert!(gone(pid), "probe survived cancellation");
 }
 
 /// `sweep targets` and default scans never execute go/npm/brew unless
 /// `--probe` is given. Fake tools on PATH record every invocation.
-#[cfg(target_os = "macos")]
 #[test]
 fn binary_runs_no_tools_without_probe() {
     use std::os::unix::fs::PermissionsExt;
@@ -1345,22 +2229,18 @@ fn binary_runs_no_tools_without_probe() {
     let out = run(&["targets", "--json", "--probe"]);
     assert_eq!(out.status.code(), Some(0));
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    {
-        assert!(
-            calls.contains("go env GOPATH GOMODCACHE GOCACHE"),
-            "{calls}"
-        );
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let src: HashMap<&str, &str> = v["targets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| (t["id"].as_str().unwrap(), t["source"].as_str().unwrap()))
-            .collect();
-        assert_eq!(src["pkg.npm"], "tool");
-    }
-    let _ = calls;
+    assert!(
+        calls.contains("go env GOPATH GOMODCACHE GOCACHE"),
+        "{calls}"
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let src: HashMap<&str, &str> = v["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["id"].as_str().unwrap(), t["source"].as_str().unwrap()))
+        .collect();
+    assert_eq!(src["pkg.npm"], "tool");
 }
 
 #[test]
@@ -1875,6 +2755,216 @@ fn plan_blocks_a_cargo_unit_when_a_name_disappears_during_the_scan() {
         "changed-during-scan"
     );
     assert_eq!(doc["candidates"][0]["savings"], Value::Null);
+}
+
+/// `disk` on Linux with the native mount reader, for a path the test
+/// names: the containing filesystem, its notes, and a clean refusal for a
+/// missing path. The default listing is covered in-process.
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_disk_reports_the_containing_filesystem() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = std::fs::canonicalize(d.path()).unwrap();
+    let home = root.join("home");
+    std::fs::create_dir_all(home.join("a/b")).unwrap();
+    let run = |args: &[&std::ffi::OsStr]| {
+        bin()
+            .args(args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("TERM", "dumb")
+            .output()
+            .unwrap()
+    };
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+    let deep = home.join("a/b");
+    let out = run(&[os("disk"), os("--json"), deep.as_os_str(), home.as_os_str()]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["kind"], "disk");
+    let vols = doc["volumes"].as_array().unwrap();
+    assert_eq!(vols.len(), 1, "one filesystem, listed once: {doc}");
+    let v = &vols[0];
+    let at = Path::new(v["mount_point"].as_str().unwrap());
+    assert!(home.starts_with(at), "{doc}");
+    assert!(!v["fs_type"].as_str().unwrap().is_empty(), "{doc}");
+    let total = v["total_bytes"].as_u64().unwrap();
+    assert!(total > 0, "{doc}");
+    assert!(v["used_bytes"].as_u64().unwrap() <= total, "{doc}");
+    assert!(v["available_bytes"].as_u64().unwrap() <= total, "{doc}");
+    assert_eq!(doc["notes"].as_array().unwrap().len(), 3, "{doc}");
+
+    let out = run(&[os("disk"), home.as_os_str()]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("   FREE NOW"), "{text}");
+    assert!(text.contains("Space reserved for the superuser"), "{text}");
+    assert!(!text.contains("macOS") && !text.contains('\x1b'), "{text}");
+
+    let missing = root.join("missing");
+    let out = run(&[os("disk"), missing.as_os_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("missing"), "{err}");
+}
+
+/// `plan` and `artifacts` on Linux with the native provider and reader: a
+/// synthetic home, a Cargo build tree that stays unchanged, and personal
+/// folders named only by `user-dirs.dirs`. The fixture lives in the build
+/// directory. Below `/tmp` or `/var/tmp` (a checkout there) the registered
+/// temporary directory's label, which has no policy, restricts the unit, as
+/// `linux_plan_below_tmp_is_restricted_by_its_context` shows in memory;
+/// elsewhere the unit is potential.
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_plan_and_artifacts() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = std::fs::canonicalize(d.path()).unwrap();
+    let context = [("/tmp", "linux.tmp"), ("/var/tmp", "linux.var-tmp")]
+        .into_iter()
+        .find(|(dir, _)| root.starts_with(dir))
+        .map(|(_, rule)| rule);
+    let home = root.join("home");
+    let proj = home.join("src/app");
+    let target = proj.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    std::fs::create_dir_all(home.join("Docs")).unwrap();
+    std::fs::create_dir_all(home.join("Documents")).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), b"fixture").unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), b"fixture").unwrap();
+    std::fs::write(target.join("debug/app"), vec![7u8; 20_000]).unwrap();
+    std::fs::write(home.join("Docs/a.txt"), b"fixture").unwrap();
+    std::fs::write(home.join("Documents/b.txt"), b"fixture").unwrap();
+    std::fs::write(
+        home.join(".config/user-dirs.dirs"),
+        b"XDG_DOCUMENTS_DIR=\"$HOME/Docs\"\n",
+    )
+    .unwrap();
+    let snapshot = |path: &Path| {
+        let mut records = Vec::new();
+        for dir in [path.to_path_buf(), path.join("debug")] {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let m = entry.metadata().unwrap();
+                records.push((entry.path(), m.len(), m.modified().unwrap()));
+            }
+        }
+        records.sort();
+        records
+    };
+    let before = snapshot(&target);
+    let run = |args: &[&str]| {
+        bin()
+            .args(args)
+            .arg("--no-progress")
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", root.join("no-tools"))
+            .env("TERM", "dumb")
+            .current_dir(&home)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["plan", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["read_only"], true);
+    let unit = doc["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["path"] == target.to_str().unwrap())
+        .unwrap_or_else(|| panic!("no candidate for the build tree: {doc}"));
+    match context {
+        None => {
+            assert_eq!(doc["counts"]["potential"], 1, "{doc}");
+            assert_eq!(unit["status"], "potential", "{unit}");
+        }
+        Some(rule) => {
+            assert_eq!(doc["counts"]["potential"], 0, "{doc}");
+            assert_eq!(unit["status"], "blocked", "{unit}");
+            assert_eq!(unit["disposition"], "unknown", "{unit}");
+            assert!(
+                unit["assessment_reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["code"] == "no-policy" && r["detail"] == rule),
+                "{unit}"
+            );
+        }
+    }
+    assert_eq!(snapshot(&target), before);
+
+    let out = run(&["artifacts", "--json", "--top", "0"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["accounting"]["reconciles"], true);
+    let rule = |p: &Path| {
+        doc["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == p.to_str().unwrap())
+            .map(|r| r["rule"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(rule(&target).as_deref(), Some("rust.target"));
+    assert_eq!(
+        rule(&home.join("Docs")).as_deref(),
+        Some("personal.xdg-documents")
+    );
+    assert_eq!(rule(&home.join("Documents")), None);
+    assert_eq!(
+        rule(&home.join(".config")).as_deref(),
+        Some("linux.xdg-config")
+    );
+    assert_eq!(snapshot(&target), before);
+}
+
+/// A Cargo build directory below `/tmp` carries the contextual label of
+/// the registered temporary directory, which has no policy: the unit is
+/// blocked, as below macOS's temporary folders.
+#[test]
+fn linux_plan_below_tmp_is_restricted_by_its_context() {
+    let fs = MemFs::new();
+    fs.file("/tmp/w/app/Cargo.toml", 100, 4096)
+        .file("/tmp/w/app/target/CACHEDIR.TAG", 10, 4096)
+        .file("/tmp/w/app/target/debug/app", 20_000, 20_480);
+    let mut e = linux_env(fs);
+    assert_eq!(e.run(&["plan", "/tmp/w", "--json"]), 0, "{}", e.err);
+    let j = e.json();
+    assert_eq!(j["counts"]["potential"], 0, "{j}");
+    let c = &j["candidates"][0];
+    assert_eq!(c["path"], "/tmp/w/app/target");
+    assert_eq!(c["status"], "blocked");
+    assert_eq!(c["disposition"], "unknown");
+    assert!(
+        c["assessment_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "no-policy" && r["detail"] == "linux.tmp"),
+        "{c}"
+    );
 }
 
 #[cfg(target_os = "macos")]

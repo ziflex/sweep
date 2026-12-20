@@ -1758,6 +1758,7 @@ fn cancelled_registry_read_releases_worker_without_observing_more_files() {
     let task = engine.run_blocking(&token, move || {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let _ = resolve_observed(
+            sweep::platform::Platform::Darwin,
             "/fixture".into(),
             &|_| None,
             &|_, _| {

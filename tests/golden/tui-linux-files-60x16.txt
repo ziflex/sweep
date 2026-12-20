@@ -1,0 +1,16 @@
+ sweep  1  2  Largest files  4  5   allocated · sort size ↓
+ INCOMPLETE · Regular files ≥ 0 B (allocated) · 7 files
+         Size      % Path
+     300.0 MB  41.7% /r/apps/big.bin
+     300.0 MB  41.7% /r/cache/hl (link)
+     120.0 MB  16.7% /r/cache/data
+      12.3 KB   0.0% /r/apps/small.txt
+       8.2 KB   0.0% /r/cache/nested/deep.log
+       4.1 KB   0.0% /r/.hidden
+       4.1 KB   0.0% /r/名前.txt
+
+
+
+
+
+ ↑↓ move Enter go to Space mark t threshold ? help q quit

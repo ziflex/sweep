@@ -32,11 +32,13 @@ fn config() -> Config {
         home: "/home/test".into(),
         now: UNIX_EPOCH,
         theme: crate::tui::Theme::Mono,
+        platform: crate::platform::Platform::Darwin,
     }
 }
 
 fn env() -> DriverEnv {
     DriverEnv {
+        platform: crate::platform::Platform::Darwin,
         home: "/home/test".into(),
         getenv: Arc::new(|_| None),
         read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),

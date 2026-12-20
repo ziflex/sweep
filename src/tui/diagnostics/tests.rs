@@ -64,3 +64,36 @@ fn raw_order_warning_flags_and_cancellation_preserve_distinct_sources() {
         assert!(build(stop).0.is_none());
     }
 }
+
+/// Linux's `automount_not_triggered` is a cause of its own, grouped between
+/// a symlink and other read failures, and never an unexpected failure.
+#[test]
+fn automount_refusal_is_its_own_cause() {
+    let mut b = ScanBuilder::new();
+    let dir = |ino| Meta {
+        ino,
+        kind: Kind::Dir,
+        ..Meta::default()
+    };
+    let auto = b.add_tree(b"/auto", &dir(1), State::Unreadable).unwrap();
+    let io = b.add_tree(b"/io", &dir(2), State::Unreadable).unwrap();
+    let issue = |err| Issue {
+        op: IssueOp::Readdir,
+        err,
+        warning: false,
+    };
+    b.add_issue(auto, issue(FsError::automount_not_triggered()));
+    b.add_issue(io, issue(FsError::os(SysOp::Open, libc::EIO)));
+    let scan = b.finish(Vec::new(), ScanInfo::default());
+    let index = Index::build(&scan, &[], &Projection::default(), &|| false).unwrap();
+    assert_eq!(index.records[0].source, Source::Node(auto));
+    assert_eq!(index.records[0].cause(), Cause::Automount);
+    assert_eq!(Cause::Automount.label(), "Automount not entered");
+    assert_eq!(index.records[1].cause(), Cause::Other);
+    assert!(Cause::Symlink < Cause::Automount && Cause::Automount < Cause::Other);
+    assert_eq!(
+        index.all.causes.iter().collect::<Vec<_>>(),
+        [(&Cause::Automount, &vec![0]), (&Cause::Other, &vec![1])]
+    );
+    assert_eq!(index.all.unreadable, 2);
+}

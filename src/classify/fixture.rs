@@ -278,6 +278,7 @@ pub(crate) fn build_with_roots(
 pub(crate) fn locations() -> Locations {
     let p = |s: &str| format!("/Users/u/{s}").into_bytes();
     Locations {
+        platform: Some(crate::platform::Platform::Darwin),
         home: HOME.to_vec(),
         targets: [
             ("ai.claude.home", p(".claude")),
@@ -294,6 +295,33 @@ pub(crate) fn locations() -> Locations {
         .into_iter()
         .map(|(id, path)| (id, path, crate::targets::Source::Default))
         .collect(),
+    }
+}
+
+pub(crate) const LINUX_HOME: &[u8] = b"/home/u";
+
+/// A Linux context: XDG directories at their defaults, `/tmp`, `/var/tmp`,
+/// Cargo, and `user-dirs.dirs` naming `Docs` (documents) and `Bilder`
+/// (pictures); the other personal folders are unresolved.
+pub(crate) fn linux_locations() -> Locations {
+    use crate::targets::Source::{Config, Default};
+    let p = |s: &str| format!("/home/u/{s}").into_bytes();
+    Locations {
+        platform: Some(crate::platform::Platform::Linux),
+        home: LINUX_HOME.to_vec(),
+        targets: vec![
+            ("unix.config", p(".config"), Default),
+            ("unix.data", p(".local/share"), Default),
+            ("unix.state", p(".local/state"), Default),
+            ("unix.cache", p(".cache"), Default),
+            ("rust.cargo", p(".cargo"), Default),
+            ("ai.claude.home", p(".claude"), Default),
+            ("tmp.tmp", b"/tmp".to_vec(), Default),
+            ("linux.var-tmp", b"/var/tmp".to_vec(), Default),
+            ("xdg.desktop", Vec::new(), Config),
+            ("xdg.documents", p("Docs"), Config),
+            ("xdg.pictures", p("Bilder"), Config),
+        ],
     }
 }
 

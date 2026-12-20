@@ -243,12 +243,17 @@ fn build(s: &Shape) -> ScanResult {
 
 fn locations() -> Locations {
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/r/home"),
         getenv: &|_| None,
         read_file: &|_| None,
         probe: None,
     });
-    Locations::from_targets(std::path::Path::new("/r/home"), &targets)
+    Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/r/home"),
+        &targets,
+    )
 }
 
 fn full_run() -> bool {
@@ -563,12 +568,17 @@ fn rust_crate(name: &str, n: usize) -> N {
 
 fn home_locations(home: &str) -> Locations {
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from(home),
         getenv: &|_| None,
         read_file: &|_| None,
         probe: None,
     });
-    Locations::from_targets(std::path::Path::new(home), &targets)
+    Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new(home),
+        &targets,
+    )
 }
 
 /// Finds an absolute path through the result's entry points.

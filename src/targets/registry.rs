@@ -1,8 +1,13 @@
-//! The target table. Entries, identifiers, names, categories, notes and order
-//! of the Go prototype (`internal/targets/targets.go` at 2d31372) are kept
-//! verbatim; additions are marked `// added`.
+//! The target tables, one per platform, selected at run time.
+//!
+//! The macOS table keeps the entries, identifiers, names, categories, notes
+//! and order of the Go prototype (`internal/targets/targets.go` at 2d31372)
+//! verbatim; additions are marked `// added`. The Linux table reuses the ids
+//! of locations that mean the same thing and gives each changed default its
+//! source in docs/targets.md (*Linux*).
 
 use super::{Category as C, Resolved, Resolver, Source};
+use crate::platform::Platform;
 use std::path::PathBuf;
 
 pub(super) struct Def {
@@ -49,6 +54,37 @@ macro_rules! abs {
     };
 }
 
+/// An XDG base directory (see [`Resolver::xdg`]), optionally with a
+/// subdirectory.
+macro_rules! xdg {
+    ($k:literal, $rel:literal) => {
+        |r: &mut Resolver<'_>| r.xdg($k, $rel)
+    };
+    ($k:literal, $rel:literal, $sub:literal) => {
+        |r: &mut Resolver<'_>| r.xdg($k, $rel).join($sub)
+    };
+}
+
+/// First set environment variable among `keys`, else a subdirectory of an
+/// XDG base directory.
+macro_rules! env_or_xdg {
+    ([$($k:literal),+], $x:literal, $rel:literal, $sub:literal) => {
+        |r: &mut Resolver<'_>| match r.getenv(&[$($k),+]) {
+            Some(path) => Resolved { path, src: Source::Env },
+            None => r.xdg($x, $rel).join($sub),
+        }
+    };
+}
+
+impl Resolved {
+    fn join(self, sub: &str) -> Resolved {
+        Resolved {
+            path: self.path.join(sub),
+            src: self.src,
+        }
+    }
+}
+
 /// First set environment variable among `keys`, else a home-relative default.
 macro_rules! env_or_home {
     ([$($k:literal),+], $rel:literal) => {
@@ -91,6 +127,15 @@ fn go_buildcache(r: &mut Resolver<'_>) -> Resolved {
     )
 }
 
+/// Linux: `$GOCACHE`, the Go env file, `go env`, else
+/// `os.UserCacheDir()/go-build`.
+fn go_buildcache_xdg(r: &mut Resolver<'_>) -> Resolved {
+    match r.pick_opt(&["GOCACHE"], "go:GOCACHE") {
+        Some(p) => p,
+        None => r.xdg("XDG_CACHE_HOME", ".cache").join("go-build"),
+    }
+}
+
 fn npm(r: &mut Resolver<'_>) -> Resolved {
     r.pick(
         &["npm_config_cache", "NPM_CONFIG_CACHE"],
@@ -100,6 +145,20 @@ fn npm(r: &mut Resolver<'_>) -> Resolved {
 }
 
 fn pnpm(r: &mut Resolver<'_>) -> Resolved {
+    pnpm_or(r, |r| Resolved {
+        path: r.home("Library/pnpm/store"),
+        src: Source::Default,
+    })
+}
+
+/// Linux: the pnpm data directory is `$XDG_DATA_HOME/pnpm`.
+fn pnpm_xdg(r: &mut Resolver<'_>) -> Resolved {
+    pnpm_or(r, |r| {
+        r.xdg("XDG_DATA_HOME", ".local/share").join("pnpm/store")
+    })
+}
+
+fn pnpm_or(r: &mut Resolver<'_>, default: fn(&mut Resolver<'_>) -> Resolved) -> Resolved {
     if let Some(path) = r.getenv(&["npm_config_store_dir", "PNPM_STORE_DIR"]) {
         return Resolved {
             path,
@@ -118,10 +177,7 @@ fn pnpm(r: &mut Resolver<'_>) -> Resolved {
             src: Source::Config,
         };
     }
-    Resolved {
-        path: r.home("Library/pnpm/store"),
-        src: Source::Default,
-    }
+    default(r)
 }
 
 fn brew_cache(r: &mut Resolver<'_>) -> Resolved {
@@ -129,6 +185,22 @@ fn brew_cache(r: &mut Resolver<'_>) -> Resolved {
         &["HOMEBREW_CACHE"],
         "brew:cache",
         r.home("Library/Caches/Homebrew"),
+    )
+}
+
+/// Linux: `brew` reads `XDG_CACHE_HOME` (as `HOMEBREW_XDG_CACHE_HOME`).
+fn brew_cache_xdg(r: &mut Resolver<'_>) -> Resolved {
+    match r.pick_opt(&["HOMEBREW_CACHE"], "brew:cache") {
+        Some(p) => p,
+        None => r.xdg("XDG_CACHE_HOME", ".cache").join("Homebrew"),
+    }
+}
+
+fn brew_prefix_linux(r: &mut Resolver<'_>) -> Resolved {
+    r.pick(
+        &["HOMEBREW_PREFIX"],
+        "brew:prefix",
+        PathBuf::from("/home/linuxbrew/.linuxbrew"),
     )
 }
 
@@ -159,7 +231,256 @@ fn bun_cache(r: &mut Resolver<'_>) -> Resolved {
     }
 }
 
-pub(super) static DEFS: &[Def] = &[
+/// The table for `platform`.
+pub(super) fn defs(platform: Platform) -> &'static [Def] {
+    match platform {
+        Platform::Darwin => DARWIN,
+        Platform::Linux => LINUX,
+    }
+}
+
+/// A context location (see `observation::Context`): `key` names its value
+/// in the configuration table.
+pub(super) struct ContextDef {
+    pub id: &'static str,
+    pub key: &'static str,
+}
+
+/// The context locations of `platform`.
+pub(super) fn context(platform: Platform) -> &'static [ContextDef] {
+    match platform {
+        Platform::Darwin => &[],
+        Platform::Linux => XDG_USER_DIRS,
+    }
+}
+
+/// `user-dirs.dirs` entries (`config::USER_DIRS` reads them). Only the
+/// file establishes these: no English default is ever assumed.
+static XDG_USER_DIRS: &[ContextDef] = &[
+    ContextDef {
+        id: "xdg.desktop",
+        key: "xdg:DESKTOP",
+    },
+    ContextDef {
+        id: "xdg.download",
+        key: "xdg:DOWNLOAD",
+    },
+    ContextDef {
+        id: "xdg.documents",
+        key: "xdg:DOCUMENTS",
+    },
+    ContextDef {
+        id: "xdg.music",
+        key: "xdg:MUSIC",
+    },
+    ContextDef {
+        id: "xdg.pictures",
+        key: "xdg:PICTURES",
+    },
+    ContextDef {
+        id: "xdg.videos",
+        key: "xdg:VIDEOS",
+    },
+];
+
+static LINUX: &[Def] = &[
+    Def {
+        id: "unix.config",
+        name: "XDG/Unix configuration",
+        cat: C::AppData,
+        notes: "Application settings; may contain credentials and tokens.",
+        path: xdg!("XDG_CONFIG_HOME", ".config"),
+    },
+    Def {
+        id: "unix.data",
+        name: "XDG/Unix data",
+        cat: C::AppData,
+        notes: note_app_data!(),
+        path: xdg!("XDG_DATA_HOME", ".local/share"),
+    },
+    Def {
+        id: "unix.state",
+        name: "XDG/Unix state",
+        cat: C::AppState,
+        notes: "",
+        path: xdg!("XDG_STATE_HOME", ".local/state"),
+    },
+    Def {
+        id: "unix.cache",
+        name: "XDG/Unix cache",
+        cat: C::UnixCache,
+        notes: "",
+        path: xdg!("XDG_CACHE_HOME", ".cache"),
+    },
+    //
+    Def {
+        id: "pkg.npm",
+        name: "npm cache",
+        cat: C::Packages,
+        notes: "",
+        path: npm,
+    },
+    Def {
+        id: "pkg.pnpm",
+        name: "pnpm store",
+        cat: C::Packages,
+        notes: "",
+        path: pnpm_xdg,
+    },
+    Def {
+        id: "pkg.pnpm.legacy",
+        name: "pnpm store (legacy ~/.pnpm-store)",
+        cat: C::Packages,
+        notes: "",
+        path: home!(".pnpm-store"),
+    },
+    Def {
+        id: "pkg.yarn",
+        name: "Yarn cache",
+        cat: C::Packages,
+        notes: "",
+        path: env_or_xdg!(["YARN_CACHE_FOLDER"], "XDG_CACHE_HOME", ".cache", "yarn"),
+    },
+    Def {
+        id: "pkg.yarn.berry",
+        name: "Yarn Berry global folder",
+        cat: C::Packages,
+        notes: "",
+        path: env_or_home!(["YARN_GLOBAL_FOLDER"], ".yarn/berry"),
+    },
+    Def {
+        id: "pkg.yarn.legacy",
+        name: "Yarn home (~/.yarn)",
+        cat: C::Packages,
+        notes: "May contain globally installed packages and binaries in addition to caches.",
+        path: home!(".yarn"),
+    },
+    Def {
+        id: "pkg.pip",
+        name: "pip cache",
+        cat: C::Packages,
+        notes: "",
+        path: env_or_xdg!(["PIP_CACHE_DIR"], "XDG_CACHE_HOME", ".cache", "pip"),
+    },
+    Def {
+        id: "pkg.bun",
+        name: "Bun install cache",
+        cat: C::Packages,
+        notes: "",
+        path: bun_cache,
+    },
+    Def {
+        id: "pkg.homebrew.cache",
+        name: "Homebrew cache",
+        cat: C::Packages,
+        notes: "",
+        path: brew_cache_xdg,
+    },
+    Def {
+        id: "pkg.homebrew.prefix",
+        name: "Homebrew installation",
+        cat: C::Packages,
+        notes: "Installed packages (Cellar), not a cache.",
+        path: brew_prefix_linux,
+    },
+    //
+    Def {
+        id: "jvm.gradle",
+        name: "Gradle user home",
+        cat: C::Jvm,
+        notes: "Contains caches and may contain gradle.properties and credentials.",
+        path: env_or_home!(["GRADLE_USER_HOME"], ".gradle"),
+    },
+    Def {
+        id: "jvm.maven",
+        name: "Maven user home",
+        cat: C::Jvm,
+        notes: "Contains the local repository and may contain settings.xml with credentials; a custom localRepository in settings.xml is not detected.",
+        path: env_or_home!(["MAVEN_USER_HOME"], ".m2"),
+    },
+    //
+    Def {
+        id: "rust.cargo",
+        name: "Cargo home",
+        cat: C::Rust,
+        notes: "Contains the registry cache and installed binaries (bin/).",
+        path: env_or_home!(["CARGO_HOME"], ".cargo"),
+    },
+    Def {
+        id: "rust.rustup",
+        name: "rustup toolchains",
+        cat: C::Rust,
+        notes: "Installed toolchains.",
+        path: env_or_home!(["RUSTUP_HOME"], ".rustup"),
+    },
+    //
+    Def {
+        id: "go.gopath",
+        name: "GOPATH",
+        cat: C::Go,
+        notes: "Contains the module cache, installed binaries (bin/) and possibly source checkouts.",
+        path: go_path,
+    },
+    Def {
+        id: "go.modcache",
+        name: "Go module cache",
+        cat: C::Go,
+        notes: "",
+        path: go_modcache,
+    },
+    Def {
+        id: "go.buildcache",
+        name: "Go build cache",
+        cat: C::Go,
+        notes: "",
+        path: go_buildcache_xdg,
+    },
+    //
+    Def {
+        id: "ai.codex.home",
+        name: "Codex home",
+        cat: C::Ai,
+        notes: concat!(
+            note_ai!(),
+            " Holds auth.json, config.toml, sessions, history and local databases."
+        ),
+        path: env_or_home!(["CODEX_HOME"], ".codex"),
+    },
+    Def {
+        id: "ai.claude.home",
+        name: "Claude Code home",
+        cat: C::Ai,
+        notes: concat!(
+            note_ai!(),
+            " Holds settings, session transcripts (projects/), plugins and file history."
+        ),
+        path: env_or_home!(["CLAUDE_CONFIG_DIR"], ".claude"),
+    },
+    Def {
+        id: "ai.claude.cli-cache",
+        name: "Claude CLI cache",
+        cat: C::Ai,
+        notes: "",
+        path: xdg!("XDG_CACHE_HOME", ".cache", "claude-cli-nodejs"),
+    },
+    //
+    Def {
+        id: "tmp.tmp",
+        name: "System temp (/tmp)",
+        cat: C::Temporaries,
+        notes: "Shared by all users; other users' entries may be inaccessible.",
+        path: abs!("/tmp"),
+    },
+    Def {
+        id: "linux.var-tmp",
+        name: "Persistent temp (/var/tmp)",
+        cat: C::Temporaries,
+        notes: "Shared by all users; other users' entries may be inaccessible.",
+        path: abs!("/var/tmp"),
+    },
+];
+
+static DARWIN: &[Def] = &[
     Def {
         id: "macos.caches.user",
         name: "User caches",

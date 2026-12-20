@@ -359,10 +359,15 @@ pub fn write_targets_text<W: Write>(r: &TargetsReport, w: W, o: &TextOptions) ->
             x.id, x.status, x.source
         )?;
     }
-    writeln!(
-        t.w,
-        "\n'inaccessible' means macOS refused to answer (for example privacy protection): the location may exist."
-    )
+    let note = match r.platform {
+        crate::platform::Platform::Darwin => {
+            "'inaccessible' means macOS refused to answer (for example privacy protection): the location may exist."
+        }
+        crate::platform::Platform::Linux => {
+            "'inaccessible' means the system refused to answer (for example permissions): the location may exist."
+        }
+    };
+    writeln!(t.w, "\n{note}")
 }
 
 /// Renders a disk report.
@@ -392,6 +397,17 @@ pub fn write_disk_text<W: Write>(r: &DiskReport, w: W, o: &TextOptions) -> io::R
         }
     }
     writeln!(t.w, "\n{}", super::FREE_NOW)?;
+    if r.platform == crate::platform::Platform::Linux {
+        writeln!(t.w, "{}", super::LINUX_SPACE)?;
+        writeln!(t.w, "{}", super::QUOTA_SPACE)?;
+        if super::shares_a_device(r.volumes.iter().map(|v| v.device.as_str())) {
+            writeln!(t.w, "{}", super::SHARED_SPACE)?;
+        }
+        if r.volumes.iter().any(|v| v.fs_type == "btrfs") {
+            writeln!(t.w, "{}", super::BTRFS_SPACE)?;
+        }
+        return Ok(());
+    }
     writeln!(t.w, "{}", super::MACOS_SPACE)?;
     if r.volumes.iter().any(|v| v.important_estimate.is_some()) {
         writeln!(t.w, "{}", super::IMPORTANT_SPACE)?;

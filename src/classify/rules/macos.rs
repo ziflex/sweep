@@ -38,7 +38,8 @@ pub(super) static RULES: &[Rule] = &[
         Recognized,
         "unix.cache",
         TGT
-    ),
+    )
+    .darwin(),
     target!(
         "macos.app-logs",
         "Application logs",
@@ -224,7 +225,8 @@ pub(super) static RULES: &[Rule] = &[
         HOME,
         "Library/Mobile Documents",
         MAC
-    ),
+    )
+    .darwin(),
     under!(
         "personal.documents",
         "Documents folder",
@@ -235,7 +237,8 @@ pub(super) static RULES: &[Rule] = &[
         HOME,
         "Documents",
         MAC
-    ),
+    )
+    .darwin(),
     under!(
         "personal.desktop",
         "Desktop folder",
@@ -246,7 +249,8 @@ pub(super) static RULES: &[Rule] = &[
         HOME,
         "Desktop",
         MAC
-    ),
+    )
+    .darwin(),
     under!(
         "personal.downloads",
         "Downloads folder",
@@ -257,7 +261,8 @@ pub(super) static RULES: &[Rule] = &[
         HOME,
         "Downloads",
         MAC
-    ),
+    )
+    .darwin(),
     under!(
         "personal.pictures",
         "Pictures folder",
@@ -268,7 +273,8 @@ pub(super) static RULES: &[Rule] = &[
         HOME,
         "Pictures",
         MAC
-    ),
+    )
+    .darwin(),
     under!(
         "personal.movies",
         "Movies folder",
@@ -279,7 +285,8 @@ pub(super) static RULES: &[Rule] = &[
         HOME,
         "Movies",
         MAC
-    ),
+    )
+    .darwin(),
     under!(
         "personal.music",
         "Music folder",
@@ -290,5 +297,6 @@ pub(super) static RULES: &[Rule] = &[
         HOME,
         "Music",
         MAC
-    ),
+    )
+    .darwin(),
 ];

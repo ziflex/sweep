@@ -16,14 +16,22 @@ fn version() -> sweep::cli::Version {
     }
 }
 
-#[cfg(target_os = "macos")]
+/// What differs between the supported platforms; everything else is the
+/// same wiring.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct Native<'a, P: sweep::platform::Provider> {
+    platform: sweep::platform::Platform,
+    provider: &'a sweep::cli::ProviderFactory<'a, P>,
+    read_file: sweep::cli::ReadFile,
+    volume_of: sweep::cli::VolumeOf,
+    important_capacity: Option<sweep::platform::ImportantCapacity>,
+    volumes: &'a dyn Fn() -> Result<Vec<sweep::platform::Volume>, sweep::platform::FsError>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run() -> i32 {
-    use std::io::{IsTerminal, Write};
-    use std::os::fd::AsFd;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use sweep::cli::{self, Deps};
-    use sweep::platform::darwin::{self, Backend, Darwin};
+    use std::io::Write;
+    use sweep::cli;
     use sweep::scanner::CancelToken;
 
     let cancel = CancelToken::new();
@@ -37,13 +45,81 @@ fn run() -> i32 {
             return cli::EXIT_ERROR;
         }
     };
+    native(cancel, tui)
+}
 
-    let factory = |backend: Option<&str>| -> Result<Darwin, String> {
+#[cfg(target_os = "macos")]
+fn native(cancel: sweep::scanner::CancelToken, tui: std::sync::Arc<sweep::tui::TuiSlot>) -> i32 {
+    use std::sync::Arc;
+    use sweep::cli::ProviderError;
+    use sweep::platform::darwin::{self, Backend, Darwin};
+
+    let factory = |backend: Option<&str>| -> Result<Darwin, ProviderError> {
         match backend {
             None => Ok(Darwin::default()),
-            Some(b) => b.parse::<Backend>().map(Darwin::new),
+            Some(b) => b
+                .parse::<Backend>()
+                .map(Darwin::new)
+                .map_err(ProviderError::Usage),
         }
     };
+    serve(
+        Native {
+            platform: sweep::platform::Platform::Darwin,
+            provider: &factory,
+            read_file: Arc::new(darwin::config::discover),
+            volume_of: Arc::new(darwin::volume_of),
+            important_capacity: Some(Arc::new(darwin::important_capacity)),
+            volumes: &darwin::volumes,
+        },
+        cancel,
+        tui,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn native(cancel: sweep::scanner::CancelToken, tui: std::sync::Arc<sweep::tui::TuiSlot>) -> i32 {
+    use std::sync::Arc;
+    use sweep::cli::ProviderError;
+    use sweep::platform::linux::Linux;
+
+    // The route gate refuses `--metadata-backend` before a provider is
+    // created; the kernel probe runs only for a route that scans.
+    let factory = |backend: Option<&str>| -> Result<Linux, ProviderError> {
+        match backend {
+            None => Linux::new().map_err(|e| ProviderError::Unavailable(e.to_string())),
+            Some(_) => Err(ProviderError::Usage(
+                "--metadata-backend is not available on Linux".into(),
+            )),
+        }
+    };
+    // Linux has no estimate for important writes: `disk` reports the
+    // filesystem reading only.
+    serve(
+        Native {
+            platform: sweep::platform::Platform::Linux,
+            provider: &factory,
+            read_file: Arc::new(sweep::platform::linux::config::discover),
+            volume_of: Arc::new(sweep::platform::linux::mounts::volume_of),
+            important_capacity: None,
+            volumes: &sweep::platform::linux::mounts::volumes,
+        },
+        cancel,
+        tui,
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn serve<P: sweep::platform::Provider>(
+    n: Native<'_, P>,
+    cancel: sweep::scanner::CancelToken,
+    tui: std::sync::Arc<sweep::tui::TuiSlot>,
+) -> i32 {
+    use std::io::{IsTerminal, Write};
+    use std::os::fd::AsFd;
+    use std::path::PathBuf;
+    use sweep::cli::{self, Deps};
+
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -56,20 +132,21 @@ fn run() -> i32 {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let probes = cli::Probes::new(cancel.clone());
     let mut d = Deps {
-        provider: &factory,
+        platform: n.platform,
+        provider: n.provider,
         stdout: &mut out,
         stderr: &mut err,
         getenv: std::sync::Arc::new(|key| std::env::var_os(key)),
-        read_file: std::sync::Arc::new(darwin::config::discover),
+        read_file: n.read_file,
         home,
         version: version(),
         now: std::time::SystemTime::now(),
         probe: probes.runner(),
         progress,
         cancel,
-        volume_of: Arc::new(darwin::volume_of),
-        important_capacity: Some(Arc::new(darwin::important_capacity)),
-        volumes: &darwin::volumes,
+        volume_of: n.volume_of,
+        important_capacity: n.important_capacity,
+        volumes: n.volumes,
         interactive,
         tui,
         terminal_fd: &|| std::io::stdout().as_fd().try_clone_to_owned(),
@@ -81,7 +158,7 @@ fn run() -> i32 {
     code
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("version") {
@@ -95,6 +172,6 @@ fn run() -> i32 {
         );
         return 0;
     }
-    eprintln!("sweep: this platform is not supported yet; sweep currently runs on macOS only");
+    eprintln!("sweep: this platform is not supported yet; sweep runs on macOS and Linux");
     1
 }

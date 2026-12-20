@@ -1,0 +1,30 @@
+ sweep  1  2  Largest files  4  5  6  7                                     allocated · sort size ↓
+ INCOMPLETE · Regular files ≥ 0 B (allocated) · 7 files · 720.0 MB · <t>
+         Size      % Label            Path                                          Items Modified
+     300.0 MB  41.7%                  /r/apps/big.bin                                     2024-01-02
+     300.0 MB  41.7%                  /r/cache/hl (link)                                  2024-01-02
+     120.0 MB  16.7%                  /r/cache/data                                       2024-01-02
+      12.3 KB   0.0%                  /r/apps/small.txt                                   2024-01-02
+       8.2 KB   0.0%                  /r/cache/nested/deep.log                            2024-01-02
+       4.1 KB   0.0%                  /r/.hidden                                          2024-01-02
+       4.1 KB   0.0%                  /r/名前.txt                                         2024-01-02
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ↑↓ move  Enter go to  Space select  t threshold  / filter  s/S sort  m measure  ? help  q quit

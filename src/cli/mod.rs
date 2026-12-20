@@ -9,16 +9,19 @@
 
 mod probes;
 mod progress;
+mod routes;
 
 pub use probes::Probes;
 
-use crate::platform::{ErrClass, FsError, Provider, Volume};
+use routes::{command, gate};
+
+use crate::platform::{ErrClass, FsError, Platform, Provider, Volume};
 use crate::report::{self, Meta, Options, RootLabel, SortKey, TextOptions};
 use crate::scanner::{self, CancelToken, Engine, Exclude, ScanError, ScanOptions};
 use crate::storage::{RootStatus, ScanResult};
 use crate::targets::{self, Presence};
 use clap::parser::ValueSource;
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Args, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -32,20 +35,20 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_INTERRUPTED: i32 = 130;
 
-#[cfg(target_os = "macos")]
-pub use crate::platform::darwin::signals::Listener as SignalListener;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use crate::platform::signals::Listener as SignalListener;
 
 /// Register once at process startup. Only the listener thread touches
 /// `repeated`. Keyboard Ctrl+C in raw mode stays in the input loop.
 /// Hold the returned listener until exit: dropping it leaves SIGINT,
 /// SIGTERM and SIGHUP ignored ([`SignalListener`]).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn install_signals(
     cancel: CancelToken,
     slot: Arc<crate::tui::TuiSlot>,
 ) -> std::io::Result<SignalListener> {
     let mut repeated = false;
-    crate::platform::darwin::signals::listen(move || {
+    crate::platform::signals::listen(move || {
         // Decide before waking the UI so this signal cannot force the
         // report wait that its own cancellation just started.
         let action = slot.on_signal(repeated);
@@ -73,7 +76,16 @@ pub struct Version {
 
 /// Creates the filesystem provider; receives the hidden
 /// `--metadata-backend` value, if given.
-pub type ProviderFactory<'a, P> = dyn Fn(Option<&str>) -> Result<P, String> + 'a;
+pub type ProviderFactory<'a, P> = dyn Fn(Option<&str>) -> Result<P, ProviderError> + 'a;
+
+/// Why the provider could not be created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderError {
+    /// The `--metadata-backend` value is not accepted (exit 2).
+    Usage(String),
+    /// The kernel lacks an interface the provider requires (exit 1).
+    Unavailable(String),
+}
 
 /// Environment lookup (shared with target discovery on the worker pool).
 pub type GetEnv = Arc<dyn Fn(&str) -> Option<std::ffi::OsString> + Send + Sync>;
@@ -90,6 +102,8 @@ pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
 /// The functions used by target discovery are shared (`Arc`) because
 /// discovery runs as a cancellable task on the engine's worker pool.
 pub struct Deps<'a, P: Provider> {
+    /// The conventions this run follows: routes, help, registry, notes.
+    pub platform: Platform,
     pub provider: &'a ProviderFactory<'a, P>,
     pub stdout: &'a mut dyn Write,
     pub stderr: &'a mut dyn Write,
@@ -121,6 +135,7 @@ pub struct Deps<'a, P: Provider> {
 impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Deps")
+            .field("platform", &self.platform)
             .field("home", &self.home)
             .field("version", &self.version)
             .finish_non_exhaustive()
@@ -420,6 +435,15 @@ enum Fail {
 
 type Res = Result<(), Fail>;
 
+impl From<ProviderError> for Fail {
+    fn from(e: ProviderError) -> Fail {
+        match e {
+            ProviderError::Usage(m) => Fail::Usage(m),
+            ProviderError::Unavailable(m) => Fail::Exit(EXIT_ERROR, m),
+        }
+    }
+}
+
 fn usage(msg: impl Into<String>) -> Fail {
     Fail::Usage(msg.into())
 }
@@ -428,7 +452,7 @@ fn usage(msg: impl Into<String>) -> Fail {
 /// status.
 pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
     let argv = std::iter::once(OsString::from("sweep")).chain(args.iter().cloned());
-    let parsed = Cli::command()
+    let parsed = command(d.platform)
         .try_get_matches_from(argv)
         .and_then(|m| Cli::from_arg_matches(&m).map(|c| (c, m)));
     let (cli, matches) = match parsed {
@@ -444,8 +468,25 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
             return if code == 0 { EXIT_OK } else { EXIT_USAGE };
         }
     };
-    let res = match cli.cmd {
-        None if d.interactive && !report_requested(&cli.scan, &matches) => {
+    let res = gate(d.platform, &cli).and_then(|()| dispatch(d, cli, &matches));
+    match res {
+        Ok(()) => EXIT_OK,
+        Err(Fail::Usage(m)) => {
+            let _ = writeln!(d.stderr, "sweep: {m}\nRun 'sweep --help' for usage.");
+            EXIT_USAGE
+        }
+        Err(Fail::Exit(code, m)) => {
+            if !m.is_empty() {
+                let _ = writeln!(d.stderr, "sweep: {m}");
+            }
+            code
+        }
+    }
+}
+
+fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatches) -> Res {
+    match cli.cmd {
+        None if d.interactive && !report_requested(&cli.scan, matches) => {
             let a = &cli.scan;
             run_explore(
                 d,
@@ -517,19 +558,6 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
         Some(Cmd::Targets { json, probe }) => run_targets(d, json, &probe),
         Some(Cmd::Disk { json, paths }) => run_disk(d, json, &paths),
         Some(Cmd::Version) => run_version(d),
-    };
-    match res {
-        Ok(()) => EXIT_OK,
-        Err(Fail::Usage(m)) => {
-            let _ = writeln!(d.stderr, "sweep: {m}\nRun 'sweep --help' for usage.");
-            EXIT_USAGE
-        }
-        Err(Fail::Exit(code, m)) => {
-            if !m.is_empty() {
-                let _ = writeln!(d.stderr, "sweep: {m}");
-            }
-            code
-        }
     }
 }
 
@@ -575,6 +603,7 @@ impl<P: Provider> Deps<'_, P> {
         engine: &Engine<P>,
         probe: bool,
     ) -> Result<targets::Resolution, Fail> {
+        let platform = self.platform;
         let home = self.home.clone();
         let getenv = self.getenv.clone();
         let read_file = self.read_file.clone();
@@ -583,6 +612,7 @@ impl<P: Provider> Deps<'_, P> {
         engine
             .run_blocking(&self.cancel, move || {
                 targets::resolve_discovery(
+                    platform,
                     home,
                     &*getenv,
                     &*read_file,
@@ -672,7 +702,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
     if !d.interactive {
         return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
     }
-    let provider = (d.provider)(l.metadata_backend).map_err(Fail::Usage)?;
+    let provider = (d.provider)(l.metadata_backend).map_err(Fail::from)?;
     let workers = if l.workers == 0 {
         scanner::default_workers()
     } else {
@@ -697,8 +727,10 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         home: d.home.clone(),
         now: d.now,
         theme: explorer_theme(&d.getenv, l.no_theme),
+        platform: d.platform,
     };
     let env = crate::tui::DriverEnv {
+        platform: d.platform,
         home: d.home.clone(),
         getenv: d.getenv.clone(),
         read_file: d.read_file.clone(),
@@ -781,7 +813,7 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
         _ => 0,
     };
     plan.exclude = compile_exclude(d, &a.common.input.exclude)?;
-    let provider = (d.provider)(a.common.input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let provider = (d.provider)(a.common.input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let engine = Engine::new(provider, plan.workers);
 
     let mut roots = Vec::new();
@@ -871,7 +903,7 @@ fn scan<P: Provider>(
     let cancel = d.cancel.clone();
     let res = if d.progress && !t.no_progress {
         let width = progress::terminal_width(&|k| (d.getenv)(k).and_then(|v| v.into_string().ok()));
-        let mut p = progress::Printer::new(&mut *d.stderr, d.home.clone(), width);
+        let mut p = progress::Printer::new(&mut *d.stderr, d.home.clone(), width, d.platform);
         let mut cb = |s: &scanner::Progress| p.update(s);
         let r = engine.scan(&opts, &cancel, Some(&mut cb));
         p.clear();
@@ -977,7 +1009,7 @@ fn run_files<P: Provider>(
     let mut plan = validate(&t.input, &t.sort, top)?;
     let min = report::parse_size(min_size).map_err(Fail::Usage)?;
     plan.exclude = compile_exclude(d, &t.input.exclude)?;
-    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let roots = if paths.is_empty() {
         vec![d.home.clone()]
     } else {
@@ -1063,7 +1095,7 @@ fn run_artifacts<P: Provider>(
         ))
     })?;
     plan.exclude = compile_exclude(d, &t.input.exclude)?;
-    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let roots = if paths.is_empty() {
         vec![d.home.clone()]
     } else {
@@ -1134,7 +1166,7 @@ fn run_plan<P: Provider>(
         .map_err(Fail::Usage)?
         .unwrap_or(0);
     traversal.exclude = compile_exclude(d, &input.exclude)?;
-    let provider = (d.provider)(input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let provider = (d.provider)(input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let mut roots = if paths.is_empty() {
         vec![d.home.clone()]
     } else {
@@ -1176,7 +1208,7 @@ fn run_plan<P: Provider>(
 }
 
 fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) -> Res {
-    let provider = (d.provider)(None).map_err(Fail::Usage)?;
+    let provider = (d.provider)(None).map_err(Fail::from)?;
     let engine = Engine::new(provider, scanner::default_workers());
     let ts = d.resolve_targets(&engine, probe.enabled())?.targets;
     // Presence is root resolution without traversal, on the pool, so a
@@ -1194,28 +1226,49 @@ fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) 
             Err(_) => Presence::Inaccessible,
         })
         .collect();
-    let rep = report::build_targets(&ts, &status, &d.meta());
+    let rep = report::build_targets(&ts, &status, &d.meta(), d.platform);
     d.emit(&rep, json, |r, w, o| report::write_targets_text(r, w, o))
+}
+
+/// Volumes listed beside the home directory's when `disk` has no paths:
+/// macOS external volumes (`/Volumes`); on Linux local mounts at or below
+/// `/media`, `/mnt` and `/run/media/$USER`.
+fn listed_by_default(
+    platform: Platform,
+    mount_point: &Path,
+    user: Option<&std::ffi::OsStr>,
+) -> bool {
+    let p = mount_point.as_os_str().as_bytes();
+    match platform {
+        Platform::Darwin => p.starts_with(b"/Volumes/"),
+        Platform::Linux => {
+            let under = |prefix: &[u8]| {
+                p.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+            };
+            let user = user
+                .map(|u| u.as_bytes())
+                .filter(|u| !u.is_empty() && !u.contains(&b'/') && *u != b"." && *u != b"..");
+            under(b"/media")
+                || under(b"/mnt")
+                || user.is_some_and(|u| under(&[&b"/run/media/"[..], u].concat()))
+        }
+    }
 }
 
 fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> Res {
     let mut vols: Vec<Volume> = Vec::new();
-    let mut add = |v: Volume| {
+    fn add(vols: &mut Vec<Volume>, v: Volume) {
         if !vols.iter().any(|x| x.mount_point == v.mount_point) {
             vols.push(v);
         }
-    };
+    }
     let (paths, external) = if paths.is_empty() {
+        let user = (d.getenv)("USER");
         let mut ext: Vec<Volume> = (d.volumes)()
             .unwrap_or_default()
             .into_iter()
-            .filter(|v| {
-                v.local
-                    && v.mount_point
-                        .as_os_str()
-                        .as_bytes()
-                        .starts_with(b"/Volumes/")
-            })
+            .filter(|v| v.local && listed_by_default(d.platform, &v.mount_point, user.as_deref()))
             .collect();
         ext.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
         (vec![d.home.clone()], ext)
@@ -1224,7 +1277,7 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
     };
     for p in &paths {
         match (d.volume_of)(p) {
-            Ok(v) => add(v),
+            Ok(v) => add(&mut vols, v),
             Err(e) => {
                 return Err(Fail::Exit(
                     EXIT_ERROR,
@@ -1234,12 +1287,19 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
         }
     }
     for v in external {
-        add(v);
+        // A filesystem mounted twice (a bind mount, another subvolume) is
+        // the same space: Linux lists it once.
+        let seen = d.platform == Platform::Linux
+            && v.device.starts_with("/dev/")
+            && vols.iter().any(|x| x.device == v.device);
+        if !seen {
+            add(&mut vols, v);
+        }
     }
     if !json && let Some(read) = &d.important_capacity {
         crate::capacity::Estimates::default().fill(&mut vols, read, &d.cancel);
     }
-    let rep = report::build_disk(&vols, &d.meta());
+    let rep = report::build_disk(&vols, &d.meta(), d.platform);
     d.emit(&rep, json, |r, w, o| report::write_disk_text(r, w, o))
 }
 
@@ -1315,7 +1375,7 @@ mod tests {
 
     fn requested(args: &[&str]) -> bool {
         let argv = std::iter::once("sweep").chain(args.iter().copied());
-        let m = Cli::command()
+        let m = command(Platform::Darwin)
             .try_get_matches_from(argv)
             .unwrap_or_else(|e| panic!("{args:?}: {e}"));
         let cli = Cli::from_arg_matches(&m).unwrap();

@@ -5,7 +5,9 @@
 //! `mounts_*` tests use privileged fixtures that
 //! `scripts/linux_mounts.sh` prepares beforehand (`SWEEP_LINUX_MOUNTS`),
 //! including an untriggered systemd automount when systemd is running; the
-//! automount test compares `/proc/self/mountinfo` before and after.
+//! automount test compares `/proc/self/mountinfo` before and after. The
+//! capacity cases also read this process's mount table and the figures of
+//! the mounts it lists.
 #![cfg(target_os = "linux")]
 // Tests must create fixtures; the read-only guard applies to library code.
 #![allow(clippy::disallowed_methods)]
@@ -20,12 +22,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use sweep::platform::linux::Linux;
+use sweep::platform::linux::{Linux, config, mounts};
 use sweep::platform::{DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider};
 use sweep::platform::{Resolved, SysOp};
 use sweep::report;
 use sweep::scanner::{CancelToken, Engine, ScanOptions};
 use sweep::storage::{IssueOp, NodeId, RootStatus, ScanResult, State};
+use sweep::targets::ConfigError;
 
 fn linux() -> Linux {
     Linux::new().expect("this host offers openat2 and statx mount IDs")
@@ -972,6 +975,75 @@ fn mounts_cross_devices_measures_mounted_entries() {
     assert_eq!(s.allocated - s.unique, g.allocated());
 }
 
+/// LINUX.2e. The loop image is a listed local ext4 filesystem; its bind
+/// mounts report the same figures under their own mount points and are not
+/// listed beside the image's root mount; blocks reserved for the superuser
+/// (5% by `mkfs.ext4` default) are in neither Free now nor Used; nothing
+/// that is not a block device is listed.
+#[test]
+#[ignore = "needs privileged mount fixtures (scripts/linux_mounts.sh)"]
+fn mounts_capacity_of_the_loop_image() {
+    let Some(m) = mounts() else { return };
+    let m = fs::canonicalize(m).unwrap();
+    let base = mounts::volume_of(&m.join("tree/plain")).unwrap();
+    assert_eq!(base.mount_point, m, "{base:?}");
+    assert_eq!(base.fs_type, "ext4");
+    assert!(base.local && !base.read_only, "{base:?}");
+    assert!(base.device.starts_with("/dev/loop"), "{base:?}");
+    assert!(base.used + base.available < base.total, "{base:?}");
+    let figures = |v: &sweep::platform::Volume| (v.device.clone(), v.total, v.used, v.available);
+    let bind = mounts::volume_of(&m.join("tree/bind/g")).unwrap();
+    assert_eq!(bind.mount_point, m.join("tree/bind"));
+    assert_eq!(figures(&bind), figures(&base));
+
+    let listed: Vec<_> = mounts::volumes()
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.mount_point.starts_with(&m))
+        .collect();
+    let points: BTreeSet<PathBuf> = listed.iter().map(|v| v.mount_point.clone()).collect();
+    assert_eq!(points, [m.clone()].into(), "{listed:?}");
+    for v in &listed {
+        assert_eq!(figures(v), figures(&base), "{v:?}");
+        assert!(v.local && v.fs_type == "ext4", "{v:?}");
+    }
+}
+
+/// LINUX.2e. A path under two mounts stacked on one mount point belongs to
+/// the visible (later) one; a tmpfs is local but has no device. A mount
+/// created with an empty source (an empty field in the mount table) is
+/// measured like any other and leaves every other reading intact.
+#[test]
+#[ignore = "needs privileged mount fixtures (scripts/linux_mounts.sh)"]
+fn mounts_stacked_mount_resolves_to_the_visible_one() {
+    let Some(m) = mounts() else { return };
+    let m = fs::canonicalize(m).unwrap();
+    let v = mounts::volume_of(&m.join("stack")).unwrap();
+    assert_eq!(v.mount_point, m.join("stack"));
+    assert_eq!(
+        (v.device.as_str(), v.fs_type.as_str()),
+        ("sweep-upper", "tmpfs")
+    );
+    assert_eq!(v.total, 2 << 20, "{v:?}");
+    assert!(v.local, "{v:?}");
+    let t = mounts::volume_of(&m.join("tree/tmp/t")).unwrap();
+    assert_eq!(t.mount_point, m.join("tree/tmp"));
+    assert_eq!((t.device.as_str(), t.total), ("sweep-fixture", 1 << 20));
+    let anon = mounts::volume_of(&m.join("anon")).unwrap();
+    assert_eq!(anon.mount_point, m.join("anon"));
+    assert_eq!(
+        (anon.device.as_str(), anon.fs_type.as_str(), anon.total),
+        ("", "tmpfs", 1 << 20),
+        "{anon:?}"
+    );
+    assert!(
+        mounts::volumes()
+            .unwrap()
+            .iter()
+            .all(|v| v.mount_point != m.join("anon"))
+    );
+}
+
 // ------------------------------------------------------------- automounts
 
 /// Every mount `/proc/self/mountinfo` lists, as (mount ID, mount point):
@@ -989,7 +1061,8 @@ fn mounts_now() -> BTreeSet<(Vec<u8>, Vec<u8>)> {
 }
 
 /// An untriggered automount point is never mounted by a scan: not as a
-/// boundary, not with `--cross-devices`, not as a requested root.
+/// boundary, not with `--cross-devices`, not as a requested root, nor by
+/// configuration discovery below it.
 /// `DIR/auto/point` is the systemd automount of `scripts/linux_mounts.sh`;
 /// without systemd the fixture does not exist and the case is skipped
 /// (which fails the CI step, where systemd runs).
@@ -1032,6 +1105,12 @@ fn automount_points_are_never_triggered() {
         .open_dir(&point, p.lstat(&point).unwrap().id())
         .unwrap_err();
     assert_eq!(e, FsError::automount_not_triggered());
+
+    // Configuration discovery below the point binds nothing there either.
+    assert_eq!(
+        config::discover(&point.join("user-dirs.dirs"), &|| false).unwrap_err(),
+        ConfigError::Incomplete
+    );
 
     assert_eq!(mounts_now(), before, "a scan mounted a filesystem");
 }

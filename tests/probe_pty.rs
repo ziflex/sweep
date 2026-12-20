@@ -4,15 +4,15 @@
 //! including survivors on a broken build.
 #![allow(clippy::disallowed_methods)] // private fixture only
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux")))]
 fn main() {}
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
 fn main() {
     native::run();
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
 mod native {
     use crossbeam_channel::{Receiver, RecvTimeoutError, bounded, unbounded};
     use rustix::event::{PollFd, PollFlags, poll};
@@ -85,8 +85,21 @@ mod native {
             }
         }
 
+        /// Exited. A process reparented to an init that does not reap
+        /// (a container's PID 1) stays a zombie (`Z`) or is being
+        /// reaped (`X`) on Linux: it has exited all the same.
         fn gone(&self) -> bool {
-            test_kill_process(self.pid) == Err(Errno::SRCH)
+            if test_kill_process(self.pid) == Err(Errno::SRCH) {
+                return true;
+            }
+            cfg!(target_os = "linux")
+                && fs::read(format!("/proc/{}/stat", self.pid.as_raw_pid())).is_ok_and(|stat| {
+                    // `pid (comm) state ...`: comm may contain spaces and parentheses.
+                    stat.iter()
+                        .rposition(|&b| b == b')')
+                        .and_then(|end| stat.get(end + 2))
+                        .is_some_and(|state| matches!(state, b'Z' | b'X'))
+                })
         }
     }
 

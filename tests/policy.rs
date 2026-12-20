@@ -53,7 +53,11 @@ fn fixture() -> MemFs {
         .file("/h/work/vol/target/disk/f", 1_000, 4096)
         .mount("/h/work/vol/target/disk", 9)
         .file("/h/work/web/package.json", 100, 4096)
-        .file("/h/work/web/node_modules/dep/index.js", 40_000, 40_960);
+        .file("/h/work/web/node_modules/dep/index.js", 40_000, 40_960)
+        .file("/h/.cache/JetBrains/Idea/log/idea.log", 1_000, 4096)
+        .file("/h/.config/Code/CachedData/c/x", 8_000, 8192)
+        .file("/h/Docs/report.txt", 5_000, 8192)
+        .file("/h/Documents/notes.txt", 5_000, 8192);
     m
 }
 
@@ -65,13 +69,28 @@ fn scan(fs: MemFs, roots: &[&str], workers: usize) -> ScanResult {
 }
 
 fn locations() -> Locations {
+    locations_on(sweep::platform::Platform::Darwin)
+}
+
+/// The registry of `platform` at its defaults; on Linux, `user-dirs.dirs`
+/// names `/h/Docs` as the documents folder.
+fn locations_on(platform: sweep::platform::Platform) -> Locations {
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform,
         home: PathBuf::from("/h"),
         getenv: &|_| None,
         read_file: &|_| None,
         probe: None,
     });
-    Locations::from_targets(Path::new("/h"), &targets)
+    let mut l = Locations::from_targets(platform, Path::new("/h"), &targets);
+    if platform == sweep::platform::Platform::Linux {
+        l.targets.push((
+            "xdg.documents",
+            b"/h/Docs".to_vec(),
+            sweep::targets::Source::Config,
+        ));
+    }
+    l
 }
 
 fn path(res: &ScanResult, id: NodeId) -> String {
@@ -171,8 +190,16 @@ fn assess_all(res: &ScanResult, cls: &Classification) -> BTreeMap<String, Assess
 }
 
 fn rendered(roots: &[&str], workers: usize) -> BTreeMap<String, String> {
+    rendered_on(sweep::platform::Platform::Darwin, roots, workers)
+}
+
+fn rendered_on(
+    platform: sweep::platform::Platform,
+    roots: &[&str],
+    workers: usize,
+) -> BTreeMap<String, String> {
     let res = scan(fixture(), roots, workers);
-    let cls = classify(&res, &locations(), 1, &|| false).unwrap();
+    let cls = classify(&res, &locations_on(platform), 1, &|| false).unwrap();
     assess_all(&res, &cls)
         .into_iter()
         .map(|(p, a)| (p, render(&res, &a)))
@@ -187,6 +214,33 @@ fn assessments_do_not_depend_on_workers_or_root_order() {
     let a = rendered(&["/h/work", "/h", "/h/.codex"], 1);
     assert_eq!(a, rendered(&["/h/.codex", "/h", "/h/work"], 8));
     assert_eq!(a, one, "redundant nested roots change nothing");
+}
+
+#[test]
+fn linux_assessments_do_not_depend_on_workers_or_root_order() {
+    use sweep::platform::Platform::Linux;
+    let one = rendered_on(Linux, &["/h"], 1);
+    assert_eq!(one, rendered_on(Linux, &["/h"], 8));
+    let a = rendered_on(Linux, &["/h/work", "/h", "/h/.codex"], 1);
+    assert_eq!(a, rendered_on(Linux, &["/h/.codex", "/h", "/h/work"], 8));
+    assert_eq!(a, one, "redundant nested roots change nothing");
+    // The platform changes what is described, not how it is assessed: the
+    // folder user-dirs.dirs names is protected on Linux only, the macOS
+    // name only on macOS.
+    let mac = rendered(&["/h"], 1);
+    assert!(one["/h/Docs"].contains("Protected "), "{}", one["/h/Docs"]);
+    assert!(
+        !one["/h/Documents"].contains("Protected "),
+        "{}",
+        one["/h/Documents"]
+    );
+    assert!(
+        mac["/h/Documents"].contains("Protected "),
+        "{}",
+        mac["/h/Documents"]
+    );
+    assert!(!mac["/h/Docs"].contains("Protected "), "{}", mac["/h/Docs"]);
+    assert_eq!(one["/h/work/app/target"], mac["/h/work/app/target"]);
 }
 
 #[test]

@@ -1,0 +1,232 @@
+{
+  "schema_version": 1,
+  "kind": "targets",
+  "tool": {
+    "name": "sweep",
+    "version": "test"
+  },
+  "generated_at": "2026-12-06T10:00:00Z",
+  "targets": [
+    {
+      "id": "unix.config",
+      "name": "XDG/Unix configuration",
+      "category": "Application data",
+      "path": "/home/u/.config",
+      "source": "default",
+      "status": "present",
+      "notes": "Application settings; may contain credentials and tokens."
+    },
+    {
+      "id": "unix.data",
+      "name": "XDG/Unix data",
+      "category": "Application data",
+      "path": "/home/u/.local/share",
+      "source": "default",
+      "status": "missing",
+      "notes": "Application databases and settings; deleting entries can lose app data."
+    },
+    {
+      "id": "unix.state",
+      "name": "XDG/Unix state",
+      "category": "Application state",
+      "path": "/home/u/.local/state",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "unix.cache",
+      "name": "XDG/Unix cache",
+      "category": "Unix caches",
+      "path": "/home/u/.cache",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "pkg.npm",
+      "name": "npm cache",
+      "category": "Package managers",
+      "path": "/home/u/.npm",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "pkg.pnpm",
+      "name": "pnpm store",
+      "category": "Package managers",
+      "path": "/home/u/.local/share/pnpm/store",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "pkg.pnpm.legacy",
+      "name": "pnpm store (legacy ~/.pnpm-store)",
+      "category": "Package managers",
+      "path": "/home/u/.pnpm-store",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "pkg.yarn",
+      "name": "Yarn cache",
+      "category": "Package managers",
+      "path": "/home/u/.cache/yarn",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "pkg.yarn.berry",
+      "name": "Yarn Berry global folder",
+      "category": "Package managers",
+      "path": "/home/u/.yarn/berry",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "pkg.yarn.legacy",
+      "name": "Yarn home (~/.yarn)",
+      "category": "Package managers",
+      "path": "/home/u/.yarn",
+      "source": "default",
+      "status": "present",
+      "notes": "May contain globally installed packages and binaries in addition to caches."
+    },
+    {
+      "id": "pkg.pip",
+      "name": "pip cache",
+      "category": "Package managers",
+      "path": "/home/u/.cache/pip",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "pkg.bun",
+      "name": "Bun install cache",
+      "category": "Package managers",
+      "path": "/home/u/.bun/install/cache",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "pkg.homebrew.cache",
+      "name": "Homebrew cache",
+      "category": "Package managers",
+      "path": "/home/u/.cache/Homebrew",
+      "source": "default",
+      "status": "present"
+    },
+    {
+      "id": "pkg.homebrew.prefix",
+      "name": "Homebrew installation",
+      "category": "Package managers",
+      "path": "/home/linuxbrew/.linuxbrew",
+      "source": "default",
+      "status": "missing",
+      "notes": "Installed packages (Cellar), not a cache."
+    },
+    {
+      "id": "jvm.gradle",
+      "name": "Gradle user home",
+      "category": "JVM development",
+      "path": "/home/u/.gradle",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "Contains caches and may contain gradle.properties and credentials."
+    },
+    {
+      "id": "jvm.maven",
+      "name": "Maven user home",
+      "category": "JVM development",
+      "path": "/home/u/.m2",
+      "source": "default",
+      "status": "present",
+      "notes": "Contains the local repository and may contain settings.xml with credentials; a custom localRepository in settings.xml is not detected."
+    },
+    {
+      "id": "rust.cargo",
+      "name": "Cargo home",
+      "category": "Rust development",
+      "path": "/home/u/.cargo",
+      "source": "default",
+      "status": "missing",
+      "notes": "Contains the registry cache and installed binaries (bin/)."
+    },
+    {
+      "id": "rust.rustup",
+      "name": "rustup toolchains",
+      "category": "Rust development",
+      "path": "/home/u/.rustup",
+      "source": "default",
+      "status": "inaccessible",
+      "notes": "Installed toolchains."
+    },
+    {
+      "id": "go.gopath",
+      "name": "GOPATH",
+      "category": "Go development",
+      "path": "/home/u/go",
+      "source": "default",
+      "status": "present",
+      "notes": "Contains the module cache, installed binaries (bin/) and possibly source checkouts."
+    },
+    {
+      "id": "go.modcache",
+      "name": "Go module cache",
+      "category": "Go development",
+      "path": "/home/u/go/pkg/mod",
+      "source": "default",
+      "status": "missing"
+    },
+    {
+      "id": "go.buildcache",
+      "name": "Go build cache",
+      "category": "Go development",
+      "path": "/home/u/.cache/go-build",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "ai.codex.home",
+      "name": "Codex home",
+      "category": "AI development tools",
+      "path": "/home/u/.codex",
+      "source": "default",
+      "status": "present",
+      "notes": "May contain credentials, configuration, memories and conversation history in addition to caches. Not disposable as a whole. Holds auth.json, config.toml, sessions, history and local databases."
+    },
+    {
+      "id": "ai.claude.home",
+      "name": "Claude Code home",
+      "category": "AI development tools",
+      "path": "/home/u/.claude",
+      "source": "default",
+      "status": "missing",
+      "notes": "May contain credentials, configuration, memories and conversation history in addition to caches. Not disposable as a whole. Holds settings, session transcripts (projects/), plugins and file history."
+    },
+    {
+      "id": "ai.claude.cli-cache",
+      "name": "Claude CLI cache",
+      "category": "AI development tools",
+      "path": "/home/u/.cache/claude-cli-nodejs",
+      "source": "default",
+      "status": "inaccessible"
+    },
+    {
+      "id": "tmp.tmp",
+      "name": "System temp (/tmp)",
+      "category": "Temporary storage",
+      "path": "/tmp",
+      "source": "default",
+      "status": "present",
+      "notes": "Shared by all users; other users' entries may be inaccessible."
+    },
+    {
+      "id": "linux.var-tmp",
+      "name": "Persistent temp (/var/tmp)",
+      "category": "Temporary storage",
+      "path": "/var/tmp",
+      "source": "default",
+      "status": "missing",
+      "notes": "Shared by all users; other users' entries may be inaccessible."
+    }
+  ]
+}

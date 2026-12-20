@@ -144,6 +144,7 @@ fn competing_views_keep_their_measurements_in_review_and_cannot_be_selected() {
         home: "/home/u".into(),
         now: SystemTime::UNIX_EPOCH,
         theme: crate::tui::Theme::Mono,
+        platform: crate::platform::Platform::Darwin,
     };
     let mut app = App::new(cfg, Instant::now());
     app.start();

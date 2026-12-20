@@ -149,11 +149,16 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
 
 * `scan`, `presentation`, `totals`, `issues`: as in `scan`.
 * `classification`: `{ruleset_version, rules, group_by, ecosystems?, kinds?, unclassified_only?, classify_ms}`.
-  `classify_ms` includes grouping.
+  `classify_ms` includes grouping. `rules` counts the rules that can fire
+  on the run's platform (platform-neutral rules and that platform's own).
   `ruleset_version` changes when a rule's meaning changes; new rules do not
   change it. The current version is **4**. Version 2 introduced typed evidence and version 3
   qualified additional tool layouts. Version 4 requires an environment-resolved Claude
   configuration directory to recognize its nested global configuration file.
+  On Linux the rule set adds rules and the ecosystem value `linux` (XDG
+  directories, `/tmp`, `/var/tmp`); macOS documents never contain it, and
+  Linux documents never contain macOS-only rules
+  ([platforms](classification.md#platforms)).
 * `accounting`: `{attribution: "exclusive", reconciles, partition_complete,
   scan_allocated_bytes, attributed_allocated_bytes, unclassified?, groups}`.
   Each entry's own bytes are in exactly one group, so `groups` plus
@@ -273,6 +278,9 @@ planning exits 130 with no planning document.
 `env|config|tool|default` (`config` *(added)*: read from a tool's configuration
 file, see targets.md) and `status` ∈ `present|missing|inaccessible`
 (inaccessible = the OS refused to answer; the location may exist).
+The entries are the running platform's table ([targets.md](targets.md);
+26 on Linux, with ids such as `unix.config` and `tmp.tmp`); the document
+shape and the category values are the same on every platform.
 
 ## `kind: "disk"` (`sweep disk`)
 
@@ -287,6 +295,17 @@ APFS mounts may share capacity. Never sum their space. The optional
 [important-write estimate](accounting.md#free-now-and-macos-availability-rust)
 is for human display only. JSON v1 skips the query and keeps its original
 fields and notes.
+
+On Linux the shape is the same ([Free now on Linux](accounting.md#free-now-on-linux-rust)).
+The figures come from `statvfs(3)` scaled by `f_frsize`. `mount_point`,
+`device` (the mount source, such as `/dev/sda1`; empty for a mount created
+without one) and `fs_type` come from
+`/proc/self/mountinfo`. `local` is true for an allowlisted local filesystem
+type, never for network, FUSE or overlay filesystems. `read_only` reflects
+`ST_RDONLY`. `notes` holds three Linux sentences: reserved blocks, quotas,
+and mounts of one filesystem. Without paths each device is listed once;
+named paths are listed per mount point and can repeat a device, so never
+sum the figures of entries with the same `device`.
 
 ## Exit codes
 

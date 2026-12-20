@@ -10,6 +10,10 @@ use crate::storage::{NodeId, ScanIdentity};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::sync::Arc;
 
+/// Shown for `L` where the platform has no live observers (Linux).
+pub(super) const NO_LIVE_INSPECTION: &str =
+    "Review is read-only on Linux · live inspection is not available";
+
 #[derive(Debug, Clone)]
 pub struct PlanHandle(pub Arc<Plan<'static>>);
 impl PartialEq for PlanHandle {
@@ -660,6 +664,10 @@ impl App {
         self.review.live_report = Some(report);
     }
     fn inspect_live(&mut self) {
+        if !self.platform.live_inspection() {
+            self.message = Some(NO_LIVE_INSPECTION.into());
+            return;
+        }
         if self.phase.scanning() {
             self.message = Some("Finish the rescan before inspecting live units".into());
             return;

@@ -1,5 +1,6 @@
 //! One pass owns the input snapshot. Only location provenance survives it.
 use super::{ConfigError, ProbeFn, Resolver, Source, Target, config, registry, run_probes};
+use crate::platform::Platform;
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -106,11 +107,23 @@ impl std::fmt::Debug for Evidence {
             .finish_non_exhaustive()
     }
 }
-/// Values and evidence are constructed together in registry order.
+/// A context location: a place the platform's conventions name (a personal
+/// folder), resolved only from configuration and never a scan root or a
+/// listed target. `None` when the configuration does not establish it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Context {
+    pub id: &'static str,
+    pub path: Option<PathBuf>,
+}
+
+/// Values and evidence are constructed together in registry order: one
+/// trace per target, then one per context location.
 #[derive(Debug)]
 pub struct Resolution {
+    pub(crate) platform: Platform,
     pub(crate) home: PathBuf,
     pub(crate) targets: Vec<Target>,
+    pub(crate) context: Vec<Context>,
     pub(crate) evidence: Evidence,
 }
 impl Resolution {
@@ -136,6 +149,8 @@ impl Inputs {
             "PNPM_STORE_DIR",
             "PNPM_HOME",
             "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
             "HOMEBREW_PREFIX",
             "HOMEBREW_CACHE",
             "BUN_INSTALL",
@@ -189,6 +204,7 @@ pub type DiscoveryProbe = dyn Fn(&str, &[&str], &dyn Fn() -> bool) -> Option<Str
 /// Bind the stop predicate before the registry fans out to scoped threads.
 /// Passive callers of `resolve_observed` need no thread-safe stop predicate.
 pub(crate) fn resolve_discovery(
+    platform: Platform,
     home: PathBuf,
     getenv: &dyn Fn(&str) -> Option<OsString>,
     read: &ReadConfig<'_>,
@@ -204,6 +220,7 @@ pub(crate) fn resolve_discovery(
         }
     });
     resolve_observed(
+        platform,
         home,
         getenv,
         read,
@@ -215,6 +232,7 @@ pub(crate) fn resolve_discovery(
 /// Resolve once using the caller's home and a bounded snapshot of registry inputs.
 /// A cancelled pass cannot supply affirmative evidence, including for defaults.
 pub fn resolve_observed(
+    platform: Platform,
     home: PathBuf,
     getenv: &dyn Fn(&str) -> Option<OsString>,
     read: &ReadConfig<'_>,
@@ -222,7 +240,7 @@ pub fn resolve_observed(
     stop: &dyn Fn() -> bool,
 ) -> Resolution {
     let inputs = Inputs::capture(getenv);
-    let config = config::read_all(&home, &inputs, read, stop);
+    let config = config::read_all(platform, &home, &inputs, read, stop);
     let probes = match probe {
         Some(p) if !stop() => run_probes(p, &|keys, key| {
             inputs.unset(keys) && !config.values.contains_key(key)
@@ -237,7 +255,7 @@ pub fn resolve_observed(
         trace: Trace::default(),
     };
     let mut evidence = Evidence::default();
-    let targets = registry::DEFS
+    let targets = registry::defs(platform)
         .iter()
         .map(|d| {
             let p = (d.path)(&mut resolver);
@@ -254,10 +272,20 @@ pub fn resolve_observed(
             }
         })
         .collect();
+    let context = registry::context(platform)
+        .iter()
+        .map(|c| {
+            let path = resolver.config(c.key).map(super::clean);
+            evidence.traces.push(std::mem::take(&mut resolver.trace));
+            Context { id: c.id, path }
+        })
+        .collect();
     evidence.cancelled = stop();
     Resolution {
+        platform,
         home,
         targets,
+        context,
         evidence,
     }
 }

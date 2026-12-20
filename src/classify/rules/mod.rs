@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 
 mod ai;
 mod dev;
+mod linux;
 mod macos;
 mod project;
 
@@ -27,6 +28,7 @@ macro_rules! target {
             scope: $crate::classify::model::Scope::$scope,
             confidence: $crate::classify::model::Confidence::$conf,
             opaque: false,
+            only: None,
             place: $crate::classify::model::Place::Target($target),
             entry: $crate::classify::model::Scope::$scope.location_entry(),
             source: $src,
@@ -50,6 +52,7 @@ macro_rules! under {
             scope: $crate::classify::model::Scope::$scope,
             confidence: $crate::classify::model::Confidence::$conf,
             opaque: false,
+            only: None,
             place: $crate::classify::model::Place::Under {
                 anchor: $anchor,
                 path: $path,
@@ -72,6 +75,7 @@ macro_rules! beside {
             scope: $crate::classify::model::Scope::$scope,
             confidence: $crate::classify::model::Confidence::Inferred,
             opaque: false,
+            only: None,
             place: $crate::classify::model::Place::Beside {
                 markers: &[$($crate::classify::model::Marker::$m),*],
                 path: $path,
@@ -94,6 +98,7 @@ macro_rules! sig {
             scope: $crate::classify::model::Scope::$scope,
             confidence: $crate::classify::model::Confidence::$conf,
             opaque: false,
+            only: None,
             place: $crate::classify::model::Place::Signature { all: &[$($f),+] },
             entry: $crate::classify::model::Expect::DIR,
             source: $src,
@@ -112,6 +117,7 @@ macro_rules! named {
             scope: $crate::classify::model::Scope::$scope,
             confidence: $crate::classify::model::Confidence::$conf,
             opaque: false,
+            only: None,
             place: $crate::classify::model::Place::Named { names: &[$($n),+] },
             entry: $crate::classify::model::Expect::DIR,
             source: $src,
@@ -127,12 +133,22 @@ static ALL: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     v.extend_from_slice(dev::RULES);
     v.extend_from_slice(macos::RULES);
     v.extend_from_slice(&project::rules());
+    v.extend_from_slice(linux::RULES);
     v
 });
 
 /// Every rule, in precedence order. Immutable after first use.
 pub fn all() -> &'static [Rule] {
     &ALL
+}
+
+/// The number of rules that can fire in a context of `platform`: the
+/// platform-neutral ones and that platform's own.
+pub fn applicable(platform: Option<crate::platform::Platform>) -> usize {
+    all()
+        .iter()
+        .filter(|r| r.only.is_none() || r.only == platform)
+        .count()
 }
 
 /// Looks a rule up by its stable id.
@@ -204,16 +220,151 @@ mod tests {
 
     #[test]
     fn anchors_exist_in_the_target_registry() {
-        let known: HashSet<&str> = crate::targets::registry_ids().into_iter().collect();
+        use crate::platform::Platform;
         for r in all() {
+            let platforms = match r.only {
+                Some(p) => vec![p],
+                None => vec![Platform::Darwin, Platform::Linux],
+            };
+            let known: HashSet<&str> = platforms
+                .into_iter()
+                .flat_map(|p| {
+                    [
+                        crate::targets::registry_ids(p),
+                        crate::targets::context_ids(p),
+                    ]
+                })
+                .flatten()
+                .collect();
             match r.place {
                 Place::Target(a) | Place::Under { anchor: a, .. } => assert!(
                     a == HOME || known.contains(a),
-                    "rule {} anchors at unknown target {a}",
+                    "rule {} anchors at a location its platforms do not register: {a}",
                     r.id
                 ),
                 _ => {}
             }
+        }
+    }
+
+    /// Sources whose layouts hold on Linux (docs/classification.md,
+    /// *Linux*). `targets.md` describes each platform's registered
+    /// locations, so it qualifies only a rule for the registered location
+    /// itself.
+    const LINUX_SOURCES: &[&str] = &[
+        "claude-code-docs",
+        "codex-source",
+        "codex-unverified",
+        "cargo-book",
+        "rustup-book",
+        "go-docs",
+        "npm-docs",
+        "pnpm-docs",
+        "yarn-docs",
+        "bun-docs",
+        "gradle-docs",
+        "maven-docs",
+        "pip-docs",
+        "uv-docs",
+        "clangd-docs",
+        "homebrew-docs",
+        "playwright-docs",
+        "xdg-user-dirs",
+        "jetbrains-source",
+        "vscode-source",
+        "electron-convention",
+    ];
+
+    /// What may fire on Linux: a location rule anchored at the home
+    /// directory or at a location the Linux registry shares cites evidence
+    /// that holds on Linux, or is marked as a macOS rule.
+    #[test]
+    fn location_rules_on_linux_cite_linux_evidence() {
+        use crate::platform::Platform;
+        let linux: HashSet<&str> = [
+            crate::targets::registry_ids(Platform::Linux),
+            crate::targets::context_ids(Platform::Linux),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for r in all() {
+            if r.only == Some(Platform::Darwin) {
+                continue;
+            }
+            let (anchor, registered) = match r.place {
+                Place::Target(a) => (a, true),
+                Place::Under { anchor, .. } => (anchor, false),
+                _ => continue,
+            };
+            if anchor != HOME && !linux.contains(anchor) {
+                continue;
+            }
+            assert!(
+                LINUX_SOURCES.contains(&r.source) || (registered && r.source == "targets.md"),
+                "rule {} may fire on Linux but cites {}",
+                r.id,
+                r.source
+            );
+            assert!(
+                !matches!(
+                    r.ecosystem,
+                    crate::classify::model::Ecosystem::Macos
+                        | crate::classify::model::Ecosystem::Cloud
+                ),
+                "macOS rule {} may fire on Linux",
+                r.id
+            );
+        }
+    }
+
+    #[test]
+    fn applicable_rules_count_each_platform() {
+        use crate::platform::Platform::{Darwin, Linux};
+        let only = |p| all().iter().filter(|r| r.only == Some(p)).count();
+        let neutral = all().iter().filter(|r| r.only.is_none()).count();
+        assert_eq!(applicable(Some(Darwin)), neutral + only(Darwin));
+        assert_eq!(applicable(Some(Linux)), neutral + only(Linux));
+        assert_eq!(applicable(None), neutral);
+        assert_eq!(neutral + only(Darwin) + only(Linux), all().len());
+    }
+
+    /// `Ecosystem::offered` lists exactly the ecosystems that some rule
+    /// can describe on each platform (plus `generic`, which no rule uses).
+    #[test]
+    fn offered_ecosystems_match_the_rules() {
+        use crate::classify::model::Ecosystem;
+        use crate::platform::Platform;
+        for platform in [Platform::Darwin, Platform::Linux] {
+            let known: HashSet<&str> = [
+                crate::targets::registry_ids(platform),
+                crate::targets::context_ids(platform),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let fires = |r: &Rule| {
+                r.only.is_none_or(|p| p == platform)
+                    && match r.place {
+                        Place::Target(a) | Place::Under { anchor: a, .. } => {
+                            a == HOME || known.contains(a)
+                        }
+                        _ => true,
+                    }
+            };
+            let mut want: Vec<Ecosystem> = Ecosystem::ALL
+                .iter()
+                .copied()
+                .filter(|e| {
+                    *e == Ecosystem::Generic || all().iter().any(|r| r.ecosystem == *e && fires(r))
+                })
+                .collect();
+            want.sort();
+            assert_eq!(
+                Ecosystem::offered(platform),
+                want.as_slice(),
+                "{platform:?}"
+            );
         }
     }
 

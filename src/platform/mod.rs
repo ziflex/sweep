@@ -15,6 +15,9 @@ pub mod darwin;
 pub mod linux;
 #[cfg(unix)]
 pub mod localtime;
+pub mod mountinfo;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod signals;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -204,7 +207,7 @@ pub struct FsError {
     pub sys: SysOp,
     pub class: ErrClass,
     /// OS error number, or 0 when the failure is not an OS error (identity
-    /// mismatch, internal error).
+    /// mismatch, an unreliable mount table, internal error).
     pub errno: i32,
 }
 
@@ -223,6 +226,18 @@ impl FsError {
         FsError {
             sys: SysOp::Verify,
             class: ErrClass::Changed,
+            errno: 0,
+        }
+    }
+
+    /// The mount table could not be read reliably: it is not the kernel's,
+    /// or it does not parse (`platform::mountinfo`). Only `sweep disk`'s
+    /// readings fail this way; never an errno, which a filesystem can return
+    /// for other reasons (ext4 and XFS report checksum errors as `EBADMSG`).
+    pub fn mount_table() -> FsError {
+        FsError {
+            sys: SysOp::Verify,
+            class: ErrClass::Other,
             errno: 0,
         }
     }
@@ -267,6 +282,9 @@ impl FsError {
             (_, ErrClass::Changed) => "directory changed between discovery and reading".to_string(),
             (_, ErrClass::SymlinkNotFollowed) => {
                 "symbolic link not followed (scan its target explicitly)".to_string()
+            }
+            (SysOp::Verify, ErrClass::Other) => {
+                "the mount table could not be read reliably".to_string()
             }
             (_, ErrClass::AutomountNotTriggered) => {
                 "automount point not entered (sweep never triggers a mount; mount it, then scan its path)"
@@ -477,6 +495,50 @@ pub trait DirReader: Send {
     fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError>;
 }
 
+/// The operating system whose conventions a run follows: registry tables,
+/// configuration readers, report notes and available routes. `main` chooses
+/// it once; portable code receives it as a value and never asks the OS, so
+/// every platform's tables and wording are testable on any host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Platform {
+    Darwin,
+    Linux,
+}
+
+impl Platform {
+    /// User-facing name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Platform::Darwin => "macOS",
+            Platform::Linux => "Linux",
+        }
+    }
+
+    /// The hidden `--metadata-backend` choice exists (Darwin's bulk and
+    /// `fstatat` readers).
+    pub const fn metadata_backends(self) -> bool {
+        matches!(self, Platform::Darwin)
+    }
+
+    /// `--cross-devices` is accepted. Linux pseudo-filesystems (procfs,
+    /// sysfs, ...) report sizes that need their own rule first.
+    pub const fn cross_devices(self) -> bool {
+        matches!(self, Platform::Darwin)
+    }
+
+    /// Live inspection of Review candidates (file and process observers).
+    pub const fn live_inspection(self) -> bool {
+        matches!(self, Platform::Darwin)
+    }
+
+    /// The explorer describes its manual Sweep (keys, help, Selection
+    /// header). Wording only: whether a session may dispatch one is decided
+    /// separately (`tui::sweep`), and on Linux nothing is ever deleted.
+    pub const fn manual_sweep(self) -> bool {
+        matches!(self, Platform::Darwin)
+    }
+}
+
 /// Optional public macOS estimate for a volume, separate from its block counts.
 pub type ImportantCapacity = std::sync::Arc<dyn Fn(&Volume) -> Option<u64> + Send + Sync>;
 
@@ -540,6 +602,12 @@ mod tests {
             FsError::os(SysOp::Getattrlistbulk, libc::ENOTSUP).message(),
             "getattrlistbulk: operation not supported"
         );
+        // Not an errno: `EBADMSG` would read as a filesystem checksum error.
+        assert_eq!(
+            FsError::mount_table().reason(),
+            "the mount table could not be read reliably"
+        );
+        assert_eq!(FsError::mount_table().errno, 0);
     }
 
     /// The table, not the host, defines the wording of reported errors, and

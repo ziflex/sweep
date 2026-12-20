@@ -25,12 +25,14 @@ pub use observation::{ConfigRead, DiscoveryProbe, ReadConfig, Resolution, resolv
 pub(crate) use observation::{Dependency, Evidence, InputState, Trace};
 mod probe;
 mod registry;
+pub(crate) mod walk;
 
 pub use file::{CONFIG_LIMIT, ConfigError, read_config};
 pub use probe::{
     MAX_OUTPUT as PROBE_MAX_OUTPUT, PROBE_TIMEOUT, exec_probe, exec_probe_cancellable,
 };
 
+use crate::platform::Platform;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -116,6 +118,8 @@ pub type ProbeFn<'a> = dyn Fn(&str, &[&str]) -> Option<String> + Send + Sync + '
 
 /// Everything resolution needs from the outside world; tests inject it.
 pub struct Env<'a> {
+    /// Selects the registry table and the configuration files read.
+    pub platform: Platform,
     pub home: PathBuf,
     /// Environment lookup. Empty or whitespace-only values count as unset.
     pub getenv: &'a (dyn Fn(&str) -> Option<String> + Sync),
@@ -128,6 +132,7 @@ pub struct Env<'a> {
 impl std::fmt::Debug for Env<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Env")
+            .field("platform", &self.platform)
             .field("home", &self.home)
             .field("probe", &self.probe.is_some())
             .finish_non_exhaustive()
@@ -173,6 +178,26 @@ impl Resolver<'_> {
 
     pub(crate) fn home(&self, rel: &str) -> PathBuf {
         clean_path(&self.home.join(rel))
+    }
+
+    /// An XDG base directory: `key` if it holds an absolute path, else the
+    /// specification's home-relative default. A relative value is invalid
+    /// (XDG Base Directory specification): the default is used and the trace
+    /// records the gap; a non-UTF-8 value is treated the same way.
+    pub(crate) fn xdg(&mut self, key: &'static str, rel: &str) -> Resolved {
+        match self.getenv(&[key]) {
+            Some(path) if path.is_absolute() => Resolved {
+                path,
+                src: Source::Env,
+            },
+            invalid => {
+                self.trace.invalid_environment |= invalid.is_some();
+                Resolved {
+                    path: self.home(rel),
+                    src: Source::Default,
+                }
+            }
+        }
     }
 
     /// env → config → tool probe; `key` names the value in the config and
@@ -274,6 +299,7 @@ fn clean_path(p: &Path) -> PathBuf {
 /// environment or a configuration file.
 pub fn resolve(env: &Env<'_>) -> Vec<Target> {
     resolve_observed(
+        env.platform,
         env.home.clone(),
         &|k| (env.getenv)(k).map(Into::into),
         &|p, _| {
@@ -360,9 +386,16 @@ fn run_probes(
     out
 }
 
-/// Ids of every registered target, in registry order (no path resolution).
-pub fn registry_ids() -> Vec<&'static str> {
-    registry::DEFS.iter().map(|d| d.id).collect()
+/// Ids of every target registered for `platform`, in registry order (no
+/// path resolution).
+pub fn registry_ids(platform: Platform) -> Vec<&'static str> {
+    registry::defs(platform).iter().map(|d| d.id).collect()
+}
+
+/// Ids of the context locations of `platform` (personal folders named by
+/// configuration): classification anchors, never scan roots.
+pub fn context_ids(platform: Platform) -> Vec<&'static str> {
+    registry::context(platform).iter().map(|d| d.id).collect()
 }
 
 /// Status of a target location, determined by `lstat`.
