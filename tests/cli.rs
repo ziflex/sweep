@@ -1079,7 +1079,6 @@ fn linux_refuses_routes_before_any_dependency() {
         &["scan"],
         &["scan", "--json"],
         &["explore", "/home/u/proj"],
-        &["files", "/home/u/proj"],
         &["artifacts", "/home/u/proj"],
         &["plan", "/home/u/proj"],
         &["targets"],
@@ -1130,6 +1129,16 @@ fn linux_scans_named_paths_like_darwin() {
         &["scan", "/home/u/proj", "/home/u/.cache", "--depth", "2"],
         &["scan", "/home/u/Library", "--json"],
         &["scan", "/home/u/missing"],
+        &["files", "--json"],
+        &["files", "/home/u", "--min-size", "0", "--top", "2"],
+        &[
+            "files",
+            "/home/u/proj",
+            "--sort",
+            "logical",
+            "--json",
+            "--probe",
+        ],
         &["version"],
     ] {
         let darwin = run(Platform::Darwin, args);
@@ -1256,7 +1265,6 @@ fn binary_linux_routes_and_streams() {
         &[os("scan")],
         &[os("--bogus")],
         &[os("explore"), root.as_os_str()],
-        &[os("files"), root.as_os_str()],
         &[os("artifacts"), root.as_os_str()],
         &[os("plan"), root.as_os_str()],
         &[os("targets")],
@@ -1310,6 +1318,137 @@ fn binary_linux_routes_and_streams() {
     assert_eq!(v["roots"][1]["status"], "missing");
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("no such file or directory"), "{err}");
+}
+
+/// `files` on ext4 fixtures: only measured regular files are ranked, the
+/// allocated threshold applies under either sort, hard-link paths are
+/// marked, and `--top` never changes the match figures.
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_files_ranks_measured_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let (_d, root) = tmp();
+    let write = |name: &str, len: usize| {
+        let p = root.join(name);
+        std::fs::write(&p, vec![7u8; len]).unwrap();
+        p
+    };
+    let a = write("a-data", 3 * 65536);
+    write("b-data", 2 * 65536);
+    write("c-data", 65536);
+    std::fs::hard_link(&a, root.join("d-link")).unwrap();
+    write("e-empty", 0);
+    let sparse = std::fs::File::create(root.join("f-sparse")).unwrap();
+    sparse.set_len(1 << 20).unwrap();
+    drop(sparse);
+    // Read the expected figures back; never assume a block size.
+    let alloc = |name: &str| std::fs::symlink_metadata(root.join(name)).unwrap().blocks() * 512;
+    assert_eq!(
+        alloc("f-sparse"),
+        0,
+        "the fixture filesystem must support holes"
+    );
+    assert_eq!(alloc("e-empty"), 0);
+
+    let files = |args: &[&str]| {
+        let out = bin()
+            .env_clear()
+            .env("HOME", &root)
+            .arg("files")
+            .arg(&root)
+            .args(args)
+            .args(["--json", "--no-progress"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let paths = |doc: &Value| -> Vec<String> {
+        doc["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                f["path"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+
+    let all = files(&["--min-size", "0", "--top", "0"]);
+    assert_eq!(all["kind"], "files");
+    assert_eq!(all["scan"]["complete"], true);
+    assert_eq!(all["issues"]["total"], 0);
+    assert_eq!(
+        paths(&all),
+        [
+            "a-data", "d-link", "b-data", "c-data", "f-sparse", "e-empty"
+        ]
+    );
+    let total: u64 = ["a-data", "a-data", "b-data", "c-data"]
+        .iter()
+        .map(|n| alloc(n))
+        .sum();
+    assert_eq!(all["matched"]["count"], 6);
+    assert_eq!(all["matched"]["allocated_bytes"], total);
+    let rows = all["files"].as_array().unwrap();
+    assert_eq!(rows[0]["nlink"], 2);
+    assert!(rows[0].get("duplicate_link").is_none());
+    assert_eq!(rows[1]["nlink"], 2);
+    assert_eq!(rows[1]["duplicate_link"], true);
+    // Equal allocated sizes rank by logical size.
+    assert_eq!(rows[4]["logical_bytes"], 1 << 20);
+    assert_eq!(rows[4]["allocated_bytes"], 0);
+    assert_eq!(rows[5]["logical_bytes"], 0);
+
+    // --top truncates the rows only.
+    let top = files(&["--min-size", "0", "--top", "2"]);
+    assert_eq!(paths(&top), ["a-data", "d-link"]);
+    assert_eq!(top["matched"], all["matched"]);
+
+    // The threshold is allocated bytes, also when sorting by logical size.
+    let logical = files(&["--min-size", "1", "--sort", "logical"]);
+    assert!(!paths(&logical).contains(&"f-sparse".to_owned()));
+    assert!(!paths(&logical).contains(&"e-empty".to_owned()));
+    assert_eq!(logical["matched"]["count"], 4);
+
+    // A denied entry is never ranked as an empty file. Permission checks do
+    // not apply to root, so that part needs an unprivileged user.
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped the denied-entry case: running as root");
+        return;
+    }
+    let locked = root.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("g"), b"").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = bin()
+        .env_clear()
+        .env("HOME", &root)
+        .arg("files")
+        .arg(&root)
+        .args(["--min-size", "0", "--json", "--no-progress"])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), INCOMPLETE);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["scan"]["complete"], false);
+    assert_eq!(doc["issues"]["by_class"]["permission_denied"], 1);
+    assert_eq!(doc["matched"], all["matched"]);
+    assert_eq!(paths(&doc), paths(&all));
 }
 
 /// Standard base64, to check `path_b64` without a dependency.

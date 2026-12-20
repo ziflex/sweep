@@ -428,7 +428,7 @@ cli::progress::tests::line_is_sanitized_truncated_and_abbreviated
 cli::progress::tests::width_from_columns
 cli::routes::tests::darwin_offers_every_route
 cli::routes::tests::help_describes_the_platform
-cli::routes::tests::linux_offers_version_and_scan_of_named_paths
+cli::routes::tests::linux_offers_version_files_and_scan_of_named_paths
 cli::routes::tests::linux_refuses_darwin_only_flags_on_every_route
 cli::tests::report_only_options_select_the_report
 

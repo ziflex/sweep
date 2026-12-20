@@ -11,13 +11,15 @@ const LINUX_ABOUT: &str = "Storage analysis for developer machines (read-only on
 const LINUX_LONG_ABOUT: &str =
     "sweep measures where storage goes. Reports are read-only; on Linux nothing is ever deleted.
 
-On Linux this release reports on directories you name: 'sweep scan PATH...'.
-Default targets, the explorer and the other reports are not available on
-Linux yet.";
+On Linux this release reports on directories you name with
+'sweep scan PATH...' and lists the largest files with 'sweep files [PATH...]'
+(default: your home directory). Default targets, the explorer and the other
+reports are not available on Linux yet.";
 
 const LINUX_EXAMPLES: &str = "Examples:
   sweep scan ~/.cache
-  sweep scan ~/src --depth 2 --json";
+  sweep scan ~/src --depth 2 --json
+  sweep files ~ --min-size 500MB";
 
 const LINUX_SCAN_EXAMPLES: &str = "Examples:
   sweep scan ~/src ~/.cache
@@ -25,7 +27,7 @@ const LINUX_SCAN_EXAMPLES: &str = "Examples:
   sweep scan ~/src --min-size 100MB --json";
 
 /// Subcommands Linux does not offer yet; hidden from help and refused.
-const LINUX_PENDING: &[&str] = &["explore", "files", "artifacts", "plan", "targets", "disk"];
+const LINUX_PENDING: &[&str] = &["explore", "artifacts", "plan", "targets", "disk"];
 
 /// The parser with help for `platform`. macOS keeps the derived text.
 pub(super) fn command(platform: Platform) -> clap::Command {
@@ -82,9 +84,9 @@ impl<'x> Flags<'x> {
         match &cli.cmd {
             None => Flags::of_traversal(&cli.scan.common),
             Some(Cmd::Scan { args, .. }) => Flags::of_traversal(&args.common),
-            Some(Cmd::Files { common, .. } | Cmd::Artifacts { common, .. }) => {
-                Flags::of_traversal(common)
-            }
+            // `files` accepts --probe for compatibility and runs no tool.
+            Some(Cmd::Files { common, .. }) => Flags::of_input(&common.input, false),
+            Some(Cmd::Artifacts { common, .. }) => Flags::of_traversal(common),
             Some(Cmd::Plan { input, .. }) => Flags::of_input(input, false),
             Some(Cmd::Explore { args, .. }) => Flags {
                 metadata_backend: args.metadata_backend.as_deref(),
@@ -127,9 +129,8 @@ fn linux_pending(cli: &Cli, flags: &Flags<'_>) -> Res {
     let name = match &cli.cmd {
         None => return Err(usage(DEFAULTS)),
         Some(Cmd::Scan { paths, .. }) if paths.is_empty() => return Err(usage(DEFAULTS)),
-        Some(Cmd::Scan { .. } | Cmd::Version) => None,
+        Some(Cmd::Scan { .. } | Cmd::Files { .. } | Cmd::Version) => None,
         Some(Cmd::Explore { .. }) => Some("explore"),
-        Some(Cmd::Files { .. }) => Some("files"),
         Some(Cmd::Artifacts { .. }) => Some("artifacts"),
         Some(Cmd::Plan { .. }) => Some("plan"),
         Some(Cmd::Targets { .. }) => Some("targets"),
@@ -220,9 +221,16 @@ mod tests {
     }
 
     #[test]
-    fn linux_offers_version_and_scan_of_named_paths() {
+    fn linux_offers_version_files_and_scan_of_named_paths() {
         assert_eq!(refusal(Platform::Linux, &["version"]), None);
         assert_eq!(refusal(Platform::Linux, &["scan", "/x", "/y"]), None);
+        for args in [
+            &["files"][..],
+            &["files", "/x", "/y"],
+            &["files", "--probe"],
+        ] {
+            assert_eq!(refusal(Platform::Linux, args), None, "{args:?}");
+        }
         assert_eq!(
             refusal(Platform::Linux, &["scan", "/x", "--probe", "--no-probe"]),
             None
@@ -267,6 +275,7 @@ mod tests {
         assert!(!linux.contains("--cross-devices"), "{linux}");
         assert!(!linux.contains("--probe"), "{linux}");
         assert!(linux.contains("  scan "), "{linux}");
+        assert!(linux.contains("  files "), "{linux}");
         assert!(linux.contains("  version "), "{linux}");
         for name in LINUX_PENDING {
             assert!(!linux.contains(&format!("  {name} ")), "{name}: {linux}");
