@@ -49,7 +49,7 @@ and the Cargo copy with `cargo uninstall sweep`.
 
 ## Linux
 
-Sweep runs on x86-64 Linux with glibc and Linux 5.8 or later: the kernel must
+Sweep runs on x86-64 and arm64 Linux with glibc and Linux 5.8 or later: the kernel must
 offer `openat2` with `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID`,
 or every scanning command exits 1 naming the missing call. The current
 Linux build has no deletion path.
