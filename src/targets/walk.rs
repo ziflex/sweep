@@ -29,16 +29,21 @@ pub(crate) const MAX_LINKS: usize = 32;
 
 /// The metadata calls one platform provides to the walk.
 pub(crate) trait Namespace {
-    /// An open, read-only directory descriptor.
+    /// A reference to an opened directory: the base of metadata calls, link
+    /// reads and the leaf open, never read itself (a read-only descriptor
+    /// on macOS, an `O_PATH` descriptor on Linux).
     type Dir;
     /// Exclusive bound, in bytes, on a path and on a link destination
     /// (`PATH_MAX`).
     const PATH_LIMIT: usize;
-    /// Opens the absolute directory `path` read-only, refusing a symbolic
-    /// link in any component.
+    /// Opens a reference to the absolute directory `path`, refusing a
+    /// symbolic link in any component. On Linux the open never mounts an
+    /// untriggered automount point.
     fn open_dir(&self, path: &Path) -> Result<Self::Dir, Errno>;
-    /// Metadata of an open directory. `Incomplete` when the platform cannot
-    /// report a field the stamp needs.
+    /// Metadata of an open directory, checked before anything is looked up
+    /// in it. `Incomplete` when the platform cannot report a field the stamp
+    /// needs, or (Linux) when the directory is an automount point or on
+    /// autofs, where a lookup could mount a filesystem.
     fn stat_dir(&self, dir: &Self::Dir) -> Result<Meta, Error>;
     /// Metadata of `name` in `dir` without following a final link;
     /// `Ok(None)` when it does not exist.

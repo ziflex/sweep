@@ -262,7 +262,7 @@ fn call_args<'a>(code: &'a str, callee: &str) -> Vec<&'a str> {
 /// `"."` relative to that verified descriptor, never by path. A directory
 /// without search permission is reopened through `/proc/self/fd/N` instead,
 /// the one open that follows links, and verified again. The configuration
-/// walk's prefixes (`platform::linux::config`) are still opened by path.
+/// walk's prefixes (`platform::linux::config`) share that `O_PATH` open.
 ///
 /// The other opens are leaves, never directories: the configuration
 /// reader's (docs/targets.md, *Configuration read contract*): read-only,
@@ -279,7 +279,6 @@ fn linux_directories_are_opened_read_only() {
     let mut opens = 0;
     let mut path_opens = 0;
     let mut proc_reopens = 0;
-    let mut config_prefixes = 0;
     let mut leaves = 0;
     let mut examinations = 0;
     for (rel, code) in &sources {
@@ -336,16 +335,11 @@ fn linux_directories_are_opened_read_only() {
                     "{rel}: openat2 without RDONLY: {args}"
                 );
                 let (dirfd, rest) = args.split_once(',').unwrap();
-                if rel == CONFIG {
-                    config_prefixes += 1;
-                } else {
-                    assert!(
-                        proc_link
-                            || (dirfd.trim() != "CWD" && rest.trim_start().starts_with("\".\"")),
-                        "{rel}: a directory is opened by path, not as \".\" of a verified \
-                         O_PATH descriptor: {args}"
-                    );
-                }
+                assert!(
+                    proc_link || (dirfd.trim() != "CWD" && rest.trim_start().starts_with("\".\"")),
+                    "{rel}: a directory is opened by path, not as \".\" of a verified \
+                     O_PATH descriptor: {args}"
+                );
             } else {
                 leaves += 1;
                 assert!(
@@ -380,22 +374,16 @@ fn linux_directories_are_opened_read_only() {
             );
         }
     }
-    // Opens: `open_path` (shared by the probe and `open_dir`), the `"."`
-    // open, the descriptor-link reopen, the configuration walk's prefix and
-    // its leaf, and the mount table. Examinations: `stat_fd` (probe,
-    // `open_dir` and the reopen), `stat_path`, the per-entry examination,
-    // the configuration walk's two (relative to a verified parent, and of an
-    // open descriptor) and the mount ID of a measured path.
+    // Opens: `open_path` (shared by the probe, `open_dir` and the
+    // configuration walk's prefixes), the `"."` open, the descriptor-link
+    // reopen, the configuration walk's leaf and the mount table.
+    // Examinations: `stat_fd` (probe, `open_dir` and the reopen),
+    // `stat_path`, the per-entry examination, the configuration walk's two
+    // (relative to a verified parent, and of an open descriptor) and the
+    // mount ID of a measured path.
     assert_eq!(
-        (
-            opens,
-            path_opens,
-            proc_reopens,
-            config_prefixes,
-            leaves,
-            examinations
-        ),
-        (6, 1, 1, 1, 2, 6)
+        (opens, path_opens, proc_reopens, leaves, examinations),
+        (5, 1, 1, 2, 6)
     );
 }
 

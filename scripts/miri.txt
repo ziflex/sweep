@@ -176,7 +176,8 @@ platform::tests::errno_text_is_stable_and_clean
 platform::tests::listing_sorts_bytewise
 platform::tests::messages_match_go_wording
 
-A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow, refuse automounts and other objects before a directory is opened, and decide the capability probe from returned errors and masks.
+A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow, refuse automounts and other objects before a directory is opened or a configuration prefix is bound through, and decide the capability probe from returned errors and masks.
+platform::linux::config::tests::automount_prefixes_are_never_bound_through
 platform::linux::statx::tests::allocation_overflow_is_rejected
 platform::linux::statx::tests::automount_attribute_marks_the_record
 platform::linux::statx::tests::complete_records_convert_by_kind
@@ -481,6 +482,7 @@ platform::linux::config::tests::binding_and_content_races
 platform::linux::config::tests::links_absence_and_rejections
 platform::linux::config::tests::missing_birth_time_is_incomplete
 platform::linux::config::tests::relative_paths_follow_the_working_directory
+platform::linux::config::tests::search_only_prefixes_bind
 targets::file::tests::concurrent_replacement_is_detected
 targets::file::tests::fifo_without_writer_does_not_block
 targets::file::tests::growing_while_read_is_rejected

@@ -370,7 +370,10 @@ admits.
   `STATX_ATTR_AUTOMOUNT` is flagged as a mount point (`other_filesystem`
   without `--cross-devices`). Limitation: directories are opened by absolute
   path, so an automounted *ancestor* that expires during a scan is mounted
-  again by the kernel when a directory below it is opened.
+  again by the kernel when a directory below it is opened. The
+  configuration walk (`platform::linux::config`) opens its directory
+  prefixes with the same `O_PATH` call and never binds through one on autofs
+  or carrying `STATX_ATTR_AUTOMOUNT` ([targets](targets.md#configuration-read-contract)).
 * **Listing (L1).** One `getdents64` per refill into a 32 KiB buffer that is
   drained completely before the next call; names wait in an owned queue across
   `read_batch` calls, so no batch limit discards records. End of directory is

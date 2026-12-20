@@ -98,10 +98,15 @@ Discovery reads configuration files through one portable walk,
 
 1. Bind the absolute path component by component. Open directory prefixes
    without following any link (macOS: `O_DIRECTORY | O_NOFOLLOW_ANY`;
-   Linux: `openat2` with `O_DIRECTORY` and `RESOLVE_NO_SYMLINKS`), compare
-   their descriptor identities and use no-follow metadata relative to the
-   verified parent (Linux: `statx` with `AT_SYMLINK_NOFOLLOW |
-   AT_NO_AUTOMOUNT`). For this contract alone, read and recheck link
+   Linux: `openat2` with `O_PATH` and `RESOLVE_NO_SYMLINKS`, which never
+   mounts an untriggered automount point and needs search permission only),
+   compare their descriptor identities and use no-follow metadata relative
+   to the verified parent (Linux: `statx` with `AT_SYMLINK_NOFOLLOW |
+   AT_NO_AUTOMOUNT`). On Linux a prefix on autofs or carrying
+   `STATX_ATTR_AUTOMOUNT` is never bound through, because a lookup inside
+   it could mount a filesystem: the read is incomplete and discovery falls
+   back with an evidence gap. autofs reports no birth time, so its
+   directories could not bind before this check either. For this contract alone, read and recheck link
    destinations including linked ancestors and macOS's `/etc`. Process
    each destination before its suffix. An absent suffix below a verified
    directory can establish absence. A missing link destination, failed

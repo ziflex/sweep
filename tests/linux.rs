@@ -22,12 +22,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use sweep::platform::linux::{Linux, mounts};
+use sweep::platform::linux::{Linux, config, mounts};
 use sweep::platform::{DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider};
 use sweep::platform::{Resolved, SysOp};
 use sweep::report;
 use sweep::scanner::{CancelToken, Engine, ScanOptions};
 use sweep::storage::{IssueOp, NodeId, RootStatus, ScanResult, State};
+use sweep::targets::ConfigError;
 
 fn linux() -> Linux {
     Linux::new().expect("this host offers openat2 and statx mount IDs")
@@ -1060,7 +1061,8 @@ fn mounts_now() -> BTreeSet<(Vec<u8>, Vec<u8>)> {
 }
 
 /// An untriggered automount point is never mounted by a scan: not as a
-/// boundary, not with `--cross-devices`, not as a requested root.
+/// boundary, not with `--cross-devices`, not as a requested root, nor by
+/// configuration discovery below it.
 /// `DIR/auto/point` is the systemd automount of `scripts/linux_mounts.sh`;
 /// without systemd the fixture does not exist and the case is skipped
 /// (which fails the CI step, where systemd runs).
@@ -1103,6 +1105,12 @@ fn automount_points_are_never_triggered() {
         .open_dir(&point, p.lstat(&point).unwrap().id())
         .unwrap_err();
     assert_eq!(e, FsError::automount_not_triggered());
+
+    // Configuration discovery below the point binds nothing there either.
+    assert_eq!(
+        config::discover(&point.join("user-dirs.dirs"), &|| false).unwrap_err(),
+        ConfigError::Incomplete
+    );
 
     assert_eq!(mounts_now(), before, "a scan mounted a filesystem");
 }

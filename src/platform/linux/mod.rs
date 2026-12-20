@@ -49,6 +49,8 @@
 //! **Configuration reads.** [`config`] supplies the metadata calls of the
 //! portable configuration walk (`targets::walk`): the one place that opens a
 //! regular file, under the configuration read contract (docs/targets.md).
+//! Its directory prefixes follow the same automount rule: `O_PATH` only,
+//! and a prefix on autofs or at an automount point is never bound through.
 //!
 //! **Volumes.** [`mounts`] reads the mount table and measures filesystems
 //! for `sweep disk` (`statx(STATX_MNT_ID)`, `statvfs`); see its contract.
@@ -136,8 +138,8 @@ fn require_mount_id(mask: u32) -> Result<(), Unavailable> {
     Ok(())
 }
 
-/// The first step of every directory open, and of the probe: an `O_PATH`
-/// descriptor. Without `O_DIRECTORY` or an open intent it never triggers an
+/// The first step of every directory open, of the probe and of every
+/// configuration prefix ([`config`]): an `O_PATH` descriptor. Without `O_DIRECTORY` or an open intent it never triggers an
 /// automount, and it needs no read permission on the directory itself.
 fn open_path(dirfd: impl rustix::fd::AsFd, path: &Path) -> Result<OwnedFd, Errno> {
     rustix::fs::openat2(
