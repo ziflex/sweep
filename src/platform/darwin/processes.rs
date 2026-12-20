@@ -1,5 +1,6 @@
 //! Read-only libproc inventory. The kernel may deny or race every query.
-use crate::qualify::{Coverage, Index, ProcessObserver, ResourceUse, process::Use};
+use crate::qualify::process::{Use, inventory_with, note};
+use crate::qualify::{Coverage, Index, ProcessObserver, ResourceUse};
 use crate::storage::AllocId;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
@@ -95,13 +96,6 @@ fn pids() -> Result<(Vec<i32>, bool), i32> {
     ids.sort_unstable();
     ids.dedup();
     Ok((ids, n == bytes))
-}
-fn note(c: &mut Coverage, e: i32) {
-    match e {
-        libc::EACCES | libc::EPERM => c.denied += 1,
-        libc::ESRCH | libc::EBADF | libc::ENOENT => c.lost += 1,
-        _ => c.incomplete += 1,
-    }
 }
 fn id(st: &libc::vinfo_stat) -> AllocId {
     AllocId {
@@ -231,81 +225,6 @@ fn inventory(
     })
 }
 
-fn inventory_with(
-    ids: &[i32],
-    index: &Index,
-    stop: &dyn Fn() -> bool,
-    found: &mut dyn FnMut(usize, ResourceUse),
-    mut identity_of: impl FnMut(i32) -> Result<(u64, u64), i32>,
-    mut inspect: impl FnMut(i32, &mut Coverage, &mut dyn FnMut(AllocId, Use)),
-) -> Coverage {
-    let mut c = Coverage {
-        listed: ids.len(),
-        ..Default::default()
-    };
-    let by_inode: std::collections::HashMap<_, Vec<_>> = index.keys().fold(
-        Default::default(),
-        |mut map: std::collections::HashMap<_, Vec<_>>, key| {
-            map.entry((key.dev, key.ino))
-                .or_default()
-                .extend_from_slice(&index[key]);
-            map
-        },
-    );
-    for &pid in ids {
-        if stop() {
-            c.incomplete += 1;
-            break;
-        }
-        let identity = match identity_of(pid) {
-            Ok(s) => s,
-            Err(e) => {
-                note(&mut c, e);
-                continue;
-            }
-        };
-        let mut hits = std::collections::BTreeSet::new();
-        inspect(pid, &mut c, &mut |key, usage| {
-            let (owners, usage) = if key.weak() {
-                (by_inode.get(&(key.dev, key.ino)), Use::WeakAssociation)
-            } else if let Some(owners) = index.get(&key) {
-                (Some(owners), usage)
-            } else {
-                (
-                    index.get(&AllocId { btime: 0, ..key }),
-                    Use::WeakAssociation,
-                )
-            };
-            if let Some(owners) = owners {
-                for &owner in owners {
-                    let hit = (
-                        owner,
-                        ResourceUse {
-                            pid,
-                            start: identity,
-                            object: key,
-                            usage,
-                        },
-                    );
-                    hits.insert(hit);
-                }
-            }
-        });
-        if stop() {
-            c.incomplete += 1;
-            break;
-        }
-        if identity_of(pid) != Ok(identity) {
-            c.lost += 1;
-            continue;
-        }
-        c.identified += 1;
-        for (owner, hit) in hits {
-            found(owner, hit)
-        }
-    }
-    c
-}
 impl ProcessObserver for Processes {
     fn observe(
         &self,
@@ -379,43 +298,6 @@ mod tests {
         process::{Command, Stdio},
     };
     const FIXTURE: &str = "SWEEP_QUALIFY_CHILD";
-    #[test]
-    fn pid_reuse_denial_exit_and_large_inventory() {
-        let key = AllocId {
-            dev: 1,
-            ino: 2,
-            btime: 3,
-        };
-        let index = Index::from([(key, vec![0])]);
-        let pids: Vec<_> = (1..=10000).collect();
-        let mut previous = 0;
-        let mut hits = 0;
-        let time = std::time::Instant::now();
-        let c = inventory_with(
-            &pids,
-            &index,
-            &|| false,
-            &mut |_, _| hits += 1,
-            |pid| {
-                if pid % 4 == 0 {
-                    return Err(libc::EPERM);
-                }
-                let second = previous == pid;
-                previous = pid;
-                if second && pid % 4 == 1 {
-                    return Err(libc::ESRCH);
-                }
-                Ok((1, u64::from(second && pid % 4 == 2)))
-            },
-            |_, _, emit| emit(key, Use::WritableDescriptor),
-        );
-        assert_eq!(
-            (c.identified, c.denied, c.lost, hits),
-            (2500, 2500, 5000, 2500)
-        );
-        println!("synthetic 10000 process records: {:?}", time.elapsed());
-    }
-
     #[test]
     fn child_resources() {
         let Some(dir) = std::env::var_os(FIXTURE) else {

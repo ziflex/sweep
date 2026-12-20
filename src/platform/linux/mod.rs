@@ -60,6 +60,7 @@
 pub mod config;
 pub mod live;
 pub mod mounts;
+pub mod processes;
 mod reader;
 mod statx;
 

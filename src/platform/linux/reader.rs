@@ -144,6 +144,41 @@ impl Source for FdSource {
     }
 }
 
+/// Lists at most `limit` names of an open directory (`.` and `..`
+/// excluded) without examining them, through [`Source::fill`]: every
+/// `getdents64` error is returned, never taken as the end. `Ok(true)` when
+/// the end of the directory was reached within the limit.
+pub(crate) fn list_names<S: Source>(
+    src: &mut S,
+    limit: usize,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<bool, Errno> {
+    let mut pending = Pending::default();
+    loop {
+        pending.clear();
+        let mut attempts = 0;
+        let more = loop {
+            match src.fill(&mut pending) {
+                Err(Errno::INTR) if attempts < INTR_RETRIES => attempts += 1,
+                r => break r?,
+            }
+        };
+        while let Some((name, _)) = pending.pop() {
+            let bytes = name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            if out.len() >= limit {
+                return Ok(false);
+            }
+            out.push(bytes.to_vec());
+        }
+        if !more {
+            return Ok(true);
+        }
+    }
+}
+
 /// Reads one directory in batches (see [`crate::platform::DirReader`]).
 #[derive(Debug)]
 pub(crate) struct Reader<S> {
@@ -507,6 +542,32 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// The names-only listing used for `/proc` surfaces every error and
+    /// reports saturation instead of truncating silently.
+    #[test]
+    fn names_are_bounded_and_errors_surface() {
+        let script = |fills: Vec<Fill>| Fake {
+            fills: fills.into(),
+            ..Fake::default()
+        };
+        let mut out = Vec::new();
+        let mut src = script(vec![
+            Ok(vec![(b".".to_vec(), Kind::Dir), (b"1".to_vec(), Kind::Dir)]),
+            Err(Errno::INTR),
+            Ok(files(["2".to_owned(), "3".to_owned()])),
+        ]);
+        assert_eq!(list_names(&mut src, 8, &mut out), Ok(true));
+        assert_eq!(out, [b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]);
+        assert_eq!(src.stat_calls.load(Ordering::SeqCst), 0, "names only");
+        out.clear();
+        let mut src = script(vec![Ok(files(["1", "2", "3"].map(String::from)))]);
+        assert_eq!(list_names(&mut src, 2, &mut out), Ok(false), "saturated");
+        assert_eq!(out.len(), 2);
+        out.clear();
+        let mut src = script(vec![Ok(files(["1".to_owned()])), Err(Errno::NOENT)]);
+        assert_eq!(list_names(&mut src, 8, &mut out), Err(Errno::NOENT));
     }
 
     /// An automount point on the directory's own mount (an NFS referral)

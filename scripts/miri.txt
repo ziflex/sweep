@@ -196,6 +196,7 @@ platform::linux::reader::tests::every_name_once_across_fills_and_batch_limits
 platform::linux::reader::tests::failed_examinations_keep_only_the_listed_kind
 platform::linux::reader::tests::failure_after_a_partial_listing_keeps_what_was_read
 platform::linux::reader::tests::interrupted_fills_are_retried_within_a_bound
+platform::linux::reader::tests::names_are_bounded_and_errors_surface
 platform::linux::reader::tests::other_mount_ids_are_mount_points
 platform::linux::reader::tests::removed_directory_is_an_error_not_an_empty_listing
 
@@ -205,6 +206,24 @@ platform::linux::live::tests::a_directory_removed_during_enumeration_is_never_a_
 platform::linux::live::tests::boundaries_need_a_signal
 platform::linux::live::tests::missing_birth_time_is_weak_identity
 platform::linux::live::tests::name_confirmation_table
+
+A procfs Parse procfs process records strictly: the start time after the last parenthesis, fdinfo access mode, mount and inode, maps and lock lines, hidepid options; reject malformed records instead of guessing, and require fdinfo to name the examined object before a descriptor mode is reported.
+platform::linux::processes::tests::descriptor_modes_require_the_examined_object
+platform::procfs::tests::fdinfo_keeps_mode_mount_and_inode
+platform::procfs::tests::hidden_process_options
+platform::procfs::tests::lock_lines
+platform::procfs::tests::malformed_fdinfo_is_rejected
+platform::procfs::tests::malformed_lock_lines_are_rejected
+platform::procfs::tests::malformed_maps_lines_are_rejected
+platform::procfs::tests::malformed_stat_records_are_rejected
+platform::procfs::tests::maps_lines
+platform::procfs::tests::start_time_follows_the_last_parenthesis
+
+A process-inventory Pin each process by its start identity before and after inspection, discard what a reused, exited or interrupted process contributed, count denials, and never turn a weak key or a weak reviewed allocation into a strong use.
+qualify::process::tests::interrupted_inventories_publish_nothing_pending
+qualify::process::tests::pid_reuse_denial_exit_and_large_inventory
+qualify::process::tests::use_classes
+qualify::process::tests::weak_keys_and_weak_reviewed_allocations_never_become_strong
 
 A mountinfo Parse mount table records strictly: optional fields, octal escapes to raw bytes, an empty mount source as the only empty field, stacked and bind records, large tables, and whole-table rejection of malformed, truncated or repeated records.
 platform::mountinfo::tests::escapes_decode_to_raw_bytes
@@ -514,6 +533,8 @@ platform::linux::mounts::tests::the_table_describes_this_process
 platform::linux::live::tests::mount_keys_are_stacks_of_ids
 
 native processes Requires native child processes, process groups, signals or descriptor accounting.
+platform::linux::processes::tests::oversized_files_are_rejected_not_truncated
+platform::linux::processes::tests::this_process_is_seen_in_its_own_namespace
 platform::signals::tests::one_worker_drains_distinct_pending_signals_and_stops
 targets::probe::tests::cancellation_either_side_of_spawn
 targets::probe::tests::cancellation_is_prompt

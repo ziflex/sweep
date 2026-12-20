@@ -16,6 +16,7 @@ pub mod linux;
 #[cfg(unix)]
 pub mod localtime;
 pub mod mountinfo;
+pub mod procfs;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod signals;
 
