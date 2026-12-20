@@ -280,7 +280,9 @@ pub(super) fn render_selection(f: &mut Frame<'_>, app: &App, t: Theme, context: 
     f.render_widget(
         Paragraph::new(Span::styled(
             text::fit(
-                if app.provisional() {
+                if !app.platform.manual_sweep() {
+                    " Selected entries · read-only on Linux, nothing is deleted"
+                } else if app.provisional() {
                     " Selected entries · Sweep needs a fresh scan"
                 } else if app.sweep.available {
                     " Selected entries · Sweep permanently deletes after confirmation"

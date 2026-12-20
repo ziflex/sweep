@@ -130,9 +130,15 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             lines.push(Line::from(Span::styled(
                 text::fit(
                     &format!(
-                        "   Waiting {:.0}s on {} (a macOS privacy prompt, or a slow network/cloud volume?)",
+                        "   Waiting {:.0}s on {} ({})",
                         s.waiting.as_secs_f64(),
-                        text::display_path(s.path.as_os_str().as_bytes(), &app.home)
+                        text::display_path(s.path.as_os_str().as_bytes(), &app.home),
+                        match app.platform {
+                            crate::platform::Platform::Darwin =>
+                                "a macOS privacy prompt, or a slow network/cloud volume?",
+                            crate::platform::Platform::Linux =>
+                                "a slow network, FUSE or removable filesystem?",
+                        }
                     ),
                     w,
                 )

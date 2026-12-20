@@ -113,6 +113,8 @@ pub struct Config {
     pub now: SystemTime,
     /// Resolved once at interactive startup.
     pub theme: super::Theme,
+    /// Selects wording, capacity notes and the actions the platform offers.
+    pub platform: crate::platform::Platform,
 }
 
 /// Inputs to [`App::update`].
@@ -592,6 +594,8 @@ pub struct App {
     pub home: Vec<u8>,
     pub now_ns: i64,
     pub theme: super::Theme,
+    /// The platform whose wording and actions this session follows.
+    pub platform: crate::platform::Platform,
     pub phase: Phase,
     /// Generation of the most recently started scan.
     pub generation: u64,
@@ -648,6 +652,7 @@ impl App {
             home: cfg.home.as_os_str().as_bytes().to_vec(),
             now_ns,
             theme: cfg.theme,
+            platform: cfg.platform,
             phase: Phase::Initializing,
             generation: 0,
             request: Arc::new(cfg.request),
@@ -1885,8 +1890,10 @@ impl App {
                     2 => self.filter.hide_hidden = !self.filter.hide_hidden,
                     3 => self.filter.incomplete_only = !self.filter.incomplete_only,
                     4 => {
-                        self.filter.ecosystem =
-                            super::state::cycle_option(self.filter.ecosystem, Ecosystem::ALL)
+                        self.filter.ecosystem = super::state::cycle_option(
+                            self.filter.ecosystem,
+                            Ecosystem::offered(self.platform),
+                        )
                     }
                     5 => self.filter.role = super::state::cycle_option(self.filter.role, Role::ALL),
                     _ => self.filter.unclassified = !self.filter.unclassified,
@@ -2874,6 +2881,7 @@ mod tests {
             home: "/home/u".into(),
             now: UNIX_EPOCH,
             theme: crate::tui::Theme::Mono,
+            platform: crate::platform::Platform::Darwin,
         };
         let mut a = App::new(cfg, Instant::now());
         a.update(Msg::Resize(100, 30), Instant::now());
@@ -3106,6 +3114,7 @@ mod tests {
             home: "/home/u".into(),
             now: UNIX_EPOCH,
             theme: crate::tui::Theme::Terminal,
+            platform: crate::platform::Platform::Darwin,
         }
     }
 

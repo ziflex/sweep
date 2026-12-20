@@ -1,0 +1,10 @@
+ sweep  1  2    allocated · sort size ↓
+ INCOMPLETE · ≥ 0 B · 7 files · 720.0 MB
+         Size Path
+     300.0 MB /r/apps/big.bin
+     300.0 MB /r/cache/hl (link)
+     120.0 MB /r/cache/data
+      12.3 KB /r/apps/small.txt
+       8.2 KB /r/cache/nested/deep.log
+
+ ↑↓ move · Enter go to · ? help · q quit

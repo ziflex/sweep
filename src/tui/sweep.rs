@@ -15,6 +15,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// `W` where the platform offers no manual Sweep (Linux).
+pub(super) const NO_SWEEP: &str = "Sweep is not available on Linux · the explorer is read-only";
+
 mod projection;
 pub use projection::Projection;
 mod rows;
@@ -861,7 +864,9 @@ impl App {
         self.begin_sweep();
     }
     fn begin_sweep(&mut self) {
-        let error = if self.provisional() {
+        let error = if !self.platform.manual_sweep() {
+            Some(NO_SWEEP)
+        } else if self.provisional() {
             Some(self.refresh_guidance())
         } else if !self.sweep.available {
             Some(

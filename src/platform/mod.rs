@@ -496,6 +496,13 @@ impl Platform {
     pub const fn live_inspection(self) -> bool {
         matches!(self, Platform::Darwin)
     }
+
+    /// The explorer describes its manual Sweep (keys, help, Selection
+    /// header). Wording only: whether a session may dispatch one is decided
+    /// separately (`tui::sweep`), and on Linux nothing is ever deleted.
+    pub const fn manual_sweep(self) -> bool {
+        matches!(self, Platform::Darwin)
+    }
 }
 
 /// Optional public macOS estimate for a volume, separate from its block counts.

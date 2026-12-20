@@ -1002,6 +1002,7 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
         home: home.to_owned(),
         now: std::time::SystemTime::UNIX_EPOCH,
         theme: crate::tui::Theme::Mono,
+        platform: crate::platform::Platform::Darwin,
     };
     let env = DriverEnv {
         platform: crate::platform::Platform::Darwin,

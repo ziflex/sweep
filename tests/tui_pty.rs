@@ -574,6 +574,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         home: PathBuf::from("/home/u"),
         now: std::time::SystemTime::now(),
         theme: sweep::tui::Theme::Mono,
+        platform: sweep::platform::Platform::Darwin,
     };
     let env = DriverEnv {
         platform: sweep::platform::Platform::Darwin,

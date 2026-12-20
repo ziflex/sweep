@@ -644,7 +644,7 @@ pub(super) fn hints(app: &App) -> Vec<Hint> {
         match r.page {
             Page::Summary => {
                 keys.push(scroll());
-                if r.selected() > 0 && !app.phase.scanning() {
+                if r.selected() > 0 && !app.phase.scanning() && app.platform.live_inspection() {
                     keys.push(hint("L inspect live selection").compact("L inspect"));
                 }
             }

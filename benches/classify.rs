@@ -502,6 +502,7 @@ fn explorer(res: &Arc<ScanResult>, locs: &Locations) -> App {
         home: PathBuf::from("/home/u"),
         now: std::time::UNIX_EPOCH + Duration::from_secs(1_700_100_000),
         theme: sweep::tui::Theme::Terminal,
+        platform: sweep::platform::Platform::Darwin,
     };
     let mut a = App::new(cfg, Instant::now());
     a.update(Msg::Resize(200, 60), Instant::now());

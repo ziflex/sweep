@@ -468,8 +468,7 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
             return if code == 0 { EXIT_OK } else { EXIT_USAGE };
         }
     };
-    let explores = cli.cmd.is_none() && d.interactive && !report_requested(&cli.scan, &matches);
-    let res = gate(d.platform, &cli, explores).and_then(|()| dispatch(d, cli, &matches));
+    let res = gate(d.platform, &cli).and_then(|()| dispatch(d, cli, &matches));
     match res {
         Ok(()) => EXIT_OK,
         Err(Fail::Usage(m)) => {
@@ -728,6 +727,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         home: d.home.clone(),
         now: d.now,
         theme: explorer_theme(&d.getenv, l.no_theme),
+        platform: d.platform,
     };
     let env = crate::tui::DriverEnv {
         platform: d.platform,

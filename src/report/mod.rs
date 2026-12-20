@@ -428,6 +428,16 @@ pub(crate) const FREE_NOW: &str = "Free now shows filesystem space available to 
 pub(crate) const LINUX_SPACE: &str =
     "Space reserved for the superuser is in neither Free now nor Used.";
 pub(crate) const QUOTA_SPACE: &str = "User and group quotas are not reflected.";
+/// Two listed mounts are of one block device (bind mounts, Btrfs
+/// subvolumes), so their figures describe the same space.
+pub(crate) fn shares_a_device<'a>(devices: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    devices
+        .into_iter()
+        .filter(|d| d.starts_with("/dev/"))
+        .any(|d| !seen.insert(d))
+}
+
 pub(crate) const SHARED_SPACE: &str =
     "Mounts of the same device share space. Do not add their figures.";
 pub(crate) const BTRFS_SPACE: &str =

@@ -11,23 +11,42 @@ const LINUX_ABOUT: &str = "Storage analysis for developer machines (read-only on
 const LINUX_LONG_ABOUT: &str =
     "sweep measures where storage goes. Reports are read-only; on Linux nothing is ever deleted.
 
-On Linux, 'sweep' (or 'sweep scan') reports on the default targets (XDG
-directories, package managers, toolchains, AI tool data, temporary
-directories) and 'sweep targets' lists them. 'sweep scan PATH...' reports on
-directories you name, 'sweep files [PATH...]' lists the largest files,
-'sweep artifacts [PATH...]' labels what tools and projects keep there and
-'sweep plan [PATH...]' describes potential Cargo cleanup units (default:
-your home directory) and 'sweep disk' reports volume capacity. The explorer
-is not available on Linux yet.";
+On an interactive terminal, sweep opens the explorer on the default targets
+(XDG directories, package managers, toolchains, AI tool data, temporary
+directories). When output is redirected, or with report options such as
+--json or --depth, it prints the report instead (same as 'sweep scan').
+'sweep targets' lists the default targets. 'sweep explore PATH...' and
+'sweep scan PATH...' work on directories you name, 'sweep files [PATH...]'
+lists the largest files, 'sweep artifacts [PATH...]' labels what tools and
+projects keep there, 'sweep plan [PATH...]' describes potential Cargo
+cleanup units (default: your home directory) and 'sweep disk' reports
+filesystem capacity.";
 
 const LINUX_EXAMPLES: &str = "Examples:
   sweep
+  sweep --no-theme
   sweep --json
+  sweep explore ~/src
   sweep scan ~/src --depth 2
   sweep files ~ --min-size 500MB
   sweep artifacts ~/src --ecosystem rust,node
   sweep plan ~/src --json
   sweep disk";
+
+const LINUX_EXPLORE: &str = "Examples:
+  sweep explore
+  sweep explore ~/src
+  sweep explore --no-theme ~/src
+  sweep explore ~/src ~/.cache --exclude node_modules
+
+Keys: arrows/hjkl navigate, Enter opens, Space selects, m switches the measure,
+s sorts, / filters, F searches, ? shows all keys, q quits. On Linux the explorer
+is read-only: Review describes Cargo units and nothing is deleted. Requires an
+interactive terminal.";
+
+const LINUX_FILES_EXAMPLES: &str = "Examples:
+  sweep files ~ --min-size 500MB
+  sweep files ~/src --top 20 --sort logical";
 
 const LINUX_SCAN_EXAMPLES: &str = "Examples:
   sweep scan
@@ -72,9 +91,6 @@ Kinds: {}.",
     )
 }
 
-/// Subcommands Linux does not offer yet; hidden from help and refused.
-const LINUX_PENDING: &[&str] = &["explore"];
-
 /// The parser with help for `platform`. macOS keeps the derived text.
 pub(super) fn command(platform: Platform) -> clap::Command {
     let cmd = Cli::command();
@@ -102,7 +118,8 @@ fn linux(cmd: clap::Command) -> clap::Command {
                 "artifacts" => s.after_help(linux_artifacts_help()),
                 "plan" => s.after_help(LINUX_PLAN),
                 "disk" => s.long_about(LINUX_DISK),
-                name if LINUX_PENDING.contains(&name) => s.hide(true),
+                "explore" => s.after_help(LINUX_EXPLORE),
+                "files" => s.after_help(LINUX_FILES_EXAMPLES),
                 _ => s,
             }
         })
@@ -151,9 +168,9 @@ impl<'x> Flags<'x> {
     }
 }
 
-/// Refuses, as a usage error, what `platform` does not offer. `explores`:
-/// a bare `sweep` that would open the explorer.
-pub(super) fn gate(platform: Platform, cli: &Cli, explores: bool) -> Res {
+/// Refuses, as a usage error, what `platform` does not offer. Every route
+/// exists on both platforms; Linux lacks two flags.
+pub(super) fn gate(platform: Platform, cli: &Cli) -> Res {
     let flags = Flags::of(cli);
     if flags.metadata_backend.is_some() && !platform.metadata_backends() {
         return Err(usage(format!(
@@ -167,34 +184,7 @@ pub(super) fn gate(platform: Platform, cli: &Cli, explores: bool) -> Res {
             platform.name()
         )));
     }
-    match platform {
-        Platform::Darwin => Ok(()),
-        Platform::Linux => linux_pending(cli, explores),
-    }
-}
-
-/// Routes this release does not wire on Linux yet.
-fn linux_pending(cli: &Cli, explores: bool) -> Res {
-    let name = match &cli.cmd {
-        None if explores => Some("explore"),
-        None
-        | Some(
-            Cmd::Scan { .. }
-            | Cmd::Files { .. }
-            | Cmd::Artifacts { .. }
-            | Cmd::Plan { .. }
-            | Cmd::Targets { .. }
-            | Cmd::Disk { .. }
-            | Cmd::Version,
-        ) => None,
-        Some(Cmd::Explore { .. }) => Some("explore"),
-    };
-    match name {
-        Some(name) => Err(usage(format!(
-            "'{name}' is not available on Linux yet; use 'sweep scan' for a report"
-        ))),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -211,11 +201,7 @@ mod tests {
     }
 
     fn refusal(platform: Platform, args: &[&str]) -> Option<String> {
-        refusal_of(platform, args, false)
-    }
-
-    fn refusal_of(platform: Platform, args: &[&str], explores: bool) -> Option<String> {
-        match gate(platform, &parse(platform, args), explores) {
+        match gate(platform, &parse(platform, args)) {
             Ok(()) => None,
             Err(Fail::Usage(m)) => Some(m),
             Err(Fail::Exit(code, m)) => panic!("not a usage error: {code} {m}"),
@@ -273,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_offers_reports_on_default_targets_and_named_paths() {
+    fn linux_offers_every_route_without_darwin_only_flags() {
         for args in [
             &["version"][..],
             &[],
@@ -294,20 +280,11 @@ mod tests {
             &["plan", "/x", "--json"],
             &["disk"],
             &["disk", "/x", "--json"],
+            &["explore"],
+            &["explore", "/x", "--probe", "--no-theme"],
+            &["--no-theme"],
         ] {
             assert_eq!(refusal(Platform::Linux, args), None, "{args:?}");
-        }
-        let pending = |name: &str| {
-            format!("'{name}' is not available on Linux yet; use 'sweep scan' for a report")
-        };
-        // A bare `sweep` on a terminal would open the explorer.
-        assert_eq!(
-            refusal_of(Platform::Linux, &[], true),
-            Some(pending("explore"))
-        );
-        assert_eq!(refusal_of(Platform::Darwin, &[], true), None);
-        for name in LINUX_PENDING {
-            assert_eq!(refusal(Platform::Linux, &[name]), Some(pending(name)));
         }
     }
 
@@ -322,9 +299,6 @@ mod tests {
         let darwin = help(Platform::Darwin, &["--help"]);
         assert!(darwin.contains("where storage goes on macOS"), "{darwin}");
         assert!(darwin.contains("--cross-devices"), "{darwin}");
-        for name in LINUX_PENDING {
-            assert!(darwin.contains(&format!("  {name} ")), "{darwin}");
-        }
 
         let linux = help(Platform::Linux, &["--help"]);
         assert!(!linux.contains("macOS"), "{linux}");
@@ -338,12 +312,20 @@ mod tests {
             "targets",
             "disk",
             "version",
+            "explore",
         ] {
             assert!(linux.contains(&format!("  {name} ")), "{name}: {linux}");
+            assert!(darwin.contains(&format!("  {name} ")), "{name}: {darwin}");
         }
-        for name in LINUX_PENDING {
-            assert!(!linux.contains(&format!("  {name} ")), "{name}: {linux}");
-        }
+        assert!(linux.contains("sweep --no-theme"), "{linux}");
+        let explore = help(Platform::Linux, &["explore", "--help"]);
+        assert!(explore.contains("nothing is deleted"), "{explore}");
+        assert!(!explore.contains("W reviews") && !explore.contains("--cross-devices"));
+        let mac_explore = help(Platform::Darwin, &["explore", "--help"]);
+        assert!(
+            mac_explore.contains("W reviews marked entries"),
+            "{mac_explore}"
+        );
         let scan = help(Platform::Linux, &["scan", "--help"]);
         assert!(scan.contains("sweep scan ~/.cache --depth 3"), "{scan}");
         assert!(!scan.contains("Library"), "{scan}");

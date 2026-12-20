@@ -54,8 +54,10 @@ offer `openat2` with `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID`,
 or every scanning command exits 1 naming the missing call. Everything is
 read-only on Linux; nothing is ever deleted.
 
-This release offers default-target reports (bare `sweep` when output is not
-an interactive terminal, `sweep scan` without paths), `sweep targets`,
+This release offers the [explorer](tui.md#linux) (bare `sweep` on an
+interactive terminal, `sweep explore [PATH...]`), default-target reports
+(bare `sweep` when output is not an interactive terminal, `sweep scan`
+without paths), `sweep targets`,
 `sweep scan PATH...`, `sweep files [PATH...]`, `sweep artifacts [PATH...]`
 and `sweep plan [PATH...]` (default: your home directory),
 `sweep disk [PATH...]`, `sweep version` and help. The default targets are the
@@ -70,9 +72,8 @@ same Cargo units as on macOS; live qualification and removal are not
 available. `disk` reports the filesystem holding your home directory plus
 local filesystems mounted at or below `/media`, `/mnt` and
 `/run/media/$USER`, each device once
-([reading it on Linux](#reading-sweep-disk-on-linux)). The explorer (also
-bare `sweep` on an interactive terminal) is a usage error (exit 2) and is
-hidden from Linux help. `files` accepts `--probe` for compatibility and runs
+([reading it on Linux](#reading-sweep-disk-on-linux)). The explorer is
+read-only: it offers no Sweep and no live inspection. `files` accepts `--probe` for compatibility and runs
 no tool, as on macOS. `--metadata-backend` and
 `--cross-devices` are macOS-only usage errors: a scan stays on the filesystem
 of each path, so name a mounted filesystem's path to scan it.

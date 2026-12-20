@@ -968,9 +968,13 @@ configuration, discovers targets or touches the terminal. A route the
 platform does not offer is a usage error (exit 2, nothing on stdout). On
 Linux, `--metadata-backend` and `--cross-devices` are always refused, and
 this release offers `version`, help, `scan` (default targets or paths),
-`files`, `artifacts`, `plan`, `targets` and `disk`, with `--probe`; the
-explorer (including a bare `sweep` that would open it) is refused and
-hidden from help. Classification rules that describe one platform's
+`files`, `artifacts`, `plan`, `targets`, `disk` and the explorer, with
+`--probe`. `tui::Config` carries the platform: on Linux the session
+installs no live inspector, Review refuses `L` before any effect, `W`
+explains that nothing is deleted (`enable_native` is compiled for macOS on
+Apple silicon only), and help, the Selection header, the stall text and the
+capacity notes use the Linux wording. macOS wording is keyed on the
+platform, not on Sweep availability, so it is unchanged. Classification rules that describe one platform's
 convention carry it (`Rule::only`), and `classify::Locations` carries the
 run's platform from the target resolution, so a macOS rule never fires in a
 Linux context and the reverse (docs/classification.md, *Platforms*). Help on Linux describes Linux and names no macOS location; macOS help

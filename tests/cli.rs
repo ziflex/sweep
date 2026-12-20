@@ -1202,12 +1202,13 @@ fn json_never_follows_symlinks() {
     assert_eq!(e.json()["scan"]["follow_symlinks"], false);
 }
 
-/// Linux refuses the routes and flags it does not offer as a usage error
-/// decided before any dependency is used.
+/// Linux refuses the flags it does not offer as a usage error decided
+/// before any dependency is used.
 #[test]
 fn linux_refuses_routes_before_any_dependency() {
     let refused: &[&[&str]] = &[
-        &["explore", "/home/u/proj"],
+        &["explore", "/home/u/proj", "--cross-devices"],
+        &["explore", "--metadata-backend", "bulk"],
         &["artifacts", "/home/u/proj", "--cross-devices"],
         &["plan", "/home/u/proj", "--metadata-backend", "bulk"],
         &["--metadata-backend", "bulk"],
@@ -1228,6 +1229,17 @@ fn linux_refuses_routes_before_any_dependency() {
             e.err
         );
         assert!(!e.err.contains("macOS"), "{}", e.err);
+        assert_eq!(e.providers.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+    // The explorer is offered; without a terminal it fails before a
+    // provider or discovery, as on macOS.
+    for platform in [Platform::Linux, Platform::Darwin] {
+        let mut e = Env::new();
+        e.platform = platform;
+        e.read_file = Some(Arc::new(|p, _| panic!("configuration read: {p:?}")));
+        assert_eq!(e.run(&["explore", "/home/u/proj"]), 1, "{platform:?}");
+        assert!(e.out.is_empty());
+        assert!(e.err.contains("terminal"), "{}", e.err);
         assert_eq!(e.providers.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
@@ -1529,6 +1541,10 @@ fn linux_help_names_no_macos_location() {
         &["help", "scan"],
         &["artifacts", "--help"],
         &["plan", "--help"],
+        &["explore", "--help"],
+        &["disk", "--help"],
+        &["targets", "--help"],
+        &["files", "--help"],
     ] {
         assert_eq!(e.run(args), 0, "{args:?}");
         assert!(e.err.is_empty(), "{}", e.err);
@@ -1538,6 +1554,7 @@ fn linux_help_names_no_macos_location() {
             "APFS",
             "Full Disk Access",
             "--cross-devices",
+            "Developer",
         ] {
             assert!(!e.out.contains(word), "{args:?} mentions {word}: {}", e.out);
         }
@@ -1631,7 +1648,7 @@ fn binary_linux_routes_and_streams() {
 
     for args in [
         &[os("--bogus")][..],
-        &[os("explore"), root.as_os_str()],
+        &[os("explore"), root.as_os_str(), os("--cross-devices")],
         &[os("plan"), root.as_os_str(), os("--cross-devices")],
         &[os("--cross-devices")],
         &[
@@ -1648,6 +1665,16 @@ fn binary_linux_routes_and_streams() {
         assert!(out.stdout.is_empty(), "{args:?}");
         let err = String::from_utf8(out.stderr).unwrap();
         assert!(!err.is_empty() && !err.contains('\x1b'), "{args:?}: {err}");
+    }
+
+    // Without a terminal the explorer exits 1 before touching it.
+    for args in [&[os("explore"), root.as_os_str()][..], &[os("explore")]] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("interactive terminal"), "{err}");
+        assert!(!err.contains('\x1b'), "{err}");
     }
 
     // A non-UTF-8 argument is passed through byte for byte.

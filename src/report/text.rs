@@ -400,10 +400,7 @@ pub fn write_disk_text<W: Write>(r: &DiskReport, w: W, o: &TextOptions) -> io::R
     if r.platform == crate::platform::Platform::Linux {
         writeln!(t.w, "{}", super::LINUX_SPACE)?;
         writeln!(t.w, "{}", super::QUOTA_SPACE)?;
-        let shared = r.volumes.iter().enumerate().any(|(i, v)| {
-            v.device.starts_with("/dev/") && r.volumes[..i].iter().any(|w| w.device == v.device)
-        });
-        if shared {
+        if super::shares_a_device(r.volumes.iter().map(|v| v.device.as_str())) {
             writeln!(t.w, "{}", super::SHARED_SPACE)?;
         }
         if r.volumes.iter().any(|v| v.fs_type == "btrfs") {

@@ -418,8 +418,13 @@ pub fn run<P: Provider>(
 ) -> Outcome {
     run_with_runtime(
         || {
+            // Review refuses `L` where the platform has no live observers;
+            // the native inspector is installed only where it has them.
+            let live = cfg.platform.live_inspection();
             let mut rt = Runtime::new(engine, cfg, env, Instant::now())?;
-            rt.set_inspector(live::Inspect(Arc::new(live::native)));
+            if live {
+                rt.set_inspector(live::Inspect(Arc::new(live::native)));
+            }
             #[cfg(all(not(test), target_os = "macos", target_arch = "aarch64"))]
             {
                 use std::io::IsTerminal;
@@ -726,6 +731,7 @@ mod tests {
             home: PathBuf::from("/home/u"),
             now: std::time::SystemTime::UNIX_EPOCH,
             theme: crate::tui::Theme::Mono,
+            platform: crate::platform::Platform::Darwin,
         };
         let env = DriverEnv {
             platform: crate::platform::Platform::Darwin,

@@ -1,6 +1,7 @@
 //! Keyboard reference and the meaning of the measurements.
 
 use super::{App, Mode, Theme, View, centered, details, overview, text};
+use crate::platform::Platform;
 use crate::report;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -143,6 +144,51 @@ const NOTES: &[&str] = &[
     "Cargo Review stays read-only.",
 ];
 
+/// Key rows that describe the manual Sweep and its refresh, or live
+/// inspection: left out where the platform offers neither (Linux).
+const SWEEP_KEYS: &[&str] = &[
+    "W",
+    "s when blocked",
+    "V",
+    "In report",
+    "x / r",
+    "x / Ctrl+C",
+    "During refresh",
+];
+const LIVE_KEYS: &[&str] = &["L inspect"];
+
+/// The key map of `platform`. macOS keeps [`KEYS`] whole.
+pub(in crate::tui) fn keys(platform: Platform) -> Vec<(&'static str, &'static str)> {
+    KEYS.iter()
+        .copied()
+        .filter(|(k, _)| platform.manual_sweep() || !SWEEP_KEYS.contains(k))
+        .filter(|(k, _)| platform.live_inspection() || !LIVE_KEYS.contains(k))
+        .map(|(k, v)| match k {
+            "x cancel" if !platform.live_inspection() => (k, "Stop Review preparation"),
+            _ => (k, v),
+        })
+        .collect()
+}
+
+/// The measurement and safety notes of `platform`.
+pub(in crate::tui) fn notes(platform: Platform) -> Vec<&'static str> {
+    NOTES
+        .iter()
+        .map(|&n| match platform {
+            Platform::Darwin => n,
+            Platform::Linux => match n {
+                "None of these is 'reclaimable' space: APFS clones, snapshots and links outside the scan are invisible to a file walk." => {
+                    "None of these is 'reclaimable' space: shared extents (reflinks), snapshots and links outside the scan are invisible to a file walk."
+                }
+                "Only an explicitly confirmed manual Sweep permanently deletes entries." => {
+                    "Nothing is deleted on Linux: the explorer, its reports and Review are read-only."
+                }
+                n => n,
+            },
+        })
+        .collect()
+}
+
 /// Wrap once when Help opens, the terminal resizes or the volume list
 /// changes. Scrolling and rendering only visit the visible rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,7 +231,7 @@ pub(in crate::tui) fn open(app: &App, scroll: usize) -> Mode {
     let inner = usize::from(app.size.0.min(100).saturating_sub(2));
     let width = inner.saturating_sub(1);
     let mut rows = Vec::new();
-    for (index, &(key, value)) in KEYS.iter().enumerate() {
+    for (index, (key, value)) in keys(app.platform).into_iter().enumerate() {
         // Keep the two exit keys and the explanation on the first 40×10 page.
         if index == 2 && app.view == View::Overview {
             volume_help(app, width, &mut rows);
@@ -209,7 +255,7 @@ pub(in crate::tui) fn open(app: &App, scroll: usize) -> Mode {
         }
     }
     rows.push(Row::Note(String::new()));
-    for note in NOTES {
+    for note in notes(app.platform) {
         for part in details::wrap(note, width) {
             rows.push(Row::Note(format!(" {part}")));
         }
@@ -228,7 +274,12 @@ fn volume_help(app: &App, width: usize, rows: &mut Vec<Row>) {
         }
     };
     add(report::FREE_NOW, Row::Body);
-    add(report::MACOS_SPACE, Row::Body);
+    if app.platform == Platform::Linux {
+        add(report::LINUX_SPACE, Row::Body);
+        add(report::QUOTA_SPACE, Row::Body);
+    } else {
+        add(report::MACOS_SPACE, Row::Body);
+    }
     if !app.provisional()
         && let Some(volumes) = app.data.as_ref().and_then(|d| d.volumes.as_deref())
     {
@@ -238,8 +289,16 @@ fn volume_help(app: &App, width: usize, rows: &mut Vec<Row>) {
         {
             add(report::IMPORTANT_SPACE, Row::Note);
         }
-        if volumes.iter().any(|v| v.fs_type == "apfs") {
+        if app.platform == Platform::Darwin && volumes.iter().any(|v| v.fs_type == "apfs") {
             add(report::APFS_SPACE, Row::Note);
+        }
+        if app.platform == Platform::Linux {
+            if report::shares_a_device(volumes.iter().map(|v| v.device.as_str())) {
+                add(report::SHARED_SPACE, Row::Note);
+            }
+            if volumes.iter().any(|v| v.fs_type == "btrfs") {
+                add(report::BTRFS_SPACE, Row::Note);
+            }
         }
         for v in volumes {
             add(

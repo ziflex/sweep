@@ -30,6 +30,7 @@ fn config() -> Config {
         home: "/home/test".into(),
         now: UNIX_EPOCH,
         theme: crate::tui::Theme::Mono,
+        platform: crate::platform::Platform::Darwin,
     }
 }
 

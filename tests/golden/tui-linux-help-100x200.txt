@@ -1,0 +1,200 @@
+┌ Help ────────────────────────────────────────────────────────────────────────────────────────────┐
+│ q                  quit (close dialogs first)                                                    │
+│ Esc                back or close dialog                                                          │
+│ Free now shows filesystem space available to your account.                                       │
+│ Space reserved for the superuser is in neither Free now nor Used.                                │
+│ User and group quotas are not reflected.                                                         │
+│ /                                                                                                │
+│ Free now 195.0 GB of 500.0 GB                                                                    │
+│                                                                                                  │
+│ ↑/k ↓/j            move                                                                          │
+│ PgUp PgDn ^U ^D    page                                                                          │
+│ Home/g End/G       first / last                                                                  │
+│ Enter → l          open directory · go to an entry's location · details of a file                │
+│ ← h Backspace      parent directory (from a top-level location: overview)                        │
+│ [ ]                previous / next requested location                                            │
+│ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
+│ m                  measure: allocated → logical → unique                                         │
+│ s / S              sort key (size, name, modified, entries, type) / reverse                      │
+│ /                  filter the current list by name (live)                                        │
+│ f / c              filter form (min size, type, dotfiles, incomplete, ecosystem, role,           │
+│                    unclassified) / clear filters                                                 │
+│ F                  search the whole scan (^T type, ^N name/path, >100MB minimum size)            │
+│ t                  largest files: size threshold                                                 │
+│ g / u              artifacts view: change the grouping / where unclassified storage sits (Enter  │
+│                    opens a group, Esc goes back)                                                 │
+│ Space              mark ordinary entries · - removes marks in Selection                          │
+│ U                  clear the selection (asks first)                                              │
+│ i                  details of the highlighted entry (panel on wide terminals)                    │
+│ I                  focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list  │
+│ D                  selection view: entries the last rescan dropped, and why                      │
+│ r / R              rescan the same locations / highlighted directory · either selection prompts  │
+│ Ctrl+C             stop a scan (initial: partial result; rescan: keep original); again, or idle: │
+│                    quit                                                                          │
+│ 7 / p              Review potential Cargo units / inspect highlighted artifact                   │
+│ Space / A          Review: select one / all matching potential units, including offscreen        │
+│ V summary          Review the full selection, including hidden units                             │
+│ x cancel           Stop Review preparation                                                       │
+│ v / D              Review category / full-plan diagnostics                                       │
+│ U / p              Clear Review selection / prepare or retry a failed list                       │
+│ o / [ ]            review: original observation location / switch observations in focused details│
+│ f / c              review: minimum measured size / clear path, size and diagnostic filters; /    │
+│                    filters paths                                                                 │
+│                                                                                                  │
+│ Allocated: storage the filesystem reports for each path (st_blocks), like du. A hard-linked file │
+│ counts for every path.                                                                           │
+│ Logical: apparent file length (ls -l). Sparse and compressed files differ from allocated.        │
+│ Unique: allocated with each file identity counted once in the whole scan, owned by its first     │
+│ path in path order. A directory's unique figure is smaller when a link partner lives elsewhere   │
+│ in the scan.                                                                                     │
+│ None of these is 'reclaimable' space: shared extents (reflinks), snapshots and links outside the │
+│ scan are invisible to a file walk.                                                               │
+│ ≥ marks a lower bound: something below could not be read (or the scan was interrupted).          │
+│ Unreadable is never shown as empty.                                                              │
+│ First column: * selected, + included by a selected folder, - contains selected entries. A folder │
+│ marked - stays unselected.                                                                       │
+│ Nested selections count once in size totals. Unique within the selection counts each shared      │
+│ allocation once.                                                                                 │
+│ Labels (Label column, details, artifacts view) say what an entry appears to be and why; ~        │
+│ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything │
+│ may be deleted.                                                                                  │
+│ Nothing is deleted on Linux: the explorer, its reports and Review are read-only.                 │
+│ Cargo Review stays read-only.                                                                    │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+ ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close
