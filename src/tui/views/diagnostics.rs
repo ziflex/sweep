@@ -48,6 +48,9 @@ fn explanation(r: &Record, platform: Platform) -> &'static str {
         Cause::Changed => "The entry changed or disappeared during the scan.",
         Cause::Missing => "Sweep could not find the requested location.",
         Cause::Symlink => "Sweep recorded the link itself and did not follow its target.",
+        Cause::Automount => {
+            "Sweep never triggers a mount, so this folder was not opened. Mount it, then scan its path."
+        }
         Cause::Other => "An unexpected read failure prevented measurement.",
         Cause::Internal => "Sweep encountered an internal error while reading this location.",
     }

@@ -406,7 +406,8 @@ tui::text::tests::hostile_names_are_escaped
 tui::views::details::tests::wrap_respects_width_and_never_splits_wide_characters
 tui::views::tests::broom_requires_clear_space
 
-A scan-diagnostics Keep sparse issue ownership, raw path order, warning flags and cancellation independent of rendered names.
+A scan-diagnostics Keep sparse issue ownership, raw path order, warning flags and cancellation independent of rendered names; give an automount refusal its own cause.
+tui::diagnostics::tests::automount_refusal_is_its_own_cause
 tui::diagnostics::tests::raw_order_warning_flags_and_cancellation_preserve_distinct_sources
 
 A query-index Traverse path stacks and account for shared and uncertain links in the query layer.

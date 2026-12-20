@@ -1061,7 +1061,9 @@ The explorer is read-only on Linux:
 * **Diagnostics** (`e`) works as on macOS. *Operation not permitted*
   names a security module (SELinux, AppArmor), a sandbox or another
   system rule instead of privacy controls. An immutable or append-only
-  attribute can also cause it.
+  attribute can also cause it. *Automount not entered* lists directories
+  sweep did not open because opening them would mount a filesystem
+  (`automount_not_triggered`); mount one, then scan its path.
 * **Capacity.** Overview and Help show Free now from `statvfs` with the
   [Linux notes](accounting.md#free-now-on-linux-rust): space reserved for
   the superuser is in neither Free now nor Used, user and group quotas are

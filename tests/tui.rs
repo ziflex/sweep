@@ -4428,6 +4428,36 @@ fn linux_diagnostics_explain_operation_not_permitted_without_privacy_controls() 
     }
 }
 
+/// A directory the Linux provider refused to open because opening it would
+/// trigger an automount has its own Diagnostics cause and explanation,
+/// never an unexpected read failure.
+#[test]
+fn linux_diagnostics_explain_an_automount_that_was_not_entered() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/auto/x.dat", 4, 4)
+        .file("/r/kept.dat", 4, 4)
+        .fail_open_with("/r/auto", FsError::automount_not_triggered());
+    let mut t = linux_harness(&fs, &["/r"], 120, 30);
+    assert!(t.settle());
+    t.chars("e");
+    assert!(t.settle());
+    assert_eq!(t.app().mode, Mode::Diagnostics);
+    let summary = t.render();
+    assert!(summary.contains("Automount not entered"), "{summary}");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    // The issue preview, then the full record.
+    let preview = t.render();
+    t.chars("i");
+    let record = t.render();
+    for screen in [&preview, &record] {
+        assert!(screen.contains("Automount not entered"), "{screen}");
+        assert!(screen.contains("Sweep never triggers a mount"), "{screen}");
+        assert!(!screen.contains("unexpected read failure"), "{screen}");
+        assert!(!screen.contains("Other read failure"), "{screen}");
+    }
+}
+
 /// The ecosystem filter offers what can occur on the platform.
 #[test]
 fn ecosystem_filter_offers_the_platform_ecosystems() {

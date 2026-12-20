@@ -22,6 +22,8 @@ pub(super) enum Cause {
     Changed,
     Missing,
     Symlink,
+    /// Linux: a directory that opening would have mounted; never entered.
+    Automount,
     Other,
     Internal,
 }
@@ -34,6 +36,7 @@ impl Cause {
             Self::Changed => "Changed during scan",
             Self::Missing => "Missing root",
             Self::Symlink => "Symlink not followed",
+            Self::Automount => "Automount not entered",
             Self::Other => "Other read failure",
             Self::Internal => "Internal failure",
         }
@@ -66,6 +69,7 @@ impl Record {
             ErrClass::Vanished if matches!(self.source, Source::Root(_)) => Cause::Missing,
             ErrClass::Changed | ErrClass::Vanished => Cause::Changed,
             ErrClass::SymlinkNotFollowed => Cause::Symlink,
+            ErrClass::AutomountNotTriggered => Cause::Automount,
             ErrClass::Other if self.issue.err.sys == SysOp::Internal => Cause::Internal,
             ErrClass::Other => Cause::Other,
         }

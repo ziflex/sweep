@@ -36,7 +36,7 @@ struct MNode {
 
 #[derive(Debug, Default)]
 struct Faults {
-    open: HashMap<Vec<u8>, i32>,
+    open: HashMap<Vec<u8>, FsError>,
     lstat: HashMap<Vec<u8>, i32>,
     /// Entry is listed but `lstat` reports ENOENT (vanished in between).
     vanish: HashMap<Vec<u8>, ()>,
@@ -486,11 +486,17 @@ impl MemFs {
 
     /// Opening the directory fails with `errno`.
     pub fn fail_open(&self, path: &str, errno: i32) -> &MemFs {
+        self.fail_open_with(path, err(SysOp::Open, errno))
+    }
+
+    /// Opening the directory fails with `e`, for refusals that are not an
+    /// OS error (such as [`FsError::automount_not_triggered`]).
+    pub fn fail_open_with(&self, path: &str, e: FsError) -> &MemFs {
         self.faults
             .lock()
             .unwrap()
             .open
-            .insert(path.as_bytes().to_vec(), errno);
+            .insert(path.as_bytes().to_vec(), e);
         self
     }
 
@@ -854,7 +860,7 @@ impl Provider for MemFs {
             panic!("injected provider panic in open_dir");
         }
         if let Some(&e) = self.faults.lock().unwrap().open.get(&raw) {
-            return Err(err(SysOp::Open, e));
+            return Err(e);
         }
         let nodes = self.nodes();
         let (idx, _) = self.walk(&nodes, &raw, false, SysOp::Open).map_err(|e| {
