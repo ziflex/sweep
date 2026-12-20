@@ -26,6 +26,53 @@ fn publish(t: &mut Harness, volumes: Vec<Volume>) {
 }
 
 #[test]
+fn capacity_skips_final_links_and_refused_automounts() {
+    use sweep::platform::{ErrClass, Platform};
+
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let fs = fixture();
+        fs.mkdir_all("/other")
+            .symlink("/link", "/other")
+            .mkdir_all("/auto")
+            .fail_open_with("/auto", FsError::automount_not_triggered())
+            .mkdir_all("/changed")
+            .fail_open_with("/changed", FsError::identity_changed());
+        let mut cfg = config(&["/link", "/auto", "/changed", "/r"]);
+        let mut e = env();
+        cfg.platform = platform;
+        e.platform = platform;
+        let (record, calls) = crossbeam_channel::unbounded();
+        e.volume_of = Arc::new(move |p| {
+            record.send(p.to_path_buf()).unwrap();
+            Ok(Volume {
+                mount_point: p.to_path_buf(),
+                ..data()
+            })
+        });
+        let mut t = Harness::new(Engine::new(fs, 1), cfg, e, 100, 18);
+        assert!(t.settle());
+        let r = res(&t);
+        for (i, class) in [
+            ErrClass::SymlinkNotFollowed,
+            ErrClass::AutomountNotTriggered,
+            ErrClass::Changed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                r.node(r.roots()[i].node.unwrap()).issues()[0].class(),
+                class
+            );
+        }
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), [Path::new("/r")]);
+        let volumes = t.app().data.as_ref().unwrap().volumes.as_ref().unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].mount_point, Path::new("/r"));
+    }
+}
+
+#[test]
 fn free_now_and_help_keep_the_figures_separate_from_scan_totals() {
     let fs = fixture();
     fs.fail_open("/r/cache", libc::EACCES);

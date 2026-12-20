@@ -18,10 +18,10 @@
 
 use crate::capacity::Estimates;
 use crate::classify::RegistryContext;
-use crate::platform::{FsError, ImportantCapacity, Provider, Volume};
+use crate::platform::{ErrClass, FsError, ImportantCapacity, Kind, Provider, Volume};
 use crate::report::RootLabel;
 use crate::scanner::{CancelToken, Engine, Exclude, Progress, ScanError, ScanOptions};
-use crate::storage::ScanResult;
+use crate::storage::{ScanResult, State};
 use crate::targets;
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select};
 use std::os::unix::ffi::OsStrExt;
@@ -331,10 +331,23 @@ fn generation<P: Provider>(
         Ok(r) => Arc::new(r),
         Err(e) => return out.send(failed(e.to_string(), false)),
     };
+    // Disk lookups follow paths. A final link or a changed root may lead
+    // elsewhere. An interrupted directory may still be an automount.
     let paths: Vec<PathBuf> = result
         .trees()
         .iter()
-        .map(|t| result.node(*t).path())
+        .map(|&id| result.node(id))
+        .filter(|n| {
+            n.kind() != Kind::Symlink
+                && n.state() != State::NotScanned
+                && !n.issues().iter().any(|i| {
+                    matches!(
+                        i.class(),
+                        ErrClass::AutomountNotTriggered | ErrClass::Changed
+                    )
+                })
+        })
+        .map(|n| n.path())
         .collect();
     if !out.send(DriverEvent::Finished {
         generation: g,

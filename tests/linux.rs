@@ -354,6 +354,85 @@ fn duplicate_and_nested_roots_add_nothing() {
     assert_eq!(r.totals(), single.totals());
 }
 
+/// Run the real driver through its last volume event, even if there are
+/// no eligible roots. Discovery must never consult the host's settings.
+fn explorer_volumes(roots: &[&Path], lookup: sweep::tui::driver::VolumeOf) -> Vec<PathBuf> {
+    use sweep::tui::driver::{Driver, DriverEnv, DriverEvent, ScanRequest, Scope, Start};
+    let env = DriverEnv {
+        platform: sweep::platform::Platform::Linux,
+        home: "/fixture".into(),
+        getenv: Arc::new(|_| None),
+        read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
+        probe: Arc::new(|_, _, _| unreachable!()),
+        volume_of: lookup,
+        important_capacity: None,
+    };
+    let driver = Driver::spawn(Arc::new(Engine::new(linux(), 1)), env).unwrap();
+    assert!(driver.start(Start {
+        generation: 1,
+        request: Arc::new(ScanRequest {
+            scope: Scope::Paths(roots.iter().map(|p| p.to_path_buf()).collect()),
+            exclude: Default::default(),
+            exclude_raw: Vec::new(),
+            cross_devices: false,
+            probe: false,
+        }),
+        cancel: CancelToken::new(),
+        abort: CancelToken::new(),
+    }));
+    let next = || {
+        driver
+            .events()
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+    };
+    assert!(matches!(next(), DriverEvent::Discovered { .. }));
+    assert!(matches!(next(), DriverEvent::Finished { .. }));
+    let DriverEvent::Volumes { volumes, .. } = next() else {
+        panic!("missing volume event");
+    };
+    volumes.into_iter().map(|v| v.mount_point).collect()
+}
+
+#[test]
+fn explorer_omits_the_volume_of_a_final_symlink_target() {
+    let (_tmp, root) = tmp();
+    let normal = root.join("normal");
+    fs::create_dir(&normal).unwrap();
+    let link = root.join("link");
+    symlink("/dev/null", &link).unwrap();
+    let here = mounts::volume_of(&normal).unwrap().mount_point;
+    let destination = mounts::volume_of(Path::new("/dev/null"))
+        .unwrap()
+        .mount_point;
+    assert_ne!(here, destination);
+    // Explicit disk paths still follow the link.
+    let out = Command::new(env!("CARGO_BIN_EXE_sweep"))
+        .args(["disk", "--json"])
+        .arg(&link)
+        .env_clear()
+        .env("HOME", &root)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        doc["volumes"][0]["mount_point"],
+        destination.to_str().unwrap()
+    );
+
+    let (record, calls) = crossbeam_channel::unbounded();
+    let volumes = explorer_volumes(
+        &[&link, &normal],
+        Arc::new(move |p| {
+            record.send(p.to_path_buf()).unwrap();
+            mounts::volume_of(p)
+        }),
+    );
+    assert_eq!(volumes, [here]);
+    assert_eq!(calls.try_iter().collect::<Vec<_>>(), [normal]);
+}
+
 #[test]
 fn final_symlink_root_is_recorded_not_followed() {
     let (_d, root) = tmp();
@@ -1112,6 +1191,19 @@ fn automount_points_are_never_triggered() {
     let n = r.node(find(&r, &point));
     assert_eq!(n.state(), State::Unreadable);
     assert_eq!(n.issues()[0].class(), ErrClass::AutomountNotTriggered);
+
+    // Even a regression must not trigger the fixture. Record any attempt
+    // to measure this root before it can reach a path-following syscall.
+    let (record, calls) = crossbeam_channel::unbounded();
+    let volumes = explorer_volumes(
+        &[&point],
+        Arc::new(move |p| {
+            record.send(p.to_path_buf()).unwrap();
+            Err(FsError::automount_not_triggered())
+        }),
+    );
+    assert!(calls.is_empty() && volumes.is_empty());
+    assert_eq!(mounts_now(), before, "explorer capacity changed the mounts");
 
     let e = p
         .open_dir(&point, p.lstat(&point).unwrap().id())

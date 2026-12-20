@@ -630,10 +630,11 @@ displayed rows. See [Planning](planning.md).
 ### Volume capacity
 
 The disk command and explorer keep the same `platform::Volume` block
-counts. The explorer's driver takes the materialized tree roots after
-`Finished`, calls `volume_of` on the engine pool, deduplicates by mount
-and publishes the sorted readings immediately. The disk command uses its
-existing path or home and external mount list. Neither adds a scan.
+counts. The explorer's driver takes the materialized tree roots, skipping
+final symlinks, directories still awaiting admission, changed roots and
+refused automounts. After `Finished` it calls `volume_of` on the engine pool,
+deduplicates by mount and publishes the sorted readings immediately.
+Explicit `disk` paths follow final links. Neither command adds a scan.
 
 On Linux, `platform::linux::mounts` reads `/proc/self/mountinfo` through a
 verified procfs descriptor (at most 8 MiB, rejected rather than truncated)
