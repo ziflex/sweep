@@ -16,13 +16,16 @@
 #                      (source sweep-upper) stacked on the same path
 #   DIR/anon/          a 1 MiB tmpfs mounted with an empty source, which the
 #                      mount table prints as an empty field
+#   DIR/auto/point     only when systemd is running: an untriggered systemd
+#                      automount (autofs) of a tmpfs, which no test may mount
 #
 # DIR's mount is made private first, so none of these mounts propagates to
 # another path (on systemd hosts and CI runners `/` is a shared mount).
 #
 # Then: SWEEP_LINUX_MOUNTS=DIR cargo test --locked --test linux -- --ignored
 #
-# Nothing outside DIR and DIR.ext4 is created, mounted or removed. teardown
+# Nothing outside DIR and DIR.ext4 is created, mounted or removed, apart from
+# the transient systemd units of the automount. teardown stops those units,
 # unmounts in reverse order, detaches the loop device and removes both; it
 # succeeds on a partial setup and can be repeated.
 set -euo pipefail
@@ -39,10 +42,16 @@ dir=$(realpath -m -- "$2")
 img="$dir.ext4"
 
 mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
+systemd_running() { [ -d /run/systemd/system ] && command -v systemd-mount >/dev/null; }
 
 teardown() {
   local m
-  for m in "$dir/anon" "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
+  # Stops the automount and mount units; the loop below catches the rest.
+  if systemd_running && mounted "$dir/auto/point"; then
+    systemd-mount --umount -- "$dir/auto/point" || true
+  fi
+  for m in "$dir/auto/point" "$dir/anon" "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" \
+    "$dir/tree/tmp" "$dir"; do
     while mounted "$m"; do umount -- "$m"; done
   done
   # `mount -o loop` sets autoclear; detach explicitly in case it did not.
@@ -73,7 +82,7 @@ setup() {
   mount --make-private -- "$dir"
 
   mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src" "$dir/stack" \
-    "$dir/anon"
+    "$dir/anon" "$dir/auto"
   printf 'plain\n' >"$dir/tree/plain/f"
   printf 'source\n' >"$dir/src/g"
   : >"$dir/tree/leaf"
@@ -89,7 +98,18 @@ setup() {
   mount -t tmpfs -o size=2m,mode=0755,nosuid,nodev -- sweep-upper "$dir/stack"
   mount -t tmpfs -o size=1m,mode=0755,nosuid,nodev -- '' "$dir/anon"
 
-  # The fixtures the suite expects, and nothing hidden by propagation.
+  # An automount point nothing has accessed: autofs is mounted at the point,
+  # the tmpfs only when something opens it.
+  if systemd_running; then
+    mkdir -- "$dir/auto/point"
+    systemd-mount --automount=yes --type=tmpfs --options=size=1m,mode=0755 \
+      -- tmpfs "$dir/auto/point"
+  else
+    echo "$0: systemd is not running; no automount fixture" >&2
+  fi
+
+  # The fixtures the suite expects, and nothing hidden by propagation. Never
+  # look inside DIR/auto/point: that would trigger the automount.
   if [ ! -f "$dir/src/g" ] || [ ! -f "$dir/tree/bind/g" ] || [ -e "$dir/stack/g" ]; then
     echo "$0: unexpected mount topology under $dir (mount propagation?)" >&2
     false

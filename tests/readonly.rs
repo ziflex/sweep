@@ -255,17 +255,31 @@ fn call_args<'a>(code: &'a str, callee: &str) -> Vec<&'a str> {
 /// may be a symbolic link), never with `RESOLVE_NO_XDEV`, which would turn
 /// a mount on the path into an error instead of a measured boundary. Every
 /// examination refuses to follow the final link or trigger an automount.
-/// The exceptions to `O_DIRECTORY` are the configuration reader's leaf
-/// open (docs/targets.md, *Configuration read contract*): read-only,
+///
+/// Opening never triggers an automount either: a path is opened only with
+/// `O_PATH` and without `O_DIRECTORY` (either flag set would mount an
+/// untriggered automount point), and the directory itself is opened as
+/// `"."` relative to that verified descriptor, never by path. A directory
+/// without search permission is reopened through `/proc/self/fd/N` instead,
+/// the one open that follows links, and verified again. The configuration
+/// walk's prefixes (`platform::linux::config`) are still opened by path.
+///
+/// The other opens are leaves, never directories: the configuration
+/// reader's (docs/targets.md, *Configuration read contract*): read-only,
 /// non-blocking, never a controlling terminal, never a link; and the mount
 /// table (`platform::linux::mounts`): the same flags, through the kernel's
 /// `/proc/self` link but never a magic link, verified as procfs on the
 /// descriptor. Only the mount reader measures a filesystem (`statvfs`).
 #[test]
 fn linux_directories_are_opened_read_only() {
+    const CONFIG: &str = "src/platform/linux/config.rs";
+    const MOUNTS: &str = "src/platform/linux/mounts.rs";
     let sources = linux_sources();
     assert!(sources.len() >= 3, "Linux provider sources not found");
     let mut opens = 0;
+    let mut path_opens = 0;
+    let mut proc_reopens = 0;
+    let mut config_prefixes = 0;
     let mut leaves = 0;
     let mut examinations = 0;
     for (rel, code) in &sources {
@@ -281,43 +295,75 @@ fn linux_directories_are_opened_read_only() {
         }
         for args in call_args(code, "rustix::fs::openat2(") {
             opens += 1;
-            let required: &[&str] = if args.contains("OFlags::DIRECTORY") {
-                &["OFlags::RDONLY", "ResolveFlags::NO_SYMLINKS"]
-            } else if rel == "src/platform/linux/mounts.rs" {
-                leaves += 1;
+            for write in ["WRONLY", "RDWR", "CREATE", "TRUNC", "APPEND", "TMPFILE"] {
+                assert!(
+                    !args.contains(&format!("OFlags::{write}")),
+                    "{rel}: openat2 with {write}: {args}"
+                );
+            }
+            // The single exception: an unsearchable directory is reopened
+            // through its own descriptor link, then verified again.
+            let proc_link = args.contains("link.as_str()");
+            if proc_link {
+                proc_reopens += 1;
+                assert!(
+                    code.contains("\"/proc/self/fd/{}\"") && args.contains("ResolveFlags::empty()"),
+                    "{rel}: unexpected descriptor-link reopen: {args}"
+                );
+            } else if rel == MOUNTS {
                 assert!(args.contains("MOUNTINFO"), "{rel}: {args}");
                 assert!(code.contains("const MOUNTINFO: &str = \"/proc/self/mountinfo\";"));
                 assert!(code.contains("rustix::fs::PROC_SUPER_MAGIC"), "{rel}");
-                &[
-                    "OFlags::RDONLY",
-                    "OFlags::NONBLOCK",
-                    "OFlags::NOCTTY",
-                    "OFlags::NOFOLLOW",
-                    "ResolveFlags::NO_MAGICLINKS",
-                ]
-            } else {
-                assert_eq!(rel, "src/platform/linux/config.rs", "{rel}: {args}");
-                leaves += 1;
-                &[
-                    "OFlags::RDONLY",
-                    "OFlags::NONBLOCK",
-                    "OFlags::NOCTTY",
-                    "OFlags::NOFOLLOW",
-                    "ResolveFlags::NO_SYMLINKS",
-                ]
-            };
-            for flag in required {
-                assert!(args.contains(flag), "{rel}: openat2 without {flag}: {args}");
-            }
-            for flag in ["WRONLY", "RDWR", "CREATE", "TRUNC", "APPEND", "PATH"] {
                 assert!(
-                    !args.contains(&format!("OFlags::{flag}")),
-                    "{rel}: openat2 with {flag}: {args}"
+                    args.contains("ResolveFlags::NO_MAGICLINKS"),
+                    "{rel}: openat2 without NO_MAGICLINKS: {args}"
                 );
+            } else {
+                assert!(
+                    args.contains("ResolveFlags::NO_SYMLINKS"),
+                    "{rel}: openat2 without NO_SYMLINKS: {args}"
+                );
+            }
+            if args.contains("OFlags::PATH") {
+                path_opens += 1;
+                assert!(
+                    !args.contains("OFlags::DIRECTORY"),
+                    "{rel}: O_PATH with O_DIRECTORY triggers automounts: {args}"
+                );
+            } else if args.contains("OFlags::DIRECTORY") {
+                assert!(
+                    args.contains("OFlags::RDONLY"),
+                    "{rel}: openat2 without RDONLY: {args}"
+                );
+                let (dirfd, rest) = args.split_once(',').unwrap();
+                if rel == CONFIG {
+                    config_prefixes += 1;
+                } else {
+                    assert!(
+                        proc_link
+                            || (dirfd.trim() != "CWD" && rest.trim_start().starts_with("\".\"")),
+                        "{rel}: a directory is opened by path, not as \".\" of a verified \
+                         O_PATH descriptor: {args}"
+                    );
+                }
+            } else {
+                leaves += 1;
+                assert!(
+                    rel == CONFIG || rel == MOUNTS,
+                    "{rel}: unexpected leaf: {args}"
+                );
+                for flag in [
+                    "OFlags::RDONLY",
+                    "OFlags::NONBLOCK",
+                    "OFlags::NOCTTY",
+                    "OFlags::NOFOLLOW",
+                ] {
+                    assert!(args.contains(flag), "{rel}: openat2 without {flag}: {args}");
+                }
             }
         }
         let measures = call_args(code, "rustix::fs::statvfs(").len();
-        if rel == "src/platform/linux/mounts.rs" {
+        if rel == MOUNTS {
             assert_eq!(measures, 1, "{rel}");
         } else {
             assert_eq!(measures, 0, "{rel} measures a filesystem");
@@ -334,12 +380,23 @@ fn linux_directories_are_opened_read_only() {
             );
         }
     }
-    // The capability probe, `open_dir`, the configuration walk's prefix and
-    // its leaf, and the mount table; the probe, `stat_path`, the opened
-    // directory's mount ID, the per-entry examination, the configuration
-    // walk's two examinations (relative to a verified parent, and of an open
-    // descriptor) and the mount ID of a measured path.
-    assert_eq!((opens, leaves, examinations), (5, 2, 7));
+    // Opens: `open_path` (shared by the probe and `open_dir`), the `"."`
+    // open, the descriptor-link reopen, the configuration walk's prefix and
+    // its leaf, and the mount table. Examinations: `stat_fd` (probe,
+    // `open_dir` and the reopen), `stat_path`, the per-entry examination,
+    // the configuration walk's two (relative to a verified parent, and of an
+    // open descriptor) and the mount ID of a measured path.
+    assert_eq!(
+        (
+            opens,
+            path_opens,
+            proc_reopens,
+            config_prefixes,
+            leaves,
+            examinations
+        ),
+        (6, 1, 1, 1, 2, 6)
+    );
 }
 
 /// Rule 7: only the Darwin provider and `localtime.rs` may contain `unsafe`.

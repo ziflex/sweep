@@ -176,16 +176,19 @@ platform::tests::errno_text_is_stable_and_clean
 platform::tests::listing_sorts_bytewise
 platform::tests::messages_match_go_wording
 
-A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow and decide the capability probe from returned masks.
+A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow, refuse automounts and other objects before a directory is opened, and decide the capability probe from returned errors and masks.
 platform::linux::statx::tests::allocation_overflow_is_rejected
+platform::linux::statx::tests::automount_attribute_marks_the_record
 platform::linux::statx::tests::complete_records_convert_by_kind
 platform::linux::statx::tests::devices_keep_all_bits_and_share_one_encoding
 platform::linux::statx::tests::every_required_field_is_required
 platform::linux::statx::tests::missing_birth_time_is_the_weak_sentinel
 platform::linux::statx::tests::optional_fields_outside_the_mask_are_not_observations
+platform::linux::tests::admit_refuses_automounts_and_other_objects
 platform::linux::tests::capabilities_are_required
 
-A linux-listing Index borrowed directory names across refills, batch limits, partial failures, retries and the sticky end without loss or duplication.
+A linux-listing Index borrowed directory names across refills, batch limits, partial failures, retries and the sticky end without loss or duplication; flag automount points as boundaries.
+platform::linux::reader::tests::automount_triggers_are_mount_points
 platform::linux::reader::tests::dot_entries_are_not_entries
 platform::linux::reader::tests::end_of_directory_is_sticky
 platform::linux::reader::tests::every_name_once_across_fills_and_batch_limits
