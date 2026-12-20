@@ -18,13 +18,17 @@
 #                      mount table prints as an empty field
 #   DIR/auto/point     only when systemd is running: an untriggered systemd
 #                      automount (autofs) of a tmpfs, which no test may mount
+#   DIR/fold/          only when the kernel supports ext4 case-folding: a
+#                      second 16 MiB ext4 image (DIR.fold.ext4) formatted
+#                      with casefold, holding ci/ (FS_CASEFOLD_FL set) with
+#                      ci/sub/, and plain/ (case-sensitive)
 #
 # DIR's mount is made private first, so none of these mounts propagates to
 # another path (on systemd hosts and CI runners `/` is a shared mount).
 #
 # Then: SWEEP_LINUX_MOUNTS=DIR cargo test --locked --test linux -- --ignored
 #
-# Nothing outside DIR and DIR.ext4 is created, mounted or removed, apart from
+# Nothing outside DIR, DIR.ext4 and DIR.fold.ext4 is created, mounted or removed, apart from
 # the transient systemd units of the automount. teardown stops those units,
 # unmounts in reverse order, detaches the loop device and removes both; it
 # succeeds on a partial setup and can be repeated.
@@ -40,6 +44,7 @@ usage() {
 cmd=$1
 dir=$(realpath -m -- "$2")
 img="$dir.ext4"
+fold="$dir.fold.ext4"
 
 mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
 systemd_running() { [ -d /run/systemd/system ] && command -v systemd-mount >/dev/null; }
@@ -50,24 +55,26 @@ teardown() {
   if systemd_running && mounted "$dir/auto/point"; then
     systemd-mount --umount -- "$dir/auto/point" || true
   fi
-  for m in "$dir/auto/point" "$dir/anon" "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" \
+  for m in "$dir/fold" "$dir/auto/point" "$dir/anon" "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" \
     "$dir/tree/tmp" "$dir"; do
     while mounted "$m"; do umount -- "$m"; done
   done
   # `mount -o loop` sets autoclear; detach explicitly in case it did not.
-  if [ -e "$img" ]; then
-    losetup -j "$img" -O NAME -n | while read -r loop; do
-      losetup -d "$loop"
-    done
-    rm -f -- "$img"
-  fi
+  for i in "$fold" "$img"; do
+    if [ -e "$i" ]; then
+      losetup -j "$i" -O NAME -n | while read -r loop; do
+        losetup -d "$loop"
+      done
+      rm -f -- "$i"
+    fi
+  done
   if [ -d "$dir" ]; then rmdir -- "$dir"; fi
 }
 
 setup() {
   local owner=$1
   case $owner in *:*) ;; *) echo "$0: OWNER must be uid:gid" >&2; exit 2 ;; esac
-  if [ -e "$img" ] || { [ -e "$dir" ] && [ -n "$(ls -A -- "$dir")" ]; }; then
+  if [ -e "$img" ] || [ -e "$fold" ] || { [ -e "$dir" ] && [ -n "$(ls -A -- "$dir")" ]; }; then
     echo "$0: $dir or $img already exists; run teardown first" >&2
     exit 1
   fi
@@ -106,6 +113,20 @@ setup() {
       -- tmpfs "$dir/auto/point"
   else
     echo "$0: systemd is not running; no automount fixture" >&2
+  fi
+
+  # A case-folded directory for the live observer's name confirmation.
+  if [ -e /sys/fs/ext4/features/casefold ]; then
+    truncate -s 16M -- "$fold"
+    mkfs.ext4 -q -F -O casefold -- "$fold"
+    mkdir -- "$dir/fold"
+    mount -o loop,nosuid,nodev -- "$fold" "$dir/fold"
+    mkdir -- "$dir/fold/ci" "$dir/fold/plain"
+    chattr +F -- "$dir/fold/ci"
+    mkdir -- "$dir/fold/ci/sub" "$dir/fold/plain/sub"
+    chown -R -- "$owner" "$dir/fold"
+  else
+    echo "$0: the kernel has no ext4 case-folding; no casefold fixture" >&2
   fi
 
   # The fixtures the suite expects, and nothing hidden by propagation. Never

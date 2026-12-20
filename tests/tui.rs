@@ -2721,6 +2721,92 @@ fn live_review_supersession_and_history() {
     assert_eq!(t.app().review.selected(), 2);
 }
 
+/// LINUX.3: a live report names each holder only as far as it was
+/// established: a pinned process with its own platform's start time, a lock
+/// holder that could not be pinned without any start, and a lock that names
+/// no process at all.
+#[test]
+fn live_uses_show_start_times_only_for_pinned_processes() {
+    use sweep::qualify::process::{Holder, Start, Use};
+    use sweep::qualify::*;
+    use sweep::storage::AllocId;
+    use sweep::tui::live::Inspect;
+    struct Observers;
+    impl FileObserver for Observers {
+        fn mounts(&self) -> Result<Mounts, i32> {
+            Ok(Mounts::from([("/".into(), MountKey::stack(vec![22]))]))
+        }
+        fn directory(
+            &self,
+            _: &std::path::Path,
+            _: &[(PathBuf, AllocId)],
+            _: Option<usize>,
+            _: bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Directory, Reason> {
+            Err(Reason::Unreadable(13))
+        }
+    }
+    impl ProcessObserver for Observers {
+        fn observe(
+            &self,
+            index: &Index,
+            _: &dyn Fn() -> bool,
+            found: &mut dyn FnMut(usize, ResourceUse),
+        ) -> Coverage {
+            let (&object, owners) = index.iter().next().unwrap();
+            for (holder, usage) in [
+                (
+                    Holder::Pinned {
+                        pid: 41,
+                        start: Start::BootTicks(873_412),
+                    },
+                    Use::ReadDescriptor,
+                ),
+                (Holder::Unpinned { pid: 42 }, Use::LockAssociation),
+                (Holder::Unnamed, Use::LockAssociation),
+            ] {
+                found(
+                    owners[0],
+                    ResourceUse {
+                        holder,
+                        object,
+                        usage,
+                    },
+                );
+            }
+            Coverage {
+                listed: 2,
+                identified: 2,
+                ..Default::default()
+            }
+        }
+    }
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 140, 60);
+    t.rt.set_inspector(Inspect(Arc::new(|r, stop, progress| {
+        Ok(r.inspect(&Observers, &Observers, stop, progress))
+    })));
+    open_review(&mut t);
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    t.key(KeyCode::Char('V'));
+    t.key(KeyCode::Char('L'));
+    assert!(t.pump_until(WAIT, |a| a.review.live_report.is_some()));
+    let screen = t.render();
+    for expected in [
+        "PID 41 started 873412 clock ticks after boot · read-only descriptor",
+        "PID 42 not pinned (may have exited or been reused) · file lock listed, identity incomplete",
+        "no holding process named · file lock listed, identity incomplete",
+    ] {
+        assert!(screen.contains(expected), "{expected}: {screen}");
+    }
+    // No start time, real or placeholder, for a holder that was not pinned.
+    assert!(!screen.contains("PID -1"), "{screen}");
+    assert!(!screen.contains("started 0."), "{screen}");
+    assert_eq!(screen.matches(" started ").count(), 1, "{screen}");
+}
+
 #[test]
 fn live_outcomes_are_revision_bound_across_edits_and_rescans() {
     use sweep::qualify::*;
@@ -2730,9 +2816,9 @@ fn live_outcomes_are_revision_bound_across_edits_and_rescans() {
     impl FileObserver for Observers {
         fn mounts(&self) -> Result<Mounts, i32> {
             Ok(Mounts::from([
-                ("/".into(), [1, 1]),
-                ("/r/a/target/cache".into(), [1, 1]),
-                ("/r/a/target/other".into(), [1, 1]),
+                ("/".into(), MountKey::fsid([1, 1])),
+                ("/r/a/target/cache".into(), MountKey::fsid([1, 1])),
+                ("/r/a/target/other".into(), MountKey::fsid([1, 1])),
             ]))
         }
         fn directory(
@@ -4129,7 +4215,7 @@ fn blocked_registry_keeps_search_and_shutdown_independent() {
     }
     impl FileObserver for Block {
         fn mounts(&self) -> Result<Mounts, i32> {
-            Ok(Mounts::from([("/".into(), [1, 1])]))
+            Ok(Mounts::from([("/".into(), MountKey::fsid([1, 1]))]))
         }
         fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<RegistryContext> {
             let r = targets::resolve_observed(
@@ -4304,7 +4390,7 @@ fn linux_explorer_offers_every_view_and_never_sweeps() {
     assert_eq!(t.app().selection.set.len(), 1, "the selection is kept");
 }
 
-/// Linux help lists no Sweep or live-inspection key and explains the
+/// Linux help lists no Sweep key, offers live inspection and explains the
 /// Linux capacity figures; macOS help is unchanged.
 #[test]
 fn linux_help_describes_a_read_only_explorer() {
@@ -4314,7 +4400,6 @@ fn linux_help_describes_a_read_only_explorer() {
     let help = t.render();
     for absent in [
         " W ",
-        "L inspect",
         "permanent deletion",
         "cancel active Sweep",
         "last Sweep report",
@@ -4327,7 +4412,8 @@ fn linux_help_describes_a_read_only_explorer() {
         "Free now shows filesystem space available to your account.",
         "Space reserved for the superuser is in neither Free now nor Used.",
         "User and group quotas are not reflected.",
-        "Stop Review preparation",
+        "L inspect",
+        "Stop live inspection or Review preparation",
         "Nothing is deleted on Linux",
         "reflinks",
         "Cargo Review stays read-only.",
@@ -4344,18 +4430,28 @@ fn linux_help_describes_a_read_only_explorer() {
     }
 }
 
-/// LINUX.1c: Review opens through 7 and p and stays read-only; L never
-/// reaches an inspector.
+/// LINUX.3: Review opens through 7 and p; L dispatches exactly one live
+/// request per press while none is active, x cancels it, a completed rescan
+/// retires its result, and the manual Sweep stays unavailable.
 #[test]
-fn linux_review_refuses_live_inspection() {
+fn linux_review_runs_one_live_inspection_and_never_sweeps() {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use sweep::tui::live::{Event, Inspect, Update};
     let fs = review_fixture();
     let mut t = linux_harness(&fs, &["/r"], 120, 30);
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
-    t.rt.set_inspector(sweep::tui::live::Inspect(Arc::new(move |_, _, _| {
+    let (enter, entered) = crossbeam_channel::bounded(2);
+    let (release, gate) = crossbeam_channel::bounded::<()>(2);
+    t.rt.set_inspector(Inspect(Arc::new(move |req, stop, progress| {
         seen.fetch_add(1, Ordering::SeqCst);
-        Err("must not run".into())
+        progress(sweep::qualify::Progress::Processes);
+        enter.send(req.clone()).unwrap();
+        gate.recv().unwrap();
+        if stop() {
+            return Err("cancelled fixture inspection".into());
+        }
+        Err("fixture inspection failed".into())
     })));
     open_review(&mut t);
     assert_eq!(t.app().view, View::Review);
@@ -4363,28 +4459,58 @@ fn linux_review_refuses_live_inspection() {
     assert!(t.settle());
     assert_eq!(t.app().review.selected(), 2);
     t.key(KeyCode::Char('V'));
-    assert!(!footer_keys(&mut t).contains("L inspect"));
+    assert!(footer_keys(&mut t).contains("L inspect"));
+    t.key(KeyCode::Char('L'));
+    let first = entered.recv_timeout(WAIT).unwrap();
+    assert!(t.pump_until(WAIT, |a| a.review.live_status.as_deref()
+        == Some("Inspecting process resources")));
+    assert!(footer_keys(&mut t).contains("x cancel"));
+    // Presses while one runs replace the waiting request; none starts.
     for _ in 0..3 {
         t.key(KeyCode::Char('L'));
-        assert!(t.settle());
     }
-    assert_eq!(
-        t.app().message.as_deref(),
-        Some("Review is read-only on Linux · live inspection is not available")
+    assert!(entered.try_recv().is_err());
+    // The manual Sweep is refused before anything is prepared.
+    t.key(KeyCode::Char('W'));
+    assert!(!matches!(t.app().mode, Mode::Confirm(_)));
+    assert!(!t.render().contains("Confirm"));
+    t.key(KeyCode::Char('x'));
+    assert!(t.app().review.cancelling_live);
+    // The waiting request runs after the first, and x cancelled it too.
+    release.send(()).unwrap();
+    let last = entered.recv_timeout(WAIT).unwrap();
+    assert_ne!(last.binding(), first.binding());
+    release.send(()).unwrap();
+    assert!(t.pump_until(WAIT, |a| a.review.active_live.is_none()));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let report = t.app().review.live_report.clone().unwrap();
+    assert!(
+        report
+            .units()
+            .iter()
+            .all(|u| u.outcome == sweep::qualify::Outcome::Cancelled)
     );
-    assert!(t.app().review.active_live.is_none());
-    assert!(t.app().review.live_report.is_none());
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    // `p` on a highlighted artifact opens the same read-only Review.
+    // A completed rescan retires the result; a late event is ignored.
     t.key(KeyCode::Esc);
+    t.key(KeyCode::Char('r'));
+    t.key(KeyCode::Char('y'));
+    assert!(t.settle());
+    t.send(Msg::Live(Event {
+        binding: report.binding().clone(),
+        update: Update::Complete(report),
+    }));
+    assert!(t.app().review.live_report.is_none());
+    assert_eq!(t.app().review.selected(), 0);
+
+    // `p` on a highlighted artifact opens the same Review.
     t.key(KeyCode::Char('2'));
     t.key(KeyCode::Enter);
     assert_eq!(highlighted_path(&t), "/r/a/target");
     t.key(KeyCode::Char('p'));
     assert!(t.settle());
     assert_eq!(t.app().view, View::Review);
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(entered.try_recv().is_err());
 }
 
 /// Diagnostics explain "Operation not permitted" without macOS privacy

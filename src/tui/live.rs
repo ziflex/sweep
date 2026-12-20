@@ -36,7 +36,12 @@ pub fn native(
         use crate::platform::darwin::{live::Live, processes::Processes};
         Ok(req.inspect(&Live, &Processes, stop, progress))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use crate::platform::linux::{live::Live, processes::Processes};
+        Ok(req.inspect(&Live, &Processes, stop, progress))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (req, stop, progress);
         Err("Native inspection unavailable on this platform".into())

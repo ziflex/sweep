@@ -1001,11 +1001,23 @@ fn mounts_capacity_of_the_loop_image() {
         .into_iter()
         .filter(|v| v.mount_point.starts_with(&m))
         .collect();
+    // The optional casefold image (`DIR/fold`) is a second filesystem of
+    // its own, listed beside the first; the bind mounts of the first are not.
+    let fold = m.join("fold");
+    let mut expected = BTreeSet::from([m.clone()]);
+    if fold.exists() {
+        expected.insert(fold.clone());
+    }
     let points: BTreeSet<PathBuf> = listed.iter().map(|v| v.mount_point.clone()).collect();
-    assert_eq!(points, [m.clone()].into(), "{listed:?}");
+    assert_eq!(points, expected, "{listed:?}");
     for v in &listed {
-        assert_eq!(figures(v), figures(&base), "{v:?}");
         assert!(v.local && v.fs_type == "ext4", "{v:?}");
+        if v.mount_point == fold {
+            assert!(v.device.starts_with("/dev/loop"), "{v:?}");
+            assert_ne!(v.device, base.device, "{v:?}");
+        } else {
+            assert_eq!(figures(v), figures(&base), "{v:?}");
+        }
     }
 }
 
@@ -1113,4 +1125,98 @@ fn automount_points_are_never_triggered() {
     );
 
     assert_eq!(mounts_now(), before, "a scan mounted a filesystem");
+}
+
+/// LINUX.3a: the live observer reports a mount inside a unit as a
+/// boundary, whether it changes the device (tmpfs) or only the mount ID
+/// (a bind mount), and keeps a stacked mount's whole stack as its key.
+#[test]
+#[ignore = "needs privileged mount fixtures (scripts/linux_mounts.sh)"]
+fn mounts_live_boundaries_and_stacks() {
+    use sweep::platform::linux::live::Live;
+    use sweep::qualify::{FileObserver, MountKey};
+    let Some(m) = mounts() else { return };
+    let m = fs::canonicalize(m).unwrap();
+    let tree = m.join("tree");
+    let listed = Live
+        .directory(&tree, &[], Some(16), true, &|| false)
+        .unwrap();
+    assert_eq!(listed.boundary, Some(false));
+    let image = Live.directory(&m, &[], None, true, &|| false).unwrap();
+    assert_eq!(image.boundary, Some(true), "the loop image is a mount");
+    for name in ["tmp", "bind", "leaf"] {
+        assert!(listed.children[name.as_bytes()].mount_point, "{name}");
+    }
+    assert!(!listed.children[&b"plain"[..]].mount_point);
+    for name in ["tmp", "bind"] {
+        let d = Live
+            .directory(&tree.join(name), &[], Some(16), true, &|| false)
+            .unwrap();
+        assert_eq!(d.boundary, Some(true), "{name}");
+        assert!(
+            d.children.is_empty(),
+            "a unit never lists across a boundary"
+        );
+    }
+    let plain = Live
+        .directory(&tree.join("plain"), &[], Some(16), true, &|| false)
+        .unwrap();
+    assert_eq!(plain.boundary, Some(false));
+    let leaf = Live.root_binding(&tree.join("leaf"), &|| false).unwrap();
+    assert!(
+        leaf.entry.mount_point,
+        "a bind-mounted file is a mount point"
+    );
+
+    let table = Live.mounts().unwrap();
+    let stack = &table[&m.join("stack")];
+    let ids = |p: &Path| {
+        let x = rustix::fs::statx(
+            rustix::fs::CWD,
+            p,
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW | rustix::fs::AtFlags::NO_AUTOMOUNT,
+            rustix::fs::StatxFlags::MNT_ID,
+        )
+        .unwrap();
+        x.stx_mnt_id
+    };
+    assert_ne!(stack, &MountKey::stack(vec![ids(&m.join("stack"))]));
+    assert!(table.contains_key(&tree.join("tmp")));
+    // A path below the stacked mount still walks: its ancestor's stack is
+    // an ordinary location, not an error.
+    let d = Live
+        .directory(&m.join("stack"), &[], Some(4), false, &|| false)
+        .unwrap();
+    assert!(d.partial.is_none(), "{:?}", d.partial);
+    assert_eq!(d.boundary, Some(true));
+}
+
+/// LINUX.3a: a name looked up in a case-folded directory is never
+/// confirmed; the same walk in a case-sensitive directory of that
+/// filesystem is. Skipped where the kernel has no ext4 case-folding.
+#[test]
+#[ignore = "needs privileged mount fixtures (scripts/linux_mounts.sh)"]
+fn mounts_live_casefold_names_are_unconfirmed() {
+    use sweep::platform::linux::live::Live;
+    use sweep::qualify::{FileObserver, Reason};
+    let Some(m) = mounts() else { return };
+    let fold = fs::canonicalize(m).unwrap().join("fold");
+    if !fold.exists() {
+        eprintln!("skipping: no casefold fixture (kernel without ext4 case-folding)");
+        return;
+    }
+    assert!(
+        Live.root_binding(&fold.join("plain/sub"), &|| false)
+            .is_ok()
+    );
+    assert_eq!(
+        Live.root_binding(&fold.join("ci/sub"), &|| false).err(),
+        Some(Reason::NamespaceUnconfirmed)
+    );
+    // Another spelling reaches the same directory in a folded parent.
+    assert!(fs::metadata(fold.join("ci/SUB")).is_ok());
+    assert_eq!(
+        Live.root_binding(&fold.join("ci/SUB"), &|| false).err(),
+        Some(Reason::NamespaceUnconfirmed)
+    );
 }

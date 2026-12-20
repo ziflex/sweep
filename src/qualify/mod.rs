@@ -23,7 +23,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use evidence::{Finding, Origin};
-pub use filesystem::{Directory, FileObserver, Mounts};
+pub use filesystem::{Directory, FileObserver, MountKey, Mounts};
 pub use process::{Coverage, ProcessObserver, ResourceUse};
 
 #[derive(Debug, Clone)]

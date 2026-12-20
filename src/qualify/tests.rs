@@ -42,7 +42,7 @@ impl Fixture {
     fn new() -> Self {
         let mut f = Self {
             dirs: BTreeMap::new(),
-            mounts: Mounts::from([("/".into(), [1, 1])]),
+            mounts: Mounts::from([("/".into(), MountKey::fsid([1, 1]))]),
             next_mounts: None,
             mount_calls: AtomicUsize::new(0),
             failed: None,
@@ -259,8 +259,13 @@ impl ProcessObserver for Inventory {
             found(
                 owners[0],
                 ResourceUse {
-                    pid: 42,
-                    start: (20, 1),
+                    holder: process::Holder::Pinned {
+                        pid: 42,
+                        start: process::Start::Epoch {
+                            secs: 20,
+                            micros: 1,
+                        },
+                    },
                     object,
                     usage,
                 },
@@ -358,7 +363,8 @@ fn q04_to_20_changes_coverage_and_context() {
                 .boundary = None
         }),
         (Reason::Boundary, |f| {
-            f.mounts.insert("/project/target/debug".into(), [1, 2]);
+            f.mounts
+                .insert("/project/target/debug".into(), MountKey::fsid([1, 2]));
         }),
         (Reason::Boundary, |f| {
             f.dirs
@@ -477,7 +483,7 @@ fn mount_table_changes_preserve_restrictive_evidence() {
         let mut fixture = Fixture::new();
         let plan = fixture.plan(&Locations::default());
         let mut after = fixture.mounts.clone();
-        after.insert(path.into(), [1, 1]);
+        after.insert(path.into(), MountKey::fsid([1, 1]));
         fixture.next_mounts = Some(after);
         let unit = run(&request(&plan), &fixture, &Inventory::default());
         let check = unit
@@ -535,7 +541,7 @@ fn q7a_01_02_mount_before_early_failure() {
     let mut f = Fixture::new();
     let plan = f.plan(&Locations::default());
     let path = Path::new("/project/target/debug");
-    f.mounts.insert(path.into(), [1, 1]);
+    f.mounts.insert(path.into(), MountKey::fsid([1, 1]));
     f.failed = Some(Reason::Unreadable(13));
     let unit = run(&request(&plan), &f, &Inventory::default());
     let boundary = check(&unit, Requirement::FilesystemBoundaryAbsent);
@@ -606,10 +612,10 @@ fn q7a_03_to_07_applicable_mount_samples() {
         let p = f.plan(&Locations::default());
         let mut end = f.mounts.clone();
         if let Some(path) = before {
-            f.mounts.insert(path.into(), [1, 1]);
+            f.mounts.insert(path.into(), MountKey::fsid([1, 1]));
         }
         if let Some(path) = after {
-            end.insert(path.into(), [1, 1]);
+            end.insert(path.into(), MountKey::fsid([1, 1]));
         }
         f.next_mounts = Some(end);
         let u = run(&request(&p), &f, &Inventory::default());
@@ -626,7 +632,7 @@ fn q7a_03_to_07_applicable_mount_samples() {
             let mut f = Fixture::new();
             let p = f.plan(&Locations::default());
             if positive {
-                f.mounts.insert(raw.into(), [1, 1]);
+                f.mounts.insert(raw.into(), MountKey::fsid([1, 1]));
             }
             f.next_mounts = Some(Mounts::new());
             f.final_unavailable = unavailable;
@@ -842,7 +848,7 @@ fn q7a_14_15_25_candidates_and_cancellation_keep_their_own_evidence() {
     let before = s.totals(&p, &|| false).unwrap();
     let r = Request::new(&p, &s, 2).unwrap();
     f.mounts
-        .insert("/project/other/target/debug".into(), [1, 1]);
+        .insert("/project/other/target/debug".into(), MountKey::fsid([1, 1]));
     f.file().ino += 1000;
     let inv = Inventory::default();
     let report = r.inspect_at(&f, &inv, &|| false, &|_| {}, SystemTime::UNIX_EPOCH);
@@ -888,14 +894,14 @@ fn q7a_13_usage_limit_preserves_each_material_kind() {
     let f = Fixture::new();
     let p = f.plan(&Locations::default());
     let mut u = run(&request(&p), &f, &Inventory::default());
+    let start = process::Start::Epoch { secs: 2, micros: 3 };
     let mut resource = ResourceUse {
-        pid: 1,
-        start: (2, 3),
+        holder: process::Holder::Pinned { pid: 1, start },
         object: filesystem::object(&f.dirs[Path::new("/project/target")].meta),
         usage: Use::ReadDescriptor,
     };
     for pid in 1..=80 {
-        resource.pid = pid;
+        resource.holder = process::Holder::Pinned { pid, start };
         u.record_use(resource.clone());
     }
     for usage in [
@@ -1048,7 +1054,8 @@ fn registry_gap_keeps_drift_protection_and_mount_evidence() {
         .unwrap()
         .children
         .insert(b"auth.json".to_vec(), m);
-    f.mounts.insert("/project/target/mount".into(), [1, 2]);
+    f.mounts
+        .insert("/project/target/mount".into(), MountKey::fsid([1, 2]));
     let u = run(&request(&p), &f, &Inventory::default());
     assert_eq!(u.registry, RegistryStatus::Changed);
     assert_eq!(u.outcome, Outcome::Blocked);
@@ -1293,7 +1300,8 @@ fn r2a_protection_survives_rebinding() {
             f.registry = Some(RegistryContext::from(Locations::default()));
             f.dirs.get_mut(Path::new(DEBUG)).unwrap().partial =
                 Some((Reason::IncompleteWalk, DEBUG.into()));
-            f.mounts.insert("/alternate/new-mount".into(), [1, 1]);
+            f.mounts
+                .insert("/alternate/new-mount".into(), MountKey::fsid([1, 1]));
         }
         let u = run(&request(&plan), &f, &Inventory::default());
         assert_eq!(f.alias_calls.load(Ordering::Relaxed), 2);
@@ -1383,10 +1391,10 @@ fn r2a_mount_samples_follow_confirmed_scope() {
         f.alias_bindings = bindings.clone();
         let mut end = f.mounts.clone();
         if !first.is_empty() {
-            f.mounts.insert(first.into(), [1, 1]);
+            f.mounts.insert(first.into(), MountKey::fsid([1, 1]));
         }
         if !last.is_empty() {
-            end.insert(last.into(), [1, 1]);
+            end.insert(last.into(), MountKey::fsid([1, 1]));
         }
         f.next_mounts = Some(end);
         let u = run(&request(&plan), &f, &Inventory::default());
@@ -1431,13 +1439,14 @@ fn r2a_enclosing_mount_changes_and_missing_samples() {
         let mut f = rebound_fixture();
         let plan = rebound_plan(&f);
         f.alias_bindings = [Ok("/project"), Ok("/project")];
-        f.mounts.insert(ALIAS.into(), [1, 1]);
+        f.mounts.insert(ALIAS.into(), MountKey::fsid([1, 1]));
         let mut end = f.mounts.clone();
-        end.insert(ALIAS.into(), [1, 2]);
+        end.insert(ALIAS.into(), MountKey::fsid([1, 2]));
         f.next_mounts = Some(end);
         if unavailable {
             f.final_unavailable = true;
-            f.mounts.insert("/alternate/target/debug".into(), [1, 1]);
+            f.mounts
+                .insert("/alternate/target/debug".into(), MountKey::fsid([1, 1]));
         }
         let u = run(&request(&plan), &f, &Inventory::default());
         competing(&u);
@@ -1661,8 +1670,8 @@ fn r2_alias_drift_and_independent_gaps() {
     let req = request(&p);
     let inv = Inventory::default();
     f.next_mounts = Some(Mounts::from([
-        ("/".into(), [1, 1]),
-        (alias.join("target/debug"), [1, 2]),
+        ("/".into(), MountKey::fsid([1, 1])),
+        (alias.join("target/debug"), MountKey::fsid([1, 2])),
     ]));
     let u = run(&req, &f, &inv);
     assert_eq!(
@@ -1796,4 +1805,76 @@ fn r2_cancellation_and_competing_view() {
             .any(|f| f.reason == Reason::CompetingObservation)
     );
     assert_eq!(protection(&u), Q::Unsatisfied, "{u:?}");
+}
+
+/// LINUX.3a: keys are opaque and compare by kind and value. A Linux stack
+/// equal to another stack is the same key; no stack ever equals an fsid.
+#[test]
+fn mount_keys_compare_by_kind_and_value() {
+    let a = MountKey::stack(vec![26, 40]);
+    assert_eq!(a, MountKey::stack(vec![26, 40]));
+    assert_ne!(a, MountKey::stack(vec![26]));
+    assert_ne!(
+        a,
+        MountKey::stack(vec![40, 26]),
+        "order is the stacking order"
+    );
+    assert_ne!(MountKey::stack(vec![1]), MountKey::fsid([1, 0]));
+    assert_eq!(MountKey::fsid([1, 2]), MountKey::fsid([1, 2]));
+    let mut keys = [
+        MountKey::stack(vec![2]),
+        MountKey::fsid([9, 9]),
+        MountKey::stack(vec![1]),
+    ];
+    keys.sort();
+    assert_eq!(keys[0], MountKey::fsid([9, 9]));
+}
+
+/// LINUX.3a: a stacked mount on an ancestor is an ordinary location (no
+/// error, no boundary); a change of its stack between samples is a mount
+/// change, and an empty table never stands for "no mounts".
+#[test]
+fn linux_mount_stacks_on_ancestors() {
+    let stacked = || {
+        Mounts::from([
+            ("/".into(), MountKey::stack(vec![22])),
+            ("/project".into(), MountKey::stack(vec![26, 40])),
+        ])
+    };
+    let mut f = Fixture::new();
+    let p = f.plan(&Locations::default());
+    f.mounts = stacked();
+    f.next_mounts = Some(stacked());
+    let u = run(&request(&p), &f, &Inventory::default());
+    assert_eq!(
+        check(&u, Requirement::FilesystemBoundaryAbsent).state,
+        Q::Satisfied,
+        "{:?}",
+        u.findings
+    );
+    assert!(!u.needs_new_plan);
+
+    // Another mount stacked on the ancestor during inspection.
+    let mut f = Fixture::new();
+    let p = f.plan(&Locations::default());
+    f.mounts = stacked();
+    let mut changed = stacked();
+    changed.insert("/project".into(), MountKey::stack(vec![26, 40, 41]));
+    f.next_mounts = Some(changed);
+    let u = run(&request(&p), &f, &Inventory::default());
+    let c = check(&u, Requirement::FilesystemBoundaryAbsent);
+    assert_ne!(c.state, Q::Satisfied);
+    finding(&u, Origin::MountComparison, Reason::MountChanged);
+
+    // An empty table is missing coverage.
+    let mut f = Fixture::new();
+    let p = f.plan(&Locations::default());
+    f.mounts = Mounts::new();
+    f.next_mounts = Some(stacked());
+    let u = run(&request(&p), &f, &Inventory::default());
+    assert_eq!(
+        check(&u, Requirement::FilesystemBoundaryAbsent).state,
+        Q::Indeterminate
+    );
+    finding(&u, Origin::InitialMounts, Reason::MountCoverage);
 }

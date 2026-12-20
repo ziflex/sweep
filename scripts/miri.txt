@@ -196,8 +196,36 @@ platform::linux::reader::tests::every_name_once_across_fills_and_batch_limits
 platform::linux::reader::tests::failed_examinations_keep_only_the_listed_kind
 platform::linux::reader::tests::failure_after_a_partial_listing_keeps_what_was_read
 platform::linux::reader::tests::interrupted_fills_are_retried_within_a_bound
+platform::linux::reader::tests::names_are_bounded_and_errors_surface
 platform::linux::reader::tests::other_mount_ids_are_mount_points
 platform::linux::reader::tests::removed_directory_is_an_error_not_an_empty_listing
+
+A linux-live Decide name confirmation from filesystem type and the casefold flag, require a mount signal for a boundary, keep weak and replaced identities apart, and surface vanished children and removed directories during live enumeration instead of matching them.
+platform::linux::live::tests::a_child_vanishing_before_its_examination_changes_the_directory
+platform::linux::live::tests::a_directory_removed_during_enumeration_is_never_a_match
+platform::linux::live::tests::boundaries_need_a_signal
+platform::linux::live::tests::missing_birth_time_is_weak_identity
+platform::linux::live::tests::name_confirmation_table
+
+A procfs Parse procfs process records strictly: the start time after the last parenthesis, fdinfo access mode, mount and inode, maps and lock lines, hidepid options; reject malformed records instead of guessing, and require fdinfo to name the examined object before a descriptor mode is reported.
+platform::linux::processes::tests::descriptor_modes_require_the_examined_object
+platform::procfs::tests::fdinfo_keeps_mode_mount_and_inode
+platform::procfs::tests::hidden_process_options
+platform::procfs::tests::lock_lines
+platform::procfs::tests::malformed_fdinfo_is_rejected
+platform::procfs::tests::malformed_lock_lines_are_rejected
+platform::procfs::tests::malformed_maps_lines_are_rejected
+platform::procfs::tests::malformed_stat_records_are_rejected
+platform::procfs::tests::maps_lines
+platform::procfs::tests::start_time_follows_the_last_parenthesis
+
+A process-inventory Pin each process by its start identity before and after inspection, discard what a reused, exited or interrupted process contributed, count denials, never turn a weak key or a weak reviewed allocation into a strong use, and show a start time only for a pinned process, in its platform's units (a lock table's holder is never pinned).
+platform::linux::processes::tests::lock_holders_are_never_pinned
+qualify::process::tests::holders_show_only_what_was_pinned
+qualify::process::tests::interrupted_inventories_publish_nothing_pending
+qualify::process::tests::pid_reuse_denial_exit_and_large_inventory
+qualify::process::tests::use_classes
+qualify::process::tests::weak_keys_and_weak_reviewed_allocations_never_become_strong
 
 A mountinfo Parse mount table records strictly: optional fields, octal escapes to raw bytes, an empty mount source as the only empty field, stacked and bind records, large tables, and whole-table rejection of malformed, truncated or repeated records.
 platform::mountinfo::tests::escapes_decode_to_raw_bytes
@@ -327,6 +355,8 @@ qualify::tests::q7a_07_12_mount_and_failed_binding_in_one_sample
 qualify::tests::q7a_08_09_added_and_replaced_in_either_order
 qualify::tests::q7a_10_metadata_gap_and_changed_links_are_independent
 qualify::tests::q7a_11_sibling_failure_keeps_protected_evidence
+qualify::tests::mount_keys_compare_by_kind_and_value
+qualify::tests::linux_mount_stacks_on_ancestors
 
 A saturation Exercise bounded diagnostic aggregation and resource-kind retention across repeated observations.
 qualify::tests::q7a_13_summary_is_bounded_and_order_independent
@@ -491,13 +521,22 @@ targets::file::tests::over_the_limit_is_rejected_not_truncated
 targets::file::tests::small_empty_and_exact_limit
 targets::file::tests::sockets_devices_and_directories_are_rejected
 targets::file::tests::symlink_to_regular_file_is_followed
+platform::linux::live::tests::a_link_inserted_in_the_path_is_a_kind_change
+platform::linux::live::tests::a_replaced_directory_is_replaced
+platform::linux::live::tests::anchored_directories_match_and_list
+platform::linux::live::tests::growth_beyond_the_reviewed_count_is_incomplete
+platform::linux::live::tests::missing_entries_and_cancellation
+platform::linux::live::tests::root_bindings_record_ancestry
 
 native mounts Reads this process's procfs mount table, statx mount IDs and statvfs figures of real mounts. The table parser runs under Miri in mountinfo.
 platform::linux::mounts::tests::a_directory_reports_the_figures_of_its_filesystem
 platform::linux::mounts::tests::the_listing_measures_only_local_visible_mounts
 platform::linux::mounts::tests::the_table_describes_this_process
+platform::linux::live::tests::mount_keys_are_stacks_of_ids
 
 native processes Requires native child processes, process groups, signals or descriptor accounting.
+platform::linux::processes::tests::oversized_files_are_rejected_not_truncated
+platform::linux::processes::tests::this_process_is_seen_in_its_own_namespace
 platform::signals::tests::one_worker_drains_distinct_pending_signals_and_stops
 targets::probe::tests::cancellation_either_side_of_spawn
 targets::probe::tests::cancellation_is_prompt

@@ -33,7 +33,8 @@ src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError, Pl
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
 src/platform/mountinfo.rs   strict parser for the Linux mount table              (no OS code)
 src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader
-src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; configuration reads; mounts
+src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; configuration reads; mounts; live file and /proc process observers
+src/platform/procfs.rs      strict parsers for procfs process records (stat, fdinfo, maps, locks)   (no OS code)
 src/platform/signals.rs     termination signal listener (signal-hook), macOS and Linux
 src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
@@ -393,6 +394,38 @@ admits.
   directory's is a mount point, *whatever its kind*: bind mounts keep the
   device number, and a file can be mounted over a name. The device comparison
   of the scanner still applies.
+
+### Live observers (`platform::linux::{live, processes}`)
+
+LINUX.3 implements `qualify::FileObserver` and `qualify::ProcessObserver`
+on Linux with the same read-only calls as the provider
+([qualification](qualification.md#linux)).
+
+* **Walk.** Each component is opened with `openat2(parent, name, O_PATH |
+  O_CLOEXEC, RESOLVE_NO_SYMLINKS)` (equivalent to `O_NOFOLLOW` for one
+  component), admitted (not autofs, no `STATX_ATTR_AUTOMOUNT`) and then
+  opened as `"."` (`open_admitted`, shared with `Linux::open_dir`, with the
+  same `/proc/self/fd` reopen for unsearchable directories). The parent is
+  closed before the child's `"."` open: at most two descriptors. An
+  automount on the path is `MountCoverage`, never opened.
+* **Names.** A child's raw name is confirmed only on a filesystem that
+  cannot fold names (a documented `fstatfs` type table) or, for types that
+  can (ext4, f2fs, tmpfs), when `FS_IOC_GETFLAGS` on the open parent lacks
+  `FS_CASEFOLD_FL`. Anything else is `NamespaceUnconfirmed`. The ioctl reads
+  flags only; `tests/readonly.rs` admits no other ioctl.
+* **Mounts.** `qualify::MountKey` is portable: Darwin wraps its `fsid`,
+  Linux records, per decoded mount point, the stack of mount IDs in
+  `/proc/self/mountinfo` order. A boundary needs a signal (a different
+  `STATX_MNT_ID`, a reported `STATX_ATTR_MOUNT_ROOT` or another device).
+* **Processes.** `/proc` is admitted like a directory and verified as procfs;
+  process directories are pinned as `O_PATH` descriptors and their start
+  time read before and after (the shared `qualify::process::inventory_with`).
+  `cwd`, `root` and `fd/<n>` are examined by the one `statx` that follows a
+  link (procfs magic links resolve to the object without an open); procfs
+  files are read whole through the bounded leaf open of the configuration
+  reader (`O_RDONLY | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW`,
+  `RESOLVE_NO_SYMLINKS`, `PROC_SUPER_MAGIC` on the descriptor). The record
+  parsers live in the portable `platform::procfs` and run under Miri.
 
 ### Metadata backends
 
@@ -1004,8 +1037,8 @@ Other operating systems print that only macOS and Linux are supported.
 follows. `main` chooses it and passes it in `cli::Deps`; portable code
 receives it as a value and never asks the OS, so each platform's help,
 wording and tables are testable on every host and under Miri. Capability
-helpers (`metadata_backends`, `cross_devices`, `live_inspection`) are true
-only for Darwin.
+helpers (`metadata_backends`, `cross_devices`) are true only for Darwin;
+`live_inspection` is true for both platforms.
 
 `cli::run` parses with the same clap definition everywhere and then applies
 the route gate (`cli::routes::gate`) before it creates a provider, reads
@@ -1015,7 +1048,7 @@ Linux, `--metadata-backend` and `--cross-devices` are always refused, and
 this release offers `version`, help, `scan` (default targets or paths),
 `files`, `artifacts`, `plan`, `targets`, `disk` and the explorer, with
 `--probe`. `tui::Config` carries the platform: on Linux the session
-installs no live inspector, Review refuses `L` before any effect, `W`
+installs the Linux live inspector (`platform::linux::{live, processes}`), `W`
 explains that nothing is deleted (`enable_native` is compiled for macOS on
 Apple silicon only), and help, the Selection header, the stall text and the
 capacity notes use the Linux wording. macOS wording is keyed on the
@@ -1044,6 +1077,7 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 | `platform/darwin/processes.rs` | `proc_listpids`, `proc_pidinfo` (records and FD list), `proc_pidfdinfo`, `MaybeUninit::assume_init` | Byte capacities bound each write. Fixed records use matching integer-only C layouts and zero-initialized storage. Accept full records or whole array elements only. No pointer outlives the call. |
 | Darwin process sampler (release PTY tests only) | proc_pidinfo task and descriptor samples | The supervisor samples its own child. Require a full task record and whole descriptor records within a fixed array. Reject saturated samples. |
 | `platform/darwin/processes.rs` (test child and observer) | `mmap`, one volatile byte read, `munmap`, `fcntl(F_SETLK/F_GETLK)` | Own 4096-byte fixture files. Check each mapping and keep it valid through the read. Unmap each once. The child locks its fixture and the observer queries the conflict using its own fd and a native flock buffer. |
+| `tests/linux_processes.rs` (fixture child only, 2) | `mmap` | Own 4096-byte fixture file opened read-write and a checked result. The shared mapping stays valid until the child exits; nothing reads through it. |
 | `platform/darwin/removal.rs` | `getpwuid_r`, account record field and `CStr::from_ptr` | Check the result pointer and status before borrowing the account home from the live buffer. |
 | `platform/darwin/attributes.rs` | `getattrlistat` | Live directory descriptor and terminated component, initialized attribute list, fixed writable buffer. Parse the returned length and attribute masks and compare the stored name. |
 | `platform/darwin/removal.rs` | `fcntl(F_GETPATH)`, `fsid_t` conversion | Live directory descriptor, fixed output buffer with checked length, two Darwin 32-bit words. |
@@ -1052,7 +1086,9 @@ denies undocumented unsafe blocks and multiple unsafe operations per block.
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 The Linux provider has none either: `#![forbid(unsafe_code)]`, and every
-call it makes is a safe `rustix` wrapper (`tests/readonly.rs` checks both).
+call it makes is a safe `rustix` wrapper (`tests/readonly.rs` checks both),
+its live observers included. The only Linux `unsafe` is the fixture child's
+`mmap` in `tests/linux_processes.rs`, outside the product.
 
 ### Interpreter qualification
 
@@ -1062,7 +1098,7 @@ exercises portable representation, ownership, synchronization and
 state transitions, including the parser's borrowed buffer boundary and the
 Linux reader's name queue and statx record contract (on a synthetic source).
 Darwin calls still require native fixtures and the macOS sanitizer gate;
-Linux calls require `tests/linux.rs`.
+Linux calls require `tests/linux.rs` and `tests/linux_processes.rs`.
 Selection belongs to verification tooling and introduces no product
 configuration or runtime dependencies.
 

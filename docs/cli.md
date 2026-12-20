@@ -68,12 +68,13 @@ and `brew` as on macOS. `artifacts` uses the Linux layouts
 (XDG directories, `/tmp`, `/var/tmp`), editor data below the XDG
 directories, and personal folders only where `user-dirs.dirs` names them;
 Linux help lists the ecosystems that can occur there. `plan` describes the
-same Cargo units as on macOS; live qualification and removal are not
-available. `disk` reports the filesystem holding your home directory plus
+same Cargo units as on macOS; removal is not available, and live
+qualification runs only from the explorer's Review, as on macOS. `disk` reports the filesystem holding your home directory plus
 local filesystems mounted at or below `/media`, `/mnt` and
 `/run/media/$USER`, each device once
 ([reading it on Linux](#reading-sweep-disk-on-linux)). The explorer is
-read-only: it offers no Sweep and no live inspection. `files` accepts `--probe` for compatibility and runs
+read-only: it offers no Sweep; Review's live inspection reads directory
+metadata, the mount table and `/proc` ([Linux qualification](qualification.md#linux)). `files` accepts `--probe` for compatibility and runs
 no tool, as on macOS. `--metadata-backend` and
 `--cross-devices` are macOS-only usage errors: a scan stays on the filesystem
 of each path, so name a mounted filesystem's path to scan it.

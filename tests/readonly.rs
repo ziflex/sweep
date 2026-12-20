@@ -58,6 +58,12 @@ const FORBIDDEN: &[&str] = &[
     "OFlags::CREATE",
     "OFlags::TRUNC",
     "OFlags::APPEND",
+    // Linux: inode flags, extended attributes, allocation and copies.
+    "ioctl_setflags",
+    "setxattr",
+    "removexattr",
+    "fallocate",
+    "copy_file_range",
 ];
 
 /// Test-only files: the in-memory filesystem and unit-test modules declared
@@ -274,6 +280,7 @@ fn call_args<'a>(code: &'a str, callee: &str) -> Vec<&'a str> {
 fn linux_directories_are_opened_read_only() {
     const CONFIG: &str = "src/platform/linux/config.rs";
     const MOUNTS: &str = "src/platform/linux/mounts.rs";
+    const PROCESSES: &str = "src/platform/linux/processes.rs";
     let sources = linux_sources();
     assert!(sources.len() >= 3, "Linux provider sources not found");
     let mut opens = 0;
@@ -281,6 +288,7 @@ fn linux_directories_are_opened_read_only() {
     let mut proc_reopens = 0;
     let mut leaves = 0;
     let mut examinations = 0;
+    let mut magic = 0;
     for (rel, code) in &sources {
         assert!(!code.contains("NO_XDEV"), "{rel} uses RESOLVE_NO_XDEV");
         for open in [
@@ -343,9 +351,12 @@ fn linux_directories_are_opened_read_only() {
             } else {
                 leaves += 1;
                 assert!(
-                    rel == CONFIG || rel == MOUNTS,
+                    rel == CONFIG || rel == MOUNTS || rel == PROCESSES,
                     "{rel}: unexpected leaf: {args}"
                 );
+                if rel == PROCESSES {
+                    assert!(code.contains("rustix::fs::PROC_SUPER_MAGIC"), "{rel}");
+                }
                 for flag in [
                     "OFlags::RDONLY",
                     "OFlags::NONBLOCK",
@@ -364,6 +375,15 @@ fn linux_directories_are_opened_read_only() {
         }
         for args in call_args(code, "rustix::fs::statx(") {
             examinations += 1;
+            // The single examination that follows a link: a procfs magic
+            // link (`cwd`, `root`, `fd/<n>`, `ns/pid`) resolved to the
+            // object without opening it.
+            if rel == PROCESSES && args.trim() == "dir, name, AtFlags::NO_AUTOMOUNT, statx::REQUEST"
+            {
+                magic += 1;
+                assert!(code.contains("fn stat_link(dir: impl AsFd, name: &Path)"));
+                continue;
+            }
             assert!(
                 args.contains("NO_AUTOMOUNT"),
                 "{rel}: statx may automount: {args}"
@@ -374,17 +394,38 @@ fn linux_directories_are_opened_read_only() {
             );
         }
     }
-    // Opens: `open_path` (shared by the probe, `open_dir` and the
-    // configuration walk's prefixes), the `"."` open, the descriptor-link
-    // reopen, the configuration walk's leaf and the mount table.
+    // Opens: `open_path` (shared by the probe, `open_dir`, the
+    // configuration walk's prefixes and the live walk), the `"."` open
+    // (`open_admitted`, shared by `open_dir` and the live walk), the
+    // descriptor-link reopen, the configuration walk's leaf, the mount
+    // table and the procfs records of the process observer.
     // Examinations: `stat_fd` (probe, `open_dir` and the reopen),
     // `stat_path`, the per-entry examination, the configuration walk's two
-    // (relative to a verified parent, and of an open descriptor) and the
-    // mount ID of a measured path.
+    // (relative to a verified parent, and of an open descriptor), the
+    // mount ID of a measured path, and the live observer's three (an open
+    // descriptor, an `O_PATH` descriptor before it is opened, and a root
+    // entry relative to its verified parent), and the process observer's
+    // magic-link examination.
     assert_eq!(
-        (opens, path_opens, proc_reopens, leaves, examinations),
-        (5, 1, 1, 2, 6)
+        (opens, path_opens, proc_reopens, leaves, examinations, magic),
+        (6, 1, 1, 3, 10, 1)
     );
+    // The only ioctl reads the inode flags of an open directory (name
+    // confirmation in the live observer).
+    let ioctls: Vec<_> = sources
+        .iter()
+        .flat_map(|(rel, code)| code.match_indices("ioctl").map(move |_| rel.as_str()))
+        .collect();
+    for (rel, code) in &sources {
+        for (i, _) in code.match_indices("ioctl") {
+            assert!(
+                code[i..].starts_with("ioctl_getflags("),
+                "{rel}: unexpected ioctl: {}",
+                &code[i..(i + 40).min(code.len())]
+            );
+        }
+    }
+    assert_eq!(ioctls, ["src/platform/linux/live.rs"]);
 }
 
 /// Rule 7: only the Darwin provider and `localtime.rs` may contain `unsafe`.
@@ -414,7 +455,15 @@ fn mutation_scan_covers_the_linux_provider() {
         .map(|f| f.strip_prefix(root).unwrap().to_string_lossy().into_owned())
         .filter(|rel| rel.starts_with("src/platform/linux/"))
         .collect();
-    for name in ["mod.rs", "reader.rs", "statx.rs", "config.rs", "mounts.rs"] {
+    for name in [
+        "mod.rs",
+        "reader.rs",
+        "statx.rs",
+        "config.rs",
+        "mounts.rs",
+        "live.rs",
+        "processes.rs",
+    ] {
         let rel = format!("src/platform/linux/{name}");
         assert!(linux.contains(&rel), "{rel} is not scanned");
         assert!(!EXEMPT.contains(&rel.as_str()), "{rel} is exempt");
@@ -542,7 +591,16 @@ fn qualification_has_only_read_only_native_observation() {
         root.join("src/platform/darwin/live.rs"),
         root.join("src/platform/darwin/config.rs"),
         root.join("src/platform/darwin/processes.rs"),
+        root.join("src/platform/linux/live.rs"),
+        root.join("src/platform/linux/config.rs"),
+        root.join("src/platform/linux/reader.rs"),
+        root.join("src/platform/linux/mounts.rs"),
+        root.join("src/platform/linux/processes.rs"),
+        root.join("src/platform/procfs.rs"),
     ];
+    for f in &files {
+        assert!(f.exists(), "{} is missing", f.display());
+    }
     rust_files(&root.join("src/qualify"), &mut files);
     for f in files {
         if f.ends_with("tests.rs") {
@@ -563,6 +621,17 @@ fn qualification_has_only_read_only_native_observation() {
             "SIGSTOP",
             "SIGTERM",
             "serde::Deserialize",
+            // Linux: no tracing, memory or process-argument reads, and no
+            // privileged mapping links.
+            "PTRACE_",
+            "ptrace(",
+            "process_vm_readv",
+            "\"mem\"",
+            "\"cmdline\"",
+            "\"environ\"",
+            "\"map_files\"",
+            "\"comm\"",
+            "pidfd_send_signal",
         ] {
             assert!(
                 !product.contains(forbidden),

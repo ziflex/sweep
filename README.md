@@ -217,8 +217,9 @@ macOS on Apple silicon is the current product target. On x86-64 Linux,
 read-only support is in progress: `sweep`, `sweep scan`, `sweep targets`,
 `sweep files`, `sweep artifacts` and `sweep plan` report on the Linux
 default targets and on directories you name, `sweep disk` reports
-filesystem capacity, and the explorer opens read-only, without Sweep or
-live inspection ([Linux](docs/cli.md#linux)).
+filesystem capacity, and the explorer opens read-only, without Sweep.
+Review's live inspection (`L`) runs Linux observers over `/proc` and
+establishes no unit, as on macOS ([Linux](docs/cli.md#linux)).
 Windows is unsupported.
 
 - **Using Sweep** · [CLI](docs/cli.md) · [Explorer](docs/tui.md) · [Classification](docs/classification.md) · [JSON reports](docs/json-output.md)

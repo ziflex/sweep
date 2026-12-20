@@ -15,8 +15,8 @@ use sweep::{
     platform::{Kind, Meta},
     policy::Precondition,
     qualify::{
-        Coverage, Directory, FileObserver, Index, Mounts, Outcome, ProcessObserver, Reason,
-        RegistryStatus, Request, ResourceUse, Source, process::Use,
+        Coverage, Directory, FileObserver, Index, MountKey, Mounts, Outcome, ProcessObserver,
+        Reason, RegistryStatus, Request, ResourceUse, Source, process::Use,
     },
     storage::{AllocId, ChildSpec, NodeId, RootRecord, RootStatus, ScanBuilder, State},
     targets::{ConfigRead, resolve_observed},
@@ -155,7 +155,7 @@ impl Replay {
 // and process associations are controls, never observations of the host.
 impl FileObserver for Replay {
     fn mounts(&self) -> Result<Mounts, i32> {
-        Ok(Mounts::from([("/".into(), [1, 1])]))
+        Ok(Mounts::from([("/".into(), MountKey::fsid([1, 1]))]))
     }
     fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<RegistryContext> {
         (!self.missing_context).then(|| registry(stop))
@@ -188,8 +188,10 @@ impl ProcessObserver for Replay {
             found(
                 index[&object][0],
                 ResourceUse {
-                    pid: 42,
-                    start: (1, 0),
+                    holder: sweep::qualify::process::Holder::Pinned {
+                        pid: 42,
+                        start: sweep::qualify::process::Start::Epoch { secs: 1, micros: 0 },
+                    },
                     object: if usage == Use::WeakAssociation {
                         AllocId { btime: 0, ..object }
                     } else {

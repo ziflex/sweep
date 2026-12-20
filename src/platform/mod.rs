@@ -16,6 +16,7 @@ pub mod linux;
 #[cfg(unix)]
 pub mod localtime;
 pub mod mountinfo;
+pub mod procfs;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod signals;
 
@@ -528,7 +529,7 @@ impl Platform {
 
     /// Live inspection of Review candidates (file and process observers).
     pub const fn live_inspection(self) -> bool {
-        matches!(self, Platform::Darwin)
+        matches!(self, Platform::Darwin | Platform::Linux)
     }
 
     /// The explorer describes its manual Sweep (keys, help, Selection

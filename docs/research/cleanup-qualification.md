@@ -234,6 +234,50 @@ was unavailable for the shared mapping. Same-device mount transitions,
 precise order permutations and PID reuse remain synthetic controls.
 The experiment used no privileged mounts or cross-user fixtures.
 
+## LINUX.3 native experiments
+
+Observed on a Linux 6.18 x86-64 virtual machine, ext4 with birth times on a
+virtio disk, pinned Rust 1.100.1, debug test binaries. Every case ran as an
+unprivileged user created for the run, and again as root where noted.
+Fixtures live in fresh temporary directories; the fixture processes are the
+test binary re-executed in a child mode. Reproduce with
+`cargo test --locked --test linux_processes -- --nocapture`,
+`cargo test --locked --lib platform::linux:: -- --nocapture` and the
+ignored mount suite (`scripts/linux_mounts.sh`).
+
+| Interface | Contract and observed result |
+|---|---|
+| `openat2(O_PATH, RESOLVE_NO_SYMLINKS)`, `statx`, `"."` open | Component walks matched anchors; a replaced directory was `Replaced`, a link inserted in the path a kind change, growth beyond the reviewed count `IncompleteWalk`. A child removed between `getdents64` and `statx` changed the directory; a directory removed during enumeration surfaced `ENOENT` and never matched. An unsearchable directory was denied for the unprivileged user. |
+| `fstatfs`, `FS_IOC_GETFLAGS` | ext4 directories without `FS_CASEFOLD_FL` confirmed their names. The casefold fixture needs a kernel with Unicode support; this kernel lacked it, so the casefolded case was not observed here and is left to the ignored suite where the fixture can be built. |
+| `/proc/self/mountinfo`, `STATX_MNT_ID`, `STATX_ATTR_MOUNT_ROOT` | A loop-mounted ext4 inside a unit was a boundary; the unit's own tree was not. A mount stacked on an ancestor gave a two-ID stack and no change. |
+| `/proc/<pid>/stat` | Field 22 after the last `)` gave a nonzero start time for every examined process. A reaped child turned the second read into `ENOENT` through the held directory: lost, nothing published. |
+| `fd/<n>` with `statx`, `fdinfo/<n>` | The magic link resolved to the open object with its birth time, also for a file unlinked while open. `fdinfo` reported `flags`, `mnt_id` and `ino` matching the examination; `O_ACCMODE` separated read-only, write-only and read-write descriptors. |
+| `cwd`, `root` | The working directory matched the selected directory by allocation identity. |
+| `maps` | A shared read-write mapping with its descriptor closed appeared with device and inode only and stayed a weak association; the unit stayed insufficient, not blocked. |
+| `/proc/locks` | A shared `flock` on a hard link outside the unit appeared with the holder's PID and was reported as a weak lock association, alongside the read descriptor that held it. |
+| Denial | A non-dumpable child of the same user refused `cwd`, `fd` and `maps` (`EACCES`): denied. As the unprivileged user, 92 of 94 listed processes belonged to root and were denied once each; as root, the kernel still refused the records of a few processes. |
+| PID namespace, `hidepid` | In a new PID namespace with its own procfs, one process was listed and coverage was partial. A procfs mounted `hidepid=invisible` also made coverage partial. With a new PID namespace but the parent's procfs, the self-check failed and coverage was unavailable. These cases need root to set up and run in CI. |
+
+The native workflow resolved the fixture registry twice (snapshot and live
+replay) with equal locations, scanned five Cargo projects, planned, selected
+and inspected them through `tui::live::native`. All unchanged units matched
+identity, membership, boundary and policy evidence and were insufficient:
+writer absence and application stop stayed indeterminate. A fixture child
+held a working directory, a read descriptor, a writable descriptor, a shared
+mapping and a lock, each through names outside the units; the units were
+blocked, blocked, blocked with the writer requirement unsatisfied,
+insufficient (weak), and blocked by the read descriptor. Exit during the
+inventory, cancellation and drift (removed manifest, added name, replaced
+allocation, changed metadata, denied directory) behaved as on macOS. No
+unit was established in any run, and the descriptor count returned to its
+initial value. The system temporary directory is a registered location, so
+the fixture home lives in Cargo's per-target temporary directory.
+
+Limitations: one kernel, one filesystem and one interval. Thread-level
+descriptor tables, other PID namespaces' processes and processes hidden by
+`hidepid` are not examined; an exited lock holder or a lock taken between
+reads is not detected. See [timings](../performance.md#linux-live-qualification).
+
 ## Task 7a.R1 registry reconstruction
 
 The [E5 coverage experiments](https://github.com/ziflex/sweep/blob/980ec94902134ff4c0736e792eb406194fb30fad/docs/research/execution-safety/experiments.md#e5--qualification-coverage)

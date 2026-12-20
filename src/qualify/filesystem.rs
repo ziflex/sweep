@@ -12,8 +12,33 @@ use std::path::{Path, PathBuf};
 use std::sync::Weak;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Kernel mount locations with filesystem ids, using the kernel's path bytes.
-pub type Mounts = BTreeMap<PathBuf, [i32; 2]>;
+/// Kernel mount locations, using the kernel's path bytes, each with an
+/// opaque key. Evidence only compares keys for equality and presence.
+pub type Mounts = BTreeMap<PathBuf, MountKey>;
+
+/// What the kernel reports at one mount location, comparable between two
+/// samples of the mount table. Darwin wraps the `fsid_t` of the single
+/// mount at a path. Linux keeps the ordered stack of mount IDs that
+/// mountinfo lists at that path: a stacked mount is normal there, and its
+/// `statfs` `f_fsid` is filesystem-defined, so it is never used.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MountKey(Repr);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Repr {
+    Fsid([i32; 2]),
+    Stack(Vec<u64>),
+}
+impl MountKey {
+    /// A Darwin filesystem id.
+    pub fn fsid(id: [i32; 2]) -> Self {
+        Self(Repr::Fsid(id))
+    }
+    /// Linux mount IDs at one mount point, in mount-table order (the last
+    /// is the visible one).
+    pub fn stack(ids: Vec<u64>) -> Self {
+        Self(Repr::Stack(ids))
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Directory {
     pub meta: Meta,

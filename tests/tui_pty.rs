@@ -93,8 +93,9 @@ fn explore_draws_and_q_restores_the_terminal() {
     assert_restored(&pty, &before);
 }
 
-/// Linux: `W` and `L` explain that the explorer is read-only, with or
-/// without a selection; Largest Files, Review and help stay available.
+/// Linux: `W` explains that the explorer is read-only, with or without a
+/// selection; Largest Files, Review and help stay available, and `L` needs
+/// a selected unit.
 #[cfg(target_os = "linux")]
 fn linux_read_only_explorer(pty: &mut Pty) {
     let footer = |s: &str| s.lines().nth(29).unwrap_or_default().to_owned();
@@ -117,7 +118,9 @@ fn linux_read_only_explorer(pty: &mut Pty) {
     });
     pty.send(b"V");
     pty.send(b"L");
-    pty.wait_screen(100, 30, |s| s.contains("live inspection is not available"));
+    pty.wait_screen(100, 30, |s| {
+        s.contains("only potential cleanup candidates can be selected")
+    });
     // A lone Esc followed at once by a key would read as an Alt chord.
     pty.send(b"\x1b");
     pty.wait_screen(100, 30, |s| s.contains("READ-ONLY REVIEW"));
@@ -125,6 +128,79 @@ fn linux_read_only_explorer(pty: &mut Pty) {
     pty.wait_screen(100, 30, |s| s.contains("\u{250c} Help"));
     pty.send(b"\x1b");
     pty.wait_screen(100, 30, |s| !s.contains("\u{250c} Help"));
+}
+
+/// A Cargo project outside the system temporary directory (a registered
+/// location that would block its unit).
+#[cfg(target_os = "linux")]
+fn cargo_home() -> (tempfile::TempDir, PathBuf) {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let h = std::fs::canonicalize(d.path()).unwrap();
+    let target = h.join("projects/app/target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(
+        h.join("projects/app/Cargo.toml"),
+        b"[package]\nname = \"fixture\"\nversion = \"0.0.1\"\n",
+    )
+    .unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), b"fixture").unwrap();
+    std::fs::write(target.join("debug/out"), vec![1u8; 64 * 1024]).unwrap();
+    (d, h)
+}
+
+/// LINUX.3: `L` runs the native observers on a real Cargo unit and reports
+/// interval-scoped evidence; nothing is established. Quitting, and SIGTERM
+/// during an inspection, restore the terminal.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_live_inspection_reports_and_restores() {
+    for signal in [false, true] {
+        let (_d, h) = cargo_home();
+        let mut pty = Pty::open(120, 40);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let child = sweep(&h)
+            .args(["explore", "projects"])
+            .stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(pty.stdio())
+            .spawn()
+            .unwrap();
+        pty.wait_for(ENTER_ALT);
+        pty.wait_for(b" sweep ");
+        // Review needs the classification of the finished scan.
+        pty.wait_screen(120, 40, |s| s.contains("rust/project"));
+        pty.send(b"7");
+        pty.wait_screen(120, 40, |s| {
+            s.contains("READ-ONLY REVIEW") && s.contains("projects/app/target")
+        });
+        pty.send(b"A");
+        pty.send(b"V");
+        pty.wait_screen(120, 40, |s| {
+            s.lines().nth(39).is_some_and(|k| k.contains("L inspect"))
+        });
+        pty.send(b"L");
+        if signal {
+            Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status()
+                .unwrap();
+            let status = wait_exit(child);
+            pty.drain();
+            assert_eq!(status.code(), Some(130));
+            assert_restored(&pty, &before);
+            continue;
+        }
+        pty.wait_screen(120, 40, |s| {
+            s.contains("Completed live observations")
+                && s.contains("projects/app/target · Insufficient ·")
+                && !s.contains("Established")
+        });
+        pty.send(b"q");
+        let status = wait_exit(child);
+        pty.drain();
+        assert_eq!(status.code(), Some(0));
+        assert_restored(&pty, &before);
+    }
 }
 
 #[test]

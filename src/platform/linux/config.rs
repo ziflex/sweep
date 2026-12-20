@@ -155,6 +155,13 @@ impl Namespace for Native {
     }
 }
 
+/// The bound observation of one configuration file for live qualification
+/// (`live`): an explicitly relative path cannot be bound independently
+/// and is never taken against the working directory.
+pub(crate) fn observe(path: &Path, stop: &dyn Fn() -> bool) -> Result<ConfigRead, Error> {
+    walk::observe(&Native, path, stop, &mut |_| {})
+}
+
 /// Reads one configuration file for target discovery: the bounded,
 /// identity-verified read of the configuration read contract. Relative
 /// paths (explicit environment settings) are taken against the working

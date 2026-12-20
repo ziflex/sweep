@@ -103,6 +103,10 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Tests (CLI, explorer goldens, pseudoterminal and probe suites included)
         shell: bash
+        # The runner's ext4 lets the live observer confirm names and read
+        # birth times: a live fixture that would skip elsewhere fails here.
+        env:
+          SWEEP_LIVE_FIXTURES: required
         run: |
           cargo test --locked --all-targets 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 scripts/miri.py --native-log "$RUNNER_TEMP/native.log"
@@ -111,7 +115,14 @@ jobs:
           for t in explore_draws_and_q_restores_the_terminal \
             forced_exit_waits_for_a_restoration_in_progress \
             terminal_capabilities_control_report_progress_and_exploration \
-            linux_explorer_offers_every_view_and_never_sweeps; do
+            linux_explorer_offers_every_view_and_never_sweeps \
+            descriptors_directories_deleted_files_and_mappings \
+            exit_during_inspection_loses_the_process \
+            descriptor_bound_is_incomplete_coverage \
+            denied_processes_are_counted \
+            native_workflow_never_establishes_a_unit \
+            linux_review_runs_one_live_inspection_and_never_sweeps \
+            linux_live_inspection_reports_and_restores; do
             grep -q "test $t ... ok" "$RUNNER_TEMP/native.log" || { echo "::error::$t did not pass"; exit 1; }
           done
           grep -q "probe_pty: selection contract held" "$RUNNER_TEMP/native.log" \
@@ -131,10 +142,29 @@ jobs:
             mounts_capacity_of_the_loop_image mounts_stacked_mount_resolves_to_the_visible_one \
             automount_points_are_never_triggered \
             mode_zero_directory_is_permission_denied \
-            unsearchable_directory_lists_unreadable_entries; do
+            unsearchable_directory_lists_unreadable_entries \
+            mounts_live_boundaries_and_stacks mounts_live_casefold_names_are_unconfirmed; do
             grep -q "test $t ... ok" "$log" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -q "skipping:" "$log"; then echo "::error::a case was skipped"; exit 1; fi
+      - name: Restricted procfs (PID namespace and hidepid, partial coverage)
+        # Root only to create the namespace and the procfs instance; the
+        # observer must report partial coverage in both, never unavailable.
+        shell: bash
+        run: |
+          bin=$(cargo test --locked --test linux_processes --no-run --message-format=json \
+            | jq -r 'select(.target.name == "linux_processes" and .executable != null) | .executable')
+          sudo env SWEEP_PROC_RESTRICTED=1 unshare --pid --fork --mount-proc \
+            "$bin" --ignored --exact restricted_procfs_is_partial_coverage --nocapture \
+            | tee "$RUNNER_TEMP/pidns.log"
+          sudo env SWEEP_PROC_RESTRICTED=1 unshare --mount --propagation private sh -c \
+            'mount -t proc -o hidepid=invisible proc /proc && exec "$0" --ignored --exact restricted_procfs_is_partial_coverage --nocapture' \
+            "$bin" | tee "$RUNNER_TEMP/hidepid.log"
+          for log in pidns hidepid; do
+            grep -q "test restricted_procfs_is_partial_coverage ... ok" "$RUNNER_TEMP/$log.log" \
+              || { echo "::error::$log case did not pass"; exit 1; }
+            if grep -q "skipping:" "$RUNNER_TEMP/$log.log"; then echo "::error::$log case skipped"; exit 1; fi
+          done
       - name: Remove mount fixtures
         if: always()
         run: sudo scripts/linux_mounts.sh teardown "$RUNNER_TEMP/mounts"
@@ -229,6 +259,7 @@ jobs:
         env:
           RUSTFLAGS: -Zsanitizer=address
           RUSTDOCFLAGS: -Zsanitizer=address
+          SWEEP_LIVE_FIXTURES: required
         run: >
           cargo +nightly test --locked --target x86_64-unknown-linux-gnu
           --lib --test linux --test scanner --test cli

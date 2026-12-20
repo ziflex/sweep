@@ -907,6 +907,29 @@ path length. These counts exclude fixed unit and check fields, process hits
 and temporary traversal memory. The permanent order and saturation regressions
 verify the bound without timing thresholds.
 
+### Linux live qualification
+
+Linux 6.18 x86-64 virtual machine, ext4, pinned Rust 1.100.1, debug test
+binaries, run as an unprivileged user. Times are milliseconds from three
+runs of `native_workflow_never_establishes_a_unit` (five units, one
+production inventory each). Denied counts processes, once each.
+
+| Scenario | Listed | Identified | Denied | Lost | Incomplete | Filesystem | Replay | Inventory | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Stable | 94 | 94 | 92 | 0 | 0 | 7.9–8.5 | 2.3–2.6 | 2.8–26.4 | 13.1–37.2 |
+| Active child | 95 | 95 | 92 | 0 | 0 | 7.7–9.7 | 2.4–3.2 | 3.0–3.4 | 13.2–16.4 |
+| Child exit | 95 | 94 | 92 | 1 | 1 | 7.6–8.1 | 2.4–2.5 | 3.1–3.3 | 13.3–13.9 |
+| Cancelled | 94 | 3 | 3 | 0 | 2 | 7.7–8.0 | 2.4–2.5 | 0.43–0.46 | 10.6–10.9 |
+| Drift | 94 | 94 | 92 | 0 | 0 | 7.5–8.5 | 2.4–2.8 | 2.7–2.7 | 12.6–14.2 |
+
+The first inventory of a run includes cold procfs reads. One controlled
+process (descriptors, working and root directories, maps, both identity
+reads) took 0.28–0.40 ms. `timings_for_scoped_workloads` (three units, 556
+entries, injected quiet process observer) took 29.0–30.8 ms total,
+27.5–29.1 ms filesystem and 1.4–1.7 ms policy; the whole test binary peaked
+at 13,008 KiB RSS. Descriptors returned to four after every workflow run.
+As on macOS, these figures describe one host and interval.
+
 ## Registry reconstruction
 
 Local macOS 26.7.3 arm64, Rust 1.100.1, test profile, disposable home,
