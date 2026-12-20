@@ -328,6 +328,7 @@ pub(super) fn rules() -> Vec<Rule> {
             scope: Scope::Entry,
             confidence: Confidence::Inferred,
             opaque: false,
+            only: None,
             place: Place::ProjectRoot(*m),
             entry: Expect::DIR,
             source: root_source(*m),

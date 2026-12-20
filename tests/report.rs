@@ -678,7 +678,11 @@ fn artifacts_report_of(
         read_file: &|_| None,
         probe: None,
     });
-    let locs = Locations::from_targets(std::path::Path::new("/h"), &targets);
+    let locs = Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/h"),
+        &targets,
+    );
     let cls = classify(&res, &locs, 1, &|| false).unwrap();
     let sum = Summary::compute(&res, &cls, &|| false).unwrap();
     report::build_artifacts(
@@ -725,7 +729,11 @@ fn artifacts_report_respects_claude_config_override() {
             read_file: &|_| None,
             probe: None,
         });
-        let locs = Locations::from_targets(std::path::Path::new("/h"), &targets);
+        let locs = Locations::from_targets(
+            sweep::platform::Platform::Darwin,
+            std::path::Path::new("/h"),
+            &targets,
+        );
         let cls = classify(&res, &locs, 1, &|| false).unwrap();
         let sum = Summary::compute(&res, &cls, &|| false).unwrap();
         let opts = report::ArtifactOptions {
@@ -767,7 +775,11 @@ fn artifacts_report_refuses_derived_data_of_another_scan() {
     let a = scan_fs(artifacts_fixture(), &["/h"]);
     let b = scan_fs(artifacts_fixture(), &["/h"]);
     assert_eq!(a.len(), b.len());
-    let locs = Locations::from_targets(std::path::Path::new("/h"), &[]);
+    let locs = Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/h"),
+        &[],
+    );
     let (ca, cb) = (
         classify(&a, &locs, 1, &|| false).unwrap(),
         classify(&b, &locs, 1, &|| false).unwrap(),
@@ -987,7 +999,11 @@ fn pl26_and_pl27_plan_report_goldens_and_lossless_paths() {
         .file("/work/inferred/Cargo.toml", 2, 128)
         .mkdir_all("/work/inferred/target");
     let scan = scan_fs(fs, &["/work"]);
-    let loc = sweep::classify::Locations::from_targets(std::path::Path::new("/work"), &[]);
+    let loc = sweep::classify::Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/work"),
+        &[],
+    );
     let cls = sweep::classify::classify(&scan, &loc, 0, &|| false).unwrap();
     let plan = sweep::plan::Plan::build(&scan, &cls, &|| false).unwrap();
     let mut selection = plan.selection();
@@ -1094,6 +1110,7 @@ fn pa18_empty_and_diagnostic_only_plans() {
         }
         let scan = scan_fs(fs, &["/home"]);
         let loc = sweep::classify::Locations {
+            platform: Some(sweep::platform::Platform::Darwin),
             home: b"/home".to_vec(),
             targets: vec![(
                 "ai.codex.home",

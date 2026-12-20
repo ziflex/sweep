@@ -392,6 +392,12 @@ pub fn registry_ids(platform: Platform) -> Vec<&'static str> {
     registry::defs(platform).iter().map(|d| d.id).collect()
 }
 
+/// Ids of the context locations of `platform` (personal folders named by
+/// configuration): classification anchors, never scan roots.
+pub fn context_ids(platform: Platform) -> Vec<&'static str> {
+    registry::context(platform).iter().map(|d| d.id).collect()
+}
+
 /// Status of a target location, determined by `lstat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {

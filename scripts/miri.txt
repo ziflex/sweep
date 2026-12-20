@@ -5,8 +5,11 @@ classify::model::tests::names_round_trip
 
 A rule-table Check typed anchors, descriptor kinds and rule keys before indexed lookups.
 classify::rules::tests::anchors_exist_in_the_target_registry
+classify::rules::tests::applicable_rules_count_each_platform
 classify::rules::tests::described_entry_kinds_are_audited
 classify::rules::tests::ids_are_unique_and_well_formed
+classify::rules::tests::location_rules_on_linux_cite_linux_evidence
+classify::rules::tests::offered_ecosystems_match_the_rules
 
 C rule-docs Repeated Markdown searches check published rule IDs and sources. The live rule table stays covered.
 classify::rules::tests::rules_are_documented
@@ -64,9 +67,12 @@ classify::tests::generic_names_are_never_classified_alone
 classify::tests::git_directories_and_worktree_files_are_both_repository_data
 classify::tests::gradle_build_needs_gradle_markers
 classify::tests::incorrectly_typed_corroboration_does_not_raise_confidence
+classify::tests::linux_rules_describe_a_linux_context
+classify::tests::linux_temporary_directories_are_labelled
 classify::tests::markers_without_metadata_prove_nothing
 classify::tests::nested_projects_and_monorepos
 classify::tests::node_modules_by_evidence
+classify::tests::platform_rules_fire_only_in_their_platform_context
 classify::tests::project_markers_inside_opaque_stores_do_not_create_projects
 classify::tests::registered_locations_and_layouts
 classify::tests::registered_locations_occupied_by_the_wrong_kind_are_not_labelled
@@ -88,6 +94,7 @@ classify::tests::derived_data_is_bound_to_one_scan_result
 classify::tests::effective_agrees_with_the_summary_walk_on_every_entry
 classify::tests::engine_reads_only_the_result
 classify::tests::every_consumer_agrees_with_effective_on_every_entry
+classify::tests::linux_classification_is_independent_of_tree_layout
 classify::tests::review_classification_rejects_foreign_point_lookups
 classify::tests::shared_and_cloned_representations_keep_their_binding
 
@@ -271,6 +278,7 @@ policy::tests::p6_inherited_classification_is_never_regenerable
 policy::tests::p7_contextual_labels_never_qualify_the_enclosing_artifact
 policy::tests::p8_unknown_tool_version_requires_establishing_it
 policy::tests::p9_unverified_layouts_stay_conditional_or_restrictive
+policy::tests::personal_folders_named_by_user_dirs_are_protected_on_linux
 policy::tests::policies_follow_the_kind_of_what_they_describe
 
 C debug-text A4 scans derived Debug strings. The unrelated-trees metamorphic test assesses the same rich scan with the same release.

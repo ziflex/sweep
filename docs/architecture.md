@@ -954,9 +954,12 @@ configuration, discovers targets or touches the terminal. A route the
 platform does not offer is a usage error (exit 2, nothing on stdout). On
 Linux, `--metadata-backend` and `--cross-devices` are always refused, and
 this release offers `version`, help, `scan` (default targets or paths),
-`files` and `targets`, with `--probe`; the explorer (including a bare
-`sweep` that would open it), `artifacts`, `plan` and `disk` are refused and
-hidden from help. Help on Linux describes Linux and names no macOS location; macOS help
+`files`, `artifacts`, `plan` and `targets`, with `--probe`; the explorer
+(including a bare `sweep` that would open it) and `disk` are refused and
+hidden from help. Classification rules that describe one platform's
+convention carry it (`Rule::only`), and `classify::Locations` carries the
+run's platform from the target resolution, so a macOS rule never fires in a
+Linux context and the reverse (docs/classification.md, *Platforms*). Help on Linux describes Linux and names no macOS location; macOS help
 is the derived text, unchanged.
 
 The provider factory returns `cli::ProviderError`: `Usage` for a rejected

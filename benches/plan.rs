@@ -31,7 +31,7 @@ fn scan(fs: MemFs, paths: Vec<PathBuf>, exclude: &[String]) -> (ScanResult, Clas
     let res = Engine::new(fs, 4)
         .scan(&options, &CancelToken::new(), None)
         .unwrap();
-    let locations = Locations::from_targets(Path::new("/"), &[]);
+    let locations = Locations::from_targets(sweep::platform::Platform::Darwin, Path::new("/"), &[]);
     let cls = classify(&res, &locations, 0, &|| false).unwrap();
     (res, cls)
 }
@@ -119,6 +119,7 @@ fn benchmark_group(c: &mut Criterion) {
     }
     let (home, _) = scan(fs, vec!["/home".into()], &[]);
     let loc = Locations {
+        platform: Some(sweep::platform::Platform::Darwin),
         home: b"/home".to_vec(),
         targets: vec![("ai.claude.home", b"/home/.claude".to_vec(), Source::Default)],
     };
@@ -179,7 +180,7 @@ fn competing(pairs: usize) -> (ScanResult, Classification) {
         }
     }
     let scan = builder.finish(Vec::new(), ScanInfo::default());
-    let loc = Locations::from_targets(Path::new("/"), &[]);
+    let loc = Locations::from_targets(sweep::platform::Platform::Darwin, Path::new("/"), &[]);
     let cls = classify(&scan, &loc, 0, &|| false).unwrap();
     (scan, cls)
 }

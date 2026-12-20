@@ -427,7 +427,7 @@ pub fn build_artifacts(
         }),
         classification: ClassificationSection {
             ruleset_version: crate::classify::rules::RULESET_VERSION,
-            rules: crate::classify::rules::all().len(),
+            rules: crate::classify::rules::applicable(cls.platform()),
             group_by: o.group_by.as_str(),
             ecosystems: o.selector.ecosystems.iter().map(|e| e.as_str()).collect(),
             kinds: o.selector.kinds.iter().map(|k| k.as_str()).collect(),

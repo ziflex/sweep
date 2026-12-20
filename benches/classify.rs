@@ -230,6 +230,7 @@ fn build(root: Dir, s: &Shape) -> Arc<ScanResult> {
 
 fn locations() -> Locations {
     Locations {
+        platform: Some(sweep::platform::Platform::Darwin),
         home: b"/r/home".to_vec(),
         targets: Vec::new(),
     }
@@ -773,7 +774,11 @@ fn registered_locations() -> Locations {
         read_file: &|_| None,
         probe: None,
     });
-    Locations::from_targets(std::path::Path::new("/r/home"), &targets)
+    Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/r/home"),
+        &targets,
+    )
 }
 
 /// Resolution of registered locations: a large home with several tool

@@ -541,6 +541,7 @@ is the model; members are named in the next column.
 | `ai.user-extensions` | protected | unsupported | unresolved | — | `claude.skills`, `claude.commands`, `claude.agents`, `codex.skills`, `codex.prompts` | unit contents | permanent loss | loss acknowledged | `claude-code-docs`, `codex-source` |
 | `ai.settings` | protected | unsupported | whole | — | `claude.settings`, `claude.global-config`, `claude.config-dir-global-config`, `codex.config`, `claude-desktop.config` | unit contents | configuration reset, authentication reset, permanent loss | loss acknowledged | `claude-code-docs`, `claude-code-experiment`, `codex-source` |
 | `personal-data` | protected | unsupported | unresolved | — | `personal.documents`, `personal.desktop`, `personal.downloads`, `personal.pictures`, `personal.movies`, `personal.music`, `personal.mail`, `personal.messages`, `personal.device-backups`, `cloud.icloud-drive`, `cloud.provider-storage` | unit contents | permanent loss | loss acknowledged | `macos-conventions` |
+| `personal-data.xdg` | protected | unsupported | unresolved | — | `personal.xdg-desktop`, `personal.xdg-download`, `personal.xdg-documents`, `personal.xdg-music`, `personal.xdg-pictures`, `personal.xdg-videos` | unit contents | permanent loss | loss acknowledged | `xdg-user-dirs` (layout), `xdg-user-folders` |
 | `ai.transcripts` | retain | coordinated | unresolved | — | `codex.sessions`, `codex.archived-sessions` | unit contents, application index | session history loss, permanent loss, application inconsistency | application stopped, loss acknowledged | `codex-source` |
 | `ai.prompt-history` | retain | unsupported | whole | — | `claude.history`, `codex.history` | unit contents | session history loss | loss acknowledged | `claude-code-docs`, `codex-source` |
 | `claude.user-work` | retain | unsupported | unresolved | — | `claude.plans`, `claude.tasks`, `claude.uploads` | unit contents, application index | permanent loss | loss acknowledged, no active session | `claude-code-docs` |
@@ -611,6 +612,22 @@ version-specific affirmative policy is at least `conditional`,
   directory, the Codex plugin cache), files appended to by running
   processes without stated removal behaviour (`codex.logs`), and the Codex
   log database (what Codex does when it is missing is not established).
+
+**Linux.** The table is the same on every platform; what differs is
+which rules can fire (docs/classification.md, *Platforms*).
+
+* `personal-data.xdg` protects the folders `user-dirs.dirs` names
+  (`xdg-user-dirs` for the layout, `xdg-user-folders` for the
+  consequences); the macOS `personal-data` rules do not fire on Linux.
+* The Linux XDG, temporary-directory and editor rules have no policy and
+  resolve to `unknown`. A unit below one of them (a Cargo `target` in a
+  project under `/tmp`) is restricted by that context, as below macOS's
+  temporary folders.
+* `rust.target` keeps `cargo-book` evidence, which is release- and
+  platform-independent (the build directory and its removal as a whole);
+  the removal-scope experiments behind the Sweep operation were run on
+  macOS only. Linux has no execution surface: `plan` and Review describe,
+  and live qualification and removal are not available there.
 
 **Why the inventory changed (Task 4b).**
 

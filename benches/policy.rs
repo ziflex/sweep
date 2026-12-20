@@ -249,7 +249,11 @@ fn locations() -> Locations {
         read_file: &|_| None,
         probe: None,
     });
-    Locations::from_targets(std::path::Path::new("/r/home"), &targets)
+    Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new("/r/home"),
+        &targets,
+    )
 }
 
 fn full_run() -> bool {
@@ -570,7 +574,11 @@ fn home_locations(home: &str) -> Locations {
         read_file: &|_| None,
         probe: None,
     });
-    Locations::from_targets(std::path::Path::new(home), &targets)
+    Locations::from_targets(
+        sweep::platform::Platform::Darwin,
+        std::path::Path::new(home),
+        &targets,
+    )
 }
 
 /// Finds an absolute path through the result's entry points.

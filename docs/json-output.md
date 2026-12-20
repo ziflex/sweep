@@ -143,11 +143,16 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
 
 * `scan`, `presentation`, `totals`, `issues`: as in `scan`.
 * `classification`: `{ruleset_version, rules, group_by, ecosystems?, kinds?, unclassified_only?, classify_ms}`.
-  `classify_ms` includes grouping.
+  `classify_ms` includes grouping. `rules` counts the rules that can fire
+  on the run's platform (platform-neutral rules and that platform's own).
   `ruleset_version` changes when a rule's meaning changes; new rules do not
   change it. The current version is **4**. Version 2 introduced typed evidence and version 3
   qualified additional tool layouts. Version 4 requires an environment-resolved Claude
   configuration directory to recognize its nested global configuration file.
+  On Linux the rule set adds rules and the ecosystem value `linux` (XDG
+  directories, `/tmp`, `/var/tmp`); macOS documents never contain it, and
+  Linux documents never contain macOS-only rules
+  ([platforms](classification.md#platforms)).
 * `accounting`: `{attribution: "exclusive", reconciles, partition_complete,
   scan_allocated_bytes, attributed_allocated_bytes, unclassified?, groups}`.
   Each entry's own bytes are in exactly one group, so `groups` plus

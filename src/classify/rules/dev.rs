@@ -462,7 +462,8 @@ pub(super) static RULES: &[Rule] = &[
         "Caskroom",
         BREW
     )
-    .opaque(),
+    .opaque()
+    .darwin(),
     // ---- Apple developer tools
     target!(
         "apple.developer-home",
@@ -723,6 +724,7 @@ pub(super) static RULES: &[Rule] = &[
         ".vscode/extensions",
         IDE
     )
-    .opaque(),
+    .opaque()
+    .darwin(),
     // Registered targets that only need a generic description live in macos.rs.
 ];

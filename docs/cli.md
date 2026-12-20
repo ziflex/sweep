@@ -56,13 +56,19 @@ read-only on Linux; nothing is ever deleted.
 
 This release offers default-target reports (bare `sweep` when output is not
 an interactive terminal, `sweep scan` without paths), `sweep targets`,
-`sweep scan PATH...`, `sweep files [PATH...]` (default: your home
-directory), `sweep version` and help. The default targets are the
+`sweep scan PATH...`, `sweep files [PATH...]`, `sweep artifacts [PATH...]`
+and `sweep plan [PATH...]` (default: your home directory), `sweep version`
+and help. The default targets are the
 [Linux table](targets.md#linux): XDG base directories, package managers,
 toolchains, AI tool data, `/tmp` and `/var/tmp`. `--probe` asks `go`, `npm`
-and `brew` as on macOS. The explorer (also bare `sweep` on an interactive
-terminal), `artifacts`, `plan` and `disk` are usage errors (exit 2) and are
-hidden from Linux help. `files` accepts `--probe` for compatibility and runs
+and `brew` as on macOS. `artifacts` uses the Linux layouts
+([classification](classification.md#platforms)): the `linux` ecosystem
+(XDG directories, `/tmp`, `/var/tmp`), editor data below the XDG
+directories, and personal folders only where `user-dirs.dirs` names them;
+Linux help lists the ecosystems that can occur there. `plan` describes the
+same Cargo units as on macOS; live qualification and removal are not
+available. The explorer (also bare `sweep` on an interactive terminal) and
+`disk` are usage errors (exit 2) and are hidden from Linux help. `files` accepts `--probe` for compatibility and runs
 no tool, as on macOS. `--metadata-backend` and
 `--cross-devices` are macOS-only usage errors: a scan stays on the filesystem
 of each path, so name a mounted filesystem's path to scan it.

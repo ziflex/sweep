@@ -486,6 +486,7 @@ fn review(c: &mut Criterion) {
             .unwrap(),
     );
     let loc = Locations {
+        platform: Some(sweep::platform::Platform::Darwin),
         home: b"/r".to_vec(),
         targets: vec![(
             "ai.claude.home",

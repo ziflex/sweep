@@ -14,15 +14,19 @@ const LINUX_LONG_ABOUT: &str =
 On Linux, 'sweep' (or 'sweep scan') reports on the default targets (XDG
 directories, package managers, toolchains, AI tool data, temporary
 directories) and 'sweep targets' lists them. 'sweep scan PATH...' reports on
-directories you name and 'sweep files [PATH...]' lists the largest files
-(default: your home directory). The explorer and the other reports are not
-available on Linux yet.";
+directories you name, 'sweep files [PATH...]' lists the largest files,
+'sweep artifacts [PATH...]' labels what tools and projects keep there and
+'sweep plan [PATH...]' describes potential Cargo cleanup units (default:
+your home directory). The explorer and 'sweep disk' are not available on
+Linux yet.";
 
 const LINUX_EXAMPLES: &str = "Examples:
   sweep
   sweep --json
   sweep scan ~/src --depth 2
-  sweep files ~ --min-size 500MB";
+  sweep files ~ --min-size 500MB
+  sweep artifacts ~/src --ecosystem rust,node
+  sweep plan ~/src --json";
 
 const LINUX_SCAN_EXAMPLES: &str = "Examples:
   sweep scan
@@ -30,8 +34,35 @@ const LINUX_SCAN_EXAMPLES: &str = "Examples:
   sweep scan ~/.cache --depth 3 --top 30
   sweep scan --min-size 100MB --json";
 
+const LINUX_PLAN: &str =
+    "With no paths, scans your home directory. Only recognized Cargo build output
+can be a potential cleanup unit. Diagnostic counts cover the full plan.
+Detailed rows prioritize potential units, then blocked and excluded profile units.
+On Linux the plan only describes: live qualification and removal are not available.";
+
+/// `artifacts` examples and names for Linux: only the ecosystems whose
+/// rules can describe something there.
+fn linux_artifacts_help() -> String {
+    let ecosystems: Vec<&str> = crate::classify::Ecosystem::offered(Platform::Linux)
+        .iter()
+        .map(|e| e.as_str())
+        .collect();
+    format!(
+        "Examples:
+  sweep artifacts ~/src
+  sweep artifacts ~ --ecosystem rust,node --min-size 500MB
+  sweep artifacts ~/src --group-by kind --json
+  sweep artifacts ~ --unclassified --min-size 1GB
+
+Ecosystems: {}.
+Kinds: {}.",
+        ecosystems.join(", "),
+        crate::classify::Kind::names()
+    )
+}
+
 /// Subcommands Linux does not offer yet; hidden from help and refused.
-const LINUX_PENDING: &[&str] = &["explore", "artifacts", "plan", "disk"];
+const LINUX_PENDING: &[&str] = &["explore", "disk"];
 
 /// The parser with help for `platform`. macOS keeps the derived text.
 pub(super) fn command(platform: Platform) -> clap::Command {
@@ -57,6 +88,8 @@ fn linux(cmd: clap::Command) -> clap::Command {
             let s = s.mut_args(hide_flags);
             match s.get_name() {
                 "scan" => s.after_help(LINUX_SCAN_EXAMPLES),
+                "artifacts" => s.after_help(linux_artifacts_help()),
+                "plan" => s.after_help(LINUX_PLAN),
                 name if LINUX_PENDING.contains(&name) => s.hide(true),
                 _ => s,
             }
@@ -132,12 +165,16 @@ pub(super) fn gate(platform: Platform, cli: &Cli, explores: bool) -> Res {
 fn linux_pending(cli: &Cli, explores: bool) -> Res {
     let name = match &cli.cmd {
         None if explores => Some("explore"),
-        None | Some(Cmd::Scan { .. } | Cmd::Files { .. } | Cmd::Targets { .. } | Cmd::Version) => {
-            None
-        }
+        None
+        | Some(
+            Cmd::Scan { .. }
+            | Cmd::Files { .. }
+            | Cmd::Artifacts { .. }
+            | Cmd::Plan { .. }
+            | Cmd::Targets { .. }
+            | Cmd::Version,
+        ) => None,
         Some(Cmd::Explore { .. }) => Some("explore"),
-        Some(Cmd::Artifacts { .. }) => Some("artifacts"),
-        Some(Cmd::Plan { .. }) => Some("plan"),
         Some(Cmd::Disk { .. }) => Some("disk"),
     };
     match name {
@@ -239,6 +276,10 @@ mod tests {
             &["files", "--probe"],
             &["targets"],
             &["targets", "--json", "--probe"],
+            &["artifacts"],
+            &["artifacts", "/x", "--ecosystem", "linux", "--probe"],
+            &["plan"],
+            &["plan", "/x", "--json"],
         ] {
             assert_eq!(refusal(Platform::Linux, args), None, "{args:?}");
         }
@@ -275,7 +316,7 @@ mod tests {
         assert!(!linux.contains("macOS"), "{linux}");
         assert!(!linux.contains("--cross-devices"), "{linux}");
         assert!(linux.contains("--probe"), "{linux}");
-        for name in ["scan", "files", "targets", "version"] {
+        for name in ["scan", "files", "artifacts", "plan", "targets", "version"] {
             assert!(linux.contains(&format!("  {name} ")), "{name}: {linux}");
         }
         for name in LINUX_PENDING {
@@ -285,5 +326,39 @@ mod tests {
         assert!(scan.contains("sweep scan ~/.cache --depth 3"), "{scan}");
         assert!(!scan.contains("Library"), "{scan}");
         assert!(!scan.contains("--cross-devices"), "{scan}");
+
+        let artifacts = help(Platform::Linux, &["artifacts", "--help"]);
+        assert!(!artifacts.contains("--cross-devices"), "{artifacts}");
+        let listed = |text: &str| {
+            let at = text.find("Ecosystems: ").unwrap() + "Ecosystems: ".len();
+            let end = at + text[at..].find('.').unwrap();
+            text[at..end]
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let names = |p| {
+            crate::classify::Ecosystem::offered(p)
+                .iter()
+                .map(|e| e.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&artifacts), names(Platform::Linux), "{artifacts}");
+        let mac_artifacts = help(Platform::Darwin, &["artifacts", "--help"]);
+        assert_eq!(
+            listed(&mac_artifacts),
+            names(Platform::Darwin),
+            "{mac_artifacts}"
+        );
+        let plan = help(Platform::Linux, &["plan", "--help"]);
+        assert!(
+            plan.contains("live qualification and removal are not available"),
+            "{plan}"
+        );
+        let mac_plan = help(Platform::Darwin, &["plan", "--help"]);
+        assert!(
+            mac_plan.contains("Review still requires live qualification."),
+            "{mac_plan}"
+        );
     }
 }

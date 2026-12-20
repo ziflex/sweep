@@ -130,6 +130,10 @@ const NPM: EvidenceRef =
     ev(Documented, "npm-docs", &[Layout, Consequences, Lc]).family(Ecosystem::Node);
 const GIT: EvidenceRef = ev(Documented, "git-docs", &[Layout, Consequences, Lc]);
 const MACOS: EvidenceRef = ev(Conventional, "macos-conventions", &[Layout, Consequences]);
+/// Where `user-dirs.dirs` puts the user's folders, read in source.
+const XDG_DIRS: EvidenceRef = ev(SourceConfirmed, "xdg-user-dirs", &[Layout]);
+/// That those folders hold the user's own files: their stated role.
+const XDG_FOLDERS: EvidenceRef = ev(Conventional, "xdg-user-folders", &[Consequences]);
 const CRED_NAMES: EvidenceRef = ev(Documented, "credential-files", &[Layout, Consequences]);
 
 /// Project structure nested in an agent worktree: its consequences are the
@@ -328,6 +332,23 @@ pub(super) static POLICIES: &[Policy] = &[
     .requires(&[LossAcknowledged])
     .evidence(&[MACOS])
     .explain("The user's own documents, messages, backups and synced cloud files."),
+    Policy::new(
+        "personal-data.xdg",
+        &[
+            "personal.xdg-desktop",
+            "personal.xdg-download",
+            "personal.xdg-documents",
+            "personal.xdg-music",
+            "personal.xdg-pictures",
+            "personal.xdg-videos",
+        ],
+        Protected,
+    )
+    .unit(UnitModel::Unresolved)
+    .impacts(&[PermanentInformationLoss])
+    .requires(&[LossAcknowledged])
+    .evidence(&[XDG_DIRS, XDG_FOLDERS])
+    .explain("The user's own folders, as named in user-dirs.dirs."),
     // ---- Retain: authoritative history and state.
     Policy::new(
         "ai.transcripts",

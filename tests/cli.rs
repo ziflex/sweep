@@ -1083,15 +1083,15 @@ fn json_never_follows_symlinks() {
     assert_eq!(e.json()["scan"]["follow_symlinks"], false);
 }
 
-/// Linux offers `version`, help and scans of named paths; every other
-/// route is a usage error decided before any dependency is used.
+/// Linux refuses the routes and flags it does not offer as a usage error
+/// decided before any dependency is used.
 #[test]
 fn linux_refuses_routes_before_any_dependency() {
     let refused: &[&[&str]] = &[
         &["explore", "/home/u/proj"],
-        &["artifacts", "/home/u/proj"],
-        &["plan", "/home/u/proj"],
         &["disk"],
+        &["artifacts", "/home/u/proj", "--cross-devices"],
+        &["plan", "/home/u/proj", "--metadata-backend", "bulk"],
         &["--metadata-backend", "bulk"],
         &["scan", "/home/u/proj", "--metadata-backend", "bulk"],
         &["scan", "/home/u/proj", "--cross-devices"],
@@ -1245,11 +1245,173 @@ fn linux_scans_named_paths_like_darwin() {
     );
 }
 
+/// `dev_fixture` with Linux layouts: the XDG directories, editor data,
+/// a folder `user-dirs.dirs` names, a folder with a macOS personal name,
+/// and a crate with its own `target` in the Cargo registry.
+fn linux_dev_fixture() -> MemFs {
+    let fs = dev_fixture();
+    fs.file("/home/u/.cache/JetBrains/Idea/log/idea.log", 3_000, 4096)
+        .file("/home/u/.cache/fontconfig/f", 2_000, 4096)
+        .file("/home/u/.config/Code/CachedData/c/x", 6_000, 8192)
+        .file("/home/u/.local/share/app/db", 1_000, 4096)
+        .file("/home/u/Docs/report.txt", 5_000, 8192)
+        .file("/home/u/Documents/notes.txt", 5_000, 8192)
+        .file(
+            "/home/u/.cargo/registry/src/idx/dep-1.0/Cargo.toml",
+            100,
+            4096,
+        )
+        .file(
+            "/home/u/.cargo/registry/src/idx/dep-1.0/target/CACHEDIR.TAG",
+            10,
+            4096,
+        )
+        .file(
+            "/home/u/.cargo/registry/src/idx/dep-1.0/target/debug/d",
+            90_000,
+            90_112,
+        );
+    fs
+}
+
+fn linux_env(fs: MemFs) -> Env {
+    let mut e = Env::with(fs);
+    e.platform = Platform::Linux;
+    e.read_file = Some(Arc::new(|p: &Path, _: &dyn Fn() -> bool| {
+        Ok(if p == Path::new("/home/u/.config/user-dirs.dirs") {
+            sweep::targets::ConfigRead::present("XDG_DOCUMENTS_DIR=\"$HOME/Docs\"\n".into())
+        } else {
+            sweep::targets::ConfigRead::absent()
+        })
+    }));
+    e
+}
+
+#[test]
+fn linux_artifacts_label_linux_layouts_and_reconcile() {
+    let mut e = linux_env(linux_dev_fixture());
+    let code = e.run(&["artifacts", "/home/u", "--json", "--top", "0"]);
+    assert_eq!(code, 0, "{}", e.err);
+    let j = e.json();
+    assert_eq!(j["accounting"]["reconciles"], true);
+    assert_eq!(
+        j["classification"]["rules"],
+        sweep::classify::rules::applicable(Some(Platform::Linux))
+    );
+    let mut sum = j["accounting"]["unclassified"]["allocated_bytes"]
+        .as_u64()
+        .unwrap();
+    for g in j["accounting"]["groups"].as_array().unwrap() {
+        sum += g["allocated_bytes"].as_u64().unwrap();
+    }
+    assert_eq!(sum, j["totals"]["allocated_bytes"].as_u64().unwrap());
+    let rows = j["artifacts"].as_array().unwrap();
+    let rule = |p: &str| {
+        rows.iter()
+            .find(|r| r["path"] == p)
+            .map(|r| r["rule"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(rule("/home/u/.cache").as_deref(), Some("linux.xdg-cache"));
+    assert_eq!(
+        rule("/home/u/.cache/JetBrains").as_deref(),
+        Some("ide.jetbrains-cache-xdg")
+    );
+    assert_eq!(
+        rule("/home/u/.config/Code/CachedData").as_deref(),
+        Some("ide.vscode-cached-data-xdg")
+    );
+    assert_eq!(
+        rule("/home/u/Docs").as_deref(),
+        Some("personal.xdg-documents")
+    );
+    assert_eq!(rule("/home/u/Documents"), None);
+    assert_eq!(
+        rule("/home/u/work/app/target").as_deref(),
+        Some("rust.target")
+    );
+    assert_eq!(
+        rule("/home/u/.cargo/registry").as_deref(),
+        Some("rust.registry")
+    );
+    // A crate's own build directory inside the registry is the registry's
+    // contents, not a project artifact.
+    assert_eq!(rule("/home/u/.cargo/registry/src/idx/dep-1.0/target"), None);
+    assert!(
+        rows.iter()
+            .all(|r| !r["rule"].as_str().unwrap().starts_with("macos.")),
+        "{rows:?}"
+    );
+    let linux = j["accounting"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "linux")
+        .unwrap_or_else(|| panic!("no linux group: {j}"));
+    assert_eq!(linux["label"], "Linux system and application data");
+
+    assert_eq!(
+        e.run(&["artifacts", "/home/u", "--json", "--ecosystem", "linux"]),
+        0
+    );
+    let only = e.json();
+    for r in only["artifacts"].as_array().unwrap() {
+        assert_eq!(r["ecosystem"], "linux", "{r}");
+    }
+    assert_eq!(e.run(&["artifacts", "/home/u", "--top", "0"]), 0);
+    assert!(e.out.contains("XDG cache"), "{}", e.out);
+    assert!(!e.out.contains("macOS"), "{}", e.out);
+}
+
+/// Planning does not depend on the platform: the same Cargo units, with
+/// the same evidence, on macOS and Linux; a crate's `target` inside the
+/// Cargo registry is no unit.
+#[test]
+fn linux_plan_matches_darwin_for_cargo_units() {
+    let plan = |platform| {
+        let mut e = linux_env(linux_dev_fixture());
+        e.platform = platform;
+        assert_eq!(
+            e.run(&["plan", "/home/u/work", "--json", "--top", "0"]),
+            0,
+            "{}",
+            e.err
+        );
+        let mut j = e.json();
+        j["scan"]["started_at"] = Value::Null;
+        j["scan"]["duration_ms"] = Value::Null;
+        j
+    };
+    let linux = plan(Platform::Linux);
+    assert_eq!(linux, plan(Platform::Darwin));
+    assert_eq!(linux["read_only"], true);
+    assert_eq!(linux["counts"]["potential"], 1);
+    assert_eq!(linux["candidates"][0]["path"], "/home/u/work/app/target");
+
+    let mut e = linux_env(linux_dev_fixture());
+    assert_eq!(e.run(&["plan", "--json", "--top", "0"]), 0, "{}", e.err);
+    let home = e.json();
+    assert_eq!(home["counts"]["potential"], 1, "{home}");
+    assert!(
+        home["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| !c["path"].as_str().unwrap().contains("/registry/")),
+        "{home}"
+    );
+}
+
 #[test]
 fn linux_help_names_no_macos_location() {
     let mut e = Env::new();
     e.platform = Platform::Linux;
-    for args in [&["--help"][..], &["scan", "--help"], &["help", "scan"]] {
+    for args in [
+        &["--help"][..],
+        &["scan", "--help"],
+        &["help", "scan"],
+        &["artifacts", "--help"],
+        &["plan", "--help"],
+    ] {
         assert_eq!(e.run(args), 0, "{args:?}");
         assert!(e.err.is_empty(), "{}", e.err);
         for word in [
@@ -1352,9 +1514,8 @@ fn binary_linux_routes_and_streams() {
     for args in [
         &[os("--bogus")][..],
         &[os("explore"), root.as_os_str()],
-        &[os("artifacts"), root.as_os_str()],
-        &[os("plan"), root.as_os_str()],
         &[os("disk")],
+        &[os("plan"), root.as_os_str(), os("--cross-devices")],
         &[os("--cross-devices")],
         &[
             os("scan"),
@@ -1888,11 +2049,9 @@ fn binary_runs_no_tools_without_probe() {
         );
         assert!(!log.exists(), "{args:?} launched a tool");
     }
-    if cfg!(target_os = "macos") {
-        let plan = run(&["plan", "--json"]);
-        assert_eq!(plan.status.code(), Some(0));
-        assert!(!log.exists(), "planning executed an external tool");
-    }
+    let plan = run(&["plan", "--json"]);
+    assert_eq!(plan.status.code(), Some(0));
+    assert!(!log.exists(), "planning executed an external tool");
 
     assert!(
         run(&["targets", "--json", "--probe", "--no-probe"])
@@ -2429,6 +2588,132 @@ fn plan_blocks_a_cargo_unit_when_a_name_disappears_during_the_scan() {
         "changed-during-scan"
     );
     assert_eq!(doc["candidates"][0]["savings"], Value::Null);
+}
+
+/// `plan` and `artifacts` on Linux with the native provider and reader: a
+/// synthetic home, a Cargo build tree that stays unchanged, and personal
+/// folders named only by `user-dirs.dirs`. The fixture lives outside
+/// `/tmp`, whose registered label (no policy) restricts every unit below
+/// it; `linux_plan_below_tmp_is_restricted_by_its_context` covers that.
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_plan_and_artifacts() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = std::fs::canonicalize(d.path()).unwrap();
+    let home = root.join("home");
+    let proj = home.join("src/app");
+    let target = proj.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    std::fs::create_dir_all(home.join("Docs")).unwrap();
+    std::fs::create_dir_all(home.join("Documents")).unwrap();
+    std::fs::write(proj.join("Cargo.toml"), b"fixture").unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), b"fixture").unwrap();
+    std::fs::write(target.join("debug/app"), vec![7u8; 20_000]).unwrap();
+    std::fs::write(home.join("Docs/a.txt"), b"fixture").unwrap();
+    std::fs::write(home.join("Documents/b.txt"), b"fixture").unwrap();
+    std::fs::write(
+        home.join(".config/user-dirs.dirs"),
+        b"XDG_DOCUMENTS_DIR=\"$HOME/Docs\"\n",
+    )
+    .unwrap();
+    let snapshot = |path: &Path| {
+        let mut records = Vec::new();
+        for dir in [path.to_path_buf(), path.join("debug")] {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let m = entry.metadata().unwrap();
+                records.push((entry.path(), m.len(), m.modified().unwrap()));
+            }
+        }
+        records.sort();
+        records
+    };
+    let before = snapshot(&target);
+    let run = |args: &[&str]| {
+        bin()
+            .args(args)
+            .arg("--no-progress")
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", root.join("no-tools"))
+            .env("TERM", "dumb")
+            .current_dir(&home)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["plan", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["read_only"], true);
+    assert_eq!(doc["counts"]["potential"], 1, "{doc}");
+    assert_eq!(
+        doc["candidates"][0]["path"],
+        target.to_str().unwrap(),
+        "{doc}"
+    );
+    assert_eq!(snapshot(&target), before);
+
+    let out = run(&["artifacts", "--json", "--top", "0"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["accounting"]["reconciles"], true);
+    let rule = |p: &Path| {
+        doc["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == p.to_str().unwrap())
+            .map(|r| r["rule"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(rule(&target).as_deref(), Some("rust.target"));
+    assert_eq!(
+        rule(&home.join("Docs")).as_deref(),
+        Some("personal.xdg-documents")
+    );
+    assert_eq!(rule(&home.join("Documents")), None);
+    assert_eq!(
+        rule(&home.join(".config")).as_deref(),
+        Some("linux.xdg-config")
+    );
+    assert_eq!(snapshot(&target), before);
+}
+
+/// A Cargo build directory below `/tmp` carries the contextual label of
+/// the registered temporary directory, which has no policy: the unit is
+/// blocked, as below macOS's temporary folders.
+#[test]
+fn linux_plan_below_tmp_is_restricted_by_its_context() {
+    let fs = MemFs::new();
+    fs.file("/tmp/w/app/Cargo.toml", 100, 4096)
+        .file("/tmp/w/app/target/CACHEDIR.TAG", 10, 4096)
+        .file("/tmp/w/app/target/debug/app", 20_000, 20_480);
+    let mut e = linux_env(fs);
+    assert_eq!(e.run(&["plan", "/tmp/w", "--json"]), 0, "{}", e.err);
+    let j = e.json();
+    assert_eq!(j["counts"]["potential"], 0, "{j}");
+    let c = &j["candidates"][0];
+    assert_eq!(c["path"], "/tmp/w/app/target");
+    assert_eq!(c["status"], "blocked");
+    assert_eq!(c["disposition"], "unknown");
+    assert!(
+        c["assessment_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "no-policy" && r["detail"] == "linux.tmp"),
+        "{c}"
+    );
 }
 
 #[cfg(target_os = "macos")]

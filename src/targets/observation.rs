@@ -120,6 +120,7 @@ pub(crate) struct Context {
 /// trace per target, then one per context location.
 #[derive(Debug)]
 pub struct Resolution {
+    pub(crate) platform: Platform,
     pub(crate) home: PathBuf,
     pub(crate) targets: Vec<Target>,
     pub(crate) context: Vec<Context>,
@@ -281,6 +282,7 @@ pub fn resolve_observed(
         .collect();
     evidence.cancelled = stop();
     Resolution {
+        platform,
         home,
         targets,
         context,
