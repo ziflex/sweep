@@ -1001,11 +1001,23 @@ fn mounts_capacity_of_the_loop_image() {
         .into_iter()
         .filter(|v| v.mount_point.starts_with(&m))
         .collect();
+    // The optional casefold image (`DIR/fold`) is a second filesystem of
+    // its own, listed beside the first; the bind mounts of the first are not.
+    let fold = m.join("fold");
+    let mut expected = BTreeSet::from([m.clone()]);
+    if fold.exists() {
+        expected.insert(fold.clone());
+    }
     let points: BTreeSet<PathBuf> = listed.iter().map(|v| v.mount_point.clone()).collect();
-    assert_eq!(points, [m.clone()].into(), "{listed:?}");
+    assert_eq!(points, expected, "{listed:?}");
     for v in &listed {
-        assert_eq!(figures(v), figures(&base), "{v:?}");
         assert!(v.local && v.fs_type == "ext4", "{v:?}");
+        if v.mount_point == fold {
+            assert!(v.device.starts_with("/dev/loop"), "{v:?}");
+            assert_ne!(v.device, base.device, "{v:?}");
+        } else {
+            assert_eq!(figures(v), figures(&base), "{v:?}");
+        }
     }
 }
 
