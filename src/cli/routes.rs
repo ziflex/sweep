@@ -130,40 +130,32 @@ fn linux(cmd: clap::Command) -> clap::Command {
 struct Flags<'x> {
     metadata_backend: Option<&'x str>,
     cross_devices: bool,
-    probe: bool,
 }
 
 impl<'x> Flags<'x> {
-    fn of_input(i: &'x ScanInput, probe: bool) -> Flags<'x> {
+    fn of_input(i: &'x ScanInput) -> Flags<'x> {
         Flags {
             metadata_backend: i.metadata_backend.as_deref(),
             cross_devices: i.cross_devices,
-            probe,
         }
     }
 
     fn of_traversal(t: &'x Traversal) -> Flags<'x> {
-        Flags::of_input(&t.input, t.probe.enabled())
+        Flags::of_input(&t.input)
     }
 
     fn of(cli: &'x Cli) -> Flags<'x> {
         match &cli.cmd {
             None => Flags::of_traversal(&cli.scan.common),
             Some(Cmd::Scan { args, .. }) => Flags::of_traversal(&args.common),
-            // `files` accepts --probe for compatibility and runs no tool.
-            Some(Cmd::Files { common, .. }) => Flags::of_input(&common.input, false),
+            Some(Cmd::Files { common, .. }) => Flags::of_input(&common.input),
             Some(Cmd::Artifacts { common, .. }) => Flags::of_traversal(common),
-            Some(Cmd::Plan { input, .. }) => Flags::of_input(input, false),
+            Some(Cmd::Plan { input, .. }) => Flags::of_input(input),
             Some(Cmd::Explore { args, .. }) => Flags {
                 metadata_backend: args.metadata_backend.as_deref(),
                 cross_devices: args.cross_devices,
-                probe: args.probe.enabled(),
             },
-            Some(Cmd::Targets { probe, .. }) => Flags {
-                probe: probe.enabled(),
-                ..Flags::default()
-            },
-            Some(Cmd::Disk { .. } | Cmd::Version) => Flags::default(),
+            Some(Cmd::Targets { .. } | Cmd::Disk { .. } | Cmd::Version) => Flags::default(),
         }
     }
 }
