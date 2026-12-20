@@ -233,13 +233,9 @@ pub(crate) fn inventory_indexed(
     c
 }
 
+/// Reviewed owners by `(device, inode)`, for keys without a birth time.
 pub(crate) type Inodes = HashMap<(u64, u64), Vec<usize>>;
 const INDEX_BATCH: usize = 256;
-
-/// Reviewed owners by `(device, inode)`, for keys without a birth time.
-pub fn by_inode(index: &Index) -> HashMap<(u64, u64), Vec<usize>> {
-    prepare_inodes(index, 0, &|| false).unwrap_or_default()
-}
 
 /// Only a complete secondary index can filter resources. On interruption
 /// retain the PID count and discard the partial map before any inspection.
