@@ -269,6 +269,7 @@ impl Eq for ScanRequestEq {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Normal,
+    Diagnostics,
     Input {
         kind: InputKind,
         error: Option<String>,
@@ -451,6 +452,20 @@ pub struct QueryList {
 }
 
 impl QueryList {
+    /// A measure change during a Diagnostics visit may have reordered the
+    /// visible rows, or the replacement order may still be on the worker.
+    pub(super) fn restore_entry(&mut self, id: NodeId) {
+        if let Some(rows) = &self.rows
+            && rows.rows.get(self.cursor.index) != Some(&id)
+            && let Some(index) = rows.rows.iter().position(|&n| n == id)
+        {
+            self.cursor.index = index;
+        }
+        if self.pending.is_some() {
+            self.restore = Some((self.cursor, Some(id)));
+        }
+    }
+
     fn reset_for(&mut self, resolve: impl FnOnce(NodeId) -> Option<NodeId>) {
         let (cursor, row) = self.restore.unwrap_or_else(|| {
             (
@@ -614,6 +629,7 @@ pub struct App {
     pub files: FilesState,
     pub search: SearchState,
     pub selection: SelectionState,
+    pub(super) diagnostics: super::diagnostics::Diagnostics,
     pub(super) sweep: super::sweep::Sweep,
     pub artifacts: ArtifactsState,
     pub review: super::review::Review,
@@ -625,7 +641,7 @@ pub struct App {
     /// First details line shown (panel and modal).
     pub details_scroll: usize,
     /// The entry the details scroll position belongs to.
-    details_entry: Option<NodeId>,
+    pub(super) details_entry: Option<NodeId>,
     pub message: Option<String>,
     pub size: (u16, u16),
     /// The scan driver stopped: no rescans (explicit degraded state).
@@ -677,6 +693,7 @@ impl App {
             },
             search: SearchState::default(),
             selection: SelectionState::default(),
+            diagnostics: Default::default(),
             sweep: Default::default(),
             artifacts: ArtifactsState::default(),
             review: super::review::Review::default(),
@@ -745,6 +762,7 @@ impl App {
                 self.sweep_resize();
                 self.refresh_help();
                 self.clamp_all();
+                self.resize_diagnostics();
             }
             Msg::Tick => {}
             Msg::Driver(e) => self.driver(e),
@@ -790,6 +808,10 @@ impl App {
     /// Keeps the details scroll position tied to the inspected entry
     /// (reset when it changes) and inside the content (after resizes).
     fn sync_details(&mut self) {
+        // The ordinary panel is suspended while Diagnostics owns the screen.
+        if self.mode == Mode::Diagnostics {
+            return;
+        }
         if self.view == View::Review {
             self.sync_review_details();
             return;
@@ -880,6 +902,7 @@ impl App {
                     return;
                 }
                 self.queries_lost = true;
+                self.diagnostics.pending = None;
                 let e = QUERIES_LOST.to_string();
                 for l in [&mut self.files.list, &mut self.search.list] {
                     if l.pending.take().is_some() || l.rows.is_none() {
@@ -1017,6 +1040,7 @@ impl App {
     /// Keep the arena and ordinary navigation. Invalidate every derived
     /// row and pending answer that could reintroduce a confirmed removal.
     pub(super) fn install_projection(&mut self, projection: Projection) {
+        self.invalidate_diagnostics();
         self.invalidate_live();
         self.invalidate_review();
         self.dismiss_details();
@@ -1101,6 +1125,7 @@ impl App {
         labels: Arc<Vec<RootLabel>>,
         locations: Arc<RegistryContext>,
     ) {
+        self.invalidate_diagnostics();
         self.discard_preview();
         self.sweep.revision += 1;
         // Capture at installation, never when the operation started. The
@@ -1276,6 +1301,17 @@ impl App {
             };
         self.review_answer(a.id, &a.output);
         match a.output {
+            Output::Diagnostics(index) if self.diagnostics.pending == Some(a.id) => {
+                self.diagnostics.pending = None;
+                if self
+                    .result()
+                    .is_some_and(|scan| scan.identity() == &index.scan)
+                {
+                    self.diagnostics.index = Some(index);
+                } else {
+                    self.diagnostics.error = Some("These issues belong to another scan".into());
+                }
+            }
             Output::Search(rows) if self.search.list.pending == Some(a.id) => {
                 let height = super::views::list_rows_for(self, View::Search);
                 self.search.list.install(rows, height);
@@ -1306,6 +1342,10 @@ impl App {
             Output::Failed(f) => {
                 let msg = format!("query failed: {}", f.message);
                 match f.kind {
+                    QueryKind::Diagnostics if self.diagnostics.pending == Some(a.id) => {
+                        self.diagnostics.pending = None;
+                        self.diagnostics.error = Some(msg);
+                    }
                     QueryKind::Search if self.search.list.pending == Some(a.id) => {
                         self.search.list.pending = None;
                         self.search.list.rows = None;
@@ -1358,6 +1398,7 @@ impl App {
             return;
         }
         match self.mode.clone() {
+            Mode::Diagnostics => self.diagnostics_key(k),
             Mode::Normal => self.key_normal(k),
             Mode::Input { kind, .. } => self.key_input(kind, k),
             Mode::Filter {
@@ -1368,7 +1409,11 @@ impl App {
             Mode::Confirm(c) => self.key_confirm(c, k),
             Mode::Help { scroll, page } => match k.code {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
-                    self.mode = Mode::Normal
+                    self.mode = if std::mem::take(&mut self.diagnostics.help) {
+                        Mode::Diagnostics
+                    } else {
+                        Mode::Normal
+                    }
                 }
                 _ => {
                     let (height, max) = page.bounds(self.size.1);
@@ -1496,6 +1541,9 @@ impl App {
             return;
         }
         match k.code {
+            KeyCode::Char('e') if self.view != View::Review && !self.details_focus => {
+                self.open_diagnostics();
+            }
             KeyCode::Char('p') => self.enter_review(true),
             KeyCode::Char('q') => self.quit(0),
             KeyCode::Char('?') => self.mode = super::views::help::open(self, 0),
@@ -1545,6 +1593,8 @@ impl App {
             KeyCode::Esc => {
                 if self.details {
                     self.details = false;
+                } else if self.diagnostics.visiting() {
+                    self.return_to_diagnostics();
                 } else if self.view == View::Explorer && !self.query.is_empty() {
                     self.query.clear();
                     self.refresh_listing();
@@ -1938,7 +1988,7 @@ impl App {
 
     // -------------------------------------------------------- navigation
 
-    fn cycle_view(&mut self, forward: bool) {
+    pub(super) fn cycle_view(&mut self, forward: bool) {
         let i = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
         let n = View::ALL.len() - usize::from(self.provisional());
         let next = if forward {
@@ -2046,7 +2096,7 @@ impl App {
         }
     }
 
-    fn clamp_all(&mut self) {
+    pub(super) fn clamp_all(&mut self) {
         use super::views::list_rows_for;
 
         let n = self.data.as_ref().map_or(0, |d| d.rows.len());

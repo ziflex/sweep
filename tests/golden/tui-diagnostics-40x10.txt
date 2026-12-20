@@ -1,0 +1,10 @@
+ Diagnostics
+ Incomplete · ≥ means at least
+ Unreadable folders may hide subtrees.
+ Unknown file size ≠ a measured 0 B.
+ 275 unreadable entries · 2 root issues
+ 3 warnings · 1 skipped
+    280  All issues
+     92  Permission denied
+ All roots                         1 / 7
+ ↑↓ · Enter list · f root · ? · Esc back

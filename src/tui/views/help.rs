@@ -26,6 +26,14 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     ("[ ]", "previous / next requested location"),
     (
+        "e",
+        "scan Diagnostics · Enter lists a cause · f filters by requested root",
+    ),
+    (
+        "In issues",
+        "i shows the full record · Enter reveals its location · Esc goes back",
+    ),
+    (
         "Tab Shift+Tab 1-7",
         "views: overview, explorer, largest files, selection, search, artifacts, review",
     ),

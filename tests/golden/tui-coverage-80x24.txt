@@ -1,0 +1,24 @@
+ sweep  Overview  2  3  4  5  6  7                      allocated · sort size ↓
+ Scanning /r, /r/group, /r/./group, /locked, /missing, /z-link
+
+   Phase       scanning
+   Elapsed     <t>
+   Entries     281
+   Directories 5 read
+   Allocated   4.1 KB seen so far (hard links counted per path)
+   Reads       1 in flight · 0 queued
+   Coverage    275 unreadable entries · Some totals may be incomplete
+   Current     /r/broken
+   Waiting <t> on /r/pending
+
+
+
+
+
+
+
+
+
+
+ Nothing is modified.
+ Ctrl+C stop and browse partial result · q quit

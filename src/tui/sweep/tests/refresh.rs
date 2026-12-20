@@ -7,6 +7,7 @@ use crate::testkit::GateHandle;
 use crate::tui::{Component, View, driver::DriverEvent, query, reconcile::Reason};
 
 mod boundaries;
+mod diagnostics;
 
 fn node(t: &Harness, path: &str) -> NodeId {
     t.app()

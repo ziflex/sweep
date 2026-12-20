@@ -1,0 +1,24 @@
+ Diagnostics
+ Requested roots · counts can overlap
+    280               All roots
+    277  scanned      /r
+      1  inaccessible /locked
+      1  scanned      /z-link
+    272  covered      /r/group
+    272  duplicate    /r/./group
+      1  missing      /missing
+
+
+
+
+
+
+
+
+
+
+
+
+
+ All roots                                                                 1 / 7
+ ↑↓ move · Enter choose · PgUp/PgDn page · Home/End · ? help · Esc back

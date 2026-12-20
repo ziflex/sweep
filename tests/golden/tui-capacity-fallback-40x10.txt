@@ -7,4 +7,4 @@
          Size Location
  ! ≥ 300.0 MB /r
 
- ↑↓ move · Enter open · ? help · q quit
+ ↑↓ move  e Diagnostics  ? help  q quit
