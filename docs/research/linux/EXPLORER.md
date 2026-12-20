@@ -1,5 +1,9 @@
 # LINUX.0a · Can the Linux preview include the explorer?
 
+> Historical comparison of experimental scopes. The original recommendations
+> below predate the [native Linux explorer](../../tui.md#linux) and do not set
+> [current release targets](../../../README.md#status-and-contributing).
+
 **INCLUDE Option B** alongside explicit-path scan in the first post-v1.0.0
 source preview. A developer can find a large build directory, compare marks
 across projects and see the effect of rebuilding without another walk for

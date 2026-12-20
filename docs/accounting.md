@@ -207,9 +207,10 @@ to `unique_bytes` and show `duplicate_link` in `sweep files`.
   `unique_bytes` counts the shared allocation once, owned by the first root
   in path order. Before 1R.a the second link was a `duplicate`, so the totals
   showed half the logical and allocated bytes the entries actually list.
-  Aliases of *the same* entry (`./a.txt`, a case variant, an NFD spelling)
-  remain `duplicate`. A file root nested in another root binds to its own
-  directory entry, never to a sibling hard link.
+  Aliases of *the same* entry remain `duplicate`. Case and normalization
+  variants can be aliases on APFS. Linux uses exact name bytes. A file
+  root nested in another root binds to its own directory entry, never to
+  a sibling hard link.
 * **Experiment: `realpath` and hard links (APFS, macOS 26).** The entry name
   stored for a file root comes from `realpath`. With hard links `a.txt` and
   `b.txt` in one directory, `realpath` of `a.txt`, `b.txt`, `B.TXT` and of
@@ -500,10 +501,9 @@ result. See [cancellation](architecture.md#cancellation-contract) and
 
 ## Linux provider (LINUX.1a)
 
-The Linux provider is qualified but not yet reachable from the `sweep`
-binary. Every entry is examined with one `statx(AT_SYMLINK_NOFOLLOW |
-AT_NO_AUTOMOUNT)` relative to its verified parent descriptor, and only fields
-the kernel marks as returned are used:
+On [Linux](cli.md#linux), Sweep examines each listed entry with
+`statx(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT)` relative to its verified
+parent descriptor. Only fields marked as returned by the kernel count.
 
 | Figure | Source | When the kernel does not return it |
 |---|---|---|
@@ -526,16 +526,17 @@ the kernel marks as returned are used:
 * **Shared and compressed extents.** `statx` reports neither reflinks (btrfs,
   XFS, `cp --reflink`) nor compression: like APFS clones, shared extents
   **overcount physical usage**. Neither filesystem is qualified.
-* **Automounts.** Sweep never triggers an automount (systemd `.automount`,
-  autofs maps, NFS referrals): such a directory is `unreadable` with class
-  `automount_not_triggered`, even with `--cross-devices` or as a root, and
-  what it would mount is not measured. Mount it first, then scan its path.
+* **Automounts.** The provider checks an `O_PATH` descriptor before opening
+  the directory. An untriggered automount or referral found at this check
+  is `unreadable` with class `automount_not_triggered`, even as a root.
+  Mount it first, then scan its path. See the [expired ancestor limitation](architecture.md#identity-verified-reads-platformlinux).
 * **Mounted entries.** A bind mount keeps the device number, so mounts are
-  recognized by mount ID. Without `--cross-devices`, a mounted directory *or
-  non-directory* (a bind-mounted file) is `other_filesystem`: it contributes
-  no bytes and counts in `skipped`. With it, the mounted entry is measured,
-  so a file bind-mounted inside the scanned tree counts once per name in
-  `allocated_bytes` and once in `unique_bytes`.
+  recognized by mount ID. The Linux CLI rejects `--cross-devices`. A mounted
+  directory or file encountered during traversal is `other_filesystem`,
+  contributes no bytes and counts in `skipped`. Name the mounted path as a
+  separate root to measure it. Linux mount tests also exercise the scanner's
+  cross-device mode directly. In that mode a file bind-mounted inside the
+  tree counts once per name in `allocated_bytes` and once in `unique_bytes`.
 
 ## Long paths
 

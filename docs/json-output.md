@@ -24,7 +24,8 @@ end.
   an unknown source or state as opaque text). Values added by the Rust
   implementation are marked *(added)* below.
 * The shape is pinned by golden tests (`tests/golden/*.golden.json`,
-  regenerated only with `UPDATE_GOLDEN=1`).
+  regenerated only with `UPDATE_GOLDEN=1 cargo test --locked --test report`).
+  Review the diff against the schema and the Go compatibility cases.
 
 Conventions: sizes are integer **bytes**; times are RFC 3339 UTC with
 nanoseconds (Go `time.RFC3339Nano`); `omitempty` fields are absent when
@@ -353,7 +354,7 @@ above.
 | Nested-root matching | by name (exact, then case-folded) | by `(dev, ino)` identity | Name mismatch (NFC/NFD, case) caused double counting. |
 | Hard links requested as separate roots | — | each is a `scanned` root (not `duplicate`); `totals.logical_bytes`/`allocated_bytes` count both, `unique_bytes` once | Namespace-entry vs allocation identity (architecture.md). Changed in 1R.a; no schema change. |
 | Missing default targets | checked before the scan | decided by root resolution during the scan; still reported only as `targets_not_present`, never as incomplete | Existence checks are cancellable. Changed in 1R.a; output unchanged. |
-| `--metadata-backend`, `--timings` | — | hidden diagnostic flags | Benchmarking and qualification. |
+| `--metadata-backend`, `--timings` | — | hidden diagnostic flags (metadata backend on macOS only) | Benchmarking and qualification. |
 | Usage-error text | Cobra wording | clap wording for parse errors; sweep's own validation messages are kept | Exit code 2 is unchanged. |
 | `sweep version` (text) | `sweep V (commit C, D) go1.x os/arch` | `sweep V (commit C, D) rustc 1.x os/arch` | Toolchain differs. |
 | Issue `message` | Go `os` error text | `"<op>: <lowercase strerror>"` built from errno | Equivalent wording; not machine-readable in either. |

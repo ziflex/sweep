@@ -55,7 +55,7 @@ Sweep owns every cleanup operation. It never
 delegates cleanup to an external tool, command or application, directly or
 indirectly: not `claude purge`, `codex plugin uninstall`, `git worktree
 remove` or `prune`, `cargo clean`, `npm cache clean`, nor an application's
-own delete action (AGENTS.md principle 19).
+own delete action.
 
 What a tool does by itself is **lifecycle evidence**: research about the
 artifact (which effects the tool's own removal has, how it retains or
@@ -626,8 +626,10 @@ which rules can fire (docs/classification.md, *Platforms*).
 * `rust.target` keeps `cargo-book` evidence, which is release- and
   platform-independent (the build directory and its removal as a whole);
   the removal-scope experiments behind the Sweep operation were run on
-  macOS only. Linux has no execution surface: `plan` and Review describe,
-  and live qualification and removal are not available there.
+  macOS only. On both systems `plan` describes the snapshot and Review
+  offers [live inspection](qualification.md). Neither authorizes removal.
+  The separate [manual operation](execution.md) currently has a Darwin
+  adapter only.
 
 **Why the inventory changed (Task 4b).**
 
@@ -663,6 +665,12 @@ which rules can fire (docs/classification.md, *Platforms*).
   is never covered.
 
 ## Test matrix
+
+For each policy change add a positive and a negative control in
+`src/policy/tests.rs`. Check the rule binding, documented policy and source
+inventories. Keep the A-series cases, `check_invariants`, the
+naive cross-tree reference and metamorphic checks green. Verify worker-count
+and root-order determinism with `tests/policy.rs`.
 
 | ID | Scenario | Test (`src/policy/tests.rs` unless stated) |
 |---|---|---|

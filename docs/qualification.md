@@ -208,7 +208,7 @@ LINUX.3 runs the same request, consolidation and worker with Linux
 observers (`platform::linux::live` and `platform::linux::processes`). The
 evidence is never stronger than on macOS: process requirements stay at most
 indeterminate, so no unit can be established, and the report authorizes
-nothing. Manual Sweep stays unavailable on Linux.
+nothing. The current Linux build has no manual removal adapter.
 
 ### Filesystem evidence on Linux
 
@@ -315,6 +315,17 @@ residual concurrency risk an execution contract could accept.
 Native coverage combines the [original component tests](research/cleanup-qualification.md#task-7a-native-experiments) and [complete workflow](research/cleanup-qualification.md#task-7a1-complete-native-workflow). Privileged mounts and cross-user fixtures remain outside these experiments.
 
 ## Linux regression map
+
+Run `cargo test --locked --test linux_processes` as an ordinary user.
+Hold resources in re-executed fixture children. Limit whole-system reads to
+the [observer's inputs](#process-coverage-on-linux), including process
+directory ownership, `stat`, descriptor and mapping identities, `fdinfo` for
+reviewed objects and `/proc/locks`. Never inspect command lines, environment,
+memory contents or process names. Assert only coverage counters for unrelated
+processes. Use the [restricted procfs CI step](../.github/workflows/ci.yml)
+on a suitable isolated host for the ignored case. It creates a PID namespace
+and, separately, a private mount namespace with `hidepid=invisible`. Both
+must report partial coverage. Namespace mounts end with the child processes.
 
 | Cases | Evidence |
 |---|---|
