@@ -953,9 +953,10 @@ the route gate (`cli::routes::gate`) before it creates a provider, reads
 configuration, discovers targets or touches the terminal. A route the
 platform does not offer is a usage error (exit 2, nothing on stdout). On
 Linux, `--metadata-backend` and `--cross-devices` are always refused, and
-this release offers `version`, help, `scan PATH…` and `files`; bare `sweep`, `scan`
-without paths, `--probe` and the other commands are refused and hidden from
-help. Help on Linux describes Linux and names no macOS location; macOS help
+this release offers `version`, help, `scan` (default targets or paths),
+`files` and `targets`, with `--probe`; the explorer (including a bare
+`sweep` that would open it), `artifacts`, `plan` and `disk` are refused and
+hidden from help. Help on Linux describes Linux and names no macOS location; macOS help
 is the derived text, unchanged.
 
 The provider factory returns `cli::ProviderError`: `Usage` for a rejected

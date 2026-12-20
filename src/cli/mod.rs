@@ -468,7 +468,8 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
             return if code == 0 { EXIT_OK } else { EXIT_USAGE };
         }
     };
-    let res = gate(d.platform, &cli).and_then(|()| dispatch(d, cli, &matches));
+    let explores = cli.cmd.is_none() && d.interactive && !report_requested(&cli.scan, &matches);
+    let res = gate(d.platform, &cli, explores).and_then(|()| dispatch(d, cli, &matches));
     match res {
         Ok(()) => EXIT_OK,
         Err(Fail::Usage(m)) => {
@@ -1225,7 +1226,7 @@ fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) 
             Err(_) => Presence::Inaccessible,
         })
         .collect();
-    let rep = report::build_targets(&ts, &status, &d.meta());
+    let rep = report::build_targets(&ts, &status, &d.meta(), d.platform);
     d.emit(&rep, json, |r, w, o| report::write_targets_text(r, w, o))
 }
 

@@ -54,9 +54,14 @@ offer `openat2` with `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID`,
 or every scanning command exits 1 naming the missing call. Everything is
 read-only on Linux; nothing is ever deleted.
 
-This release offers `sweep scan PATH...`, `sweep files [PATH...]` (default:
-your home directory), `sweep version` and help. Bare `sweep`, `scan` without
-paths, `--probe` and the other commands are usage errors (exit 2) and are
+This release offers default-target reports (bare `sweep` when output is not
+an interactive terminal, `sweep scan` without paths), `sweep targets`,
+`sweep scan PATH...`, `sweep files [PATH...]` (default: your home
+directory), `sweep version` and help. The default targets are the
+[Linux table](targets.md#linux): XDG base directories, package managers,
+toolchains, AI tool data, `/tmp` and `/var/tmp`. `--probe` asks `go`, `npm`
+and `brew` as on macOS. The explorer (also bare `sweep` on an interactive
+terminal), `artifacts`, `plan` and `disk` are usage errors (exit 2) and are
 hidden from Linux help. `files` accepts `--probe` for compatibility and runs
 no tool, as on macOS. `--metadata-backend` and
 `--cross-devices` are macOS-only usage errors: a scan stays on the filesystem

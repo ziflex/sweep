@@ -496,6 +496,50 @@ fn json_schema_shape() {
     }
 }
 
+/// The Linux table with every presence state: 26 targets, no macOS
+/// location or wording, and the same JSON schema as on macOS.
+#[test]
+fn linux_targets_goldens() {
+    use sweep::targets::{self, Env, Presence};
+    let ts = targets::resolve(&Env {
+        platform: sweep::platform::Platform::Linux,
+        home: PathBuf::from("/home/u"),
+        getenv: &|_| None,
+        read_file: &|_| None,
+        probe: None,
+    });
+    assert_eq!(ts.len(), 26);
+    let st: Vec<Presence> = ts
+        .iter()
+        .enumerate()
+        .map(|(i, _)| [Presence::Present, Presence::Missing, Presence::Inaccessible][i % 3])
+        .collect();
+    let tr = report::build_targets(&ts, &st, &meta(), sweep::platform::Platform::Linux);
+    let doc = json(&tr);
+    golden("targets-linux.golden.json", &doc);
+    let mut out = Vec::new();
+    report::write_targets_text(
+        &tr,
+        &mut out,
+        &TextOptions {
+            home: Some("/home/u".into()),
+        },
+    )
+    .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    golden("targets-linux.golden.txt", &text);
+    for s in [&doc, &text] {
+        assert!(!s.contains("macOS") && !s.contains("Library"), "{s}");
+    }
+    // The same keys as the macOS document.
+    let darwin = report::build_targets(&ts, &st, &meta(), sweep::platform::Platform::Darwin);
+    let keys = |d: &str| {
+        let v: serde_json::Value = serde_json::from_str(d).unwrap();
+        v.as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&doc), keys(&json(&darwin)));
+}
+
 #[test]
 fn targets_and_disk_goldens() {
     use sweep::platform::Volume;
@@ -512,7 +556,7 @@ fn targets_and_disk_goldens() {
         .enumerate()
         .map(|(i, _)| [Presence::Present, Presence::Missing, Presence::Inaccessible][i % 3])
         .collect();
-    let tr = report::build_targets(&ts, &st, &meta());
+    let tr = report::build_targets(&ts, &st, &meta(), sweep::platform::Platform::Darwin);
     golden("targets.golden.json", &json(&tr));
     let mut out = Vec::new();
     report::write_targets_text(

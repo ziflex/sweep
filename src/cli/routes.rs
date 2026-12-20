@@ -11,23 +11,27 @@ const LINUX_ABOUT: &str = "Storage analysis for developer machines (read-only on
 const LINUX_LONG_ABOUT: &str =
     "sweep measures where storage goes. Reports are read-only; on Linux nothing is ever deleted.
 
-On Linux this release reports on directories you name with
-'sweep scan PATH...' and lists the largest files with 'sweep files [PATH...]'
-(default: your home directory). Default targets, the explorer and the other
-reports are not available on Linux yet.";
+On Linux, 'sweep' (or 'sweep scan') reports on the default targets (XDG
+directories, package managers, toolchains, AI tool data, temporary
+directories) and 'sweep targets' lists them. 'sweep scan PATH...' reports on
+directories you name and 'sweep files [PATH...]' lists the largest files
+(default: your home directory). The explorer and the other reports are not
+available on Linux yet.";
 
 const LINUX_EXAMPLES: &str = "Examples:
-  sweep scan ~/.cache
-  sweep scan ~/src --depth 2 --json
+  sweep
+  sweep --json
+  sweep scan ~/src --depth 2
   sweep files ~ --min-size 500MB";
 
 const LINUX_SCAN_EXAMPLES: &str = "Examples:
+  sweep scan
   sweep scan ~/src ~/.cache
   sweep scan ~/.cache --depth 3 --top 30
-  sweep scan ~/src --min-size 100MB --json";
+  sweep scan --min-size 100MB --json";
 
 /// Subcommands Linux does not offer yet; hidden from help and refused.
-const LINUX_PENDING: &[&str] = &["explore", "artifacts", "plan", "targets", "disk"];
+const LINUX_PENDING: &[&str] = &["explore", "artifacts", "plan", "disk"];
 
 /// The parser with help for `platform`. macOS keeps the derived text.
 pub(super) fn command(platform: Platform) -> clap::Command {
@@ -41,7 +45,7 @@ pub(super) fn command(platform: Platform) -> clap::Command {
 fn linux(cmd: clap::Command) -> clap::Command {
     fn hide_flags(a: clap::Arg) -> clap::Arg {
         match a.get_id().as_str() {
-            "cross_devices" | "probe" => a.hide(true),
+            "cross_devices" => a.hide(true),
             _ => a,
         }
     }
@@ -102,8 +106,9 @@ impl<'x> Flags<'x> {
     }
 }
 
-/// Refuses, as a usage error, what `platform` does not offer.
-pub(super) fn gate(platform: Platform, cli: &Cli) -> Res {
+/// Refuses, as a usage error, what `platform` does not offer. `explores`:
+/// a bare `sweep` that would open the explorer.
+pub(super) fn gate(platform: Platform, cli: &Cli, explores: bool) -> Res {
     let flags = Flags::of(cli);
     if flags.metadata_backend.is_some() && !platform.metadata_backends() {
         return Err(usage(format!(
@@ -119,34 +124,28 @@ pub(super) fn gate(platform: Platform, cli: &Cli) -> Res {
     }
     match platform {
         Platform::Darwin => Ok(()),
-        Platform::Linux => linux_pending(cli, &flags),
+        Platform::Linux => linux_pending(cli, explores),
     }
 }
 
 /// Routes this release does not wire on Linux yet.
-fn linux_pending(cli: &Cli, flags: &Flags<'_>) -> Res {
-    const DEFAULTS: &str = "default targets are not available on Linux yet; name directories with 'sweep scan PATH...'";
+fn linux_pending(cli: &Cli, explores: bool) -> Res {
     let name = match &cli.cmd {
-        None => return Err(usage(DEFAULTS)),
-        Some(Cmd::Scan { paths, .. }) if paths.is_empty() => return Err(usage(DEFAULTS)),
-        Some(Cmd::Scan { .. } | Cmd::Files { .. } | Cmd::Version) => None,
+        None if explores => Some("explore"),
+        None | Some(Cmd::Scan { .. } | Cmd::Files { .. } | Cmd::Targets { .. } | Cmd::Version) => {
+            None
+        }
         Some(Cmd::Explore { .. }) => Some("explore"),
         Some(Cmd::Artifacts { .. }) => Some("artifacts"),
         Some(Cmd::Plan { .. }) => Some("plan"),
-        Some(Cmd::Targets { .. }) => Some("targets"),
         Some(Cmd::Disk { .. }) => Some("disk"),
     };
-    if let Some(name) = name {
-        return Err(usage(format!(
-            "'{name}' is not available on Linux yet; use 'sweep scan PATH...' for a report"
-        )));
+    match name {
+        Some(name) => Err(usage(format!(
+            "'{name}' is not available on Linux yet; use 'sweep scan' for a report"
+        ))),
+        None => Ok(()),
     }
-    if flags.probe {
-        return Err(usage(
-            "--probe is not available on Linux yet: it only applies to default targets",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -163,7 +162,11 @@ mod tests {
     }
 
     fn refusal(platform: Platform, args: &[&str]) -> Option<String> {
-        match gate(platform, &parse(platform, args)) {
+        refusal_of(platform, args, false)
+    }
+
+    fn refusal_of(platform: Platform, args: &[&str], explores: bool) -> Option<String> {
+        match gate(platform, &parse(platform, args), explores) {
             Ok(()) => None,
             Err(Fail::Usage(m)) => Some(m),
             Err(Fail::Exit(code, m)) => panic!("not a usage error: {code} {m}"),
@@ -221,38 +224,36 @@ mod tests {
     }
 
     #[test]
-    fn linux_offers_version_files_and_scan_of_named_paths() {
-        assert_eq!(refusal(Platform::Linux, &["version"]), None);
-        assert_eq!(refusal(Platform::Linux, &["scan", "/x", "/y"]), None);
+    fn linux_offers_reports_on_default_targets_and_named_paths() {
         for args in [
-            &["files"][..],
+            &["version"][..],
+            &[],
+            &["--json"],
+            &["--probe"],
+            &["scan"],
+            &["scan", "--json", "--probe"],
+            &["scan", "/x", "/y"],
+            &["scan", "/x", "--probe", "--no-probe"],
+            &["files"],
             &["files", "/x", "/y"],
             &["files", "--probe"],
+            &["targets"],
+            &["targets", "--json", "--probe"],
         ] {
             assert_eq!(refusal(Platform::Linux, args), None, "{args:?}");
         }
+        let pending = |name: &str| {
+            format!("'{name}' is not available on Linux yet; use 'sweep scan' for a report")
+        };
+        // A bare `sweep` on a terminal would open the explorer.
         assert_eq!(
-            refusal(Platform::Linux, &["scan", "/x", "--probe", "--no-probe"]),
-            None
+            refusal_of(Platform::Linux, &[], true),
+            Some(pending("explore"))
         );
-        for args in [&[][..], &["--json"], &["scan"], &["scan", "--json"]] {
-            let m = refusal(Platform::Linux, args).unwrap();
-            assert!(m.starts_with("default targets are not available"), "{m}");
-        }
+        assert_eq!(refusal_of(Platform::Darwin, &[], true), None);
         for name in LINUX_PENDING {
-            let m = refusal(Platform::Linux, &[name]).unwrap();
-            assert_eq!(
-                m,
-                format!(
-                    "'{name}' is not available on Linux yet; use 'sweep scan PATH...' for a report"
-                )
-            );
+            assert_eq!(refusal(Platform::Linux, &[name]), Some(pending(name)));
         }
-        let m = refusal(Platform::Linux, &["scan", "/x", "--probe"]).unwrap();
-        assert!(
-            m.starts_with("--probe is not available on Linux yet"),
-            "{m}"
-        );
     }
 
     #[test]
@@ -273,10 +274,10 @@ mod tests {
         let linux = help(Platform::Linux, &["--help"]);
         assert!(!linux.contains("macOS"), "{linux}");
         assert!(!linux.contains("--cross-devices"), "{linux}");
-        assert!(!linux.contains("--probe"), "{linux}");
-        assert!(linux.contains("  scan "), "{linux}");
-        assert!(linux.contains("  files "), "{linux}");
-        assert!(linux.contains("  version "), "{linux}");
+        assert!(linux.contains("--probe"), "{linux}");
+        for name in ["scan", "files", "targets", "version"] {
+            assert!(linux.contains(&format!("  {name} ")), "{name}: {linux}");
+        }
         for name in LINUX_PENDING {
             assert!(!linux.contains(&format!("  {name} ")), "{name}: {linux}");
         }

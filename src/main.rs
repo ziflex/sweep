@@ -83,7 +83,6 @@ fn native(cancel: sweep::scanner::CancelToken, tui: std::sync::Arc<sweep::tui::T
     use sweep::cli::ProviderError;
     use sweep::platform::linux::Linux;
     use sweep::platform::{FsError, SysOp};
-    use sweep::targets::ConfigError;
 
     // The route gate refuses `--metadata-backend` before a provider is
     // created; the kernel probe runs only for a route that scans.
@@ -95,13 +94,13 @@ fn native(cancel: sweep::scanner::CancelToken, tui: std::sync::Arc<sweep::tui::T
             )),
         }
     };
-    // Discovery, `disk` and the explorer are not wired on Linux yet; the
-    // route gate refuses every command that would reach these.
+    // `disk` and the explorer are not wired on Linux yet; the route gate
+    // refuses every command that would reach these.
     serve(
         Native {
             platform: sweep::platform::Platform::Linux,
             provider: &factory,
-            read_file: Arc::new(|_, _| Err(ConfigError::Incomplete)),
+            read_file: Arc::new(sweep::platform::linux::config::discover),
             volume_of: Arc::new(|_| Err(FsError::os(SysOp::Internal, libc::ENOSYS))),
             important_capacity: None,
             volumes: &|| Ok(Vec::new()),

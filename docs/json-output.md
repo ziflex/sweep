@@ -267,6 +267,9 @@ planning exits 130 with no planning document.
 `env|config|tool|default` (`config` *(added)*: read from a tool's configuration
 file, see targets.md) and `status` ∈ `present|missing|inaccessible`
 (inaccessible = the OS refused to answer; the location may exist).
+The entries are the running platform's table ([targets.md](targets.md);
+26 on Linux, with ids such as `unix.config` and `tmp.tmp`); the document
+shape and the category values are the same on every platform.
 
 ## `kind: "disk"` (`sweep disk`)
 

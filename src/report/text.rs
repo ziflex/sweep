@@ -359,10 +359,15 @@ pub fn write_targets_text<W: Write>(r: &TargetsReport, w: W, o: &TextOptions) ->
             x.id, x.status, x.source
         )?;
     }
-    writeln!(
-        t.w,
-        "\n'inaccessible' means macOS refused to answer (for example privacy protection): the location may exist."
-    )
+    let note = match r.platform {
+        crate::platform::Platform::Darwin => {
+            "'inaccessible' means macOS refused to answer (for example privacy protection): the location may exist."
+        }
+        crate::platform::Platform::Linux => {
+            "'inaccessible' means the system refused to answer (for example permissions): the location may exist."
+        }
+    };
+    writeln!(t.w, "\n{note}")
 }
 
 /// Renders a disk report.

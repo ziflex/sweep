@@ -634,9 +634,16 @@ fn missing_default_targets_are_not_present_not_incomplete() {
 /// first Ctrl+C. Discovery is now a cancellable pool task.
 #[test]
 fn cancellation_during_target_discovery_is_prompt() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        discovery_cancellation(platform);
+    }
+}
+
+fn discovery_cancellation(platform: Platform) {
     let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(16);
     let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
     let mut e = Env::new();
+    e.platform = platform;
     e.read_file = Some(Arc::new(move |_: &Path, _| {
         let _ = entered_tx.try_send(());
         let _ = release_rx.recv_timeout(Duration::from_secs(10)); // held past CLI return
@@ -665,9 +672,16 @@ fn cancellation_during_target_discovery_is_prompt() {
 /// blocked check does not prevent cancellation.
 #[test]
 fn cancellation_during_target_presence_checks() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        presence_cancellation(platform);
+    }
+}
+
+fn presence_cancellation(platform: Platform) {
     let fs = fixture();
     let mut gate = fs.gate_resolve("/home/u/.cache");
     let mut e = Env::with(fs);
+    e.platform = platform;
     let cancel = CancelToken::new();
     let c2 = cancel.clone();
     let entered = gate.entered.clone();
@@ -1074,18 +1088,14 @@ fn json_never_follows_symlinks() {
 #[test]
 fn linux_refuses_routes_before_any_dependency() {
     let refused: &[&[&str]] = &[
-        &[],
-        &["--json"],
-        &["scan"],
-        &["scan", "--json"],
         &["explore", "/home/u/proj"],
         &["artifacts", "/home/u/proj"],
         &["plan", "/home/u/proj"],
-        &["targets"],
         &["disk"],
-        &["scan", "/home/u/proj", "--probe"],
+        &["--metadata-backend", "bulk"],
         &["scan", "/home/u/proj", "--metadata-backend", "bulk"],
         &["scan", "/home/u/proj", "--cross-devices"],
+        &["--cross-devices", "--probe"],
     ];
     for args in refused {
         let mut e = Env::new();
@@ -1102,6 +1112,85 @@ fn linux_refuses_routes_before_any_dependency() {
         assert!(!e.err.contains("macOS"), "{}", e.err);
         assert_eq!(e.providers.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
+}
+
+/// Default targets on Linux: the Linux table, XDG overrides and the
+/// configuration files of the Linux layout, read through the injected reader.
+#[test]
+fn linux_discovers_and_scans_default_targets() {
+    let fs = MemFs::new();
+    fs.file("/home/u/.cache/app/blob", 10, 4096)
+        .file("/home/u/xdg/cache/pip/http/p", 20, 4096)
+        .file("/home/u/.config/app.conf", 30, 4096)
+        .file("/home/u/cfg/go/pkg/mod/m", 40, 4096)
+        .file("/tmp/t", 50, 4096)
+        .file("/home/u/Library/Caches/c", 60, 4096);
+    let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut e = Env::with(fs);
+    e.platform = Platform::Linux;
+    e.vars = HashMap::from([("XDG_CACHE_HOME".into(), "/home/u/xdg/cache".into())]);
+    let log = reads.clone();
+    e.read_file = Some(Arc::new(move |p: &Path, _: &dyn Fn() -> bool| {
+        log.lock().unwrap().push(p.to_owned());
+        Ok(if p == Path::new("/home/u/.config/go/env") {
+            sweep::targets::ConfigRead::present("GOPATH=/home/u/cfg/go\n".into())
+        } else {
+            sweep::targets::ConfigRead::absent()
+        })
+    }));
+    assert_eq!(e.run(&["targets", "--json"]), 0, "{}", e.err);
+    let v = e.json();
+    let targets = v["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 26);
+    let by_id = |id: &str| targets.iter().find(|t| t["id"] == id).unwrap().clone();
+    assert_eq!(by_id("go.gopath")["source"], "config");
+    assert_eq!(by_id("go.gopath")["path"], "/home/u/cfg/go");
+    assert_eq!(by_id("pkg.pip")["path"], "/home/u/xdg/cache/pip");
+    assert_eq!(by_id("pkg.pip")["source"], "env");
+    assert_eq!(by_id("pkg.pip")["status"], "present");
+    assert_eq!(by_id("tmp.tmp")["status"], "present");
+    assert!(
+        targets
+            .iter()
+            .all(|t| !t["id"].as_str().unwrap().starts_with("macos."))
+    );
+    let read: Vec<PathBuf> = reads.lock().unwrap().drain(..).collect();
+    for p in [
+        "/home/u/.config/go/env",
+        "/home/u/.npmrc",
+        "/home/u/.homebrew/brew.env",
+        "/etc/homebrew/brew.env",
+        "/home/u/.config/user-dirs.dirs",
+    ] {
+        assert!(read.contains(&PathBuf::from(p)), "{p} not read: {read:?}");
+    }
+    assert!(
+        !read.iter().any(|p| p.starts_with("/home/u/Library")),
+        "{read:?}"
+    );
+
+    assert_eq!(e.run(&["--json"]), 0, "{}", e.err);
+    let v = e.json();
+    assert_eq!(v["kind"], "scan");
+    let roots: Vec<&str> = v["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["path"].as_str().unwrap())
+        .collect();
+    for want in [
+        "/home/u/.config",
+        "/home/u/xdg/cache",
+        "/home/u/cfg/go",
+        "/home/u/xdg/cache/pip",
+        "/tmp",
+    ] {
+        assert!(roots.contains(&want), "{want} not scanned: {roots:?}");
+    }
+    assert!(!roots.iter().any(|r| r.contains("Library")), "{roots:?}");
+    assert_eq!(e.run(&["scan"]), 0, "{}", e.err);
+    assert!(e.out.contains("XDG/Unix configuration"), "{}", e.out);
+    assert!(e.out.contains("System temp (/tmp)"), "{}", e.out);
 }
 
 #[test]
@@ -1261,15 +1350,12 @@ fn binary_linux_routes_and_streams() {
     );
 
     for args in [
-        &[][..],
-        &[os("scan")],
-        &[os("--bogus")],
+        &[os("--bogus")][..],
         &[os("explore"), root.as_os_str()],
         &[os("artifacts"), root.as_os_str()],
         &[os("plan"), root.as_os_str()],
-        &[os("targets")],
         &[os("disk")],
-        &[os("scan"), root.as_os_str(), os("--probe")],
+        &[os("--cross-devices")],
         &[
             os("scan"),
             root.as_os_str(),
@@ -1318,6 +1404,90 @@ fn binary_linux_routes_and_streams() {
     assert_eq!(v["roots"][1]["status"], "missing");
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("no such file or directory"), "{err}");
+}
+
+/// Discovery with the native configuration reader: XDG and home-relative
+/// configuration files (through a link), and a FIFO that must neither block
+/// nor answer.
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_targets_read_configuration() {
+    let (_d, root) = tmp();
+    let home = root.join("home");
+    let cfg = home.join("cfg");
+    std::fs::create_dir_all(cfg.join("go")).unwrap();
+    std::fs::create_dir_all(cfg.join("homebrew")).unwrap();
+    std::fs::create_dir_all(home.join("dots")).unwrap();
+    std::fs::write(
+        cfg.join("go/env"),
+        format!("GOPATH={}\n", root.join("gp").display()),
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.join("homebrew/brew.env"),
+        format!("HOMEBREW_CACHE={}\n", root.join("bc").display()),
+    )
+    .unwrap();
+    std::fs::write(home.join("dots/npmrc"), "cache=~/npmc\n").unwrap();
+    std::os::unix::fs::symlink("dots/npmrc", home.join(".npmrc")).unwrap();
+    let birth = std::fs::metadata(home.join("dots/npmrc"))
+        .and_then(|m| m.created())
+        .is_ok();
+    let run = || {
+        let out = bin()
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("PATH", &root)
+            .env("TERM", "dumb")
+            .current_dir(&root)
+            .args(["targets", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let targets = v["targets"].as_array().unwrap().clone();
+        assert_eq!(targets.len(), 26);
+        let by_id: HashMap<String, Value> = targets
+            .into_iter()
+            .map(|t| (t["id"].as_str().unwrap().to_owned(), t))
+            .collect();
+        by_id
+    };
+    let t = run();
+    if !birth {
+        eprintln!("skipped: the temporary directory reports no birth time");
+        return;
+    }
+    let path = |p: &Path| Value::from(p.to_str().unwrap());
+    assert_eq!(t["go.gopath"]["source"], "config");
+    assert_eq!(t["go.gopath"]["path"], path(&root.join("gp")));
+    assert_eq!(t["pkg.homebrew.cache"]["source"], "config");
+    assert_eq!(t["pkg.homebrew.cache"]["path"], path(&root.join("bc")));
+    assert_eq!(t["pkg.npm"]["source"], "config");
+    assert_eq!(t["pkg.npm"]["path"], path(&home.join("npmc")));
+    assert_eq!(t["unix.config"]["source"], "env");
+
+    // A FIFO in place of the linked file: rejected before it is opened.
+    std::fs::remove_file(home.join("dots/npmrc")).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        home.join("dots/npmrc"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o644),
+        0,
+    )
+    .unwrap();
+    let t = run();
+    assert_eq!(t["pkg.npm"]["source"], "default");
+    assert_eq!(t["pkg.npm"]["path"], path(&home.join(".npm")));
+    assert_eq!(t["go.gopath"]["source"], "config");
 }
 
 /// `files` on ext4 fixtures: only measured regular files are ranked, the
@@ -1567,11 +1737,23 @@ fn interrupted_scan_returns_partial_report(signal: rustix::process::Signal) {
     assert_eq!(v["scan"]["complete"], false);
 }
 
+/// `pid` no longer runs: it was reaped, or it is a zombie that an init which
+/// does not reap (in some containers) keeps (Linux `/proc/<pid>/stat`).
+fn gone(pid: rustix::process::Pid) -> bool {
+    rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+        || std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero()))
+            .ok()
+            .and_then(|s| {
+                s.rsplit_once(')')
+                    .map(|(_, state)| state.trim_start().starts_with(['Z', 'X']))
+            })
+            .unwrap_or(false)
+}
+
 /// The opt-in probe must not outlive an interrupted CLI process.
-#[cfg(target_os = "macos")]
 #[test]
 fn binary_hup_stops_a_running_probe() {
-    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+    use rustix::process::{Pid, Signal, kill_process};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
@@ -1613,16 +1795,11 @@ fn binary_hup_stops_a_running_probe() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(130));
     assert!(out.stdout.is_empty());
-    assert_eq!(
-        test_kill_process(pid),
-        Err(rustix::io::Errno::SRCH),
-        "probe survived cancellation"
-    );
+    assert!(gone(pid), "probe survived cancellation");
 }
 
 /// `sweep targets` and default scans never execute go/npm/brew unless
 /// `--probe` is given. Fake tools on PATH record every invocation.
-#[cfg(target_os = "macos")]
 #[test]
 fn binary_runs_no_tools_without_probe() {
     use std::os::unix::fs::PermissionsExt;
@@ -1711,9 +1888,11 @@ fn binary_runs_no_tools_without_probe() {
         );
         assert!(!log.exists(), "{args:?} launched a tool");
     }
-    let plan = run(&["plan", "--json"]);
-    assert_eq!(plan.status.code(), Some(0));
-    assert!(!log.exists(), "planning executed an external tool");
+    if cfg!(target_os = "macos") {
+        let plan = run(&["plan", "--json"]);
+        assert_eq!(plan.status.code(), Some(0));
+        assert!(!log.exists(), "planning executed an external tool");
+    }
 
     assert!(
         run(&["targets", "--json", "--probe", "--no-probe"])
@@ -1724,22 +1903,18 @@ fn binary_runs_no_tools_without_probe() {
     let out = run(&["targets", "--json", "--probe"]);
     assert_eq!(out.status.code(), Some(0));
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    {
-        assert!(
-            calls.contains("go env GOPATH GOMODCACHE GOCACHE"),
-            "{calls}"
-        );
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        let src: HashMap<&str, &str> = v["targets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| (t["id"].as_str().unwrap(), t["source"].as_str().unwrap()))
-            .collect();
-        assert_eq!(src["pkg.npm"], "tool");
-    }
-    let _ = calls;
+    assert!(
+        calls.contains("go env GOPATH GOMODCACHE GOCACHE"),
+        "{calls}"
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let src: HashMap<&str, &str> = v["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["id"].as_str().unwrap(), t["source"].as_str().unwrap()))
+        .collect();
+    assert_eq!(src["pkg.npm"], "tool");
 }
 
 #[test]

@@ -344,8 +344,8 @@ pub struct TargetInfo {
     pub path: String,
     /// `env`, `config`, `tool` or `default`.
     pub source: &'static str,
-    /// `present`, `missing` or `inaccessible` (macOS refused to answer: the
-    /// location may exist).
+    /// `present`, `missing` or `inaccessible` (the system refused to answer:
+    /// the location may exist).
     pub status: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
     pub notes: &'static str,
@@ -359,6 +359,9 @@ pub struct TargetsReport {
     pub tool: ToolInfo,
     pub generated_at: String,
     pub targets: Vec<TargetInfo>,
+    /// Selects the wording of the text notes; not part of the JSON.
+    #[serde(skip)]
+    pub platform: crate::platform::Platform,
 }
 
 /// A float encoded like Go's `encoding/json` (integers without `.0`).
@@ -830,8 +833,14 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
 }
 
 /// Builds the targets report; `status` is parallel to `targets`.
-pub fn build_targets(targets: &[Target], status: &[Presence], m: &Meta) -> TargetsReport {
+pub fn build_targets(
+    targets: &[Target],
+    status: &[Presence],
+    m: &Meta,
+    platform: crate::platform::Platform,
+) -> TargetsReport {
     TargetsReport {
+        platform,
         schema_version: SCHEMA_VERSION,
         kind: "targets",
         tool: tool(m),

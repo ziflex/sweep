@@ -1,0 +1,37 @@
+Application data
+  unix.config                          present      default  ~/.config
+  unix.data                            missing      default  ~/.local/share
+Application state
+  unix.state                           inaccessible default  ~/.local/state
+Unix caches
+  unix.cache                           present      default  ~/.cache
+Package managers
+  pkg.npm                              missing      default  ~/.npm
+  pkg.pnpm                             inaccessible default  ~/.local/share/pnpm/store
+  pkg.pnpm.legacy                      present      default  ~/.pnpm-store
+  pkg.yarn                             missing      default  ~/.cache/yarn
+  pkg.yarn.berry                       inaccessible default  ~/.yarn/berry
+  pkg.yarn.legacy                      present      default  ~/.yarn
+  pkg.pip                              missing      default  ~/.cache/pip
+  pkg.bun                              inaccessible default  ~/.bun/install/cache
+  pkg.homebrew.cache                   present      default  ~/.cache/Homebrew
+  pkg.homebrew.prefix                  missing      default  /home/linuxbrew/.linuxbrew
+JVM development
+  jvm.gradle                           inaccessible default  ~/.gradle
+  jvm.maven                            present      default  ~/.m2
+Rust development
+  rust.cargo                           missing      default  ~/.cargo
+  rust.rustup                          inaccessible default  ~/.rustup
+Go development
+  go.gopath                            present      default  ~/go
+  go.modcache                          missing      default  ~/go/pkg/mod
+  go.buildcache                        inaccessible default  ~/.cache/go-build
+AI development tools
+  ai.codex.home                        present      default  ~/.codex
+  ai.claude.home                       missing      default  ~/.claude
+  ai.claude.cli-cache                  inaccessible default  ~/.cache/claude-cli-nodejs
+Temporary storage
+  tmp.tmp                              present      default  /tmp
+  linux.var-tmp                        missing      default  /var/tmp
+
+'inaccessible' means the system refused to answer (for example permissions): the location may exist.
