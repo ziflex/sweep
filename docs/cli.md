@@ -136,6 +136,11 @@ If the estimate is unavailable, inconsistent or too slow, the filesystem
 figures and explanation remain. `sweep disk --json` skips the estimate.
 Its `available_bytes` field still means Free now.
 
+With no paths, `disk` exits 1 with nothing on standard output if it cannot
+list the mounted filesystems, even when your home filesystem is readable.
+The error names what was being listed. An empty listing still reports the
+home filesystem. Explicit paths skip the default listing.
+
 ### Reading `sweep disk` on Linux
 
 **Free now** is `statvfs`'s `f_bavail`: what your account can write. Space
@@ -144,10 +149,6 @@ up to less than Size. There is no estimate for important writes. Named
 paths are listed per mount point; when two of them are mounts of one
 device, or a Btrfs filesystem is listed, the report says so
 ([details](accounting.md#free-now-on-linux-rust)).
-
-With no paths, a failed mount listing exits with an error even if the home
-filesystem is readable. An empty listing still reports the home filesystem.
-Explicit paths skip the default listing.
 
 ```text
    FREE NOW        SIZE        USED  USE%  TYPE     MOUNTED ON

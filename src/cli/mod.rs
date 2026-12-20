@@ -1265,10 +1265,18 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
     }
     let (paths, external) = if paths.is_empty() {
         let user = (d.getenv)("USER");
-        let listed = match d.platform {
-            Platform::Linux => (d.volumes)().map_err(|e| Fail::Exit(EXIT_ERROR, e.reason()))?,
-            Platform::Darwin => (d.volumes)().unwrap_or_default(),
-        };
+        // A failed listing must not pass for a complete report, unlike the
+        // Go prototype, which silently omitted the external volumes.
+        let listed = (d.volumes)().map_err(|e| {
+            let source = match d.platform {
+                // What `platform::linux::mounts` reads. The read-only
+                // guard pins that open to its own constant, so it is not
+                // shared from here.
+                Platform::Linux => "/proc/self/mountinfo",
+                Platform::Darwin => "mounted volumes",
+            };
+            Fail::Exit(EXIT_ERROR, format!("{source}: {}", e.reason()))
+        })?;
         let mut ext: Vec<Volume> = listed
             .into_iter()
             .filter(|v| v.local && listed_by_default(d.platform, &v.mount_point, user.as_deref()))

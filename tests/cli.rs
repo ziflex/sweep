@@ -1126,35 +1126,62 @@ fn linux_disk_names_an_unreadable_mount_table() {
     }
 }
 
+/// Without paths, a listing failure must not pass for a complete report on
+/// either system, even when the home volume is readable. The error names
+/// what was being listed.
 #[test]
-fn linux_disk_distinguishes_failed_and_empty_mount_listings() {
-    let mut e = Env::new();
-    e.platform = Platform::Linux;
-    e.listing_error = Some(FsError::mount_table());
-    // Home is readable. An explicit path doesn't need an enumeration.
-    assert_eq!(e.run(&["disk", "--json", "/home/u"]), 0);
-    assert_eq!(e.listings.get(), 0);
-    let home = e.json()["volumes"].clone();
-    assert_eq!(home.as_array().unwrap().len(), 1);
-    for args in [&["disk"][..], &["disk", "--json"]] {
-        assert_eq!(e.run(args), 1, "{args:?}");
-        assert!(e.out.is_empty(), "{args:?}: {}", e.out);
-        assert_eq!(e.err, "sweep: the mount table could not be read reliably\n");
+fn disk_distinguishes_failed_and_empty_mount_listings() {
+    for (platform, source, failures) in [
+        (
+            Platform::Linux,
+            "/proc/self/mountinfo",
+            // Past the 8 MiB bound the table is rejected with an errno.
+            vec![
+                FsError::mount_table(),
+                FsError::os(SysOp::Readdir, libc::EFBIG),
+            ],
+        ),
+        (
+            Platform::Darwin,
+            "mounted volumes",
+            // getfsstat's table changed between its two calls.
+            vec![FsError::os(SysOp::Lstat, libc::EAGAIN)],
+        ),
+    ] {
+        let mut e = Env::new();
+        e.platform = platform;
+        e.listing_error = Some(failures[0]);
+        // An explicit path doesn't need an enumeration.
+        assert_eq!(e.run(&["disk", "--json", "/home/u"]), 0, "{}", e.err);
+        assert_eq!(e.listings.get(), 0);
+        let home = e.json()["volumes"].clone();
+        assert_eq!(home.as_array().unwrap().len(), 1);
+        for failure in &failures {
+            e.listing_error = Some(*failure);
+            for args in [&["disk"][..], &["disk", "--json"]] {
+                e.listings.set(0);
+                assert_eq!(e.run(args), 1, "{platform:?} {args:?}");
+                assert_eq!(e.listings.get(), 1);
+                assert!(e.out.is_empty(), "{platform:?} {args:?}: {}", e.out);
+                assert_eq!(
+                    e.err,
+                    format!("sweep: {source}: {}\n", failure.reason()),
+                    "{platform:?} {args:?}"
+                );
+            }
+        }
+
+        // A successful listing with nothing to add still reports home.
+        e.listing_error = None;
+        assert_eq!(e.run(&["disk"]), 0, "{}", e.err);
+        assert!(e.out.contains("FREE NOW"));
+        assert_eq!(e.run(&["disk", "--json"]), 0, "{}", e.err);
+        assert_eq!(e.json()["volumes"], home);
     }
-    assert_eq!(e.listings.get(), 2);
-
-    e.listing_error = None;
-    assert_eq!(e.run(&["disk"]), 0);
-    assert!(e.out.contains("FREE NOW"));
-    assert_eq!(e.run(&["disk", "--json"]), 0);
-    assert_eq!(e.json()["volumes"], home);
-    assert_eq!(e.listings.get(), 4);
-
-    // Darwin's optional external volume list remains best effort.
-    e.platform = Platform::Darwin;
-    e.listing_error = Some(FsError::os(SysOp::Lstat, libc::EIO));
-    assert_eq!(e.run(&["disk", "--json"]), 0);
-    assert_eq!(e.json()["volumes"], home);
+    assert_eq!(
+        FsError::mount_table().reason(),
+        "the mount table could not be read reliably"
+    );
 }
 
 #[test]
