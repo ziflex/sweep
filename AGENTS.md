@@ -222,7 +222,8 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Dependency policy | `cargo deny check` |
 | Miri (portable library) | `python3 scripts/miri.py` ([qualification and inventory](docs/miri.md)) |
 | Update goldens | `UPDATE_GOLDEN=1 cargo test --test report` / `--test tui` (review the diff!) |
-| Explorer pty tests | `cargo test --test tui_pty` (`-- --ignored` adds bare `sweep`, which reads system default targets) |
+| Explorer pty tests | `cargo test --test tui_pty` and `cargo test --test probe_pty` (macOS arm64 and Linux; `-- --ignored` adds bare `sweep`, which reads system default targets) |
+| Linux CLI smoke | the *CLI smoke* step of the `linux` job in `.github/workflows/ci.yml` (release binary on the checkout; `targets` and `disk` read metadata only) |
 
 ## Verification requirements before a change is done
 

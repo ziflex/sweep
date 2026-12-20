@@ -971,6 +971,11 @@ The explorer is read-only on Linux:
 `--cross-devices` and `--metadata-backend` are usage errors on Linux, as
 for every command.
 
+The pseudoterminal suites (`tests/tui_pty.rs`, `tests/probe_pty.rs`) run on
+Linux as on Apple silicon. Linux checks `3`, `4`, `7`, `V`, `L`, `W` and help
+on a real terminal. Its capability test names its paths, because bare `sweep`
+reads the fixed `/tmp` and `/var/tmp` targets, which no fake `HOME` hides.
+
 ## Known limitations
 
 * Search results are not capped: a query matching most of a 1M-entry scan

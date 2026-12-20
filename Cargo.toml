@@ -35,7 +35,9 @@ unicode-width = "0.2"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
 
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+# Screen parsing for the pseudoterminal suites (tests/tui_pty.rs,
+# tests/probe_pty.rs) on the platforms that run them.
+[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))'.dev-dependencies]
 vt100 = "0.16"
 
 [dev-dependencies]
