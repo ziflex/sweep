@@ -1,238 +1,103 @@
 //! Only the resolver can request these reads. Namespace inspection never
-//! uses this path walker. Resolve a link's destination before its suffix so
-//! a missing destination cannot masquerade as a missing configuration file.
+//! uses this path walker. The walk itself is shared with Linux
+//! (`targets::walk`); this module supplies Darwin's metadata calls.
 use super::meta_from_stat;
 use crate::{
     platform::{Kind, Meta},
     targets::{
         CONFIG_LIMIT, ConfigError as Error, ConfigRead,
         file::{Stage, read_checked},
+        walk::{self, Namespace},
     },
 };
 use rustix::{
     fd::OwnedFd,
-    fs::{self, AtFlags, Mode, OFlags, Stat},
+    fs::{self, AtFlags, Mode, OFlags},
     io::Errno,
 };
-use std::{
-    collections::VecDeque,
-    ffi::{OsStr, OsString},
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-};
+use std::{ffi::OsStr, path::Path};
 
-fn error(e: Errno) -> Error {
-    match e {
-        Errno::ACCESS | Errno::PERM => Error::Inaccessible,
-        Errno::NOENT | Errno::NOTDIR | Errno::LOOP => Error::Binding,
-        _ => Error::Io(e.raw_os_error()),
-    }
-}
-fn check(stop: &dyn Fn() -> bool) -> Result<(), Error> {
-    if stop() {
-        Err(Error::Cancelled)
-    } else {
-        Ok(())
-    }
-}
-fn stamp(st: &Stat) -> Result<Meta, Error> {
-    let mut m = meta_from_stat(st);
-    if m.btime == 0 || m.ino == 0 || m.ctime == 0 || m.mtime == 0 {
-        return Err(Error::Incomplete);
-    }
-    m.atime = 0;
-    if m.kind == Kind::Dir {
-        // Sibling activity (especially in /private/tmp) is unrelated to
-        // a verified component binding. Keep identity and mode.
-        m.size = 0;
-        m.allocated = 0;
-        m.mtime = 0;
-        m.ctime = 0;
-        m.nlink = 0;
-    }
-    Ok(m)
-}
-#[derive(Default, PartialEq)]
-struct Binding {
-    chain: Vec<Meta>,
-    links: Vec<(PathBuf, OsString)>,
-}
-struct Leaf {
-    parent: OwnedFd,
-    name: OsString,
-    stat: Stat,
-}
+/// Darwin's metadata calls for the configuration walk.
+struct Native;
 
-const LIMIT: usize = libc::MAXPATHLEN as usize;
-fn components(path: &Path) -> Result<VecDeque<OsString>, Error> {
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.is_empty() || bytes.len() >= LIMIT || bytes.contains(&0) {
-        return Err(Error::Binding);
-    }
-    let mut parts: VecDeque<_> = bytes
-        .split(|&b| b == b'/')
-        .filter(|s| !s.is_empty())
-        .map(|s| OsStr::from_bytes(s).to_owned())
-        .collect();
-    if bytes.ends_with(b"/") {
-        parts.push_back(".".into());
-    }
-    Ok(parts)
-}
+impl Namespace for Native {
+    type Dir = OwnedFd;
+    const PATH_LIMIT: usize = libc::MAXPATHLEN as usize;
 
-fn bind(path: &Path, stop: &dyn Fn() -> bool) -> Result<(Binding, Option<Leaf>), Error> {
-    if !path.is_absolute() {
-        return Err(Error::Binding);
+    fn open_dir(&self, path: &Path) -> Result<OwnedFd, Errno> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC;
+        fs::open(path, flags, Mode::empty())
     }
-    let mut pending = components(path)?;
-    let mut prefix = PathBuf::from("/");
-    let mut binding = Binding::default();
-    let mut expected = None;
-    // Number of components still belonging to a link destination (including
-    // any nested destination). Only a missing original suffix proves absence.
-    let mut destination = 0usize;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC;
-    for _ in 0..512 {
-        check(stop)?;
-        let parent = fs::open(&prefix, flags, Mode::empty()).map_err(error)?;
-        check(stop)?;
-        let actual = stamp(&fs::fstat(&parent).map_err(error)?)?;
-        if expected.is_some_and(|m| m != actual) {
+
+    fn stat_dir(&self, dir: &OwnedFd) -> Result<Meta, Error> {
+        fs::fstat(dir)
+            .map(|st| meta_from_stat(&st))
+            .map_err(walk::error)
+    }
+
+    fn stat_at(&self, dir: &OwnedFd, name: &OsStr) -> Result<Option<Meta>, Error> {
+        match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some(meta_from_stat(&st))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(walk::error(e)),
+        }
+    }
+
+    fn read_link(&self, dir: &OwnedFd, name: &OsStr) -> Result<Vec<u8>, Errno> {
+        let mut bytes = vec![0u8; Self::PATH_LIMIT];
+        let n = rustix::fs::readlinkat_raw(dir, name, &mut bytes[..])?;
+        bytes.truncate(n);
+        Ok(bytes)
+    }
+
+    fn read_file(
+        &self,
+        parent: OwnedFd,
+        name: &OsStr,
+        expected: &Meta,
+        hook: &mut dyn FnMut(Stage),
+        stop: &dyn Fn() -> bool,
+    ) -> Result<String, Error> {
+        // Recheck immediately before openat. Darwin has no atomic regular-only
+        // open. NOFOLLOW prevents redirection to a device through a swapped link.
+        let current = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(walk::error)?;
+        let meta = meta_from_stat(&current);
+        if meta.kind != Kind::File || walk::stamp(meta)? != *expected {
             return Err(Error::Changed);
         }
-        binding.chain.push(actual);
-        let name = pending.pop_front().ok_or(Error::NotRegular)?;
-        let in_link = destination > 0;
-        destination = destination.saturating_sub(1);
-        check(stop)?;
-        let st = match fs::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) => st,
-            Err(Errno::NOENT) if in_link => return Err(Error::Dangling),
-            Err(Errno::NOENT) => return Ok((binding, None)),
-            Err(e) => return Err(error(e)),
-        };
-        let kind = meta_from_stat(&st).kind;
-        if kind == Kind::Other || (kind == Kind::Dir && pending.is_empty()) {
-            return Err(Error::NotRegular);
-        }
-        let m = stamp(&st)?;
-        match kind {
-            Kind::Dir => {
-                expected = Some(m);
-                if name == ".." {
-                    prefix.pop();
-                } else if name != "." {
-                    prefix.push(name);
-                }
-            }
-            Kind::Symlink => {
-                if binding.links.len() >= 32 {
-                    return Err(Error::Binding);
-                }
-                let mut bytes = [0u8; LIMIT];
-                check(stop)?;
-                let n =
-                    rustix::fs::readlinkat_raw(&parent, &name, &mut bytes[..]).map_err(error)?;
-                if n >= LIMIT {
-                    return Err(Error::Binding);
-                }
-                let target = Path::new(OsStr::from_bytes(&bytes[..n]));
-                check(stop)?;
-                if stamp(&fs::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(error)?)?
-                    != m
-                {
-                    return Err(Error::Changed);
-                }
-                binding.chain.push(m);
-                binding
-                    .links
-                    .push((prefix.join(&name), target.as_os_str().to_owned()));
-                let mut parts = components(target)?;
-                if target.is_absolute() {
-                    prefix = PathBuf::from("/");
-                    expected = None;
-                } else {
-                    expected = Some(actual);
-                }
-                destination += parts.len();
-                if parts.len() + pending.len() > 512 {
-                    return Err(Error::Binding);
-                }
-                parts.append(&mut pending);
-                pending = parts;
-            }
-            Kind::File if pending.is_empty() => {
-                if st.st_size < 0 || st.st_size as u64 > CONFIG_LIMIT {
-                    return Err(Error::TooLarge);
-                }
-                binding.chain.push(m);
-                return Ok((
-                    binding,
-                    Some(Leaf {
-                        parent,
-                        name,
-                        stat: st,
-                    }),
-                ));
-            }
-            _ => return Err(Error::NotRegular),
-        }
+        walk::check(stop)?;
+        let flags =
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = fs::openat(&parent, name, flags, Mode::empty()).map_err(walk::error)?;
+        drop(parent);
+        read_checked(fd, &current, CONFIG_LIMIT, hook, stop, &|_, st| {
+            walk::stamp(meta_from_stat(st)) == Ok(*expected)
+        })
     }
-    Err(Error::Binding)
 }
 
+#[cfg(test)]
+fn bind(path: &Path, stop: &dyn Fn() -> bool) -> Result<walk::Bound<OwnedFd>, Error> {
+    walk::bind(&Native, path, stop)
+}
+
+#[cfg(test)]
 fn observe_with(
     path: &Path,
     stop: &dyn Fn() -> bool,
     hook: &mut dyn FnMut(Stage),
 ) -> Result<ConfigRead, Error> {
-    let (before, leaf) = bind(path, stop)?;
-    hook(Stage::Examined);
-    check(stop)?;
-    let text = if let Some(Leaf { parent, name, stat }) = leaf {
-        let expected = stamp(&stat)?;
-        // Recheck immediately before openat. Darwin has no atomic regular-only
-        // open. NOFOLLOW prevents redirection to a device through a swapped link.
-        let current = fs::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(error)?;
-        if meta_from_stat(&current).kind != Kind::File || stamp(&current)? != expected {
-            return Err(Error::Changed);
-        }
-        check(stop)?;
-        let flags =
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = fs::openat(&parent, &name, flags, Mode::empty()).map_err(error)?;
-        drop(parent);
-        Some(read_checked(fd, &stat, CONFIG_LIMIT, hook, stop, &|st| {
-            stamp(st) == Ok(expected)
-        })?)
-    } else {
-        None
-    };
-    let (after, leaf) = bind(path, stop)?;
-    check(stop)?;
-    if before != after || leaf.is_some() != text.is_some() {
-        return Err(Error::Changed);
-    }
-    Ok(ConfigRead {
-        text,
-        links: before.links,
-    })
+    walk::observe(&Native, path, stop, hook)
 }
 
 pub(crate) fn observe(path: &Path, stop: &dyn Fn() -> bool) -> Result<ConfigRead, Error> {
-    observe_with(path, stop, &mut |_| {})
+    walk::observe(&Native, path, stop, &mut |_| {})
 }
 
 /// Preserve discovery of explicit relative configuration paths. Such inputs
 /// cannot be independently bound for qualification.
 pub fn discover(path: &Path, stop: &dyn Fn() -> bool) -> Result<ConfigRead, Error> {
-    if path.is_absolute() {
-        observe(path, stop)
-    } else {
-        check(stop)?;
-        let cwd = std::env::current_dir().map_err(|_| Error::Binding)?;
-        observe(&cwd.join(path), stop)
-    }
+    walk::discover(&Native, path, stop, &|| std::env::current_dir().ok())
 }
 
 #[cfg(test)]
@@ -386,6 +251,7 @@ mod tests {
             }
             let system_reads = std::sync::atomic::AtomicUsize::new(0);
             let r = resolve_observed(
+                crate::platform::Platform::Darwin,
                 home.into(),
                 &|k| (k == "XDG_CONFIG_HOME").then(|| xdg.clone().into_os_string()),
                 &|p, stop| {
@@ -444,7 +310,14 @@ mod tests {
                     || (mode == "shadow" && matches!(k, "PNPM_HOME" | "NPM_CONFIG_CACHE")))
                 .then(|| "/fixture".into())
             };
-            let _ = targets::resolve_observed(home.into(), &env, &read, None, &|| false);
+            let _ = targets::resolve_observed(
+                crate::platform::Platform::Darwin,
+                home.into(),
+                &env,
+                &read,
+                None,
+                &|| false,
+            );
             let total = if mode == "shadow" { 0 } else { n };
             assert_eq!(calls.load(Relaxed), if mode == "shadow" { 1 } else { 2 });
             assert_eq!(bytes.load(Relaxed), total);

@@ -180,6 +180,7 @@ impl FileObserver for Live {
             return None;
         }
         let resolved = crate::targets::resolve_observed(
+            crate::platform::Platform::Darwin,
             home,
             &|k| std::env::var_os(k),
             &super::config::observe,

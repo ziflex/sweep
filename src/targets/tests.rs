@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::Platform;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,6 +15,15 @@ fn run(
     files: &[(&str, &str)],
     probe: Option<&ProbeFn<'_>>,
 ) -> HashMap<&'static str, Target> {
+    run_on(Platform::Darwin, env_vars, files, probe)
+}
+
+fn run_on(
+    platform: Platform,
+    env_vars: &[(&str, &str)],
+    files: &[(&str, &str)],
+    probe: Option<&ProbeFn<'_>>,
+) -> HashMap<&'static str, Target> {
     let vars = vars(env_vars);
     let files: HashMap<PathBuf, String> = files
         .iter()
@@ -22,6 +32,7 @@ fn run(
     let getenv = |k: &str| vars.get(k).cloned();
     let read_file = |p: &Path| files.get(p).cloned();
     let env = Env {
+        platform,
         home: PathBuf::from("/home/u"),
         getenv: &getenv,
         read_file: &read_file,
@@ -40,6 +51,7 @@ fn check(m: &HashMap<&str, Target>, want: &[(&str, &str)], src: Source) {
 #[test]
 fn registry_invariants() {
     let ts = resolve(&Env {
+        platform: crate::platform::Platform::Darwin,
         home: PathBuf::from("/home/u"),
         getenv: &|_| None,
         read_file: &|_| None,
@@ -291,11 +303,7 @@ fn probes_run_in_parallel() {
 
 #[test]
 fn config_files() {
-    let goenv_path = if cfg!(target_os = "macos") {
-        "/home/u/Library/Application Support/go/env"
-    } else {
-        "/home/u/.config/go/env"
-    };
+    let goenv_path = "/home/u/Library/Application Support/go/env";
     let m = run(
         &[],
         &[
@@ -459,6 +467,7 @@ fn fixed_brew_cache_skips_only_shadowed_sources() {
     for value in ["  ", "/fixture/cache"] {
         let paths = std::sync::Mutex::new(Vec::new());
         let targets = resolve(&Env {
+            platform: crate::platform::Platform::Darwin,
             home: "/fixture".into(),
             getenv: &|k| (k == "HOMEBREW_CACHE").then(|| value.to_owned()),
             read_file: &|p| {
@@ -496,6 +505,7 @@ fn registry_shadowing_and_derived_dependencies() {
     let seen = RefCell::new(HashSet::new());
     let paths = Mutex::new(Vec::new());
     let r = resolve_observed(
+        crate::platform::Platform::Darwin,
         "/h".into(),
         &|k| {
             assert!(seen.borrow_mut().insert(k.to_owned()));
@@ -548,6 +558,7 @@ fn registry_shadowing_and_derived_dependencies() {
         }
     }
     let all = resolve_observed(
+        crate::platform::Platform::Darwin,
         "/h".into(),
         &|k| {
             matches!(
@@ -577,6 +588,7 @@ fn registry_shadowing_and_derived_dependencies() {
 fn observation_gaps_are_typed_and_local() {
     use std::os::unix::ffi::OsStringExt;
     let r = resolve_observed(
+        crate::platform::Platform::Darwin,
         "/h".into(),
         &|k| match k {
             "GOPATH" => Some("relative".into()),
@@ -613,5 +625,405 @@ fn observation_gaps_are_typed_and_local() {
             .unwrap()
             .path,
         Path::new("/system")
+    );
+}
+
+// ------------------------------------------------------------------ Linux
+
+/// Resolves the Linux table with `vars` and `files`; returns the targets by
+/// id, their gaps by id, and the context locations.
+#[allow(clippy::type_complexity)]
+fn linux(
+    vars: &[(&str, &[u8])],
+    files: &[(&str, Result<&str, ConfigError>)],
+) -> (
+    HashMap<&'static str, Target>,
+    HashMap<&'static str, Vec<ConfigError>>,
+    Vec<(&'static str, Option<PathBuf>)>,
+) {
+    use std::os::unix::ffi::OsStringExt;
+    let r = resolve_observed(
+        Platform::Linux,
+        "/home/u".into(),
+        &|k| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| std::ffi::OsString::from_vec(v.to_vec()))
+        },
+        &|p, _| match files.iter().find(|(n, _)| Path::new(n) == p) {
+            Some((_, Ok(text))) => Ok(ConfigRead::present((*text).to_owned())),
+            Some((_, Err(e))) => Err(*e),
+            None => Ok(ConfigRead::absent()),
+        },
+        None,
+        &|| false,
+    );
+    assert_eq!(r.evidence.traces.len(), r.targets.len() + r.context.len());
+    let gaps = r
+        .targets
+        .iter()
+        .map(|t| t.id)
+        .chain(r.context.iter().map(|c| c.id))
+        .zip(&r.evidence.traces)
+        .map(|(id, t)| (id, t.gaps().collect()))
+        .collect();
+    let context = r.context.iter().map(|c| (c.id, c.path.clone())).collect();
+    (
+        r.targets.into_iter().map(|t| (t.id, t)).collect(),
+        gaps,
+        context,
+    )
+}
+
+#[test]
+fn linux_registry_invariants() {
+    let ids = registry_ids(Platform::Linux);
+    let (m, gaps, context) = linux(&[], &[]);
+    assert_eq!(ids.len(), 26);
+    assert_eq!(m.len(), 26, "unique ids");
+    for t in m.values() {
+        assert!(!t.name.is_empty() && t.path.is_absolute(), "{t:?}");
+        assert_ne!(t.category, Category::Caches, "{}", t.id);
+        assert!(!t.notes.contains("macOS"), "{}", t.id);
+        assert!(!t.path.starts_with("/home/u/Library"), "{}", t.id);
+    }
+    assert!(gaps.values().all(Vec::is_empty));
+    // Categories appear in contiguous groups.
+    let mut groups: Vec<Category> = ids.iter().map(|id| m[id].category).collect();
+    groups.dedup();
+    let uniq: HashSet<_> = groups.iter().collect();
+    assert_eq!(
+        uniq.len(),
+        groups.len(),
+        "categories interleaved: {groups:?}"
+    );
+    // Shared ids keep their meaning: same name and category as on macOS.
+    let darwin = run(&[], &[], None);
+    for id in &ids {
+        if let Some(d) = darwin.get(id) {
+            assert_eq!((d.name, d.category), (m[id].name, m[id].category), "{id}");
+        }
+    }
+    // Context locations are never targets, and absent without user-dirs.dirs.
+    assert_eq!(
+        context,
+        [
+            "xdg.desktop",
+            "xdg.download",
+            "xdg.documents",
+            "xdg.music",
+            "xdg.pictures",
+            "xdg.videos"
+        ]
+        .map(|id| (id, None))
+    );
+    assert!(context.iter().all(|(id, _)| !m.contains_key(id)));
+    assert!(registry::context(Platform::Darwin).is_empty());
+}
+
+#[test]
+fn linux_defaults() {
+    let m = run_on(Platform::Linux, &[], &[], None);
+    check(
+        &m,
+        &[
+            ("unix.config", "/home/u/.config"),
+            ("unix.data", "/home/u/.local/share"),
+            ("unix.state", "/home/u/.local/state"),
+            ("unix.cache", "/home/u/.cache"),
+            ("pkg.npm", "/home/u/.npm"),
+            ("pkg.pnpm", "/home/u/.local/share/pnpm/store"),
+            ("pkg.pnpm.legacy", "/home/u/.pnpm-store"),
+            ("pkg.yarn", "/home/u/.cache/yarn"),
+            ("pkg.yarn.berry", "/home/u/.yarn/berry"),
+            ("pkg.yarn.legacy", "/home/u/.yarn"),
+            ("pkg.pip", "/home/u/.cache/pip"),
+            ("pkg.bun", "/home/u/.bun/install/cache"),
+            ("pkg.homebrew.cache", "/home/u/.cache/Homebrew"),
+            ("pkg.homebrew.prefix", "/home/linuxbrew/.linuxbrew"),
+            ("jvm.gradle", "/home/u/.gradle"),
+            ("jvm.maven", "/home/u/.m2"),
+            ("rust.cargo", "/home/u/.cargo"),
+            ("rust.rustup", "/home/u/.rustup"),
+            ("go.gopath", "/home/u/go"),
+            ("go.modcache", "/home/u/go/pkg/mod"),
+            ("go.buildcache", "/home/u/.cache/go-build"),
+            ("ai.codex.home", "/home/u/.codex"),
+            ("ai.claude.home", "/home/u/.claude"),
+            ("ai.claude.cli-cache", "/home/u/.cache/claude-cli-nodejs"),
+            ("tmp.tmp", "/tmp"),
+            ("linux.var-tmp", "/var/tmp"),
+        ],
+        Source::Default,
+    );
+}
+
+#[test]
+fn linux_xdg_overrides() {
+    let m = run_on(
+        Platform::Linux,
+        &[
+            ("XDG_CACHE_HOME", "/x/cache/"),
+            ("XDG_CONFIG_HOME", "/x/config"),
+            ("XDG_DATA_HOME", "/x/data"),
+            ("XDG_STATE_HOME", "/x/state"),
+        ],
+        &[],
+        None,
+    );
+    check(
+        &m,
+        &[
+            ("unix.cache", "/x/cache"),
+            ("unix.config", "/x/config"),
+            ("unix.data", "/x/data"),
+            ("unix.state", "/x/state"),
+            ("go.buildcache", "/x/cache/go-build"),
+            ("pkg.pnpm", "/x/data/pnpm/store"),
+            ("pkg.yarn", "/x/cache/yarn"),
+            ("pkg.pip", "/x/cache/pip"),
+            ("pkg.homebrew.cache", "/x/cache/Homebrew"),
+            ("ai.claude.cli-cache", "/x/cache/claude-cli-nodejs"),
+        ],
+        Source::Env,
+    );
+    // Tool variables win over the base directory.
+    let m = run_on(
+        Platform::Linux,
+        &[
+            ("XDG_CACHE_HOME", "/x/cache"),
+            ("GOCACHE", "/g"),
+            ("YARN_CACHE_FOLDER", "/y"),
+            ("PIP_CACHE_DIR", "/p"),
+            ("HOMEBREW_CACHE", "/b"),
+            ("PNPM_HOME", "/pnpm"),
+            ("XDG_DATA_HOME", "/x/data"),
+        ],
+        &[],
+        None,
+    );
+    check(
+        &m,
+        &[
+            ("go.buildcache", "/g"),
+            ("pkg.yarn", "/y"),
+            ("pkg.pip", "/p"),
+            ("pkg.homebrew.cache", "/b"),
+            ("pkg.pnpm", "/pnpm/store"),
+        ],
+        Source::Env,
+    );
+}
+
+/// A relative or non-UTF-8 XDG value is invalid: the default stands in and
+/// the trace says so; a tool variable that shadows it leaves no gap.
+#[test]
+fn linux_invalid_xdg_values_fall_back_with_a_gap() {
+    for value in [&b"relative/cache"[..], b"\xff"] {
+        let (m, gaps, _) = linux(&[("XDG_CACHE_HOME", value), ("GOCACHE", b"/g")], &[]);
+        for (id, path) in [
+            ("unix.cache", "/home/u/.cache"),
+            ("pkg.yarn", "/home/u/.cache/yarn"),
+            ("pkg.pip", "/home/u/.cache/pip"),
+            ("pkg.homebrew.cache", "/home/u/.cache/Homebrew"),
+            ("ai.claude.cli-cache", "/home/u/.cache/claude-cli-nodejs"),
+        ] {
+            assert_eq!(
+                (m[id].path.to_str().unwrap(), m[id].source),
+                (path, Source::Default)
+            );
+            assert_eq!(gaps[id], [ConfigError::Environment], "{id}");
+        }
+        assert_eq!(m["go.buildcache"].path, Path::new("/g"));
+        assert!(gaps["go.buildcache"].is_empty());
+        assert!(gaps["unix.data"].is_empty());
+    }
+    // Empty and whitespace-only values count as unset, without a gap.
+    let (m, gaps, _) = linux(&[("XDG_DATA_HOME", b" "), ("XDG_STATE_HOME", b"")], &[]);
+    assert_eq!(m["unix.data"].path, Path::new("/home/u/.local/share"));
+    assert_eq!(m["unix.state"].path, Path::new("/home/u/.local/state"));
+    assert!(gaps.values().all(Vec::is_empty));
+}
+
+#[test]
+fn linux_configuration_files() {
+    let go = "GOPATH=/cfg/go\nGOCACHE=/cfg/build\n";
+    let brew = "HOMEBREW_CACHE=/cfg/brew\nHOMEBREW_PREFIX=/ignored\n";
+    for (config, vars) in [
+        ("/home/u/.config", &[][..]),
+        ("/x", &[("XDG_CONFIG_HOME", &b"/x"[..])][..]),
+    ] {
+        let goenv = format!("{config}/go/env");
+        let user_brew = if vars.is_empty() {
+            "/home/u/.homebrew/brew.env".to_owned()
+        } else {
+            format!("{config}/homebrew/brew.env")
+        };
+        let files = [
+            (goenv.as_str(), Ok(go)),
+            (user_brew.as_str(), Ok(brew)),
+            ("/home/u/.npmrc", Ok("store-dir=/cfg/pnpm\n")),
+        ];
+        let (m, gaps, _) = linux(vars, &files);
+        for (id, path) in [
+            ("go.gopath", "/cfg/go"),
+            ("go.modcache", "/cfg/go/pkg/mod"),
+            ("go.buildcache", "/cfg/build"),
+            ("pkg.homebrew.cache", "/cfg/brew"),
+            ("pkg.pnpm", "/cfg/pnpm"),
+        ] {
+            assert_eq!(
+                (m[id].path.to_str().unwrap(), m[id].source),
+                (path, Source::Config)
+            );
+            assert!(gaps[id].is_empty(), "{id}");
+        }
+        assert_eq!(m["pkg.homebrew.prefix"].source, Source::Default);
+    }
+    // The system brew.env answers when the user file does not.
+    let (m, _, _) = linux(&[], &[("/etc/homebrew/brew.env", Ok(brew))]);
+    assert_eq!(m["pkg.homebrew.cache"].path, Path::new("/cfg/brew"));
+    // A relative XDG_CONFIG_HOME: the default file is read, with a gap.
+    let (m, gaps, _) = linux(
+        &[("XDG_CONFIG_HOME", b"rel")],
+        &[("/home/u/.config/go/env", Ok(go))],
+    );
+    assert_eq!(m["go.gopath"].path, Path::new("/cfg/go"));
+    assert_eq!(gaps["go.gopath"], [ConfigError::Environment]);
+    // GOENV names the file explicitly.
+    let (m, _, _) = linux(&[("GOENV", b"/goenv")], &[("/goenv", Ok(go))]);
+    assert_eq!(m["go.gopath"].path, Path::new("/cfg/go"));
+}
+
+#[test]
+fn linux_context_locations_come_from_user_dirs() {
+    let dirs = "# written by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\nXDG_DOCUMENTS_DIR=\"/data/docs\"\nXDG_MUSIC_DIR=\"$HOME/\"\nXDG_PICTURES_DIR=$HOME/Pictures\n";
+    let expect = |context: &[(&str, Option<PathBuf>)]| {
+        let got: HashMap<_, _> = context.iter().cloned().collect();
+        assert_eq!(got["xdg.desktop"], Some("/home/u/Desktop".into()));
+        assert_eq!(got["xdg.download"], Some("/home/u/Downloads".into()));
+        assert_eq!(got["xdg.documents"], Some("/data/docs".into()));
+        assert_eq!(got["xdg.music"], None, "disabled");
+        assert_eq!(got["xdg.pictures"], None, "unsupported");
+        assert_eq!(got["xdg.videos"], None, "absent");
+    };
+    let (_, gaps, context) = linux(&[], &[("/home/u/.config/user-dirs.dirs", Ok(dirs))]);
+    expect(&context);
+    assert!(gaps["xdg.music"].is_empty() && gaps["xdg.videos"].is_empty());
+    assert_eq!(gaps["xdg.pictures"], [ConfigError::Unsupported]);
+    let (_, _, context) = linux(
+        &[("XDG_CONFIG_HOME", b"/x")],
+        &[("/x/user-dirs.dirs", Ok(dirs))],
+    );
+    expect(&context);
+    // An unreadable file establishes nothing and says why.
+    let (_, gaps, context) = linux(
+        &[],
+        &[(
+            "/home/u/.config/user-dirs.dirs",
+            Err(ConfigError::Inaccessible),
+        )],
+    );
+    assert!(context.iter().all(|(_, p)| p.is_none()));
+    assert_eq!(gaps["xdg.download"], [ConfigError::Inaccessible]);
+    // macOS reads no such file.
+    let r = resolve_observed(
+        Platform::Darwin,
+        "/home/u".into(),
+        &|_| None,
+        &|p, _| {
+            assert!(!p.ends_with("user-dirs.dirs"));
+            Ok(ConfigRead::absent())
+        },
+        None,
+        &|| false,
+    );
+    assert!(r.context.is_empty());
+    assert_eq!(r.evidence.traces.len(), 47);
+}
+
+/// `user-dirs.dirs` as xdg-user-dirs 0.20 reads it, and the forms it does
+/// not read the way a shell would.
+#[test]
+fn user_dirs_syntax() {
+    let home = Path::new("/home/u");
+    let read = |text: &str| config::user_dir(text, "DOWNLOAD", home, &|| false);
+    let value = |text: &str| match read(text) {
+        (Some(v), InputState::Value) => v,
+        other => panic!("{text:?}: {other:?}"),
+    };
+    assert_eq!(
+        value("XDG_DOWNLOAD_DIR=\"$HOME/Downloads\""),
+        "/home/u/Downloads"
+    );
+    assert_eq!(
+        value(" \tXDG_DOWNLOAD_DIR \t= \t\"/abs/dl\"\r\n"),
+        "/abs/dl"
+    );
+    assert_eq!(
+        value("XDG_DOWNLOAD_DIR=\"$HOME/My\\ \\\"Files\\\\\""),
+        "/home/u/My \"Files\\"
+    );
+    assert_eq!(
+        value("XDG_DOWNLOAD_DIR=\"$HOME/a/../b//c/\""),
+        "/home/u/b/c"
+    );
+    // The last line wins; other types and comments are ignored.
+    assert_eq!(
+        value(
+            "XDG_DOWNLOAD_DIR=\"/first\"\n# XDG_DOWNLOAD_DIR=\"/comment\"\nXDG_DOWNLOADS_DIR=\"/other\"\nXDG_DOWNLOAD_DIR=\"/last\"\n"
+        ),
+        "/last"
+    );
+    // Lines are read in 511-byte pieces: a long line's tail is a line.
+    let tail = format!("#{}XDG_DOWNLOAD_DIR=\"/tail\"", "x".repeat(510));
+    assert_eq!(value(&tail), "/tail");
+    let long = format!("XDG_DOWNLOAD_DIR=\"/{}\"", "d".repeat(600));
+    assert_eq!(
+        read(&long),
+        (None, InputState::Error(ConfigError::Unsupported))
+    );
+    for (text, want) in [
+        ("", InputState::NoKey),
+        ("XDG_DESKTOP_DIR=\"$HOME/Desktop\"", InputState::NoKey),
+        ("export XDG_DOWNLOAD_DIR=\"/x\"", InputState::NoKey),
+        ("XDG_DOWNLOAD_DIR:\"/x\"", InputState::NoKey),
+        ("XDG_DOWNLOAD_DIR=\"$HOME/\"", InputState::Disabled),
+        ("XDG_DOWNLOAD_DIR=\"/home/u\"", InputState::Disabled),
+    ] {
+        assert_eq!(read(text), (None, want), "{text:?}");
+    }
+    for text in [
+        "XDG_DOWNLOAD_DIR=$HOME/Downloads",
+        "XDG_DOWNLOAD_DIR=\"$HOME\"",
+        "XDG_DOWNLOAD_DIR=\"${HOME}/Downloads\"",
+        "XDG_DOWNLOAD_DIR=\"~/Downloads\"",
+        "XDG_DOWNLOAD_DIR=\"Downloads\"",
+        "XDG_DOWNLOAD_DIR=\"$XDG_DATA_HOME/dl\"",
+        "XDG_DOWNLOAD_DIR=\"/unterminated",
+        "XDG_DOWNLOAD_DIR=\"/x\" # comment",
+        "XDG_DOWNLOAD_DIR=\"/x\"y",
+        "XDG_DOWNLOAD_DIR=\"/nul\0\"",
+        "XDG_DOWNLOAD_DIR='/x'",
+        // One unsupported assignment hides every other.
+        "XDG_DOWNLOAD_DIR=\"/ok\"\nXDG_DOWNLOAD_DIR=~/x",
+        "XDG_DOWNLOAD_DIR=~/x\nXDG_DOWNLOAD_DIR=\"/ok\"",
+    ] {
+        assert_eq!(
+            read(text),
+            (None, InputState::Error(ConfigError::Unsupported)),
+            "{text:?}"
+        );
+    }
+    // A non-UTF-8 home cannot be joined into a configured value.
+    use std::os::unix::ffi::OsStrExt;
+    let odd = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff"));
+    assert_eq!(
+        config::user_dir("XDG_DOWNLOAD_DIR=\"$HOME/d\"", "DOWNLOAD", odd, &|| false),
+        (None, InputState::Error(ConfigError::Unsupported))
+    );
+    assert_eq!(
+        config::user_dir("XDG_DOWNLOAD_DIR=\"/d\"", "DOWNLOAD", home, &|| true),
+        (None, InputState::Error(ConfigError::Cancelled))
     );
 }

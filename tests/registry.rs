@@ -45,6 +45,7 @@ fn registry_workflow() {
         }
     }
     let resolved = targets::resolve_observed(
+        sweep::platform::Platform::Darwin,
         home.to_owned(),
         &|k| {
             if case == "env" && k == "GOCACHE" {

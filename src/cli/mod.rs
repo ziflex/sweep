@@ -603,6 +603,7 @@ impl<P: Provider> Deps<'_, P> {
         engine: &Engine<P>,
         probe: bool,
     ) -> Result<targets::Resolution, Fail> {
+        let platform = self.platform;
         let home = self.home.clone();
         let getenv = self.getenv.clone();
         let read_file = self.read_file.clone();
@@ -611,6 +612,7 @@ impl<P: Provider> Deps<'_, P> {
         engine
             .run_blocking(&self.cancel, move || {
                 targets::resolve_discovery(
+                    platform,
                     home,
                     &*getenv,
                     &*read_file,
@@ -727,6 +729,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         theme: explorer_theme(&d.getenv, l.no_theme),
     };
     let env = crate::tui::DriverEnv {
+        platform: d.platform,
         home: d.home.clone(),
         getenv: d.getenv.clone(),
         read_file: d.read_file.clone(),

@@ -23,7 +23,7 @@ src/capacity.rs             bounded optional volume estimates for human output
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
 src/storage/                arena builder, immutable ScanResult, aggregation, path location (no OS code)
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
-src/targets/                registry of well-known locations, passive resolution, opt-in probes
+src/targets/                registry of well-known locations (one table per platform), passive resolution, configuration walk, opt-in probes
 src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
 src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code, library only)
 src/plan/                   snapshot cleanup candidates, review selection and allocation estimates
@@ -32,7 +32,7 @@ src/execute/                private scan-bound manual requests, serial execution
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError, Platform (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
 src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader
-src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64
+src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; configuration reads
 src/platform/signals.rs     termination signal listener (signal-hook), macOS and Linux
 src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
@@ -448,10 +448,14 @@ truncated buffers on every platform (and under Miri in CI).
 
 ### Registry observations
 
-`targets::resolve_observed` runs the static definitions in
-`targets/registry.rs` once over captured inputs and the supported parsers.
+`targets::resolve_observed` runs the static definitions of the platform's
+table in `targets/registry.rs` once over captured inputs and the supported
+parsers. The platform is a value (`platform::Platform`) passed by the
+caller, never the build target, so both tables are testable on every host.
 `Resolution` pairs ordinary target values with per-target dependency evidence
-in registry order. `classify::RegistryContext` shares the locations and this
+in registry order, followed by the platform's context locations (Linux
+personal folders from `user-dirs.dirs`), which classification can anchor at
+but which are never scanned or listed. `classify::RegistryContext` shares the locations and this
 evidence immutably through classification and the plan. Only the values
 feed the rules. Neither the scanner nor the policy assessor reads a file
 for resolution. Classification from bare `Locations` remains available
@@ -459,9 +463,10 @@ without evidence of original discovery.
 
 Discovery runs on the existing engine pool. Live reconstruction uses the
 separate qualification worker once per candidate, without a probe, expected
-locations or a cross-unit cache. The Darwin configuration observer holds at
-most one parent and one file descriptor at once and releases both before
-replay. Only this reader resolves configuration links. Namespace checks
+locations or a cross-unit cache. The configuration walk (`targets::walk`,
+over the Darwin or Linux metadata calls) holds at most one parent and one
+file descriptor at once and releases both before replay. Only this reader
+resolves configuration links. Namespace checks
 and scanner traversal retain their no-follow contract. See the
 [read and privacy limits](targets.md#configuration-read-contract) and
 [comparison rules](qualification.md#registry-comparison).

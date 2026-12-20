@@ -735,6 +735,7 @@ fn review(c: &mut Criterion) {
     // Includes mailbox, worker scheduling, answer application and list/accounting
     // publication after scanning; classification is already available.
     let env = DriverEnv {
+        platform: sweep::platform::Platform::Darwin,
         home: "/r".into(),
         getenv: Arc::new(|_| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),

@@ -7,9 +7,10 @@
 //! policy:
 //!
 //! The compatibility entry point checks the path before and after the read.
-//! Darwin discovery and qualification additionally verify each path binding,
-//! including supported configuration links, and pass the prechecked descriptor
-//! to the same bounded reader. Descriptor checks prevent reading a substituted
+//! Darwin and Linux discovery (and Darwin qualification) additionally verify
+//! each path binding through the shared walker (`targets::walk`), including
+//! supported configuration links, and pass the prechecked descriptor to the
+//! same bounded reader. Descriptor checks prevent reading a substituted
 //! object. They cannot undo side effects of an open racing a device substitution.
 //! See docs/targets.md for the scope of that guarantee.
 
@@ -80,7 +81,7 @@ pub(crate) fn read_config_with(
     hook(Stage::Examined);
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(io)?;
-    let text = read_checked(fd, &st, limit, hook, &|| false, &|_| true)?;
+    let text = read_checked(fd, &st, limit, hook, &|| false, &|_, _| true)?;
     let after = rustix::fs::stat(path).map_err(io)?;
     if !same(&st, &after) {
         return Err(ConfigError::Changed);
@@ -101,14 +102,16 @@ fn same(a: &rustix::fs::Stat, b: &rustix::fs::Stat) -> bool {
 }
 
 /// Both the compatibility entry point and descriptor-relative native reads
-/// enforce the same content limits. The platform can require stronger identity.
+/// enforce the same content limits. The platform can require stronger
+/// identity: `strong` receives the open descriptor and its current `fstat`
+/// (Linux reads the birth time with `statx` on the descriptor).
 pub(crate) fn read_checked(
     fd: rustix::fd::OwnedFd,
     st: &rustix::fs::Stat,
     limit: u64,
     hook: &mut dyn FnMut(Stage),
     stop: &dyn Fn() -> bool,
-    strong: &dyn Fn(&rustix::fs::Stat) -> bool,
+    strong: &dyn Fn(&std::fs::File, &rustix::fs::Stat) -> bool,
 ) -> Result<String, ConfigError> {
     let verify = |file: &std::fs::File| {
         if stop() {
@@ -121,7 +124,7 @@ pub(crate) fn read_checked(
         if now.st_size < 0 || now.st_size as u64 > limit {
             return Err(ConfigError::TooLarge);
         }
-        if !same(st, &now) || !strong(&now) {
+        if !same(st, &now) || !strong(file, &now) {
             return Err(ConfigError::Changed);
         }
         Ok(())

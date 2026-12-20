@@ -255,11 +255,15 @@ fn call_args<'a>(code: &'a str, callee: &str) -> Vec<&'a str> {
 /// may be a symbolic link), never with `RESOLVE_NO_XDEV`, which would turn
 /// a mount on the path into an error instead of a measured boundary. Every
 /// examination refuses to follow the final link or trigger an automount.
+/// The one exception to `O_DIRECTORY` is the configuration reader's leaf
+/// open (docs/targets.md, *Configuration read contract*): read-only,
+/// non-blocking, never a controlling terminal, never a link.
 #[test]
 fn linux_directories_are_opened_read_only() {
     let sources = linux_sources();
     assert!(sources.len() >= 3, "Linux provider sources not found");
     let mut opens = 0;
+    let mut leaves = 0;
     let mut examinations = 0;
     for (rel, code) in &sources {
         assert!(!code.contains("NO_XDEV"), "{rel} uses RESOLVE_NO_XDEV");
@@ -274,12 +278,27 @@ fn linux_directories_are_opened_read_only() {
         }
         for args in call_args(code, "rustix::fs::openat2(") {
             opens += 1;
-            for flag in [
-                "OFlags::RDONLY",
-                "OFlags::DIRECTORY",
-                "ResolveFlags::NO_SYMLINKS",
-            ] {
+            let required: &[&str] = if args.contains("OFlags::DIRECTORY") {
+                &["OFlags::RDONLY", "ResolveFlags::NO_SYMLINKS"]
+            } else {
+                assert_eq!(rel, "src/platform/linux/config.rs", "{rel}: {args}");
+                leaves += 1;
+                &[
+                    "OFlags::RDONLY",
+                    "OFlags::NONBLOCK",
+                    "OFlags::NOCTTY",
+                    "OFlags::NOFOLLOW",
+                    "ResolveFlags::NO_SYMLINKS",
+                ]
+            };
+            for flag in required {
                 assert!(args.contains(flag), "{rel}: openat2 without {flag}: {args}");
+            }
+            for flag in ["WRONLY", "RDWR", "CREATE", "TRUNC", "APPEND", "PATH"] {
+                assert!(
+                    !args.contains(&format!("OFlags::{flag}")),
+                    "{rel}: openat2 with {flag}: {args}"
+                );
             }
         }
         for args in call_args(code, "rustix::fs::statx(") {
@@ -294,9 +313,11 @@ fn linux_directories_are_opened_read_only() {
             );
         }
     }
-    // The capability probe and `open_dir`; the probe, `stat_path`, the
-    // opened directory's mount ID and the per-entry examination.
-    assert_eq!((opens, examinations), (2, 4));
+    // The capability probe, `open_dir`, the configuration walk's prefix and
+    // its leaf; the probe, `stat_path`, the opened directory's mount ID, the
+    // per-entry examination and the configuration walk's two examinations
+    // (relative to a verified parent, and of an open descriptor).
+    assert_eq!((opens, leaves, examinations), (4, 1, 6));
 }
 
 /// Rule 7: only the Darwin provider and `localtime.rs` may contain `unsafe`.
@@ -326,7 +347,7 @@ fn mutation_scan_covers_the_linux_provider() {
         .map(|f| f.strip_prefix(root).unwrap().to_string_lossy().into_owned())
         .filter(|rel| rel.starts_with("src/platform/linux/"))
         .collect();
-    for name in ["mod.rs", "reader.rs", "statx.rs"] {
+    for name in ["mod.rs", "reader.rs", "statx.rs", "config.rs"] {
         let rel = format!("src/platform/linux/{name}");
         assert!(linux.contains(&rel), "{rel} is not scanned");
         assert!(!EXEMPT.contains(&rel.as_str()), "{rel} is exempt");

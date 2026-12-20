@@ -60,6 +60,8 @@ pub struct ScanRequest {
 /// Outside-world functions the driver needs (shared with pool tasks).
 #[derive(Clone)]
 pub struct DriverEnv {
+    /// Selects the target registry for discovery.
+    pub platform: crate::platform::Platform,
     pub home: PathBuf,
     pub getenv: GetEnv,
     pub read_file: ReadFile,
@@ -71,6 +73,7 @@ pub struct DriverEnv {
 impl std::fmt::Debug for DriverEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DriverEnv")
+            .field("platform", &self.platform)
             .field("home", &self.home)
             .finish_non_exhaustive()
     }
@@ -388,15 +391,21 @@ fn discover<P: Provider>(
     env: &DriverEnv,
     s: &Start,
 ) -> Result<Discovered, ScanError> {
+    let platform = env.platform;
     let home = env.home.clone();
     let getenv = env.getenv.clone();
     let read_file = env.read_file.clone();
     let probe = s.request.probe.then(|| env.probe.clone());
     let cancel = s.cancel.clone();
     let resolved = engine.run_blocking(&s.cancel, move || {
-        targets::resolve_discovery(home, &*getenv, &*read_file, probe.as_deref(), &|| {
-            cancel.is_cancelled()
-        })
+        targets::resolve_discovery(
+            platform,
+            home,
+            &*getenv,
+            &*read_file,
+            probe.as_deref(),
+            &|| cancel.is_cancelled(),
+        )
     })?;
     let locations = RegistryContext::from(&resolved);
     let ts = resolved.targets;

@@ -30,7 +30,10 @@ const CHECK_EVERY: u32 = 4096;
 pub struct Locations {
     /// The user's home directory (pseudo-location `home`), absolute.
     pub home: Vec<u8>,
-    /// Registered targets: stable id, resolved absolute path, and how the path was resolved.
+    /// Registered targets: stable id, resolved absolute path, and how the path
+    /// was resolved; then the platform's context locations (personal folders,
+    /// `Source::Config`), whose path is empty when the configuration does not
+    /// establish them. One entry per registry evidence trace, in its order.
     pub targets: Vec<(&'static str, Vec<u8>, Source)>,
 }
 
@@ -44,7 +47,7 @@ pub struct RegistryContext {
 impl From<&crate::targets::Resolution> for RegistryContext {
     fn from(r: &crate::targets::Resolution) -> Self {
         Self {
-            locations: Locations::from_targets(&r.home, &r.targets),
+            locations: Locations::from_resolution(r),
             evidence: Some(r.evidence.clone()),
         }
     }
@@ -68,6 +71,16 @@ impl Locations {
         }
     }
 
+    /// Targets, then context locations (an unresolved one has an empty path).
+    fn from_resolution(r: &crate::targets::Resolution) -> Locations {
+        let mut locations = Locations::from_targets(&r.home, &r.targets);
+        locations.targets.extend(r.context.iter().map(|c| {
+            let path = c.path.as_ref().map(|p| p.as_os_str().as_bytes().to_vec());
+            (c.id, path.unwrap_or_default(), Source::Config)
+        }));
+        locations
+    }
+
     fn location(&self, anchor: &str) -> Option<(&[u8], Option<Source>)> {
         if anchor == rules::HOME {
             return (!self.home.is_empty()).then_some((self.home.as_slice(), None));
@@ -75,6 +88,7 @@ impl Locations {
         self.targets
             .iter()
             .find(|(id, _, _)| *id == anchor)
+            .filter(|(_, p, _)| !p.is_empty())
             .map(|(_, p, source)| (p.as_slice(), Some(*source)))
     }
 }

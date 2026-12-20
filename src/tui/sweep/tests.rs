@@ -35,6 +35,7 @@ fn config() -> Config {
 
 fn env() -> DriverEnv {
     DriverEnv {
+        platform: crate::platform::Platform::Darwin,
         home: "/home/test".into(),
         getenv: Arc::new(|_| None),
         read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),

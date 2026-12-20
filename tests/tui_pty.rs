@@ -576,6 +576,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         theme: sweep::tui::Theme::Mono,
     };
     let env = DriverEnv {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/home/u"),
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
@@ -607,6 +608,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
                 rt.set_inspector(sweep::tui::live::Inspect(Arc::new(|_, stop, progress| {
                     progress(sweep::qualify::Progress::Processes);
                     let _ = sweep::targets::resolve_observed(
+                        sweep::platform::Platform::Darwin,
                         "/fixture".into(),
                         &|_| None,
                         &|_, _| {

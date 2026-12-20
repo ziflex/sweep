@@ -767,6 +767,7 @@ fn path_result(
 /// Registered locations as target discovery resolves them for `/r/home`.
 fn registered_locations() -> Locations {
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/r/home"),
         getenv: &|_| None,
         read_file: &|_| None,

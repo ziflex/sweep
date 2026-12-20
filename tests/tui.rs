@@ -51,6 +51,7 @@ fn config(roots: &[&str]) -> Config {
 
 fn env() -> DriverEnv {
     DriverEnv {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/home/u"),
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
@@ -4122,6 +4123,7 @@ fn blocked_registry_keeps_search_and_shutdown_independent() {
         }
         fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<RegistryContext> {
             let r = targets::resolve_observed(
+                sweep::platform::Platform::Darwin,
                 "/fixture".into(),
                 &|_| None,
                 &|_, stop| {

@@ -416,8 +416,24 @@ tui::terminal::tests::the_owner_does_not_wait_for_its_own_operation
 
 A target-input Exercise valid and malformed configuration parsing and scoped parallel callbacks with fake probes.
 targets::tests::config_files
+targets::tests::linux_configuration_files
+targets::tests::linux_context_locations_come_from_user_dirs
 targets::tests::malformed_configuration_falls_back
 targets::tests::probes_run_in_parallel
+targets::tests::user_dirs_syntax
+
+A config-walk Bind configuration paths component by component over an in-memory namespace: step and link bounds, link destinations, absence, rejected kinds, changes between steps, cancellation and error meaning.
+targets::walk::tests::a_missing_birth_time_makes_the_observation_incomplete
+targets::walk::tests::a_missing_destination_is_not_absence
+targets::walk::tests::cancellation_is_observed_at_every_step
+targets::walk::tests::changes_between_steps_are_detected
+targets::walk::tests::errors_map_by_meaning
+targets::walk::tests::links_are_followed_by_destination_and_recorded
+targets::walk::tests::only_regular_files_are_read
+targets::walk::tests::present_and_absent_files
+targets::walk::tests::relative_paths_resolve_against_the_working_directory
+targets::walk::tests::stages_are_reported_in_order
+targets::walk::tests::walks_are_bounded
 
 A probe-admission Close admission against concurrent acquisition and drain only admitted supervisors, never a callback retained by a blocked read.
 cli::probes::tests::close_rejects_new_work_while_admitted_supervisors_drain
@@ -439,6 +455,10 @@ native calendar The local date conversion requires localtime_r, unavailable in i
 platform::localtime::tests::formats_a_date
 
 native files Requires real descriptors, file replacement, FIFOs, sockets or symlink fixtures.
+platform::linux::config::tests::binding_and_content_races
+platform::linux::config::tests::links_absence_and_rejections
+platform::linux::config::tests::missing_birth_time_is_incomplete
+platform::linux::config::tests::relative_paths_follow_the_working_directory
 targets::file::tests::concurrent_replacement_is_detected
 targets::file::tests::fifo_without_writer_does_not_block
 targets::file::tests::growing_while_read_is_rejected
@@ -468,6 +488,9 @@ targets::tests::env_overrides
 targets::tests::fixed_brew_cache_skips_only_shadowed_sources
 targets::tests::garbage_probe_output_is_ignored
 targets::tests::go_clean_semantics
+targets::tests::linux_defaults
+targets::tests::linux_registry_invariants
+targets::tests::linux_xdg_overrides
 targets::tests::no_probe_runs_without_a_probe_function
 targets::tests::npmrc_env_expansion_is_not_reproduced
 targets::tests::probe_skipped_when_config_file_answers
@@ -497,6 +520,7 @@ tui::terminal::tests::a_failed_write_is_reported_once
 A registry-observation Check key selection, input ownership, parser boundaries, historical provenance and independent contradictions.
 targets::tests::registry_shadowing_and_derived_dependencies
 targets::tests::observation_gaps_are_typed_and_local
+targets::tests::linux_invalid_xdg_values_fall_back_with_a_gap
 qualify::tests::registry_provenance_and_historical_fallback
 qualify::tests::registry_gap_keeps_drift_protection_and_mount_evidence
 

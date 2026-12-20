@@ -728,6 +728,7 @@ mod tests {
             theme: crate::tui::Theme::Mono,
         };
         let env = DriverEnv {
+            platform: crate::platform::Platform::Darwin,
             home: PathBuf::from("/home/u"),
             getenv: Arc::new(|_: &str| None),
             read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),

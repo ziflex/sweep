@@ -25,9 +25,14 @@
 //! keeps the device), so a child whose `statx` mount ID differs from the open
 //! directory's is flagged [`Meta::mount_point`], whatever its kind. The
 //! scanner also keeps its own device comparison.
+//!
+//! **Configuration reads.** [`config`] supplies the metadata calls of the
+//! portable configuration walk (`targets::walk`): the one place that opens a
+//! regular file, under the configuration read contract (docs/targets.md).
 
 #![forbid(unsafe_code)]
 
+pub mod config;
 mod reader;
 mod statx;
 

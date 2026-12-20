@@ -66,6 +66,7 @@ fn scan(fs: MemFs, roots: &[&str], workers: usize) -> ScanResult {
 
 fn locations() -> Locations {
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/h"),
         getenv: &|_| None,
         read_file: &|_| None,

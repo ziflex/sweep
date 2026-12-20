@@ -939,6 +939,7 @@ fn context(
 ) -> RegistryContext {
     use crate::targets::*;
     let r = resolve_observed(
+        crate::platform::Platform::Darwin,
         "/home/fixture".into(),
         &|k| vars.iter().find(|v| v.0 == k).map(|v| v.1.into()),
         &|p, _| {

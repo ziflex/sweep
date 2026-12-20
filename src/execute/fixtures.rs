@@ -1004,6 +1004,7 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
         theme: crate::tui::Theme::Mono,
     };
     let env = DriverEnv {
+        platform: crate::platform::Platform::Darwin,
         home: home.to_owned(),
         getenv: Arc::new(|_| None),
         read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),

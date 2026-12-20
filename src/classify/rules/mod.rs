@@ -204,7 +204,11 @@ mod tests {
 
     #[test]
     fn anchors_exist_in_the_target_registry() {
-        let known: HashSet<&str> = crate::targets::registry_ids().into_iter().collect();
+        use crate::platform::Platform;
+        let known: HashSet<&str> = [Platform::Darwin, Platform::Linux]
+            .into_iter()
+            .flat_map(crate::targets::registry_ids)
+            .collect();
         for r in all() {
             match r.place {
                 Place::Target(a) | Place::Under { anchor: a, .. } => assert!(

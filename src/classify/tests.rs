@@ -3004,6 +3004,7 @@ fn review_claude_global_config_needs_the_resolved_override() {
     ] {
         let home = std::path::Path::new("/Users/u");
         let targets = crate::targets::resolve(&crate::targets::Env {
+            platform: crate::platform::Platform::Darwin,
             home: home.into(),
             getenv: &|k| {
                 override_dir

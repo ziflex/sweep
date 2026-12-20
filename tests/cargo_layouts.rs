@@ -59,6 +59,7 @@ fn key(m: Meta) -> AllocId {
 // or reviewed answers are available to the live observer.
 fn registry(stop: &dyn Fn() -> bool) -> RegistryContext {
     let resolved = resolve_observed(
+        sweep::platform::Platform::Darwin,
         "/lab/home".into(),
         &|_| None,
         &|_, _| Ok(ConfigRead::absent()),

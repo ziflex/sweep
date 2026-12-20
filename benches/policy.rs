@@ -243,6 +243,7 @@ fn build(s: &Shape) -> ScanResult {
 
 fn locations() -> Locations {
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/r/home"),
         getenv: &|_| None,
         read_file: &|_| None,
@@ -563,6 +564,7 @@ fn rust_crate(name: &str, n: usize) -> N {
 
 fn home_locations(home: &str) -> Locations {
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from(home),
         getenv: &|_| None,
         read_file: &|_| None,

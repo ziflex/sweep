@@ -501,6 +501,7 @@ fn targets_and_disk_goldens() {
     use sweep::platform::Volume;
     use sweep::targets::{self, Env, Presence};
     let ts = targets::resolve(&Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/home/u"),
         getenv: &|_| None,
         read_file: &|_| None,
@@ -627,6 +628,7 @@ fn artifacts_report_of(
     use sweep::classify::{Locations, Summary, classify};
     let res = scan_fs(fs, roots);
     let targets = sweep::targets::resolve(&sweep::targets::Env {
+        platform: sweep::platform::Platform::Darwin,
         home: PathBuf::from("/h"),
         getenv: &|_| None,
         read_file: &|_| None,
@@ -669,6 +671,7 @@ fn artifacts_report_respects_claude_config_override() {
         Some("/h/wrong"),
     ] {
         let targets = sweep::targets::resolve(&sweep::targets::Env {
+            platform: sweep::platform::Platform::Darwin,
             home: "/h".into(),
             getenv: &|k| {
                 override_dir

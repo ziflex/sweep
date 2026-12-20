@@ -361,6 +361,7 @@ fn qualification_contexts() {
         _ => (),
     }
     let resolved = targets::resolve_observed(
+        sweep::platform::Platform::Darwin,
         home.to_owned(),
         &|key| match (case, key) {
             ("env-change", "GOCACHE") => Some("/fixture/previous".into()),
