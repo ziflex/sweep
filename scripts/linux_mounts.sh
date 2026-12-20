@@ -15,6 +15,9 @@
 #   DIR/stack/         DIR/src bind-mounted, then hidden by a 2 MiB tmpfs
 #                      (source sweep-upper) stacked on the same path
 #
+# DIR's mount is made private first, so none of these mounts propagates to
+# another path (on systemd hosts and CI runners `/` is a shared mount).
+#
 # Then: SWEEP_LINUX_MOUNTS=DIR cargo test --locked --test linux -- --ignored
 #
 # Nothing outside DIR and DIR.ext4 is created, mounted or removed. teardown
@@ -62,6 +65,10 @@ setup() {
   truncate -s 64M -- "$img"
   mkfs.ext4 -q -F -- "$img"
   mount -o loop,nosuid,nodev -- "$img" "$dir"
+  # A mount under a shared parent is shared too, and a bind mount joins its
+  # source's peer group: the tmpfs stacked on DIR/stack would then also
+  # appear over DIR/src and DIR/tree/bind and hide their files.
+  mount --make-private -- "$dir"
 
   mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src" "$dir/stack"
   printf 'plain\n' >"$dir/tree/plain/f"
@@ -77,6 +84,12 @@ setup() {
   mount --bind -- "$dir/src/g" "$dir/tree/leaf"
   mount --bind -- "$dir/src" "$dir/stack"
   mount -t tmpfs -o size=2m,mode=0755,nosuid,nodev -- sweep-upper "$dir/stack"
+
+  # The fixtures the suite expects, and nothing hidden by propagation.
+  if [ ! -f "$dir/src/g" ] || [ ! -f "$dir/tree/bind/g" ] || [ -e "$dir/stack/g" ]; then
+    echo "$0: unexpected mount topology under $dir (mount propagation?)" >&2
+    false
+  fi
   trap - ERR
   findmnt -R -o TARGET,FSTYPE,SOURCE -- "$dir"
 }
