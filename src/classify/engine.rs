@@ -48,6 +48,12 @@ pub struct RegistryContext {
     pub(crate) locations: Locations,
     pub(crate) evidence: Option<crate::targets::Evidence>,
 }
+impl RegistryContext {
+    /// The resolved locations, without their dependency evidence.
+    pub fn locations(&self) -> &Locations {
+        &self.locations
+    }
+}
 impl From<&crate::targets::Resolution> for RegistryContext {
     fn from(r: &crate::targets::Resolution) -> Self {
         Self {

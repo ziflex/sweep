@@ -529,7 +529,7 @@ impl Platform {
 
     /// Live inspection of Review candidates (file and process observers).
     pub const fn live_inspection(self) -> bool {
-        matches!(self, Platform::Darwin)
+        matches!(self, Platform::Darwin | Platform::Linux)
     }
 
     /// The explorer describes its manual Sweep (keys, help, Selection

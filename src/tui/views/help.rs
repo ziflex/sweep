@@ -152,8 +152,9 @@ const NOTES: &[&str] = &[
     "Cargo Review stays read-only.",
 ];
 
-/// Key rows that describe the manual Sweep and its refresh, or live
-/// inspection: left out where the platform offers neither (Linux).
+/// Key rows that describe the manual Sweep and its refresh (left out on
+/// Linux), or live inspection: left out where the platform does not offer
+/// them.
 const SWEEP_KEYS: &[&str] = &[
     "W",
     "s when blocked",

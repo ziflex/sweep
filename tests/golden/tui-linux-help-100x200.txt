@@ -36,7 +36,8 @@
 │ 7 / p              Review potential Cargo units / inspect highlighted artifact                   │
 │ Space / A          Review: select one / all matching potential units, including offscreen        │
 │ V summary          Review the full selection, including hidden units                             │
-│ x cancel           Stop Review preparation                                                       │
+│ L inspect          Run live checks from the Review summary (read-only)                           │
+│ x cancel           Stop live inspection or Review preparation                                    │
 │ v / D              Review category / full-plan diagnostics                                       │
 │ U / p              Clear Review selection / prepare or retry a failed list                       │
 │ o / [ ]            review: original observation location / switch observations in focused details│
@@ -62,7 +63,6 @@
 │ may be deleted.                                                                                  │
 │ Nothing is deleted on Linux: the explorer, its reports and Review are read-only.                 │
 │ Cargo Review stays read-only.                                                                    │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

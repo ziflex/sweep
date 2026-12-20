@@ -5,8 +5,8 @@ filter, search, inspect and mark entries. Marking changes nothing on disk.
 Only [manual Sweep](#manual-sweep) can delete entries, after explicit
 confirmation. Rescans and live inspections make new observations.
 Cargo Review is separate and cannot delete anything. On Linux the explorer
-is read-only: it offers neither Sweep nor live inspection
-([Linux](#linux)).
+is read-only: it offers no Sweep, and live inspection reads metadata and
+`/proc` only ([Linux](#linux)).
 
 ```bash
 sweep                         # explore the default targets in Midnight
@@ -1052,12 +1052,14 @@ The explorer is read-only on Linux:
   Selection header says nothing is deleted, the footer offers no `W`, and
   `W` leaves the selection and the screen unchanged with the message
   `Sweep is not available on Linux · the explorer is read-only`.
-* **No live inspection.** Review prepares, filters, selects and summarizes
-  potential Cargo units as on macOS, but `L` is not offered and shows
-  `Review is read-only on Linux · live inspection is not available`; no
-  inspector is installed, so live requirements stay outstanding.
-* **Help** omits the Sweep, report, refresh and `L` keys, and its notes
-  name reflinks instead of APFS clones.
+* **Live inspection.** Review prepares, filters, selects and summarizes
+  potential Cargo units as on macOS, and `L` in the summary inspects the
+  selection with the Linux observers: an identity-verified directory walk,
+  the mount table and one bounded `/proc` inventory
+  ([Linux qualification](qualification.md#linux)). As on macOS no unit can
+  be established; `x` cancels, and a completed rescan retires the result.
+* **Help** omits the Sweep, report and refresh keys, and its notes name
+  reflinks instead of APFS clones.
 * **Diagnostics** (`e`) works as on macOS. *Operation not permitted*
   names a security module (SELinux, AppArmor), a sandbox or another
   system rule instead of privacy controls. An immutable or append-only
@@ -1075,7 +1077,8 @@ for every command.
 
 The pseudoterminal suites (`tests/tui_pty.rs`, `tests/probe_pty.rs`) run on
 Linux as on Apple silicon. Linux checks `3`, `4`, `7`, `V`, `L`, `W` and help
-on a real terminal. Its capability test names its paths, because bare `sweep`
+on a real terminal, and runs a live inspection of a Cargo unit with the
+native observers, then quits and, separately, receives SIGTERM during one. Its capability test names its paths, because bare `sweep`
 reads the fixed `/tmp` and `/var/tmp` targets, which no fake `HOME` hides.
 
 ## Known limitations

@@ -10,9 +10,8 @@ use crate::storage::{NodeId, ScanIdentity};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::sync::Arc;
 
-/// Shown for `L` where the platform has no live observers (Linux).
-pub(super) const NO_LIVE_INSPECTION: &str =
-    "Review is read-only on Linux · live inspection is not available";
+/// Shown for `L` where the platform has no live observers.
+pub(super) const NO_LIVE_INSPECTION: &str = "Live inspection is not available on this platform";
 
 #[derive(Debug, Clone)]
 pub struct PlanHandle(pub Arc<Plan<'static>>);

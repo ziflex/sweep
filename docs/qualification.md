@@ -202,6 +202,74 @@ A single bounded inventory serves every selected unit. The selected allocation i
 
 Passive queries cover listed processes, vnode descriptors, cwd and vnode-backed regions. The kernel may deny queries, suppress resources, reuse an FD or report changing regions. Bounds are 32,768 PID slots, 4,096 FD slots per process and 8,192 regions per process. Saturation, malformed results, a changing PID list and lost processes reduce coverage. Counters describe calls or observations and need not form a partition of the PID list. Only selected associations (up to 64 per unit, reserving a representative of each observed use kind) and coverage counters survive. No process arguments, environment, paths from libproc, memory contents or unrelated identities enter the report. Cargo has no reviewed lock protocol that proves exclusive access.
 
+## Linux
+
+LINUX.3 runs the same request, consolidation and worker with Linux
+observers (`platform::linux::live` and `platform::linux::processes`). The
+evidence is never stronger than on macOS: process requirements stay at most
+indeterminate, so no unit can be established, and the report authorizes
+nothing. Manual Sweep stays unavailable on Linux.
+
+### Filesystem evidence on Linux
+
+The walk opens each component with `openat2(parent, name, O_PATH |
+O_CLOEXEC, RESOLVE_NO_SYMLINKS)`, admits it like the provider (not autofs,
+no `STATX_ATTR_AUTOMOUNT`) and only then opens `"."` read-only as a
+directory. Opening a directory by name with `O_DIRECTORY` would trigger an
+automount; an automount point on the path is `MountCoverage` and is never
+entered. Entries are examined with `statx(AT_SYMLINK_NOFOLLOW |
+AT_NO_AUTOMOUNT)` relative to the open directory. A filesystem that does not
+report a birth time gives weak identities (`WeakIdentity`), as on Darwin.
+
+Linux has no descriptor path spelling query. A stored name is confirmed
+when the parent directory cannot fold names:
+
+| Filesystem (`fstatfs` type) | Name confirmation |
+|---|---|
+| btrfs | Confirmed: names are compared as bytes. |
+| ext4, f2fs, tmpfs | Confirmed only when `FS_IOC_GETFLAGS` on the open parent succeeds without `FS_CASEFOLD_FL` (`include/uapi/linux/fs.h`). A casefolded directory is `NamespaceUnconfirmed`. |
+| Any other (XFS, whose `ascii-ci` format folds ASCII; network and FUSE filesystems; overlayfs) | `NamespaceUnconfirmed`. |
+
+Mount evidence compares, per mount point, the stack of mount IDs in
+`/proc/self/mountinfo` order (`qualify::MountKey`): a stacked mount on an
+ancestor is ordinary, a change in the stack between samples is
+`MountChanged`. A boundary needs a positive signal: a different
+`STATX_MNT_ID`, `STATX_ATTR_MOUNT_ROOT` where the kernel reports that
+attribute, or another device. Without a readable signal the boundary is
+`MountCoverage`.
+
+### Process coverage on Linux
+
+One bounded pass over `/proc` serves every selected unit. Each process
+directory is held as an `O_PATH` descriptor while it is inspected, and its
+start time (`stat` field 22) is read before and after; a change or a
+vanished process discards its pending associations.
+
+| Source | Association |
+|---|---|
+| `fd/<n>` examined with `statx` through the magic link, then `fdinfo/<n>` | Device, inode and birth time of the open object, also for a deleted file. `fdinfo` must name the same inode and mount; its `O_ACCMODE` gives a writable or read descriptor; `O_PATH` and unknown modes are unknown use. A disagreement (a reused number) is incomplete coverage, never an association. |
+| `cwd`, `root` | Working directory, process root directory: known use. |
+| `maps` | Device and inode without birth time: a weak association whatever the permissions. `map_files` (privileged) is not read. |
+| `/proc/locks` | Device and inode of a held lock and the holder the kernel reports (possibly stale): a weak, positive-only lock association. A missing table adds nothing. |
+
+The bounds are those of Darwin: 32,768 processes, 4,096 descriptors and
+8,192 mapping lines per process; every procfs file is read whole within a
+size cap and rejected if larger. `EACCES`/`EPERM` count the process as
+denied once (the kernel checks access per process), `ESRCH`/`ENOENT` as
+lost, bounds, malformed records and a process list that changes during the
+pass as incomplete. Coverage is also partial when procfs hides other
+users' processes (`hidepid=invisible` or `ptraceable` in the mount's
+superblock options) or belongs to a PID namespace other than the initial
+one (`ns/pid` inode is not `PROC_PID_INIT_INO`). A procfs that does not
+show this process as itself (its own `/proc` descriptor seen through its
+PID) is unavailable. Descriptor tables or working directories unshared by
+individual threads (`/proc/<pid>/task/*`) are not examined. Nothing reads
+`cmdline`, `environ`, memory or `comm`; no command name, link text or procfs
+path enters the report.
+
+See the [Linux experiments](research/cleanup-qualification.md#linux3-native-experiments)
+and [measurements](performance.md#linux-live-qualification).
+
 ## Worker and freshness
 
 The explorer allocates one qualification worker on first request, separate from ordinary queries. It has one waiting request and one latest event. A newer request cancels the previous one and replaces queued work. The UI checks the entire request binding. Selection edits and rescan attempts retire applicability. A failed or cancelled rescan retains the original snapshot selection and labels retained observations historical. A successful replacement clears them. Press `x` to cancel and `Esc` to return to Review. The worker checks cancellation between calls. A blocked syscall can hold its current buffers or descriptor until it returns. Exiting the explorer never waits for it or transfers terminal ownership.
@@ -243,6 +311,16 @@ residual concurrency risk an execution contract could accept.
 | Q33, Q37–Q38 | Isolated descriptor census, blocked observer releasing obsolete plan ownership, single-worker supersession, native PTY restoration on exit, compiler and source read-only guards. |
 
 Native coverage combines the [original component tests](research/cleanup-qualification.md#task-7a-native-experiments) and [complete workflow](research/cleanup-qualification.md#task-7a1-complete-native-workflow). Privileged mounts and cross-user fixtures remain outside these experiments.
+
+## Linux regression map
+
+| Cases | Evidence |
+|---|---|
+| Walk, anchors, drift | `platform::linux::live` tests on `tempfile` fixtures: matched anchors, a replaced directory, a link inserted in the path, growth beyond the reviewed count, missing entries, cancellation and root ancestry; synthetic sources for a child vanishing before its examination and a directory removed during enumeration. |
+| Names and mounts | The portable name-confirmation table and mount-key stacks (Miri), boundaries that need a signal, and the ignored mount suite (`scripts/linux_mounts.sh`): a mount inside a unit, a stacked mount on an ancestor and, where the kernel supports it, a casefolded ext4 directory. |
+| Process records | Portable procfs parsers (Miri) and the shared inventory algorithm: PID reuse, exit, denial, interruption, weak keys. |
+| Native processes | `tests/linux_processes.rs`: writable and read descriptors, cwd, a deleted open file, a shared mapping (weak only), a lock, exit during inspection, cancellation, the descriptor bound, a non-dumpable process (denied, non-root) and, in CI, a PID namespace and a `hidepid=invisible` procfs (partial). |
+| Workflow | `native_workflow_never_establishes_a_unit`: registry replay, five resource kinds on real units, child exit, cancellation and drift; no unit is established and descriptors return to their count. The explorer harness and a pseudoterminal test run `L` on Linux. |
 
 ## Task 7a.1 regression map
 

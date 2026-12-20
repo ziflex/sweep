@@ -217,6 +217,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Tests | `cargo test --locked --all-targets` |
 | Darwin long tests | `cargo test --test darwin -- --ignored` (reads `/usr`, `/Library/Apple`; metadata only) |
 | Linux provider tests | `cargo test --locked --test linux` (permission cases run only as a non-root user) |
+| Linux process observer tests | `cargo test --locked --test linux_processes` (permission cases run only as a non-root user; the restricted-procfs case is ignored and run by CI in a PID namespace and with `hidepid=invisible`) |
 | Linux mount suite | `sudo scripts/linux_mounts.sh setup DIR "$(id -u):$(id -g)"`, `SWEEP_LINUX_MOUNTS=DIR cargo test --locked --test linux -- --ignored`, `sudo scripts/linux_mounts.sh teardown DIR` |
 | Benchmarks | `cargo bench`; `scripts/bench.sh` for the Go/du comparison |
 | Bench smoke | `cargo test --benches` |
@@ -247,8 +248,14 @@ The toolchain is pinned in `rust-toolchain.toml`.
   uses only the fixtures of `scripts/linux_mounts.sh` (including its systemd
   automount, which no test may trigger). The Linux capacity tests
   (`platform::linux::mounts` and the mount suite) also read the `statvfs`
-  figures of the local mounts that table lists, never their contents. GNU
-  `du` is used by the qualification script only, never by a test.
+  figures of the local mounts that table lists, never their contents.
+  `tests/linux_processes.rs` holds resources in its own re-executed fixture
+  children; its whole-system inventories read only what the observer reads
+  (procfs `stat`, descriptor and mapping identities, `fdinfo` of reviewed
+  objects, `/proc/locks`, the owner of each `/proc/<pid>`), never
+  `cmdline`, `environ`, memory or names, and assert nothing about other
+  processes beyond coverage counters. GNU `du` is used by the qualification
+  script only, never by a test.
 * Concurrency tests use gates/barriers in `MemFs`, not sleeps.
 * Explorer behaviour is tested without a terminal through `tui::Harness`
   (real runtime, `Engine<MemFs>`, ratatui `TestBackend`); never set

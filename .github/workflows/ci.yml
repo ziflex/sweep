@@ -115,7 +115,10 @@ jobs:
             descriptors_directories_deleted_files_and_mappings \
             exit_during_inspection_loses_the_process \
             descriptor_bound_is_incomplete_coverage \
-            denied_processes_are_counted; do
+            denied_processes_are_counted \
+            native_workflow_never_establishes_a_unit \
+            linux_review_runs_one_live_inspection_and_never_sweeps \
+            linux_live_inspection_reports_and_restores; do
             grep -q "test $t ... ok" "$RUNNER_TEMP/native.log" || { echo "::error::$t did not pass"; exit 1; }
           done
           grep -q "probe_pty: selection contract held" "$RUNNER_TEMP/native.log" \
@@ -135,7 +138,8 @@ jobs:
             mounts_capacity_of_the_loop_image mounts_stacked_mount_resolves_to_the_visible_one \
             automount_points_are_never_triggered \
             mode_zero_directory_is_permission_denied \
-            unsearchable_directory_lists_unreadable_entries; do
+            unsearchable_directory_lists_unreadable_entries \
+            mounts_live_boundaries_and_stacks mounts_live_casefold_names_are_unconfirmed; do
             grep -q "test $t ... ok" "$log" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -q "skipping:" "$log"; then echo "::error::a case was skipped"; exit 1; fi
