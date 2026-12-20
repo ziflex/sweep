@@ -192,6 +192,11 @@ index are released after inspection.
 
 A single bounded inventory serves every selected unit. The selected allocation index comes from the original units, so a vnode can match after a rename, deletion of a name, or access through a different hard link. Match device, inode and birth time. A match with missing birth time is an unresolved association. Confirm PID and start time before and after each process inspection. Discard its pending associations on exit or reuse.
 
+Each inventory builds one secondary index by device and inode for weak
+matches. Linux also uses it to filter descriptor queries and associate
+locks. Cancellation during construction discards the partial index and
+reports incomplete coverage before any process is inspected.
+
 | Positive association | Effect |
 |---|---|
 | Writable vnode descriptor or affirmatively shared writable mapping | Writer requirement unsatisfied. |

@@ -70,7 +70,7 @@ impl std::fmt::Display for Start {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Holder {
     /// The same start time was read before and after the process was
-    /// inspected (`inventory_with`).
+    /// inspected by the shared inventory.
     Pinned { pid: i32, start: Start },
     /// A process number from a source that cannot pin it (Linux
     /// `/proc/locks`): it may name a process that has exited, or another
@@ -152,6 +152,23 @@ pub fn inventory_with(
     index: &Index,
     stop: &dyn Fn() -> bool,
     found: &mut dyn FnMut(usize, ResourceUse),
+    identity_of: impl FnMut(i32) -> Result<Start, i32>,
+    inspect: impl FnMut(i32, &mut Coverage, &mut dyn FnMut(AllocId, Use)),
+) -> Coverage {
+    let inodes = match prepare_inodes(index, ids.len(), stop) {
+        Ok(map) => map,
+        Err(partial) => return partial,
+    };
+    inventory_indexed(ids, index, &inodes, stop, found, identity_of, inspect)
+}
+
+/// Linux also uses this index to filter descriptors and match locks.
+pub(crate) fn inventory_indexed(
+    ids: &[i32],
+    index: &Index,
+    by_inode: &Inodes,
+    stop: &dyn Fn() -> bool,
+    found: &mut dyn FnMut(usize, ResourceUse),
     mut identity_of: impl FnMut(i32) -> Result<Start, i32>,
     mut inspect: impl FnMut(i32, &mut Coverage, &mut dyn FnMut(AllocId, Use)),
 ) -> Coverage {
@@ -159,7 +176,6 @@ pub fn inventory_with(
         listed: ids.len(),
         ..Default::default()
     };
-    let by_inode = by_inode(index);
     for &pid in ids {
         if stop() {
             c.incomplete += 1;
@@ -217,19 +233,75 @@ pub fn inventory_with(
     c
 }
 
+pub(crate) type Inodes = HashMap<(u64, u64), Vec<usize>>;
+const INDEX_BATCH: usize = 256;
+
 /// Reviewed owners by `(device, inode)`, for keys without a birth time.
 pub fn by_inode(index: &Index) -> HashMap<(u64, u64), Vec<usize>> {
-    index.keys().fold(HashMap::new(), |mut map, key| {
-        map.entry((key.dev, key.ino))
-            .or_default()
-            .extend_from_slice(&index[key]);
-        map
-    })
+    prepare_inodes(index, 0, &|| false).unwrap_or_default()
+}
+
+/// Only a complete secondary index can filter resources. On interruption
+/// retain the PID count and discard the partial map before any inspection.
+pub(crate) fn prepare_inodes(
+    index: &Index,
+    listed: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<Inodes, Coverage> {
+    let mut map = Inodes::new();
+    let interrupted = || Coverage {
+        listed,
+        incomplete: 1,
+        ..Default::default()
+    };
+    for (i, (key, owners)) in index.iter().enumerate() {
+        if (i + 1).is_multiple_of(INDEX_BATCH) && stop() {
+            return Err(interrupted());
+        }
+        let entry = map.entry((key.dev, key.ino)).or_default();
+        for (chunk, group) in owners.chunks(INDEX_BATCH).enumerate() {
+            if chunk > 0 && stop() {
+                return Err(interrupted());
+            }
+            entry.extend_from_slice(group);
+        }
+    }
+    Ok(map)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_during_indexing_skips_process_inspection() {
+        let key = |ino| AllocId {
+            dev: 1,
+            ino,
+            btime: 2,
+        };
+        let many_keys = (0..1024).map(|ino| (key(ino), vec![0, 1])).collect();
+        let many_owners = Index::from([(key(1), (0..1024).collect())]);
+        for index in [many_keys, many_owners] {
+            let polls = std::cell::Cell::new(0);
+            let coverage = inventory_with(
+                &[7, 8],
+                &index,
+                &|| {
+                    polls.set(polls.get() + 1);
+                    polls.get() >= 2
+                },
+                &mut |_, _| panic!("published a partial index"),
+                |_| panic!("read a PID while indexing"),
+                |_, _, _| panic!("inspected a PID while indexing"),
+            );
+            assert_eq!(polls.get(), 2);
+            assert_eq!(
+                (coverage.listed, coverage.identified, coverage.incomplete),
+                (2, 0, 1)
+            );
+        }
+    }
 
     #[test]
     fn pid_reuse_denial_exit_and_large_inventory() {

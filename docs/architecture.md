@@ -422,7 +422,7 @@ on Linux with the same read-only calls as the provider
   `STATX_MNT_ID`, a reported `STATX_ATTR_MOUNT_ROOT` or another device).
 * **Processes.** `/proc` is admitted like a directory and verified as procfs;
   process directories are pinned as `O_PATH` descriptors and their start
-  time read before and after (the shared `qualify::process::inventory_with`).
+  time read before and after (the shared `qualify::process::inventory_indexed`).
   `cwd`, `root` and `fd/<n>` are examined by the one `statx` that follows a
   link (procfs magic links resolve to the object without an open); procfs
   files are read whole through the bounded leaf open of the configuration
