@@ -593,7 +593,7 @@ fn targets_and_disk_goldens() {
             local: true,
         },
     ];
-    let dr = report::build_disk(&vols, &meta());
+    let dr = report::build_disk(&vols, &meta(), sweep::platform::Platform::Darwin);
     golden("disk.golden.json", &json(&dr));
     let mut out = Vec::new();
     report::write_disk_text(&dr, &mut out, &TextOptions::default()).unwrap();
@@ -602,9 +602,13 @@ fn targets_and_disk_goldens() {
     let mut data = vols[0].clone();
     data.available = 258_855_690_240;
     data.used = 735_806_894_080;
-    let original = json(&report::build_disk(std::slice::from_ref(&data), &meta()));
+    let original = json(&report::build_disk(
+        std::slice::from_ref(&data),
+        &meta(),
+        sweep::platform::Platform::Darwin,
+    ));
     data.important = Some(332_514_689_342);
-    let estimated = report::build_disk(&[data], &meta());
+    let estimated = report::build_disk(&[data], &meta(), sweep::platform::Platform::Darwin);
     assert_eq!(json(&estimated), original);
     let mut out = Vec::new();
     report::write_disk_text(&estimated, &mut out, &TextOptions::default()).unwrap();
@@ -612,6 +616,77 @@ fn targets_and_disk_goldens() {
         "disk-important.golden.txt",
         &String::from_utf8(out).unwrap(),
     );
+}
+
+/// `sweep disk` on Linux: the home filesystem, a removable disk, a bind
+/// mount of the home device (explicit paths are not deduplicated by
+/// device) and Btrfs; the same JSON v1 shape with the Linux notes.
+#[test]
+fn linux_disk_goldens() {
+    use sweep::platform::{Platform, Volume};
+    let vol =
+        |mount_point: &str, device: &str, fs_type: &str, total: u64, used: u64, available: u64| {
+            Volume {
+                mount_point: mount_point.into(),
+                device: device.into(),
+                fs_type: fs_type.into(),
+                total,
+                used,
+                available,
+                important: None,
+                read_only: false,
+                local: true,
+            }
+        };
+    let vols = [
+        vol(
+            "/",
+            "/dev/nvme0n1p2",
+            "ext4",
+            502_468_108_288,
+            201_000_000_000,
+            275_000_000_000,
+        ),
+        vol(
+            "/media/u/USB",
+            "/dev/sdb1",
+            "exfat",
+            64_000_000_000,
+            1_000_000,
+            63_999_000_000,
+        ),
+        vol(
+            "/srv/bind",
+            "/dev/nvme0n1p2",
+            "ext4",
+            502_468_108_288,
+            201_000_000_000,
+            275_000_000_000,
+        ),
+        vol(
+            "/mnt/pool",
+            "/dev/sdc1",
+            "btrfs",
+            4_000_000_000_000,
+            1_000_000_000_000,
+            2_900_000_000_000,
+        ),
+    ];
+    let dr = report::build_disk(&vols, &meta(), Platform::Linux);
+    golden("disk-linux.golden.json", &json(&dr));
+    let mut out = Vec::new();
+    report::write_disk_text(&dr, &mut out, &TextOptions::default()).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("macOS") && !text.contains("APFS"), "{text}");
+    golden("disk-linux.golden.txt", &text);
+    // Same keys as the macOS document: only the notes differ.
+    let darwin = report::build_disk(&vols, &meta(), Platform::Darwin);
+    let keys = |d: &str| {
+        let v: serde_json::Value = serde_json::from_str(d).unwrap();
+        v.as_object().unwrap().keys().cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&json(&dr)), keys(&json(&darwin)));
+    assert_ne!(dr.notes, darwin.notes);
 }
 
 #[test]

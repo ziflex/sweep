@@ -44,7 +44,7 @@ and the Cargo copy with `cargo uninstall sweep`.
 | `sweep artifacts [PATH...]` | Home directory | [Groups, labels and supporting evidence](classification.md) |
 | `sweep plan [PATH...]` | Home directory | [Snapshot assessments](planning.md) and potential whole Cargo units |
 | `sweep targets` | Takes no paths | [Registered locations](targets.md), sources and presence |
-| `sweep disk [PATH...]` | Home volume and external local volumes | Free now, capacity and usage per volume |
+| `sweep disk [PATH...]` | Home volume and external local volumes (Linux: local filesystems under `/media`, `/mnt`, `/run/media/$USER`) | Free now, capacity and usage per volume |
 | `sweep version` | Takes no paths | Package version, available build metadata and platform |
 
 ## Linux
@@ -57,8 +57,8 @@ read-only on Linux; nothing is ever deleted.
 This release offers default-target reports (bare `sweep` when output is not
 an interactive terminal, `sweep scan` without paths), `sweep targets`,
 `sweep scan PATH...`, `sweep files [PATH...]`, `sweep artifacts [PATH...]`
-and `sweep plan [PATH...]` (default: your home directory), `sweep version`
-and help. The default targets are the
+and `sweep plan [PATH...]` (default: your home directory),
+`sweep disk [PATH...]`, `sweep version` and help. The default targets are the
 [Linux table](targets.md#linux): XDG base directories, package managers,
 toolchains, AI tool data, `/tmp` and `/var/tmp`. `--probe` asks `go`, `npm`
 and `brew` as on macOS. `artifacts` uses the Linux layouts
@@ -67,8 +67,12 @@ and `brew` as on macOS. `artifacts` uses the Linux layouts
 directories, and personal folders only where `user-dirs.dirs` names them;
 Linux help lists the ecosystems that can occur there. `plan` describes the
 same Cargo units as on macOS; live qualification and removal are not
-available. The explorer (also bare `sweep` on an interactive terminal) and
-`disk` are usage errors (exit 2) and are hidden from Linux help. `files` accepts `--probe` for compatibility and runs
+available. `disk` reports the filesystem holding your home directory plus
+local filesystems mounted at or below `/media`, `/mnt` and
+`/run/media/$USER`, each device once
+([reading it on Linux](#reading-sweep-disk-on-linux)). The explorer (also
+bare `sweep` on an interactive terminal) is a usage error (exit 2) and is
+hidden from Linux help. `files` accepts `--probe` for compatibility and runs
 no tool, as on macOS. `--metadata-backend` and
 `--cross-devices` are macOS-only usage errors: a scan stays on the filesystem
 of each path, so name a mounted filesystem's path to scan it.
@@ -121,6 +125,24 @@ APFS volumes in the same container share space. Do not add their figures.
 If the estimate is unavailable, inconsistent or too slow, the filesystem
 figures and explanation remain. `sweep disk --json` skips the estimate.
 Its `available_bytes` field still means Free now.
+
+### Reading `sweep disk` on Linux
+
+**Free now** is `statvfs`'s `f_bavail`: what your account can write. Space
+reserved for the superuser is in neither Free now nor Used, so the two add
+up to less than Size. There is no estimate for important writes. Named
+paths are listed per mount point; when two of them are mounts of one
+device, or a Btrfs filesystem is listed, the report says so
+([details](accounting.md#free-now-on-linux-rust)).
+
+```text
+   FREE NOW        SIZE        USED  USE%  TYPE     MOUNTED ON
+     3.6 GB      3.8 GB      8.2 KB    0%  ext4     /mnt/data
+
+Free now shows filesystem space available to your account.
+Space reserved for the superuser is in neither Free now nor Used.
+User and group quotas are not reflected.
+```
 
 Multiple paths share one scan. Overlapping trees contribute once to totals.
 A missing explicit root is an error. Missing default targets are omitted.

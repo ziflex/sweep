@@ -1230,24 +1230,45 @@ fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) 
     d.emit(&rep, json, |r, w, o| report::write_targets_text(r, w, o))
 }
 
+/// Volumes listed beside the home directory's when `disk` has no paths:
+/// macOS external volumes (`/Volumes`); on Linux local mounts at or below
+/// `/media`, `/mnt` and `/run/media/$USER`.
+fn listed_by_default(
+    platform: Platform,
+    mount_point: &Path,
+    user: Option<&std::ffi::OsStr>,
+) -> bool {
+    let p = mount_point.as_os_str().as_bytes();
+    match platform {
+        Platform::Darwin => p.starts_with(b"/Volumes/"),
+        Platform::Linux => {
+            let under = |prefix: &[u8]| {
+                p.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+            };
+            let user = user
+                .map(|u| u.as_bytes())
+                .filter(|u| !u.is_empty() && !u.contains(&b'/') && *u != b"." && *u != b"..");
+            under(b"/media")
+                || under(b"/mnt")
+                || user.is_some_and(|u| under(&[&b"/run/media/"[..], u].concat()))
+        }
+    }
+}
+
 fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> Res {
     let mut vols: Vec<Volume> = Vec::new();
-    let mut add = |v: Volume| {
+    fn add(vols: &mut Vec<Volume>, v: Volume) {
         if !vols.iter().any(|x| x.mount_point == v.mount_point) {
             vols.push(v);
         }
-    };
+    }
     let (paths, external) = if paths.is_empty() {
+        let user = (d.getenv)("USER");
         let mut ext: Vec<Volume> = (d.volumes)()
             .unwrap_or_default()
             .into_iter()
-            .filter(|v| {
-                v.local
-                    && v.mount_point
-                        .as_os_str()
-                        .as_bytes()
-                        .starts_with(b"/Volumes/")
-            })
+            .filter(|v| v.local && listed_by_default(d.platform, &v.mount_point, user.as_deref()))
             .collect();
         ext.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
         (vec![d.home.clone()], ext)
@@ -1256,7 +1277,7 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
     };
     for p in &paths {
         match (d.volume_of)(p) {
-            Ok(v) => add(v),
+            Ok(v) => add(&mut vols, v),
             Err(e) => {
                 return Err(Fail::Exit(
                     EXIT_ERROR,
@@ -1266,12 +1287,19 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
         }
     }
     for v in external {
-        add(v);
+        // A filesystem mounted twice (a bind mount, another subvolume) is
+        // the same space: Linux lists it once.
+        let seen = d.platform == Platform::Linux
+            && v.device.starts_with("/dev/")
+            && vols.iter().any(|x| x.device == v.device);
+        if !seen {
+            add(&mut vols, v);
+        }
     }
     if !json && let Some(read) = &d.important_capacity {
         crate::capacity::Estimates::default().fill(&mut vols, read, &d.cancel);
     }
-    let rep = report::build_disk(&vols, &d.meta());
+    let rep = report::build_disk(&vols, &d.meta(), d.platform);
     d.emit(&rep, json, |r, w, o| report::write_disk_text(r, w, o))
 }
 

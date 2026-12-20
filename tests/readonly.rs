@@ -255,9 +255,12 @@ fn call_args<'a>(code: &'a str, callee: &str) -> Vec<&'a str> {
 /// may be a symbolic link), never with `RESOLVE_NO_XDEV`, which would turn
 /// a mount on the path into an error instead of a measured boundary. Every
 /// examination refuses to follow the final link or trigger an automount.
-/// The one exception to `O_DIRECTORY` is the configuration reader's leaf
+/// The exceptions to `O_DIRECTORY` are the configuration reader's leaf
 /// open (docs/targets.md, *Configuration read contract*): read-only,
-/// non-blocking, never a controlling terminal, never a link.
+/// non-blocking, never a controlling terminal, never a link; and the mount
+/// table (`platform::linux::mounts`): the same flags, through the kernel's
+/// `/proc/self` link but never a magic link, verified as procfs on the
+/// descriptor. Only the mount reader measures a filesystem (`statvfs`).
 #[test]
 fn linux_directories_are_opened_read_only() {
     let sources = linux_sources();
@@ -280,6 +283,18 @@ fn linux_directories_are_opened_read_only() {
             opens += 1;
             let required: &[&str] = if args.contains("OFlags::DIRECTORY") {
                 &["OFlags::RDONLY", "ResolveFlags::NO_SYMLINKS"]
+            } else if rel == "src/platform/linux/mounts.rs" {
+                leaves += 1;
+                assert!(args.contains("MOUNTINFO"), "{rel}: {args}");
+                assert!(code.contains("const MOUNTINFO: &str = \"/proc/self/mountinfo\";"));
+                assert!(code.contains("rustix::fs::PROC_SUPER_MAGIC"), "{rel}");
+                &[
+                    "OFlags::RDONLY",
+                    "OFlags::NONBLOCK",
+                    "OFlags::NOCTTY",
+                    "OFlags::NOFOLLOW",
+                    "ResolveFlags::NO_MAGICLINKS",
+                ]
             } else {
                 assert_eq!(rel, "src/platform/linux/config.rs", "{rel}: {args}");
                 leaves += 1;
@@ -301,6 +316,12 @@ fn linux_directories_are_opened_read_only() {
                 );
             }
         }
+        let measures = call_args(code, "rustix::fs::statvfs(").len();
+        if rel == "src/platform/linux/mounts.rs" {
+            assert_eq!(measures, 1, "{rel}");
+        } else {
+            assert_eq!(measures, 0, "{rel} measures a filesystem");
+        }
         for args in call_args(code, "rustix::fs::statx(") {
             examinations += 1;
             assert!(
@@ -314,10 +335,11 @@ fn linux_directories_are_opened_read_only() {
         }
     }
     // The capability probe, `open_dir`, the configuration walk's prefix and
-    // its leaf; the probe, `stat_path`, the opened directory's mount ID, the
-    // per-entry examination and the configuration walk's two examinations
-    // (relative to a verified parent, and of an open descriptor).
-    assert_eq!((opens, leaves, examinations), (4, 1, 6));
+    // its leaf, and the mount table; the probe, `stat_path`, the opened
+    // directory's mount ID, the per-entry examination, the configuration
+    // walk's two examinations (relative to a verified parent, and of an open
+    // descriptor) and the mount ID of a measured path.
+    assert_eq!((opens, leaves, examinations), (5, 2, 7));
 }
 
 /// Rule 7: only the Darwin provider and `localtime.rs` may contain `unsafe`.
@@ -347,7 +369,7 @@ fn mutation_scan_covers_the_linux_provider() {
         .map(|f| f.strip_prefix(root).unwrap().to_string_lossy().into_owned())
         .filter(|rel| rel.starts_with("src/platform/linux/"))
         .collect();
-    for name in ["mod.rs", "reader.rs", "statx.rs", "config.rs"] {
+    for name in ["mod.rs", "reader.rs", "statx.rs", "config.rs", "mounts.rs"] {
         let rel = format!("src/platform/linux/{name}");
         assert!(linux.contains(&rel), "{rel} is not scanned");
         assert!(!EXEMPT.contains(&rel.as_str()), "{rel} is exempt");

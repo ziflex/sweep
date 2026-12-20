@@ -397,6 +397,20 @@ pub fn write_disk_text<W: Write>(r: &DiskReport, w: W, o: &TextOptions) -> io::R
         }
     }
     writeln!(t.w, "\n{}", super::FREE_NOW)?;
+    if r.platform == crate::platform::Platform::Linux {
+        writeln!(t.w, "{}", super::LINUX_SPACE)?;
+        writeln!(t.w, "{}", super::QUOTA_SPACE)?;
+        let shared = r.volumes.iter().enumerate().any(|(i, v)| {
+            v.device.starts_with("/dev/") && r.volumes[..i].iter().any(|w| w.device == v.device)
+        });
+        if shared {
+            writeln!(t.w, "{}", super::SHARED_SPACE)?;
+        }
+        if r.volumes.iter().any(|v| v.fs_type == "btrfs") {
+            writeln!(t.w, "{}", super::BTRFS_SPACE)?;
+        }
+        return Ok(());
+    }
     writeln!(t.w, "{}", super::MACOS_SPACE)?;
     if r.volumes.iter().any(|v| v.important_estimate.is_some()) {
         writeln!(t.w, "{}", super::IMPORTANT_SPACE)?;

@@ -24,6 +24,9 @@ struct Env {
     /// Configuration reader for target discovery (default: no files).
     read_file: Option<cli::ReadFile>,
     important_capacity: Option<sweep::platform::ImportantCapacity>,
+    /// Mounted filesystems (default: none). A path in one of them resolves
+    /// to the most specific; others fall back to the APFS home volume.
+    volumes: Vec<Volume>,
     cancel_after_scan: bool,
     out: String,
     err: String,
@@ -55,6 +58,7 @@ impl Env {
             vars: HashMap::new(),
             read_file: None,
             important_capacity: None,
+            volumes: Vec::new(),
             cancel_after_scan: false,
             out: String::new(),
             err: String::new(),
@@ -81,8 +85,15 @@ impl Env {
             .unwrap_or_else(|| Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())));
         let probe: cli::Probe =
             Arc::new(|_, _, _| -> Option<String> { panic!("probe must not run in these tests") });
-        let volume_of: cli::VolumeOf = Arc::new(|p: &Path| -> Result<Volume, FsError> {
-            if p.starts_with("/home/u") {
+        let mounted = self.volumes.clone();
+        let volume_of: cli::VolumeOf = Arc::new(move |p: &Path| -> Result<Volume, FsError> {
+            if let Some(v) = mounted
+                .iter()
+                .filter(|v| p.starts_with(&v.mount_point))
+                .max_by_key(|v| v.mount_point.as_os_str().len())
+            {
+                Ok(v.clone())
+            } else if p.starts_with("/home/u") {
                 Ok(Volume {
                     mount_point: "/".into(),
                     device: "/dev/disk1".into(),
@@ -98,7 +109,8 @@ impl Env {
                 Err(FsError::os(SysOp::Lstat, libc::ENOENT))
             }
         });
-        let volumes = || Ok(Vec::new());
+        let listed = self.volumes.clone();
+        let volumes = move || Ok(listed.clone());
         let mut out = Vec::new();
         let mut err = Diagnostics {
             bytes: Vec::new(),
@@ -975,6 +987,113 @@ fn disk_command() {
     assert_eq!(e.run(&["disk", "/elsewhere"]), 1);
 }
 
+fn mounted(at: &str, device: &str, fs_type: &str, local: bool) -> Volume {
+    Volume {
+        mount_point: at.into(),
+        device: device.into(),
+        fs_type: fs_type.into(),
+        total: 1000,
+        used: 300,
+        available: 500,
+        important: None,
+        read_only: false,
+        local,
+    }
+}
+
+fn linux_mounts() -> Vec<Volume> {
+    vec![
+        mounted("/", "/dev/sda1", "ext4", true),
+        mounted("/media/u/usb", "/dev/sdc1", "vfat", true),
+        mounted("/mnt", "/dev/sdg1", "xfs", true),
+        mounted("/mnt/bind", "/dev/sdb1", "ext4", true),
+        mounted("/mnt/data", "/dev/sdb1", "ext4", true),
+        mounted("/mnt/home", "/dev/sda1", "ext4", true),
+        mounted("/mnt/net", "server:/export", "nfs4", false),
+        mounted("/mntx", "/dev/sdf1", "ext4", true),
+        mounted("/run/media/other/disk", "/dev/sde1", "ext4", true),
+        mounted("/run/media/u/disk", "/dev/sdd1", "exfat", true),
+        mounted("/srv", "/dev/sdh1", "ext4", true),
+    ]
+}
+
+/// Without paths, Linux lists the home filesystem plus local mounts at or
+/// below /media, /mnt and /run/media/$USER, each device once.
+#[test]
+fn linux_disk_lists_home_and_removable_mounts_once_per_device() {
+    let points = |e: &Env| -> Vec<String> {
+        e.json()["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["mount_point"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut e = Env::new();
+    e.platform = Platform::Linux;
+    e.volumes = linux_mounts();
+    e.vars.insert("USER".into(), "u".into());
+    assert_eq!(e.run(&["disk", "--json"]), 0, "{}", e.err);
+    assert_eq!(
+        points(&e),
+        [
+            "/",
+            "/media/u/usb",
+            "/mnt",
+            "/mnt/bind",
+            "/run/media/u/disk"
+        ]
+    );
+    let notes = e.json()["notes"].clone();
+    assert_eq!(notes.as_array().unwrap().len(), 3, "{notes}");
+    assert!(notes[1].as_str().unwrap().contains("quotas"), "{notes}");
+
+    for user in [None, Some(""), Some("../u"), Some("u/disk"), Some("..")] {
+        match user {
+            Some(u) => e.vars.insert("USER".into(), u.into()),
+            None => e.vars.remove("USER"),
+        };
+        assert_eq!(e.run(&["disk", "--json"]), 0, "{}", e.err);
+        assert_eq!(
+            points(&e),
+            ["/", "/media/u/usb", "/mnt", "/mnt/bind"],
+            "{user:?}"
+        );
+    }
+
+    assert_eq!(e.run(&["disk"]), 0, "{}", e.err);
+    assert!(
+        e.out.contains("Space reserved for the superuser"),
+        "{}",
+        e.out
+    );
+    assert!(!e.out.contains("macOS") && !e.out.contains("purgeable"));
+    assert!(!e.out.contains("share space"), "{}", e.out);
+
+    // Named paths are listed per mount point; mounts of one device are
+    // flagged rather than merged.
+    assert_eq!(e.run(&["disk", "/mnt/data/x", "/mnt/bind", "/home/u"]), 0);
+    let lines: Vec<&str> = e.out.lines().collect();
+    assert!(lines[1].ends_with(" /mnt/data"), "{}", e.out);
+    assert!(lines[2].ends_with(" /mnt/bind"), "{}", e.out);
+    assert!(lines[3].ends_with(" /"), "{}", e.out);
+    assert!(
+        e.out
+            .contains("Mounts of the same device share space. Do not add their figures."),
+        "{}",
+        e.out
+    );
+
+    // macOS lists only /Volumes beside the home volume.
+    let mut mac = Env::new();
+    mac.volumes = linux_mounts();
+    mac.volumes
+        .push(mounted("/Volumes/Ext", "/dev/disk4s1", "apfs", true));
+    mac.vars.insert("USER".into(), "u".into());
+    assert_eq!(mac.run(&["disk", "--json"]), 0, "{}", mac.err);
+    assert_eq!(points(&mac), ["/", "/Volumes/Ext"]);
+}
+
 #[test]
 fn disk_estimates_only_add_information_to_text_once_per_mount() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1089,7 +1208,6 @@ fn json_never_follows_symlinks() {
 fn linux_refuses_routes_before_any_dependency() {
     let refused: &[&[&str]] = &[
         &["explore", "/home/u/proj"],
-        &["disk"],
         &["artifacts", "/home/u/proj", "--cross-devices"],
         &["plan", "/home/u/proj", "--metadata-backend", "bulk"],
         &["--metadata-backend", "bulk"],
@@ -1514,7 +1632,6 @@ fn binary_linux_routes_and_streams() {
     for args in [
         &[os("--bogus")][..],
         &[os("explore"), root.as_os_str()],
-        &[os("disk")],
         &[os("plan"), root.as_os_str(), os("--cross-devices")],
         &[os("--cross-devices")],
         &[
@@ -2588,6 +2705,65 @@ fn plan_blocks_a_cargo_unit_when_a_name_disappears_during_the_scan() {
         "changed-during-scan"
     );
     assert_eq!(doc["candidates"][0]["savings"], Value::Null);
+}
+
+/// `disk` on Linux with the native mount reader, for a path the test
+/// names: the containing filesystem, its notes, and a clean refusal for a
+/// missing path. The default listing is covered in-process.
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_disk_reports_the_containing_filesystem() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = std::fs::canonicalize(d.path()).unwrap();
+    let home = root.join("home");
+    std::fs::create_dir_all(home.join("a/b")).unwrap();
+    let run = |args: &[&std::ffi::OsStr]| {
+        bin()
+            .args(args)
+            .env_clear()
+            .env("HOME", &home)
+            .env("TERM", "dumb")
+            .output()
+            .unwrap()
+    };
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+    let deep = home.join("a/b");
+    let out = run(&[os("disk"), os("--json"), deep.as_os_str(), home.as_os_str()]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["kind"], "disk");
+    let vols = doc["volumes"].as_array().unwrap();
+    assert_eq!(vols.len(), 1, "one filesystem, listed once: {doc}");
+    let v = &vols[0];
+    let at = Path::new(v["mount_point"].as_str().unwrap());
+    assert!(home.starts_with(at), "{doc}");
+    assert!(!v["fs_type"].as_str().unwrap().is_empty(), "{doc}");
+    let total = v["total_bytes"].as_u64().unwrap();
+    assert!(total > 0, "{doc}");
+    assert!(v["used_bytes"].as_u64().unwrap() <= total, "{doc}");
+    assert!(v["available_bytes"].as_u64().unwrap() <= total, "{doc}");
+    assert_eq!(doc["notes"].as_array().unwrap().len(), 3, "{doc}");
+
+    let out = run(&[os("disk"), home.as_os_str()]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.starts_with("   FREE NOW"), "{text}");
+    assert!(text.contains("Space reserved for the superuser"), "{text}");
+    assert!(!text.contains("macOS") && !text.contains('\x1b'), "{text}");
+
+    let missing = root.join("missing");
+    let out = run(&[os("disk"), missing.as_os_str()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("missing"), "{err}");
 }
 
 /// `plan` and `artifacts` on Linux with the native provider and reader: a

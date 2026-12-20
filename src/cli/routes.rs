@@ -17,8 +17,8 @@ directories) and 'sweep targets' lists them. 'sweep scan PATH...' reports on
 directories you name, 'sweep files [PATH...]' lists the largest files,
 'sweep artifacts [PATH...]' labels what tools and projects keep there and
 'sweep plan [PATH...]' describes potential Cargo cleanup units (default:
-your home directory). The explorer and 'sweep disk' are not available on
-Linux yet.";
+your home directory) and 'sweep disk' reports volume capacity. The explorer
+is not available on Linux yet.";
 
 const LINUX_EXAMPLES: &str = "Examples:
   sweep
@@ -26,7 +26,8 @@ const LINUX_EXAMPLES: &str = "Examples:
   sweep scan ~/src --depth 2
   sweep files ~ --min-size 500MB
   sweep artifacts ~/src --ecosystem rust,node
-  sweep plan ~/src --json";
+  sweep plan ~/src --json
+  sweep disk";
 
 const LINUX_SCAN_EXAMPLES: &str = "Examples:
   sweep scan
@@ -39,6 +40,16 @@ const LINUX_PLAN: &str =
 can be a potential cleanup unit. Diagnostic counts cover the full plan.
 Detailed rows prioritize potential units, then blocked and excluded profile units.
 On Linux the plan only describes: live qualification and removal are not available.";
+
+const LINUX_DISK: &str =
+    "Report free space, capacity and usage for the filesystem containing each path.
+Without arguments: the filesystem holding your home directory plus local
+filesystems mounted at or below /media, /mnt and /run/media/$USER.
+
+Free now is what an unprivileged user can write (statvfs f_bavail). Space
+reserved for the superuser is in neither Free now nor Used; user and group
+quotas are not reflected. Mounts of the same device share space: do not add
+their figures.";
 
 /// `artifacts` examples and names for Linux: only the ecosystems whose
 /// rules can describe something there.
@@ -62,7 +73,7 @@ Kinds: {}.",
 }
 
 /// Subcommands Linux does not offer yet; hidden from help and refused.
-const LINUX_PENDING: &[&str] = &["explore", "disk"];
+const LINUX_PENDING: &[&str] = &["explore"];
 
 /// The parser with help for `platform`. macOS keeps the derived text.
 pub(super) fn command(platform: Platform) -> clap::Command {
@@ -90,6 +101,7 @@ fn linux(cmd: clap::Command) -> clap::Command {
                 "scan" => s.after_help(LINUX_SCAN_EXAMPLES),
                 "artifacts" => s.after_help(linux_artifacts_help()),
                 "plan" => s.after_help(LINUX_PLAN),
+                "disk" => s.long_about(LINUX_DISK),
                 name if LINUX_PENDING.contains(&name) => s.hide(true),
                 _ => s,
             }
@@ -172,10 +184,10 @@ fn linux_pending(cli: &Cli, explores: bool) -> Res {
             | Cmd::Artifacts { .. }
             | Cmd::Plan { .. }
             | Cmd::Targets { .. }
+            | Cmd::Disk { .. }
             | Cmd::Version,
         ) => None,
         Some(Cmd::Explore { .. }) => Some("explore"),
-        Some(Cmd::Disk { .. }) => Some("disk"),
     };
     match name {
         Some(name) => Err(usage(format!(
@@ -280,6 +292,8 @@ mod tests {
             &["artifacts", "/x", "--ecosystem", "linux", "--probe"],
             &["plan"],
             &["plan", "/x", "--json"],
+            &["disk"],
+            &["disk", "/x", "--json"],
         ] {
             assert_eq!(refusal(Platform::Linux, args), None, "{args:?}");
         }
@@ -316,7 +330,15 @@ mod tests {
         assert!(!linux.contains("macOS"), "{linux}");
         assert!(!linux.contains("--cross-devices"), "{linux}");
         assert!(linux.contains("--probe"), "{linux}");
-        for name in ["scan", "files", "artifacts", "plan", "targets", "version"] {
+        for name in [
+            "scan",
+            "files",
+            "artifacts",
+            "plan",
+            "targets",
+            "disk",
+            "version",
+        ] {
             assert!(linux.contains(&format!("  {name} ")), "{name}: {linux}");
         }
         for name in LINUX_PENDING {
@@ -360,5 +382,14 @@ mod tests {
             mac_plan.contains("Review still requires live qualification."),
             "{mac_plan}"
         );
+        let disk = help(Platform::Linux, &["disk", "--help"]);
+        assert!(disk.contains("/run/media/$USER"), "{disk}");
+        assert!(
+            disk.contains("user and group\nquotas are not reflected"),
+            "{disk}"
+        );
+        assert!(!disk.contains("macOS"), "{disk}");
+        let mac_disk = help(Platform::Darwin, &["disk", "--help"]);
+        assert!(mac_disk.contains("external local volumes"), "{mac_disk}");
     }
 }

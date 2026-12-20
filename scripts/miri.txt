@@ -195,6 +195,13 @@ platform::linux::reader::tests::interrupted_fills_are_retried_within_a_bound
 platform::linux::reader::tests::other_mount_ids_are_mount_points
 platform::linux::reader::tests::removed_directory_is_an_error_not_an_empty_listing
 
+A mountinfo Parse mount table records strictly: optional fields, octal escapes to raw bytes, stacked and bind records, large tables, and whole-table rejection of malformed, truncated or repeated records.
+platform::mountinfo::tests::escapes_decode_to_raw_bytes
+platform::mountinfo::tests::large_tables_parse_in_order
+platform::mountinfo::tests::malformed_tables_are_rejected
+platform::mountinfo::tests::records_and_optional_fields
+platform::mountinfo::tests::stacked_and_bind_mounts_are_separate_records
+
 C linux-wording The capability message is a static text search. Its errno wording is covered by platform::tests::errno_text_is_stable_and_clean under Miri.
 platform::linux::tests::capability_errors_explain_the_requirement
 
@@ -475,6 +482,11 @@ targets::file::tests::over_the_limit_is_rejected_not_truncated
 targets::file::tests::small_empty_and_exact_limit
 targets::file::tests::sockets_devices_and_directories_are_rejected
 targets::file::tests::symlink_to_regular_file_is_followed
+
+native mounts Reads this process's procfs mount table, statx mount IDs and statvfs figures of real mounts. The table parser runs under Miri in mountinfo.
+platform::linux::mounts::tests::a_directory_reports_the_figures_of_its_filesystem
+platform::linux::mounts::tests::the_listing_measures_only_local_visible_mounts
+platform::linux::mounts::tests::the_table_describes_this_process
 
 native processes Requires native child processes, process groups, signals or descriptor accounting.
 platform::signals::tests::one_worker_drains_distinct_pending_signals_and_stops

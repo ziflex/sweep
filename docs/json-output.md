@@ -290,6 +290,16 @@ APFS mounts may share capacity. Never sum their space. The optional
 is for human display only. JSON v1 skips the query and keeps its original
 fields and notes.
 
+On Linux the shape is the same ([Free now on Linux](accounting.md#free-now-on-linux-rust)).
+The figures come from `statvfs(3)` scaled by `f_frsize`. `mount_point`,
+`device` (the mount source, such as `/dev/sda1`) and `fs_type` come from
+`/proc/self/mountinfo`. `local` is true for an allowlisted local filesystem
+type, never for network, FUSE or overlay filesystems. `read_only` reflects
+`ST_RDONLY`. `notes` holds three Linux sentences: reserved blocks, quotas,
+and mounts of one filesystem. Without paths each device is listed once;
+named paths are listed per mount point and can repeat a device, so never
+sum the figures of entries with the same `device`.
+
 ## Exit codes
 
 | Code | Meaning |

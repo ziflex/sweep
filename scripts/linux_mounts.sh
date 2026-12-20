@@ -12,6 +12,8 @@
 #   DIR/src/g          an ordinary file
 #   DIR/tree/bind/     DIR/src bind-mounted (same device, another mount)
 #   DIR/tree/leaf      DIR/src/g bind-mounted over a file
+#   DIR/stack/         DIR/src bind-mounted, then hidden by a 2 MiB tmpfs
+#                      (source sweep-upper) stacked on the same path
 #
 # Then: SWEEP_LINUX_MOUNTS=DIR cargo test --locked --test linux -- --ignored
 #
@@ -35,7 +37,7 @@ mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
 
 teardown() {
   local m
-  for m in "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
+  for m in "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
     while mounted "$m"; do umount -- "$m"; done
   done
   # `mount -o loop` sets autoclear; detach explicitly in case it did not.
@@ -61,7 +63,7 @@ setup() {
   mkfs.ext4 -q -F -- "$img"
   mount -o loop,nosuid,nodev -- "$img" "$dir"
 
-  mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src"
+  mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src" "$dir/stack"
   printf 'plain\n' >"$dir/tree/plain/f"
   printf 'source\n' >"$dir/src/g"
   : >"$dir/tree/leaf"
@@ -73,6 +75,8 @@ setup() {
 
   mount --bind -- "$dir/src" "$dir/tree/bind"
   mount --bind -- "$dir/src/g" "$dir/tree/leaf"
+  mount --bind -- "$dir/src" "$dir/stack"
+  mount -t tmpfs -o size=2m,mode=0755,nosuid,nodev -- sweep-upper "$dir/stack"
   trap - ERR
   findmnt -R -o TARGET,FSTYPE,SOURCE -- "$dir"
 }

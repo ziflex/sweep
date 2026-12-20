@@ -31,8 +31,9 @@ src/qualify/                plan-bound live evidence and scoped classifier/polic
 src/execute/                private scan-bound manual requests, serial execution and outcomes
 src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError, Platform (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
+src/platform/mountinfo.rs   strict parser for the Linux mount table              (no OS code)
 src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader
-src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; configuration reads
+src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; configuration reads; mounts
 src/platform/signals.rs     termination signal listener (signal-hook), macOS and Linux
 src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
@@ -566,6 +567,18 @@ counts. The explorer's driver takes the materialized tree roots after
 and publishes the sorted readings immediately. The disk command uses its
 existing path or home and external mount list. Neither adds a scan.
 
+On Linux, `platform::linux::mounts` reads `/proc/self/mountinfo` through a
+verified procfs descriptor (at most 8 MiB, rejected rather than truncated)
+and parses it with the OS-free `platform::mountinfo`, which rejects a
+malformed record, a repeated mount ID or a table without a final newline.
+`volume_of` canonicalizes the path, takes its mount ID from `statx`,
+measures with `statvfs` and checks the mount ID again. `volumes` measures
+only visible mounts of allowlisted local types with a `/dev/` source and
+omits a subtree bind mount when the filesystem's root is mounted visibly.
+The disk command's default listing adds mounts at or below `/media`,
+`/mnt` and `/run/media/$USER` and skips a device already listed. Linux has
+no important-write estimate. See [accounting](accounting.md#free-now-on-linux-rust).
+
 For human display only, `capacity::Estimates` queries the distinct
 writable local APFS mounts. A fresh Core Foundation file URL avoids
 reusing cached properties. The adapter checks the mount, device, type,
@@ -935,8 +948,9 @@ normalisation-insensitive lookup, runtime renames and symlink swaps, and
 
 The Linux provider is qualified natively by `tests/linux.rs` on `tempfile`
 fixtures and, in CI, by an ignored mount suite whose fixtures
-`scripts/linux_mounts.sh` prepares as root (an ext4 loop image with a tmpfs
-and directory and file bind mounts); the suite itself runs unprivileged.
+`scripts/linux_mounts.sh` prepares as root (an ext4 loop image with a
+tmpfs, directory and file bind mounts, and a tmpfs stacked on a bind
+mount); the suite itself runs unprivileged.
 Other operating systems print that only macOS and Linux are supported.
 
 ### Platforms and routes
@@ -954,8 +968,8 @@ configuration, discovers targets or touches the terminal. A route the
 platform does not offer is a usage error (exit 2, nothing on stdout). On
 Linux, `--metadata-backend` and `--cross-devices` are always refused, and
 this release offers `version`, help, `scan` (default targets or paths),
-`files`, `artifacts`, `plan` and `targets`, with `--probe`; the explorer
-(including a bare `sweep` that would open it) and `disk` are refused and
+`files`, `artifacts`, `plan`, `targets` and `disk`, with `--probe`; the
+explorer (including a bare `sweep` that would open it) is refused and
 hidden from help. Classification rules that describe one platform's
 convention carry it (`Rule::only`), and `classify::Locations` carries the
 run's platform from the target resolution, so a macOS rule never fires in a
@@ -1112,8 +1126,9 @@ configuration or runtime dependencies.
 * A file renamed during a scan can appear under both names (old name in one
   listing, new name in another); `logical`/`allocated` then count it twice,
   `unique_bytes` once (allocation identity).
-* The basic `sweep disk` mount and `statfs` lookups still run on the CLI
-  thread outside the scan lifecycle. Only the optional estimate has
+* The basic `sweep disk` mount and `statfs` (Linux: mount table, `statx`
+  and `statvfs`) lookups still run on the CLI thread outside the scan
+  lifecycle. Only the optional estimate has
   the [batch timeout](#volume-capacity).
 * `ScanResult::finish` is not interruptible (bounded CPU; see the lifecycle
   table).

@@ -15,6 +15,7 @@ pub mod darwin;
 pub mod linux;
 #[cfg(unix)]
 pub mod localtime;
+pub mod mountinfo;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod signals;
 

@@ -29,10 +29,14 @@
 //! **Configuration reads.** [`config`] supplies the metadata calls of the
 //! portable configuration walk (`targets::walk`): the one place that opens a
 //! regular file, under the configuration read contract (docs/targets.md).
+//!
+//! **Volumes.** [`mounts`] reads the mount table and measures filesystems
+//! for `sweep disk` (`statx(STATX_MNT_ID)`, `statvfs`); see its contract.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod mounts;
 mod reader;
 mod statx;
 

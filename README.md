@@ -210,7 +210,8 @@ Each release's notes name the macOS versions its download was tested on.
 macOS on Apple silicon is the current product target. On x86-64 Linux,
 read-only support is in progress: `sweep`, `sweep scan`, `sweep targets`,
 `sweep files`, `sweep artifacts` and `sweep plan` report on the Linux
-default targets and on directories you name ([Linux](docs/cli.md#linux)).
+default targets and on directories you name, and `sweep disk` reports
+filesystem capacity ([Linux](docs/cli.md#linux)).
 Windows is unsupported.
 
 - **Using Sweep** · [CLI](docs/cli.md) · [Explorer](docs/tui.md) · [Classification](docs/classification.md) · [JSON reports](docs/json-output.md)
