@@ -58,8 +58,10 @@ const FORBIDDEN: &[&str] = &[
     "OFlags::CREATE",
     "OFlags::TRUNC",
     "OFlags::APPEND",
-    // Linux: inode flags, extended attributes, allocation and copies.
+    // Inode flags (Linux; the wrapper and the raw `FS_IOC_SETFLAGS` /
+    // `FS_IOC32_SETFLAGS` request), extended attributes, allocation and copies.
     "ioctl_setflags",
+    "SETFLAGS",
     "setxattr",
     "removexattr",
     "fallocate",
@@ -115,6 +117,49 @@ fn link_guard_distinguishes_descriptor_reads() {
     assert!(!contains_api(read, "linkat"));
     for mutation in ["libc::linkat(", "use rustix::fs::linkat as l", "linkat("] {
         assert!(contains_api(&format!("{read}; {mutation}"), "linkat"));
+    }
+}
+
+// Reading inode flags or extended attributes stays allowed: no forbidden
+// pattern matches a read-only counterpart, and every mutation is still caught.
+#[test]
+fn flag_and_xattr_guards_distinguish_reads() {
+    let flagged = |line: &str| FORBIDDEN.iter().any(|p| contains_api(line, p));
+    for read in [
+        "rustix::fs::ioctl_getflags(dir)",
+        "rustix::fs::getxattr(path, name, buf)",
+        "rustix::fs::lgetxattr(path, name, buf)",
+        "rustix::fs::fgetxattr(fd, name, buf)",
+        "rustix::fs::listxattr(path, buf)",
+        "rustix::fs::llistxattr(path, buf)",
+        "rustix::fs::flistxattr(fd, buf)",
+        "libc::getxattr(path, name, value, size, 0, 0)",
+        "libc::fgetxattr(fd, name, value, size, 0, 0)",
+        "libc::listxattr(path, list, size, 0)",
+        "libc::ioctl(fd, libc::FS_IOC_GETFLAGS, &mut flags)",
+        "libc::ioctl(fd, libc::FS_IOC32_GETFLAGS, &mut flags)",
+    ] {
+        assert!(!flagged(read), "read-only call rejected: {read}");
+    }
+    for mutation in [
+        "rustix::fs::ioctl_setflags(fd, flags)",
+        "rustix::fs::setxattr(path, name, value, flags)",
+        "rustix::fs::lsetxattr(path, name, value, flags)",
+        "rustix::fs::fsetxattr(fd, name, value, flags)",
+        "rustix::fs::removexattr(path, name)",
+        "rustix::fs::lremovexattr(path, name)",
+        "rustix::fs::fremovexattr(fd, name)",
+        "rustix::fs::fallocate(fd, mode, 0, len)",
+        "rustix::fs::copy_file_range(src, None, dst, None, len)",
+        "libc::lsetxattr(path, name, value, size, 0)",
+        "libc::fremovexattr(fd, name, 0)",
+        "libc::posix_fallocate(fd, 0, len)",
+        "libc::copy_file_range(src, null, dst, null, len, 0)",
+        "libc::ioctl(fd, libc::FS_IOC_SETFLAGS, &flags)",
+        "libc::ioctl(fd, libc::FS_IOC32_SETFLAGS, &flags)",
+        "use rustix::fs::fsetxattr as set",
+    ] {
+        assert!(flagged(mutation), "mutation allowed: {mutation}");
     }
 }
 

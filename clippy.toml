@@ -53,17 +53,31 @@ disallowed-methods = [
   { path = "libc::truncate", reason = "sweep is read-only" },
   # macOS-only symbol: unresolvable (and irrelevant) when linting on Linux.
   { path = "libc::setattrlist", reason = "sweep is read-only", allow-invalid = true },
+  # Extended attributes and preallocation, defined for macOS and Linux alike
+  # (rustix 1.1.6, libc 0.2.191): no `allow-invalid`, so clippy reports a
+  # misspelt or removed path ("does not refer to a reachable function")
+  # instead of silently guarding nothing.
+  { path = "rustix::fs::setxattr", reason = "sweep is read-only" },
+  { path = "rustix::fs::lsetxattr", reason = "sweep is read-only" },
+  { path = "rustix::fs::fsetxattr", reason = "sweep is read-only" },
+  { path = "rustix::fs::removexattr", reason = "sweep is read-only" },
+  { path = "rustix::fs::lremovexattr", reason = "sweep is read-only" },
+  { path = "rustix::fs::fremovexattr", reason = "sweep is read-only" },
+  { path = "rustix::fs::fallocate", reason = "sweep is read-only" },
   { path = "libc::setxattr", reason = "sweep is read-only" },
-  # Linux-only rustix calls: unresolvable on other targets.
+  { path = "libc::fsetxattr", reason = "sweep is read-only" },
+  { path = "libc::removexattr", reason = "sweep is read-only" },
+  { path = "libc::fremovexattr", reason = "sweep is read-only" },
+  # Linux-only symbols: unresolvable (and irrelevant) when linting on macOS.
+  # Inode flags change through a read-only descriptor; the raw
+  # `libc::ioctl` request (`FS_IOC_SETFLAGS`) is rejected by tests/readonly.rs.
   { path = "rustix::fs::ioctl_setflags", reason = "sweep is read-only", allow-invalid = true },
-  { path = "rustix::fs::setxattr", reason = "sweep is read-only", allow-invalid = true },
-  { path = "rustix::fs::lsetxattr", reason = "sweep is read-only", allow-invalid = true },
-  { path = "rustix::fs::fsetxattr", reason = "sweep is read-only", allow-invalid = true },
-  { path = "rustix::fs::removexattr", reason = "sweep is read-only", allow-invalid = true },
-  { path = "rustix::fs::lremovexattr", reason = "sweep is read-only", allow-invalid = true },
-  { path = "rustix::fs::fremovexattr", reason = "sweep is read-only", allow-invalid = true },
-  { path = "rustix::fs::fallocate", reason = "sweep is read-only", allow-invalid = true },
   { path = "rustix::fs::copy_file_range", reason = "sweep is read-only", allow-invalid = true },
+  { path = "libc::lsetxattr", reason = "sweep is read-only", allow-invalid = true },
+  { path = "libc::lremovexattr", reason = "sweep is read-only", allow-invalid = true },
+  { path = "libc::fallocate", reason = "sweep is read-only", allow-invalid = true },
+  { path = "libc::posix_fallocate", reason = "sweep is read-only", allow-invalid = true },
+  { path = "libc::copy_file_range", reason = "sweep is read-only", allow-invalid = true },
 ]
 # Tests build fixtures with these calls; the guard applies to library and binary code.
 allow-unwrap-in-tests = true
