@@ -1058,6 +1058,10 @@ The explorer is read-only on Linux:
   inspector is installed, so live requirements stay outstanding.
 * **Help** omits the Sweep, report, refresh and `L` keys, and its notes
   name reflinks instead of APFS clones.
+* **Diagnostics** (`e`) works as on macOS. *Operation not permitted*
+  names a security module (SELinux, AppArmor), a sandbox or another
+  system rule instead of privacy controls. An immutable or append-only
+  attribute can also cause it.
 * **Capacity.** Overview and Help show Free now from `statvfs` with the
   [Linux notes](accounting.md#free-now-on-linux-rust): space reserved for
   the superuser is in neither Free now nor Used, user and group quotas are

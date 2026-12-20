@@ -4387,6 +4387,47 @@ fn linux_review_refuses_live_inspection() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+/// Diagnostics explain "Operation not permitted" without macOS privacy
+/// controls on Linux; macOS keeps its sentence (control).
+#[test]
+fn linux_diagnostics_explain_operation_not_permitted_without_privacy_controls() {
+    const LINUX: &str = "A security module, a sandbox or another system rule may apply.";
+    const DARWIN: &str = "Privacy controls, a sandbox or another system rule may apply.";
+    for linux in [true, false] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/denied.dat", 4, 4)
+            .fail_lstat("/r/denied.dat", libc::EPERM);
+        let mut t = if linux {
+            linux_harness(&fs, &["/r"], 120, 30)
+        } else {
+            harness(&fs, &["/r"], 120, 30)
+        };
+        assert!(t.settle());
+        t.chars("e");
+        assert!(t.settle());
+        assert_eq!(t.app().mode, Mode::Diagnostics);
+        t.key(KeyCode::Enter);
+        assert!(t.settle());
+        // The issue preview, then the full record.
+        let preview = t.render();
+        t.chars("i");
+        let record = t.render();
+        let (shown, hidden) = if linux {
+            (LINUX, DARWIN)
+        } else {
+            (DARWIN, LINUX)
+        };
+        for screen in [&preview, &record] {
+            assert!(screen.contains("Operation not permitted"), "{screen}");
+            assert!(screen.contains(shown), "{screen}");
+            assert!(!screen.contains(hidden), "{screen}");
+        }
+        if linux {
+            assert!(!record.contains("Privacy"), "{record}");
+        }
+    }
+}
+
 /// The ecosystem filter offers what can occur on the platform.
 #[test]
 fn ecosystem_filter_offers_the_platform_ecosystems() {
