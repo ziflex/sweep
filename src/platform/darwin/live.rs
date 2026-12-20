@@ -1,7 +1,7 @@
 //! Descriptor-bound metadata observations. Only registry reconstruction reads supported configuration.
 use super::meta_from_stat;
 use crate::platform::Meta;
-use crate::qualify::{Directory, FileObserver, Mounts, Reason, RootBinding};
+use crate::qualify::{Directory, FileObserver, MountKey, Mounts, Reason, RootBinding};
 use crate::storage::AllocId;
 use rustix::fd::{AsRawFd, OwnedFd};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
@@ -204,7 +204,7 @@ impl FileObserver for Live {
                     // SAFETY: Darwin fsid_t is two int32_t words, both valid for every bit pattern.
                     let id = unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(s.f_fsid) };
                     if mounts
-                        .insert(PathBuf::from(OsStr::from_bytes(&bytes)), id)
+                        .insert(PathBuf::from(OsStr::from_bytes(&bytes)), MountKey::fsid(id))
                         .is_some()
                     {
                         return Err(libc::EAGAIN);

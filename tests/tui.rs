@@ -2730,9 +2730,9 @@ fn live_outcomes_are_revision_bound_across_edits_and_rescans() {
     impl FileObserver for Observers {
         fn mounts(&self) -> Result<Mounts, i32> {
             Ok(Mounts::from([
-                ("/".into(), [1, 1]),
-                ("/r/a/target/cache".into(), [1, 1]),
-                ("/r/a/target/other".into(), [1, 1]),
+                ("/".into(), MountKey::fsid([1, 1])),
+                ("/r/a/target/cache".into(), MountKey::fsid([1, 1])),
+                ("/r/a/target/other".into(), MountKey::fsid([1, 1])),
             ]))
         }
         fn directory(
@@ -4129,7 +4129,7 @@ fn blocked_registry_keeps_search_and_shutdown_independent() {
     }
     impl FileObserver for Block {
         fn mounts(&self) -> Result<Mounts, i32> {
-            Ok(Mounts::from([("/".into(), [1, 1])]))
+            Ok(Mounts::from([("/".into(), MountKey::fsid([1, 1]))]))
         }
         fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<RegistryContext> {
             let r = targets::resolve_observed(

@@ -94,7 +94,7 @@ fn read_table() -> Result<Vec<u8>, FsError> {
 }
 
 /// The parsed table; a table that does not parse is read again.
-fn table() -> Result<Vec<Mount>, FsError> {
+pub(crate) fn table() -> Result<Vec<Mount>, FsError> {
     for _ in 1..ATTEMPTS {
         if let Ok(t) = mountinfo::parse(&read_table()?) {
             return Ok(t);

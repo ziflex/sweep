@@ -1,14 +1,40 @@
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 #![allow(clippy::disallowed_methods)] // Only this test builds and changes disposable fixtures.
+//! Native file observers against real fixtures: Darwin's on APFS, Linux's
+//! on the temporary directory's filesystem (ext4 in CI).
 use std::{fs, path::Path, sync::Arc};
+#[cfg(target_os = "macos")]
+use sweep::platform::darwin::{Backend, Darwin, live::Live};
+#[cfg(target_os = "linux")]
+use sweep::platform::linux::{Linux, live::Live};
 use sweep::{
     classify::{Locations, classify},
     plan::{Plan, QualificationState as Q, Requirement, Status},
-    platform::darwin::{Backend, Darwin, live::Live},
     policy::Precondition,
     qualify::*,
     scanner::{CancelToken, Engine, ScanOptions},
+    storage::ScanResult,
 };
+
+/// Linux has one metadata reader; both names select it.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+enum Backend {
+    Fstatat,
+    Bulk,
+}
+
+fn scan(p: &Path, backend: Backend) -> ScanResult {
+    let options = ScanOptions::new(vec![p.into()]);
+    #[cfg(target_os = "macos")]
+    let engine = Engine::new(Darwin::new(backend), 2);
+    #[cfg(target_os = "linux")]
+    let engine = {
+        let _ = backend;
+        Engine::new(Linux::new().unwrap(), 2)
+    };
+    engine.scan(&options, &CancelToken::new(), None).unwrap()
+}
 
 struct Quiet;
 impl ProcessObserver for Quiet {
@@ -28,11 +54,7 @@ fn project(p: &Path) {
     }
 }
 fn build(p: &Path, backend: Backend) -> (Arc<Plan<'static>>, Request) {
-    let scan = Arc::new(
-        Engine::new(Darwin::new(backend), 2)
-            .scan(&ScanOptions::new(vec![p.into()]), &CancelToken::new(), None)
-            .unwrap(),
-    );
+    let scan = Arc::new(scan(p, backend));
     let labels = classify(&scan, &Locations::default(), 0, &|| false).unwrap();
     let plan = Arc::new(Plan::build_shared(scan, &labels, &|| false).unwrap());
     let mut selection = plan.selection();

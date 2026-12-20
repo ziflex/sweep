@@ -1669,8 +1669,8 @@ fn live_mount_findings_are_independent_of_scan_workers_and_cross_devices() {
     impl FileObserver for Denied {
         fn mounts(&self) -> Result<Mounts, i32> {
             Ok(Mounts::from([
-                ("/".into(), [1, 1]),
-                ("/r/target/debug".into(), [1, 1]),
+                ("/".into(), MountKey::fsid([1, 1])),
+                ("/r/target/debug".into(), MountKey::fsid([1, 1])),
             ]))
         }
         fn directory(
@@ -1800,7 +1800,7 @@ fn blocked_root_probe_does_not_retain_the_reviewed_forest() {
     );
     impl FileObserver for Blocked {
         fn mounts(&self) -> Result<Mounts, i32> {
-            Ok(Mounts::from([("/".into(), [1, 1])]))
+            Ok(Mounts::from([("/".into(), MountKey::fsid([1, 1]))]))
         }
         fn root_binding(
             &self,

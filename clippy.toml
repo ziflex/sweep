@@ -54,6 +54,16 @@ disallowed-methods = [
   # macOS-only symbol: unresolvable (and irrelevant) when linting on Linux.
   { path = "libc::setattrlist", reason = "sweep is read-only", allow-invalid = true },
   { path = "libc::setxattr", reason = "sweep is read-only" },
+  # Linux-only rustix calls: unresolvable on other targets.
+  { path = "rustix::fs::ioctl_setflags", reason = "sweep is read-only", allow-invalid = true },
+  { path = "rustix::fs::setxattr", reason = "sweep is read-only", allow-invalid = true },
+  { path = "rustix::fs::lsetxattr", reason = "sweep is read-only", allow-invalid = true },
+  { path = "rustix::fs::fsetxattr", reason = "sweep is read-only", allow-invalid = true },
+  { path = "rustix::fs::removexattr", reason = "sweep is read-only", allow-invalid = true },
+  { path = "rustix::fs::lremovexattr", reason = "sweep is read-only", allow-invalid = true },
+  { path = "rustix::fs::fremovexattr", reason = "sweep is read-only", allow-invalid = true },
+  { path = "rustix::fs::fallocate", reason = "sweep is read-only", allow-invalid = true },
+  { path = "rustix::fs::copy_file_range", reason = "sweep is read-only", allow-invalid = true },
 ]
 # Tests build fixtures with these calls; the guard applies to library and binary code.
 allow-unwrap-in-tests = true

@@ -58,6 +58,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod live;
 pub mod mounts;
 mod reader;
 mod statx;
@@ -327,28 +328,36 @@ impl Provider for Linux {
         let fs =
             rustix::fs::fstatfs(&at).map_err(|e| FsError::os(SysOp::Fstat, e.raw_os_error()))?;
         let mnt_id = admit(&statx::Record::from(&rec), is_autofs(&fs), expect)?;
-        // `"."` opens the object `at` refers to, on the same mount: it is
-        // never looked up again, does not cross a mount placed over the path
-        // since, and cannot trigger an automount, so the identity and mount
-        // ID verified above hold for the descriptor read below.
-        let fd = match rustix::fs::openat2(
-            &at,
-            ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        ) {
-            Ok(fd) => fd,
-            // `"."` is a lookup and needs search permission; a directory
-            // that is readable but not searchable can still be listed
-            // (LINUX.0a B4), through its descriptor link.
-            Err(Errno::ACCESS) => reopen_unsearchable(&at, expect, mnt_id)?,
-            Err(e) => return Err(open_error(e)),
-        };
+        let fd = open_admitted(&at, expect, mnt_id)?;
         // A worker holds the `O_PATH` reference only while it opens: at most
         // one directory and one reference per worker (AGENTS.md rule 6).
         drop(at);
         Ok(LinuxDir(Reader::new(FdSource::new(fd), mnt_id)))
+    }
+}
+
+/// Opens, read-only, the directory an admitted `O_PATH` descriptor refers
+/// to (identity `expect` on mount `mnt_id`). Shared by the provider and
+/// the live observer (`live`).
+///
+/// `"."` opens the object `at` refers to, on the same mount: it is never
+/// looked up again, does not cross a mount placed over the path since, and
+/// cannot trigger an automount, so the identity and mount ID verified
+/// before hold for the descriptor returned.
+fn open_admitted(at: &OwnedFd, expect: FileId, mnt_id: u64) -> Result<OwnedFd, FsError> {
+    match rustix::fs::openat2(
+        at,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => Ok(fd),
+        // `"."` is a lookup and needs search permission; a directory
+        // that is readable but not searchable can still be listed
+        // (LINUX.0a B4), through its descriptor link.
+        Err(Errno::ACCESS) => reopen_unsearchable(at, expect, mnt_id),
+        Err(e) => Err(open_error(e)),
     }
 }
 

@@ -94,6 +94,11 @@ impl FdSource {
             buf: Vec::with_capacity(BUF_SIZE),
         }
     }
+
+    /// The open directory, for checks that bracket the listing.
+    pub(crate) fn fd(&self) -> &OwnedFd {
+        &self.fd
+    }
 }
 
 fn kind_from_dtype(t: FileType) -> Kind {
@@ -158,6 +163,11 @@ impl<S: Source> Reader<S> {
             pending: Pending::default(),
             end: false,
         }
+    }
+
+    /// The system calls behind this reader.
+    pub(crate) fn source(&self) -> &S {
+        &self.src
     }
 
     /// One `getdents64` fill into the drained queue, retrying `EINTR` a
