@@ -2818,14 +2818,20 @@ fn binary_linux_disk_reports_the_containing_filesystem() {
 
 /// `plan` and `artifacts` on Linux with the native provider and reader: a
 /// synthetic home, a Cargo build tree that stays unchanged, and personal
-/// folders named only by `user-dirs.dirs`. The fixture lives outside
-/// `/tmp`, whose registered label (no policy) restricts every unit below
-/// it; `linux_plan_below_tmp_is_restricted_by_its_context` covers that.
+/// folders named only by `user-dirs.dirs`. The fixture lives in the build
+/// directory. Below `/tmp` or `/var/tmp` (a checkout there) the registered
+/// temporary directory's label, which has no policy, restricts the unit, as
+/// `linux_plan_below_tmp_is_restricted_by_its_context` shows in memory;
+/// elsewhere the unit is potential.
 #[cfg(target_os = "linux")]
 #[test]
 fn binary_linux_plan_and_artifacts() {
     let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let root = std::fs::canonicalize(d.path()).unwrap();
+    let context = [("/tmp", "linux.tmp"), ("/var/tmp", "linux.var-tmp")]
+        .into_iter()
+        .find(|(dir, _)| root.starts_with(dir))
+        .map(|(_, rule)| rule);
     let home = root.join("home");
     let proj = home.join("src/app");
     let target = proj.join("target");
@@ -2877,12 +2883,31 @@ fn binary_linux_plan_and_artifacts() {
     );
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["read_only"], true);
-    assert_eq!(doc["counts"]["potential"], 1, "{doc}");
-    assert_eq!(
-        doc["candidates"][0]["path"],
-        target.to_str().unwrap(),
-        "{doc}"
-    );
+    let unit = doc["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["path"] == target.to_str().unwrap())
+        .unwrap_or_else(|| panic!("no candidate for the build tree: {doc}"));
+    match context {
+        None => {
+            assert_eq!(doc["counts"]["potential"], 1, "{doc}");
+            assert_eq!(unit["status"], "potential", "{unit}");
+        }
+        Some(rule) => {
+            assert_eq!(doc["counts"]["potential"], 0, "{doc}");
+            assert_eq!(unit["status"], "blocked", "{unit}");
+            assert_eq!(unit["disposition"], "unknown", "{unit}");
+            assert!(
+                unit["assessment_reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["code"] == "no-policy" && r["detail"] == rule),
+                "{unit}"
+            );
+        }
+    }
     assert_eq!(snapshot(&target), before);
 
     let out = run(&["artifacts", "--json", "--top", "0"]);
