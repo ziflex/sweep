@@ -151,7 +151,9 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
 * `scan`, `presentation`, `totals`, `issues`: as in `scan`.
 * `classification`: `{ruleset_version, rules, group_by, ecosystems?, kinds?, unclassified_only?, classify_ms}`.
   `classify_ms` includes grouping. `rules` counts the rules that can fire
-  on the run's platform (platform-neutral rules and that platform's own).
+  on the run's platform. A location rule requires a target or context
+  folder registered for that platform, or the home anchor. Explicit OS
+  restrictions also apply. The count is independent of the paths scanned.
   `ruleset_version` changes when a rule's meaning changes; new rules do not
   change it. The current version is **4**. Version 2 introduced typed evidence and version 3
   qualified additional tool layouts. Version 4 requires an environment-resolved Claude

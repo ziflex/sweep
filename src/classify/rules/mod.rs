@@ -8,7 +8,9 @@
 //! Rule order is part of the contract: it breaks ties between equally
 //! specific rules, so reordering changes results only in conflicts.
 
-use super::model::Rule;
+use super::model::{Place, Rule};
+use crate::platform::Platform;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 mod ai;
@@ -142,13 +144,30 @@ pub fn all() -> &'static [Rule] {
     &ALL
 }
 
-/// The number of rules that can fire in a context of `platform`: the
-/// platform-neutral ones and that platform's own.
-pub fn applicable(platform: Option<crate::platform::Platform>) -> usize {
-    all()
-        .iter()
-        .filter(|r| r.only.is_none() || r.only == platform)
-        .count()
+/// A platform can supply its registered anchors even when the current
+/// scan does not contain them. Bare contexts may supply arbitrary anchors.
+fn eligible(platform: Option<Platform>) -> impl Iterator<Item = &'static Rule> {
+    let anchors = platform.map(|os| {
+        crate::targets::registry_ids(os)
+            .into_iter()
+            .chain(crate::targets::context_ids(os))
+            .chain([HOME])
+            .collect::<HashSet<_>>()
+    });
+    all().iter().filter(move |r| {
+        (r.only.is_none() || r.only == platform)
+            && match r.place {
+                Place::Target(id) | Place::Under { anchor: id, .. } => {
+                    anchors.as_ref().is_none_or(|ids| ids.contains(id))
+                }
+                _ => true,
+            }
+    })
+}
+
+/// The number of rules that can fire in a context of `platform`.
+pub fn applicable(platform: Option<Platform>) -> usize {
+    eligible(platform).count()
 }
 
 /// Looks a rule up by its stable id.
@@ -180,8 +199,6 @@ pub const HOME: &str = "home";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classify::model::Place;
-    use std::collections::HashSet;
 
     #[test]
     fn ids_are_unique_and_well_formed() {
@@ -321,12 +338,31 @@ mod tests {
     #[test]
     fn applicable_rules_count_each_platform() {
         use crate::platform::Platform::{Darwin, Linux};
-        let only = |p| all().iter().filter(|r| r.only == Some(p)).count();
-        let neutral = all().iter().filter(|r| r.only.is_none()).count();
-        assert_eq!(applicable(Some(Darwin)), neutral + only(Darwin));
-        assert_eq!(applicable(Some(Linux)), neutral + only(Linux));
-        assert_eq!(applicable(None), neutral);
-        assert_eq!(neutral + only(Darwin) + only(Linux), all().len());
+        let ids = |os| eligible(Some(os)).map(|r| r.id).collect::<HashSet<_>>();
+        let darwin = ids(Darwin);
+        let linux = ids(Linux);
+        for (id, mac, lin) in [
+            ("macos.app-caches", true, false),
+            ("ide.jetbrains-cache", true, false),
+            ("rust.cargo-home", true, true),
+            ("rust.registry", true, true),
+            ("personal.xdg-documents", false, true),
+            ("claude.global-config", true, true),
+            ("rust.target", true, true),
+            // Explicit OS restrictions on the shared unix.cache anchor.
+            ("macos.unix-cache", true, false),
+            ("linux.xdg-cache", false, true),
+        ] {
+            assert_eq!(
+                (darwin.contains(id), linux.contains(id)),
+                (mac, lin),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            applicable(None),
+            all().iter().filter(|r| r.only.is_none()).count()
+        );
     }
 
     /// `Ecosystem::offered` lists exactly the ecosystems that some rule

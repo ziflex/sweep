@@ -1480,6 +1480,33 @@ fn linux_env(fs: MemFs) -> Env {
     e
 }
 
+/// Count exclusions independently from the CLI's reported count. Location
+/// eligibility depends on what the OS registers, even for a narrow scan.
+fn check_rule_count(j: &Value, platform: Platform) {
+    use sweep::classify::{Place, rules};
+    use sweep::targets::{context_ids, registry_ids};
+
+    let mut available = registry_ids(platform);
+    available.extend(context_ids(platform));
+    available.push(rules::HOME);
+    let mut expected = rules::all().len();
+    for rule in rules::all() {
+        let missing = match rule.place {
+            Place::Target(id) | Place::Under { anchor: id, .. } => !available.contains(&id),
+            _ => false,
+        };
+        if missing || rule.only.is_some_and(|os| os != platform) {
+            expected -= 1;
+        }
+    }
+    assert_eq!(j["schema_version"], 1);
+    assert_eq!(
+        j["classification"]["ruleset_version"],
+        rules::RULESET_VERSION
+    );
+    assert_eq!(j["classification"]["rules"], expected, "{platform:?}");
+}
+
 #[test]
 fn linux_artifacts_label_linux_layouts_and_reconcile() {
     let mut e = linux_env(linux_dev_fixture());
@@ -1487,10 +1514,7 @@ fn linux_artifacts_label_linux_layouts_and_reconcile() {
     assert_eq!(code, 0, "{}", e.err);
     let j = e.json();
     assert_eq!(j["accounting"]["reconciles"], true);
-    assert_eq!(
-        j["classification"]["rules"],
-        sweep::classify::rules::applicable(Some(Platform::Linux))
-    );
+    check_rule_count(&j, Platform::Linux);
     let mut sum = j["accounting"]["unclassified"]["allocated_bytes"]
         .as_u64()
         .unwrap();
@@ -2321,7 +2345,7 @@ fn artifacts_json_reports_evidence_and_reconciles() {
     let code = e.run(&["artifacts", "/home/u", "--json", "--top", "0"]);
     assert_eq!(code, 0, "{}", e.err);
     let j = e.json();
-    assert_eq!(j["schema_version"], 1);
+    check_rule_count(&j, Platform::Darwin);
     assert_eq!(j["kind"], "artifacts");
     assert_eq!(j["accounting"]["attribution"], "exclusive");
     assert_eq!(j["accounting"]["reconciles"], true);
