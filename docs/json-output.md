@@ -98,7 +98,8 @@ treats skips as incomplete.
 
 **Issue**: `path`, `op` (`readdir`, `lstat`, `resolve`), `class`
 (`permission_denied` | `operation_not_permitted` | `vanished` | `error` |
-`changed` *(added)* | `symlink_not_followed` *(added)*), `message`, `warning`
+`changed` *(added)* | `symlink_not_followed` *(added)* |
+`automount_not_triggered` *(added)*), `message`, `warning`
 (true = does not affect completeness). `issues.items` is capped at 200, errors
 first, then by path. The exact `total` and `by_class` include reportable
 root issues as well as tree issues. Warnings share the `warning` count.
@@ -112,6 +113,11 @@ can make the report incomplete with zero unreadable tree entries.
 * `symlink_not_followed`: a requested root is itself a symbolic link. The root
   is reported as the link (status `scanned`, kind `symlink`) with this
   warning; the target is not scanned. Scan the target path to measure it.
+* `automount_not_triggered` (Linux): the directory is an automount point that
+  is not mounted, or lies on an automount filesystem (autofs); opening it
+  could mount a filesystem, possibly over the network. Sweep never triggers a
+  mount, so the directory is `unreadable` and its total is a lower bound.
+  Mount it (for example by listing it), then scan its path.
 
 Ordering is deterministic: primary size descending, secondary size descending,
 then name bytewise. The same input produces byte-identical JSON (apart from

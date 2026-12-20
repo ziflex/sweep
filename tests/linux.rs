@@ -3,7 +3,9 @@
 //! test reads the developer's data: outside the fixtures only the metadata
 //! of `/`, `/proc`, `/proc/self` and `/dev/null` is examined. The ignored
 //! `mounts_*` tests use privileged fixtures that
-//! `scripts/linux_mounts.sh` prepares beforehand (`SWEEP_LINUX_MOUNTS`).
+//! `scripts/linux_mounts.sh` prepares beforehand (`SWEEP_LINUX_MOUNTS`),
+//! including an untriggered systemd automount when systemd is running; the
+//! automount test compares `/proc/self/mountinfo` before and after.
 #![cfg(target_os = "linux")]
 // Tests must create fixtures; the read-only guard applies to library code.
 #![allow(clippy::disallowed_methods)]
@@ -228,8 +230,8 @@ fn provider_is_available_on_this_host() {
     linux();
 }
 
-/// `statx` (major/minor) and `fstat` (`st_dev`) encode devices the same
-/// way: identity checks compare one with the other.
+/// `statx` (major/minor) encodes devices as `lstat` (`st_dev`) does, and
+/// `open_dir` accepts the identity discovery recorded.
 #[test]
 fn device_encodings_agree() {
     let (_d, root) = tmp();
@@ -246,7 +248,6 @@ fn device_encodings_agree() {
         let std = fs::symlink_metadata(&path).unwrap();
         assert_eq!((m.dev, m.ino), (std.dev(), std.ino()), "{}", path.display());
     }
-    // open_dir compares fstat's encoding with the statx-derived identity.
     let id = p.lstat(&root).unwrap().id();
     p.open_dir(&root, id).unwrap();
 }
@@ -765,7 +766,9 @@ fn fd_count() -> usize {
         .unwrap_or(0)
 }
 
-/// At most one directory descriptor per worker, whatever the tree.
+/// At most one open directory per worker, whatever the tree, plus the
+/// `O_PATH` reference a worker holds only while it opens one: never more
+/// than two descriptors per worker, and none left once `open_dir` returns.
 #[test]
 fn descriptors_bounded_by_workers() {
     // Other tests in this binary hold descriptors concurrently: take the
@@ -788,6 +791,17 @@ fn descriptors_bounded_by_workers() {
     }
     let workers = 4;
     let base = fd_count();
+    {
+        let p = linux();
+        let dir = p.open_dir(&root, p.lstat(&root).unwrap().id()).unwrap();
+        assert_eq!(
+            fd_count(),
+            base + 1,
+            "the O_PATH reference outlived open_dir"
+        );
+        drop(dir);
+        assert_eq!(fd_count(), base);
+    }
     let peak = Arc::new(AtomicUsize::new(0));
     let census = Arc::new(Mutex::new(()));
     let mut p = Hooked::new(linux());
@@ -801,7 +815,7 @@ fn descriptors_bounded_by_workers() {
     let r = scan_with(p, &[&root], workers);
     assert_eq!(r.totals().files, 400);
     let extra = peak.load(Ordering::SeqCst).saturating_sub(base);
-    assert!(extra <= workers, "peak extra descriptors {extra}");
+    assert!(extra <= 2 * workers, "peak extra descriptors {extra}");
     assert_eq!(fd_count(), base, "every descriptor was closed");
 }
 
@@ -956,4 +970,68 @@ fn mounts_cross_devices_measures_mounted_entries() {
     assert!(g.allocated() > 0);
     let s = r.node(find(&r, &tree)).stats();
     assert_eq!(s.allocated - s.unique, g.allocated());
+}
+
+// ------------------------------------------------------------- automounts
+
+/// Every mount `/proc/self/mountinfo` lists, as (mount ID, mount point):
+/// a filesystem mounted over an autofs point has the same mount point but
+/// a new ID.
+fn mounts_now() -> BTreeSet<(Vec<u8>, Vec<u8>)> {
+    fs::read("/proc/self/mountinfo")
+        .unwrap()
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let f: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
+            Some((f.first()?.to_vec(), f.get(4)?.to_vec()))
+        })
+        .collect()
+}
+
+/// An untriggered automount point is never mounted by a scan: not as a
+/// boundary, not with `--cross-devices`, not as a requested root.
+/// `DIR/auto/point` is the systemd automount of `scripts/linux_mounts.sh`;
+/// without systemd the fixture does not exist and the case is skipped
+/// (which fails the CI step, where systemd runs).
+#[test]
+#[ignore = "needs privileged mount fixtures (scripts/linux_mounts.sh)"]
+fn automount_points_are_never_triggered() {
+    let Some(m) = mounts() else { return };
+    let point = m.join("auto/point");
+    let p = linux();
+    // Not `Path::exists`: std's `statx` omits AT_NO_AUTOMOUNT and would
+    // mount the point itself.
+    if p.lstat(&point).is_err() {
+        eprintln!("skipping: no automount fixture (needs systemd when the fixtures are prepared)");
+        return;
+    }
+    let parent = point.parent().unwrap().to_path_buf();
+    let before = mounts_now();
+
+    let r = scan(&[&parent], 2);
+    let n = r.node(find(&r, &point));
+    assert_eq!(n.state(), State::OtherFs);
+    assert!(n.mount_point());
+
+    let mut o = opts(&[&parent]);
+    o.cross_devices = true;
+    let r = Engine::new(linux(), 2)
+        .scan(&o, &CancelToken::new(), None)
+        .unwrap();
+    let n = r.node(find(&r, &point));
+    assert_eq!(n.state(), State::Unreadable);
+    assert_eq!(n.issues()[0].class(), ErrClass::AutomountNotTriggered);
+    assert!(!r.complete());
+
+    let r = scan(&[&point], 2);
+    let n = r.node(find(&r, &point));
+    assert_eq!(n.state(), State::Unreadable);
+    assert_eq!(n.issues()[0].class(), ErrClass::AutomountNotTriggered);
+
+    let e = p
+        .open_dir(&point, p.lstat(&point).unwrap().id())
+        .unwrap_err();
+    assert_eq!(e, FsError::automount_not_triggered());
+
+    assert_eq!(mounts_now(), before, "a scan mounted a filesystem");
 }

@@ -255,11 +255,20 @@ fn call_args<'a>(code: &'a str, callee: &str) -> Vec<&'a str> {
 /// may be a symbolic link), never with `RESOLVE_NO_XDEV`, which would turn
 /// a mount on the path into an error instead of a measured boundary. Every
 /// examination refuses to follow the final link or trigger an automount.
+///
+/// Opening never triggers an automount either: a path is opened only with
+/// `O_PATH` and without `O_DIRECTORY` (either flag set would mount an
+/// untriggered automount point), and the directory itself is opened as
+/// `"."` relative to that verified descriptor, never by path. A directory
+/// without search permission is reopened through `/proc/self/fd/N` instead,
+/// the one open that follows links, and verified again.
 #[test]
 fn linux_directories_are_opened_read_only() {
     let sources = linux_sources();
     assert!(sources.len() >= 3, "Linux provider sources not found");
     let mut opens = 0;
+    let mut path_opens = 0;
+    let mut proc_reopens = 0;
     let mut examinations = 0;
     for (rel, code) in &sources {
         assert!(!code.contains("NO_XDEV"), "{rel} uses RESOLVE_NO_XDEV");
@@ -274,12 +283,43 @@ fn linux_directories_are_opened_read_only() {
         }
         for args in call_args(code, "rustix::fs::openat2(") {
             opens += 1;
-            for flag in [
-                "OFlags::RDONLY",
-                "OFlags::DIRECTORY",
-                "ResolveFlags::NO_SYMLINKS",
-            ] {
-                assert!(args.contains(flag), "{rel}: openat2 without {flag}: {args}");
+            // The single exception: an unsearchable directory is reopened
+            // through its own descriptor link, then verified again.
+            let proc_link = args.contains("link.as_str()");
+            if proc_link {
+                proc_reopens += 1;
+                assert!(
+                    code.contains("\"/proc/self/fd/{}\"") && args.contains("ResolveFlags::empty()"),
+                    "{rel}: unexpected descriptor-link reopen: {args}"
+                );
+            } else {
+                assert!(
+                    args.contains("ResolveFlags::NO_SYMLINKS"),
+                    "{rel}: openat2 without NO_SYMLINKS: {args}"
+                );
+            }
+            for write in ["WRONLY", "RDWR", "CREATE", "TRUNC", "APPEND", "TMPFILE"] {
+                assert!(
+                    !args.contains(&format!("OFlags::{write}")),
+                    "{rel}: openat2 with {write}: {args}"
+                );
+            }
+            if args.contains("OFlags::PATH") {
+                path_opens += 1;
+                assert!(
+                    !args.contains("OFlags::DIRECTORY"),
+                    "{rel}: O_PATH with O_DIRECTORY triggers automounts: {args}"
+                );
+            } else {
+                for flag in ["OFlags::RDONLY", "OFlags::DIRECTORY"] {
+                    assert!(args.contains(flag), "{rel}: openat2 without {flag}: {args}");
+                }
+                let (dirfd, rest) = args.split_once(',').unwrap();
+                assert!(
+                    proc_link || (dirfd.trim() != "CWD" && rest.trim_start().starts_with("\".\"")),
+                    "{rel}: a directory is opened by path, not as \".\" of a verified \
+                     O_PATH descriptor: {args}"
+                );
             }
         }
         for args in call_args(code, "rustix::fs::statx(") {
@@ -294,9 +334,13 @@ fn linux_directories_are_opened_read_only() {
             );
         }
     }
-    // The capability probe and `open_dir`; the probe, `stat_path`, the
-    // opened directory's mount ID and the per-entry examination.
-    assert_eq!((opens, examinations), (2, 4));
+    // `open_path` (shared by the probe and `open_dir`), the `"."` open and
+    // the descriptor-link reopen; `stat_fd` (probe, `open_dir` and the
+    // reopen), `stat_path` and the per-entry examination.
+    assert_eq!(
+        (opens, path_opens, proc_reopens, examinations),
+        (3, 1, 1, 3)
+    );
 }
 
 /// Rule 7: only the Darwin provider and `localtime.rs` may contain `unsafe`.

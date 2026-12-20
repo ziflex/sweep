@@ -208,10 +208,13 @@ impl<S: Source> Reader<S> {
             let observed = src
                 .stat(name)
                 .map_err(|e| FsError::os(SysOp::Lstat, e.raw_os_error()))
-                .and_then(|r| statx::meta_of(&r));
+                .and_then(|r| Ok((statx::meta_of(&r)?, r.automount_trigger())));
             match observed {
-                Ok((mut meta, mnt_id)) => {
-                    meta.mount_point = mnt_id != *dir_mnt_id;
+                Ok(((mut meta, mnt_id), trigger)) => {
+                    // An automount or referral point belongs to the
+                    // filesystem it would mount, even before it is mounted
+                    // (same mount ID): a boundary, never entered unasked.
+                    meta.mount_point = mnt_id != *dir_mnt_id || trigger;
                     out.push(bytes, meta, None);
                 }
                 // Only the kind from d_type survives a failed examination:
@@ -492,6 +495,39 @@ mod tests {
                     ErrClass::Other,
                     libc::EIO
                 ),
+            ]
+        );
+    }
+
+    /// An automount point on the directory's own mount (an NFS referral)
+    /// is a boundary too; the attribute on a plain entry is absent.
+    #[test]
+    fn automount_triggers_are_mount_points() {
+        let mut trigger = record(Kind::Dir, 5);
+        trigger.attributes = rustix::fs::StatxAttributes::AUTOMOUNT.bits();
+        let src = Fake {
+            fills: VecDeque::from([Ok(vec![
+                (b"plain".to_vec(), Kind::Dir),
+                (b"referral".to_vec(), Kind::Dir),
+            ])]),
+            stats: HashMap::from([
+                (b"plain".to_vec(), Ok(record(Kind::Dir, 6))),
+                (b"referral".to_vec(), Ok(trigger)),
+            ]),
+            ..Fake::default()
+        };
+        let (out, err, _) = drain(src, 256);
+        assert!(err.is_none());
+        let flags: Vec<_> = out
+            .entries()
+            .iter()
+            .map(|e| (out.name(e).to_vec(), e.meta.mount_point, e.error.is_none()))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                (b"plain".to_vec(), false, true),
+                (b"referral".to_vec(), true, true)
             ]
         );
     }

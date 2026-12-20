@@ -12,10 +12,13 @@
 #   DIR/src/g          an ordinary file
 #   DIR/tree/bind/     DIR/src bind-mounted (same device, another mount)
 #   DIR/tree/leaf      DIR/src/g bind-mounted over a file
+#   DIR/auto/point     only when systemd is running: an untriggered systemd
+#                      automount (autofs) of a tmpfs, which no test may mount
 #
 # Then: SWEEP_LINUX_MOUNTS=DIR cargo test --locked --test linux -- --ignored
 #
-# Nothing outside DIR and DIR.ext4 is created, mounted or removed. teardown
+# Nothing outside DIR and DIR.ext4 is created, mounted or removed, apart from
+# the transient systemd units of the automount. teardown stops those units,
 # unmounts in reverse order, detaches the loop device and removes both; it
 # succeeds on a partial setup and can be repeated.
 set -euo pipefail
@@ -32,10 +35,15 @@ dir=$(realpath -m -- "$2")
 img="$dir.ext4"
 
 mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
+systemd_running() { [ -d /run/systemd/system ] && command -v systemd-mount >/dev/null; }
 
 teardown() {
   local m
-  for m in "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
+  # Stops the automount and mount units; the loop below catches the rest.
+  if systemd_running && mounted "$dir/auto/point"; then
+    systemd-mount --umount -- "$dir/auto/point" || true
+  fi
+  for m in "$dir/auto/point" "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
     while mounted "$m"; do umount -- "$m"; done
   done
   # `mount -o loop` sets autoclear; detach explicitly in case it did not.
@@ -61,7 +69,7 @@ setup() {
   mkfs.ext4 -q -F -- "$img"
   mount -o loop,nosuid,nodev -- "$img" "$dir"
 
-  mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src"
+  mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src" "$dir/auto"
   printf 'plain\n' >"$dir/tree/plain/f"
   printf 'source\n' >"$dir/src/g"
   : >"$dir/tree/leaf"
@@ -73,6 +81,16 @@ setup() {
 
   mount --bind -- "$dir/src" "$dir/tree/bind"
   mount --bind -- "$dir/src/g" "$dir/tree/leaf"
+
+  # An automount point nothing has accessed: autofs is mounted at the point,
+  # the tmpfs only when something opens it.
+  if systemd_running; then
+    mkdir -- "$dir/auto/point"
+    systemd-mount --automount=yes --type=tmpfs --options=size=1m,mode=0755 \
+      -- tmpfs "$dir/auto/point"
+  else
+    echo "$0: systemd is not running; no automount fixture" >&2
+  fi
   trap - ERR
   findmnt -R -o TARGET,FSTYPE,SOURCE -- "$dir"
 }

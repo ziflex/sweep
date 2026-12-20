@@ -47,8 +47,9 @@ merge or delete it from here.
    only `&self` accessors. Do not add `Mutex`/`RwLock`/interior mutability to
    scan state.
 6. **Bounded resources.** One fixed worker pool per `Engine`, no
-   thread-per-directory, directory descriptors ≤ workers, the frontier holds
-   paths only. New concurrency needs a test that bounds it.
+   thread-per-directory, open directories ≤ workers (on Linux each worker
+   also holds one `O_PATH` descriptor while it opens a directory, so
+   descriptors ≤ 2 × workers), the frontier holds paths only. New concurrency needs a test that bounds it.
 7. **Platform isolation and `unsafe`.** OS-specific code lives in
    `src/platform/darwin` and `src/platform/linux` (plus
    `src/platform/localtime.rs`). Other modules stay OS-agnostic and testable
@@ -240,8 +241,9 @@ The toolchain is pinned in `rust-toolchain.toml`.
   creates its own fixtures (the only exceptions are the `#[ignore]` qualification
   tests that read system directories). `tests/linux.rs` likewise; it reads only
   the metadata of `/`, `/proc`, `/proc/self` and `/dev/null`, lists its own
-  `/proc/self/fd`, and its ignored mount suite uses only the fixtures of
-  `scripts/linux_mounts.sh`. GNU `du` is used by the qualification script
+  `/proc/self/fd` and `/proc/self/mountinfo`, and its ignored mount suite
+  uses only the fixtures of `scripts/linux_mounts.sh` (including its systemd
+  automount, which no test may trigger). GNU `du` is used by the qualification script
   only, never by a test.
 * Concurrency tests use gates/barriers in `MemFs`, not sleeps.
 * Explorer behaviour is tested without a terminal through `tui::Harness`
