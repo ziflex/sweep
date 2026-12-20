@@ -219,7 +219,9 @@ platform::procfs::tests::malformed_stat_records_are_rejected
 platform::procfs::tests::maps_lines
 platform::procfs::tests::start_time_follows_the_last_parenthesis
 
-A process-inventory Pin each process by its start identity before and after inspection, discard what a reused, exited or interrupted process contributed, count denials, and never turn a weak key or a weak reviewed allocation into a strong use.
+A process-inventory Pin each process by its start identity before and after inspection, discard what a reused, exited or interrupted process contributed, count denials, never turn a weak key or a weak reviewed allocation into a strong use, and show a start time only for a pinned process, in its platform's units (a lock table's holder is never pinned).
+platform::linux::processes::tests::lock_holders_are_never_pinned
+qualify::process::tests::holders_show_only_what_was_pinned
 qualify::process::tests::interrupted_inventories_publish_nothing_pending
 qualify::process::tests::pid_reuse_denial_exit_and_large_inventory
 qualify::process::tests::use_classes

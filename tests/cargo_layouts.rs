@@ -188,8 +188,10 @@ impl ProcessObserver for Replay {
             found(
                 index[&object][0],
                 ResourceUse {
-                    pid: 42,
-                    start: (1, 0),
+                    holder: sweep::qualify::process::Holder::Pinned {
+                        pid: 42,
+                        start: sweep::qualify::process::Start::Epoch { secs: 1, micros: 0 },
+                    },
                     object: if usage == Use::WeakAssociation {
                         AllocId { btime: 0, ..object }
                     } else {

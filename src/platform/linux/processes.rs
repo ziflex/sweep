@@ -26,7 +26,10 @@
 //!   match is only ever a weak association, never an established writer.
 //!   At most [`MAPPINGS`] lines. `map_files` (privileged) is never read.
 //! * **Locks.** `/proc/locks` (device and inode, a possibly stale holder) is
-//!   a positive-only source of `Use::LockAssociation`.
+//!   a positive-only source of `Use::LockAssociation`. The holder it names
+//!   cannot be pinned: it is recorded as `Holder::Unpinned` (or
+//!   `Holder::Unnamed` for open file description and remote locks), and no
+//!   start time is read for it.
 //! * **Coverage.** `EACCES`/`EPERM` is denied, `ESRCH`/`ENOENT` lost, a
 //!   bound or malformed record incomplete. A procfs that hides other users'
 //!   processes (`hidepid=invisible|ptraceable`), or that is not the initial
@@ -42,7 +45,7 @@
 use super::reader::{FdSource, list_names};
 use super::{admit, is_autofs, open_admitted, open_path, stat_fd, statx};
 use crate::platform::{FileId, procfs};
-use crate::qualify::process::{Use, by_inode, inventory_with, note};
+use crate::qualify::process::{Holder, Start, Use, by_inode, inventory_with, note};
 use crate::qualify::{Coverage, Index, ProcessObserver, ResourceUse};
 use crate::storage::AllocId;
 use rustix::fd::{AsFd, AsRawFd, OwnedFd};
@@ -186,9 +189,23 @@ fn decimal(n: impl std::fmt::Display) -> std::path::PathBuf {
 }
 
 /// The start identity of a pinned process.
-fn start_of(dir: impl AsFd) -> Result<(u64, u64), i32> {
+fn start_of(dir: impl AsFd) -> Result<Start, i32> {
     let stat = read_file(dir, Path::new("stat"), STAT_LIMIT).map_err(|e| e.raw_os_error())?;
-    procfs::start_time(&stat).map(|t| (t, 0)).ok_or(libc::EIO)
+    procfs::start_time(&stat)
+        .map(Start::BootTicks)
+        .ok_or(libc::EIO)
+}
+
+/// The holder a `/proc/locks` entry names. Its number cannot be pinned (the
+/// process may have exited and the number been reused), so no start time
+/// is read for it; a non-positive number names no local process (`-1` for
+/// an open file description lock, a negative one for a remote lock).
+fn lock_holder(pid: i32) -> Holder {
+    if pid > 0 {
+        Holder::Unpinned { pid }
+    } else {
+        Holder::Unnamed
+    }
 }
 
 fn descriptors(
@@ -403,7 +420,9 @@ fn hidden(proc: &Proc) -> bool {
 }
 
 /// Positive-only lock associations from `/proc/locks`. An unreadable or
-/// absent table (`subset=pid`) adds nothing and removes nothing.
+/// absent table (`subset=pid`) adds nothing and removes nothing. The
+/// holder is recorded as the kernel names it ([`lock_holder`]): no process
+/// is read for it.
 fn locks(
     proc: &Proc,
     wanted: &Wanted,
@@ -425,19 +444,12 @@ fn locks(
         let Some(owners) = wanted.get(&(dev, lock.ino)) else {
             continue;
         };
-        // The holder may be stale or gone: its start identity is recorded
-        // when it can be read, else left unverified.
-        let start = (lock.pid > 0)
-            .then(|| open_path(&proc.fd, &decimal(lock.pid)).ok())
-            .flatten()
-            .and_then(|d| start_of(&d).ok())
-            .unwrap_or((0, 0));
+        let holder = lock_holder(lock.pid);
         for &owner in owners {
             hits.insert((
                 owner,
                 ResourceUse {
-                    pid: lock.pid,
-                    start,
+                    holder,
                     object: AllocId {
                         dev,
                         ino: lock.ino,
@@ -580,6 +592,16 @@ mod tests {
         assert_eq!(descriptor_use(77, 26, b"garbage"), None);
     }
 
+    /// A lock table names a process number it cannot pin, or none at all:
+    /// never a start time.
+    #[test]
+    fn lock_holders_are_never_pinned() {
+        assert_eq!(lock_holder(42), Holder::Unpinned { pid: 42 });
+        for pid in [0, -1, -7] {
+            assert_eq!(lock_holder(pid), Holder::Unnamed, "{pid}");
+        }
+    }
+
     #[test]
     fn this_process_is_seen_in_its_own_namespace() {
         let proc = open_proc().unwrap();
@@ -589,7 +611,7 @@ mod tests {
         assert!(ids.contains(&me));
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
         let dir = open_path(&proc.fd, &decimal(me)).unwrap();
-        assert!(start_of(&dir).unwrap().0 > 0);
+        assert!(matches!(start_of(&dir), Ok(Start::BootTicks(t)) if t > 0));
     }
 
     #[test]

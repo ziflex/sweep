@@ -243,14 +243,16 @@ attribute, or another device. Without a readable signal the boundary is
 One bounded pass over `/proc` serves every selected unit. Each process
 directory is held as an `O_PATH` descriptor while it is inspected, and its
 start time (`stat` field 22) is read before and after; a change or a
-vanished process discards its pending associations.
+vanished process discards its pending associations. Review shows that start
+time in the kernel's units, clock ticks after boot (`qualify::process::Start`);
+only a pinned process shows a start time.
 
 | Source | Association |
 |---|---|
 | `fd/<n>` examined with `statx` through the magic link, then `fdinfo/<n>` | Device, inode and birth time of the open object, also for a deleted file. `fdinfo` must name the same inode and mount; its `O_ACCMODE` gives a writable or read descriptor; `O_PATH` and unknown modes are unknown use. A disagreement (a reused number) is incomplete coverage, never an association. |
 | `cwd`, `root` | Working directory, process root directory: known use. |
 | `maps` | Device and inode without birth time: a weak association whatever the permissions. `map_files` (privileged) is not read. |
-| `/proc/locks` | Device and inode of a held lock and the holder the kernel reports (possibly stale): a weak, positive-only lock association. A missing table adds nothing. |
+| `/proc/locks` | Device and inode of a held lock: a weak, positive-only lock association. The holder PID the kernel reports may be stale or reused and cannot be pinned, so it is shown as not pinned and no start time is read for it; an open file description or remote lock names no process. A missing table adds nothing. |
 
 The bounds are those of Darwin: 32,768 processes, 4,096 descriptors and
 8,192 mapping lines per process; every procfs file is read whole within a
@@ -318,7 +320,7 @@ Native coverage combines the [original component tests](research/cleanup-qualifi
 |---|---|
 | Walk, anchors, drift | `platform::linux::live` tests on `tempfile` fixtures: matched anchors, a replaced directory, a link inserted in the path, growth beyond the reviewed count, missing entries, cancellation and root ancestry; synthetic sources for a child vanishing before its examination and a directory removed during enumeration. |
 | Names and mounts | The portable name-confirmation table and mount-key stacks (Miri), boundaries that need a signal, and the ignored mount suite (`scripts/linux_mounts.sh`): a mount inside a unit, a stacked mount on an ancestor and, where the kernel supports it, a casefolded ext4 directory. |
-| Process records | Portable procfs parsers (Miri) and the shared inventory algorithm: PID reuse, exit, denial, interruption, weak keys. |
+| Process records | Portable procfs parsers (Miri) and the shared inventory algorithm: PID reuse, exit, denial, interruption, weak keys; holders show a start time only when pinned, in their platform's units. |
 | Native processes | `tests/linux_processes.rs`: writable and read descriptors, cwd, a deleted open file, a shared mapping (weak only), a lock, exit during inspection, cancellation, the descriptor bound, a non-dumpable process (denied, non-root) and, in CI, a PID namespace and a `hidepid=invisible` procfs (partial). |
 | Workflow | `native_workflow_never_establishes_a_unit`: registry replay, five resource kinds on real units, child exit, cancellation and drift; no unit is established and descriptors return to their count. The explorer harness and a pseudoterminal test run `L` on Linux. |
 

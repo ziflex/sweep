@@ -259,8 +259,13 @@ impl ProcessObserver for Inventory {
             found(
                 owners[0],
                 ResourceUse {
-                    pid: 42,
-                    start: (20, 1),
+                    holder: process::Holder::Pinned {
+                        pid: 42,
+                        start: process::Start::Epoch {
+                            secs: 20,
+                            micros: 1,
+                        },
+                    },
                     object,
                     usage,
                 },
@@ -889,14 +894,14 @@ fn q7a_13_usage_limit_preserves_each_material_kind() {
     let f = Fixture::new();
     let p = f.plan(&Locations::default());
     let mut u = run(&request(&p), &f, &Inventory::default());
+    let start = process::Start::Epoch { secs: 2, micros: 3 };
     let mut resource = ResourceUse {
-        pid: 1,
-        start: (2, 3),
+        holder: process::Holder::Pinned { pid: 1, start },
         object: filesystem::object(&f.dirs[Path::new("/project/target")].meta),
         usage: Use::ReadDescriptor,
     };
     for pid in 1..=80 {
-        resource.pid = pid;
+        resource.holder = process::Holder::Pinned { pid, start };
         u.record_use(resource.clone());
     }
     for usage in [

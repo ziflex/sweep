@@ -44,10 +44,66 @@ impl Use {
         !matches!(self, Self::WeakAssociation | Self::LockAssociation)
     }
 }
+/// A process start time, in the units its platform reports. An observer
+/// reads it before and after inspecting a process and compares the two
+/// for equality only; the units of one platform never mean anything on
+/// another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Start {
+    /// Darwin: seconds and microseconds after the Unix epoch.
+    Epoch { secs: u64, micros: u64 },
+    /// Linux: clock ticks after boot (`/proc/<pid>/stat` field 22).
+    BootTicks(u64),
+}
+impl std::fmt::Display for Start {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Epoch { secs, micros } => write!(f, "{secs}.{micros:06}"),
+            Self::BootTicks(ticks) => write!(f, "{ticks} clock ticks after boot"),
+        }
+    }
+}
+
+/// The process a [`ResourceUse`] names, and how far its identity is
+/// established. Only [`Holder::Pinned`] carries a start time: a value is
+/// never shown for a process that was not pinned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Holder {
+    /// The same start time was read before and after the process was
+    /// inspected (`inventory_with`).
+    Pinned { pid: i32, start: Start },
+    /// A process number from a source that cannot pin it (Linux
+    /// `/proc/locks`): it may name a process that has exited, or another
+    /// process that reused the number.
+    Unpinned { pid: i32 },
+    /// The source names no local process (a Linux open file description
+    /// lock, or a lock held through a remote filesystem).
+    Unnamed,
+}
+impl Holder {
+    /// The process number, where the source names one.
+    pub fn pid(self) -> Option<i32> {
+        match self {
+            Self::Pinned { pid, .. } | Self::Unpinned { pid } => Some(pid),
+            Self::Unnamed => None,
+        }
+    }
+}
+impl std::fmt::Display for Holder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pinned { pid, start } => write!(f, "PID {pid} started {start}"),
+            Self::Unpinned { pid } => {
+                write!(f, "PID {pid} not pinned (may have exited or been reused)")
+            }
+            Self::Unnamed => f.write_str("no holding process named"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ResourceUse {
-    pub pid: i32,
-    pub start: (u64, u64),
+    pub holder: Holder,
     pub object: AllocId,
     pub usage: Use,
 }
@@ -96,7 +152,7 @@ pub fn inventory_with(
     index: &Index,
     stop: &dyn Fn() -> bool,
     found: &mut dyn FnMut(usize, ResourceUse),
-    mut identity_of: impl FnMut(i32) -> Result<(u64, u64), i32>,
+    mut identity_of: impl FnMut(i32) -> Result<Start, i32>,
     mut inspect: impl FnMut(i32, &mut Coverage, &mut dyn FnMut(AllocId, Use)),
 ) -> Coverage {
     let mut c = Coverage {
@@ -133,8 +189,10 @@ pub fn inventory_with(
                     let hit = (
                         owner,
                         ResourceUse {
-                            pid,
-                            start: identity,
+                            holder: Holder::Pinned {
+                                pid,
+                                start: identity,
+                            },
                             object: key,
                             usage,
                         },
@@ -199,7 +257,10 @@ mod tests {
                     return Err(libc::ESRCH);
                 }
                 // A changed start identity is PID reuse.
-                Ok((1, u64::from(second && pid % 4 == 2)))
+                Ok(Start::Epoch {
+                    secs: 1,
+                    micros: u64::from(second && pid % 4 == 2),
+                })
             },
             |_, _, emit| emit(key, Use::WritableDescriptor),
         );
@@ -227,8 +288,8 @@ mod tests {
             &[7],
             &index,
             &|| false,
-            &mut |owner, r| hits.push((owner, r.usage, r.start)),
-            |_| Ok((5, 0)),
+            &mut |owner, r| hits.push((owner, r.usage, r.holder)),
+            |_| Ok(Start::BootTicks(5)),
             |_, _, emit| {
                 emit(AllocId { btime: 0, ..strong }, Use::SharedWritableMapping);
                 emit(
@@ -243,12 +304,16 @@ mod tests {
             },
         );
         hits.sort();
+        let pinned = Holder::Pinned {
+            pid: 7,
+            start: Start::BootTicks(5),
+        };
         assert_eq!(
             hits,
             [
-                (0, Use::RootDirectory, (5, 0)),
-                (0, Use::WeakAssociation, (5, 0)),
-                (1, Use::WeakAssociation, (5, 0)),
+                (0, Use::RootDirectory, pinned),
+                (0, Use::WeakAssociation, pinned),
+                (1, Use::WeakAssociation, pinned),
             ]
         );
         assert_eq!((c.listed, c.identified), (1, 1));
@@ -272,11 +337,44 @@ mod tests {
                 polls.get() > 1
             },
             &mut |_, _| panic!("published an interrupted process"),
-            |_| Ok((1, 0)),
+            |_| Ok(Start::BootTicks(1)),
             |_, _, emit| emit(key, Use::WritableDescriptor),
         );
         assert!(c.partial());
         assert_eq!(c.identified, 0);
+    }
+
+    /// A start time is shown in its platform's units, and only for a pinned
+    /// process: an unpinned or absent holder never shows a start.
+    #[test]
+    fn holders_show_only_what_was_pinned() {
+        let darwin = Holder::Pinned {
+            pid: 7,
+            start: Start::Epoch {
+                secs: 1_766_250_000,
+                micros: 42,
+            },
+        };
+        let linux = Holder::Pinned {
+            pid: 7,
+            start: Start::BootTicks(873_412),
+        };
+        assert_eq!(darwin.to_string(), "PID 7 started 1766250000.000042");
+        assert_eq!(
+            linux.to_string(),
+            "PID 7 started 873412 clock ticks after boot"
+        );
+        assert_eq!(
+            Holder::Unpinned { pid: 9 }.to_string(),
+            "PID 9 not pinned (may have exited or been reused)"
+        );
+        assert_eq!(Holder::Unnamed.to_string(), "no holding process named");
+        assert_eq!(
+            [darwin, Holder::Unpinned { pid: 9 }, Holder::Unnamed].map(Holder::pid),
+            [Some(7), Some(9), None]
+        );
+        // The same number in another platform's units is another start.
+        assert_ne!(Start::Epoch { secs: 5, micros: 0 }, Start::BootTicks(5));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::process::{Child, Command, Stdio};
 use sweep::platform::Provider;
 use sweep::platform::linux::Linux;
 use sweep::platform::linux::processes::{DESCRIPTORS, Processes, inventory};
-use sweep::qualify::process::Use;
+use sweep::qualify::process::{Holder, Start, Use};
 use sweep::qualify::{Index, ProcessObserver, ResourceUse};
 use sweep::storage::AllocId;
 
@@ -227,8 +227,10 @@ fn descriptors_directories_deleted_files_and_mappings() {
     assert!(!Use::WeakAssociation.known_use() && !Use::WeakAssociation.writer());
     assert_eq!(uses(5), [Use::ReadDescriptor]);
     for (_, r) in &hits {
-        assert_eq!(r.pid, pid);
-        assert!(r.start.0 > 0);
+        assert!(
+            matches!(r.holder, Holder::Pinned { pid: p, start: Start::BootTicks(t) } if p == pid && t > 0),
+            "{r:?}"
+        );
     }
     assert!(Use::WritableDescriptor.writer());
 
@@ -250,7 +252,11 @@ fn descriptors_directories_deleted_files_and_mappings() {
         .collect();
     assert_eq!(locks.len(), 1, "{all:?}");
     let (owner, lock) = locks[0];
-    assert_eq!((*owner, lock.pid, lock.object.btime), (5, pid, 0));
+    // The lock table's holder cannot be pinned: no start time is shown.
+    assert_eq!(
+        (*owner, lock.holder, lock.object.btime),
+        (5, Holder::Unpinned { pid }, 0)
+    );
     assert!(!Use::LockAssociation.known_use() && !Use::LockAssociation.writer());
     finish(child);
 }
@@ -590,7 +596,7 @@ fn native_workflow_never_establishes_a_unit() {
         let mut held: Vec<Use> = u
             .uses
             .iter()
-            .filter(|r| r.pid == pid)
+            .filter(|r| r.holder.pid() == Some(pid))
             .map(|r| r.usage)
             .collect();
         held.sort_by_key(|u| format!("{u:?}"));
@@ -641,7 +647,7 @@ fn native_workflow_never_establishes_a_unit() {
     assert!(lost.units().iter().all(|u| {
         u.uses
             .iter()
-            .all(|r| r.pid != pid || r.usage == Use::LockAssociation)
+            .all(|r| r.holder.pid() != Some(pid) || r.usage == Use::LockAssociation)
     }));
     assert_eq!(descriptors(), initial);
     let polls = Cell::new(0);

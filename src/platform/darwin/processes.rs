@@ -1,5 +1,5 @@
 //! Read-only libproc inventory. The kernel may deny or race every query.
-use crate::qualify::process::{Use, inventory_with, note};
+use crate::qualify::process::{Start, Use, inventory_with, note};
 use crate::qualify::{Coverage, Index, ProcessObserver, ResourceUse};
 use crate::storage::AllocId;
 use std::ffi::c_void;
@@ -75,12 +75,15 @@ fn info<T>(pid: i32, flavor: i32, arg: u64) -> Result<T, i32> {
         unsafe { libc::proc_pidinfo(pid, flavor, arg, p, n) }
     })
 }
-fn start(pid: i32) -> Result<(u64, u64), i32> {
+fn start(pid: i32) -> Result<Start, i32> {
     let b: libc::proc_bsdinfo = info(pid, libc::PROC_PIDTBSDINFO, 0)?;
     if b.pbi_pid != pid as u32 || b.pbi_start_tvsec == 0 {
         return Err(libc::ESRCH);
     }
-    Ok((b.pbi_start_tvsec, b.pbi_start_tvusec))
+    Ok(Start::Epoch {
+        secs: b.pbi_start_tvsec,
+        micros: b.pbi_start_tvusec,
+    })
 }
 fn pids() -> Result<(Vec<i32>, bool), i32> {
     // proc_listpids returns bytes. Use a final bounded buffer and expose saturation.
@@ -685,7 +688,7 @@ mod tests {
             let hit = u
                 .uses
                 .iter()
-                .find(|r| r.pid == pid)
+                .find(|r| r.holder.pid() == Some(pid))
                 .expect("missing controlled resource");
             println!("fixture {name} {:?}", hit.usage);
             assert!(
@@ -737,7 +740,7 @@ mod tests {
         assert!(
             lost.units()
                 .iter()
-                .all(|u| u.uses.iter().all(|r| r.pid != pid))
+                .all(|u| u.uses.iter().all(|r| r.holder.pid() != Some(pid)))
         );
         assert_eq!(descriptors(), initial);
         let polls = Cell::new(0);

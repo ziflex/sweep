@@ -2721,6 +2721,92 @@ fn live_review_supersession_and_history() {
     assert_eq!(t.app().review.selected(), 2);
 }
 
+/// LINUX.3: a live report names each holder only as far as it was
+/// established: a pinned process with its own platform's start time, a lock
+/// holder that could not be pinned without any start, and a lock that names
+/// no process at all.
+#[test]
+fn live_uses_show_start_times_only_for_pinned_processes() {
+    use sweep::qualify::process::{Holder, Start, Use};
+    use sweep::qualify::*;
+    use sweep::storage::AllocId;
+    use sweep::tui::live::Inspect;
+    struct Observers;
+    impl FileObserver for Observers {
+        fn mounts(&self) -> Result<Mounts, i32> {
+            Ok(Mounts::from([("/".into(), MountKey::stack(vec![22]))]))
+        }
+        fn directory(
+            &self,
+            _: &std::path::Path,
+            _: &[(PathBuf, AllocId)],
+            _: Option<usize>,
+            _: bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Directory, Reason> {
+            Err(Reason::Unreadable(13))
+        }
+    }
+    impl ProcessObserver for Observers {
+        fn observe(
+            &self,
+            index: &Index,
+            _: &dyn Fn() -> bool,
+            found: &mut dyn FnMut(usize, ResourceUse),
+        ) -> Coverage {
+            let (&object, owners) = index.iter().next().unwrap();
+            for (holder, usage) in [
+                (
+                    Holder::Pinned {
+                        pid: 41,
+                        start: Start::BootTicks(873_412),
+                    },
+                    Use::ReadDescriptor,
+                ),
+                (Holder::Unpinned { pid: 42 }, Use::LockAssociation),
+                (Holder::Unnamed, Use::LockAssociation),
+            ] {
+                found(
+                    owners[0],
+                    ResourceUse {
+                        holder,
+                        object,
+                        usage,
+                    },
+                );
+            }
+            Coverage {
+                listed: 2,
+                identified: 2,
+                ..Default::default()
+            }
+        }
+    }
+    let fs = review_fixture();
+    let mut t = ready(&fs, &["/r"], 140, 60);
+    t.rt.set_inspector(Inspect(Arc::new(|r, stop, progress| {
+        Ok(r.inspect(&Observers, &Observers, stop, progress))
+    })));
+    open_review(&mut t);
+    t.key(KeyCode::Char('A'));
+    assert!(t.settle());
+    t.key(KeyCode::Char('V'));
+    t.key(KeyCode::Char('L'));
+    assert!(t.pump_until(WAIT, |a| a.review.live_report.is_some()));
+    let screen = t.render();
+    for expected in [
+        "PID 41 started 873412 clock ticks after boot · read-only descriptor",
+        "PID 42 not pinned (may have exited or been reused) · file lock listed, identity incomplete",
+        "no holding process named · file lock listed, identity incomplete",
+    ] {
+        assert!(screen.contains(expected), "{expected}: {screen}");
+    }
+    // No start time, real or placeholder, for a holder that was not pinned.
+    assert!(!screen.contains("PID -1"), "{screen}");
+    assert!(!screen.contains("started 0."), "{screen}");
+    assert_eq!(screen.matches(" started ").count(), 1, "{screen}");
+}
+
 #[test]
 fn live_outcomes_are_revision_bound_across_edits_and_rescans() {
     use sweep::qualify::*;

@@ -536,10 +536,8 @@ pub fn build_summary(app: &App, width: usize) -> Vec<String> {
             }
             for resource in &u.uses {
                 live.push(format!(
-                    "  PID {} started {}.{:06} · {}",
-                    resource.pid,
-                    resource.start.0,
-                    resource.start.1,
+                    "  {} · {}",
+                    resource.holder,
                     resource.usage.description()
                 ))
             }
