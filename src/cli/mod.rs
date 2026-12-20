@@ -1265,8 +1265,11 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
     }
     let (paths, external) = if paths.is_empty() {
         let user = (d.getenv)("USER");
-        let mut ext: Vec<Volume> = (d.volumes)()
-            .unwrap_or_default()
+        let listed = match d.platform {
+            Platform::Linux => (d.volumes)().map_err(|e| Fail::Exit(EXIT_ERROR, e.reason()))?,
+            Platform::Darwin => (d.volumes)().unwrap_or_default(),
+        };
+        let mut ext: Vec<Volume> = listed
             .into_iter()
             .filter(|v| v.local && listed_by_default(d.platform, &v.mount_point, user.as_deref()))
             .collect();

@@ -27,8 +27,10 @@ struct Env {
     /// Mounted filesystems (default: none). A path in one of them resolves
     /// to the most specific; others fall back to the APFS home volume.
     volumes: Vec<Volume>,
-    /// When set, every capacity reading fails with it.
+    /// Each path lookup can fail independently of mount enumeration.
     volume_error: Option<FsError>,
+    listing_error: Option<FsError>,
+    listings: std::cell::Cell<usize>,
     cancel_after_scan: bool,
     out: String,
     err: String,
@@ -62,6 +64,8 @@ impl Env {
             important_capacity: None,
             volumes: Vec::new(),
             volume_error: None,
+            listing_error: None,
+            listings: Default::default(),
             cancel_after_scan: false,
             out: String::new(),
             err: String::new(),
@@ -115,8 +119,13 @@ impl Env {
                 Err(FsError::os(SysOp::Lstat, libc::ENOENT))
             }
         });
-        let listed = self.volumes.clone();
-        let volumes = move || Ok(listed.clone());
+        let volumes = || {
+            self.listings.set(self.listings.get() + 1);
+            match self.listing_error {
+                Some(e) => Err(e),
+                None => Ok(self.volumes.clone()),
+            }
+        };
         let mut out = Vec::new();
         let mut err = Diagnostics {
             bytes: Vec::new(),
@@ -1115,6 +1124,37 @@ fn linux_disk_names_an_unreadable_mount_table() {
             "{args:?}"
         );
     }
+}
+
+#[test]
+fn linux_disk_distinguishes_failed_and_empty_mount_listings() {
+    let mut e = Env::new();
+    e.platform = Platform::Linux;
+    e.listing_error = Some(FsError::mount_table());
+    // Home is readable. An explicit path doesn't need an enumeration.
+    assert_eq!(e.run(&["disk", "--json", "/home/u"]), 0);
+    assert_eq!(e.listings.get(), 0);
+    let home = e.json()["volumes"].clone();
+    assert_eq!(home.as_array().unwrap().len(), 1);
+    for args in [&["disk"][..], &["disk", "--json"]] {
+        assert_eq!(e.run(args), 1, "{args:?}");
+        assert!(e.out.is_empty(), "{args:?}: {}", e.out);
+        assert_eq!(e.err, "sweep: the mount table could not be read reliably\n");
+    }
+    assert_eq!(e.listings.get(), 2);
+
+    e.listing_error = None;
+    assert_eq!(e.run(&["disk"]), 0);
+    assert!(e.out.contains("FREE NOW"));
+    assert_eq!(e.run(&["disk", "--json"]), 0);
+    assert_eq!(e.json()["volumes"], home);
+    assert_eq!(e.listings.get(), 4);
+
+    // Darwin's optional external volume list remains best effort.
+    e.platform = Platform::Darwin;
+    e.listing_error = Some(FsError::os(SysOp::Lstat, libc::EIO));
+    assert_eq!(e.run(&["disk", "--json"]), 0);
+    assert_eq!(e.json()["volumes"], home);
 }
 
 #[test]

@@ -145,6 +145,10 @@ paths are listed per mount point; when two of them are mounts of one
 device, or a Btrfs filesystem is listed, the report says so
 ([details](accounting.md#free-now-on-linux-rust)).
 
+With no paths, a failed mount listing exits with an error even if the home
+filesystem is readable. An empty listing still reports the home filesystem.
+Explicit paths skip the default listing.
+
 ```text
    FREE NOW        SIZE        USED  USE%  TYPE     MOUNTED ON
      3.6 GB      3.8 GB      8.2 KB    0%  ext4     /mnt/data
