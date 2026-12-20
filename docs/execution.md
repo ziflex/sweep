@@ -1,12 +1,20 @@
 # Manual removal
 
-Only the native interactive explorer on Apple silicon can permanently
-remove ordinary marked entries, on writable local APFS. The CLI has no
+Only a confirmed manual Sweep of ordinary marks in the native explorer
+can remove entries. The current implementation requires macOS arm64
+and writable local APFS. Linux has no removal adapter. The CLI has no
 destructive command or flag. Cargo Review and live inspection stay
-read-only. See the [controls and screenshots](tui.md#manual-sweep) and
+read-only on both platforms. See the [controls and screenshots](tui.md#manual-sweep) and
 [historical qualification](research/manual-sweep-qualification.md).
 
 ## Confirmation boundary
+
+`Platform::manual_sweep` controls the hints and the first check in
+`begin_sweep`. Linux refuses `W` before preparation. The native session
+separately requires terminal input and output, a macOS arm64 build and
+the Darwin provider to enable the factory. The production executor's
+`native` factory is itself compiled only for macOS arm64. None of these
+checks grants permission.
 
 1. `W` captures the ordinary marked set from the installed result outside
    Review. The worker uses only that snapshot. It checks the marks,
@@ -33,6 +41,26 @@ read-only. See the [controls and screenshots](tui.md#manual-sweep) and
    A stop leaves earlier deletions in place. The confirmation keeps this
    warning visible while scrolling. Each consumed step permits at most
    one descriptor-relative call.
+
+### Guarding the native operation
+
+Sweep owns cleanup and never delegates it to tools. Providers and observers
+remain read-only on every platform. [Clippy](../clippy.toml) denies listed
+mutation calls. The [source tests](../tests/readonly.rs) also check open
+flags, executor access and the single statement exception. Only
+`tui::sweep` may import the private executor from the UI. The sole approved
+product dispatch is the descriptor-relative `rustix::fs::unlinkat` in
+`src/platform/darwin/removal.rs`. Extra calls, aliases and calls elsewhere
+must still fail the guard. Limit fixture allowances to fixture code.
+
+A Linux feature PR can add a private native adapter. Document its account,
+home, system, filesystem and identity checks and demonstrate the same
+confirmation, drift rejection, cancellation, outcome and refresh guarantees
+with isolated disposable native tests. Review the exact dispatch and its
+narrow guard changes together with the implementation. Keep negative controls
+for extra calls and unauthorized access. Run `cargo test --locked --test readonly`
+and Clippy. The platform-specific paths, flags and APFS checks below
+describe the existing Darwin implementation.
 
 ## Read-only blocker collection
 

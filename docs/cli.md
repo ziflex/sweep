@@ -6,8 +6,8 @@ after the command. Paths belong after a command such as `scan` or `explore`.
 
 ## Installation
 
-The [source install](../README.md#install-from-source) uses Cargo, Apple's
-command line developer tools and the pinned Rust toolchain. If Cargo cannot
+The [source install](../README.md#install-from-source) uses Cargo, a native
+linker and the pinned Rust toolchain on both macOS and Linux. If Cargo cannot
 find the requested toolchain, check that your `cargo` comes from rustup. If
 your shell cannot find `sweep`, put the installation root's `bin` directory
 on `PATH`.
@@ -51,8 +51,8 @@ and the Cargo copy with `cargo uninstall sweep`.
 
 Sweep runs on x86-64 Linux with glibc and Linux 5.8 or later: the kernel must
 offer `openat2` with `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID`,
-or every scanning command exits 1 naming the missing call. Everything is
-read-only on Linux; nothing is ever deleted.
+or every scanning command exits 1 naming the missing call. The current
+Linux build has no deletion path.
 
 This release offers the [explorer](tui.md#linux) (bare `sweep` on an
 interactive terminal, `sweep explore [PATH...]`), default-target reports
@@ -67,24 +67,32 @@ and `brew` as on macOS. `artifacts` uses the Linux layouts
 ([classification](classification.md#platforms)): the `linux` ecosystem
 (XDG directories, `/tmp`, `/var/tmp`), editor data below the XDG
 directories, and personal folders only where `user-dirs.dirs` names them;
-Linux help lists the ecosystems that can occur there. `plan` describes the
-same Cargo units as on macOS; removal is not available, and live
-qualification runs only from the explorer's Review, as on macOS. `disk` reports the filesystem holding your home directory plus
+Linux help lists the ecosystems that can occur there.
+
+On both platforms, `sweep plan` only describes potential Cargo units.
+To inspect a selection live, press `L` in the explorer's Review summary.
+On Linux this reads directory metadata, the mount table and `/proc`
+([Linux qualification](qualification.md#linux)).
+
+On Linux, `disk` reports the filesystem holding your home directory plus
 local filesystems mounted at or below `/media`, `/mnt` and
 `/run/media/$USER`, each device once
-([reading it on Linux](#reading-sweep-disk-on-linux)). The explorer is
-read-only: it offers no Sweep; Review's live inspection reads directory
-metadata, the mount table and `/proc` ([Linux qualification](qualification.md#linux)). `files` accepts `--probe` for compatibility and runs
-no tool, as on macOS. `--metadata-backend` and
-`--cross-devices` are macOS-only usage errors: a scan stays on the filesystem
-of each path, so name a mounted filesystem's path to scan it.
+([reading it on Linux](#reading-sweep-disk-on-linux)). As on macOS,
+`files` accepts `--probe` for compatibility and runs no tool.
+
+Linux rejects `--metadata-backend` and
+`--cross-devices` with exit 2. Each scan stays on the filesystem of each
+root, so name a mounted filesystem's path to scan it.
+
+## Interactive use
 
 Bare `sweep` requires terminal input **and** output with `TERM` other than
 `dumb` to open the explorer. An explicit `--json`, `--top`, `--depth` or
 `--no-progress` selects a report. `sweep explore` needs a supported terminal
 and exits 1 if it cannot use one. Use at least 40 columns by 10 rows.
 The explorer's optional [manual Sweep](tui.md#manual-sweep) requires
-ordinary marks and a separate confirmation. Reports, Review and live
+the native Apple silicon explorer, writable local APFS, ordinary marks
+and a separate confirmation. Reports, Review and live
 inspection have no removal command.
 
 Both interactive launch forms use Midnight by default. To use your terminal’s
@@ -157,8 +165,8 @@ Unreadable locations can leave an incomplete report even on exit 0.
 | `--no-theme` | bare sweep, explore | Use your terminal’s colors instead of Sweep’s theme. Has no effect on reports. |
 | `--json` | scan, files, artifacts, plan, targets, disk | Emit [schema v1](json-output.md) on stdout. Bare `sweep --json` uses scan. |
 | `--exclude GLOB` | scan, explore, files, artifacts, plan | Skip matching entries during traversal. Repeat for more patterns. |
-| `--cross-devices` | Same five | Enter other filesystems. Review still checks boundaries. |
-| `--workers N` | Same five | Concurrent directory reads. Omitted or `0` uses the available CPU count clamped to 1–8. |
+| `--cross-devices` | Same five on macOS | Enter other filesystems. Review still checks boundaries. |
+| `--workers N` | scan, explore, files, artifacts, plan | Concurrent directory reads. Omitted or `0` uses the available CPU count clamped to 1–8. |
 | `--no-progress` | scan, files, artifacts, plan | Suppress progress on terminal stderr. Progress is already off for `TERM=dumb` and redirected stderr. |
 | `--sort allocated` or `--sort logical` | scan, files, artifacts, explore | Order by size or set the explorer's initial measure. Default is allocated. |
 | `--min-size SIZE` | scan, files, artifacts, plan, explore | Filter displayed entries. Files starts at 100 MB, other commands at zero. |

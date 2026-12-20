@@ -1,19 +1,24 @@
 # Sweep
 
-Find out which projects, build outputs and tool caches take up space on your Mac.
+Find out which projects, build outputs and tool caches take up space on macOS or Linux.
 Sweep scans in parallel, then lets you explore the results in your terminal.
 Jump from a large directory to the files inside it, see why Sweep recognizes an
 artifact and compare storage across projects without scanning again.
 
-Reports, marking and Cargo Review are read-only. The explorer also has an
-optional [permanent deletion action](#optional-permanent-deletion) with
-explicit confirmation.
+Reports, marking and Cargo Review are read-only. The Apple silicon explorer
+also offers [permanent deletion](#optional-permanent-deletion) with explicit
+confirmation on writable local APFS. The Linux explorer is read-only.
 
 ## Install from source
 
-Use an Apple silicon Mac with Apple's command line developer tools or Xcode
-and [rustup](https://rustup.rs/) on your PATH. From the root of a
-[Sweep checkout](https://github.com/ziflex/sweep), install with the
+Install [rustup](https://rustup.rs/) on your PATH and a native linker.
+On an Apple silicon Mac, use Apple's command line developer tools or Xcode.
+On [x86-64 Linux with glibc](docs/cli.md#linux), use your distribution's
+C build tools. Scanning needs Linux 5.8 or later with `openat2` and
+`statx` mount IDs.
+
+From the root of a [Sweep checkout](https://github.com/ziflex/sweep),
+install with the
 [pinned Rust toolchain](rust-toolchain.toml) and locked dependencies.
 In the checkout, rustup and Cargo read the pin from that file.
 
@@ -129,13 +134,15 @@ The [explorer guide](docs/tui.md) covers all controls.
 available to your account. macOS may also count space it can free
 automatically, such as caches. **Estimated for important writes**, when
 shown, already includes Free now. Don't add them. Press **?** in Overview
-for the full mount paths and the [meaning of each figure](docs/accounting.md#free-now-and-macos-availability-rust).
+for the full mount paths. See how Sweep measures capacity on
+[macOS](docs/accounting.md#free-now-and-macos-availability-rust) and
+[Linux](docs/accounting.md#free-now-on-linux-rust).
 
 The scan measures the paths you chose separately.
 
 - **Allocated** counts the blocks reported for each path. Hard links can count the same file more than once.
 - **Logical** measures apparent length. A sparse file can look much larger than its allocation.
-- **Unique** counts a hard-linked allocation once across the scan. It cannot predict how much space deletion would free. Links outside the scan, APFS clones, snapshots and purgeable space complicate that estimate.
+- **Unique** counts a hard-linked allocation once across the scan. It cannot predict how much space deletion would free. Links outside the scan, reflinks, APFS clones, snapshots and purgeable space complicate that estimate.
 
 A **≥** marks a lower bound. If Sweep cannot examine part of a tree, the
 measured total may be smaller than the actual total. See [storage accounting](docs/accounting.md).
@@ -204,29 +211,38 @@ cancellation and shutdown behavior.
 ## Privacy and access
 
 - Scanning and classification use names and metadata. Sweep resolves parent components of requested paths, reports a final symlink as a link and does not descend through links it encounters. It stays on the same filesystem by default.
-- To locate tools, Sweep can read supported Go, npm and Homebrew configuration files up to 1 MiB each. For these files it can follow and recheck symbolic links. It uses only location settings. Sweep drops the file buffers after parsing and retains no unrelated settings. Reports can include sensitive paths.
+- To locate tools and personal folders, Sweep can read supported Go, npm, Homebrew and Linux XDG configuration files up to 1 MiB each. For these files it can follow and recheck symbolic links. It uses only location settings. Sweep drops the file buffers after parsing and retains no unrelated settings. Reports can include sensitive paths.
 - Sweep runs no external tools by default. Optional `--probe` queries can run Go, npm or Homebrew, which may have side effects. [Target discovery](docs/targets.md) describes the limits.
-- macOS can deny access or pause for consent. Try a narrower scan first. Privacy controls, sandbox restrictions and ordinary permissions can all limit coverage. See [access limits](docs/accounting.md#access-errors-and-prompts). Sweep never requests elevated privileges. Ctrl+C can stop a scan and leave partial results.
+- Try a narrower scan if access is denied. Permissions, sandboxes and Linux security policies can limit coverage. macOS privacy controls can also pause a scan for consent. See [access limits](docs/accounting.md#access-errors-and-prompts). Sweep never requests elevated privileges. Ctrl+C can stop a scan and leave partial results.
 
 ## Status and contributing
 
-Sweep is at **0.1.0**. Use the source install above or, when a release
-provides one, the [Apple silicon download](#download-for-apple-silicon).
-Each release's notes name the macOS versions its download was tested on.
-macOS on Apple silicon is the current product target. On x86-64 Linux,
-read-only support is in progress: `sweep`, `sweep scan`, `sweep targets`,
-`sweep files`, `sweep artifacts` and `sweep plan` report on the Linux
-default targets and on directories you name, `sweep disk` reports
-filesystem capacity, and the explorer opens read-only, without Sweep.
-Review's live inspection (`L`) runs Linux observers over `/proc` and
-establishes no unit, as on macOS ([Linux](docs/cli.md#linux)).
+Sweep **0.1.0** targets macOS and Linux equally. Both offer source builds,
+target discovery, scanning, file rankings, artifact reports, planning, disk
+capacity and the interactive explorer with read-only Cargo inspection.
+See the [Linux requirements and command differences](docs/cli.md#linux).
 Windows is unsupported.
+
+**Proposed v1.0 targets** are macOS arm64 and Linux x86-64 and arm64.
+Release commitments depend on qualification. Current documentation covers
+Apple silicon and x86-64 Linux with glibc. The [download](#download-for-apple-silicon),
+when provided, is for Apple silicon. Release notes name the macOS versions tested.
+
+| Open Linux work | What would close the gap |
+|---|---|
+| ARM64 qualification | Current Linux CI runs on x86-64. Verify builds, native filesystem and process behavior, terminal handling and safety tests on Linux arm64. |
+| Packages | The release workflow builds an Apple silicon ZIP. Provide and verify Linux packaging, license notices and install checks for each distributed target. |
+| Cross-device traversal | Define accounting for pseudo-filesystems such as procfs and sysfs and verify boundary behavior before enabling the flag. For now, name each mounted filesystem explicitly. |
+| Manual deletion | Implement a private Linux adapter and verify the [execution safeguards](docs/execution.md#guarding-the-native-operation) with disposable native fixtures. |
+
+Apple's important-write capacity estimate and the Darwin metadata switch
+are specific to macOS. Linux reports filesystem availability through `statvfs`.
 
 - **Using Sweep** · [CLI](docs/cli.md) · [Explorer](docs/tui.md) · [Classification](docs/classification.md) · [JSON reports](docs/json-output.md)
 - **Contributing** · [Project guidelines](AGENTS.md) · [Architecture](docs/architecture.md) · [Policy](docs/policy.md) · [Performance](docs/performance.md) · [Candidate verification](docs/release-build.md)
 
 [Report an issue](https://github.com/ziflex/sweep/issues) with `sweep version`,
-your macOS version, terminal and steps to reproduce. Use sample paths and
+your OS version, CPU architecture, terminal and steps to reproduce. Use sample paths and
 remove private data from reports and captures.
 
 ## License

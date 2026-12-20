@@ -86,7 +86,7 @@ jobs:
           done
 
   linux:
-    name: Linux (portable modules)
+    name: Linux x86-64 (portable and native tests, clippy, release, smoke)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

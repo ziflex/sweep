@@ -1,5 +1,10 @@
 # Sweep on Linux · Scope decision
 
+> Historical assessment at `edd8180ac1b1`. The scope and release
+> recommendations below predate Linux discovery, file rankings and live
+> Cargo inspection. See [current targets](../../../README.md#status-and-contributing)
+> and [Linux commands](../../cli.md#linux).
+
 **INCLUDE Option B in the first post-v1.0.0 Linux source preview.** Pair
 `sweep scan PATH…` (text and JSON v1) with a limited read-only
 `sweep explore PATH…`. A developer can start at `.`, find build output,

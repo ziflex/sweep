@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(names(&out), ["a"]);
     }
 
-    /// AGENTS.md rule 12: a failed examination keeps only the listed kind.
+    /// A failed examination keeps only the listed kind.
     #[test]
     fn failed_examinations_keep_only_the_listed_kind() {
         let mut incomplete = record(Kind::File, 9);

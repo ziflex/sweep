@@ -102,9 +102,10 @@ requirements.
 ## Command and report
 
 With no paths, `sweep plan` scans the home directory. It shares
-`--workers`, `--exclude`, `--cross-devices`, and `--no-progress` with
-the scanner. `--min-size` and `--top` filter rows only. Incomplete and
-uncertain rows, including competing groups, survive the size filter.
+`--workers`, `--exclude` and `--no-progress` with the scanner. On macOS
+it also accepts `--cross-devices`. The `--min-size` and `--top` options filter
+rows only. Incomplete and uncertain rows, including competing groups,
+survive the size filter.
 Potential units appear first, followed by blocked profile units,
 excluded profile units and other policy-backed rows. Within each tier,
 rows are ordered by descending allocated bytes, then raw path bytes.

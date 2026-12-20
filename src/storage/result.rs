@@ -138,9 +138,9 @@ pub struct ScanResult {
 }
 
 /// Allocation identity: `(device, inode, birth time)`, the only key for
-/// unique bytes (AGENTS.md principle 8). Hard links share all three; an
-/// inode number reused for a different file during or between scans
-/// differs in birth time. A zero birth time is ambiguous in this key,
+/// unique bytes. Hard links share all three. Birth time can distinguish
+/// objects that reuse an inode during or between scans.
+/// A zero birth time is ambiguous in this key,
 /// even when an individual observation reports the epoch explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AllocId {

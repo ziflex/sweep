@@ -28,15 +28,15 @@
 //! (LINUX.0a B4: its names are still listed). Entries are examined relative to the open directory, so a
 //! concurrent rename of an ancestor cannot redirect the metadata reads.
 //!
-//! **Automounts are never triggered.** `statx(AT_NO_AUTOMOUNT)` alone is not
-//! enough: opening a directory (`O_DIRECTORY` or any open intent) mounts an
+//! **Automount checks.** `statx(AT_NO_AUTOMOUNT)` alone is insufficient.
+//! Opening a directory (`O_DIRECTORY` or any open intent) mounts an
 //! untriggered automount point, possibly over the network. An `O_PATH` open
 //! without `O_DIRECTORY` does not (`open(2)`). The provider refuses to go
 //! further when that descriptor is on an autofs filesystem (`fstatfs`) or is
 //! an automount or referral point (`STATX_ATTR_AUTOMOUNT`, which autofs does
 //! not set): the directory is `unreadable` with class
 //! `automount_not_triggered`, whether it is a root or was found during the
-//! scan, and with or without `--cross-devices`. A listed entry with
+//! scan, regardless of the engine boundary setting. A listed entry with
 //! `STATX_ATTR_AUTOMOUNT` is flagged as a mount point. Ancestors are walked by
 //! path: an automounted ancestor that expires during a scan is mounted again
 //! by the kernel when a later directory below it is opened.
@@ -331,7 +331,7 @@ impl Provider for Linux {
         let mnt_id = admit(&statx::Record::from(&rec), is_autofs(&fs), expect)?;
         let fd = open_admitted(&at, expect, mnt_id)?;
         // A worker holds the `O_PATH` reference only while it opens: at most
-        // one directory and one reference per worker (AGENTS.md rule 6).
+        // one directory and one reference per worker.
         drop(at);
         Ok(LinuxDir(Reader::new(FdSource::new(fd), mnt_id)))
     }
