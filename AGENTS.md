@@ -254,8 +254,13 @@ The toolchain is pinned in `rust-toolchain.toml`.
   (procfs `stat`, descriptor and mapping identities, `fdinfo` of reviewed
   objects, `/proc/locks`, the owner of each `/proc/<pid>`), never
   `cmdline`, `environ`, memory or names, and assert nothing about other
-  processes beyond coverage counters. GNU `du` is used by the qualification
-  script only, never by a test.
+  processes beyond coverage counters. The live observer's native tests
+  (`platform::linux::live`, `tests/qualification.rs` and the workflow in
+  `tests/linux_processes.rs`) need a temporary filesystem whose names the
+  observer confirms and that reports birth times; elsewhere (XFS, ZFS,
+  overlayfs) they print `skipping:`. CI sets `SWEEP_LIVE_FIXTURES=required`,
+  which turns such a skip into a failure. GNU `du` is used by the
+  qualification script only, never by a test.
 * Concurrency tests use gates/barriers in `MemFs`, not sleeps.
 * Explorer behaviour is tested without a terminal through `tui::Harness`
   (real runtime, `Engine<MemFs>`, ratatui `TestBackend`); never set

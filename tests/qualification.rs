@@ -68,10 +68,44 @@ fn build(p: &Path, backend: Backend) -> (Arc<Plan<'static>>, Request) {
     let req = Request::new(&plan, &selection, 1).unwrap();
     (plan, req)
 }
-#[test]
-fn stable_both_backends_and_snapshot_accounting() {
+
+/// A canonical temporary directory in which the native observer confirms
+/// every name and reads a birth time along the whole path: what the tests
+/// that expect satisfied identity checks or a completed walk need. Linux
+/// confirms names only on some filesystems (docs/qualification.md,
+/// *Filesystem evidence on Linux*); elsewhere (XFS, ZFS, overlayfs) those
+/// tests are skipped, unless `SWEEP_LIVE_FIXTURES=required` (CI) turns the
+/// skip into a failure. APFS always qualifies.
+fn observable_tmp() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
     let tmp = tempfile::tempdir().unwrap();
     let p = fs::canonicalize(tmp.path()).unwrap();
+    #[cfg(target_os = "linux")]
+    if let Some(reason) = unobservable(&p) {
+        assert!(
+            std::env::var_os("SWEEP_LIVE_FIXTURES").is_none_or(|v| v != "required"),
+            "the temporary directory cannot be observed live: {reason:?}"
+        );
+        eprintln!("skipping: the temporary directory cannot be observed live ({reason:?})");
+        return None;
+    }
+    Some((tmp, p))
+}
+
+/// Why the Linux observer cannot confirm names and identities along `p`.
+#[cfg(target_os = "linux")]
+fn unobservable(p: &Path) -> Option<Reason> {
+    match Live.root_binding(p, &|| false) {
+        Ok(b) if b.parents.iter().any(sweep::storage::AllocId::weak) => Some(Reason::WeakIdentity),
+        Ok(_) => None,
+        Err(r @ (Reason::NamespaceUnconfirmed | Reason::WeakIdentity)) => Some(r),
+        Err(r) => panic!("{}: {r:?}", p.display()),
+    }
+}
+#[test]
+fn stable_both_backends_and_snapshot_accounting() {
+    let Some((_tmp, p)) = observable_tmp() else {
+        return;
+    };
     project(&p);
     for backend in [Backend::Fstatat, Backend::Bulk] {
         let (plan, r) = build(&p, backend);
@@ -139,8 +173,10 @@ fn native_changes_and_namespace_substitution() {
             project(p);
         }),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = fs::canonicalize(tmp.path()).unwrap().join("project");
+        let Some((_tmp, root)) = observable_tmp() else {
+            return;
+        };
+        let p = root.join("project");
         project(&p);
         let (_plan, req) = build(&p, Backend::Bulk);
         change(&p);
@@ -156,8 +192,9 @@ fn native_changes_and_namespace_substitution() {
 }
 #[test]
 fn timings_for_scoped_workloads() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = fs::canonicalize(tmp.path()).unwrap();
+    let Some((_tmp, p)) = observable_tmp() else {
+        return;
+    };
     for name in ["wide", "deep", "links"] {
         project(&p.join(name));
     }
@@ -217,8 +254,9 @@ fn concurrent_change_between_directory_observations() {
             Ok(result)
         }
     }
-    let tmp = tempfile::tempdir().unwrap();
-    let p = fs::canonicalize(tmp.path()).unwrap();
+    let Some((_tmp, p)) = observable_tmp() else {
+        return;
+    };
     project(&p);
     let (_plan, r) = build(&p, Backend::Bulk);
     let observer = Changing {
@@ -332,8 +370,9 @@ fn repeated_inspections_release_directory_descriptors() {
 
 #[test]
 fn bounded_native_listing_keeps_additions_without_inventing_missing_names() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = fs::canonicalize(tmp.path()).unwrap();
+    let Some((_tmp, path)) = observable_tmp() else {
+        return;
+    };
     project(&path);
     let (_plan, request) = build(&path, Backend::Bulk);
     for i in 0..8 {

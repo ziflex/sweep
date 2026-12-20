@@ -103,6 +103,10 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Tests (CLI, explorer goldens, pseudoterminal and probe suites included)
         shell: bash
+        # The runner's ext4 lets the live observer confirm names and read
+        # birth times: a live fixture that would skip elsewhere fails here.
+        env:
+          SWEEP_LIVE_FIXTURES: required
         run: |
           cargo test --locked --all-targets 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 scripts/miri.py --native-log "$RUNNER_TEMP/native.log"
@@ -255,6 +259,7 @@ jobs:
         env:
           RUSTFLAGS: -Zsanitizer=address
           RUSTDOCFLAGS: -Zsanitizer=address
+          SWEEP_LIVE_FIXTURES: required
         run: >
           cargo +nightly test --locked --target x86_64-unknown-linux-gnu
           --lib --test linux --test scanner --test cli

@@ -423,6 +423,24 @@ fn native_workflow_never_establishes_a_unit() {
         // would change the candidate policy.
         let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let home = fs::canonicalize(tmp.path()).unwrap();
+        // The stable inspection expects every name confirmed and every
+        // identity strong. Linux confirms names only on some filesystems
+        // (docs/qualification.md, *Filesystem evidence on Linux*): skip
+        // elsewhere (XFS, ZFS, overlayfs), unless CI requires the fixture.
+        let unobservable = match Live.root_binding(&home, &|| false) {
+            Ok(b) if b.parents.iter().any(AllocId::weak) => Some(Reason::WeakIdentity),
+            Ok(_) => None,
+            Err(r @ (Reason::NamespaceUnconfirmed | Reason::WeakIdentity)) => Some(r),
+            Err(r) => panic!("{}: {r:?}", home.display()),
+        };
+        if let Some(reason) = unobservable {
+            assert!(
+                std::env::var_os("SWEEP_LIVE_FIXTURES").is_none_or(|v| v != "required"),
+                "the target directory cannot be observed live: {reason:?}"
+            );
+            eprintln!("skipping: the target directory cannot be observed live ({reason:?})");
+            return;
+        }
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

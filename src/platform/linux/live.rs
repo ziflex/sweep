@@ -499,15 +499,27 @@ mod tests {
         path.ancestors().map(|p| (p.to_owned(), id(p))).collect()
     }
 
-    /// A temporary directory whose filesystem reports birth times (ext4,
-    /// the qualified configuration), or `None` with a message.
+    /// A temporary directory in which this observer confirms every name and
+    /// reads a birth time along the whole path (ext4, the qualified
+    /// configuration), or `None` with a message. Elsewhere (no birth times,
+    /// or XFS, ZFS and overlayfs, whose names are never confirmed) these
+    /// tests cannot expect matches; `SWEEP_LIVE_FIXTURES=required` (CI)
+    /// turns the skip into a failure.
     fn fixture() -> Option<tempfile::TempDir> {
         let d = tempfile::tempdir().unwrap();
-        if id(&fs::canonicalize(d.path()).unwrap()).weak() {
-            eprintln!("skipped: the temporary directory reports no birth time");
-            return None;
-        }
-        Some(d)
+        let root = fs::canonicalize(d.path()).unwrap();
+        let unobservable = match Live.root_binding(&root, &|| false) {
+            Ok(b) if b.parents.iter().any(AllocId::weak) => Reason::WeakIdentity,
+            Ok(_) => return Some(d),
+            Err(r @ (Reason::NamespaceUnconfirmed | Reason::WeakIdentity)) => r,
+            Err(r) => panic!("{}: {r:?}", root.display()),
+        };
+        assert!(
+            std::env::var_os("SWEEP_LIVE_FIXTURES").is_none_or(|v| v != "required"),
+            "the temporary directory cannot be observed live: {unobservable:?}"
+        );
+        eprintln!("skipping: the temporary directory cannot be observed live ({unobservable:?})");
+        None
     }
 
     fn tree() -> Option<(tempfile::TempDir, PathBuf)> {
