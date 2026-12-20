@@ -1,11 +1,11 @@
-//! Whole-result queries (global search, largest files, selection
+//! Snapshot queries (including search, scan diagnostics and selection
 //! accounting) on one long-lived background thread, so that a query over
 //! millions of entries never blocks the event loop.
 //!
 //! * Bounded: one mailbox slot per query kind. Submitting replaces the
 //!   pending query of that kind (latest wins) and never blocks.
-//! * Cancellable: a running query checks every 4096 entries whether a newer
-//!   query of its kind was submitted and stops if so.
+//! * Cancellable: a running query checks periodically for a newer request
+//!   of its kind and stops at a checkpoint.
 //! * Read-only: queries read the shared immutable [`ScanResult`]; they never
 //!   touch the filesystem and never copy the result.
 
@@ -35,6 +35,20 @@ pub enum QueryKind {
     PreparePlan = 4,
     ReviewRows = 5,
     ReviewAccounting = 6,
+    Diagnostics = 7,
+}
+
+impl QueryKind {
+    const ALL: [Self; 8] = [
+        Self::Search,
+        Self::Files,
+        Self::Selection,
+        Self::Classify,
+        Self::PreparePlan,
+        Self::ReviewRows,
+        Self::ReviewAccounting,
+        Self::Diagnostics,
+    ];
 }
 
 /// Global search over names or paths.
@@ -82,6 +96,8 @@ pub enum Spec {
     PreparePlan(AnalysisHandle),
     ReviewRows(super::review::RowsRequest),
     ReviewAccounting(super::review::AccountingRequest),
+    /// Requested root indices already admitted by Overview.
+    Diagnostics(Vec<usize>),
 }
 
 impl Spec {
@@ -94,6 +110,7 @@ impl Spec {
             Spec::PreparePlan(_) => QueryKind::PreparePlan,
             Spec::ReviewRows(_) => QueryKind::ReviewRows,
             Spec::ReviewAccounting(_) => QueryKind::ReviewAccounting,
+            Spec::Diagnostics(_) => QueryKind::Diagnostics,
         }
     }
 }
@@ -194,6 +211,7 @@ pub enum Output {
     Prepared(super::review::PlanHandle),
     ReviewRows(Box<super::review::ReviewRows>),
     ReviewAccounting(Box<super::review::ReviewAccounting>),
+    Diagnostics(Arc<super::diagnostics::Index>),
     Failed(QueryFailure),
 }
 
@@ -207,8 +225,8 @@ pub struct Answer {
 
 #[derive(Debug)]
 struct Mailbox {
-    slots: Mutex<[Option<Query>; 7]>,
-    latest: [AtomicU64; 7],
+    slots: Mutex<[Option<Query>; QueryKind::ALL.len()]>,
+    latest: [AtomicU64; QueryKind::ALL.len()],
     stop: AtomicBool,
 }
 
@@ -308,15 +326,7 @@ impl QueryWorker {
     /// answer is discarded). Idempotent; never waits for the thread.
     pub fn shutdown(&mut self) {
         self.mailbox.stop.store(true, Ordering::SeqCst);
-        for k in [
-            QueryKind::Search,
-            QueryKind::Files,
-            QueryKind::Selection,
-            QueryKind::Classify,
-            QueryKind::PreparePlan,
-            QueryKind::ReviewRows,
-            QueryKind::ReviewAccounting,
-        ] {
+        for k in QueryKind::ALL {
             self.cancel(k);
         }
         self.wake = None;
@@ -388,6 +398,10 @@ pub fn execute(q: &Query, cancelled: &dyn Fn() -> bool) -> Option<Output> {
         Spec::Files(s) => files_projected(&q.result, s, projection, cancelled).map(Output::Files),
         Spec::Selection(s) => {
             selection_projected(&q.result, s, projection, cancelled).map(Output::Selection)
+        }
+        Spec::Diagnostics(roots) => {
+            super::diagnostics::Index::build(&q.result, roots, projection, cancelled)
+                .map(|index| Output::Diagnostics(Arc::new(index)))
         }
         _ if projection.active() => None,
         Spec::PreparePlan(_) | Spec::ReviewRows(_) | Spec::ReviewAccounting(_) => {

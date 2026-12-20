@@ -9,6 +9,8 @@ use crate::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
+#[path = "../../../tests/support/diagnostic_fixture.rs"]
+mod diagnostic_fixture;
 #[path = "../../../tests/support/theme_frames.rs"]
 mod themes;
 

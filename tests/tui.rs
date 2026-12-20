@@ -24,6 +24,8 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[path = "support/capacity.rs"]
 mod capacity;
+#[path = "support/diagnostics.rs"]
+mod diagnostics;
 
 fn request(roots: &[&str]) -> ScanRequest {
     ScanRequest {
@@ -1697,6 +1699,13 @@ fn a_recoverable_provider_panic_leaves_a_browsable_result() {
         "the panic is an error on the entry"
     );
     assert!(!r.complete());
+    t.chars("e");
+    assert!(t.settle());
+    assert!(t.render().contains("1  Internal failure"));
+    t.key(KeyCode::Enter);
+    assert!(t.render().contains("internal: internal error"));
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Esc);
     t.key(KeyCode::Char('j'));
     t.key(KeyCode::Enter);
     assert!(t.render().contains("big.bin") || t.app().explorer.dir.is_some());

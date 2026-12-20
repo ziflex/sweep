@@ -109,6 +109,12 @@ roots, filters, reports and exit codes.
 | **6** Artifacts | Open a group, inspect its sources, or press `u` to find unclassified storage. |
 | **7** Review | Inspect potential Cargo build directories and what might prevent their cleanup. |
 
+If **Coverage** reports unreadable entries, press `e` while browsing to
+open [Diagnostics](docs/tui.md#scan-diagnostics). Choose a cause, use `f`
+to narrow by requested location, or open **All issues**. Press `i` for
+the full path and reason, Enter to visit a recorded entry and Esc to
+return. These steps use the scan already in memory.
+
 Sweep recognizes layouts such as Rust `target`, Node.js `node_modules` and
 Python environments. Details (`i`) show the evidence behind a label. A `~`
 marks an inference and a `?` marks ambiguity. Entries without enough evidence

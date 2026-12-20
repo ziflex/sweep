@@ -16,6 +16,33 @@ fn secs(d: std::time::Duration) -> String {
     format!("{:.0}s", d.as_secs_f64())
 }
 
+fn coverage(t: Theme, w: usize, count: u64) -> Line<'static> {
+    let value = match count {
+        0 => "No read issues so far".to_string(),
+        1 => "1 unreadable entry".to_string(),
+        n => format!("{} unreadable entries", format_ucount(n)),
+    };
+    let extra = " · Some totals may be incomplete";
+    let value = if count > 0 && 15 + text::width(&value) + text::width(extra) <= w {
+        format!("{value}{extra}")
+    } else if 10 + text::width(&value) > w {
+        format!("{count} unreadable")
+    } else {
+        value
+    };
+    let label = if 15 + text::width(&value) <= w {
+        "   Coverage    "
+    } else if 10 + text::width(&value) <= w {
+        " Coverage "
+    } else {
+        "Coverage "
+    };
+    Line::from(vec![
+        Span::styled(label, t.dim()),
+        Span::styled(value, if count == 0 { t.plain() } else { t.warn() }),
+    ])
+}
+
 /// One-line summary of the running scan.
 pub(super) fn summary(app: &App) -> String {
     let base = format!("{} · {}", app.phase.label(), secs(app.elapsed()));
@@ -63,7 +90,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
     f.render_widget(
         Paragraph::new(Span::styled(
             text::fit(&title, w).into_owned(),
-            if t.retro() && matches!(app.phase, Phase::Failed(_)) {
+            if matches!(app.phase, Phase::Failed(_)) {
                 t.error()
             } else {
                 t.bold()
@@ -78,7 +105,10 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             Span::raw(text::fit(&v, w.saturating_sub(16)).into_owned()),
         ])
     };
-    lines.push(Line::default());
+    let compact = body.height < 10;
+    if !compact {
+        lines.push(Line::default());
+    }
     if let Phase::Failed(m) = &app.phase {
         lines.push(Line::from(Span::styled(
             text::fit(&format!("   {m}"), w).into_owned(),
@@ -87,21 +117,29 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         f.render_widget(Paragraph::new(lines), body);
         return;
     }
-    lines.push(kv("Phase", app.phase.label().to_string()));
-    lines.push(kv("Elapsed", secs(app.elapsed())));
+    if compact {
+        lines.push(kv(
+            "Phase",
+            format!("{} · {}", app.phase.label(), secs(app.elapsed())),
+        ));
+    } else {
+        lines.push(kv("Phase", app.phase.label().to_string()));
+        lines.push(kv("Elapsed", secs(app.elapsed())));
+    }
     if let Some(p) = &app.progress {
         lines.push(kv("Entries", format_ucount(p.entries)));
-        lines.push(kv(
-            "Directories",
-            format!("{} read", format_ucount(p.dirs_read)),
-        ));
-        lines.push(kv(
-            "Allocated",
-            format!(
-                "{} seen so far (hard links counted per path)",
-                format_bytes(p.allocated)
-            ),
-        ));
+        if body.height > 6 {
+            lines.push(kv(
+                "Directories",
+                format!("{} read", format_ucount(p.dirs_read)),
+            ));
+        }
+        let mut allocated = format!("{} seen so far", format_bytes(p.allocated));
+        let extra = " (hard links counted per path)";
+        if 16 + text::width(&allocated) + text::width(extra) <= w {
+            allocated.push_str(extra);
+        }
+        lines.push(kv("Allocated", allocated));
         lines.push(kv(
             "Reads",
             format!(
@@ -110,13 +148,10 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
                 format_ucount(p.queued as u64)
             ),
         ));
-        let errors = kv("Errors", format_ucount(p.errors));
-        lines.push(if t.retro() && p.errors > 0 {
-            errors.style(t.error())
-        } else {
-            errors
-        });
-        if let Some(c) = &p.current {
+        lines.push(coverage(t, w, p.errors));
+        if let Some(c) = &p.current
+            && (p.stalled.is_empty() || lines.len() + 1 < usize::from(body.height))
+        {
             lines.push(kv(
                 "Current",
                 text::fit_left(
@@ -130,20 +165,14 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
             lines.push(Line::from(Span::styled(
                 text::fit(
                     &format!(
-                        "   Waiting {:.0}s on {} ({})",
+                        "   Waiting {:.0}s on {}",
                         s.waiting.as_secs_f64(),
-                        text::display_path(s.path.as_os_str().as_bytes(), &app.home),
-                        match app.platform {
-                            crate::platform::Platform::Darwin =>
-                                "a macOS privacy prompt, or a slow network/cloud volume?",
-                            crate::platform::Platform::Linux =>
-                                "a slow network, FUSE or removable filesystem?",
-                        }
+                        text::display_path(s.path.as_os_str().as_bytes(), &app.home)
                     ),
                     w,
                 )
                 .into_owned(),
-                t.warn(),
+                t.dim(),
             )));
         }
     }

@@ -1,0 +1,24 @@
+ Diagnostics
+ All issues
+ Unreadable Operation not permitted lstat   /r/group/262.dat
+ Unreadable Other read failure      lstat   /r/group/263.dat
+ Unreadable Permission denied       lstat   /r/group/264.dat
+ Unreadable Operation not permitted lstat   /r/group/265.dat
+ Unreadable Other read failure      lstat   /r/group/266.dat
+ Unreadable Permission denied       lstat   /r/group/267.dat
+ Unreadable Operation not permitted lstat   /r/group/268.dat
+ Unreadable Other read failure      lstat   /r/group/269.dat
+ Unreadable Other read failure      lstat   /r/io
+ Unreadable Permission denied       readdir /r/private
+ Unreadable Permission denied       lstat   /r/unknown
+ Warning    Changed during scan     lstat   /r/group
+ Warning    Changed during scan     lstat   /r/group
+ Warning    Symlink not followed    resolve /z-link
+
+ This warning leaves coverage unchanged.
+ Sweep recorded the link itself and did not follow its target.
+ Reason · lstat: symbolic link not followed (scan its target explicitly)
+
+
+ All roots                                                             280 / 280
+ ↑↓ move  Enter reveal  i details  PgUp/PgDn page  Home/End  ? help  Esc back

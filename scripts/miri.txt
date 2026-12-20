@@ -403,6 +403,9 @@ tui::text::tests::hostile_names_are_escaped
 tui::views::details::tests::wrap_respects_width_and_never_splits_wide_characters
 tui::views::tests::broom_requires_clear_space
 
+A scan-diagnostics Keep sparse issue ownership, raw path order, warning flags and cancellation independent of rendered names.
+tui::diagnostics::tests::raw_order_warning_flags_and_cancellation_preserve_distinct_sources
+
 A query-index Traverse path stacks and account for shared and uncertain links in the query layer.
 tui::query::tests::cancelled_queries_return_nothing
 tui::query::tests::inconsistent_link_counts_are_uncertain
@@ -582,6 +585,11 @@ tui::sweep::tests::refresh::boundaries::retry_requires_a_new_stop_key
 tui::sweep::tests::refresh::boundaries::selection_edits_need_the_reconciled_frame
 tui::sweep::tests::refresh::browse_search_mark_and_replay_before_one_refresh_finishes
 tui::sweep::tests::refresh::confirmed_subtrees_adjust_every_view_and_surviving_links_remain_markable
+tui::sweep::tests::refresh::diagnostics::every_diagnostic_and_filtered_jump_use_zero_provider_reads
+tui::sweep::tests::refresh::diagnostics::foreign_and_failed_answers_cannot_publish_or_stall_diagnostics
+tui::sweep::tests::refresh::diagnostics::projection_hides_removed_issue_and_replacement_dismisses_open_details
+tui::sweep::tests::refresh::diagnostics::sparse_and_dense_navigation_reuse_the_finished_index
+tui::sweep::tests::refresh::diagnostics::stop_retry_and_replacement_preserve_refresh_guards_in_diagnostics
 tui::sweep::tests::refresh::disconnected_worker_starts_a_new_clock_without_guessing_removals
 tui::sweep::tests::refresh::every_confirmed_prefix_matches_the_refresh_of_a_stable_tree
 tui::sweep::tests::refresh::failure_hides_old_figures_in_every_view_and_rejects_the_old_result

@@ -13,6 +13,8 @@
 │ Enter → l          open directory · go to an entry's location · details of a file                │
 │ ← h Backspace      parent directory (from a top-level location: overview)                        │
 │ [ ]                previous / next requested location                                            │
+│ e                  scan Diagnostics · Enter lists a cause · f filters by requested root          │
+│ In issues          i shows the full record · Enter reveals its location · Esc goes back          │
 │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
 │ m                  measure: allocated → logical → unique                                         │
 │ s / S              sort key (size, name, modified, entries, type) / reverse                      │
@@ -60,8 +62,6 @@
 │ may be deleted.                                                                                  │
 │ Nothing is deleted on Linux: the explorer, its reports and Review are read-only.                 │
 │ Cargo Review stays read-only.                                                                    │
-│                                                                                                  │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

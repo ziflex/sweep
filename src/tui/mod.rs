@@ -17,6 +17,7 @@
 //! workers. Only manual Sweep can authorize a permanent deletion.
 
 pub mod app;
+mod diagnostics;
 pub mod driver;
 pub mod input;
 pub mod listing;
@@ -656,6 +657,7 @@ impl Harness {
                 && a.files.list.pending.is_none()
                 && a.search.list.pending.is_none()
                 && a.selection.pending.is_none()
+                && a.diagnostics.pending.is_none()
                 && !matches!(a.review.preparation, review::Preparation::Preparing(_))
                 && a.review.rows_pending().is_none()
                 && a.review.accounting_pending.is_none()

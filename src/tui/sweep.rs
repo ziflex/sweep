@@ -682,7 +682,7 @@ impl App {
                 ) || (k.code == KeyCode::Char('q') && usable)
             }
             Page::Closed if self.sweep.record.is_some() => match self.mode {
-                Mode::Normal | Mode::Details => match k.code {
+                Mode::Normal | Mode::Details | Mode::Diagnostics => match k.code {
                     KeyCode::Char(' ' | '-' | 'U') => true,
                     KeyCode::Char('x') => self.report_state() == ReportState::Refreshing,
                     KeyCode::Char('r') => {
