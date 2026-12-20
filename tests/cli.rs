@@ -1664,8 +1664,9 @@ fn binary_linux_routes_and_streams() {
     assert!(!help.contains("macOS"), "{help}");
     let out = run(&[os("version")]);
     let version = String::from_utf8(out.stdout).unwrap();
+    // The build's own architecture (x86_64 or aarch64), not merely Linux.
     assert!(
-        version.ends_with(" linux/x86_64\n") || version.contains(" linux/"),
+        version.ends_with(&format!(" linux/{}\n", std::env::consts::ARCH)),
         "{version}"
     );
 

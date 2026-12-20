@@ -523,7 +523,12 @@ fn bare_sweep_on_a_terminal_opens_the_explorer() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("macOS caches"), "{text}");
+    // A default target every host of the platform has.
+    #[cfg(target_os = "macos")]
+    let present = "macOS caches";
+    #[cfg(target_os = "linux")]
+    let present = "System temp (/tmp)";
+    assert!(text.contains(present), "{text}");
     assert!(
         !out.stdout.contains(&0x1b),
         "escape bytes in the piped report"
