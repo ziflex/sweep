@@ -51,8 +51,9 @@ merge or delete it from here.
    paths only. New concurrency needs a test that bounds it.
 7. **Platform isolation and `unsafe`.** OS-specific code lives in
    `src/platform/darwin` and `src/platform/linux` (plus
-   `src/platform/localtime.rs`). Other modules stay OS-agnostic and testable
-   with `testkit::MemFs`. `unsafe` is allowed only in `src/platform/darwin`
+   `src/platform/localtime.rs` and the shared `src/platform/signals.rs`).
+   Other modules stay OS-agnostic and testable with `testkit::MemFs`; they
+   receive `platform::Platform` as a value and never test the build target. `unsafe` is allowed only in `src/platform/darwin`
    and `localtime.rs` (`src/platform/linux` forbids it and never falls back
    to weaker link or mount checks), one operation per block (`multiple_unsafe_ops_per_block`), each
    with a `// SAFETY:` comment (`undocumented_unsafe_blocks`), and listed in the

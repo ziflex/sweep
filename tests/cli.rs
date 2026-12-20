@@ -11,12 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sweep::cli::{self, Deps, Version};
-use sweep::platform::{FsError, SysOp, Volume};
+use sweep::platform::{FsError, Platform, SysOp, Volume};
 use sweep::scanner::CancelToken;
 use sweep::testkit::MemFs;
 
 struct Env {
+    platform: Platform,
     fs: Arc<MemFs>,
+    /// Providers created (the route gate refuses before creating one).
+    providers: Arc<std::sync::atomic::AtomicUsize>,
     vars: HashMap<String, String>,
     /// Configuration reader for target discovery (default: no files).
     read_file: Option<cli::ReadFile>,
@@ -46,7 +49,9 @@ impl Env {
 
     fn with(fs: MemFs) -> Env {
         Env {
+            platform: Platform::Darwin,
             fs: Arc::new(fs),
+            providers: Arc::default(),
             vars: HashMap::new(),
             read_file: None,
             important_capacity: None,
@@ -58,9 +63,15 @@ impl Env {
 
     fn run_with(&mut self, cancel: CancelToken, args: &[&str]) -> i32 {
         let fs = self.fs.clone();
+        let providers = self.providers.clone();
         let factory = move |b: Option<&str>| match b {
-            None => Ok(fs.clone()),
-            Some(x) => Err(format!("unknown metadata backend {x:?}")),
+            None => {
+                providers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(fs.clone())
+            }
+            Some(x) => Err(cli::ProviderError::Usage(format!(
+                "unknown metadata backend {x:?}"
+            ))),
         };
         let vars = self.vars.clone();
         let getenv: cli::GetEnv = Arc::new(move |k: &str| vars.get(k).cloned().map(Into::into));
@@ -95,6 +106,7 @@ impl Env {
         };
         let code = {
             let mut d = Deps {
+                platform: self.platform,
                 provider: &factory,
                 stdout: &mut out,
                 stderr: &mut err,
@@ -1057,21 +1069,120 @@ fn json_never_follows_symlinks() {
     assert_eq!(e.json()["scan"]["follow_symlinks"], false);
 }
 
+/// Linux offers `version`, help and scans of named paths; every other
+/// route is a usage error decided before any dependency is used.
+#[test]
+fn linux_refuses_routes_before_any_dependency() {
+    let refused: &[&[&str]] = &[
+        &[],
+        &["--json"],
+        &["scan"],
+        &["scan", "--json"],
+        &["explore", "/home/u/proj"],
+        &["files", "/home/u/proj"],
+        &["artifacts", "/home/u/proj"],
+        &["plan", "/home/u/proj"],
+        &["targets"],
+        &["disk"],
+        &["scan", "/home/u/proj", "--probe"],
+        &["scan", "/home/u/proj", "--metadata-backend", "bulk"],
+        &["scan", "/home/u/proj", "--cross-devices"],
+    ];
+    for args in refused {
+        let mut e = Env::new();
+        e.platform = Platform::Linux;
+        e.read_file = Some(Arc::new(|p, _| panic!("configuration read: {p:?}")));
+        assert_eq!(e.run(args), 2, "{args:?}");
+        assert!(e.out.is_empty(), "{args:?}: {}", e.out);
+        assert!(e.err.starts_with("sweep: "), "{args:?}: {}", e.err);
+        assert!(
+            e.err.ends_with("Run 'sweep --help' for usage.\n"),
+            "{}",
+            e.err
+        );
+        assert!(!e.err.contains("macOS"), "{}", e.err);
+        assert_eq!(e.providers.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn linux_scans_named_paths_like_darwin() {
+    let run = |platform, args: &[&str]| {
+        let mut e = Env::new();
+        e.platform = platform;
+        e.read_file = Some(Arc::new(|p, _| panic!("configuration read: {p:?}")));
+        let code = e.run(args);
+        // Wall-clock fields differ between runs.
+        let stable = |s: &str| {
+            s.lines()
+                .filter(|l| {
+                    !l.contains("\"started_at\"")
+                        && !l.contains("\"duration_ms\"")
+                        && !l.starts_with("Scanned ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        (code, stable(&e.out), stable(&e.err))
+    };
+    for args in [
+        &["scan", "/home/u/proj", "--json"][..],
+        &["scan", "/home/u/proj", "/home/u/.cache", "--depth", "2"],
+        &["scan", "/home/u/Library", "--json"],
+        &["scan", "/home/u/missing"],
+        &["version"],
+    ] {
+        let darwin = run(Platform::Darwin, args);
+        assert_eq!(run(Platform::Linux, args), darwin, "{args:?}");
+    }
+    let mut e = Env::new();
+    e.platform = Platform::Linux;
+    assert_eq!(e.run(&["scan", "/home/u/proj", "--top", "-1"]), 2);
+    assert!(e.err.contains("--top must not be negative"), "{}", e.err);
+    assert_eq!(
+        e.run(&["scan", "/home/u/proj", "--follow-symlinks"]),
+        2,
+        "{}",
+        e.err
+    );
+}
+
+#[test]
+fn linux_help_names_no_macos_location() {
+    let mut e = Env::new();
+    e.platform = Platform::Linux;
+    for args in [&["--help"][..], &["scan", "--help"], &["help", "scan"]] {
+        assert_eq!(e.run(args), 0, "{args:?}");
+        assert!(e.err.is_empty(), "{}", e.err);
+        for word in [
+            "macOS",
+            "Library",
+            "APFS",
+            "Full Disk Access",
+            "--cross-devices",
+        ] {
+            assert!(!e.out.contains(word), "{args:?} mentions {word}: {}", e.out);
+        }
+    }
+    assert_eq!(e.run(&["--bogus"]), 2);
+    assert!(e.out.is_empty());
+}
+
 // ------------------------------------------------------------ real binary
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn bin() -> std::process::Command {
     std::process::Command::new(env!("CARGO_BIN_EXE_sweep"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn tmp() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let p = std::fs::canonicalize(d.path()).unwrap();
     (d, p)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn binary_exit_codes_and_clean_json() {
     let (_d, root) = tmp();
@@ -1108,14 +1219,143 @@ fn binary_exit_codes_and_clean_json() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("sweep 0.1.0"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn binary_linux_routes_and_streams() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (_d, root) = tmp();
+    let odd = root.join(std::ffi::OsStr::from_bytes(b"d\xffx"));
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::write(odd.join("f"), b"xy").unwrap();
+    let run = |args: &[&std::ffi::OsStr]| {
+        bin()
+            .env_clear()
+            .env("HOME", &root)
+            .env("TERM", "dumb")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let os = |s: &'static str| std::ffi::OsStr::new(s);
+
+    let out = run(&[os("--help")]);
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("on Linux"), "{help}");
+    assert!(!help.contains("macOS"), "{help}");
+    let out = run(&[os("version")]);
+    let version = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        version.ends_with(" linux/x86_64\n") || version.contains(" linux/"),
+        "{version}"
+    );
+
+    for args in [
+        &[][..],
+        &[os("scan")],
+        &[os("--bogus")],
+        &[os("explore"), root.as_os_str()],
+        &[os("files"), root.as_os_str()],
+        &[os("artifacts"), root.as_os_str()],
+        &[os("plan"), root.as_os_str()],
+        &[os("targets")],
+        &[os("disk")],
+        &[os("scan"), root.as_os_str(), os("--probe")],
+        &[
+            os("scan"),
+            root.as_os_str(),
+            os("--metadata-backend"),
+            os("bulk"),
+        ],
+        &[os("scan"), root.as_os_str(), os("--cross-devices")],
+        &[os("scan"), root.as_os_str(), os("--follow-symlinks")],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(!err.is_empty() && !err.contains('\x1b'), "{args:?}: {err}");
+    }
+
+    // A non-UTF-8 argument is passed through byte for byte.
+    let out = run(&[os("scan"), os("--json"), odd.as_os_str()]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let r = &v["roots"][0];
+    use base64_free::encode;
+    assert_eq!(r["path_b64"], encode(odd.as_os_str().as_bytes()));
+    assert_eq!(r["entry"]["files"], 1);
+
+    // Diagnostics go to stderr only, so stdout stays clean JSON.
+    let missing = root.join("missing");
+    let out = run(&[
+        os("scan"),
+        os("--json"),
+        odd.as_os_str(),
+        missing.as_os_str(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["roots"][1]["status"], "missing");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("no such file or directory"), "{err}");
+}
+
+/// Standard base64, to check `path_b64` without a dependency.
+#[cfg(target_os = "linux")]
+mod base64_free {
+    pub fn encode(bytes: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn binary_sigint_returns_partial_report() {
+    interrupted_scan_returns_partial_report(rustix::process::Signal::INT);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn binary_sigterm_returns_partial_report() {
+    interrupted_scan_returns_partial_report(rustix::process::Signal::TERM);
+}
+
 /// Wait for real scan progress on a PTY. A completed scan is never evidence
 /// of interruption. Keep enough work queued after the first progress tick
 /// using synthetic entries and nonmatching filters.
-#[cfg(target_os = "macos")]
-#[test]
-fn binary_sigint_returns_partial_report() {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn interrupted_scan_returns_partial_report(signal: rustix::process::Signal) {
     use rustix::event::{PollFd, PollFlags, poll};
-    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::process::{Pid, kill_process};
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     use std::io::{Read, Write};
     use std::process::Stdio;
@@ -1174,7 +1414,7 @@ fn binary_sigint_returns_partial_report() {
         assert!(seen.len() <= 65536, "excessive output before scan progress");
     }
     let t = Instant::now();
-    kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+    kill_process(Pid::from_child(&child), signal).unwrap();
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(130));
     assert!(

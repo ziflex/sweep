@@ -47,6 +47,19 @@ and the Cargo copy with `cargo uninstall sweep`.
 | `sweep disk [PATH...]` | Home volume and external local volumes | Free now, capacity and usage per volume |
 | `sweep version` | Takes no paths | Package version, available build metadata and platform |
 
+## Linux
+
+Sweep runs on x86-64 Linux with glibc and Linux 5.8 or later: the kernel must
+offer `openat2` with `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID`,
+or every scanning command exits 1 naming the missing call. Everything is
+read-only on Linux; nothing is ever deleted.
+
+This release offers `sweep scan PATH...`, `sweep version` and help. Bare
+`sweep`, `scan` without paths, `--probe` and the other commands are usage
+errors (exit 2) and are hidden from Linux help. `--metadata-backend` and
+`--cross-devices` are macOS-only usage errors: a scan stays on the filesystem
+of each path, so name a mounted filesystem's path to scan it.
+
 Bare `sweep` requires terminal input **and** output with `TERM` other than
 `dumb` to open the explorer. An explicit `--json`, `--top`, `--depth` or
 `--no-progress` selects a report. `sweep explore` needs a supported terminal

@@ -30,9 +30,9 @@ thiserror = "2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
 
-# Signal handling is wired only by the macOS binary (`main.rs`); other
+# Signal handling is wired by the macOS and Linux binaries (`main.rs`); other
 # platforms print an "unsupported" message and never install a handler.
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]

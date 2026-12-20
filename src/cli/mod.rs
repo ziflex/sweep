@@ -9,16 +9,19 @@
 
 mod probes;
 mod progress;
+mod routes;
 
 pub use probes::Probes;
 
-use crate::platform::{ErrClass, FsError, Provider, Volume};
+use routes::{command, gate};
+
+use crate::platform::{ErrClass, FsError, Platform, Provider, Volume};
 use crate::report::{self, Meta, Options, RootLabel, SortKey, TextOptions};
 use crate::scanner::{self, CancelToken, Engine, Exclude, ScanError, ScanOptions};
 use crate::storage::{RootStatus, ScanResult};
 use crate::targets::{self, Presence};
 use clap::parser::ValueSource;
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{Args, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -32,20 +35,20 @@ pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_INTERRUPTED: i32 = 130;
 
-#[cfg(target_os = "macos")]
-pub use crate::platform::darwin::signals::Listener as SignalListener;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use crate::platform::signals::Listener as SignalListener;
 
 /// Register once at process startup. Only the listener thread touches
 /// `repeated`. Keyboard Ctrl+C in raw mode stays in the input loop.
 /// Hold the returned listener until exit: dropping it leaves SIGINT,
 /// SIGTERM and SIGHUP ignored ([`SignalListener`]).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn install_signals(
     cancel: CancelToken,
     slot: Arc<crate::tui::TuiSlot>,
 ) -> std::io::Result<SignalListener> {
     let mut repeated = false;
-    crate::platform::darwin::signals::listen(move || {
+    crate::platform::signals::listen(move || {
         // Decide before waking the UI so this signal cannot force the
         // report wait that its own cancellation just started.
         let action = slot.on_signal(repeated);
@@ -73,7 +76,16 @@ pub struct Version {
 
 /// Creates the filesystem provider; receives the hidden
 /// `--metadata-backend` value, if given.
-pub type ProviderFactory<'a, P> = dyn Fn(Option<&str>) -> Result<P, String> + 'a;
+pub type ProviderFactory<'a, P> = dyn Fn(Option<&str>) -> Result<P, ProviderError> + 'a;
+
+/// Why the provider could not be created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderError {
+    /// The `--metadata-backend` value is not accepted (exit 2).
+    Usage(String),
+    /// The kernel lacks an interface the provider requires (exit 1).
+    Unavailable(String),
+}
 
 /// Environment lookup (shared with target discovery on the worker pool).
 pub type GetEnv = Arc<dyn Fn(&str) -> Option<std::ffi::OsString> + Send + Sync>;
@@ -90,6 +102,8 @@ pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
 /// The functions used by target discovery are shared (`Arc`) because
 /// discovery runs as a cancellable task on the engine's worker pool.
 pub struct Deps<'a, P: Provider> {
+    /// The conventions this run follows: routes, help, registry, notes.
+    pub platform: Platform,
     pub provider: &'a ProviderFactory<'a, P>,
     pub stdout: &'a mut dyn Write,
     pub stderr: &'a mut dyn Write,
@@ -121,6 +135,7 @@ pub struct Deps<'a, P: Provider> {
 impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Deps")
+            .field("platform", &self.platform)
             .field("home", &self.home)
             .field("version", &self.version)
             .finish_non_exhaustive()
@@ -420,6 +435,15 @@ enum Fail {
 
 type Res = Result<(), Fail>;
 
+impl From<ProviderError> for Fail {
+    fn from(e: ProviderError) -> Fail {
+        match e {
+            ProviderError::Usage(m) => Fail::Usage(m),
+            ProviderError::Unavailable(m) => Fail::Exit(EXIT_ERROR, m),
+        }
+    }
+}
+
 fn usage(msg: impl Into<String>) -> Fail {
     Fail::Usage(msg.into())
 }
@@ -428,7 +452,7 @@ fn usage(msg: impl Into<String>) -> Fail {
 /// status.
 pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
     let argv = std::iter::once(OsString::from("sweep")).chain(args.iter().cloned());
-    let parsed = Cli::command()
+    let parsed = command(d.platform)
         .try_get_matches_from(argv)
         .and_then(|m| Cli::from_arg_matches(&m).map(|c| (c, m)));
     let (cli, matches) = match parsed {
@@ -444,8 +468,25 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
             return if code == 0 { EXIT_OK } else { EXIT_USAGE };
         }
     };
-    let res = match cli.cmd {
-        None if d.interactive && !report_requested(&cli.scan, &matches) => {
+    let res = gate(d.platform, &cli).and_then(|()| dispatch(d, cli, &matches));
+    match res {
+        Ok(()) => EXIT_OK,
+        Err(Fail::Usage(m)) => {
+            let _ = writeln!(d.stderr, "sweep: {m}\nRun 'sweep --help' for usage.");
+            EXIT_USAGE
+        }
+        Err(Fail::Exit(code, m)) => {
+            if !m.is_empty() {
+                let _ = writeln!(d.stderr, "sweep: {m}");
+            }
+            code
+        }
+    }
+}
+
+fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatches) -> Res {
+    match cli.cmd {
+        None if d.interactive && !report_requested(&cli.scan, matches) => {
             let a = &cli.scan;
             run_explore(
                 d,
@@ -517,19 +558,6 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
         Some(Cmd::Targets { json, probe }) => run_targets(d, json, &probe),
         Some(Cmd::Disk { json, paths }) => run_disk(d, json, &paths),
         Some(Cmd::Version) => run_version(d),
-    };
-    match res {
-        Ok(()) => EXIT_OK,
-        Err(Fail::Usage(m)) => {
-            let _ = writeln!(d.stderr, "sweep: {m}\nRun 'sweep --help' for usage.");
-            EXIT_USAGE
-        }
-        Err(Fail::Exit(code, m)) => {
-            if !m.is_empty() {
-                let _ = writeln!(d.stderr, "sweep: {m}");
-            }
-            code
-        }
     }
 }
 
@@ -672,7 +700,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
     if !d.interactive {
         return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
     }
-    let provider = (d.provider)(l.metadata_backend).map_err(Fail::Usage)?;
+    let provider = (d.provider)(l.metadata_backend).map_err(Fail::from)?;
     let workers = if l.workers == 0 {
         scanner::default_workers()
     } else {
@@ -781,7 +809,7 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
         _ => 0,
     };
     plan.exclude = compile_exclude(d, &a.common.input.exclude)?;
-    let provider = (d.provider)(a.common.input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let provider = (d.provider)(a.common.input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let engine = Engine::new(provider, plan.workers);
 
     let mut roots = Vec::new();
@@ -871,7 +899,7 @@ fn scan<P: Provider>(
     let cancel = d.cancel.clone();
     let res = if d.progress && !t.no_progress {
         let width = progress::terminal_width(&|k| (d.getenv)(k).and_then(|v| v.into_string().ok()));
-        let mut p = progress::Printer::new(&mut *d.stderr, d.home.clone(), width);
+        let mut p = progress::Printer::new(&mut *d.stderr, d.home.clone(), width, d.platform);
         let mut cb = |s: &scanner::Progress| p.update(s);
         let r = engine.scan(&opts, &cancel, Some(&mut cb));
         p.clear();
@@ -977,7 +1005,7 @@ fn run_files<P: Provider>(
     let mut plan = validate(&t.input, &t.sort, top)?;
     let min = report::parse_size(min_size).map_err(Fail::Usage)?;
     plan.exclude = compile_exclude(d, &t.input.exclude)?;
-    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let roots = if paths.is_empty() {
         vec![d.home.clone()]
     } else {
@@ -1063,7 +1091,7 @@ fn run_artifacts<P: Provider>(
         ))
     })?;
     plan.exclude = compile_exclude(d, &t.input.exclude)?;
-    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let roots = if paths.is_empty() {
         vec![d.home.clone()]
     } else {
@@ -1134,7 +1162,7 @@ fn run_plan<P: Provider>(
         .map_err(Fail::Usage)?
         .unwrap_or(0);
     traversal.exclude = compile_exclude(d, &input.exclude)?;
-    let provider = (d.provider)(input.metadata_backend.as_deref()).map_err(Fail::Usage)?;
+    let provider = (d.provider)(input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let mut roots = if paths.is_empty() {
         vec![d.home.clone()]
     } else {
@@ -1176,7 +1204,7 @@ fn run_plan<P: Provider>(
 }
 
 fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) -> Res {
-    let provider = (d.provider)(None).map_err(Fail::Usage)?;
+    let provider = (d.provider)(None).map_err(Fail::from)?;
     let engine = Engine::new(provider, scanner::default_workers());
     let ts = d.resolve_targets(&engine, probe.enabled())?.targets;
     // Presence is root resolution without traversal, on the pool, so a
@@ -1315,7 +1343,7 @@ mod tests {
 
     fn requested(args: &[&str]) -> bool {
         let argv = std::iter::once("sweep").chain(args.iter().copied());
-        let m = Cli::command()
+        let m = command(Platform::Darwin)
             .try_get_matches_from(argv)
             .unwrap_or_else(|e| panic!("{args:?}: {e}"));
         let cli = Cli::from_arg_matches(&m).unwrap();

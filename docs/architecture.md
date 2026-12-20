@@ -29,10 +29,11 @@ src/policy/                 cleanup policy: static policy table, validated regis
 src/plan/                   snapshot cleanup candidates, review selection and allocation estimates
 src/qualify/                plan-bound live evidence and scoped classifier/policy replay
 src/execute/                private scan-bound manual requests, serial execution and outcomes
-src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError    (no OS code)
+src/platform/mod.rs         Provider/DirReader traits, Meta, FileId, FsError, Platform (no OS code)
 src/platform/attrbuf.rs     safe parser for getattrlistbulk buffers             (no OS code)
-src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader, termination signals
-src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; not dispatched yet
+src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader
+src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64
+src/platform/signals.rs     termination signal listener (signal-hook), macOS and Linux
 src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
 ```
@@ -329,8 +330,8 @@ this guarantee. See [execution](execution.md).
 ### Identity-verified reads (`platform::linux`)
 
 LINUX.1a, from the findings of the [Linux study](research/linux/README.md).
-The provider exists and is tested natively; the Linux binary does not use it
-yet and still refuses every command (LINUX.1b wires `scan`).
+The Linux binary uses it for the routes the [platform gate](#platforms-and-routes)
+admits.
 
 * **Mandatory capabilities.** `Linux::new` probes `openat2` with
   `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID` (Linux 5.8). A missing
@@ -724,7 +725,7 @@ or failed refresh suspends estimates through any retry. See the
 
 #### Process signals
 
-Before CLI dispatch, `platform::darwin::signals` registers SIGINT, SIGTERM
+Before CLI dispatch, `platform::signals` (macOS and Linux) registers SIGINT, SIGTERM
 and SIGHUP together with [signal-hook's iterator](https://docs.rs/signal-hook/0.3.18/signal_hook/iterator/struct.SignalsInfo.html).
 Registration or thread startup failure drops the registrations and the
 binary exits 1 before raw mode. Sweep never continues with partial coverage.
@@ -920,7 +921,7 @@ report (and on stderr for JSON); 130 for interruption.
 ## Platform boundaries
 
 macOS code is confined to `platform::darwin` and `platform::localtime`, Linux
-code to `platform::linux`. Everything else is portable and tested on Linux in
+code to `platform::linux`; `platform::signals` serves both. Everything else is portable and tested on Linux in
 CI against `MemFs`, which injects permission errors, vanishing entries,
 partial listings, extra devices, directory aliases, case-insensitive and
 normalisation-insensitive lookup, runtime renames and symlink swaps, and
@@ -930,10 +931,32 @@ normalisation-insensitive lookup, runtime renames and symlink swaps, and
 The Linux provider is qualified natively by `tests/linux.rs` on `tempfile`
 fixtures and, in CI, by an ignored mount suite whose fixtures
 `scripts/linux_mounts.sh` prepares as root (an ext4 loop image with a tmpfs
-and directory and file bind mounts); the suite itself runs unprivileged. No
-command dispatches to it yet: on Linux and other operating systems the binary
-prints that only macOS is supported (LINUX.1b and 1c add `scan PATH…` and
-`explore PATH…`).
+and directory and file bind mounts); the suite itself runs unprivileged.
+Other operating systems print that only macOS and Linux are supported.
+
+### Platforms and routes
+
+`platform::Platform` (`Darwin`, `Linux`) names the conventions a run
+follows. `main` chooses it and passes it in `cli::Deps`; portable code
+receives it as a value and never asks the OS, so each platform's help,
+wording and tables are testable on every host and under Miri. Capability
+helpers (`metadata_backends`, `cross_devices`, `live_inspection`) are true
+only for Darwin.
+
+`cli::run` parses with the same clap definition everywhere and then applies
+the route gate (`cli::routes::gate`) before it creates a provider, reads
+configuration, discovers targets or touches the terminal. A route the
+platform does not offer is a usage error (exit 2, nothing on stdout). On
+Linux, `--metadata-backend` and `--cross-devices` are always refused, and
+this release offers `version`, help and `scan PATH…`; bare `sweep`, `scan`
+without paths, `--probe` and the other commands are refused and hidden from
+help. Help on Linux describes Linux and names no macOS location; macOS help
+is the derived text, unchanged.
+
+The provider factory returns `cli::ProviderError`: `Usage` for a rejected
+`--metadata-backend` value (exit 2) and `Unavailable` when the kernel lacks
+a mandatory interface (`Linux::new` without `openat2` or `STATX_MNT_ID`,
+exit 1 with the requirement).
 
 ### `unsafe` inventory
 
@@ -1099,7 +1122,7 @@ configuration or runtime dependencies.
   backend a volume mounted after the provider was created *and* sharing its
   parent's device id carries no mount flag and is not a boundary.
 
-**Linux provider (LINUX.1a; not yet dispatched).**
+**Linux provider (LINUX.1a; dispatched for `scan PATH…`).**
 
 * Directories are opened by absolute path: beyond 4095 bytes `openat2` fails
   with `ENAMETOOLONG` and the directory is `unreadable`

@@ -15,6 +15,8 @@ pub mod darwin;
 pub mod linux;
 #[cfg(unix)]
 pub mod localtime;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod signals;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -456,6 +458,43 @@ pub trait DirReader: Send {
     /// their metadata. Returns `Ok(true)` if more entries may follow. On a
     /// mid-listing failure the entries read so far stay in `out`.
     fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError>;
+}
+
+/// The operating system whose conventions a run follows: registry tables,
+/// configuration readers, report notes and available routes. `main` chooses
+/// it once; portable code receives it as a value and never asks the OS, so
+/// every platform's tables and wording are testable on any host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Platform {
+    Darwin,
+    Linux,
+}
+
+impl Platform {
+    /// User-facing name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Platform::Darwin => "macOS",
+            Platform::Linux => "Linux",
+        }
+    }
+
+    /// The hidden `--metadata-backend` choice exists (Darwin's bulk and
+    /// `fstatat` readers).
+    pub const fn metadata_backends(self) -> bool {
+        matches!(self, Platform::Darwin)
+    }
+
+    /// `--cross-devices` is accepted. Linux pseudo-filesystems (procfs,
+    /// sysfs, ...) report sizes that need their own rule first.
+    pub const fn cross_devices(self) -> bool {
+        matches!(self, Platform::Darwin)
+    }
+
+    /// Live inspection of Review candidates (file and process observers).
+    pub const fn live_inspection(self) -> bool {
+        matches!(self, Platform::Darwin)
+    }
 }
 
 /// Optional public macOS estimate for a volume, separate from its block counts.

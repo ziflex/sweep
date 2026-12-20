@@ -103,6 +103,11 @@ own determinism is covered by `deterministic_across_workers` in
 `tests/linux.rs` and by the portable worker-count tests. Treat a recurrence
 with its printed field as a blocker for LINUX.1b.
 
+LINUX.1b gate: six further complete runs (`--runs 1`, unprivileged, a fresh
+loop-mounted ext4 image with the `tree` fixture's inode count, kernel 6.18,
+December 2026) matched at 1, 4 and 8 workers on all six fixtures (36 of 36),
+with every accounting and read-only check passing. Q4 did not recur.
+
 ### Q5 · Native suite, Miri and ASan
 
 | Check | Result |
