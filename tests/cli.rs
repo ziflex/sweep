@@ -5,10 +5,12 @@
 #![allow(clippy::disallowed_methods)]
 
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sweep::cli::{self, Deps, Version};
@@ -33,6 +35,8 @@ struct Env {
     listing_error: Option<FsError>,
     listings: std::cell::Cell<usize>,
     cancel_after_scan: bool,
+    /// Stands in for the binary's probe drain (default: no shutdown step).
+    on_shutdown: Option<Box<dyn FnOnce()>>,
     out: String,
     err: String,
 }
@@ -68,6 +72,7 @@ impl Env {
             listing_error: None,
             listings: Default::default(),
             cancel_after_scan: false,
+            on_shutdown: None,
             out: String::new(),
             err: String::new(),
         }
@@ -164,7 +169,11 @@ impl Env {
                 terminal_fd: &|| Err(std::io::Error::other("no terminal in tests")),
             };
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-            cli::run(&mut d, &args)
+
+            match self.on_shutdown.take() {
+                Some(shutdown) => cli::run_with_shutdown(&mut d, &args, shutdown),
+                None => cli::run(&mut d, &args),
+            }
         };
         self.err = String::from_utf8(err.bytes).unwrap();
         code
@@ -1729,6 +1738,10 @@ fn stdout_errors_in_reports_help_and_version() {
         &["scan", "/home/u/proj"][..],
         &["scan", "--json", "/home/u/proj"],
         &["files", "--json", "--min-size", "0", "/home/u/proj"],
+        &["artifacts", "--json", "/home/u/proj"],
+        &["plan", "--json", "/home/u/proj"],
+        &["targets", "--json"],
+        &["disk", "--json", "/home/u"],
         &["--help"],
         &["version"],
     ] {
@@ -1804,6 +1817,39 @@ fn stdout_errors_follow_the_primary_diagnostic_and_preserve_status() {
             assert_eq!(out.flushes, 1);
         }
     }
+}
+
+struct FlushEvents(Rc<RefCell<Vec<&'static str>>>);
+
+impl Write for FlushEvents {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.borrow_mut().push("flush");
+        Ok(())
+    }
+}
+
+#[test]
+fn shutdown_follows_the_status_and_precedes_the_flush() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let cancel = CancelToken::new();
+    let mut env = Env::new();
+
+    // Like the probe drain, shutdown cancels the token the scan used. A
+    // finished scan must not turn into an interrupted one.
+    let (seen, token) = (events.clone(), cancel.clone());
+    env.on_shutdown = Some(Box::new(move || {
+        seen.borrow_mut().push("shutdown");
+        token.cancel();
+    }));
+
+    let mut out = FlushEvents(events.clone());
+    assert_eq!(env.run_to(cancel, &["scan", "/home/u/proj"], &mut out), 0);
+    assert!(env.err.is_empty(), "{}", env.err);
+    assert_eq!(*events.borrow(), ["shutdown", "flush"]);
 }
 
 // ------------------------------------------------------------ real binary

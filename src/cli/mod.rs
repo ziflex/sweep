@@ -425,11 +425,11 @@ impl ProbeArgs {
     }
 }
 
-/// Outcome of a command that is not plain success.
+/// Why a command stopped before it had an outcome.
 enum Fail {
     /// Usage error: message, exit 2.
     Usage(String),
-    /// Error with a message (possibly empty) and an exit code.
+    /// Error with a message and an exit code.
     Exit(i32, String),
 }
 
@@ -536,10 +536,7 @@ fn execute<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> Outcome {
             Outcome::status(EXIT_USAGE)
         }
         Err(Fail::Exit(code, m)) => {
-            if !m.is_empty() {
-                let _ = writeln!(d.stderr, "sweep: {m}");
-            }
-
+            let _ = writeln!(d.stderr, "sweep: {m}");
             Outcome::status(code)
         }
     }
