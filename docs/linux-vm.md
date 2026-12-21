@@ -81,7 +81,10 @@ stty -g >~/stty.before
    `stty -g | cmp - ~/stty.before` prints nothing, because the terminal was
    restored.
 
-The reports work on the same sample. Each command reads metadata only.
+These reports are read-only. Even with an explicit sample path, `artifacts`
+and `plan` may read [supported configuration files](targets.md#configuration-read-contract)
+to locate tools and personal folders. They use names and metadata to
+classify the sample.
 
 ```sh
 cd ~/sweep
@@ -93,10 +96,8 @@ target/release/sweep disk
 
 ## Native suites
 
-The [Linux CI job](../.github/workflows/ci.yml) runs on x86-64 and arm64
-and holds the exact selectors and skip checks. To repeat it in the guest,
-run its `run:` steps in order as your ordinary user. Set `RUNNER_TEMP` to a
-fresh directory. The suites need a few more tools:
+In the disposable guest, install the extra tools. For a quick check, run
+the native tests and the separate bare explorer test as your ordinary user.
 
 ```sh
 sudo apt-get install -y jq python3 file
@@ -106,10 +107,40 @@ SWEEP_LIVE_FIXTURES=required cargo test --locked --all-targets
 cargo test --locked --test tui_pty -- --ignored --exact bare_sweep_on_a_terminal_opens_the_explorer
 ```
 
-For mount fixtures, follow the [native verification procedure](architecture.md#native-verification),
-which uses root only for setup and teardown. The restricted procfs cases are
-the CI step of that name. The VM's systemd and kernel provide the automount
-and case-folding fixtures.
+### Replay the arm64 CI checks
+
+For the full suite, including mount fixtures and restricted procfs, create
+a Bash script outside the checkout. Start it with the settings below.
+The two expected values come from the arm64 matrix entry. Keep fixtures
+and the controlled sample on ext4 under your home directory. A sample
+under `/tmp` or `/var/tmp` would have a blocked Cargo unit.
+
+```bash
+#!/usr/bin/env bash
+set -eo pipefail
+cd "$HOME/sweep"
+RUNNER_TEMP=$(mktemp -d "$HOME/sweep-ci.XXXXXXXX")
+export RUNNER_TEMP TMPDIR="$RUNNER_TEMP"
+export EXPECTED_MACHINE=aarch64 EXPECTED_ELF='ARM aarch64'
+export CARGO_TERM_COLOR=always CARGO_INCREMENTAL=0 RUST_BACKTRACE=1
+export SWEEP_LIVE_FIXTURES=required
+```
+
+Append the shell commands from the [Linux CI job](../.github/workflows/ci.yml)
+in order, from **Record runner** through **Controlled sample**. Copy only
+the contents of each `run:` step. Skip the two x86-64 steps **Release checker
+and package controls** and **Third-party notice coverage**.
+
+Immediately before **Linux provider**, add this line so a failed test or
+partial setup still triggers [mount teardown](architecture.md#native-verification).
+
+```bash
+trap 'sudo scripts/linux_mounts.sh teardown "$RUNNER_TEMP/mounts"' EXIT
+```
+
+Keep **Remove mount fixtures** in place and add `trap - EXIT` immediately
+after it. Run the script as your ordinary user. Only the fixture commands
+that already use `sudo` need elevated privileges.
 
 ## Stop or remove
 

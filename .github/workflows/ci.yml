@@ -101,12 +101,15 @@ jobs:
             runner: ubuntu-26.04-arm
             uname: aarch64
             elf: ARM aarch64
+    env:
+      EXPECTED_MACHINE: ${{ matrix.uname }}
+      EXPECTED_ELF: ${{ matrix.elf }}
     steps:
       - uses: actions/checkout@v4
       - name: Record runner (architecture, CPU, kernel, glibc, filesystems)
         run: |
           uname -a
-          test "$(uname -m)" = "${{ matrix.uname }}"
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
           lscpu | grep -E '^(Vendor ID|Model name|CPU\(s\)):'
           getconf GNU_LIBC_VERSION
           echo "page size $(getconf PAGESIZE)"
@@ -205,7 +208,7 @@ jobs:
         run: |
           cargo build --locked --release
           file target/release/sweep | tee "$RUNNER_TEMP/file.txt"
-          grep -qF ', ${{ matrix.elf }},' "$RUNNER_TEMP/file.txt"
+          grep -qF ", $EXPECTED_ELF," "$RUNNER_TEMP/file.txt"
           sha256sum target/release/sweep
       - name: CLI smoke (release binary, read-only parity)
         shell: bash
@@ -270,10 +273,19 @@ jobs:
           $B plan "$S" --json --no-progress | jq -e --arg s "$S" '.read_only and .counts.potential == 1
             and [.candidates[] | [(.path | ltrimstr($s)), .status, .disposition]]
               == [["/app/target", "potential", "regenerable"]]'
-          # One observation, one result: one worker and eight agree.
-          norm='del(.generated_at, .scan.started_at, .scan.duration_ms, .scan.workers) | del(.. | .accessed_at?)'
-          diff <($B scan "$S" --json --no-progress --workers 1 | jq -S "$norm") \
-            <($B scan "$S" --json --no-progress --workers 8 | jq -S "$norm")
+          # Run each pipeline in the foreground so pipefail catches scan failures.
+          for workers in 1 8; do
+            $B scan "$S" --json --no-progress --workers "$workers" |
+              jq -seS --argjson workers "$workers" '
+                if length != 1 then error("expected exactly one scan report") else .[0] end
+                | if .schema_version == 1 and .kind == "scan" and .scan.workers == $workers
+                    and .scan.complete == true and .scan.interrupted == false and .totals.lower_bound == false
+                  then del(.generated_at, .scan.started_at, .scan.duration_ms, .scan.workers)
+                    | del(.. | .accessed_at?)
+                  else error("expected a complete scan with \($workers) workers") end
+              ' > "$RUNNER_TEMP/scan-$workers.json"
+          done
+          diff -u "$RUNNER_TEMP/scan-1.json" "$RUNNER_TEMP/scan-8.json"
           echo "controlled sample: shared results hold"
 
   deny:
