@@ -1,70 +1,229 @@
-# Sweep
+<p align="center">
+  <a name="sweep"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/exports/horizontal/sweep-horizontal-on-dark-2x.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/exports/horizontal/sweep-horizontal-on-light-2x.png">
+    <img src="assets/brand/exports/horizontal/sweep-horizontal-on-light-2x.png" width="364" alt="Sweep">
+  </picture>
+</p>
 
-Find out which projects, build outputs and tool caches take up space on macOS or Linux.
-Sweep scans in parallel, then lets you explore the results in your terminal.
-Jump from a large directory to the files inside it, see why Sweep recognizes an
-artifact and compare storage across projects without scanning again.
+<h1 align="center">Explore disk usage on macOS and Linux</h1>
 
-Reports, marking and Cargo Review are read-only. The explorer also offers
-[permanent deletion](#optional-permanent-deletion) with explicit
-confirmation: on Apple silicon with writable local APFS, and on Linux with
-writable local ext4.
+<p align="center">
+  <a href="#install-from-source">Install</a> ·
+  <a href="#first-exploration">Quick start</a> ·
+  <a href="#common-commands">Commands</a> ·
+  <a href="docs/tui.md">Explorer guide</a> ·
+  <a href="#optional-permanent-deletion">Deletion safeguards</a>
+</p>
+
+Sweep scans your workspace once and lets you browse the results in your
+terminal. Find your `node_modules` folders, compare their sizes and open
+the largest one. Sweep also recognizes Rust build output, Python environments
+and tool caches.
+
+![Sweep in Midnight and Paper showing 8 GB in target, 4.6 GB in node_modules and at least 2.6 GB in cache](docs/screens/theme-narrow.png)
+
+**Scanning, marking and reports are read-only.** Here, `*` marks the 8 GB
+`target/` folder for comparison. Only a separately confirmed
+[manual Sweep](#optional-permanent-deletion) can delete files.
 
 ## Install from source
 
-Install [rustup](https://rustup.rs/) on your PATH and a native linker.
-On an Apple silicon Mac, use Apple's command line developer tools or Xcode.
-On [x86-64 or arm64 Linux with glibc](docs/cli.md#linux), use your distribution's
-C build tools. Scanning needs Linux 5.8 or later with `openat2` and
-`statx` mount IDs.
+You'll need Git, [rustup](https://rustup.rs/) and the build tools for your system.
 
-From the root of a [Sweep checkout](https://github.com/ziflex/sweep),
-install with the
-[pinned Rust toolchain](rust-toolchain.toml) and locked dependencies.
-In the checkout, rustup and Cargo read the pin from that file.
+- **macOS on Apple silicon** — Install Xcode or the Command Line Tools.
+- **Linux on x86-64 or arm64** — Install your distribution's C build tools.
+  Sweep needs glibc and [Linux 5.8 or later with `openat2` and `statx` mount IDs](docs/cli.md#linux).
 
 ```sh
+git clone https://github.com/ziflex/sweep.git &&
+cd sweep &&
 rustup toolchain install &&
 cargo install --locked --path . &&
 sweep version
 ```
 
-`sweep version` reports the rustc release that built it. It should match
-the pin. Cargo normally installs into `~/.cargo/bin`. See the
-[CLI guide](docs/cli.md#installation) for PATH, local builds and uninstall.
+Already cloned Sweep? Start at `rustup toolchain install` in the checkout
+to use the [pinned Rust version](rust-toolchain.toml). If your shell can't
+find `sweep`, check that `~/.cargo/bin` is on your `PATH`.
+
+[Build and uninstall options](docs/cli.md#installation) ·
+[Apple silicon release ZIPs](#download-for-apple-silicon)
+
+## First exploration
+
+Try this in the Sweep checkout or any small project. The dot means
+“scan the current directory.”
+
+```sh
+sweep explore .
+```
+
+1. **Browse by size.** Explorer opens with the largest entries first.
+   Move with ↑ and ↓, open a folder with <kbd>Enter</kbd> and go up with ←.
+2. **Find large files.** Press <kbd>3</kbd>. If the list is empty, press
+   <kbd>t</kbd>, type `0` and press <kbd>Enter</kbd> to include files below
+   the default 100 MB cutoff.
+3. **Compare matches.** Press <kbd>F</kbd>, type `README.md` (or `node_modules`
+   in a JavaScript workspace) and press <kbd>Enter</kbd>. Mark matches with
+   <kbd>Space</kbd>, then press <kbd>4</kbd> to see their combined size.
+   A folder and its marked children count only once.
+
+Press <kbd>2</kbd> to return to Explorer, <kbd>?</kbd> for help or
+<kbd>q</kbd> to quit. If you're typing in a field, press <kbd>Esc</kbd> first.
+To use your terminal's [colors](docs/tui.md#themes), run `sweep explore --no-theme .`.
+
+<a name="explore-a-scan"></a>
+
+<details>
+<summary>More explorer shortcuts</summary>
+
+| Key | Action |
+| --- | --- |
+| `1` to `7` | Switch between Overview, Explorer, Largest files, Selection, Search, Artifacts and Review. |
+| `/` or `f` | Filter the current directory by name or open more filters. |
+| `s` or `S` | Change the sort field or reverse the order. |
+| `i` | Inspect the highlighted entry. |
+| `r` | Rescan the same locations. |
+
+See the [full keyboard reference](docs/tui.md#keymap).
+
+</details>
+
+## Common commands
+
+| Task | Command |
+| --- | --- |
+| Show the ten largest entries in this directory | `sweep scan . --depth 1 --top 10` |
+| Find the ten largest files anywhere below it | `sweep files . --min-size 0 --top 10` |
+| Compare builds, dependencies and caches | `sweep artifacts . --group-by kind` |
+| Check free space on this volume | `sweep disk .` |
+| List known locations and see which exist | `sweep targets` |
+| Print a JSON report | `sweep scan . --json` |
+
+`--depth`, `--top` and `--min-size` limit what you see. To skip a directory
+during the scan, use a command like `sweep scan . --exclude node_modules`.
+
+Run `sweep` without arguments to explore the [default locations](docs/targets.md)
+or print a report when output is redirected. This can trigger macOS access
+prompts. Without a path, `files`, `artifacts` and `plan` scan your home directory.
+
+In JSON scan reports, check `scan.complete` even when the command exits successfully.
+See the [command reference](docs/cli.md) and [JSON format](docs/json-output.md).
+
+## Read the numbers
+
+- **How much space can I use?** Press `1` for **Overview** or run
+  `sweep disk .`. **Free now** is the space the filesystem makes available to
+  your account. On macOS, **Estimated for important writes** already includes
+  Free now plus space macOS may free. Don't add the figures.
+- **What does `≥ 2.6 GB` mean?** Sweep measured at least 2.6 GB but couldn't
+  read everything. Press `e` for [Diagnostics](docs/tui.md#scan-diagnostics),
+  open **All issues** and press `i` on an issue to see the path and reason.
+  Try a narrower scan if access was denied. Press `r` while browsing to rescan.
+- **Why do sizes differ?** Press `m` to switch between **Allocated**
+  (blocks counted per path), **Logical** (apparent size) and **Unique**
+  (hard links counted once across the scan). None of these measures predicts
+  [how much space deletion would free](docs/accounting.md).
+- **What does a label mean?** Press `6` for **Artifacts**, open a group
+  with Enter and press `i` on an entry to see [how Sweep identified it](docs/classification.md).
+  A `~` means inferred and a `?` means ambiguous. Labels describe the files
+  without recommending deletion.
+
+## Review Cargo build output
+
+Run `sweep plan .` at the root of a Rust project so Sweep can see both
+`Cargo.toml` and `target/`. In the explorer, press `7` for **Review**.
+Select a build directory from **Potential** with `Space` and press `V`
+to see the full selection, including anything hidden by filters.
+
+Press `L` to [check for changes and signs of use](docs/qualification.md)
+or `x` to stop checking. Sweep can't rule out other processes writing to the files.
+[Planning](docs/planning.md) and Cargo Review are read-only. Review has its
+own selection and cannot authorize deletion.
+
+## Optional permanent deletion
+
+> [!WARNING]
+> **Manual Sweep bypasses the Trash. There is no backup, rollback or undo.**
+> A marked directory includes hidden and filtered entries. Concurrent changes
+> can cause unexpected loss. Read the [protections](docs/execution.md#hard-protections)
+> and [filesystem risks](docs/execution.md#residual-risks) before proceeding.
+
+Use an ordinary account in the native explorer. Deletion requires writable
+local APFS on Apple silicon or writable local ext4 without case folding on
+Linux. On Linux, you must be a non-root user with no capabilities.
+
+<details>
+<summary>Review marks, confirm deletion and check the outcome</summary>
+
+1. Mark entries with `Space` outside Cargo Review. Press `4` to check
+   the selection and `-` to remove unwanted marks. A symlink mark covers
+   only the link itself.
+2. Press `W` to review the paths, operation count and warnings. If you
+   choose `s` (Review remaining), Sweep skips entire blocked groups,
+   including marks inside them. Check the remaining paths again.
+3. **Cancel** starts focused. Press `Esc` to cancel. To delete permanently,
+   use → or `Tab` to focus **Delete**, wait for that focus to appear, then
+   press `Enter`.
+4. Press `x` to request a stop. An operation in progress may finish. Stopping or
+   hitting an error leaves earlier deletions in place. An uncertain result
+   can mean an entry was deleted even if the report confirms zero removals.
+
+Press `1` in the report to browse while Sweep refreshes. Sizes are
+estimates during refresh and hidden if it fails. Press `V` to reopen the
+report or `r` to retry a failed refresh. Each batch needs a fresh confirmation.
+See the [manual Sweep walkthrough](docs/tui.md#manual-sweep).
+
+</details>
+
+## Privacy and access
+
+Sweep scans names and metadata locally. It stays on each requested filesystem
+by default and doesn't descend through symlinks it finds. **Reports can
+contain private paths.** Remove sensitive details before sharing them.
+
+To find tool and user folders, Sweep can read Go, npm, Homebrew and Linux XDG
+configuration files up to 1 MiB each. It can follow and recheck symlinks
+for those files and keeps only location information. [Discovery](docs/targets.md#configuration-read-contract)
+runs no external tools by default. Opting into `--probe` can run Go, npm or
+Homebrew, which may have side effects.
+
+Sweep never requests elevated privileges. `Ctrl+C` stops an initial scan
+and can leave partial results. See [access limits and prompts](docs/accounting.md#access-errors-and-prompts).
 
 ## Download for Apple silicon
 
-When a [GitHub Release](https://github.com/ziflex/sweep/releases) lists
-`sweep-VERSION-aarch64-apple-darwin.zip` and `SHA256SUMS`, you can install
-Sweep without Rust. Download both files from the same release into one
-folder. The **Source code** archives that GitHub adds to every release
-hold only the source. They need the source install above, and
-`SHA256SUMS` does not cover them.
+Use the [source install](#install-from-source) unless a
+[GitHub Release](https://github.com/ziflex/sweep/releases) includes both
+`sweep-VERSION-aarch64-apple-darwin.zip` and `SHA256SUMS`.
 
-Check the ZIP before you extract or open it. In that folder, run:
+<details>
+<summary>Verify and install a release ZIP, or handle a Gatekeeper warning</summary>
+
+Download both files from the same release into one folder. GitHub's
+**Source code** archives contain only source and aren't covered by
+`SHA256SUMS`. In the download folder, check the ZIP before extracting it.
 
 ```sh
 shasum -a 256 -c SHA256SUMS
 ```
 
-Continue only if it prints the ZIP name followed by `: OK`. On any other
-result, stop. Delete both files and do not extract anything. The checksum
-detects damaged or changed bytes. It comes from the same page as the ZIP,
-so it cannot show who published them.
+Continue only if the ZIP name is followed by `: OK`. Otherwise stop, delete
+both files and do not extract anything. The checksum detects changed bytes
+but comes from the same page and cannot show who published the ZIP.
 
-Then extract the ZIP with `ditto -x -k` as the release notes show, and
-follow `INSTALL.txt` in the extracted folder. It installs a copy in
-`~/.local/bin`, puts it on your PATH and covers upgrade, rollback and
-uninstall (`rm "$HOME/.local/bin/sweep"`).
+Extract with `ditto -x -k` as shown in the release notes. Follow `INSTALL.txt`
+to install in `~/.local/bin`, update your PATH, upgrade or roll back.
+Use `which -a sweep` and `sweep version` to check which copy runs first.
+To uninstall the manual copy, run `rm "$HOME/.local/bin/sweep"`.
 
-The download is not signed with an Apple Developer ID and not notarized.
-macOS Gatekeeper may refuse to open it. Do not remove the quarantine
-attribute or change security settings to get around it. Instead, remove
-the blocked copy and use the source install at the same revision. The
-release notes and `INSTALL.txt` give the full SHA to use in place of
-`COMMIT`. Run the whole block in a folder where `sweep-source` does
-not already exist. If a step fails, stop and use a fresh folder for a retry.
+The ZIP's executable has no Apple Developer ID signature or notarization.
+If Gatekeeper blocks it, leave quarantine and security settings intact.
+Remove the blocked copy and build from the same revision. Replace `COMMIT`
+with the full commit ID from the release notes or `INSTALL.txt`. Run the
+whole block in a fresh folder. If a step fails, stop and retry in a new folder.
 
 ```sh
 git clone https://github.com/ziflex/sweep.git sweep-source &&
@@ -74,195 +233,43 @@ rustup toolchain install &&
 cargo install --locked --path .
 ```
 
-To see which copy runs first, list every `sweep` on your PATH and check
-the commit that `sweep version` reports:
-
-```sh
-which -a sweep
-sweep version
-```
-
-## First exploration
-
-Choose a small project directory and run these commands there. The first
-prints a report. The second opens a keyboard-driven view in Midnight.
-
-```sh
-sweep scan . --depth 1 --top 10
-sweep explore .
-```
-
-Run `sweep explore --no-theme .` or `sweep --no-theme` to use your
-terminal’s background and ANSI colors. If your terminal or multiplexer
-lacks truecolor support, use `export SWEEP_THEME=terminal` to make that
-choice stick. See [themes](docs/tui.md#themes) for Paper and Mono.
-
-Use the arrows and Enter to explore. Press `i` for details, Esc to go back
-and `q` to quit. No marks or confirmation are needed. Bare `sweep` explores
-a broader set of default locations on a capable terminal and can trigger
-macOS access prompts. See the [command reference](docs/cli.md) for default
-roots, filters, reports and exit codes.
-
-## Explore a scan
-
-| View | Try this |
-| --- | --- |
-| **1** Overview | Compare requested locations, volumes and incomplete results. |
-| **2** Explorer | Move with the arrows, open with Enter, go up with ←. Use `s` to change sort order and `S` to reverse it. |
-| **3** Largest files | Press `t` to change the 100 MB threshold. Enter `0` to include small files. |
-| **4** Selection | Mark entries with Space and compare totals. A folder and its selected children count once. |
-| **5** Search | Press `F` to search across the scan. Use `/` to filter a directory or `f` for more filters. |
-| **6** Artifacts | Open a group, inspect its sources, or press `u` to find unclassified storage. |
-| **7** Review | Inspect potential Cargo build directories and what might prevent their cleanup. |
-
-If **Coverage** reports unreadable entries, press `e` while browsing to
-open [Diagnostics](docs/tui.md#scan-diagnostics). Choose a cause, use `f`
-to narrow by requested location, or open **All issues**. Press `i` for
-the full path and reason, Enter to visit a recorded entry and Esc to
-return. These steps use the scan already in memory.
-
-Sweep recognizes layouts such as Rust `target`, Node.js `node_modules` and
-Python environments. Details (`i`) show the evidence behind a label. A `~`
-marks an inference and a `?` marks ambiguity. Entries without enough evidence
-stay unclassified.
-
-Use `m` to switch measurements, `r` to rescan, `?` for help and Esc to go back.
-The [explorer guide](docs/tui.md) covers all controls.
-
-## Read the numbers
-
-**Free now** in Overview and `sweep disk` is what the filesystem makes
-available to your account. macOS may also count space it can free
-automatically, such as caches. **Estimated for important writes**, when
-shown, already includes Free now. Don't add them. Press **?** in Overview
-for the full mount paths. See how Sweep measures capacity on
-[macOS](docs/accounting.md#free-now-and-macos-availability-rust) and
-[Linux](docs/accounting.md#free-now-on-linux-rust).
-
-The scan measures the paths you chose separately.
-
-- **Allocated** counts the blocks reported for each path. Hard links can count the same file more than once.
-- **Logical** measures apparent length. A sparse file can look much larger than its allocation.
-- **Unique** counts a hard-linked allocation once across the scan. It cannot predict how much space deletion would free. Links outside the scan, reflinks, APFS clones, snapshots and purgeable space complicate that estimate.
-
-A **≥** marks a lower bound. If Sweep cannot examine part of a tree, the
-measured total may be smaller than the actual total. See [storage accounting](docs/accounting.md).
-
-## Review Cargo build output
-
-Run `sweep plan .` at a project root for a snapshot report. Include the project
-directory so Sweep can see both the manifest and evidence inside `target`.
-Only recognized, fully observed whole Cargo units can be selected in Review.
-
-In the explorer, press **7**, select a potential unit with **Space**, then
-press **V**. Review has its own selection. The estimate bounds observed file
-allocation across the selection, including units hidden by filters. Physical
-space released is unknown.
-
-Press **L** in the summary to inspect the selection live. Sweep checks the
-current entries, tool locations and their sources, relevant roots and aliases,
-protected content and filesystem boundaries. It checks process resources for
-use of the selected files and directories. A change can require a new scan.
-An open file can block a unit. Even if Sweep observes no use, it cannot
-rule out writers or confirm that an application has stopped.
-
-Press `x` to cancel inspection. Results describe the observation interval
-and never authorize deletion. See [planning](docs/planning.md) and
-[live inspection](docs/qualification.md).
-
-## Optional permanent deletion
-
-Manual Sweep is available only in the native explorer under an ordinary
-account, on one of these:
-
-- Apple silicon, writable local APFS;
-- Linux on any architecture, writable local ext4 without case folding, as
-  a user that is not root and holds no capabilities.
-
-It uses ordinary marks. Cargo Review selections and live observations
-cannot start it.
-
-1. Mark entries with Space. Open `4` to check them and remove unwanted
-   marks with `-`. **A directory includes hidden and filtered descendants.**
-   A symlink mark covers the link itself. Nested marks count once.
-2. Outside Review, press `W` to review the loaded scan. Check the roots,
-   operation count and warnings. If **Nothing deleted** offers `s`
-   **Review remaining**, press it to exclude whole blocked groups, including
-   marks inside them. Both reviews use only the snapshot. Scroll to
-   **Details** for all paths with repeated reasons. **Cancel** starts
-   focused. Enter or Esc cancels and restores the original marks.
-3. **Deletion bypasses Trash. There is no backup, rollback or undo.**
-   Read the [protections](docs/execution.md#hard-protections) and
-   [filesystem risks](docs/execution.md#residual-risks). Concurrent changes
-   can cause unexpected loss. After confirmation Sweep checks the account
-   and home, then verifies each entry as it goes. A later failure leaves
-   earlier deletions in place. To proceed, use → or Tab to focus
-   **Delete**, wait for that focus to appear, then press Enter.
-   Resizing resets the choice.
-4. Press `x` to request a stop. A running call may still finish. Read the
-   report for confirmed removals, failures, uncertain effects and unattempted
-   entries. A stop can leave partial changes. An uncertain result can mean an entry was deleted even with zero confirmed removals.
-5. **Keep browsing.** As soon as the report appears, press `1` or Enter
-   for Overview, or Esc to go back. Sweep clears the old batch and
-   refreshes the same locations in the background. Search and mark the
-   next batch with Space. Confirmed removals disappear and sizes are
-   estimates. Press `V` to revisit the report without losing marks.
-6. When refresh finishes, check the marks that survived and press `W`
-   for a new review. Cleanup never starts automatically. If refresh stops or
-   fails, keep browsing with sizes hidden. Press `r` to retry, or restart
-   Sweep if the scanner stopped.
-
-See the [manual Sweep walkthrough](docs/tui.md#manual-sweep) for screens,
-cancellation and shutdown behavior.
-
-## Privacy and access
-
-- Scanning and classification use names and metadata. Sweep resolves parent components of requested paths, reports a final symlink as a link and does not descend through links it encounters. It stays on the same filesystem by default.
-- To locate tools and personal folders, Sweep can read supported Go, npm, Homebrew and Linux XDG configuration files up to 1 MiB each. For these files it can follow and recheck symbolic links. It uses only location settings. Sweep drops the file buffers after parsing and retains no unrelated settings. Reports can include sensitive paths.
-- Sweep runs no external tools by default. Optional `--probe` queries can run Go, npm or Homebrew, which may have side effects. [Target discovery](docs/targets.md) describes the limits.
-- Try a narrower scan if access is denied. Permissions, sandboxes and Linux security policies can limit coverage. macOS privacy controls can also pause a scan for consent. See [access limits](docs/accounting.md#access-errors-and-prompts). Sweep never requests elevated privileges. Ctrl+C can stop a scan and leave partial results.
+</details>
 
 ## Status and contributing
 
-Sweep **0.1.0** targets macOS and Linux equally. Both offer source builds,
-target discovery, scanning, file rankings, artifact reports, planning, disk
-capacity, the interactive explorer with read-only Cargo inspection, and
-confirmed manual Sweep. See the
-[Linux requirements and command differences](docs/cli.md#linux).
+Sweep **0.1.0** supports source builds on Apple silicon and
+[Linux with glibc on x86-64 and arm64](docs/cli.md#linux). Both platforms
+offer the explorer, reports and Cargo Review. Manual deletion has
+[additional filesystem requirements](#optional-permanent-deletion).
 Windows is unsupported.
 
-Manual Sweep on Linux supports writable local ext4 without case folding.
-It refuses mount roots, cross-mount entries, read-only mounts and the
-[protected system paths](docs/execution.md#hard-protections). One
-implementation serves every Linux architecture. Its confined native
-tests have run on the hosts listed under
-[tested Linux hosts](docs/execution.md#tested-linux-hosts). CI runs them on
-x86-64 and arm64.
+<details>
+<summary>Tested platforms, proposed v1.0 targets and Linux limitations</summary>
 
-**Proposed v1.0 targets** are macOS arm64 and Linux x86-64 and arm64.
-Release commitments depend on qualification. Current documentation covers
-Apple silicon and Linux with glibc on x86-64 and arm64. Linux CI runs natively
-on both architectures. To try arm64 Linux on an Apple silicon Mac, use a
-[Linux VM](docs/linux-vm.md). The [download](#download-for-apple-silicon),
-when provided, is for Apple silicon. Release notes name the macOS versions tested.
+macOS arm64 and Linux x86-64 and arm64 are proposed v1.0 targets.
+Release commitments depend on qualification. Linux CI runs natively on
+both architectures. The same deletion code serves all Linux architectures.
+See [tested Linux hosts](docs/execution.md#tested-linux-hosts) and the
+[arm64 Linux VM guide](docs/linux-vm.md). Release notes identify tested
+macOS versions. Apple's important-write estimate and the Darwin metadata
+switch are macOS-specific. Linux reports availability through `statvfs`.
 
-| Open Linux work | What would close the gap |
-|---|---|
-| Packages | The release workflow builds an Apple silicon ZIP. Provide and verify Linux packaging, license notices and install checks for each distributed target. |
-| Cross-device traversal | Define accounting for pseudo-filesystems such as procfs and sysfs and verify boundary behavior before enabling the flag. For now, name each mounted filesystem explicitly. |
-| Manual deletion on other filesystems | Linux deletion requires ext4. To add btrfs, XFS or another filesystem, qualify its creation times, mount and subvolume identities and name rules natively, extend the adapter's qualification and the [execution safeguards](docs/execution.md#guarding-the-native-operation), and add confined fixtures for it. |
-| Case-folded ext4 directories | Sweep refuses them because a deleted name could match a differently spelled entry. Supporting them needs exact-name verification through the filesystem's folding rules and native casefold fixtures. |
-| Protected bind-mount sources | An entry inside a bind mount is judged by its visible path, not by the protected tree it may come from. Resolve each bound parent's source from the mount table and apply the protection table to it. |
+| Linux limitation | What would close the gap |
+| --- | --- |
+| The release workflow only packages an Apple silicon ZIP. | Verify Linux packages, license notices and installation on each distributed target. |
+| Each scan stays on its starting filesystem. Name each mount explicitly. | Define accounting for procfs and sysfs and verify mount boundaries before enabling cross-device traversal. |
+| Deletion requires local ext4. | Verify creation times, mount and subvolume identities and name rules on each additional filesystem. Extend the [safeguards](docs/execution.md#guarding-the-native-operation) and add confined native tests. |
+| Case folding can make differently spelled names match. | Verify exact names under ext4 folding rules and add native tests. |
+| Inside a bind mount, protection checks use the visible path. | Resolve each bound parent's source in the mount table and check it against the protected paths. |
 
-Apple's important-write capacity estimate and the Darwin metadata switch
-are specific to macOS. Linux reports filesystem availability through `statvfs`.
-
-- **Using Sweep** · [CLI](docs/cli.md) · [Explorer](docs/tui.md) · [Classification](docs/classification.md) · [JSON reports](docs/json-output.md)
-- **Contributing** · [Project guidelines](AGENTS.md) · [Architecture](docs/architecture.md) · [Policy](docs/policy.md) · [Performance](docs/performance.md) · [Candidate verification](docs/release-build.md) · [Linux arm64 VM](docs/linux-vm.md)
+</details>
 
 [Report an issue](https://github.com/ziflex/sweep/issues) with `sweep version`,
-your OS version, CPU architecture, terminal and steps to reproduce. Use sample paths and
-remove private data from reports and captures.
+your OS version, CPU architecture, terminal and steps to reproduce using sample paths.
+
+[Contributor guidelines](AGENTS.md) · [Architecture](docs/architecture.md) ·
+[Policy](docs/policy.md) · [Performance](docs/performance.md) ·
+[Release checks](docs/release-build.md)
 
 ## License
 
