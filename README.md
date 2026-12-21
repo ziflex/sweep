@@ -1,14 +1,13 @@
-<h1 align="center">
+<p align="center">
+  <a name="sweep"></a>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/exports/horizontal/sweep-horizontal-on-dark-2x.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/brand/exports/horizontal/sweep-horizontal-on-light-2x.png">
     <img src="assets/brand/exports/horizontal/sweep-horizontal-on-light-2x.png" width="364" alt="Sweep">
   </picture>
-</h1>
-
-<p align="center">
-  <strong>Explore disk usage in your terminal on macOS and Linux.</strong>
 </p>
+
+<h1 align="center">Explore disk usage on macOS and Linux</h1>
 
 <p align="center">
   <a href="#install-from-source">Install</a> ·
@@ -18,9 +17,10 @@
   <a href="#optional-permanent-deletion">Deletion safeguards</a>
 </p>
 
-Scan a workspace once, then find your `node_modules` folders, compare
-their sizes and open the largest one. Sweep also recognizes Rust build
-output, Python environments and tool caches.
+Sweep scans your workspace once and lets you browse the results in your
+terminal. Find your `node_modules` folders, compare their sizes and open
+the largest one. Sweep also recognizes Rust build output, Python environments
+and tool caches.
 
 ![Sweep in Midnight and Paper showing 8 GB in target, 4.6 GB in node_modules and at least 2.6 GB in cache](docs/screens/theme-narrow.png)
 
@@ -73,6 +73,8 @@ sweep explore .
 Press <kbd>2</kbd> to return to Explorer, <kbd>?</kbd> for help or
 <kbd>q</kbd> to quit. If you're typing in a field, press <kbd>Esc</kbd> first.
 To use your terminal's [colors](docs/tui.md#themes), run `sweep explore --no-theme .`.
+
+<a name="explore-a-scan"></a>
 
 <details>
 <summary>More explorer shortcuts</summary>
