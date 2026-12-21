@@ -140,6 +140,7 @@ fn both_reviews_use_only_the_snapshot() {
         }
         t.key(KeyCode::End);
         let tail = t.render();
+        assert!(tail.contains("Pause builds and sync before deleting."));
         assert!(tail.contains("index-3") && tail.contains("A stop won't undo earlier deletions."));
         // The exclusions are still known if the executor loses its receipt.
         let lost = Record::lost().with_skipped(t.app().sweep.skipped.clone());

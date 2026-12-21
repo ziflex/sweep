@@ -9,12 +9,13 @@ pub(in crate::tui) fn manual_width(width: u16) -> usize {
 }
 
 fn caution(width: u16) -> &'static [&'static str] {
-    const FULL: &str = "Sweep checks each entry as it goes. A stop won't undo earlier deletions.";
+    const FULL: &str =
+        "Pause builds and sync before deleting. A stop won't undo earlier deletions.";
     if manual_width(width) >= FULL.len() {
         &[FULL]
     } else {
         &[
-            "Sweep checks each entry as it goes.",
+            "Pause builds and sync before deleting.",
             "A stop won't undo earlier deletions.",
         ]
     }
@@ -67,6 +68,32 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
         }
     }
     lines
+}
+
+fn confirmation_counts(p: &Preview, room: usize) -> String {
+    let entries = format!(
+        "{} {}",
+        p.total,
+        if p.total == 1 { "entry" } else { "entries" }
+    );
+    let roots = p.roots.len();
+    let counts = format!(
+        "{entries} · {roots} {}",
+        if roots == 1 { "root" } else { "roots" }
+    );
+    let n = p.warnings.len();
+    if n == 0 {
+        return counts;
+    }
+    // Classification advice is separate from the risks of every removal.
+    let labels = format!("{n} label {}", if n == 1 { "warning" } else { "warnings" });
+    let full = format!("{counts} · {labels}");
+    if text::width(&full) <= room {
+        full
+    } else {
+        // Keep the warning count intact even when the counts are long.
+        format!("{labels} · {counts}")
+    }
 }
 
 fn buttons(t: Theme, delete: bool) -> Line<'static> {
@@ -261,27 +288,7 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
     let (title, subtitle, status, keys) = match s.page {
         Page::Confirm => {
             let Some(p) = &s.preview else { return };
-            let mut summary = format!(
-                "{} {} · {} {} · {} {}",
-                p.total,
-                if p.total == 1 { "entry" } else { "entries" },
-                p.roots.len(),
-                if p.roots.len() == 1 { "root" } else { "roots" },
-                p.warnings.len(),
-                if p.warnings.len() == 1 {
-                    "warning"
-                } else {
-                    "warnings"
-                },
-            );
-            if text::width(&summary) >= w {
-                summary = format!(
-                    "{} warnings · {} entries · {} roots",
-                    p.warnings.len(),
-                    p.total,
-                    p.roots.len()
-                );
-            }
+            let summary = confirmation_counts(p, w - 1);
             (
                 line("PERMANENT DELETION · NO UNDO", t.error()),
                 line(
@@ -370,7 +377,7 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
     };
     f.render_widget(Paragraph::new(vec![title, subtitle]), layout.content);
     if s.page == Page::Confirm {
-        // Keep the partial-deletion warning in view at every scroll position.
+        // Keep both deletion warnings in view at every scroll position.
         let notes = caution(area.width);
         let lines: Vec<_> = notes.iter().map(|v| line(v, t.warn())).collect();
         f.render_widget(Paragraph::new(lines), body);

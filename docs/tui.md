@@ -479,7 +479,8 @@ for your system before use.
    warnings. Released space is unknown.
    Classification shows representative direct and inherited labels,
    or an unavailable warning if analysis was unfinished. Labels are
-   advisory. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
+   advisory. The count of label warnings covers only that advice and
+   disappears when zero. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
 
    **Nothing deleted** means the selection failed a check. Read the
    reasons under each affected top-level item. The counts distinguish
@@ -509,8 +510,10 @@ for your system before use.
      Check which marks survived and press `W` for a new review. Esc or
      Enter on the blocked screen returns to the original marks.
 
-3. **Choose.** There is no Trash, backup or undo. Sweep checks each entry
-   as it goes. A later failure leaves earlier deletions in place. The
+3. **Choose.** Pause builds and sync before deleting. A change between
+   the last check and removal can cause Sweep to delete a different file.
+   There is no Trash, backup or undo. A stop leaves earlier deletions
+   in place. Both warnings stay visible as you scroll. The
    prompt opens on **Cancel**. Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
    confirmation. Cancelling a reduced review before dispatch restores
    the original marks on the same scan. To permanently delete, use → or

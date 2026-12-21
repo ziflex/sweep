@@ -192,6 +192,25 @@ impl Session {
         }
     }
 
+    fn resize(&mut self, cols: u16, rows: u16) {
+        tcsetwinsize(
+            &self.p.slave,
+            Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        self.parser.screen_mut().set_size(rows, cols);
+        rustix::process::kill_process(
+            rustix::process::Pid::from_raw(self.child.as_ref().unwrap().id() as i32).unwrap(),
+            rustix::process::Signal::WINCH,
+        )
+        .unwrap();
+    }
+
     fn preview(&mut self, entries: &str) {
         self.key(b"W", "[ Cancel ]    Delete");
         self.wait(entries);
@@ -302,6 +321,15 @@ fn release_smoke() {
         s.key(b"\r", ".hidden");
         s.key(b" ", "3 selected");
         s.preview("6 entries");
+        s.wait("Pause builds and sync before deleting. A stop won't undo earlier deletions.");
+        s.key(b"\x1b[C", "Cancel    [ Delete ]");
+        s.resize(40, 10);
+        s.wait("[ Cancel ]    Delete");
+        s.wait("Pause builds and sync before deleting.");
+        s.wait("A stop won't undo earlier deletions.");
+        s.resize(120, 24);
+        s.wait("Pause builds and sync before deleting. A stop won't undo earlier deletions.");
+        s.sync();
         // Enter on the default choice cancels.
         s.key(b"\r", "? help");
         for p in [&tree, &hidden, &file, &keep] {
