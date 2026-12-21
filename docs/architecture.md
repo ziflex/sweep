@@ -875,6 +875,11 @@ It settles the status before shutdown cancels the token, then flushes stdout
 after the probe wait. This preserves the [exit code and diagnostics](json-output.md#exit-codes)
 when a partial report also fails to reach its destination.
 
+JSON is written while it is serialized. The scan report builds each entry
+below a root from the `ScanResult` when a renderer reaches it, so a
+[full-tree report](performance.md#full-tree-json-report) holds neither the
+document nor a second copy of the tree.
+
 The listener stays active throughout. Forced exit skips the probe wait
 and can interrupt a supervisor before it signals the group, leaving even
 an in-group tool and its workers alive. Only the supervisor owns the
@@ -1208,7 +1213,7 @@ configuration or runtime dependencies.
 | Important writes | [macOS Core Foundation](release-build.md#evidence) public C API | Direct access to the documented capacity estimate with no shell, Objective-C bridge crate or new Cargo dependency |
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
-| JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
+| JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped), streamed through a custom formatter |
 | Signals | `signal-hook` 0.3.18, macOS and Linux, default features off, `iterator` explicit | Reuses Crossterm's existing version and features for safe delivery on one thread. This removes the Apple dispatch backend and its [notice gap](release-build.md#why-the-dispatch-backend-was-removed). |
 | Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). Crossterm uses `mio` and the same `signal-hook` for SIGWINCH only |
 | Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |

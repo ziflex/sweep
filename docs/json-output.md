@@ -325,6 +325,10 @@ For other output failures, Sweep changes exit 0 to 1 and preserves exits 1,
 2 and 130. It prints the command's diagnostics first, then reports the first
 stdout failure once on stderr, including the underlying error.
 
+Sweep writes a document while serializing it, so a failure partway can leave
+the beginning of one on stdout. An internal serialization error counts as a
+failed write. Nothing more of the document follows either one.
+
 Discard a redirected file after a stdout failure. A successful flush does
 not guarantee durable storage. A valid document can still describe an
 incomplete scan.

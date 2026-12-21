@@ -49,7 +49,23 @@ fn fixture() -> MemFs {
 fn json<T: serde::Serialize>(v: &T) -> String {
     let mut out = Vec::new();
     report::write_json(&mut out, v).unwrap();
-    String::from_utf8(out).unwrap()
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out == json_in_memory(v),
+        "streaming changed the document:\n{out}"
+    );
+    out
+}
+
+/// The writer `write_json` replaced: the whole document as one string, then
+/// Go's two escapes. Every report in this suite is compared with it.
+fn json_in_memory<T: serde::Serialize>(v: &T) -> String {
+    let mut s = serde_json::to_string_pretty(v)
+        .unwrap()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    s.push('\n');
+    s
 }
 
 fn text_scan(r: &report::ScanReport, home: Option<&str>) -> String {
@@ -72,7 +88,7 @@ fn names(r: &report::ScanReport) -> String {
         .unwrap()
         .children
         .iter()
-        .map(|c| c.name.as_str())
+        .map(|c| c.name)
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -114,9 +130,14 @@ fn depth_top_min_size_are_view_only() {
         &meta(),
     );
     assert!(
-        !r3.roots[0].entry.as_ref().unwrap().children[1]
+        r3.roots[0]
+            .entry
+            .as_ref()
+            .unwrap()
             .children
-            .is_empty()
+            .iter()
+            .nth(1)
+            .is_some_and(|a| !a.children.is_empty())
     );
     for r in [&r0, &r1, &r3] {
         assert_eq!(
@@ -212,7 +233,8 @@ fn overlap_and_hard_link_totals() {
     let res = scan_fs(fixture(), &["/data", "/data/a"]);
     let r = report::build_scan(&res, Options::default(), &meta());
     assert_eq!(r.roots[1].status, "covered");
-    let single = report::build_scan(&scan_fs(fixture(), &["/data"]), Options::default(), &meta());
+    let single = scan_fs(fixture(), &["/data"]);
+    let single = report::build_scan(&single, Options::default(), &meta());
     assert_eq!(r.totals, single.totals, "overlap inflated totals");
     assert!(
         r.totals.unique_bytes < r.totals.allocated_bytes,
@@ -347,8 +369,9 @@ fn invalid_utf8_paths_and_escaped_names() {
 
 #[test]
 fn unicode_and_whitespace_text() {
+    let res = scan_fs(fixture(), &["/data"]);
     let r = report::build_scan(
-        &scan_fs(fixture(), &["/data"]),
+        &res,
         Options {
             depth: 2,
             ..Options::default()
@@ -386,7 +409,9 @@ fn issues_are_capped_and_ordered() {
         m.file(&format!("/x/d{i:03}/f"), 1, 1)
             .fail_open(&format!("/x/d{i:03}"), libc::EACCES);
     }
-    let r = report::build_scan(&scan_fs(m, &["/x"]), Options::default(), &meta());
+
+    let res = scan_fs(m, &["/x"]);
+    let r = report::build_scan(&res, Options::default(), &meta());
     assert_eq!(
         (r.issues.total, r.issues.items.len(), r.issues.truncated),
         (250, 200, true)
@@ -399,8 +424,9 @@ fn issues_are_capped_and_ordered() {
 fn root_symlink_is_reported_not_followed() {
     let m = MemFs::new();
     m.file("/real/f", 1, 4096).symlink("/link", "/real");
+    let res = scan_fs(m, &["/link"]);
     let r = report::build_scan(
-        &scan_fs(m, &["/link"]),
+        &res,
         Options {
             depth: 1,
             ..Options::default()
@@ -466,6 +492,192 @@ fn files_json_matches_go_golden() {
         &meta(),
     );
     golden("go-files.golden.json", &json(&r));
+}
+
+fn full_tree() -> Options {
+    Options {
+        depth: usize::MAX,
+        ..Options::default()
+    }
+}
+
+/// Names that need escapes, at the start, in the middle and at the end of a
+/// string and next to other escapes. U+2027 and `€` share leading bytes with
+/// the two separators but stay as they are.
+fn awkward_names() -> MemFs {
+    let m = MemFs::new();
+    m.mkdir_all("/r")
+        .file("/r/\u{2028}\u{2029}", 1, 4096)
+        .file("/r/a\u{2028}b\u{2029}", 2, 4096)
+        .file("/r/\u{2029}\"\\\n\u{2028}\t<&>", 3, 4096)
+        .file("/r/\u{2027}€ 日本語 \u{7f}\x01", 4, 4096)
+        .file("/r/dir\u{2028}/\u{2028}", 5, 4096)
+        .file_raw(b"/r/bad\xff\xe2\x80", 6, 4096)
+        .file_raw(b"/r/\xe2\x80\xa8\xfe", 7, 4096);
+    m
+}
+
+#[test]
+fn streamed_json_escapes_line_separators_and_invalid_utf8() {
+    let res = scan_fs(awkward_names(), &["/r"]);
+    let doc = json(&report::build_scan(&res, full_tree(), &meta()));
+    assert!(!doc.contains(['\u{2028}', '\u{2029}']));
+
+    for want in [
+        r#""name": "\u2028\u2029""#,
+        r#""name": "a\u2028b\u2029""#,
+        r#""name": "\u2029\"\\\n\u2028\t<&>""#,
+        r#""path": "/r/dir\u2028/\u2028""#,
+        "\"name\": \"\u{2027}€ 日本語 \u{7f}\\u0001\"",
+        "\"name\": \"bad\u{FFFD}\u{FFFD}\u{FFFD}\"",
+        "\"name\": \"\\u2028\u{FFFD}\"",
+    ] {
+        assert!(doc.contains(want), "no {want} in:\n{doc}");
+    }
+
+    let parsed: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    let children = parsed["roots"][0]["entry"]["children"].as_array().unwrap();
+    assert!(children.iter().any(|c| c["name"] == "a\u{2028}b\u{2029}"));
+
+    let files = report::build_files(&res, Options::default(), &meta());
+    assert_eq!(json(&files).matches(r"\u2028").count(), 6);
+}
+
+#[test]
+fn streamed_json_of_empty_and_unusual_documents() {
+    // Missing default targets are not roots, so nothing is left to list.
+    let mut m = meta();
+    m.default_targets = true;
+    let res = scan_fs(MemFs::new(), &["/missing"]);
+    let doc = json(&report::build_scan(&res, full_tree(), &m));
+    assert!(doc.contains("\"roots\": [],") && doc.ends_with("\n}\n"));
+    let doc = json(&report::build_files(&res, Options::default(), &m));
+    assert!(doc.contains("\"files\": [],"));
+
+    let fs = MemFs::new();
+    fs.mkdir_all("/empty");
+    let res = scan_fs(fs, &["/empty"]);
+    let doc = json(&report::build_scan(&res, full_tree(), &meta()));
+    assert!(!doc.contains("children"));
+
+    // Containers no report nests this way today, and separators in keys.
+    let value = serde_json::json!({
+        "": [], "\u{2028}": {}, "nested": [[], {}, [[1, -2.5, null]], {"\u{2029}k": "\u{2029}"}],
+    });
+    json(&value);
+    json(&"\u{2028}");
+}
+
+/// Accepts `limit` bytes, then fails. Records what a caller must not do.
+struct Limited {
+    limit: usize,
+    kind: std::io::ErrorKind,
+    bytes: Vec<u8>,
+    largest: usize,
+    failures: usize,
+    flushes: usize,
+}
+
+impl Limited {
+    fn new(limit: usize, kind: std::io::ErrorKind) -> Limited {
+        Limited {
+            limit,
+            kind,
+            bytes: Vec::new(),
+            largest: 0,
+            failures: 0,
+            flushes: 0,
+        }
+    }
+}
+
+impl std::io::Write for Limited {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = self.limit - self.bytes.len();
+        self.largest = self.largest.max(buf.len());
+
+        if room == 0 {
+            self.failures += 1;
+            return Err(std::io::Error::new(self.kind, "device full"));
+        }
+
+        self.bytes.extend_from_slice(&buf[..buf.len().min(room)]);
+        Ok(buf.len().min(room))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushes += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_write_ends_the_document_and_keeps_its_error() {
+    use std::io::ErrorKind::{BrokenPipe, StorageFull};
+
+    let m = MemFs::new();
+
+    for i in 0..500 {
+        m.file(&format!("/data/d{}/file-{i:03}", i % 7), i, 4096);
+    }
+
+    let res = scan_fs(m, &["/data"]);
+    let r = report::build_scan(&res, full_tree(), &meta());
+    let doc = json(&r);
+    let len = doc.len();
+    assert!(len > 3 * 64 * 1024, "{len} bytes do not outgrow the buffer");
+
+    // Within the first chunk, later while serializing, and in the tail down
+    // to the final newline.
+    for limit in [0, 1, 65_536, 65_537, 2 * 65_536 + 9, len - 2, len - 1] {
+        for kind in [StorageFull, BrokenPipe] {
+            let mut w = Limited::new(limit, kind);
+            let error = report::write_json(&mut w, &r).unwrap_err();
+            assert_eq!(
+                (error.kind(), error.to_string()),
+                (kind, "device full".into())
+            );
+            assert!(
+                w.bytes == doc.as_bytes()[..limit],
+                "not a prefix at {limit}"
+            );
+            assert_eq!((w.failures, w.flushes), (1, 0), "limit {limit}");
+        }
+    }
+
+    let mut w = Limited::new(len, StorageFull);
+    report::write_json(&mut w, &r).unwrap();
+    assert!(w.bytes == doc.as_bytes());
+    assert_eq!((w.failures, w.flushes), (0, 0), "flushing is the caller's");
+    assert!(w.largest <= 64 * 1024, "wrote {} bytes at once", w.largest);
+}
+
+/// No report type can fail to serialize. If one ever does, the document is
+/// already partly written: the error must surface and nothing may follow.
+#[test]
+fn a_serialization_error_can_leave_part_of_the_document() {
+    struct Item(usize);
+
+    impl serde::Serialize for Item {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            if self.0 == 0 {
+                return Err(serde::ser::Error::custom("item rejected"));
+            }
+
+            s.serialize_str("a string long enough to fill the buffer")
+        }
+    }
+
+    for (items, partial) in [(1, false), (10_000, true)] {
+        let v: Vec<Item> = (0..=items).rev().map(Item).collect();
+        let mut w = Limited::new(usize::MAX, std::io::ErrorKind::Other);
+        let error = report::write_json(&mut w, &v).unwrap_err();
+        assert_eq!(error.to_string(), "item rejected");
+        assert_ne!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(!w.bytes.is_empty(), partial);
+        assert!(serde_json::from_slice::<serde_json::Value>(&w.bytes).is_err());
+        assert_eq!(w.flushes, 0);
+    }
 }
 
 #[test]
