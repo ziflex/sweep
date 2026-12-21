@@ -28,7 +28,14 @@ or notarized, so Gatekeeper may block it. If it does, remove it and use the
 source install at the commit that `INSTALL.txt` names. Never weaken
 security settings to run it.
 
-A manual copy and a Cargo copy can both be on your PATH. List them in the
+The [Homebrew tap](../README.md#homebrew-on-apple-silicon) offers the
+same Apple silicon build after automatic validation. To upgrade, run
+`brew update && brew upgrade ziflex/sweep/sweep`. Check it with
+`brew test ziflex/sweep/sweep` or run `"$(brew --prefix)/bin/sweep" version`.
+To remove it, run `brew uninstall ziflex/sweep/sweep`. Optionally remove
+the tap with `brew untap ziflex/sweep`.
+
+Homebrew, manual and Cargo copies can coexist on your PATH. List them in the
 order the shell tries them with `which -a sweep`, and check the first with
 `sweep version`. Remove the manual copy with `rm "$HOME/.local/bin/sweep"`
 and the Cargo copy with `cargo uninstall sweep`.

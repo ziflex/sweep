@@ -85,6 +85,18 @@ jobs:
             echo "$args -> $n escape bytes"; test "$n" -eq 0
           done
 
+  homebrew:
+    name: Homebrew (two private packages, install, test, upgrade, uninstall)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: Rehearse in a disposable local tap
+        run: python3 -B scripts/homebrew_smoke.py --rehearse
+
   linux:
     name: Linux ${{ matrix.arch }} (portable and native tests, clippy, release, smoke)
     runs-on: ${{ matrix.runner }}
@@ -120,6 +132,7 @@ jobs:
         run: |
           python3 -B scripts/test_release_candidate.py
           python3 -B scripts/test_release_archive.py
+          python3 -B scripts/test_release_homebrew.py
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2

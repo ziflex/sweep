@@ -49,6 +49,7 @@ to use the [pinned Rust version](rust-toolchain.toml). If your shell can't
 find `sweep`, check that `~/.cargo/bin` is on your `PATH`.
 
 [Build and uninstall options](docs/cli.md#installation) ·
+[Homebrew on Apple silicon](#homebrew-on-apple-silicon) ·
 [Apple silicon release ZIPs](#download-for-apple-silicon)
 
 ## First exploration
@@ -192,6 +193,28 @@ Homebrew, which may have side effects.
 
 Sweep never requests elevated privileges. `Ctrl+C` stops an initial scan
 and can leave partial results. See [access limits and prompts](docs/accounting.md#access-errors-and-prompts).
+
+## Homebrew on Apple silicon
+
+The first stable release that passes [Homebrew validation](docs/release-build.md#homebrew-publication)
+adds `Formula/sweep.rb` to this repository. Until it appears, use the
+[source install](#install-from-source). Linux still needs the source install.
+
+Once available, the tap installs the same prebuilt Apple silicon ZIP as
+the manual download. Use the full repository URL because the tap lives here.
+
+```sh
+brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&
+brew install ziflex/sweep/sweep &&
+sweep version
+```
+
+Homebrew checks the ZIP digest. It cannot establish the publisher's identity.
+The executable has only an ad hoc signature and lacks Apple notarization.
+If Gatekeeper blocks it, keep security settings and quarantine intact.
+[Uninstall the Homebrew copy](docs/cli.md#installation) and use the
+[source fallback at the release commit](#download-for-apple-silicon).
+See the [CLI guide](docs/cli.md#installation) for upgrades and PATH conflicts.
 
 ## Download for Apple silicon
 

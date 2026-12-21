@@ -382,6 +382,68 @@ release already exists for the tag. A failed upload can leave an
 incomplete draft. Do not publish it. Inspect it before retrying.
 The workflow never replaces or deletes a release.
 
+## Homebrew publication
+
+**Publish release** is the last manual step. A stable publication starts
+[Homebrew](../.github/workflows/homebrew.yml) in `ziflex/sweep`. Drafts and
+prereleases do not publish a formula. The first successful run creates
+`Formula/sweep.rb` on `main`. The [tap command](../README.md#homebrew-on-apple-silicon)
+specifies the repository URL because Homebrew otherwise looks for
+`ziflex/homebrew-sweep`.
+
+**One-time check.** GitHub Actions must be allowed to grant `contents: write`
+to the publisher's `GITHUB_TOKEN`, and branch rules must allow its normal
+fast-forward push to `main`. Keep the deletion and force-push protections.
+If policy requires a PR or checks on every direct push, resolve that policy
+with the maintainer before relying on automatic publication. No PAT, extra
+repository, environment approval or release PR is needed. A push with
+`GITHUB_TOKEN` normally does not trigger push CI. Validation runs before it.
+
+1. The read-only job checks out `main` without persisting credentials.
+   [The verifier](../scripts/release_homebrew.py) looks up the published
+   release by exact `vX.Y.Z` tag, checks the peeled commit, release ID and
+   tagged Cargo package, and requires the two expected uploaded assets.
+   It downloads the public versioned URLs, compares both files with GitHub's
+   SHA-256 digests and checks the ZIP against `SHA256SUMS`. It repeats the
+   archive, Mach-O, notice and guide revision checks.
+2. On a fresh Apple silicon runner, [the smoke test](../scripts/homebrew_smoke.py)
+   taps a temporary Git repository containing the generated formula. Homebrew
+   downloads the real ZIP. The test checks the installed program, license and
+   notices against the archive, checks the version and commit, runs
+   `brew test` (version, help and a synthetic JSON scan), uninstalls and
+   untaps. This step has no release credentials. It never rebuilds Sweep.
+3. Only a successful validation enables the write job. It reads current
+   metadata and regenerates the formula on Linux. A single digest binds the
+   validated Ruby, tag version, commit, release ID, asset IDs, sizes and
+   digests. No executable or Ruby from the first job runs in the write job.
+   A private Git index starts at the fetched tip of `main`. The full diff
+   must contain only `Formula/sweep.rb`. The job makes an ordinary push.
+   If another commit wins the race, it repeats the checks on the new tip
+   for up to three attempts. Equal content and newer versions need no commit.
+   A changed formula, conflicting checksum at the same version or unexpected
+   file type stops publication.
+
+### Recovery and verification
+
+The published release remains available if a check or push fails. Check the
+Homebrew run log and the formula on `main` before retrying. For a transient
+failure, rerun all jobs. To recover a missed event, select **Actions →
+Homebrew → Run workflow**, choose `main` and supply the exact published
+tag. Both paths repeat validation. Investigate changed tags, files or
+checksums before proceeding. For a bad release, qualify a new version.
+Never force a push or replace a published asset to make a check pass.
+
+Run `python3 -B scripts/test_release_homebrew.py` for offline metadata,
+checksum, generation and publication tests. They use synthetic assets and
+a local bare Git remote, including concurrent advances and a denied push.
+The Homebrew CI job runs `python3 -B scripts/homebrew_smoke.py --rehearse`
+on a disposable GitHub-hosted Apple silicon runner. It qualifies two private
+packages from a clone, bumping the patch version only in that clone. A
+local file URL replaces the public download URL for these fixtures. The
+job installs the first version, updates only its local tap, upgrades,
+tests both versions and removes the installation and tap. It creates no
+GitHub release or tag and uploads no package.
+
 ## Qualifying a trusted download
 
 This procedure needs separate authorization for the signing identity,

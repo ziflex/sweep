@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Install and test Sweep on a disposable Apple silicon GitHub runner."""
+
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import tempfile
+import zipfile
+
+import release_archive as archive
+from release_archive import require, sha256
+from release_homebrew import FORMULA, REPO, formula, git, url
+
+NAME = REPO + "/sweep"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def commit(repo, message):
+    git(repo, "-c", "user.name=Sweep fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", message)
+
+
+def packages(lab):
+    """Qualify HEAD and a private, patch-bumped copy. Neither has a release tag."""
+    source = lab / "source"
+    git(ROOT, "clone", "-q", "--no-hardlinks", str(ROOT), str(source))
+    for index in range(2):
+        package = lab / f"package-{index}"
+        subprocess.run(["python3", "-B", "scripts/release_candidate.py", "--package", package],
+                       cwd=source, check=True)
+        yield package
+        if index == 0:
+            for path in ("Cargo.toml", "Cargo.lock"):
+                manifest = source / path
+                text, changes = re.subn(r'(name = "sweep"\nversion = "[0-9]+\.[0-9]+\.)([0-9]+)"',
+                                        lambda m: f'{m[1]}{int(m[2]) + 1}"', manifest.read_text())
+                require(changes == 1, "fixture version")
+                manifest.write_text(text)
+                git(source, "add", path)
+            commit(source, "Bump disposable package version")
+
+
+def smoke(lab, packages, rehearsal):
+    tap = lab / "tap"
+    git(lab, "init", "-q", "-b", "main", str(tap))
+    (tap / "Formula").mkdir()
+    home = lab / "home"
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+               HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_ANALYTICS="1",
+               HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1")
+
+    def brew(*args):
+        print("brew", *args, flush=True)
+        return subprocess.check_output(["brew", *args], cwd=home, env=env, text=True).strip()
+
+    prefix = Path(brew("--prefix"))
+    link = prefix / "bin/sweep"
+    cellar = Path(brew("--cellar")) / "sweep"
+    require(REPO not in brew("tap").splitlines() and not os.path.lexists(link)
+            and not os.path.lexists(cellar), "need a clean disposable Homebrew runner")
+    with ExitStack() as cleanup:
+        for index, directory in enumerate(packages):
+            path, = directory.glob("sweep-*.zip")
+            version = path.name.removeprefix("sweep-").removesuffix(f"-{archive.TARGET}.zip")
+            digest = archive.check_sums(directory / "SHA256SUMS", path)
+            members = archive.inspect_zip(path, version, {})
+            with zipfile.ZipFile(path) as package:
+                guide = package.read(archive.package_name(version) + "/INSTALL.txt")
+            revision = re.search(rb"Built from commit ([0-9a-f]{40})\.", guide)[1].decode()
+            ruby = formula(version, digest)
+            if rehearsal:
+                # Only the disposable package URL differs from the published formula.
+                ruby = ruby.replace(url(version, path.name).encode(), path.as_uri().encode())
+            else:
+                require(ruby == (directory / FORMULA).read_bytes(), "generated formula changed")
+            (tap / FORMULA).write_bytes(ruby)
+            git(tap, "add", FORMULA)
+            commit(tap, f"Sweep {version}")
+            if index == 0:
+                brew("tap", REPO, tap.as_uri())
+                cleanup.callback(brew, "untap", REPO)
+                checkout = Path(brew("--repository", REPO))
+            else:
+                # Update just our local tap without updating Homebrew or other taps.
+                git(checkout, "pull", "--ff-only")
+            require((checkout / FORMULA).read_bytes() == ruby, "tap formula mismatch")
+            brew("upgrade" if index else "install", NAME)
+            if not index:
+                cleanup.callback(brew, "uninstall", NAME)
+            keg = cellar / version
+            require(link.samefile(keg / "bin/sweep"), "wrong linked Sweep")
+            for member in ("sweep", "LICENSE", "THIRD-PARTY-NOTICES.txt"):
+                installed = keg / ("bin" if member == "sweep" else "share/doc/sweep") / member
+                require(sha256(installed.read_bytes()) == members[member][1], "installed bytes")
+            result = subprocess.check_output([link, "version"], cwd=home, env=env, text=True)
+            require(result.startswith(f"sweep {version} (commit {revision[:12]}, ")
+                    and result.strip().endswith(" macos/aarch64"), "installed provenance")
+            print(result.strip(), "· verified payload", flush=True)
+            brew("test", NAME)
+    require(not os.path.lexists(link) and not cellar.exists()
+            and REPO not in brew("tap").splitlines(), "uninstall or untap incomplete")
+    print("Homebrew verification passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--package", type=Path)
+    mode.add_argument("--rehearse", action="store_true")
+    args = parser.parse_args()
+    require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and platform.system() == "Darwin" and platform.machine() == "arm64",
+            "need a disposable GitHub-hosted Apple silicon runner")
+    with tempfile.TemporaryDirectory() as tmp:
+        lab = Path(tmp)
+        smoke(lab, packages(lab) if args.rehearse else [args.package], args.rehearse)
