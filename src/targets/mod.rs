@@ -246,6 +246,7 @@ impl Resolver<'_> {
         if let Some(deps) = self.config.dependencies.get(key) {
             self.trace.config.extend_from_slice(deps);
         }
+
         self.config.values.get(key).map(PathBuf::as_path)
     }
 }

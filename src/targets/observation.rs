@@ -275,6 +275,7 @@ pub(crate) fn resolve_with_home(
 ) -> Resolution {
     let inputs = Inputs::capture(getenv);
     let config = config::read_all(platform, home.path(), &inputs, read, stop);
+
     let probes = match probe {
         Some(p) if !stop() => run_probes(p, &|keys, key| {
             inputs.unset(keys) && !config.values.contains_key(key)

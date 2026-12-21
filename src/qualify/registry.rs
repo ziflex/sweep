@@ -60,6 +60,7 @@ pub(super) fn compare(
     let before = &old.locations;
     let after = &mut current.locations;
     let missing_home = !before.home.starts_with(b"/") || !after.home.starts_with(b"/");
+
     if missing_home {
         record(observed, Reason::Environment);
         gap = true;
@@ -71,6 +72,7 @@ pub(super) fn compare(
     // each location with its own trace before comparing the common IDs.
     changed |= before.platform != after.platform
         || (!missing_home && before.targets.len() != after.targets.len());
+
     let mut known = |trace: Option<&crate::targets::Trace>, source, historical| {
         let Some(trace) = trace else {
             gap = true;
@@ -78,22 +80,28 @@ pub(super) fn compare(
             return false;
         };
         let mut complete = true;
+
         for e in trace.gaps() {
             complete = false;
+
             let why = if historical && e == ConfigError::Cancelled {
                 Reason::UnobservedContext
             } else {
                 reason(e)
             };
+
             record(observed, why);
         }
+
         if source == Source::Tool {
             complete = false;
             record(observed, Reason::ToolContext);
         }
+
         gap |= !complete;
         complete
     };
+
     let original: Vec<_> = before
         .targets
         .iter()
@@ -102,26 +110,33 @@ pub(super) fn compare(
         .collect();
     let mut established = Vec::new();
     let mut previous_index = None;
+
     for (i, target) in after.targets.iter().enumerate() {
         let live = known(b.traces.get(i), target.2, false);
+
         if live {
             established.push(target.clone());
         }
+
         let Some(j) = before.targets.iter().position(|t| t.0 == target.0) else {
             changed |= !missing_home;
             continue;
         };
         changed |= previous_index.is_some_and(|index| index >= j);
         previous_index = Some(j);
+
         // A confirmed difference for a common target outweighs gaps elsewhere.
         if !live || !original[j] {
             continue;
         }
+
         let (prior, fresh) = (&a.traces[j], &b.traces[i]);
         let previous = &before.targets[j];
+
         if previous == target && prior.equivalent(fresh) {
             continue;
         }
+
         let same_directory = missing_home
             && (prior.same_disabled_directory(&before.home, fresh, &target.1)
                 || fresh.same_disabled_directory(&after.home, prior, &previous.1));

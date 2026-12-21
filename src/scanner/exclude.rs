@@ -211,6 +211,7 @@ impl Exclude {
         home: Option<&Path>,
     ) -> Result<Self, PatternError> {
         let mut result = Self::default();
+
         for pattern in patterns {
             let p = pattern.as_ref();
             let error = |reason| PatternError {
@@ -246,6 +247,7 @@ impl Exclude {
                 result.raw.push(p.to_owned());
             }
         }
+
         Ok(result)
     }
 
@@ -317,6 +319,7 @@ mod tests {
         let mut scan = ScanBuilder::new().finish(vec![], info);
         scan.home_exclusions = original.replay.clone();
         let replay = Exclude::for_scan(&scan).unwrap();
+
         for matcher in [original, replay] {
             assert!(matcher.is_excluded(b"a.log", Some(b"/dev[1]?*\\\xff/cache/a.log")));
             assert!(!matcher.is_excluded(b"a.log", Some(b"/dev[1]?*\\\xfe/cache/a.log")));
@@ -324,6 +327,7 @@ mod tests {
             assert!(matcher.is_excluded(b"plain", None));
             assert!(matcher.is_excluded(b"~", None));
         }
+
         let root = Exclude::with_home(&["~//cache/*"], Some(Path::new("/"))).unwrap();
         assert!(root.is_excluded(b"x", Some(b"/cache/x")));
         assert!(!root.is_excluded(b"x", Some(b"//cache/x")));

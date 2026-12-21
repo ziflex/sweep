@@ -85,6 +85,7 @@ macro_rules! env_or_home {
 
 fn go_path(r: &mut Resolver<'_>) -> Option<Resolved> {
     let mut p = r.pick(&["GOPATH"], "go:GOPATH").or_else(|| r.home("go"))?;
+
     // Only a GOPATH setting is a list. A colon in HOME is a literal path byte.
     if p.src != Source::Default
         && let Some(s) = p.path.to_str()
@@ -92,6 +93,7 @@ fn go_path(r: &mut Resolver<'_>) -> Option<Resolved> {
     {
         p.path = PathBuf::from(&s[..i]);
     }
+
     Some(p)
 }
 

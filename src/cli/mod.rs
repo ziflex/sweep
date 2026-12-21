@@ -632,6 +632,7 @@ impl<P: Provider> Deps<'_, P> {
         if paths.is_empty() {
             self.home.require()?;
         }
+
         paths
             .iter()
             .map(|p| self.home.expand(p).map_err(Fail::from))
@@ -642,6 +643,7 @@ impl<P: Provider> Deps<'_, P> {
         if paths.is_empty() {
             return Ok(vec![self.home.require()?.to_owned()]);
         }
+
         self.roots(paths)
     }
 
@@ -761,6 +763,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
     };
     let exclude = compile_exclude(d, l.exclude)?;
     let roots = d.roots(paths)?;
+
     if !d.interactive {
         return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
     }
@@ -879,6 +882,7 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
     let engine = Engine::new(provider, plan.workers);
 
     let mut labels = Vec::new();
+
     if !explicit {
         // Every default target is a root: whether it exists is decided by
         // root resolution inside the (cancellable) scan, not by a separate
@@ -947,6 +951,7 @@ fn compile_exclude<P: Provider>(d: &Deps<'_, P>, raw: &[String]) -> Result<Exclu
             e.pattern, e.reason
         ))
     })?;
+
     if d.home.path().is_none()
         && raw
             .iter()
@@ -954,6 +959,7 @@ fn compile_exclude<P: Provider>(d: &Deps<'_, P>, raw: &[String]) -> Result<Exclu
     {
         d.home.require()?;
     }
+
     Ok(compiled)
 }
 
@@ -1336,6 +1342,7 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
         }
     }
     let roots = d.roots_or_home(paths)?;
+
     let external = if paths.is_empty() {
         let user = (d.getenv)("USER");
         // A failed listing must not pass for a complete report, unlike the
@@ -1359,6 +1366,7 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
     } else {
         Vec::new()
     };
+
     for p in &roots {
         match (d.volume_of)(p) {
             Ok(v) => add(&mut vols, v),

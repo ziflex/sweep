@@ -59,6 +59,7 @@ impl<'a> Printer<'a> {
             .home
             .map(|p| p.as_os_str().as_bytes())
             .unwrap_or_default();
+
         if !h.is_empty() && (s == h || (s.starts_with(h) && s.get(h.len()) == Some(&b'/'))) {
             return format!("~{}", String::from_utf8_lossy(&s[h.len()..]));
         }

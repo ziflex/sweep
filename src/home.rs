@@ -72,9 +72,11 @@ pub(crate) struct HomeExclusions {
 /// Only consume the separators immediately after a standalone tilde.
 pub(crate) fn suffix(path: &[u8]) -> Option<&[u8]> {
     let rest = path.strip_prefix(b"~")?;
+
     if !rest.is_empty() && !rest.starts_with(b"/") {
         return None;
     }
+
     let start = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
     Some(&rest[start..])
 }

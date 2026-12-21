@@ -1015,6 +1015,7 @@ fn user_dirs_syntax() {
             "{text:?}"
         );
     }
+
     // The file contains valid text even if HOME adds non-UTF-8 bytes.
     use std::os::unix::ffi::OsStrExt;
     let odd = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff"));
@@ -1039,8 +1040,10 @@ fn unavailable_home_does_not_supply_configuration_or_targets() {
         for value in [None, Some(""), Some("cache")] {
             let home = crate::Home::new(value.map(Into::into));
             let reads = Mutex::new(Vec::new());
+
             let read = |p: &Path, _: &dyn Fn() -> bool| {
                 reads.lock().unwrap().push(p.to_owned());
+
                 let text = match p.to_str().unwrap() {
                     "/etc/homebrew/brew.env" => "HOMEBREW_CACHE=/brew",
                     "explicit" => "cache=/intentional\nstore-dir=~/store",
@@ -1049,8 +1052,10 @@ fn unavailable_home_does_not_supply_configuration_or_targets() {
                     }
                     _ => "cache=/decoy\nGOPATH=/decoy",
                 };
+
                 Ok(ConfigRead::present(text.into()))
             };
+
             let r = resolve_with_home(platform, home.clone(), &|_| None, &read, None, &|| false);
             assert_eq!(
                 *reads.lock().unwrap(),
@@ -1103,8 +1108,10 @@ fn unavailable_home_does_not_supply_configuration_or_targets() {
                 &|| false,
             );
             let mut expected = vec![PathBuf::from("explicit")];
+
             if platform == Platform::Linux {
                 expected.push("/xdg/user-dirs.dirs".into());
+
                 let ctx = |id| {
                     r.context
                         .iter()
@@ -1113,11 +1120,14 @@ fn unavailable_home_does_not_supply_configuration_or_targets() {
                         .path
                         .as_deref()
                 };
+
                 assert_eq!(ctx("xdg.download"), Some(Path::new("/downloads")));
                 assert_eq!(ctx("xdg.desktop"), None);
             }
+
             assert_eq!(*reads.lock().unwrap(), expected);
             assert_eq!(r.evidence.traces.len(), r.targets.len() + r.context.len());
+
             for (id, path, source, gap) in [
                 ("pkg.npm", "/intentional", Source::Config, true),
                 ("rust.cargo", "/cargo", Source::Env, false),
@@ -1129,6 +1139,7 @@ fn unavailable_home_does_not_supply_configuration_or_targets() {
                 assert_eq!(r.targets[i].source, source);
                 assert_eq!(r.evidence.traces[i].gaps().next().is_some(), gap);
             }
+
             assert!(!r.targets.iter().any(|t| t.id == "pkg.pnpm"));
         }
     }
@@ -1140,11 +1151,13 @@ fn native_home_bytes_survive_configuration_and_probe_selection() {
     let home = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff[1]"));
     for platform in [Platform::Darwin, Platform::Linux] {
         let runs = AtomicUsize::new(0);
+
         let probe = |name: &str, _: &[&str]| {
             runs.fetch_add(1, Ordering::Relaxed);
             assert_eq!(name, "npm");
             Some("/from-probe".to_owned())
         };
+
         for h in [Some(home), None] {
             let r = resolve_with_home(
                 platform,

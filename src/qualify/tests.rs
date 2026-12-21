@@ -195,6 +195,7 @@ impl FileObserver for Fixture {
         {
             return Some(next.clone());
         }
+
         self.registry
             .clone()
             .or_else(|| Some(synthetic(self.locations.clone().unwrap_or_default())))
@@ -1977,6 +1978,7 @@ fn independent_home_observations_preserve_gaps_and_confirmed_changes() {
                 },
                 &|path, _| {
                     assert!(path.is_absolute());
+
                     if path == Path::new("/cfg/user-dirs.dirs") {
                         // This absolute entry is disabled when HOME is known.
                         // Losing HOME alone cannot prove a settings change.
@@ -1984,6 +1986,7 @@ fn independent_home_observations_preserve_gaps_and_confirmed_changes() {
                             "XDG_DESKTOP_DIR=\"{desktop}\""
                         )));
                     }
+
                     assert!(value.is_some_and(|v| v.starts_with('/')));
                     Ok(ConfigRead::absent())
                 },
@@ -1992,7 +1995,9 @@ fn independent_home_observations_preserve_gaps_and_confirmed_changes() {
             );
             RegistryContext::from(&r)
         };
+
         let mut f = Fixture::new();
+
         let mut check = |before, after, expected, gap| {
             let plan = f.plan_context(before);
             f.registry = Some(after);
@@ -2010,7 +2015,9 @@ fn independent_home_observations_preserve_gaps_and_confirmed_changes() {
                 assert!(u.needs_new_plan);
             }
         };
+
         let valid = observe(Some("/home/a"), "NPM_CONFIG_CACHE", "/home/a");
+
         if platform == Platform::Linux {
             check(
                 valid.clone(),
@@ -2019,6 +2026,7 @@ fn independent_home_observations_preserve_gaps_and_confirmed_changes() {
                 true,
             );
         }
+
         check(valid.clone(), valid.clone(), Equivalent, false);
         check(
             valid.clone(),
@@ -2046,16 +2054,20 @@ fn independent_home_observations_preserve_gaps_and_confirmed_changes() {
 #[test]
 fn each_candidate_gets_its_own_home_observation() {
     let mut f = Fixture::new();
+
     for (p, mut directory) in f.dirs.clone() {
         directory.meta.ino += 100;
+
         for meta in directory.children.values_mut() {
             meta.ino += 100;
         }
+
         f.dirs.insert(
             Path::new("/other").join(p.strip_prefix("/project").unwrap()),
             directory,
         );
     }
+
     let roots = ["/project", "/other"];
     let plan = f.forest(&roots, &roots.map(|p| (p, RootStatus::Scanned, p)), &[]);
     let mut second = synthetic(Locations::default());

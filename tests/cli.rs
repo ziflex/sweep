@@ -3444,6 +3444,7 @@ fn unavailable_home_rejects_the_entire_request_before_work() {
             e.platform = platform;
             e.home = sweep::Home::new(value.map(Into::into));
             let message = format!("sweep: HOME is {reason}. Set HOME to an absolute path.\n");
+
             for args in [
                 &[][..],
                 &["--json"],
@@ -3459,6 +3460,7 @@ fn unavailable_home_rejects_the_entire_request_before_work() {
                 assert_eq!(e.err, message);
                 assert!(e.out.is_empty());
             }
+
             for command in ["scan", "explore", "files", "artifacts", "plan", "disk"] {
                 for tilde in ["~", "~/", "~//", "~/cache", "~///cache"] {
                     for args in [
@@ -3469,6 +3471,7 @@ fn unavailable_home_rejects_the_entire_request_before_work() {
                         assert_eq!(e.err, message);
                         assert!(e.out.is_empty());
                     }
+
                     if command != "disk" {
                         assert_eq!(e.run(&[command, ".", "--exclude", tilde]), 1);
                         assert_eq!(e.err, message);
@@ -3476,6 +3479,7 @@ fn unavailable_home_rejects_the_entire_request_before_work() {
                     }
                 }
             }
+
             for args in [
                 &["files", "--min-size", "bogus"][..],
                 &["scan", "--exclude", "~/x", "--exclude", "["],
@@ -3487,6 +3491,7 @@ fn unavailable_home_rejects_the_entire_request_before_work() {
                 assert_eq!(e.run(args), 2, "{args:?}: {}", e.err);
                 assert!(!e.err.contains("HOME is "));
             }
+
             assert_eq!(e.run(&["--help"]), 0);
             assert_eq!(e.run(&["version"]), 0);
             assert_eq!(e.run(&["explore", "."]), 1);
@@ -3511,6 +3516,7 @@ fn explicit_scope_without_home_keeps_normal_results_and_errors() {
         let mut e = Env::new();
         e.platform = platform;
         e.home = "relative".into();
+
         for command in ["files", "scan", "artifacts", "plan", "disk"] {
             assert_eq!(
                 e.run(&[command, "--json", "/home/u/proj"]),
@@ -3522,6 +3528,7 @@ fn explicit_scope_without_home_keeps_normal_results_and_errors() {
             assert_eq!(e.run(&[command, "/missing"]), 1, "{command}");
             assert!(!e.err.contains("HOME is "));
         }
+
         assert_eq!(e.run(&["scan", "/home/u/Library/Messages"]), 0);
         assert!(e.out.contains("/home/u/Library/Messages"));
         assert!(!e.out.contains("~/"));
@@ -3543,10 +3550,12 @@ fn explicit_artifacts_only_uses_working_directory_config_when_selected() {
     let (_dir, base) = tmp();
     let npm = base.join("scope/one");
     let go = base.join("scope/two");
+
     for dir in [&npm, &go] {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("item"), "data").unwrap();
     }
+
     std::fs::create_dir_all(base.join(".config/go")).unwrap();
     std::fs::write(base.join(".npmrc"), format!("cache={}\n", npm.display())).unwrap();
     std::fs::write(
@@ -3558,10 +3567,12 @@ fn explicit_artifacts_only_uses_working_directory_config_when_selected() {
     for selected in [false, true] {
         let mut cmd = bin_without_home(&base);
         cmd.env("HOMEBREW_CACHE", base.join("brew"));
+
         if selected {
             cmd.env("NPM_CONFIG_USERCONFIG", ".npmrc")
                 .env("GOENV", ".config/go/env");
         }
+
         let out = cmd.args(["artifacts", "--json", "scope"]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(out.stderr.is_empty());
@@ -3584,6 +3595,7 @@ fn binary_home_scope_depends_only_on_the_requested_paths() {
     let (_dir, base) = tmp();
     let work = base.join("work");
     let home = base.join("home");
+
     for (p, name) in [
         (&work, "cwd"),
         (&work.join("cache"), "child"),
@@ -3593,16 +3605,20 @@ fn binary_home_scope_depends_only_on_the_requested_paths() {
         std::fs::create_dir_all(p).unwrap();
         std::fs::write(p.join(name), name).unwrap();
     }
+
     let files = |h: Option<&Path>, args: &[&str]| {
         let mut c = bin_without_home(&work);
+
         if let Some(h) = h {
             c.env("HOME", h);
         }
+
         c.args(["files", "--json", "--min-size", "0"])
             .args(args)
             .output()
             .unwrap()
     };
+
     let check = |out: std::process::Output, mut expected: Vec<PathBuf>| {
         assert!(out.status.success(), "{out:?}");
         assert!(out.stderr.is_empty());
@@ -3618,6 +3634,7 @@ fn binary_home_scope_depends_only_on_the_requested_paths() {
         expected.sort();
         assert_eq!(paths, expected);
     };
+
     for (h, reason) in [
         (None, "unset"),
         (Some(Path::new("")), "empty"),
@@ -3637,6 +3654,7 @@ fn binary_home_scope_depends_only_on_the_requested_paths() {
                 format!("sweep: HOME is {reason}. Set HOME to an absolute path.\n")
             );
         }
+
         check(
             files(h, &["."]),
             vec![
@@ -3655,6 +3673,7 @@ fn binary_home_scope_depends_only_on_the_requested_paths() {
             vec![home.join("at-home")],
         );
     }
+
     check(files(Some(&home), &[]), vec![home.join("at-home")]);
     let missing = base.join("missing");
     let out = files(Some(&missing), &[]);
@@ -3690,6 +3709,7 @@ fn home_expansion_preserves_literal_bytes_and_suffix_globs() {
             .file("/cache/outside", 40, 40);
         let mut e = Env::with(fs);
         e.home = home.clone().into();
+
         for root in ["~", "~/", "~//", "~/cache", "~//cache", "~///cache"] {
             assert_eq!(
                 e.run(&["files", "--min-size", "0", "--json", root]),
@@ -3702,6 +3722,7 @@ fn home_expansion_preserves_literal_bytes_and_suffix_globs() {
                 assert!(e.json()["files"][0]["path_b64"].is_string());
             }
         }
+
         for workers in ["1", "4"] {
             for pattern in ["~/cache/*.log", "~//cache/?.log", "~///cache/[a-z].log"] {
                 assert_eq!(

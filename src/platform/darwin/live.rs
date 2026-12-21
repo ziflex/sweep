@@ -176,9 +176,11 @@ impl FileObserver for Live {
     }
     fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<crate::classify::RegistryContext> {
         let home = crate::Home::new(std::env::var_os("HOME"));
+
         if stop() {
             return None;
         }
+
         let resolved = crate::targets::resolve_with_home(
             crate::platform::Platform::Darwin,
             home,

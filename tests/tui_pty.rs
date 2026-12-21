@@ -1458,6 +1458,7 @@ fn cleanup_review_restores_the_terminal_without_mutation() {
 #[test]
 fn unavailable_home_rejects_defaults_before_terminal_setup_and_allows_explicit_browsing() {
     let (_dir, h) = home();
+
     for (args, value, reason) in [
         (&[][..], None, "unset"),
         (&["explore"][..], Some(""), "empty"),
@@ -1471,9 +1472,11 @@ fn unavailable_home_rejects_defaults_before_terminal_setup_and_allows_explicit_b
         let before = tcgetattr(&pty.slave).unwrap();
         let mut cmd = sweep(&h);
         cmd.env_remove("HOME");
+
         if let Some(v) = value {
             cmd.env("HOME", v);
         }
+
         let mut child = cmd
             .args(args)
             .stdin(pty.stdio())

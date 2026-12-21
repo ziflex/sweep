@@ -469,6 +469,7 @@ pub(super) fn inspect(
                     .any(|(current, p, _)| current == id && !p.is_empty())
         });
         let fallback = (lost_home || lost_target).then_some(reviewed);
+
         let mut replay = |scoped: &crate::storage::ScanResult, compare| -> Result<(), Failure> {
             for locations in std::iter::once(&replay_locations).chain(fallback) {
                 let labels = classify(scoped, locations, 0, stop)

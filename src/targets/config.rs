@@ -47,6 +47,7 @@ pub(super) fn read_all(
     stop: &dyn Fn() -> bool,
 ) -> Configuration {
     let mut out = Configuration::default();
+
     let select = |keys: &[&'static str], default: &str, syntax| {
         let mut trace = Trace::default();
         let choice = env.first(keys, &mut trace);
@@ -69,8 +70,10 @@ pub(super) fn read_all(
         if keys.is_empty() {
             return;
         }
+
         let disabled = file.selector == Some("GOENV")
             && file.path.as_ref().is_some_and(|p| p.as_os_str() == "off");
+
         let result = if stop() {
             Err(ConfigError::Cancelled)
         } else if disabled {
@@ -120,10 +123,13 @@ pub(super) fn read_all(
                 }));
         }
     };
+
     let mut file = select(&["GOENV"], "Library/Application Support/go/env", Syntax::Go);
+
     // Linux: `os.UserConfigDir()/go/env`.
     let xdg_config = |syntax, rel: &str| {
         let mut xdg = select(&["XDG_CONFIG_HOME"], ".config", syntax);
+
         // A relative value is invalid: Go and the XDG specification reject
         // it, so the default stands in with a gap.
         if xdg.path.as_deref().is_some_and(|p| !p.is_absolute()) {
@@ -131,6 +137,7 @@ pub(super) fn read_all(
             xdg.selector = None;
             xdg.path = home.map(|h| h.join(".config"));
         }
+
         xdg.path = xdg.path.map(|p| p.join(rel));
         xdg
     };
@@ -160,12 +167,15 @@ pub(super) fn read_all(
     if env.unset(&["HOMEBREW_CACHE"]) {
         let keys = [("brew:cache", "HOMEBREW_CACHE")];
         let mut user = select(&["XDG_CONFIG_HOME"], ".homebrew", Syntax::Brew);
+
         if let Some(path) = &mut user.path {
             if user.selector.is_some() {
                 path.push("homebrew");
             }
+
             path.push("brew.env");
         }
+
         // Last applicable answer wins. A failed user read leaves a gap even
         // when the system file gives a useful discovery fallback.
         observe(&mut out, user, &keys);
@@ -280,6 +290,7 @@ fn parse(
             }
         }
     };
+
     let established = !invalid && value.as_deref().is_some_and(Path::is_absolute);
     (
         value,
@@ -337,6 +348,7 @@ pub(super) fn user_dir(
             continue;
         };
         let p = &p[blanks(p)..];
+
         let (relative, p) = match p.strip_prefix(b"\"") {
             Some(q) if q.starts_with(b"$HOME/") => (true, &q[6..]),
             Some(q) if q.starts_with(b"/") => (false, q),
@@ -345,6 +357,7 @@ pub(super) fn user_dir(
                 continue;
             }
         };
+
         let mut value = Vec::new();
         let mut rest = None;
         let mut j = 0;
@@ -369,11 +382,13 @@ pub(super) fn user_dir(
             rejected = true;
             continue;
         }
+
         found = Some((relative, value));
     }
     if rejected {
         return (None, unsupported);
     }
+
     let Some((relative, value)) = found else {
         return (None, InputState::NoKey);
     };
@@ -381,6 +396,7 @@ pub(super) fn user_dir(
     let Ok(value) = String::from_utf8(value) else {
         return (None, unsupported);
     };
+
     let path = if relative {
         let Some(home) = home else {
             return (None, InputState::Error(ConfigError::Environment));
@@ -392,8 +408,10 @@ pub(super) fn user_dir(
     } else {
         super::clean(&value)
     };
+
     if home.is_some_and(|h| super::clean_path(h) == path) {
         return (None, InputState::Disabled);
     }
+
     (Some(path), InputState::Value)
 }
