@@ -27,8 +27,10 @@ struct Env {
     /// Mounted filesystems (default: none). A path in one of them resolves
     /// to the most specific; others fall back to the APFS home volume.
     volumes: Vec<Volume>,
-    /// When set, every capacity reading fails with it.
+    /// Each path lookup can fail independently of mount enumeration.
     volume_error: Option<FsError>,
+    listing_error: Option<FsError>,
+    listings: std::cell::Cell<usize>,
     cancel_after_scan: bool,
     out: String,
     err: String,
@@ -62,6 +64,8 @@ impl Env {
             important_capacity: None,
             volumes: Vec::new(),
             volume_error: None,
+            listing_error: None,
+            listings: Default::default(),
             cancel_after_scan: false,
             out: String::new(),
             err: String::new(),
@@ -115,8 +119,13 @@ impl Env {
                 Err(FsError::os(SysOp::Lstat, libc::ENOENT))
             }
         });
-        let listed = self.volumes.clone();
-        let volumes = move || Ok(listed.clone());
+        let volumes = || {
+            self.listings.set(self.listings.get() + 1);
+            match self.listing_error {
+                Some(e) => Err(e),
+                None => Ok(self.volumes.clone()),
+            }
+        };
         let mut out = Vec::new();
         let mut err = Diagnostics {
             bytes: Vec::new(),
@@ -1117,6 +1126,64 @@ fn linux_disk_names_an_unreadable_mount_table() {
     }
 }
 
+/// Without paths, a listing failure must not pass for a complete report on
+/// either system, even when the home volume is readable. The error names
+/// what was being listed.
+#[test]
+fn disk_distinguishes_failed_and_empty_mount_listings() {
+    for (platform, source, failures) in [
+        (
+            Platform::Linux,
+            "/proc/self/mountinfo",
+            // Past the 8 MiB bound the table is rejected with an errno.
+            vec![
+                FsError::mount_table(),
+                FsError::os(SysOp::Readdir, libc::EFBIG),
+            ],
+        ),
+        (
+            Platform::Darwin,
+            "mounted volumes",
+            // getfsstat's table changed between its two calls.
+            vec![FsError::os(SysOp::Lstat, libc::EAGAIN)],
+        ),
+    ] {
+        let mut e = Env::new();
+        e.platform = platform;
+        e.listing_error = Some(failures[0]);
+        // An explicit path doesn't need an enumeration.
+        assert_eq!(e.run(&["disk", "--json", "/home/u"]), 0, "{}", e.err);
+        assert_eq!(e.listings.get(), 0);
+        let home = e.json()["volumes"].clone();
+        assert_eq!(home.as_array().unwrap().len(), 1);
+        for failure in &failures {
+            e.listing_error = Some(*failure);
+            for args in [&["disk"][..], &["disk", "--json"]] {
+                e.listings.set(0);
+                assert_eq!(e.run(args), 1, "{platform:?} {args:?}");
+                assert_eq!(e.listings.get(), 1);
+                assert!(e.out.is_empty(), "{platform:?} {args:?}: {}", e.out);
+                assert_eq!(
+                    e.err,
+                    format!("sweep: {source}: {}\n", failure.reason()),
+                    "{platform:?} {args:?}"
+                );
+            }
+        }
+
+        // A successful listing with nothing to add still reports home.
+        e.listing_error = None;
+        assert_eq!(e.run(&["disk"]), 0, "{}", e.err);
+        assert!(e.out.contains("FREE NOW"));
+        assert_eq!(e.run(&["disk", "--json"]), 0, "{}", e.err);
+        assert_eq!(e.json()["volumes"], home);
+    }
+    assert_eq!(
+        FsError::mount_table().reason(),
+        "the mount table could not be read reliably"
+    );
+}
+
 #[test]
 fn disk_estimates_only_add_information_to_text_once_per_mount() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1440,6 +1507,33 @@ fn linux_env(fs: MemFs) -> Env {
     e
 }
 
+/// Count exclusions independently from the CLI's reported count. Location
+/// eligibility depends on what the OS registers, even for a narrow scan.
+fn check_rule_count(j: &Value, platform: Platform) {
+    use sweep::classify::{Place, rules};
+    use sweep::targets::{context_ids, registry_ids};
+
+    let mut available = registry_ids(platform);
+    available.extend(context_ids(platform));
+    available.push(rules::HOME);
+    let mut expected = rules::all().len();
+    for rule in rules::all() {
+        let missing = match rule.place {
+            Place::Target(id) | Place::Under { anchor: id, .. } => !available.contains(&id),
+            _ => false,
+        };
+        if missing || rule.only.is_some_and(|os| os != platform) {
+            expected -= 1;
+        }
+    }
+    assert_eq!(j["schema_version"], 1);
+    assert_eq!(
+        j["classification"]["ruleset_version"],
+        rules::RULESET_VERSION
+    );
+    assert_eq!(j["classification"]["rules"], expected, "{platform:?}");
+}
+
 #[test]
 fn linux_artifacts_label_linux_layouts_and_reconcile() {
     let mut e = linux_env(linux_dev_fixture());
@@ -1447,10 +1541,7 @@ fn linux_artifacts_label_linux_layouts_and_reconcile() {
     assert_eq!(code, 0, "{}", e.err);
     let j = e.json();
     assert_eq!(j["accounting"]["reconciles"], true);
-    assert_eq!(
-        j["classification"]["rules"],
-        sweep::classify::rules::applicable(Some(Platform::Linux))
-    );
+    check_rule_count(&j, Platform::Linux);
     let mut sum = j["accounting"]["unclassified"]["allocated_bytes"]
         .as_u64()
         .unwrap();
@@ -2281,7 +2372,7 @@ fn artifacts_json_reports_evidence_and_reconciles() {
     let code = e.run(&["artifacts", "/home/u", "--json", "--top", "0"]);
     assert_eq!(code, 0, "{}", e.err);
     let j = e.json();
-    assert_eq!(j["schema_version"], 1);
+    check_rule_count(&j, Platform::Darwin);
     assert_eq!(j["kind"], "artifacts");
     assert_eq!(j["accounting"]["attribution"], "exclusive");
     assert_eq!(j["accounting"]["reconciles"], true);

@@ -221,6 +221,7 @@ platform::procfs::tests::start_time_follows_the_last_parenthesis
 
 A process-inventory Pin each process by its start identity before and after inspection, discard what a reused, exited or interrupted process contributed, count denials, never turn a weak key or a weak reviewed allocation into a strong use, and show a start time only for a pinned process, in its platform's units (a lock table's holder is never pinned).
 platform::linux::processes::tests::lock_holders_are_never_pinned
+qualify::process::tests::cancellation_during_indexing_skips_process_inspection
 qualify::process::tests::holders_show_only_what_was_pinned
 qualify::process::tests::interrupted_inventories_publish_nothing_pending
 qualify::process::tests::pid_reuse_denial_exit_and_large_inventory
@@ -354,6 +355,8 @@ qualify::tests::q7a_07_10_12_partial_listing_and_recheck_keep_contradictions
 qualify::tests::q7a_07_12_mount_and_failed_binding_in_one_sample
 qualify::tests::q7a_08_09_added_and_replaced_in_either_order
 qualify::tests::q7a_10_metadata_gap_and_changed_links_are_independent
+qualify::tests::reported_zero_mode_is_a_value_in_both_observations
+qualify::tests::missing_fields_remain_unknown_with_zero_mode
 qualify::tests::q7a_11_sibling_failure_keeps_protected_evidence
 qualify::tests::mount_keys_compare_by_kind_and_value
 qualify::tests::linux_mount_stacks_on_ancestors
@@ -534,7 +537,8 @@ platform::linux::mounts::tests::the_listing_measures_only_local_visible_mounts
 platform::linux::mounts::tests::the_table_describes_this_process
 platform::linux::live::tests::mount_keys_are_stacks_of_ids
 
-native processes Requires native child processes, process groups, signals or descriptor accounting.
+native processes Requires real procfs, native child processes, process groups, signals or descriptor accounting. Cancellation during index construction also runs under Miri in process-inventory.
+platform::linux::processes::tests::large_selection_builds_one_inode_index_per_inventory
 platform::linux::processes::tests::oversized_files_are_rejected_not_truncated
 platform::linux::processes::tests::this_process_is_seen_in_its_own_namespace
 platform::signals::tests::one_worker_drains_distinct_pending_signals_and_stops

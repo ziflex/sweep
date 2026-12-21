@@ -33,6 +33,7 @@ fn fields(m: fs::Metadata) -> Meta {
     Meta {
         kind: if m.is_dir() { Kind::Dir } else { Kind::File },
         mode: (m.mode() & 0o7777) as u16,
+        mode_missing: false,
         dev: m.dev(),
         ino: m.ino(),
         nlink: m.nlink().try_into().unwrap(),

@@ -402,6 +402,8 @@ fn cancellation_mid_scan_leaves_a_browsable_partial_result() {
     t.chars("Fx");
     assert!(t.settle());
     assert!(t.render().contains("PARTIAL: interrupted"));
+    let data = t.app().data.as_ref().unwrap();
+    assert_eq!(data.volumes.as_ref().unwrap().len(), 1);
 }
 
 #[test]
@@ -1466,6 +1468,7 @@ fn dropping_the_runtime_during_follow_up_work_aborts_it() {
     // After finalization the driver looks volumes up; that may block on a
     // hung mount. Dropping the runtime aborts the wait.
     let fs = fixture();
+    fs.mkdir_all("/s");
     let (entered_tx, entered) = crossbeam_channel::bounded::<()>(16);
     let (release, release_rx) = crossbeam_channel::bounded::<()>(0);
     let mut e = env();
@@ -1475,13 +1478,19 @@ fn dropping_the_runtime_during_follow_up_work_aborts_it() {
         let _ = release_rx.recv();
         inner(p)
     });
-    let mut t = Harness::new(Engine::new(fs.clone(), 2), config(&["/r"]), e, 100, 30);
+    let mut t = Harness::new(Engine::new(fs, 1), config(&["/r", "/s"]), e, 100, 30);
     entered.recv_timeout(WAIT).expect("volume lookup started");
     assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
     let [driver, _] = exits(&t);
     drop(t);
     assert!(ended(&driver));
     drop(release);
+    // The last sender lives in the provider. Wait for the actual worker
+    // to drop it, so a second call cannot race a negative assertion.
+    assert!(
+        ended(&entered),
+        "another volume lookup started after shutdown"
+    );
 }
 
 #[test]

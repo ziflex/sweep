@@ -422,7 +422,7 @@ on Linux with the same read-only calls as the provider
   `STATX_MNT_ID`, a reported `STATX_ATTR_MOUNT_ROOT` or another device).
 * **Processes.** `/proc` is admitted like a directory and verified as procfs;
   process directories are pinned as `O_PATH` descriptors and their start
-  time read before and after (the shared `qualify::process::inventory_with`).
+  time read before and after (the shared `qualify::process::inventory_indexed`).
   `cwd`, `root` and `fd/<n>` are examined by the one `statx` that follows a
   link (procfs magic links resolve to the object without an open); procfs
   files are read whole through the bounded leaf open of the configuration
@@ -455,7 +455,7 @@ attributes it actually returned. `platform::attrbuf::check` enforces:
 | traversal | `DIR_MOUNTSTATUS` | directories | mount table decides |
 | identity | `DEVID`, `FILEID` | non-directories | re-examine with `fstatat` |
 | accounting | `FILE_ALLOCSIZE`, and `FILE_DATALENGTH` or `FILE_TOTALSIZE` | non-directories | re-examine with `fstatat` |
-| descriptive | times, `ACCESSMASK`, link count | optional for accounting | stored as 0 when missing |
+| descriptive | times, `ACCESSMASK`, link count | optional for accounting | stored as 0 when missing, with a separate flag for absent permissions |
 
 The parser validates the name before any re-examination, even when
 attributes are missing. The name must be nonempty, follow the fixed
@@ -630,10 +630,14 @@ displayed rows. See [Planning](planning.md).
 ### Volume capacity
 
 The disk command and explorer keep the same `platform::Volume` block
-counts. The explorer's driver takes the materialized tree roots after
-`Finished`, calls `volume_of` on the engine pool, deduplicates by mount
-and publishes the sorted readings immediately. The disk command uses its
-existing path or home and external mount list. Neither adds a scan.
+counts. The explorer's driver takes the materialized tree roots, skipping
+final symlinks, directories still awaiting admission, changed roots and
+refused automounts. After `Finished` it calls `volume_of` on the engine pool,
+deduplicates by mount and publishes the sorted readings immediately.
+Supersession or shutdown stops the driver waiting and prevents the worker
+from starting another lookup when a blocked call returns. Ctrl+C during
+traversal still permits readings for the partial result.
+Explicit `disk` paths follow final links. Neither command adds a scan.
 
 On Linux, `platform::linux::mounts` reads `/proc/self/mountinfo` through a
 verified procfs descriptor (at most 8 MiB, rejected rather than truncated)

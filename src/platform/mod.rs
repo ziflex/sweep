@@ -80,6 +80,8 @@ pub struct Meta {
     pub kind: Kind,
     /// Permission bits (`st_mode & 0o7777`).
     pub mode: u16,
+    /// The provider omitted the permission bits. A reported `0000` is valid.
+    pub mode_missing: bool,
     pub dev: u64,
     pub ino: u64,
     /// Link count. Meaningful for non-directories only: for directories the

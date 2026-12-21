@@ -11,7 +11,7 @@
 //!   for the whole inspection, and every record is read relative to it. Its
 //!   start time (`stat` field 22) is read before and after; a change, or
 //!   `ESRCH`/`ENOENT` from the held directory, loses the process and
-//!   discards its pending associations (`qualify::process::inventory_with`).
+//!   discards its pending associations (`qualify::process::inventory_indexed`).
 //! * **Objects.** `cwd`, `root` and `fd/<n>` are magic links. They are
 //!   examined with `statx` *following* the link ([`stat_link`]), which
 //!   resolves the open object without opening it: never `open` through a
@@ -45,14 +45,15 @@
 use super::reader::{FdSource, list_names};
 use super::{admit, is_autofs, open_admitted, open_path, stat_fd, statx};
 use crate::platform::{FileId, procfs};
-use crate::qualify::process::{Holder, Start, Use, by_inode, inventory_with, note};
+use crate::qualify::process::{
+    Holder, Inodes as Wanted, Start, Use, inventory_indexed, note, prepare_inodes,
+};
 use crate::qualify::{Coverage, Index, ProcessObserver, ResourceUse};
 use crate::storage::AllocId;
 use rustix::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxFlags};
 use rustix::io::Errno;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -75,8 +76,6 @@ const O_PATH: u32 = 0o10_000_000;
 
 #[derive(Debug, Default)]
 pub struct Processes;
-
-type Wanted = HashMap<(u64, u64), Vec<usize>>;
 
 fn errno(e: crate::platform::FsError) -> Errno {
     Errno::from_raw_os_error(if e.errno == 0 { libc::EIO } else { e.errno })
@@ -289,8 +288,8 @@ fn mappings(
                     (true, true) => Use::SharedWritableMapping,
                     (true, false) => Use::CopyOnWriteMapping,
                 };
-                // No birth time: `inventory_with` reports any match as a
-                // weak association, whatever the permissions.
+                // Without a birth time the shared matcher reports a weak
+                // association, whatever the permissions.
                 emit(
                     AllocId {
                         dev: statx::device(m.major, m.minor),
@@ -478,7 +477,11 @@ pub fn inventory(
             ..Default::default()
         };
     };
-    inventory_in(&proc, ids, index, &by_inode(index), stop, found)
+    let wanted = match prepare_inodes(index, ids.len(), stop) {
+        Ok(map) => map,
+        Err(partial) => return partial,
+    };
+    inventory_in(&proc, ids, index, &wanted, stop, found)
 }
 
 fn inventory_in(
@@ -492,9 +495,10 @@ fn inventory_in(
     // The pinned directory of the process being inspected, shared by its
     // two identity reads and the inspection between them.
     let pinned: RefCell<Option<(i32, OwnedFd)>> = RefCell::new(None);
-    inventory_with(
+    inventory_indexed(
         ids,
         index,
+        wanted,
         stop,
         found,
         |pid| {
@@ -543,7 +547,10 @@ impl ProcessObserver for Processes {
         let Ok((ids, full)) = pids(&proc) else {
             return unavailable;
         };
-        let wanted = by_inode(index);
+        let wanted = match prepare_inodes(index, ids.len(), stop) {
+            Ok(map) => map,
+            Err(partial) => return partial,
+        };
         let mut c = inventory_in(&proc, &ids, index, &wanted, stop, found);
         if full || stop() || !pids(&proc).is_ok_and(|(now, full)| !full && now == ids) {
             c.incomplete += 1
@@ -564,6 +571,46 @@ impl ProcessObserver for Processes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_selection_builds_one_inode_index_per_inventory() {
+        let key = |ino| AllocId {
+            dev: 1,
+            ino,
+            btime: 2,
+        };
+        let index: Index = (0..65_536).map(|ino| (key(ino), vec![0])).collect();
+        // Measure one complete construction. An empty PID list then
+        // isolates the inventory's index work from all per-PID polls.
+        let polls = std::cell::Cell::new(0);
+        let count = || {
+            polls.set(polls.get() + 1);
+            false
+        };
+        assert_eq!(
+            prepare_inodes(&index, 0, &count).unwrap().len(),
+            index.len()
+        );
+        let one_build = polls.replace(0);
+        assert!(one_build > 1);
+        let coverage = inventory(&[], &index, &count, &mut |_, _| unreachable!());
+        assert!(!coverage.partial());
+        assert_eq!(polls.replace(0), one_build);
+
+        // The full observer lists the PIDs before indexing. Cancellation
+        // halfway through the build cannot reach a PID or the lock table.
+        let partial = Processes.observe(
+            &index,
+            &|| {
+                count();
+                polls.get() >= one_build / 2
+            },
+            &mut |_, _| panic!("published an interrupted inventory"),
+        );
+        assert!(partial.listed > 0);
+        assert_eq!((partial.identified, partial.incomplete), (0, 1));
+        assert_eq!(polls.get(), one_build / 2);
+    }
 
     #[test]
     fn descriptor_modes_require_the_examined_object() {

@@ -145,6 +145,7 @@ pub(crate) fn meta_from_stat(st: &Stat) -> Meta {
     Meta {
         kind,
         mode: (u32::from(st.st_mode) & 0o7777) as u16,
+        mode_missing: false,
         dev: u64::from(st.st_dev as u32),
         ino: st.st_ino,
         nlink: u32::from(st.st_nlink),

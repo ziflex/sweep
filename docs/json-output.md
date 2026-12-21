@@ -151,7 +151,9 @@ unchanged and consumers that ignore unknown kinds are unaffected. The golden is
 * `scan`, `presentation`, `totals`, `issues`: as in `scan`.
 * `classification`: `{ruleset_version, rules, group_by, ecosystems?, kinds?, unclassified_only?, classify_ms}`.
   `classify_ms` includes grouping. `rules` counts the rules that can fire
-  on the run's platform (platform-neutral rules and that platform's own).
+  on the run's platform. A location rule requires a target or context
+  folder registered for that platform, or the home anchor. Explicit OS
+  restrictions also apply. The count is independent of the paths scanned.
   `ruleset_version` changes when a rule's meaning changes; new rules do not
   change it. The current version is **4**. Version 2 introduced typed evidence and version 3
   qualified additional tool layouts. Version 4 requires an environment-resolved Claude
@@ -313,7 +315,7 @@ sum the figures of entries with the same `device`.
 | Code | Meaning |
 |---|---|
 | 0 | success (including scans limited by permissions; see `scan.complete`) |
-| 1 | error: explicitly requested path missing, nothing to scan, internal error |
+| 1 | error: explicitly requested path missing, nothing to scan, volume list unreadable (`disk` without paths), internal error |
 | 2 | usage error (bad flag, unparsable size, `--follow-symlinks`, ...) |
 | 130 | Interrupted. During traversal, `scan` and `files` can emit a partial document with `scan.interrupted` set. Discovery can stop before output. Do not expect partial `artifacts` or `plan` documents. |
 
@@ -349,6 +351,7 @@ above.
 | Root status `not_scanned` | — | added | Cancellation during root resolution. |
 | Target `source: "config"` | — | added | Passive configuration-file resolution. |
 | Tool probes | run by default, `--no-probe` to skip | run only with `--probe`; `--no-probe` hidden no-op | Probes may have side effects. |
+| `disk` without paths when the volume list fails | external volumes omitted, exit 0 | exit 1, nothing on stdout | An incomplete list must not look complete. |
 | `--follow-symlinks` | supported | usage error, exit 2 | Deferred (out of scope). |
 | Hard-link `unique_bytes` | dedupe only for `nlink > 1` at observation | identity-based for all non-directories | Links created during a scan were double counted. |
 | Nested-root matching | by name (exact, then case-folded) | by `(dev, ino)` identity | Name mismatch (NFC/NFD, case) caused double counting. |

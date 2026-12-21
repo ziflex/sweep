@@ -11,6 +11,9 @@ use sweep::scanner::{CancelToken, Engine, Exclude, Phase, Progress, ScanError, S
 use sweep::storage::{NodeId, RootStatus, ScanResult, State, Stats};
 use sweep::testkit::MemFs;
 
+#[path = "support/driver.rs"]
+mod driver;
+
 fn opts(roots: &[&str]) -> ScanOptions {
     ScanOptions::new(roots.iter().map(PathBuf::from).collect())
 }
@@ -1739,6 +1742,69 @@ fn live_mount_findings_are_independent_of_scan_workers_and_cross_devices() {
         assert!(fs.stats.open_max.load(Ordering::SeqCst) <= workers);
         assert_eq!(fs.stats.open_now.load(Ordering::SeqCst), 0);
     }
+}
+
+#[test]
+fn superseded_volume_loop_releases_the_only_worker_before_another_lookup() {
+    use std::path::Path;
+    use sweep::platform::Volume;
+    use sweep::tui::driver::DriverEvent;
+
+    let fs = MemFs::new();
+    fs.mkdir_all("/a").mkdir_all("/b").mkdir_all("/new");
+    let engine = Arc::new(Engine::new(fs, 1));
+    let (record, calls) = crossbeam_channel::unbounded();
+    let (release, gate) = crossbeam_channel::bounded(0);
+    let wait = Duration::from_secs(10);
+    let driver = driver::spawn(
+        engine.clone(),
+        Arc::new(move |p| {
+            record.send(p.to_path_buf()).unwrap();
+            if p == Path::new("/a") {
+                gate.recv_timeout(wait).unwrap();
+            }
+            Ok(Volume {
+                mount_point: p.to_path_buf(),
+                ..Default::default()
+            })
+        }),
+    );
+    let old = driver::start(1, &[Path::new("/a"), Path::new("/b")]);
+    assert!(driver.start(old.clone()));
+    assert!(matches!(
+        driver::next(&driver),
+        DriverEvent::Discovered { roots: 2, .. }
+    ));
+    assert!(matches!(
+        driver::next(&driver),
+        DriverEvent::Finished { generation: 1, .. }
+    ));
+    assert_eq!(calls.recv_timeout(wait).unwrap(), Path::new("/a"));
+    // Runtime::apply_effects aborts the previous generation before Start.
+    old.cancel.cancel();
+    old.abort.cancel();
+    assert!(driver.start(driver::start(2, &[Path::new("/new")])));
+    release.send_timeout((), wait).unwrap();
+    assert!(matches!(
+        driver::next(&driver),
+        DriverEvent::Discovered { generation: 2, .. }
+    ));
+    assert!(
+        matches!(driver::next(&driver), DriverEvent::Finished { generation: 2, result, .. } if result.complete())
+    );
+    let event = driver::next(&driver);
+    let DriverEvent::Volumes {
+        generation: 2,
+        volumes,
+    } = event
+    else {
+        panic!("unexpected event: {event:?}");
+    };
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0].mount_point, Path::new("/new"));
+    // The new scan could only run after the old pool task completed.
+    assert_eq!(calls.try_iter().collect::<Vec<_>>(), [Path::new("/new")]);
+    assert_eq!(engine.live_threads(), 1);
 }
 
 #[test]

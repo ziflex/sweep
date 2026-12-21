@@ -18,12 +18,12 @@
 
 use crate::capacity::Estimates;
 use crate::classify::RegistryContext;
-use crate::platform::{FsError, ImportantCapacity, Provider, Volume};
+use crate::platform::{ErrClass, FsError, ImportantCapacity, Kind, Provider, Volume};
 use crate::report::RootLabel;
 use crate::scanner::{CancelToken, Engine, Exclude, Progress, ScanError, ScanOptions};
-use crate::storage::ScanResult;
+use crate::storage::{ScanResult, State};
 use crate::targets;
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select, select_biased};
 use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -331,10 +331,23 @@ fn generation<P: Provider>(
         Ok(r) => Arc::new(r),
         Err(e) => return out.send(failed(e.to_string(), false)),
     };
+    // Disk lookups follow paths. A final link or a changed root may lead
+    // elsewhere. An interrupted directory may still be an automount.
     let paths: Vec<PathBuf> = result
         .trees()
         .iter()
-        .map(|t| result.node(*t).path())
+        .map(|&id| result.node(id))
+        .filter(|n| {
+            n.kind() != Kind::Symlink
+                && n.state() != State::NotScanned
+                && !n.issues().iter().any(|i| {
+                    matches!(
+                        i.class(),
+                        ErrClass::AutomountNotTriggered | ErrClass::Changed
+                    )
+                })
+        })
+        .map(|n| n.path())
         .collect();
     if !out.send(DriverEvent::Finished {
         generation: g,
@@ -345,9 +358,15 @@ fn generation<P: Provider>(
         return false;
     }
     let volume_of = env.volume_of.clone();
+    let abort = s.abort.clone();
     let looked_up = engine.run_blocking(&s.abort, move || {
         let mut vols: Vec<Volume> = Vec::new();
         for p in &paths {
+            // run_blocking can stop waiting while a lookup is in the
+            // kernel. Release the pool slot when it returns.
+            if abort.is_cancelled() {
+                return None;
+            }
             if let Ok(v) = volume_of(p)
                 && !vols.iter().any(|x| x.mount_point == v.mount_point)
             {
@@ -360,16 +379,21 @@ fn generation<P: Provider>(
                 .as_bytes()
                 .cmp(b.mount_point.as_os_str().as_bytes())
         });
-        vols
+        Some(vols)
     });
-    let Ok(mut volumes) = looked_up else {
+    let Ok(Some(mut volumes)) = looked_up else {
         return true;
     };
     let publish = |volumes| {
-        out.send(DriverEvent::Volumes {
+        // Completion and abort can both be ready, even on the last root.
+        let event = DriverEvent::Volumes {
             generation: g,
             volumes,
-        })
+        };
+        select_biased! {
+            recv(s.abort.waiter()) -> _ => true,
+            send(out.events, event) -> sent => sent.is_ok(),
+        }
     };
     let Some(read) = &env.important_capacity else {
         return publish(volumes);
@@ -378,7 +402,7 @@ fn generation<P: Provider>(
     if !publish(volumes.clone()) {
         return false;
     }
-    if estimates.fill(&mut volumes, read, &s.abort) && !s.abort.is_cancelled() {
+    if !s.abort.is_cancelled() && estimates.fill(&mut volumes, read, &s.abort) {
         return publish(volumes);
     }
     true
