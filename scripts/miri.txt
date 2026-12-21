@@ -640,9 +640,11 @@ execute::linux_fixtures::interactive_changed_ancestor
 execute::linux_fixtures::interactive_native_sweep
 execute::linux_fixtures::interactive_review_remaining
 execute::linux_fixtures::later_replacement_keeps_confirmed_prefix_and_unattempted_suffix
+execute::linux_fixtures::mount_lab_preserves_collisions
 execute::linux_fixtures::mounts_removal_boundaries
 execute::linux_fixtures::native_removal
 execute::linux_fixtures::permission_and_unsupported_object
+execute::linux_fixtures::symlinked_home_protects_every_spelling
 execute::linux_fixtures::wide_tree_and_deterministic_order
 
 A manual-confirmation Confirm only after visible deliberate choice and preserve indeterminate effects independently of counts.

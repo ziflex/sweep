@@ -18,6 +18,7 @@ use crate::platform::linux::{Linux, mounts, removal::Native};
 use crate::scanner::{Engine, ScanOptions};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
@@ -442,6 +443,51 @@ fn changes_protection_and_interruption() {
                 assert_eq!(fs::read(&earlier).unwrap(), b"first");
                 assert_eq!(fs::read(&keep).unwrap(), b"kept");
             }
+        },
+    );
+}
+
+#[test]
+fn symlinked_home_protects_every_spelling() {
+    supervise(
+        "execute::linux_fixtures::symlinked_home_protects_every_spelling",
+        |base| {
+            let earlier = base.join("a-file");
+            let accounts = base.join("accounts");
+            let alias = base.join("homes");
+            let entry = accounts.join("user");
+            let configured = alias.join("user");
+            let resolved = base.join("data/user");
+            let keep = resolved.join("keep");
+            let ordinary = resolved.join("ordinary");
+            let unrelated = accounts.join("other");
+            fs::create_dir(&accounts).unwrap();
+            fs::create_dir_all(&resolved).unwrap();
+            symlink("accounts", &alias).unwrap();
+            symlink("../data/user", &entry).unwrap();
+            symlink(&resolved, &unrelated).unwrap();
+            for p in [&earlier, &keep, &ordinary] {
+                fs::write(p, b"original").unwrap();
+            }
+            let s = scan(&[base], 1);
+            let protected = [&earlier, &alias, &accounts, &entry, &resolved, &keep];
+            let before = protected.map(|p| snapshot(p));
+            // The configured prefix, the link under its real parent, and
+            // the destination must all veto the earlier, independent file.
+            for target in [&alias, &entry, &accounts, &resolved, &base.join("data")] {
+                let req = request(&s, &[&earlier, target]).unwrap();
+                let r = dispatch(&configured, req, &CancelToken::new(), |_| {});
+                assert_eq!(r.stopped, Some((None, Error::Protected.into())));
+                assert!(r.attempts.is_empty());
+                assert_eq!(protected.map(|p| snapshot(p)), before);
+                assert_eq!(fs::canonicalize(&configured).unwrap(), resolved);
+            }
+            // An unrelated link to the same destination is still just a link.
+            success(&configured, request(&s, &[&ordinary, &unrelated]).unwrap());
+            gone(&ordinary);
+            gone(&unrelated);
+            assert_eq!(fs::read(&keep).unwrap(), b"original");
+            assert_eq!(fs::canonicalize(&configured).unwrap(), resolved);
         },
     );
 }
@@ -936,16 +982,70 @@ impl MountLab {
     }
 }
 
-/// Removes a lab's fresh grants and sentinels even when a case fails, so a
-/// failed run leaves the shared mount fixtures as `linux_mounts.sh` made them.
-struct Cleanup(Vec<PathBuf>);
+enum Created {
+    Grant(PathBuf),
+    Sentinel(PathBuf),
+}
+
+/// Register each entry only after exclusive creation. A failed setup must
+/// leave any pre-existing names alone, including those on later mounts.
+#[derive(Default)]
+struct Cleanup(Vec<Created>);
+
+impl Cleanup {
+    fn create_pair(&mut self, grant: &Path, sentinel: &Path) -> io::Result<()> {
+        fs::create_dir(grant)?;
+        self.0.push(Created::Grant(grant.to_owned()));
+        let mut file = fs::File::create_new(sentinel)?;
+        self.0.push(Created::Sentinel(sentinel.to_owned()));
+        file.write_all(b"untouched")
+    }
+}
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        for p in &self.0 {
-            let _ = fs::remove_dir_all(p).or_else(|_| fs::remove_file(p));
+        for entry in self.0.iter().rev() {
+            let _ = match entry {
+                Created::Grant(path) => fs::remove_dir_all(path),
+                Created::Sentinel(path) => fs::remove_file(path),
+            };
         }
     }
+}
+
+#[test]
+fn mount_lab_preserves_collisions() {
+    supervise(
+        "execute::linux_fixtures::mount_lab_preserves_collisions",
+        |base| {
+            for existing_dir in [true, false] {
+                let tmp = tempfile::tempdir_in(base).unwrap();
+                let first = tmp.path().join("first");
+                let second = tmp.path().join("second");
+                let sentinel = second.with_extension("sentinel");
+                let existing = if existing_dir {
+                    fs::create_dir(&second).unwrap();
+                    second.join("keep")
+                } else {
+                    sentinel.clone()
+                };
+                fs::write(&existing, b"pre-existing").unwrap();
+                let before = snapshot(&existing);
+                let listing = names(tmp.path());
+                {
+                    let mut cleanup = Cleanup::default();
+                    cleanup
+                        .create_pair(&first, &first.with_extension("sentinel"))
+                        .unwrap();
+                    fs::write(first.join("payload"), b"temporary").unwrap();
+                    let err = cleanup.create_pair(&second, &sentinel).unwrap_err();
+                    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+                }
+                assert_eq!(names(tmp.path()), listing);
+                assert_eq!(snapshot(&existing), before);
+            }
+        },
+    );
 }
 
 fn supervise_mounts(name: &str, body: fn(&MountLab)) {
@@ -984,11 +1084,10 @@ fn supervise_mounts(name: &str, body: fn(&MountLab)) {
     };
     let fixtures = [m.dir.join("tree/plain/f"), m.dir.join("src/g")];
     let before: Vec<_> = fixtures.iter().map(|p| snapshot(p)).collect();
-    let cleanup = Cleanup(m.grants().into_iter().chain(m.sentinels()).collect());
+    let mut cleanup = Cleanup::default();
     let mut sentinels = Vec::new();
     for (grant, sentinel) in m.grants().iter().zip(m.sentinels()) {
-        fs::create_dir(grant).unwrap();
-        fs::write(&sentinel, b"untouched").unwrap();
+        cleanup.create_pair(grant, &sentinel).unwrap();
         sentinels.push((sentinel.clone(), snapshot(&sentinel)));
     }
     let lab = m.dir.join(&m.lab);
@@ -1089,18 +1188,35 @@ fn mounts_removal_boundaries() {
             assert!(p.is_file());
         }
         if let Some(fold) = m.fold() {
+            use crate::platform::linux::live::FS_CASEFOLD_FL;
+            use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
+
             let folded = fold.join("ci").join(&m.lab).join("item");
-            let plain = fold.join("plain").join(&m.lab).join("item");
+            let parent = fold.join("plain").join(&m.lab);
+            let plain = parent.join("item");
             fs::write(&folded, b"x").unwrap();
             fs::write(&plain, b"x").unwrap();
             let req = request(&scan(&[folded.parent().unwrap()], 1), &[&folded]).unwrap();
             refused(&home, req, Error::Boundary);
             assert!(folded.is_file());
-            success(
-                &home,
-                request(&scan(&[plain.parent().unwrap()], 1), &[&plain]).unwrap(),
-            );
+
+            // Mark the directory itself. With no children, it never opens
+            // as a parent and only its own qualification can refuse it.
+            let empty = parent.join("folded-empty");
+            let sibling = parent.join("plain-empty");
+            fs::create_dir(&empty).unwrap();
+            fs::create_dir(&sibling).unwrap();
+            let fd = fs::File::open(&empty).unwrap();
+            let flag = IFlags::from_bits_retain(FS_CASEFOLD_FL);
+            ioctl_setflags(&fd, ioctl_getflags(&fd).unwrap() | flag).unwrap();
+            assert!(ioctl_getflags(&fd).unwrap().contains(flag));
+            drop(fd);
+            let s = scan(&[&parent], 1);
+            refused(&home, request(&s, &[&empty]).unwrap(), Error::Boundary);
+            assert!(empty.is_dir());
+            success(&home, request(&s, &[&plain, &sibling]).unwrap());
             gone(&plain);
+            gone(&sibling);
         } else {
             println!("no casefold fixture: the kernel lacks ext4 case folding");
         }

@@ -7,7 +7,8 @@
 //! effective IDs and any effective or permitted capability. The home
 //! directory comes from the account database (`getpwuid_r`), never from
 //! `$HOME`; its identity, including a creation time, is verified on an
-//! `O_PATH` descriptor and protected for the whole request.
+//! `O_PATH` descriptor. Protect the configured path, the entry as scanned
+//! and the resolved directory for the whole request.
 //!
 //! **Filesystem.** Every parent is opened like a provider directory
 //! (`open_path`, `admit`, `open_admitted`: no symbolic link in any
@@ -290,7 +291,7 @@ fn checked_entry(
 
 /// One fresh instance per request. No cached descriptor survives a step.
 pub(crate) struct Native {
-    home: PathBuf,
+    home_paths: Vec<PathBuf>,
     home_id: AllocId,
     parents: HashMap<AllocId, Stamp>,
     decrements: HashMap<AllocId, u32>,
@@ -311,15 +312,20 @@ impl Native {
         if !home.is_absolute() {
             return Err(Error::Protected);
         }
-        let home = std::fs::canonicalize(home).map_err(|_| Error::Protected)?;
-        let fd = open_path(CWD, &home).map_err(|_| Error::Protected)?;
+        // A symlinked parent can change how the scanner names the final
+        // link. Removing either link can make the account home unreachable.
+        let entry = super::entry_path(&home).map_err(|_| Error::Protected)?;
+        let resolved = std::fs::canonicalize(&entry).map_err(|_| Error::Protected)?;
+        let fd = open_path(CWD, &resolved).map_err(|_| Error::Protected)?;
         let e = examine(&fd, c"").map_err(|_| Error::Protected)?;
         let home_id = object(e.meta);
         if e.meta.kind != Kind::Dir || home_id.weak() {
             return Err(Error::Protected);
         }
+        let mut home_paths = vec![home, entry, resolved];
+        home_paths.dedup();
         Ok(Self {
-            home,
+            home_paths,
             home_id,
             parents: HashMap::new(),
             decrements: HashMap::new(),
@@ -382,7 +388,7 @@ impl Native {
         if !path.is_absolute()
             || !component(raw)
             || Protection::Linux.protected(&path)
-            || self.home.starts_with(&path)
+            || self.home_paths.iter().any(|home| home.starts_with(&path))
             || n.object_id() == Some(self.home_id)
         {
             return Err(Error::Protected);
@@ -420,6 +426,10 @@ impl Native {
             if object(opened.meta) != object(m.meta) || stamp(opened) != stamp(m) {
                 return Err(Error::Changed);
             }
+            // Even an empty directory can fold case when its parent does
+            // not. Check before both the initial and the final listing.
+            check(cancel)?;
+            self.qualify(&child, mnt_id)?;
             members(scan, n, child, mnt_id, removing, expected_dir, cancel)?;
         } else {
             let removed = self
@@ -602,7 +612,10 @@ impl Backend for Native {
         if request.protection() != Protection::Linux {
             return Err(Error::Internal);
         }
-        request.protect_home(&self.home, self.home_id, cancel)
+        for home in &self.home_paths {
+            request.protect_home(home, self.home_id, cancel)?;
+        }
+        Ok(())
     }
 
     fn enter_directory(

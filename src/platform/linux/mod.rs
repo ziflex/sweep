@@ -71,7 +71,7 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, StatFs, StatxFlags};
 use rustix::io::Errno;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// What [`Linux::new`] needs from the kernel, for error messages.
 const REQUIREMENT: &str = "sweep needs Linux 5.8 or later, with openat2 \
@@ -282,6 +282,18 @@ fn open_error(e: Errno) -> FsError {
     }
 }
 
+/// The spelling used by the scanner for an absolute entry path. Resolve
+/// links in the parent, preserving a final link as an entry in its own right.
+fn entry_path(abs: &Path) -> std::io::Result<PathBuf> {
+    match abs.components().next_back() {
+        Some(Component::Normal(name)) => {
+            let parent = abs.parent().unwrap_or(Path::new("/"));
+            Ok(std::fs::canonicalize(parent)?.join(name))
+        }
+        _ => std::fs::canonicalize(abs),
+    }
+}
+
 impl Provider for Linux {
     type Dir = LinuxDir;
 
@@ -293,17 +305,7 @@ impl Provider for Linux {
                 .map_err(|e| FsError::from_io(SysOp::Realpath, &e))?
                 .join(path)
         };
-        // Resolve symbolic links in every component except the last; "." and
-        // ".." as the last component are resolved as part of the path.
-        let resolved = match abs.components().next_back() {
-            Some(Component::Normal(name)) => {
-                let parent = abs.parent().unwrap_or(Path::new("/"));
-                let parent = std::fs::canonicalize(parent)
-                    .map_err(|e| FsError::from_io(SysOp::Realpath, &e))?;
-                parent.join(name)
-            }
-            _ => std::fs::canonicalize(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?,
-        };
+        let resolved = entry_path(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?;
         let meta = stat_path(&resolved)?;
         let parent = resolved
             .parent()

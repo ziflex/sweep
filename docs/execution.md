@@ -233,7 +233,7 @@ protected `/private/etc`. Applied on Linux, that table would allow
 
 | Subject | Behavior |
 |---|---|
-| Account | Reject root, differing real and effective user or group IDs, and any effective or permitted capability. Obtain the home from the user database (`getpwuid_r`), never from `HOME`. It must be absolute. Canonicalize it, open it without following links, and require a directory with a strong identity: device, inode and creation time. Protect it by identity and path, including a selection enclosing it. Without a verified home the request stops before the first effect. |
+| Account | Reject root, differing real and effective user or group IDs, and any effective or permitted capability. Obtain the absolute home path from the user database (`getpwuid_r`), independently of `HOME`. Open the resolved directory without following links and verify its device, inode and creation time. Protect that identity and all three paths described under [Linux operation](#linux-operation). If the home cannot be verified or a mark encloses it, stop before the first effect. |
 | Filesystem | Require every parent to be on writable local ext4. `fstatfs` must report `0xEF53`, and the mount table record for the parent's `statx` mount ID must have type `ext4` with neither its mount nor its superblock options containing `ro`. Reject a case-folded directory. An unreadable or missing mount table is a boundary. ext2 and ext3 share the magic and are refused by the mount table. |
 | Mounts | Reject a mount root: preparation refuses scanned boundaries, and the live checks refuse `STATX_ATTR_MOUNT_ROOT`, automount points and autofs. Reject an entry or listed child whose mount ID differs from its parent's, and a parent whose mount ID changed after its first binding. An item inside another ext4 mount is eligible when its own parent qualifies. Selecting that mount's root is not. |
 | Core system trees | Reject `/bin`, `/boot`, `/dev`, `/efi`, `/etc`, `/gnu`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/lost+found`, `/nix`, `/proc`, `/root`, `/run`, `/sbin`, `/snap`, `/sys` and their descendants. Reject `/usr` and descendants except the `/usr/local` branch, and `/var` and descendants except the `/var/tmp` branch. |
@@ -317,6 +317,12 @@ proportional to its depth and retains the scanner's path length limit.
 
 The Linux adapter follows the same order. Its differences are listed below.
 
+- **Home.** Sweep protects the configured path, the path with only its
+  parent resolved (how the scanner names a final symlink), and the fully
+  resolved directory. It checks every effective root against these paths
+  before the first removal and repeats the check for each entry. This
+  protects the home link and enclosing folders while allowing ordinary
+  entries inside the home.
 - **Opening.** A parent opens like a provider directory: `openat2` with
   `O_PATH` and `RESOLVE_NO_SYMLINKS`, the automount and object checks
   (`admit`), then a reading descriptor on the admitted object. Before
@@ -333,7 +339,9 @@ The Linux adapter follows the same order. Its differences are listed below.
   creation time, mode and mount ID. For nondirectories it also compares
   size, mtime, ctime and link count, with the same decrement tracking as
   Darwin. A parent's stamp is its mtime, ctime, mode and mount ID.
-- **Membership.** A selected directory's names come from the provider's
+- **Membership.** Sweep checks the selected directory's own filesystem
+  and case-folding flag before both listings, even for an empty directory
+  in a case-sensitive parent. The names come from the provider's
   `getdents64` reader on a fresh descriptor. A listed mount point is a
   boundary. An unreviewed name, or one that vanishes during the listing,
   is unexpected. A reviewed child missing from the listing is a change.
@@ -455,10 +463,11 @@ On Linux, specifically:
   bound parent.
 - The mount table cannot tell a network block device, iSCSI disk or loop
   image over remote storage from a local disk. All of them report `ext4`.
-- A mount that appears after the scan and before the dispatch changes the
-  mount ID and is refused. Unit tests cover this comparison. A native
-  demonstration needs a privileged harness that mounts between review and
-  dispatch, which the fixtures do not include.
+- The scan records mount boundaries. Sweep starts tracking a parent's
+  mount ID at its first verified live binding and refuses a different ID
+  on a later binding. A bind mount introduced between the scan and that
+  first binding can go undetected if it preserves the directory's
+  identity and the selected entry still shares its parent's mount.
 - Open descriptors, running processes and memory mappings can keep a
   removed file's storage allocated. The executor does not enumerate
   processes.
@@ -611,6 +620,8 @@ cases use a synthetic account home with the real account checks.
 |---|---|
 | `native_removal` | Files, hard links, symlinks themselves, empty and nested directories, hidden and non-UTF-8 names, external and dangling links, and overlapping roots, with one and three workers. Survivor identity, link count and contents are checked. |
 | `changes_protection_and_interruption` | A replaced or substituted entry, a moved directory, a symlink inserted or an ancestor swapped above the parent, a missing entry, edited contents, mode and time drift, a late child, a case-variant name, cancellation before and during the operation, and a new child or a concurrent edit after the first removal (a partial result). The home and a directory enclosing it are refused before the first effect. |
+| `symlinked_home_protects_every_spelling` | The configured home has a symlinked parent and a final symlink. Marking either link, the destination or an enclosing folder stops the whole request. An ordinary file inside the home and an unrelated link remain eligible. |
+| `mount_lab_preserves_collisions` | A pre-existing grant directory or sentinel survives partial setup. The supervisor cleans up only the entries it created. |
 | `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent fails with `EACCES` and the name remains, without a retry. |
 | `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |
 | `wide_tree_and_deterministic_order` | 1,032 operations across 1,024 leaves in deterministic order. |
@@ -641,9 +652,9 @@ SWEEP_LINUX_MOUNTS=DIR SWEEP_REMOVAL_FIXTURES=required \
 sudo scripts/linux_mounts.sh teardown DIR
 ```
 
-The supervisor creates fresh directories inside the fixture mounts, puts
-a sentinel beside each and grants only those directories. It removes
-them again even when the case fails. Expected outcomes:
+The supervisor exclusively creates each directory and its sibling sentinel
+inside the fixture mounts. It grants only those directories. If setup or
+the test fails, it cleans up its own entries in reverse creation order.
 
 | Selection | Outcome |
 |---|---|
@@ -651,7 +662,7 @@ them again even when the case fails. Expected outcomes:
 | Bind, file bind and tmpfs roots inside a scan; the read-only bind, small-inode and casefold roots inside a scan of `DIR` | Blocked in preparation (boundary) |
 | A bind or file bind root that is itself a scan root | Refused live (boundary), nothing attempted |
 | An item on the tmpfs or the read-only bind mount | Refused live (boundary), nothing attempted |
-| An item in a case-folded directory | Refused live (boundary). A plain sibling directory on the same filesystem is removed. |
+| An item in a case-folded directory or an empty case-folded directory in a plain parent | Refused live (boundary), nothing attempted. A plain file and empty sibling directory on the same filesystem are removed. |
 | An item on the small-inode ext4 | Refused in preparation: the enclosing directory has no creation time |
 
 ### Linux release on a pseudoterminal

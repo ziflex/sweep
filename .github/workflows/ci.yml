@@ -157,6 +157,8 @@ jobs:
             linux_live_inspection_reports_and_restores \
             execute::linux_fixtures::native_removal \
             execute::linux_fixtures::changes_protection_and_interruption \
+            execute::linux_fixtures::symlinked_home_protects_every_spelling \
+            execute::linux_fixtures::mount_lab_preserves_collisions \
             execute::linux_fixtures::permission_and_unsupported_object \
             execute::linux_fixtures::direct_roots_verify_parent_before_first_effect \
             execute::linux_fixtures::wide_tree_and_deterministic_order \
