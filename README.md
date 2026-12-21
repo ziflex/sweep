@@ -196,10 +196,12 @@ and can leave partial results. See [access limits and prompts](docs/accounting.m
 
 ## Homebrew on Apple silicon
 
-The first stable release that passes [Homebrew validation](docs/release-build.md#homebrew-publication)
-adds `Formula/sweep.rb` to this repository. Until it appears, use the
-[source install](#install-from-source). The formula requires macOS and arm64.
-It excludes Intel Macs and Linux. Use the source install on supported Linux hosts.
+The tap becomes available when a maintainer merges the first
+[Homebrew formula PR](docs/release-build.md#homebrew-publication) into `main`.
+Until `Formula/sweep.rb` appears there, use the [source install](#install-from-source).
+Each stable GitHub release can open a new PR. Holding or closing it leaves
+the tap on the previous version. The formula requires macOS on Apple silicon.
+Use the source install on supported Linux hosts.
 
 Once available, the tap installs the same prebuilt Apple silicon ZIP as
 the manual download. Use the full repository URL because the tap lives here.

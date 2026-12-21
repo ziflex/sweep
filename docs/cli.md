@@ -29,7 +29,9 @@ source install at the commit that `INSTALL.txt` names. Never weaken
 security settings to run it.
 
 The [Homebrew tap](../README.md#homebrew-on-apple-silicon) offers the
-same Apple silicon build after automatic validation. To upgrade, run
+same Apple silicon ZIP once a maintainer [merges its formula PR](release-build.md#homebrew-publication).
+Use the source install until the first merge. A pending or closed PR leaves
+the previous version in place. To upgrade after a merge, run
 `brew update && brew upgrade ziflex/sweep/sweep`. Check it with
 `brew test ziflex/sweep/sweep` or run `"$(brew --prefix)/bin/sweep" version`.
 To remove it, run `brew uninstall ziflex/sweep/sweep`. Optionally remove
