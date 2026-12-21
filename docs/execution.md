@@ -676,9 +676,12 @@ tears down the predetermined top layer and acknowledges the lower ID.
 The test sends no path or command. Setup and teardown use noninteractive
 sudo. A timeout, unexpected layer, busy mount or skipped test fails the run.
 
-The supervisor exclusively creates each directory and its sibling sentinel
-inside the fixture mounts. It grants only those directories. If setup or
-the test fails, it cleans up its own entries in reverse creation order.
+Mount supervisors lock the disposable lab directory through setup, testing
+and cleanup. This keeps a scan of the whole bind from observing another
+case's changing files. The supervisor exclusively creates each directory
+and its sibling sentinel inside the fixture mounts. It grants only those
+directories. If setup or the test fails, it cleans up its own entries in
+reverse creation order.
 
 | Selection | Outcome |
 |---|---|
