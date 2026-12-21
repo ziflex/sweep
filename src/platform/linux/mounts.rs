@@ -30,6 +30,7 @@
 
 use crate::platform::mountinfo::{self, Mount};
 use crate::platform::{FsError, SysOp, Volume};
+use rustix::fd::OwnedFd;
 use rustix::fs::{
     AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, StatVfsMountFlags, StatxFlags,
 };
@@ -60,7 +61,7 @@ fn os(sys: SysOp, e: rustix::io::Errno) -> FsError {
 }
 
 /// The raw table, read whole from a verified procfs descriptor.
-fn read_table() -> Result<Vec<u8>, FsError> {
+fn read_table() -> Result<(Vec<u8>, OwnedFd), FsError> {
     let fd = rustix::fs::openat2(
         CWD,
         MOUNTINFO,
@@ -80,7 +81,7 @@ fn read_table() -> Result<Vec<u8>, FsError> {
     let mut chunk = vec![0u8; CHUNK];
     loop {
         match rustix::io::read(&fd, &mut chunk[..]) {
-            Ok(0) => return Ok(out),
+            Ok(0) => return Ok((out, fd)),
             Ok(n) => {
                 if out.len() + n > LIMIT {
                     return Err(FsError::os(SysOp::Readdir, libc::EFBIG));
@@ -95,12 +96,19 @@ fn read_table() -> Result<Vec<u8>, FsError> {
 
 /// The parsed table; a table that does not parse is read again.
 pub(crate) fn table() -> Result<Vec<Mount>, FsError> {
-    for _ in 1..ATTEMPTS {
-        if let Ok(t) = mountinfo::parse(&read_table()?) {
-            return Ok(t);
+    watched_table().map(|(table, _)| table)
+}
+
+/// Keep the descriptor for the exact observation so a removal request can
+/// detect namespace events while reusing the parsed table.
+pub(super) fn watched_table() -> Result<(Vec<Mount>, OwnedFd), FsError> {
+    for _ in 0..ATTEMPTS {
+        let (bytes, fd) = read_table()?;
+        if let Ok(table) = mountinfo::parse(&bytes) {
+            return Ok((table, fd));
         }
     }
-    mountinfo::parse(&read_table()?).map_err(|_| FsError::mount_table())
+    Err(FsError::mount_table())
 }
 
 /// The ID of the mount `path` names (never following its final link or

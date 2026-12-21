@@ -595,9 +595,29 @@ fn cargo_review_is_separate_and_account_rejection_precedes_removal() {
 /// workflow, and explains refusals in terms of its own filesystem.
 #[test]
 fn linux_session_sweeps_and_explains_its_own_boundary() {
-    for behavior in [
-        Behavior::Remove,
-        Behavior::RejectEnclosing(0, engine::Error::Boundary),
+    for (behavior, reason) in [
+        (Behavior::Remove, ""),
+        (
+            Behavior::RejectEnclosing(0, engine::Error::Boundary),
+            "Requires writable local ext4 without case folding or mount",
+        ),
+        (
+            Behavior::RejectEnclosing(0, engine::Error::ProtectedAlias),
+            "also appears in a protected location",
+        ),
+        (
+            Behavior::RejectEnclosing(0, engine::Error::MountMapping),
+            "Cannot verify all backing paths",
+        ),
+        (
+            Behavior::RejectEnclosing(0, engine::Error::MountChanged),
+            "mount changed. Rescan before retrying",
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            Behavior::RejectEnclosing(0, engine::Error::MountTable),
+            "Cannot read the mount table reliably",
+        ),
     ] {
         let fs = Arc::new(MemFs::new());
         fs.file("/r/build/.hidden", 20, 4096)
@@ -645,10 +665,7 @@ fn linux_session_sweeps_and_explains_its_own_boundary() {
             assert!(calls.load(Ordering::SeqCst) > 0, "{screen}");
             assert!(!screen.contains("APFS"), "{screen}");
         } else {
-            assert!(
-                screen.contains("Requires writable local ext4 without case folding or mount"),
-                "{screen}"
-            );
+            assert!(screen.contains(reason), "{screen}");
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
     }

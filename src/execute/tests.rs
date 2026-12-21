@@ -544,6 +544,9 @@ struct Fake {
     fail: Option<Observation>,
     last: Option<NodeId>,
     veto: Option<Error>,
+    // Each checked root with the trace length when it was checked.
+    roots: Vec<(NodeId, usize)>,
+    reject_root: Option<(NodeId, InspectionFailure)>,
 }
 impl Backend for Fake {
     fn begin(&mut self, _: &Request, _: &CancelToken) -> Result<(), Error> {
@@ -552,6 +555,19 @@ impl Backend for Fake {
             return Err(Error::Protected);
         }
         Ok(())
+    }
+
+    fn check_root(
+        &mut self,
+        _: &ScanResult,
+        root: Node<'_>,
+        _: &CancelToken,
+    ) -> Result<(), InspectionFailure> {
+        self.roots.push((root.id(), self.trace.len()));
+        match self.reject_root {
+            Some((target, failure)) if target == root.id() => Err(failure),
+            _ => Ok(()),
+        }
     }
 
     fn enter_directory(
@@ -624,6 +640,50 @@ fn foreign_empty_stale_and_revised_selections() {
     assert_eq!(r.stopped, Some((None, Error::Stale.into())));
     assert_eq!(fake.inspected, 0);
     assert_eq!(r.unattempted().len(), 4);
+}
+
+#[test]
+fn every_root_is_checked_before_the_first_step() {
+    let req = ready();
+    let current = selection(&req.scan);
+    let mut fake = Fake::default();
+    let r = run(
+        AuthorizedRequest::fixture(req),
+        &current,
+        &mut fake,
+        &CancelToken::new(),
+        |_| {},
+    );
+    assert_eq!(r.stopped, None);
+    // Both roots, after `begin` and before the first entry or step.
+    assert_eq!(fake.roots, [(NodeId(1), 1), (NodeId(2), 1)]);
+
+    // A refusal names its root, even one that sorts after an ordinary
+    // tree, and leaves every step unattempted.
+    let failure = InspectionFailure {
+        source: CheckSource::Entry,
+        error: Error::Protected,
+    };
+    for target in [NodeId(1), NodeId(2)] {
+        let req = ready();
+        let current = selection(&req.scan);
+        let mut fake = Fake {
+            reject_root: Some((target, failure)),
+            ..Fake::default()
+        };
+        let r = run(
+            AuthorizedRequest::fixture(req),
+            &current,
+            &mut fake,
+            &CancelToken::new(),
+            |_| {},
+        );
+        assert_eq!(r.stopped, Some((Some(target), failure)));
+        assert_eq!(fake.trace, [Visit::Begin]);
+        assert_eq!((fake.calls, fake.inspected), (0, 0));
+        assert!(r.attempts.is_empty() && !r.partial());
+        assert_eq!(r.unattempted().len(), 4);
+    }
 }
 
 #[test]

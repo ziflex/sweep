@@ -106,6 +106,9 @@ pub struct ScanBuilder {
     dev_index: HashMap<u64, u16>,
     pub(crate) issues: Vec<(NodeId, Issue)>,
     pub(crate) trees: Vec<NodeId>,
+    // Evidence for manual removal only. Never part of traversal or allocation identity.
+    pub(crate) directory_mounts: Vec<(NodeId, u64)>,
+    pub(crate) root_parent_mounts: HashMap<NodeId, u64>,
     pub(crate) root_parents: HashMap<NodeId, Box<[super::AllocId]>>,
     /// An entry with the mount flag or in state `other_filesystem` was
     /// added: `finish` must look for filesystem boundaries (so must it when

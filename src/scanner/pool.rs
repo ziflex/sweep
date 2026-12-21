@@ -82,10 +82,12 @@ pub(crate) enum Msg {
         idx: usize,
         result: Result<Resolved, FsError>,
         ancestors: Vec<(FileId, i64)>,
+        parent_mount: Option<u64>,
     },
     Dir {
         node: NodeId,
         listing: Listing,
+        mount: Option<u64>,
         error: Option<FsError>,
         opened: bool,
     },
@@ -322,10 +324,12 @@ fn worker<P: Provider>(p: &P, rx: &Receiver<Job>, live: &AtomicUsize, busy: &Ato
                 idx: *idx,
                 result: Err(internal_error()),
                 ancestors: Vec::new(),
+                parent_mount: None,
             }),
             JobKind::Dir { node, .. } => Some(Msg::Dir {
                 node: *node,
                 listing: Listing::default(),
+                mount: None,
                 error: Some(internal_error()),
                 opened: false,
             }),
@@ -350,15 +354,24 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
             None
         }
         JobKind::Root { idx, path } => {
-            let result = p.resolve_root(&path);
+            let (result, resolved_mount) = match p.resolve_root_with_mount(&path) {
+                Ok((root, mount)) => (Ok(root), mount),
+                Err(error) => (Err(error), None),
+            };
             let mut ancestors = Vec::new();
+            let mut parent_mount = None;
             if let Ok(r) = &result {
                 let mut cur: Option<&Path> = r.path.parent();
                 while let Some(a) = cur {
                     if job.scan.stale() {
                         return None;
                     }
-                    if let Ok(m) = p.lstat(a) {
+                    if let Ok((m, mount)) = p.lstat_with_mount(a) {
+                        if Some(a) == r.path.parent() && m.kind == crate::platform::Kind::Dir {
+                            // Resolution and the ancestor walk must agree.
+                            parent_mount =
+                                mount.filter(|&id| id != 0 && Some(id) == resolved_mount);
+                        }
                         ancestors.push((
                             m.id(),
                             if m.kind == crate::platform::Kind::Dir {
@@ -375,6 +388,7 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
                 idx,
                 result,
                 ancestors,
+                parent_mount,
             })
         }
         JobKind::Dir { node, path, expect } => {
@@ -385,6 +399,7 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
                     return Some(Msg::Dir {
                         node,
                         listing,
+                        mount: None,
                         error: Some(e),
                         opened: false,
                     });
@@ -400,6 +415,7 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
                         return Some(Msg::Dir {
                             node,
                             listing,
+                            mount: dir.mount_id(),
                             error: None,
                             opened: true,
                         });
@@ -408,6 +424,7 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
                         return Some(Msg::Dir {
                             node,
                             listing,
+                            mount: dir.mount_id(),
                             error: Some(e),
                             opened: true,
                         });

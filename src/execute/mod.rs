@@ -13,6 +13,8 @@ use std::sync::Arc;
 mod fixtures;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_fixtures;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod mount_paths;
 mod protection;
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,15 @@ pub(crate) enum Error {
     Overlap,
     Unexpected,
     Protected,
+    #[cfg(any(target_os = "linux", test))]
+    ProtectedAlias,
+    #[cfg(any(target_os = "linux", test))]
+    MountMapping,
+    #[cfg(any(target_os = "linux", test))]
+    MountChanged,
+    // The table itself could not be read or parsed reliably.
+    #[cfg(target_os = "linux")]
+    MountTable,
     Boundary,
     Unsupported,
     Cancelled,
@@ -615,6 +626,18 @@ impl<'a> Step<'a> {
 
 pub(crate) trait Backend {
     fn begin(&mut self, request: &Request, cancel: &CancelToken) -> Result<(), Error>;
+    /// Read-only checks of one effective root. Every root is checked
+    /// before the first step, as preparation checks direct paths, so a
+    /// refusal that only the backend can establish never follows an
+    /// effect on an earlier root.
+    fn check_root(
+        &mut self,
+        _scan: &ScanResult,
+        _root: Node<'_>,
+        _cancel: &CancelToken,
+    ) -> Result<(), InspectionFailure> {
+        Ok(())
+    }
     fn enter_directory(
         &mut self,
         scan: &ScanResult,
@@ -736,6 +759,12 @@ fn run(
             check(cancel)?;
             backend.begin(&request, cancel)?;
             let scan = &request.scan;
+            // A refusal here names its root and leaves every step unattempted.
+            for &root in &request.roots {
+                state.current = Some(root);
+                check(cancel)?;
+                backend.check_root(scan, scan.node(root), cancel)?;
+            }
             let mut entries = request.enter.iter().peekable();
             for (index, &id) in request.order.iter().enumerate() {
                 while let Some(&(_, dir)) = entries.next_if(|(at, _)| *at == index) {
