@@ -71,6 +71,7 @@ const FORBIDDEN: &[&str] = &[
 const EXEMPT: &[&str] = &[
     "src/testkit.rs",
     "src/execute/fixtures.rs",
+    "src/execute/linux_fixtures.rs",
     "src/targets/tests.rs",
     "src/storage/tests.rs",
 ];
@@ -118,11 +119,17 @@ fn link_guard_distinguishes_descriptor_reads() {
     }
 }
 
-const ADAPTER: &str = "src/platform/darwin/removal.rs";
+/// The reviewed native adapters (docs/execution.md, *Guarding the native
+/// operation*): one per platform, each with exactly one dispatch bound to a
+/// consumed step. Every other file stays under the full scan.
+const ADAPTERS: &[&str] = &[
+    "src/platform/darwin/removal.rs",
+    "src/platform/linux/removal.rs",
+];
 const DISPATCH: &str = "rustix::fs::unlinkat(&b.fd, b.name.as_c_str(), flags)";
 
 fn reviewed(rel: &str, code: &str) -> String {
-    if rel == ADAPTER {
+    if ADAPTERS.contains(&rel) {
         code.replacen(DISPATCH, "REVIEWED_CALL", 1)
     } else {
         code.to_owned()
@@ -131,16 +138,42 @@ fn reviewed(rel: &str, code: &str) -> String {
 
 #[test]
 fn dispatch_exception_is_single_and_local() {
+    // Negative controls: a second dispatch, an alias and another receiver
+    // remain visible in an adapter; no other file is exempt at all.
     let mixed = format!("{DISPATCH} + {DISPATCH} + use rustix::fs::unlinkat as x");
-    assert_eq!(reviewed(ADAPTER, &mixed).matches("unlinkat").count(), 2);
-    assert_eq!(reviewed("src/scanner/mod.rs", DISPATCH), DISPATCH);
+    let receiver = "rustix::fs::unlinkat(&parent, b.name.as_c_str(), flags)";
+    for adapter in ADAPTERS {
+        assert_eq!(reviewed(adapter, &mixed).matches("unlinkat").count(), 2);
+        assert_eq!(reviewed(adapter, receiver), receiver);
+    }
+    for rel in [
+        "src/scanner/mod.rs",
+        "src/platform/linux/mod.rs",
+        "src/platform/linux/live.rs",
+        "src/platform/darwin/mod.rs",
+        "src/execute/mod.rs",
+    ] {
+        assert_eq!(reviewed(rel, DISPATCH), DISPATCH);
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let adapter = code_only(&std::fs::read_to_string(root.join(ADAPTER)).unwrap());
-    assert_eq!(adapter.matches(DISPATCH).count(), 1);
-    assert_eq!(
-        adapter.matches("allow(clippy::disallowed_methods)").count(),
-        1
-    );
+    for adapter in ADAPTERS {
+        let code = code_only(&std::fs::read_to_string(root.join(adapter)).unwrap());
+        assert_eq!(code.matches(DISPATCH).count(), 1, "{adapter}");
+        assert_eq!(code.matches("unlinkat").count(), 1, "{adapter}");
+        assert_eq!(
+            code.matches("allow(clippy::disallowed_methods)").count(),
+            1,
+            "{adapter}"
+        );
+    }
+    // The Linux adapter's dispatch lies in its product code, which the
+    // Linux guards scan (they stop at the first test attribute).
+    let linux = linux_sources();
+    let (_, product) = linux
+        .iter()
+        .find(|(rel, _)| rel == ADAPTERS[1])
+        .expect("Linux adapter not scanned");
+    assert_eq!(product.matches(DISPATCH).count(), 1);
     let lib = code_only(&std::fs::read_to_string(root.join("src/lib.rs")).unwrap());
     assert!(lib.lines().any(|l| l == "mod execute;"));
 }
@@ -176,7 +209,7 @@ fn product_sources_use_no_mutating_filesystem_api() {
         } else {
             code.to_owned()
         };
-        if !rel.starts_with("src/execute/") && rel != ADAPTER {
+        if !rel.starts_with("src/execute/") && !ADAPTERS.contains(&rel.as_str()) {
             for forbidden in [
                 "execute::",
                 "crate::execute",
@@ -281,6 +314,7 @@ fn linux_directories_are_opened_read_only() {
     const CONFIG: &str = "src/platform/linux/config.rs";
     const MOUNTS: &str = "src/platform/linux/mounts.rs";
     const PROCESSES: &str = "src/platform/linux/processes.rs";
+    const REMOVAL: &str = "src/platform/linux/removal.rs";
     let sources = linux_sources();
     assert!(sources.len() >= 3, "Linux provider sources not found");
     let mut opens = 0;
@@ -404,12 +438,23 @@ fn linux_directories_are_opened_read_only() {
     // (relative to a verified parent, and of an open descriptor), the
     // mount ID of a measured path, and the live observer's three (an open
     // descriptor, an `O_PATH` descriptor before it is opened, and a root
-    // entry relative to its verified parent), and the process observer's
-    // magic-link examination.
+    // entry relative to its verified parent), the process observer's
+    // magic-link examination and the removal adapter's one (`examine`: an
+    // entry relative to its verified parent, or an open descriptor). The
+    // adapter opens nothing itself: it reuses `open_path` and
+    // `open_admitted`.
     assert_eq!(
         (opens, path_opens, proc_reopens, leaves, examinations, magic),
-        (6, 1, 1, 3, 10, 1)
+        (6, 1, 1, 3, 11, 1)
     );
+    let removal = sources
+        .iter()
+        .find(|(rel, _)| rel == REMOVAL)
+        .map(|(_, code)| code)
+        .expect("Linux removal adapter not scanned");
+    assert!(call_args(removal, "rustix::fs::openat2(").is_empty());
+    assert_eq!(call_args(removal, "rustix::fs::statx(").len(), 1);
+    assert!(removal.contains("fn examine(dir: &OwnedFd, name: &CStr)"));
     // The only ioctl reads the inode flags of an open directory (name
     // confirmation in the live observer).
     let ioctls: Vec<_> = sources
@@ -463,6 +508,7 @@ fn mutation_scan_covers_the_linux_provider() {
         "mounts.rs",
         "live.rs",
         "processes.rs",
+        "removal.rs",
     ] {
         let rel = format!("src/platform/linux/{name}");
         assert!(linux.contains(&rel), "{rel} is not scanned");

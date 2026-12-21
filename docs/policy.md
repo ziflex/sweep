@@ -628,8 +628,8 @@ which rules can fire (docs/classification.md, *Platforms*).
   the removal-scope experiments behind the Sweep operation were run on
   macOS only. On both systems `plan` describes the snapshot and Review
   offers [live inspection](qualification.md). Neither authorizes removal.
-  The separate [manual operation](execution.md) currently has a Darwin
-  adapter only.
+  The separate [manual operation](execution.md) has Darwin and Linux
+  adapters. Neither reads a plan or this policy.
 
 **Why the inventory changed (Task 4b).**
 

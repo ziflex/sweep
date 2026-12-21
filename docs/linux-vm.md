@@ -75,8 +75,9 @@ stty -g >~/stty.before
    inspect the selection live. The result is *Insufficient*: application
    stop and writer absence stay indeterminate, so nothing is established
    and nothing is authorized.
-4. Press Esc twice, then `W`. The status line says
-   `Sweep is not available on Linux · the explorer is read-only`.
+4. Press Esc twice, then `W`. Nothing is marked, so the status line says
+   `Select entries before starting Sweep`. A Review selection is not a
+   mark, and Review never deletes.
 5. Press `q`. Then `echo $?` prints `0`, and
    `stty -g | cmp - ~/stty.before` prints nothing, because the terminal was
    restored.
@@ -103,7 +104,7 @@ the native tests and the separate bare explorer test as your ordinary user.
 sudo apt-get install -y jq python3 file
 cd ~/sweep
 mkdir -p ~/tmp && export TMPDIR=~/tmp    # fixtures on ext4, not tmpfs
-SWEEP_LIVE_FIXTURES=required cargo test --locked --all-targets
+SWEEP_LIVE_FIXTURES=required SWEEP_REMOVAL_FIXTURES=required cargo test --locked --all-targets
 cargo test --locked --test tui_pty -- --ignored --exact bare_sweep_on_a_terminal_opens_the_explorer
 ```
 
@@ -123,7 +124,7 @@ RUNNER_TEMP=$(mktemp -d "$HOME/sweep-ci.XXXXXXXX")
 export RUNNER_TEMP TMPDIR="$RUNNER_TEMP"
 export EXPECTED_MACHINE=aarch64 EXPECTED_ELF='ARM aarch64'
 export CARGO_TERM_COLOR=always CARGO_INCREMENTAL=0 RUST_BACKTRACE=1
-export SWEEP_LIVE_FIXTURES=required
+export SWEEP_LIVE_FIXTURES=required SWEEP_REMOVAL_FIXTURES=required
 ```
 
 Append the shell commands from the [Linux CI job](../.github/workflows/ci.yml)

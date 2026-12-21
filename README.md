@@ -5,9 +5,10 @@ Sweep scans in parallel, then lets you explore the results in your terminal.
 Jump from a large directory to the files inside it, see why Sweep recognizes an
 artifact and compare storage across projects without scanning again.
 
-Reports, marking and Cargo Review are read-only. The Apple silicon explorer
-also offers [permanent deletion](#optional-permanent-deletion) with explicit
-confirmation on writable local APFS. The Linux explorer is read-only.
+Reports, marking and Cargo Review are read-only. The explorer also offers
+[permanent deletion](#optional-permanent-deletion) with explicit
+confirmation: on Apple silicon with writable local APFS, and on Linux with
+writable local ext4.
 
 ## Install from source
 
@@ -171,9 +172,15 @@ and never authorize deletion. See [planning](docs/planning.md) and
 
 ## Optional permanent deletion
 
-Manual Sweep is available only in the native Apple silicon explorer on
-writable local APFS under an ordinary account. It uses ordinary marks.
-Cargo Review selections and live observations cannot start it.
+Manual Sweep is available only in the native explorer under an ordinary
+account, on one of these:
+
+- Apple silicon, writable local APFS;
+- Linux on any architecture, writable local ext4 without case folding, as
+  a user that is not root and holds no capabilities.
+
+It uses ordinary marks. Cargo Review selections and live observations
+cannot start it.
 
 1. Mark entries with Space. Open `4` to check them and remove unwanted
    marks with `-`. **A directory includes hidden and filtered descendants.**
@@ -219,9 +226,18 @@ cancellation and shutdown behavior.
 
 Sweep **0.1.0** targets macOS and Linux equally. Both offer source builds,
 target discovery, scanning, file rankings, artifact reports, planning, disk
-capacity and the interactive explorer with read-only Cargo inspection.
-See the [Linux requirements and command differences](docs/cli.md#linux).
+capacity, the interactive explorer with read-only Cargo inspection, and
+confirmed manual Sweep. See the
+[Linux requirements and command differences](docs/cli.md#linux).
 Windows is unsupported.
+
+Manual Sweep on Linux supports writable local ext4 without case folding.
+It refuses mount roots, cross-mount entries, read-only mounts and the
+[protected system paths](docs/execution.md#hard-protections). One
+implementation serves every Linux architecture. Its confined native
+tests have run on the hosts listed under
+[tested Linux hosts](docs/execution.md#tested-linux-hosts). CI runs them on
+x86-64 and arm64.
 
 **Proposed v1.0 targets** are macOS arm64 and Linux x86-64 and arm64.
 Release commitments depend on qualification. Current documentation covers
@@ -234,7 +250,9 @@ when provided, is for Apple silicon. Release notes name the macOS versions teste
 |---|---|
 | Packages | The release workflow builds an Apple silicon ZIP. Provide and verify Linux packaging, license notices and install checks for each distributed target. |
 | Cross-device traversal | Define accounting for pseudo-filesystems such as procfs and sysfs and verify boundary behavior before enabling the flag. For now, name each mounted filesystem explicitly. |
-| Manual deletion | Implement a private Linux adapter and verify the [execution safeguards](docs/execution.md#guarding-the-native-operation) with disposable native fixtures. |
+| Manual deletion on other filesystems | Linux deletion requires ext4. To add btrfs, XFS or another filesystem, qualify its creation times, mount and subvolume identities and name rules natively, extend the adapter's qualification and the [execution safeguards](docs/execution.md#guarding-the-native-operation), and add confined fixtures for it. |
+| Case-folded ext4 directories | Sweep refuses them because a deleted name could match a differently spelled entry. Supporting them needs exact-name verification through the filesystem's folding rules and native casefold fixtures. |
+| Protected bind-mount sources | An entry inside a bind mount is judged by its visible path, not by the protected tree it may come from. Resolve each bound parent's source from the mount table and apply the protection table to it. |
 
 Apple's important-write capacity estimate and the Darwin metadata switch
 are specific to macOS. Linux reports filesystem availability through `statvfs`.

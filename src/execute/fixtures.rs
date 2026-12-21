@@ -116,6 +116,7 @@ fn request(scan: &Arc<ScanResult>, paths: &[&Path]) -> Result<Request, Error> {
     Request::prepare(
         scan.clone(),
         Selection::capture(scan, 1, &ids),
+        Protection::Darwin,
         &CancelToken::new(),
     )
 }
@@ -756,7 +757,13 @@ fn permission_and_unsupported_object() {
             let entries = s.entry_points();
             let id = entries.find(pipe.as_os_str().as_bytes()).unwrap();
             let marks = Selection::capture(&s, 1, &[id].into());
-            let result = Request::prepare_with(s.clone(), marks, &CancelToken::new(), |_| {});
+            let result = Request::prepare_with(
+                s.clone(),
+                marks,
+                Protection::Darwin,
+                &CancelToken::new(),
+                |_| {},
+            );
             let Ok(Preparation::Blocked(blocked)) = result else {
                 panic!("FIFO approved: {result:?}")
             };
@@ -1017,9 +1024,10 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
     let account = home.to_owned();
     // Only the account lookup is synthetic. The same interactive grant,
     // scan driver, operation checks and native adapter run in the child.
-    t.rt.fixture_sweep(Arc::new(move || {
-        Ok(Box::new(Native::fixture(account.clone())?))
-    }));
+    t.rt.fixture_sweep(crate::execute::Native::fixture(
+        Protection::Darwin,
+        move || Ok(Box::new(Native::fixture(account.clone())?)),
+    ));
     assert!(t.settle());
     t
 }

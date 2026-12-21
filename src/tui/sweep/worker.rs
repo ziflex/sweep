@@ -3,9 +3,6 @@
 use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-pub(in crate::tui) type Factory =
-    Arc<dyn Fn() -> Result<Box<dyn engine::Backend>, engine::Error> + Send + Sync>;
-
 /// How long shutdown waits for a dispatched Sweep to report. Cancellation
 /// stops further steps, but a native call in progress cannot be recalled.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
@@ -52,9 +49,10 @@ enum Work {
         Arc<engine::Selection>,
         Option<Arc<Analysis>>,
         u16,
+        engine::Protection,
     ),
     Commit(
-        Factory,
+        engine::Native,
         Box<engine::Request>,
         engine::Selection,
         Affirmed,
@@ -121,7 +119,7 @@ fn serve(job: Job) {
         });
     };
     let reply = match work {
-        Work::Prepare(scan, selection, analysis, width) => {
+        Work::Prepare(scan, selection, analysis, width, protection) => {
             #[cfg(test)]
             if let Some((entered, release)) = prepare_gate {
                 let _ = entered.try_send(());
@@ -133,6 +131,7 @@ fn serve(job: Job) {
                 let prepared = engine::Request::prepare_with(
                     scan.clone(),
                     (*selection).clone(),
+                    protection,
                     &cancel,
                     |id| {
                         visited += 1;
@@ -144,7 +143,7 @@ fn serve(job: Job) {
                 let req = match prepared {
                     engine::Preparation::Ready(req) => req,
                     engine::Preparation::Blocked(b) => {
-                        let groups = Diagnostics::new(scan.clone(), b.groups);
+                        let groups = Diagnostics::new(scan.clone(), b.groups, protection);
                         engine::check(&cancel)?;
                         return Ok(Reply::Blocked(
                             selection.clone(),
@@ -168,11 +167,13 @@ fn serve(job: Job) {
             })();
             result.unwrap_or_else(|failure| {
                 let message = match failure.source {
-                    engine::CheckSource::Entry => blocked_reason(&scan, failure.error, None),
+                    engine::CheckSource::Entry => {
+                        blocked_reason(&scan, failure.error, None, protection)
+                    }
                     engine::CheckSource::Enclosing(Some(parent)) => format!(
                         "Enclosing directory · {} · {}",
                         path(&scan, parent),
-                        blocked_reason(&scan, failure.error, Some(parent))
+                        blocked_reason(&scan, failure.error, Some(parent), protection)
                     ),
                     engine::CheckSource::Enclosing(None) => {
                         "Enclosing directory outside scan · identity unavailable".into()
@@ -181,24 +182,17 @@ fn serve(job: Job) {
                 Reply::Blocked(selection, message, None)
             })
         }
-        Work::Commit(factory, req, selection, decision, retained, skipped) => {
+        Work::Commit(native, req, selection, decision, retained, skipped) => {
             let scan = req.scan().clone();
-            let report = engine::confirmed(
-                *req,
-                decision,
-                &selection,
-                || factory(),
-                &cancel,
-                |p| {
-                    let phase = match p.phase {
-                        engine::Phase::Removing => "Verifying and deleting",
-                        engine::Phase::Finished => "Finishing report",
-                    };
-                    send(phase, p.current, &|| {
-                        format!("{} / {} removed", p.removed, p.total)
-                    });
-                },
-            );
+            let report = engine::confirmed(*req, decision, &selection, &native, &cancel, |p| {
+                let phase = match p.phase {
+                    engine::Phase::Removing => "Verifying and deleting",
+                    engine::Phase::Finished => "Finishing report",
+                };
+                send(phase, p.current, &|| {
+                    format!("{} / {} removed", p.removed, p.total)
+                });
+            });
             let record = Arc::new(Record::new(report).with_skipped(skipped));
             let _ = retained.try_send(record.clone());
             // The retained receipt is already deliverable on early exit.
@@ -212,7 +206,8 @@ fn serve(job: Job) {
 
 pub(in crate::tui) struct Controller {
     pub slot: Option<Arc<TuiSlot>>,
-    factory: Option<Factory>,
+    // The session's policy and backend constructor, bound at setup.
+    native: Option<engine::Native>,
     jobs: Option<Sender<Job>>,
     pending: Option<engine::Request>,
     cancel: Option<CancelToken>,
@@ -234,7 +229,7 @@ impl Default for Controller {
     fn default() -> Self {
         Self {
             slot: None,
-            factory: None,
+            native: None,
             jobs: None,
             pending: None,
             cancel: None,
@@ -311,19 +306,39 @@ impl Controller {
 }
 
 impl Runtime {
+    /// Binds the native policy and its backend constructor to this
+    /// session, only for the matching native provider. Nothing is
+    /// constructed until a confirmed request reaches the worker.
     #[cfg(all(not(test), target_os = "macos", target_arch = "aarch64"))]
     pub(in crate::tui) fn enable_native<P: crate::platform::Provider>(&mut self) {
         use std::any::TypeId;
         if TypeId::of::<P>() == TypeId::of::<crate::platform::darwin::Darwin>() {
-            self.manual.factory = Some(Arc::new(engine::native));
-            self.app.sweep.available = true;
+            self.install_native(engine::Native::darwin());
         }
     }
 
+    /// The same binding for the Linux provider, on every architecture.
+    #[cfg(all(not(test), target_os = "linux"))]
+    pub(in crate::tui) fn enable_native<P: crate::platform::Provider>(&mut self) {
+        use std::any::TypeId;
+        if TypeId::of::<P>() == TypeId::of::<crate::platform::linux::Linux>() {
+            self.install_native(engine::Native::linux());
+        }
+    }
+
+    #[cfg(any(
+        test,
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn install_native(&mut self, native: engine::Native) {
+        self.app.sweep.native = Some(native.protection());
+        self.manual.native = Some(native);
+    }
+
     #[cfg(test)]
-    pub(crate) fn fixture_sweep(&mut self, factory: Factory) {
-        self.manual.factory = Some(factory);
-        self.app.sweep.available = true;
+    pub(crate) fn fixture_sweep(&mut self, native: engine::Native) {
+        self.install_native(native);
     }
 
     pub(in crate::tui) fn apply_sweep(&mut self) {
@@ -353,25 +368,21 @@ impl Runtime {
             }
             action => {
                 let Some(d) = &a.data else {
-                    return Err(reason(engine::Error::Stale));
+                    return Err(STALE.to_owned());
                 };
                 let r = &d.result;
                 if !a.sweep_matches() || !a.sweep_eligible() {
-                    return Err(reason(engine::Error::Stale));
+                    return Err(STALE.to_owned());
                 }
-                let selected = a
-                    .sweep
-                    .binding
-                    .clone()
-                    .ok_or_else(|| reason(engine::Error::Stale))?;
+                let selected = a.sweep.binding.clone().ok_or_else(|| STALE.to_owned())?;
                 let cancel = CancelToken::new();
                 if let Action::Commit(decision) = action {
-                    let factory = m.factory.clone().ok_or("Sweep unavailable")?;
+                    let native = m.native.clone().ok_or("Sweep unavailable")?;
                     let req = m
                         .pending
                         .take()
                         .filter(|req| req.matches(r, a.sweep.revision, &a.selection.set))
-                        .ok_or_else(|| reason(engine::Error::Stale))?;
+                        .ok_or_else(|| STALE.to_owned())?;
                     let (tx, report) = bounded(1);
                     if let Some(slot) = &m.slot
                         && !slot.retain_sweep(Retained {
@@ -383,7 +394,7 @@ impl Runtime {
                     }
                     if let Err(e) = m.start(
                         Work::Commit(
-                            factory,
+                            native,
                             Box::new(req),
                             engine::Selection::capture(r, a.sweep.revision, &a.selection.set),
                             decision,
@@ -399,8 +410,19 @@ impl Runtime {
                     }
                 } else {
                     m.pending = None;
+                    let protection = m
+                        .native
+                        .as_ref()
+                        .map(engine::Native::protection)
+                        .ok_or("Sweep unavailable")?;
                     m.start(
-                        Work::Prepare(r.clone(), selected, d.analysis.ready().cloned(), a.size.0),
+                        Work::Prepare(
+                            r.clone(),
+                            selected,
+                            d.analysis.ready().cloned(),
+                            a.size.0,
+                            protection,
+                        ),
                         cancel,
                     )?;
                 }
@@ -467,7 +489,7 @@ impl Runtime {
                 return;
             }
             if !self.app.sweep_matches() || !self.app.sweep_eligible() {
-                self.app.block_sweep(reason(engine::Error::Stale), None);
+                self.app.block_sweep(STALE.to_owned(), None);
                 return;
             }
             let a = &mut self.app;
@@ -488,7 +510,7 @@ impl Runtime {
                     }
                 }
                 Ok(Reply::Blocked(_, message, groups)) => return a.block_sweep(message, groups),
-                Ok(_) => return a.block_sweep(reason(engine::Error::Stale), None),
+                Ok(_) => return a.block_sweep(STALE.to_owned(), None),
                 Err(_) => return a.block_sweep("Preparation worker failed".into(), None),
             }
             self.app.sweep_resize();

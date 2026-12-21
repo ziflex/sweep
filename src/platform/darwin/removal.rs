@@ -5,8 +5,8 @@ use super::{
     meta_from_stat,
 };
 use crate::execute::{
-    Attempt, Backend, CheckSource, Error, InspectionFailure, Observation, Request, Step, check,
-    component, parent_id, protected,
+    Attempt, Backend, CheckSource, Error, InspectionFailure, Observation, Protection, Request,
+    Step, check, component, parent_id,
 };
 use crate::platform::Meta;
 use crate::scanner::CancelToken;
@@ -55,30 +55,7 @@ fn entry(fd: &OwnedFd, name: &CStr) -> Result<Meta, Error> {
 
 #[cfg(not(test))]
 fn account_home() -> Result<PathBuf, Error> {
-    let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut buf = vec![0u8; 65536];
-    let mut result = std::ptr::null_mut();
-    // SAFETY: record, result and buf are live writable storage until the lookup completes.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            rustix::process::getuid().as_raw(),
-            record.as_mut_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut result,
-        )
-    };
-    if rc != 0 || result != record.as_mut_ptr() {
-        return Err(Error::Protected);
-    }
-    // SAFETY: a successful lookup returned the address of the initialized record.
-    let home = unsafe { (*result).pw_dir };
-    if home.is_null() {
-        return Err(Error::Protected);
-    }
-    // SAFETY: pw_dir points to the NUL-terminated account field in the live scratch buffer.
-    let bytes = unsafe { CStr::from_ptr(home) }.to_bytes();
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    crate::platform::account::home(rustix::process::getuid().as_raw()).ok_or(Error::Protected)
 }
 
 fn verify_path(fd: &OwnedFd, expected: &Path) -> Result<(), Error> {
@@ -290,7 +267,7 @@ impl Native {
         let raw = path.file_name().ok_or(Error::Protected)?.as_bytes();
         if !path.is_absolute()
             || !component(raw)
-            || protected(&path)
+            || Protection::Darwin.protected(&path)
             || self.home.starts_with(&path)
             || n.object_id() == Some(self.home_id)
         {
@@ -570,6 +547,11 @@ fn observe(b: &Binding, n: Node<'_>) -> Observation {
 
 impl Backend for Native {
     fn begin(&mut self, request: &Request, cancel: &CancelToken) -> Result<(), Error> {
+        // `confirmed` pairs requests and backends by policy. Each step
+        // below applies the Darwin rules that preparation applied.
+        if request.protection() != Protection::Darwin {
+            return Err(Error::Internal);
+        }
         request.protect_home(&self.home, self.home_id, cancel)
     }
 

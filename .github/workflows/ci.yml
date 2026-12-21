@@ -132,8 +132,13 @@ jobs:
         shell: bash
         # The runner's ext4 lets the live observer confirm names and read
         # birth times: a live fixture that would skip elsewhere fails here.
+        # The runner is an ordinary account with Landlock, so the confined
+        # removal fixtures must run, not skip. TMPDIR keeps every fixture on
+        # the runner's ext4 even where /tmp is a tmpfs.
         env:
           SWEEP_LIVE_FIXTURES: required
+          SWEEP_REMOVAL_FIXTURES: required
+          TMPDIR: ${{ runner.temp }}
         run: |
           cargo test --locked --all-targets 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 scripts/miri.py --native-log "$RUNNER_TEMP/native.log"
@@ -142,14 +147,25 @@ jobs:
           for t in explore_draws_and_q_restores_the_terminal \
             forced_exit_waits_for_a_restoration_in_progress \
             terminal_capabilities_control_report_progress_and_exploration \
-            linux_explorer_offers_every_view_and_never_sweeps \
+            linux_explorer_offers_every_view_and_explains_sweep_availability \
             descriptors_directories_deleted_files_and_mappings \
             exit_during_inspection_loses_the_process \
             descriptor_bound_is_incomplete_coverage \
             denied_processes_are_counted \
             native_workflow_never_establishes_a_unit \
             linux_review_runs_one_live_inspection_and_never_sweeps \
-            linux_live_inspection_reports_and_restores; do
+            linux_live_inspection_reports_and_restores \
+            execute::linux_fixtures::native_removal \
+            execute::linux_fixtures::changes_protection_and_interruption \
+            execute::linux_fixtures::symlinked_home_protects_every_spelling \
+            execute::linux_fixtures::mount_lab_preserves_collisions \
+            execute::linux_fixtures::permission_and_unsupported_object \
+            execute::linux_fixtures::direct_roots_verify_parent_before_first_effect \
+            execute::linux_fixtures::wide_tree_and_deterministic_order \
+            execute::linux_fixtures::later_replacement_keeps_confirmed_prefix_and_unattempted_suffix \
+            execute::linux_fixtures::interactive_changed_ancestor \
+            execute::linux_fixtures::interactive_review_remaining \
+            execute::linux_fixtures::interactive_native_sweep; do
             grep -q "test $t ... ok" "$RUNNER_TEMP/native.log" || { echo "::error::$t did not pass"; exit 1; }
           done
           grep -q "probe_pty: selection contract held" "$RUNNER_TEMP/native.log" \
@@ -183,6 +199,16 @@ jobs:
             grep -q "test $t ... ok" "$log" || { echo "::error::$t did not pass"; exit 1; }
           done
           if grep -q "skipping:" "$log"; then echo "::error::a case was skipped"; exit 1; fi
+          # Manual Sweep across the same mounts, confined by Landlock to
+          # fresh directories inside the fixtures.
+          removal="$RUNNER_TEMP/removal-mounts.log"
+          SWEEP_LINUX_MOUNTS="$mounts" SWEEP_REMOVAL_FIXTURES=required cargo test --locked --lib \
+            execute::linux_fixtures::mounts -- --nocapture 2>&1 | tee "$removal"
+          grep -q "test execute::linux_fixtures::mounts_removal_boundaries ... ok" "$removal" \
+            || { echo "::error::mounts_removal_boundaries did not pass"; exit 1; }
+          grep -q "confined fixture completed" "$removal" \
+            || { echo "::error::the confined mount case did not complete"; exit 1; }
+          if grep -qE "skipping:|no casefold fixture" "$removal"; then echo "::error::a removal case was skipped"; exit 1; fi
       - name: Restricted procfs (PID namespace and hidepid, partial coverage)
         # Root only to create the namespace and the procfs instance; the
         # observer must report partial coverage in both, never unavailable.
@@ -210,6 +236,21 @@ jobs:
           file target/release/sweep | tee "$RUNNER_TEMP/file.txt"
           grep -qF ", $EXPECTED_ELF," "$RUNNER_TEMP/file.txt"
           sha256sum target/release/sweep
+      - name: Confined manual Sweep (release binary on a PTY, Landlock)
+        # The production binary removes marked entries from a fresh lab as
+        # the runner's ordinary account; any skip fails the step.
+        shell: bash
+        env:
+          SWEEP_REMOVAL_FIXTURES: required
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          cargo test --locked --test linux_sweep_pty -- --ignored --exact release_smoke --nocapture \
+            2>&1 | tee "$RUNNER_TEMP/sweep-pty.log"
+          grep -q "test release_smoke ... ok" "$RUNNER_TEMP/sweep-pty.log" \
+            || { echo "::error::release_smoke did not pass"; exit 1; }
+          grep -q "the release binary removed the marked entries" "$RUNNER_TEMP/sweep-pty.log" \
+            || { echo "::error::the release smoke did not run"; exit 1; }
+          if grep -q "skipping:" "$RUNNER_TEMP/sweep-pty.log"; then echo "::error::release smoke skipped"; exit 1; fi
       - name: CLI smoke (release binary, read-only parity)
         shell: bash
         run: |

@@ -2,11 +2,12 @@
 
 The keyboard-driven explorer uses one immutable result to navigate, sort,
 filter, search, inspect and mark entries. Marking changes nothing on disk.
-Only [manual Sweep](#manual-sweep) on Apple silicon with writable local
-APFS can delete entries, after explicit confirmation. Rescans and live
-inspections make new observations. Cargo Review cannot delete anything.
-The [Linux explorer](#linux) is currently read-only. Its live inspection
-reads metadata, the mount table and `/proc`.
+Only [manual Sweep](#manual-sweep) can delete entries, after explicit
+confirmation: on Apple silicon with writable local APFS, and on
+[Linux](#linux) with writable local ext4 without case folding. Rescans
+and live inspections make new observations. Cargo Review cannot delete
+anything. The Linux live inspection reads metadata, the mount table and
+`/proc`.
 
 ```bash
 sweep                         # explore the default targets in Midnight
@@ -403,8 +404,9 @@ scan has settled. The separate post-Sweep refresh runs its own scan.
 ## Keymap
 
 The manual Sweep, report replay and post-removal refresh controls below
-apply to the [native Apple silicon workflow](#manual-sweep). On [Linux](#linux),
-`W` explains that removal is unavailable and never starts preparation.
+apply to the [native workflow](#manual-sweep) on Apple silicon and Linux.
+In a session without the native adapter, `W` explains why Sweep is
+unavailable and never starts preparation.
 
 | Key | Action |
 |---|---|
@@ -450,13 +452,20 @@ can never run commands. The manual confirmation also ignores paste.
 
 ## Manual Sweep
 
-Manual Sweep requires the native Apple silicon explorer on writable local
-APFS with ordinary account permissions. Other providers and unsupported
-architectures show **Sweep unavailable**. The snapshot can block an
-unsupported object, incomplete selection or protected path. Account,
-home, volume and current filesystem checks begin after confirmation.
-There is no override. Read the
-[full protection table and filesystem risks](execution.md) before use.
+Manual Sweep requires the native explorer with ordinary account
+permissions on one of these:
+
+- Apple silicon, writable local APFS;
+- Linux on any architecture, writable local ext4 without case folding.
+  The account must not be root, its real and effective IDs must match,
+  and it must hold no capabilities.
+
+Other providers and unsupported sessions show **Sweep unavailable** with
+the requirement. The snapshot can block an unsupported object, incomplete
+selection or protected path. Account, home, volume and current filesystem
+checks begin after confirmation. There is no override. Read the
+[protection tables and filesystem risks](execution.md#hard-protections)
+for your system before use.
 
 1. **Mark ordinary entries.** Press Space in the explorer or another
    ordinary entry list. Open `4` to check the selection. Space or `-`
@@ -484,6 +493,8 @@ There is no override. Read the
    1970 can pass when macOS [explicitly reports the epoch](execution.md#epoch-creation-times).
    Modification time can differ. Sweep verifies the evidence again after
    confirmation, including for a scanned folder containing a marked child.
+   On Linux there is no epoch exception. A filesystem without creation
+   times, such as ext4 formatted with 128-byte inodes, cannot pass.
 
    - **`s` Review remaining** skips each whole blocked folder and every
      mark inside it, including hidden or filtered entries. Read **Skipped
@@ -978,7 +989,8 @@ out of the product. Verify restoration on exit, including during live
 inspection. Only run the ignored bare invocation on an isolated host
 (`cargo test --locked --test tui_pty -- --ignored`). It reads system default
 targets even with a synthetic home. For confirmed removal follow the
-[confined release procedure](execution.md#production-release-on-a-pseudoterminal).
+confined release procedure for [macOS](execution.md#production-release-on-a-pseudoterminal)
+or [Linux](execution.md#linux-release-on-a-pseudoterminal).
 
 ## Performance
 
@@ -1070,20 +1082,24 @@ Files (`3`), the artifacts view with Linux labels (`6`) and Cargo Review
 (`7`, `p`). The ecosystem filter cycles through the ecosystems that can
 occur on Linux. Terminal handling, signals and restoration are the same.
 
-The current Linux explorer is read-only.
-
-* **No Sweep.** Marks build a selection for its figures only. The
-  Selection header says nothing is deleted, the footer offers no `W`, and
-  `W` leaves the selection and the screen unchanged with the message
-  `Sweep is not available on Linux · the explorer is read-only`.
+* **Manual Sweep** works as described [above](#manual-sweep), with
+  the [Linux protections](execution.md#hard-protections). An interactive
+  terminal session installs the Linux removal adapter. Without one, `W`
+  leaves the selection and the screen unchanged with the message
+  `Sweep unavailable · requires the native Linux explorer and writable local ext4`.
+  An entry on another filesystem, on a read-only mount, in a case-folded
+  directory or across a mount boundary stops with
+  `Requires writable local ext4 without case folding or mount boundaries`.
+  A mount root is refused, but an item inside another ext4 mount is
+  eligible when its own parent qualifies.
 * **Live inspection.** Review prepares, filters, selects and summarizes
   potential Cargo units as on macOS, and `L` in the summary inspects the
   selection with the Linux observers: an identity-verified directory walk,
   the mount table and one bounded `/proc` inventory
   ([Linux qualification](qualification.md#linux)). As on macOS no unit can
   be established; `x` cancels, and a completed rescan retires the result.
-* **Help** omits the Sweep, report and refresh keys, and its notes name
-  reflinks instead of APFS clones.
+* **Help** lists the same Sweep, report and refresh keys as on macOS,
+  and its notes name reflinks instead of APFS clones.
 * **Diagnostics** (`e`) works as on macOS. *Operation not permitted*
   names a security module (SELinux, AppArmor), a sandbox or another
   system rule instead of privacy controls. An immutable or append-only

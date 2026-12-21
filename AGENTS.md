@@ -14,11 +14,12 @@ API. Measuring or recognizing an artifact grants no permission. Only manual
 Sweep can delete, and Sweep owns the operation. Never delegate cleanup to
 a command, tool or application.
 
-**Linux cleanup can be implemented. This revision cannot delete on Linux.**
-Today only the native macOS arm64 explorer on writable local APFS can
-dispatch removal. A feature PR can introduce a private native adapter with
-its narrowly reviewed [guard changes](docs/execution.md#guarding-the-native-operation)
-and disposable native tests. Read the
+Two private native adapters can dispatch removal: the macOS arm64
+explorer on writable local APFS and the Linux explorer on writable local
+ext4 without case folding. Each session binds its protection policy to
+its own adapter. Another adapter or filesystem needs its own narrowly
+reviewed [guard changes](docs/execution.md#guarding-the-native-operation)
+and disposable confined native tests. Read the
 [execution contract](docs/execution.md) before changing this path.
 
 - Only `tui::sweep` can request one-shot authorization from the private

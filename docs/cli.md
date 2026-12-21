@@ -51,8 +51,9 @@ and the Cargo copy with `cargo uninstall sweep`.
 
 Sweep runs on x86-64 and arm64 Linux with glibc and Linux 5.8 or later: the kernel must
 offer `openat2` with `RESOLVE_NO_SYMLINKS` and `statx` with `STATX_MNT_ID`,
-or every scanning command exits 1 naming the missing call. The current
-Linux build has no deletion path.
+or every scanning command exits 1 naming the missing call. No command
+deletes. Only the explorer's confirmed [manual Sweep](tui.md#linux) does,
+on writable local ext4.
 
 This release offers the [explorer](tui.md#linux) (bare `sweep` on an
 interactive terminal, `sweep explore [PATH...]`), default-target reports
@@ -90,10 +91,10 @@ Bare `sweep` requires terminal input **and** output with `TERM` other than
 `dumb` to open the explorer. An explicit `--json`, `--top`, `--depth` or
 `--no-progress` selects a report. `sweep explore` needs a supported terminal
 and exits 1 if it cannot use one. Use at least 40 columns by 10 rows.
-The explorer's optional [manual Sweep](tui.md#manual-sweep) requires
-the native Apple silicon explorer, writable local APFS, ordinary marks
-and a separate confirmation. Reports, Review and live
-inspection have no removal command.
+The explorer's optional [manual Sweep](tui.md#manual-sweep) requires the
+native explorer, ordinary marks and a separate confirmation, on writable
+local APFS on Apple silicon or on writable local ext4 on Linux. Reports,
+Review and live inspection have no removal command.
 
 Both interactive launch forms use Midnight by default. To use your terminal’s
 colors for one session, run `sweep --no-theme` or add `--no-theme` to

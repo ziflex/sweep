@@ -615,6 +615,38 @@ execute::tests::protected_root_blocks_only_its_group_without_live_checks
 execute::tests::unknown_parent_identity_refuses_the_whole_request
 execute::tests::whole_request_veto_and_cooperative_stop
 
+A native-policy Judge each system's protected paths by components without case folding, keep one system's table from judging the other's paths, and carry the preparing policy in the request.
+execute::tests::darwin_rules_never_judge_linux_paths
+execute::tests::linux_protection_matrix
+execute::tests::requests_carry_the_policy_that_prepared_them
+
+A linux-removal Decide Linux removal from synthetic records: writable ext4 qualification, mount-root and mount-ID boundaries, identity evidence, parent drift, ordinary accounts and errno causes, without native calls.
+platform::linux::removal::tests::examinations_without_identity_evidence_are_incomplete
+platform::linux::removal::tests::mount_roots_and_other_mounts_are_boundaries
+platform::linux::removal::tests::only_ordinary_accounts_may_remove
+platform::linux::removal::tests::only_writable_ext4_qualifies
+platform::linux::removal::tests::open_and_admission_errors_name_their_cause
+platform::linux::removal::tests::parents_keep_their_mount_and_stamp
+platform::linux::removal::tests::same_object_needs_device_inode_and_mount
+
+native accounts The account database lookup (getpwuid_r through NSS) and this process's IDs and capabilities are unavailable in isolation. The account decision runs under Miri in linux-removal.
+platform::account::tests::database_home_is_absolute_and_unknown_ids_have_none
+platform::linux::removal::tests::restricted_accounts_and_relative_homes_get_no_backend
+
+native removal-fixtures Re-executes the test binary under Landlock and removes real entries on ext4; the mount case needs privileged fixtures. Portable coverage: manual-removal, native-policy and linux-removal.
+execute::linux_fixtures::changes_protection_and_interruption
+execute::linux_fixtures::direct_roots_verify_parent_before_first_effect
+execute::linux_fixtures::interactive_changed_ancestor
+execute::linux_fixtures::interactive_native_sweep
+execute::linux_fixtures::interactive_review_remaining
+execute::linux_fixtures::later_replacement_keeps_confirmed_prefix_and_unattempted_suffix
+execute::linux_fixtures::mount_lab_preserves_collisions
+execute::linux_fixtures::mounts_removal_boundaries
+execute::linux_fixtures::native_removal
+execute::linux_fixtures::permission_and_unsupported_object
+execute::linux_fixtures::symlinked_home_protects_every_spelling
+execute::linux_fixtures::wide_tree_and_deterministic_order
+
 A manual-confirmation Confirm only after visible deliberate choice and preserve indeterminate effects independently of counts.
 tui::sweep::tests::confirmation_needs_two_rendered_states
 tui::sweep::tests::early_focus_keys_disarm_delete
@@ -701,6 +733,8 @@ tui::sweep::tests::forced_exit_prefers_an_arrived_report
 tui::sweep::tests::narrow_report_exposes_every_continuation
 tui::sweep::tests::report_resize_preserves_the_last_page_until_navigation
 tui::sweep::tests::repeated_reports_release_previous_arenas_and_reuse_worker
+tui::sweep::tests::linux_session_sweeps_and_explains_its_own_boundary
+tui::sweep::tests::policy_mismatch_refuses_before_any_backend_exists
 
 A report-navigation Check bidirectional viewport indexing and escaped byte anchors across width changes without a terminal.
 tui::sweep::rows::tests::navigation_is_bounded_by_the_viewport

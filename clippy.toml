@@ -1,7 +1,8 @@
 # Read-only guard (replaces the Go prototype's internal/guard test).
-# Deny every call below. The private Darwin removal adapter allows only
-# its single authorized dispatch statement. tests/readonly.rs checks the
-# exact call site and the absence of entry points in read-only components.
+# Deny every call below. Each private native removal adapter (Darwin and
+# Linux, `platform::*::removal`) allows only its single authorized
+# dispatch statement. tests/readonly.rs checks the exact call sites and the
+# absence of entry points in read-only components.
 disallowed-methods = [
   { path = "std::fs::remove_file", reason = "sweep is read-only" },
   { path = "std::fs::remove_dir", reason = "sweep is read-only" },
