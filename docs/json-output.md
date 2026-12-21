@@ -315,9 +315,19 @@ sum the figures of entries with the same `device`.
 | Code | Meaning |
 |---|---|
 | 0 | success (including scans limited by permissions; see `scan.complete`) |
-| 1 | error: explicitly requested path missing, nothing to scan, volume list unreadable (`disk` without paths), internal error |
+| 1 | Error, including a missing explicit path, nothing to scan, an unreadable volume list (`disk` without paths), an internal error or a failed stdout write or flush. |
 | 2 | usage error (bad flag, unparsable size, `--follow-symlinks`, ...) |
 | 130 | Interrupted. During traversal, `scan` and `files` can emit a partial document with `scan.interrupted` set. Discovery can stop before output. Do not expect partial `artifacts` or `plan` documents. |
+
+Sweep checks writes and the final stdout flush for reports, help and version.
+A broken pipe leaves the command's status unchanged and adds no diagnostic.
+For other output failures, Sweep changes exit 0 to 1 and preserves exits 1,
+2 and 130. It prints the command's diagnostics first, then reports the first
+stdout failure once on stderr, including the underlying error.
+
+Discard a redirected file after a stdout failure. A successful flush does
+not guarantee durable storage. A valid document can still describe an
+incomplete scan.
 
 Default discovery omits absent targets from completeness. If all are
 absent, `scan` exits 1 without a document. Interruption during discovery

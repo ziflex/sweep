@@ -862,13 +862,18 @@ token and the process token before and after spawn and during supervision.
 The explorer gives each generation its own token so a retry can run while
 the previous discovery is winding down.
 
-On return from CLI dispatch the binary calls `cli::Probes::shutdown`,
-which closes admission under the same short lock used to acquire a
-completion sender. It cancels the process
-token and gives all admitted supervisors one shared second to finish.
+After dispatch, the binary runs `cli::Probes::shutdown` through the CLI's
+shutdown callback. It closes admission under the same short lock used to
+acquire a completion sender. It cancels the process token and gives all
+admitted supervisors one shared second to finish.
 Each holds a sender through reaping. A callback retained by an abandoned
 configuration read holds no sender after admission closes. The lock is
 never held over a spawn, a wait or a filesystem operation.
+
+The CLI keeps the command status separate from the stdout write result.
+It settles the status before shutdown cancels the token, then flushes stdout
+after the probe wait. This preserves the [exit code and diagnostics](json-output.md#exit-codes)
+when a partial report also fails to reach its destination.
 
 The listener stays active throughout. Forced exit skips the probe wait
 and can interrupt a supervisor before it signals the group, leaving even
@@ -1109,6 +1114,7 @@ and multiple unsafe operations per block.
 | Darwin process sampler (release PTY tests only) | proc_pidinfo task and descriptor samples | The supervisor samples its own child. Require a full task record and whole descriptor records within a fixed array. Reject saturated samples. |
 | `platform/darwin/processes.rs` (test child and observer) | `mmap`, one volatile byte read, `munmap`, `fcntl(F_SETLK/F_GETLK)` | Own 4096-byte fixture files. Check each mapping and keep it valid through the read. Unmap each once. The child locks its fixture and the observer queries the conflict using its own fd and a native flock buffer. |
 | `tests/linux_processes.rs` (fixture child only, 2) | `mmap` | Own 4096-byte fixture file opened read-write and a checked result. The shared mapping stays valid until the child exits; nothing reads through it. |
+| `tests/cli.rs` (file limit child only) | `signal(SIGXFSZ, SIG_IGN)` | Only the disposable child changes its signal disposition. The ignore setting installs no callback and survives exec. Check the result before starting Sweep. |
 | `platform/account.rs` (Darwin and Linux removal) | `getpwuid_r`, account record field and `CStr::from_ptr` | Check the result pointer and status before borrowing the account home from the live buffer. |
 | `platform/darwin/attributes.rs` | `getattrlistat` | Live directory descriptor and terminated component, initialized attribute list, fixed writable buffer. Parse the returned length and attribute masks and compare the stored name. |
 | `platform/darwin/removal.rs` | `fcntl(F_GETPATH)`, `fsid_t` conversion | Live directory descriptor, fixed output buffer with checked length, two Darwin 32-bit words. |

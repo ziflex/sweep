@@ -7,6 +7,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -73,6 +74,13 @@ impl Env {
     }
 
     fn run_with(&mut self, cancel: CancelToken, args: &[&str]) -> i32 {
+        let mut out = Vec::new();
+        let code = self.run_to(cancel, args, &mut out);
+        self.out = String::from_utf8(out).unwrap();
+        code
+    }
+
+    fn run_to(&mut self, cancel: CancelToken, args: &[&str], out: &mut dyn Write) -> i32 {
         let fs = self.fs.clone();
         let providers = self.providers.clone();
         let factory = move |b: Option<&str>| match b {
@@ -126,7 +134,6 @@ impl Env {
                 None => Ok(self.volumes.clone()),
             }
         };
-        let mut out = Vec::new();
         let mut err = Diagnostics {
             bytes: Vec::new(),
             cancel_on_clear: self.cancel_after_scan.then(|| cancel.clone()),
@@ -135,7 +142,7 @@ impl Env {
             let mut d = Deps {
                 platform: self.platform,
                 provider: &factory,
-                stdout: &mut out,
+                stdout: out,
                 stderr: &mut err,
                 getenv,
                 read_file,
@@ -159,7 +166,6 @@ impl Env {
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             cli::run(&mut d, &args)
         };
-        self.out = String::from_utf8(out).unwrap();
         self.err = String::from_utf8(err.bytes).unwrap();
         code
     }
@@ -1677,6 +1683,129 @@ fn linux_help_names_no_macos_location() {
     assert!(e.out.is_empty());
 }
 
+// ---------------------------------------------------------- stdout errors
+
+const WRITE_ERROR: &str = "sweep: failed to write stdout: write rejected\n";
+const FLUSH_ERROR: &str = "sweep: failed to flush stdout: flush rejected\n";
+
+#[derive(Default)]
+struct FaultyOutput {
+    after_first_byte: Option<io::ErrorKind>,
+    on_flush: Option<io::ErrorKind>,
+    bytes: Vec<u8>,
+    flushes: usize,
+}
+
+impl Write for FaultyOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(kind) = self.after_first_byte {
+            if !self.bytes.is_empty() {
+                return Err(io::Error::new(kind, "write rejected"));
+            }
+
+            return self.bytes.write(&buf[..buf.len().min(1)]);
+        }
+
+        self.bytes.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+
+        if let Some(kind) = self.on_flush {
+            return Err(io::Error::new(kind, "flush rejected"));
+        }
+
+        Ok(())
+    }
+}
+
+#[test]
+fn stdout_errors_in_reports_help_and_version() {
+    use io::ErrorKind::{BrokenPipe, Other};
+
+    let mut env = Env::new();
+    for args in [
+        &["scan", "/home/u/proj"][..],
+        &["scan", "--json", "/home/u/proj"],
+        &["files", "--json", "--min-size", "0", "/home/u/proj"],
+        &["--help"],
+        &["version"],
+    ] {
+        for (write, flush, code, diagnostic) in [
+            (None, Some(Other), 1, FLUSH_ERROR),
+            (Some(Other), None, 1, WRITE_ERROR),
+            (Some(Other), Some(Other), 1, WRITE_ERROR),
+            (Some(Other), Some(BrokenPipe), 1, WRITE_ERROR),
+            (Some(BrokenPipe), None, 0, ""),
+            (None, Some(BrokenPipe), 0, ""),
+        ] {
+            let mut out = FaultyOutput {
+                after_first_byte: write,
+                on_flush: flush,
+                ..Default::default()
+            };
+            let actual = env.run_to(CancelToken::new(), args, &mut out);
+            assert_eq!(actual, code, "{args:?} {write:?} {flush:?}");
+            assert_eq!(env.err, diagnostic, "{args:?}");
+            assert_eq!(out.flushes, 1);
+
+            if write.is_some() {
+                assert_eq!(out.bytes.len(), 1);
+            } else {
+                assert!(out.bytes.len() > 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn stdout_errors_follow_the_primary_diagnostic_and_preserve_status() {
+    use io::ErrorKind::{BrokenPipe, Other};
+
+    let mut env = Env::new();
+    for (args, code) in [
+        (&["scan", "/nope"][..], 1),
+        (&["--bogus"], 2),
+        (&["scan", "/home/u/proj"], 130),
+        (&["files", "--json", "/home/u/proj"], 130),
+    ] {
+        let cancel = CancelToken::new();
+
+        if code == 130 {
+            cancel.cancel();
+        }
+
+        assert_eq!(env.run_with(cancel.clone(), args), code);
+        let primary = env.err.clone();
+        assert!(!primary.is_empty());
+
+        if code == 130 {
+            assert_eq!(primary, "sweep: interrupted: results are partial\n");
+        }
+
+        for (write, flush, extra) in [
+            (None, Some(Other), FLUSH_ERROR),
+            (None, Some(BrokenPipe), ""),
+            (Some(Other), Some(Other), WRITE_ERROR),
+            (Some(BrokenPipe), None, ""),
+        ] {
+            if code == 2 && write.is_some() {
+                continue; // Usage has no stdout to write.
+            }
+
+            let mut out = FaultyOutput {
+                after_first_byte: write,
+                on_flush: flush,
+                ..Default::default()
+            };
+            assert_eq!(env.run_to(cancel.clone(), args, &mut out), code);
+            assert_eq!(env.err, format!("{primary}{extra}"), "{args:?}");
+            assert_eq!(out.flushes, 1);
+        }
+    }
+}
+
 // ------------------------------------------------------------ real binary
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1689,6 +1818,125 @@ fn tmp() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let p = std::fs::canonicalize(d.path()).unwrap();
     (d, p)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod redirected_stdout {
+    use super::{Value, bin, io, tmp};
+    use rustix::process::{Resource, Rlimit, setrlimit};
+    use std::fs;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    const LIMIT: usize = 512;
+    const CHILD: &str = "SWEEP_FILE_LIMIT_CASE";
+    const CASES: &[&[&str]] = &[
+        &["scan", "--json", "small"],
+        &["files", "--json", "--min-size", "0", "small"],
+        &["files", "--json", "--min-size", "0", "--top", "0", "large"],
+    ];
+
+    // Re-exec the test binary so the parent keeps its limits and signal
+    // handlers. Replace this child with Sweep so its exit status is observed
+    // directly. Only Sweep's stdout goes to the file, never libtest's.
+    fn limited_child(args: &[&str]) -> ! {
+        let file = fs::File::create_new("limited.json").unwrap();
+        setrlimit(
+            Resource::Fsize,
+            Rlimit {
+                current: Some(LIMIT as u64),
+                maximum: Some(LIMIT as u64),
+            },
+        )
+        .unwrap();
+        // SAFETY: only this disposable child changes the disposition of
+        // SIGXFSZ. SIG_IGN installs no callback and survives exec.
+        let previous = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        assert_ne!(previous, libc::SIG_ERR);
+
+        let error = bin().args(args).stdout(file).env_remove(CHILD).exec();
+        panic!("could not exec sweep: {error}");
+    }
+
+    #[test]
+    fn file_limit() {
+        if let Ok(index) = std::env::var(CHILD) {
+            limited_child(CASES[index.parse::<usize>().unwrap()]);
+        }
+
+        let capacity = io::BufWriter::new(io::sink()).capacity();
+        for (index, args) in CASES.iter().enumerate() {
+            let (_dir, root) = tmp();
+            let name = *args.last().unwrap();
+            let large = name == "large";
+            let fixture = root.join(name);
+            fs::create_dir(&fixture).unwrap();
+
+            for i in 0..if large { 128 } else { 1 } {
+                fs::write(fixture.join(format!("entry-{i:03}.bin")), b"fixture").unwrap();
+            }
+
+            let control = bin()
+                .current_dir(&root)
+                .env("HOME", &root)
+                .args(*args)
+                .stdout(fs::File::create(root.join("control.json")).unwrap())
+                .output()
+                .unwrap();
+            assert_eq!(control.status.code(), Some(0), "{control:?}");
+            assert!(control.stderr.is_empty());
+            let bytes = fs::read(root.join("control.json")).unwrap();
+            let report: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(report["schema_version"], 1);
+            assert_eq!(report["kind"], args[0]);
+            assert!(bytes.len() > LIMIT);
+
+            if large {
+                assert!(bytes.len() > capacity);
+            } else {
+                assert!(bytes.len() < capacity);
+            }
+
+            let limited = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "redirected_stdout::file_limit"])
+                .current_dir(&root)
+                .env("HOME", &root)
+                .env(CHILD, index.to_string())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(limited.stderr).unwrap();
+            let partial = fs::read(root.join("limited.json")).unwrap();
+            assert!(!partial.is_empty() && partial.len() <= LIMIT && partial.len() < bytes.len());
+            assert!(serde_json::from_slice::<Value>(&partial).is_err());
+            assert_eq!(limited.status.code(), Some(1), "{args:?}: {stderr}");
+            assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            let action = if large { "write" } else { "flush" };
+            let prefix = format!("sweep: failed to {action} stdout: ");
+            assert!(
+                stderr
+                    .strip_prefix(&prefix)
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_reader() {
+        let (_dir, root) = tmp();
+        let (reader, writer) = io::pipe().unwrap();
+        // No reader can race with the child's first write.
+        drop(reader);
+        let output = bin()
+            .args(["scan", "--json"])
+            .arg(&root)
+            .env("HOME", &root)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
