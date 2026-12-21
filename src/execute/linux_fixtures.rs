@@ -1092,6 +1092,11 @@ fn supervise_mounts(name: &str, body: fn(&MountLab)) {
         return skip(&why);
     }
     let dir = fs::canonicalize(dir).unwrap();
+    // The boundary case scans the entire bind, including sibling labs.
+    // Serialize supervisors on this fixture through setup, child execution
+    // and cleanup. The confined child never acquires or inherits the lock.
+    let lab_lock = fs::File::open(&dir).unwrap();
+    lab_lock.lock().unwrap();
     let m = MountLab {
         lab: format!("sweep-removal-{}-{name}", std::process::id()),
         dir,
