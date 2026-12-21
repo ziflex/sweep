@@ -5,7 +5,9 @@ use crate::report::{format_bytes, format_ucount};
 use crate::scanner::Progress;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 /// `$COLUMNS` if it is at least 40, else 100.
 pub(super) fn terminal_width(getenv: &dyn Fn(&str) -> Option<String>) -> usize {
@@ -27,7 +29,7 @@ fn stall_hint(platform: Platform) -> &'static str {
 
 pub(super) struct Printer<'a> {
     w: &'a mut dyn Write,
-    home: PathBuf,
+    home: Option<&'a Path>,
     width: usize,
     platform: Platform,
     drawn: bool,
@@ -36,7 +38,7 @@ pub(super) struct Printer<'a> {
 impl<'a> Printer<'a> {
     pub(super) fn new(
         w: &'a mut dyn Write,
-        home: PathBuf,
+        home: Option<&'a Path>,
         width: usize,
         platform: Platform,
     ) -> Printer<'a> {
@@ -53,7 +55,10 @@ impl<'a> Printer<'a> {
     /// prefix test, turning `/Users/bobby` into `~by` for home `/Users/bob`).
     fn abbreviate(&self, p: &Path) -> String {
         let s = p.as_os_str().as_bytes();
-        let h = self.home.as_os_str().as_bytes();
+        let h = self
+            .home
+            .map(|p| p.as_os_str().as_bytes())
+            .unwrap_or_default();
         if !h.is_empty() && (s == h || (s.starts_with(h) && s.get(h.len()) == Some(&b'/'))) {
             return format!("~{}", String::from_utf8_lossy(&s[h.len()..]));
         }
@@ -128,7 +133,12 @@ mod tests {
     fn line_is_sanitized_truncated_and_abbreviated() {
         let mut out = Vec::new();
         {
-            let mut p = Printer::new(&mut out, PathBuf::from("/Users/bob"), 40, Platform::Darwin);
+            let mut p = Printer::new(
+                &mut out,
+                Some(Path::new("/Users/bob")),
+                40,
+                Platform::Darwin,
+            );
             p.update(&Progress {
                 entries: 1234,
                 current: Some(PathBuf::from("/Users/bob/evil\x1b[2Jname")),
@@ -143,10 +153,14 @@ mod tests {
         assert!(body.ends_with('…'));
         assert!(body.contains("1,234"));
 
+        let mut out = Vec::new();
+        let p = Printer::new(&mut out, None, 100, Platform::Linux);
+        assert_eq!(p.abbreviate(Path::new("/r/cache")), "/r/cache");
+
         let stalled = |platform, home: &str, path: &str| {
             let mut out = Vec::new();
             {
-                let mut p = Printer::new(&mut out, PathBuf::from(home), 200, platform);
+                let mut p = Printer::new(&mut out, Some(Path::new(home)), 200, platform);
                 p.update(&Progress {
                     stalled: vec![Stall {
                         path: PathBuf::from(path),

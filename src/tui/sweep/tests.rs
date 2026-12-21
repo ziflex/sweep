@@ -293,7 +293,11 @@ fn fixture_case(fs: Arc<MemFs>, behavior: Behavior, block: bool) -> Case {
 }
 
 fn configured_case(fs: Arc<MemFs>, behavior: Behavior, block: bool, cfg: Config) -> Case {
-    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, env(), 100, 18);
+    let driver = DriverEnv {
+        home: cfg.home.clone(),
+        ..env()
+    };
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, driver, 100, 18);
     assert!(t.settle());
     let calls = Arc::new(AtomicUsize::new(0));
     let (tx, entered) = bounded(1);

@@ -160,7 +160,7 @@ pub(super) fn inspect(
         let obs = c.single_observation().ok_or_else(expired)?;
         let root = obs.assessment.node;
         let locs = plan.locations.clone();
-        let excluded = crate::scanner::Exclude::new(&scan.info().exclude)
+        let excluded = crate::scanner::Exclude::for_scan(scan)
             .map_err(|_| (Reason::InspectionFailed, subject.clone()))?;
         let mut scope =
             Scope::new(scan, topology, root, dirs, unit, observed, stop).ok_or_else(|| {
@@ -459,8 +459,16 @@ pub(super) fn inspect(
         // The confirmed live subset may omit a previously registered location.
         // Also retain restrictive results under the reviewed context in that
         // case. Only complete live evidence can confirm correspondence.
-        let fallback = (replay_locations.targets.len() < locs.locations.targets.len())
-            .then_some(&locs.locations);
+        let reviewed = &locs.locations;
+        let lost_home = !reviewed.home.is_empty() && replay_locations.home.is_empty();
+        let lost_target = reviewed.targets.iter().any(|(id, path, _)| {
+            !path.is_empty()
+                && !replay_locations
+                    .targets
+                    .iter()
+                    .any(|(current, p, _)| current == id && !p.is_empty())
+        });
+        let fallback = (lost_home || lost_target).then_some(reviewed);
         let mut replay = |scoped: &crate::storage::ScanResult, compare| -> Result<(), Failure> {
             for locations in std::iter::once(&replay_locations).chain(fallback) {
                 let labels = classify(scoped, locations, 0, stop)

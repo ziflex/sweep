@@ -37,6 +37,8 @@ struct Fixture {
     alias_calls: AtomicUsize,
     locations: Option<Locations>,
     registry: Option<RegistryContext>,
+    registry_calls: AtomicUsize,
+    next_registry: Option<RegistryContext>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -54,6 +56,8 @@ impl Fixture {
             alias_calls: AtomicUsize::new(0),
             locations: None,
             registry: None,
+            registry_calls: AtomicUsize::new(0),
+            next_registry: None,
         };
         let m = |ino, kind| Meta {
             kind,
@@ -186,6 +190,11 @@ impl FileObserver for Fixture {
         Ok(RootBinding { entry, parents })
     }
     fn live_registry(&self, _: &dyn Fn() -> bool) -> Option<RegistryContext> {
+        if self.registry_calls.fetch_add(1, Ordering::Relaxed) > 0
+            && let Some(next) = &self.next_registry
+        {
+            return Some(next.clone());
+        }
         self.registry
             .clone()
             .or_else(|| Some(synthetic(self.locations.clone().unwrap_or_default())))
@@ -1944,4 +1953,152 @@ fn linux_mount_stacks_on_ancestors() {
         Q::Indeterminate
     );
     finding(&u, Origin::InitialMounts, Reason::MountCoverage);
+}
+
+#[test]
+fn independent_home_observations_preserve_gaps_and_confirmed_changes() {
+    use crate::platform::Platform;
+    use crate::targets::{ConfigRead, resolve_with_home};
+    use RegistryStatus::{Changed, Equivalent, Incomplete};
+
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let observe = |value: Option<&str>, npm: &str, desktop: &str| {
+            let home = crate::Home::new(value.map(Into::into));
+            let r = resolve_with_home(
+                platform,
+                home,
+                &|key| match key {
+                    "XDG_CACHE_HOME" => Some("/cache".into()),
+                    "XDG_CONFIG_HOME" => Some("/cfg".into()),
+                    "HOMEBREW_CACHE" => Some("/brew".into()),
+                    "GOENV" => Some("off".into()),
+                    key if key == npm => Some("/shared".into()),
+                    _ => None,
+                },
+                &|path, _| {
+                    assert!(path.is_absolute());
+                    if path == Path::new("/cfg/user-dirs.dirs") {
+                        // This absolute entry is disabled when HOME is known.
+                        // Losing HOME alone cannot prove a settings change.
+                        return Ok(ConfigRead::present(format!(
+                            "XDG_DESKTOP_DIR=\"{desktop}\""
+                        )));
+                    }
+                    assert!(value.is_some_and(|v| v.starts_with('/')));
+                    Ok(ConfigRead::absent())
+                },
+                None,
+                &|| false,
+            );
+            RegistryContext::from(&r)
+        };
+        let mut f = Fixture::new();
+        let mut check = |before, after, expected, gap| {
+            let plan = f.plan_context(before);
+            f.registry = Some(after);
+            let u = run(&request(&plan), &f, &Inventory::default());
+            assert_eq!(u.registry, expected, "{platform:?} {:?}", u.findings);
+            assert_eq!(
+                u.findings.iter().any(|v| v.reason == Reason::Environment),
+                gap
+            );
+            assert_eq!(
+                u.findings.iter().any(|v| v.reason == Reason::PolicyChanged),
+                expected == Changed
+            );
+            if expected == Changed {
+                assert!(u.needs_new_plan);
+            }
+        };
+        let valid = observe(Some("/home/a"), "NPM_CONFIG_CACHE", "/home/a");
+        if platform == Platform::Linux {
+            check(
+                valid.clone(),
+                observe(None, "NPM_CONFIG_CACHE", "/other"),
+                Changed,
+                true,
+            );
+        }
+        check(valid.clone(), valid.clone(), Equivalent, false);
+        check(
+            valid.clone(),
+            observe(Some("/home/b"), "NPM_CONFIG_CACHE", "/home/a"),
+            Changed,
+            false,
+        );
+        for value in [None, Some(""), Some("relative")] {
+            let absent = observe(value, "NPM_CONFIG_CACHE", "/home/a");
+            check(absent.clone(), valid.clone(), Incomplete, true);
+            check(valid.clone(), absent.clone(), Incomplete, true);
+            check(absent.clone(), absent, Incomplete, true);
+            // Even a different variable winning at the same path is a
+            // confirmed contradiction, independent of missing HOME.
+            check(
+                valid.clone(),
+                observe(value, "npm_config_cache", "/home/a"),
+                Changed,
+                true,
+            );
+        }
+    }
+}
+
+#[test]
+fn each_candidate_gets_its_own_home_observation() {
+    let mut f = Fixture::new();
+    for (p, mut directory) in f.dirs.clone() {
+        directory.meta.ino += 100;
+        for meta in directory.children.values_mut() {
+            meta.ino += 100;
+        }
+        f.dirs.insert(
+            Path::new("/other").join(p.strip_prefix("/project").unwrap()),
+            directory,
+        );
+    }
+    let roots = ["/project", "/other"];
+    let plan = f.forest(&roots, &roots.map(|p| (p, RootStatus::Scanned, p)), &[]);
+    let mut second = synthetic(Locations::default());
+    second.locations.home.clear();
+    f.next_registry = Some(second);
+    let report = request(&plan).inspect_at(
+        &f,
+        &Inventory::default(),
+        &|| false,
+        &|_| {},
+        SystemTime::UNIX_EPOCH,
+    );
+    assert_eq!(f.registry_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(report.units[0].registry, RegistryStatus::Equivalent);
+    assert_eq!(report.units[1].registry, RegistryStatus::Incomplete);
+}
+
+#[test]
+fn missing_home_does_not_hide_a_lost_protected_location() {
+    let mut f = Fixture::new();
+    let plan = f.plan(&Locations {
+        home: b"/project/target/debug".to_vec(),
+        ..Default::default()
+    });
+    let mut current = synthetic(Locations::default());
+    current.locations.home.clear();
+    f.registry = Some(current);
+    // The file appears after selection. Both registries have zero targets,
+    // but only the original HOME identifies it as protected configuration.
+    let mut added = *f.file();
+    added.ino = 31;
+    f.dirs
+        .get_mut(Path::new("/project/target/debug"))
+        .unwrap()
+        .children
+        .insert(b".claude.json".to_vec(), added);
+    let u = run(&request(&plan), &f, &Inventory::default());
+    assert_eq!(u.registry, RegistryStatus::Incomplete);
+    assert!(
+        u.findings
+            .iter()
+            .any(|v| v.reason == Reason::ProtectedDescendant),
+        "{:?}",
+        u.findings
+    );
 }

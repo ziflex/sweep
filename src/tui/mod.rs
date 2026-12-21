@@ -735,14 +735,14 @@ mod tests {
             },
             measure: state::Measure::Allocated,
             min_size: 0,
-            home: PathBuf::from("/home/u"),
+            home: "/home/u".into(),
             now: std::time::SystemTime::UNIX_EPOCH,
             theme: crate::tui::Theme::Mono,
             platform: crate::platform::Platform::Darwin,
         };
         let env = DriverEnv {
             platform: crate::platform::Platform::Darwin,
-            home: PathBuf::from("/home/u"),
+            home: "/home/u".into(),
             getenv: Arc::new(|_: &str| None),
             read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
             probe: Arc::new(|_, _, _| None),

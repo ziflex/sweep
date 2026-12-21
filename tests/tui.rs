@@ -45,7 +45,7 @@ fn config(roots: &[&str]) -> Config {
         request: request(roots),
         measure: Measure::Allocated,
         min_size: 0,
-        home: PathBuf::from("/home/u"),
+        home: "/home/u".into(),
         now,
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
@@ -55,7 +55,7 @@ fn config(roots: &[&str]) -> Config {
 fn env() -> DriverEnv {
     DriverEnv {
         platform: sweep::platform::Platform::Darwin,
-        home: PathBuf::from("/home/u"),
+        home: "/home/u".into(),
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
         probe: Arc::new(|_, _, _| -> Option<String> { panic!("probes must not run") }),
@@ -4624,4 +4624,38 @@ fn ecosystem_filter_offers_the_platform_ecosystems() {
     assert_eq!(cycle(&mut linux), Ecosystem::offered(Platform::Linux));
     assert!(Ecosystem::offered(Platform::Linux).contains(&Ecosystem::Linux));
     assert!(!Ecosystem::offered(Platform::Darwin).contains(&Ecosystem::Linux));
+}
+
+#[test]
+fn unavailable_home_keeps_explicit_and_highlighted_rescan_scope() {
+    for platform in [
+        sweep::platform::Platform::Darwin,
+        sweep::platform::Platform::Linux,
+    ] {
+        let fs = fixture();
+        let home = sweep::Home::from("relative");
+        let mut cfg = config(&["/r"]);
+        cfg.platform = platform;
+        cfg.home = home.clone();
+        let mut driver = env();
+        driver.platform = platform;
+        driver.home = home;
+        driver.getenv = Arc::new(|key| {
+            assert_ne!(key, "HOME", "discovery must use the startup observation");
+            (key == "HOMEBREW_CACHE").then(|| "/brew".into())
+        });
+        driver.read_file = Arc::new(|_, _| panic!("no applicable configuration files"));
+        let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, driver, 100, 30);
+        assert!(t.settle());
+        t.chars("r");
+        assert!(t.settle());
+        assert_eq!(res(&t).roots()[0].requested, Path::new("/r"));
+        assert!(t.app().home.is_empty());
+        t.key(KeyCode::Down);
+        assert_eq!(highlighted_path(&t), "/r/apps");
+        t.chars("R");
+        assert!(t.settle());
+        assert_eq!(res(&t).roots()[0].requested, Path::new("/r/apps"));
+        assert!(t.app().home.is_empty());
+    }
 }

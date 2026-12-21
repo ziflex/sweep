@@ -32,7 +32,7 @@ pub struct Locations {
     /// ([`Rule::only`](crate::classify::model::Rule::only)) fire only in a
     /// context of their platform. `None` (bare locations) fires none of them.
     pub platform: Option<crate::platform::Platform>,
-    /// The user's home directory (pseudo-location `home`), absolute.
+    /// The absolute home directory, or empty when the home anchor is unavailable.
     pub home: Vec<u8>,
     /// Registered targets: stable id, resolved absolute path, and how the path
     /// was resolved; then the platform's context locations (personal folders,
@@ -76,9 +76,19 @@ impl Locations {
         home: &Path,
         targets: &[Target],
     ) -> Locations {
+        Self::registered(platform, home.is_absolute().then_some(home), targets)
+    }
+
+    fn registered(
+        platform: crate::platform::Platform,
+        home: Option<&Path>,
+        targets: &[Target],
+    ) -> Self {
         Locations {
             platform: Some(platform),
-            home: home.as_os_str().as_bytes().to_vec(),
+            home: home
+                .map(|p| p.as_os_str().as_bytes().to_vec())
+                .unwrap_or_default(),
             targets: targets
                 .iter()
                 .map(|t| (t.id, t.path.as_os_str().as_bytes().to_vec(), t.source))
@@ -88,7 +98,7 @@ impl Locations {
 
     /// Targets, then context locations (an unresolved one has an empty path).
     fn from_resolution(r: &crate::targets::Resolution) -> Locations {
-        let mut locations = Locations::from_targets(r.platform, &r.home, &r.targets);
+        let mut locations = Self::registered(r.platform, r.home.path(), &r.targets);
         locations.targets.extend(r.context.iter().map(|c| {
             let path = c.path.as_ref().map(|p| p.as_os_str().as_bytes().to_vec());
             (c.id, path.unwrap_or_default(), Source::Config)

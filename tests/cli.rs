@@ -19,6 +19,8 @@ use sweep::scanner::CancelToken;
 use sweep::testkit::MemFs;
 
 struct Env {
+    home: sweep::Home,
+    calls: Arc<Calls>,
     platform: Platform,
     fs: Arc<MemFs>,
     /// Providers created (the route gate refuses before creating one).
@@ -41,6 +43,14 @@ struct Env {
     err: String,
 }
 
+#[derive(Default)]
+struct Calls {
+    reads: std::sync::atomic::AtomicUsize,
+    probes: std::sync::atomic::AtomicUsize,
+    volumes: std::sync::atomic::AtomicUsize,
+    terminal: std::sync::atomic::AtomicUsize,
+}
+
 fn fixture() -> MemFs {
     let fs = MemFs::new();
     fs.file("/home/u/proj/big.bin", 3_000_000, 3_001_000)
@@ -61,6 +71,8 @@ impl Env {
 
     fn with(fs: MemFs) -> Env {
         Env {
+            home: "/home/u".into(),
+            calls: Arc::default(),
             platform: Platform::Darwin,
             fs: Arc::new(fs),
             providers: Arc::default(),
@@ -103,11 +115,27 @@ impl Env {
             .read_file
             .clone()
             .unwrap_or_else(|| Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())));
-        let probe: cli::Probe =
-            Arc::new(|_, _, _| -> Option<String> { panic!("probe must not run in these tests") });
+        let calls = self.calls.clone();
+        let read_file: cli::ReadFile = Arc::new(move |p, stop| {
+            calls
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            read_file(p, stop)
+        });
+        let calls = self.calls.clone();
+        let probe: cli::Probe = Arc::new(move |_, _, _| {
+            calls
+                .probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            panic!("probe must not run in these tests")
+        });
         let mounted = self.volumes.clone();
         let volume_error = self.volume_error;
+        let calls = self.calls.clone();
         let volume_of: cli::VolumeOf = Arc::new(move |p: &Path| -> Result<Volume, FsError> {
+            calls
+                .volumes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(e) = volume_error {
                 Err(e)
             } else if let Some(v) = mounted
@@ -151,7 +179,7 @@ impl Env {
                 stderr: &mut err,
                 getenv,
                 read_file,
-                home: PathBuf::from("/home/u"),
+                home: self.home.clone(),
                 version: Version {
                     version: "1.2.3".into(),
                     commit: "abcdef1234567890".into(),
@@ -166,7 +194,12 @@ impl Env {
                 volumes: &volumes,
                 interactive: false,
                 tui: sweep::tui::TuiSlot::new(),
-                terminal_fd: &|| Err(std::io::Error::other("no terminal in tests")),
+                terminal_fd: &|| {
+                    self.calls
+                        .terminal
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(std::io::Error::other("no terminal in tests"))
+                },
             };
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();
 
@@ -3395,4 +3428,305 @@ fn pl28_binary_plan_does_not_modify_a_cargo_build_tree() {
     assert_eq!(doc["counts"]["potential"], 1);
     assert_eq!(doc["read_only"], true);
     assert_eq!(snapshot(&target), before);
+}
+
+#[test]
+fn unavailable_home_rejects_the_entire_request_before_work() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    for platform in [Platform::Darwin, Platform::Linux] {
+        for (value, reason) in [
+            (None, "unset"),
+            (Some(""), "empty"),
+            (Some("secret/path"), "relative"),
+        ] {
+            let mut e = Env::new();
+            e.platform = platform;
+            e.home = sweep::Home::new(value.map(Into::into));
+            let message = format!("sweep: HOME is {reason}. Set HOME to an absolute path.\n");
+            for args in [
+                &[][..],
+                &["--json"],
+                &["scan", "--probe"],
+                &["explore", "--probe"],
+                &["targets", "--probe"],
+                &["files"],
+                &["artifacts", "--probe"],
+                &["plan", "--json"],
+                &["disk"],
+            ] {
+                assert_eq!(e.run(args), 1, "{args:?}");
+                assert_eq!(e.err, message);
+                assert!(e.out.is_empty());
+            }
+            for command in ["scan", "explore", "files", "artifacts", "plan", "disk"] {
+                for tilde in ["~", "~/", "~//", "~/cache", "~///cache"] {
+                    for args in [
+                        [command, "/home/u/proj", tilde],
+                        [command, tilde, "/home/u/proj"],
+                    ] {
+                        assert_eq!(e.run(&args), 1, "{args:?}");
+                        assert_eq!(e.err, message);
+                        assert!(e.out.is_empty());
+                    }
+                    if command != "disk" {
+                        assert_eq!(e.run(&[command, ".", "--exclude", tilde]), 1);
+                        assert_eq!(e.err, message);
+                        assert!(e.out.is_empty());
+                    }
+                }
+            }
+            for args in [
+                &["files", "--min-size", "bogus"][..],
+                &["scan", "--exclude", "~/x", "--exclude", "["],
+                &["plan", "--exclude", "~//["],
+                &["scan", "--metadata-backend", "invalid"],
+                &["explore", "--follow-symlinks"],
+                &["targets", "--unknown"],
+            ] {
+                assert_eq!(e.run(args), 2, "{args:?}: {}", e.err);
+                assert!(!e.err.contains("HOME is "));
+            }
+            assert_eq!(e.run(&["--help"]), 0);
+            assert_eq!(e.run(&["version"]), 0);
+            assert_eq!(e.run(&["explore", "."]), 1);
+            assert!(e.err.contains("terminal"));
+            assert_eq!(e.providers.load(SeqCst), 0);
+            assert_eq!(e.listings.get(), 0);
+            for count in [
+                &e.calls.reads,
+                &e.calls.probes,
+                &e.calls.volumes,
+                &e.calls.terminal,
+            ] {
+                assert_eq!(count.load(SeqCst), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_scope_without_home_keeps_normal_results_and_errors() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let mut e = Env::new();
+        e.platform = platform;
+        e.home = "relative".into();
+        for command in ["files", "scan", "artifacts", "plan", "disk"] {
+            assert_eq!(
+                e.run(&[command, "--json", "/home/u/proj"]),
+                0,
+                "{command}: {}",
+                e.err
+            );
+            assert_eq!(e.json()["schema_version"], 1);
+            assert_eq!(e.run(&[command, "/missing"]), 1, "{command}");
+            assert!(!e.err.contains("HOME is "));
+        }
+        assert_eq!(e.run(&["scan", "/home/u/Library/Messages"]), 0);
+        assert!(e.out.contains("/home/u/Library/Messages"));
+        assert!(!e.out.contains("~/"));
+    }
+}
+
+#[test]
+fn explicit_artifacts_only_uses_working_directory_config_when_selected() {
+    let (_dir, base) = tmp();
+    let npm = base.join("scope/one");
+    let go = base.join("scope/two");
+    for dir in [&npm, &go] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("item"), "data").unwrap();
+    }
+    std::fs::create_dir_all(base.join(".config/go")).unwrap();
+    std::fs::write(base.join(".npmrc"), format!("cache={}\n", npm.display())).unwrap();
+    std::fs::write(
+        base.join(".config/go/env"),
+        format!("GOCACHE={}\n", go.display()),
+    )
+    .unwrap();
+
+    for selected in [false, true] {
+        let mut cmd = bin();
+        cmd.env_clear()
+            .current_dir(&base)
+            .env("HOMEBREW_CACHE", base.join("brew"));
+        if selected {
+            cmd.env("NPM_CONFIG_USERCONFIG", ".npmrc")
+                .env("GOENV", ".config/go/env");
+        }
+        let out = cmd.args(["artifacts", "--json", "scope"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["scan"]["complete"], true);
+        let rows = doc["artifacts"].as_array().unwrap();
+        for (path, rule) in [(&npm, "node.npm-cache"), (&go, "go.buildcache")] {
+            assert_eq!(
+                rows.iter()
+                    .any(|row| row["path"] == path.to_str().unwrap() && row["rule"] == rule),
+                selected,
+                "{doc}"
+            );
+        }
+    }
+}
+
+#[test]
+fn binary_home_scope_depends_only_on_the_requested_paths() {
+    let (_dir, base) = tmp();
+    let work = base.join("work");
+    let home = base.join("home");
+    for (p, name) in [
+        (&work, "cwd"),
+        (&work.join("cache"), "child"),
+        (&home, "at-home"),
+        (&work.join("~project"), "ordinary"),
+    ] {
+        std::fs::create_dir_all(p).unwrap();
+        std::fs::write(p.join(name), name).unwrap();
+    }
+    let files = |h: Option<&Path>, args: &[&str]| {
+        let mut c = bin();
+        c.env_clear().current_dir(&work);
+        if let Some(h) = h {
+            c.env("HOME", h);
+        }
+        c.args(["files", "--json", "--min-size", "0"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let check = |out: std::process::Output, mut expected: Vec<PathBuf>| {
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["scan"]["complete"], true);
+        let mut paths: Vec<_> = doc["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| PathBuf::from(f["path"].as_str().unwrap()))
+            .collect();
+        paths.sort();
+        expected.sort();
+        assert_eq!(paths, expected);
+    };
+    for (h, reason) in [
+        (None, "unset"),
+        (Some(Path::new("")), "empty"),
+        (Some(Path::new("cache")), "relative"),
+    ] {
+        for args in [
+            &[][..],
+            &[".", "~/cache"],
+            &["~//cache", "."],
+            &[".", "--exclude", "~"],
+        ] {
+            let out = files(h, args);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap(),
+                format!("sweep: HOME is {reason}. Set HOME to an absolute path.\n")
+            );
+        }
+        check(
+            files(h, &["."]),
+            vec![
+                work.join("cwd"),
+                work.join("cache/child"),
+                work.join("~project/ordinary"),
+            ],
+        );
+        check(files(h, &["cache"]), vec![work.join("cache/child")]);
+        check(
+            files(h, &["~project"]),
+            vec![work.join("~project/ordinary")],
+        );
+        check(
+            files(h, &[home.to_str().unwrap()]),
+            vec![home.join("at-home")],
+        );
+    }
+    check(files(Some(&home), &[]), vec![home.join("at-home")]);
+    let missing = base.join("missing");
+    let out = files(Some(&missing), &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["scan"]["complete"], false);
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains(missing.to_str().unwrap())
+    );
+}
+
+#[test]
+fn home_expansion_preserves_literal_bytes_and_suffix_globs() {
+    use std::os::unix::ffi::OsStrExt;
+    for (name, sibling) in [
+        (&b"dev[1]"[..], "dev1"),
+        (b"dev*", "developer"),
+        (b"dev?", "dev1"),
+        (b"dev\\x", "devx"),
+        (b"dev[", "dev"),
+        (b"dev]", "dev"),
+        (b"dev\xff", "dev\u{fffd}"),
+    ] {
+        let fs = MemFs::new();
+        let home = Path::new("/r").join(std::ffi::OsStr::from_bytes(name));
+        let sibling = Path::new("/r").join(sibling);
+        fs.mkdir_all_raw(home.join("cache").as_os_str().as_bytes())
+            .file_raw(home.join("cache/a.log").as_os_str().as_bytes(), 30, 30)
+            .file_raw(home.join("cache/b.txt").as_os_str().as_bytes(), 20, 20)
+            .file(sibling.join("cache/a.log").to_str().unwrap(), 10, 10)
+            .file("/cache/outside", 40, 40);
+        let mut e = Env::with(fs);
+        e.home = home.clone().into();
+        for root in ["~", "~/", "~//", "~/cache", "~//cache", "~///cache"] {
+            assert_eq!(
+                e.run(&["files", "--min-size", "0", "--json", root]),
+                0,
+                "{root}: {}",
+                e.err
+            );
+            assert_eq!(e.json()["files"].as_array().unwrap().len(), 2);
+            if home.to_str().is_none() {
+                assert!(e.json()["files"][0]["path_b64"].is_string());
+            }
+        }
+        for workers in ["1", "4"] {
+            for pattern in ["~/cache/*.log", "~//cache/?.log", "~///cache/[a-z].log"] {
+                assert_eq!(
+                    e.run(&[
+                        "files",
+                        "--min-size",
+                        "0",
+                        "--json",
+                        "/r",
+                        "--workers",
+                        workers,
+                        "--exclude",
+                        pattern
+                    ]),
+                    0,
+                    "{}",
+                    e.err
+                );
+                let doc = e.json();
+                let files = doc["files"].as_array().unwrap();
+                assert_eq!(files.len(), 2, "{doc}");
+                assert_eq!(
+                    files[0]["path"],
+                    home.join("cache/b.txt").to_string_lossy().as_ref()
+                );
+                assert_eq!(
+                    files[1]["path"],
+                    sibling.join("cache/a.log").to_str().unwrap()
+                );
+                assert_eq!(doc["scan"]["exclude"][0], pattern);
+                assert!(files[1].get("path_b64").is_none());
+            }
+        }
+    }
 }

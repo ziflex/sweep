@@ -47,6 +47,34 @@ and the Cargo copy with `cargo uninstall sweep`.
 | `sweep disk [PATH...]` | Home volume and external local volumes (Linux: local filesystems under `/media`, `/mnt`, `/run/media/$USER`) | Free now, capacity and usage per volume |
 | `sweep version` | Takes no paths | Package version, available build metadata and platform |
 
+### Home and explicit paths
+
+On macOS and Linux, Sweep reads `HOME` once at startup. An unset, empty
+or relative value cannot select a scan scope. Bare `sweep`, `targets` and
+every command that takes paths but receives none then
+[exit 1](json-output.md#exit-codes) before discovery, volume lookup, scanning
+or terminal setup. An absolute path keeps its native bytes. A missing or
+inaccessible directory follows the usual filesystem rules.
+
+To scan the working directory explicitly, include the dot even when
+`HOME` is unavailable.
+
+```sh
+sweep files --json --min-size 0 .
+```
+
+In a path or `--exclude` pattern, a literal `~` or `~` followed by one or
+more slashes requires an absolute home. Quote these arguments to pass them
+directly to Sweep. One such argument with no usable home rejects the whole
+request, even if the first path is valid. Names like `~project` stay literal.
+
+`'~//'` means the home itself. Both `'~/cache'` and `'~///cache'` mean
+the same directory under it. This rule consumes only the slashes immediately
+after the tilde. It leaves `..` and other path components alone. In
+`--exclude '~/cache/*.log'`, glob syntax applies only to `cache/*.log`.
+For example, a home named `dev[1]` matches that exact name and leaves a
+sibling named `dev1` alone.
+
 ## Linux
 
 Sweep runs on x86-64 and arm64 Linux with glibc and Linux 5.8 or later: the kernel must

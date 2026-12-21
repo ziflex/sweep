@@ -778,14 +778,14 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         },
         measure: Measure::Allocated,
         min_size: 0,
-        home: PathBuf::from("/home/u"),
+        home: "/home/u".into(),
         now: std::time::SystemTime::now(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     };
     let env = DriverEnv {
         platform: sweep::platform::Platform::Darwin,
-        home: PathBuf::from("/home/u"),
+        home: "/home/u".into(),
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
         probe: Arc::new(|_, _, _| None),
@@ -1453,4 +1453,63 @@ fn cleanup_review_restores_the_terminal_without_mutation() {
     pty.drain();
     assert_restored(&pty, &before);
     assert_eq!(std::fs::read(&artifact).unwrap(), before_bytes);
+}
+
+#[test]
+fn unavailable_home_rejects_defaults_before_terminal_setup_and_allows_explicit_browsing() {
+    let (_dir, h) = home();
+    for (args, value, reason) in [
+        (&[][..], None, "unset"),
+        (&["explore"][..], Some(""), "empty"),
+        (
+            &["explore", "proj", "~//proj"][..],
+            Some("proj"),
+            "relative",
+        ),
+    ] {
+        let mut pty = Pty::open(100, 30);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let mut cmd = sweep(&h);
+        cmd.env_remove("HOME");
+        if let Some(v) = value {
+            cmd.env("HOME", v);
+        }
+        let mut child = cmd
+            .args(args)
+            .stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = child.stderr.take().unwrap();
+        assert_eq!(wait_exit(child).code(), Some(1));
+        let mut stderr = String::new();
+        err.read_to_string(&mut stderr).unwrap();
+        assert_eq!(
+            stderr,
+            format!("sweep: HOME is {reason}. Set HOME to an absolute path.\n")
+        );
+        pty.drain();
+        assert!(pty.seen.is_empty());
+        assert_eq!(modes(&before), modes(&tcgetattr(&pty.slave).unwrap()));
+    }
+
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&h)
+        .env_remove("HOME")
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_for(b"big.bin");
+    std::fs::write(h.join("proj/after-rescan"), b"updated").unwrap();
+    pty.send(b"r");
+    pty.wait_for(b"after-rescan");
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
 }

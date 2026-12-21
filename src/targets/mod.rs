@@ -20,9 +20,9 @@
 mod config;
 pub(crate) mod file;
 mod observation;
-pub(crate) use observation::resolve_discovery;
 pub use observation::{ConfigRead, DiscoveryProbe, ReadConfig, Resolution, resolve_observed};
 pub(crate) use observation::{Dependency, Evidence, InputState, Trace};
+pub(crate) use observation::{resolve_discovery, resolve_with_home};
 mod probe;
 mod registry;
 pub(crate) mod walk;
@@ -158,8 +158,17 @@ pub(crate) struct Resolved {
     pub src: Source,
 }
 
+impl Resolved {
+    fn default_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            src: Source::Default,
+        }
+    }
+}
+
 pub(crate) struct Resolver<'a> {
-    home: &'a Path,
+    home: Option<&'a Path>,
     inputs: &'a observation::Inputs,
     trace: Trace,
     /// Probe key → output, filled before resolution.
@@ -176,26 +185,30 @@ impl Resolver<'_> {
         Some(clean(value))
     }
 
-    pub(crate) fn home(&self, rel: &str) -> PathBuf {
-        clean_path(&self.home.join(rel))
+    fn environment(&mut self, keys: &[&'static str]) -> Option<Resolved> {
+        Some(Resolved {
+            path: self.getenv(keys)?,
+            src: Source::Env,
+        })
+    }
+
+    fn home(&self, rel: &str) -> Option<Resolved> {
+        Some(Resolved::default_path(clean_path(&self.home?.join(rel))))
     }
 
     /// An XDG base directory: `key` if it holds an absolute path, else the
     /// specification's home-relative default. A relative value is invalid
     /// (XDG Base Directory specification): the default is used and the trace
     /// records the gap; a non-UTF-8 value is treated the same way.
-    pub(crate) fn xdg(&mut self, key: &'static str, rel: &str) -> Resolved {
+    pub(crate) fn xdg(&mut self, key: &'static str, rel: &str) -> Option<Resolved> {
         match self.getenv(&[key]) {
-            Some(path) if path.is_absolute() => Resolved {
+            Some(path) if path.is_absolute() => Some(Resolved {
                 path,
                 src: Source::Env,
-            },
+            }),
             invalid => {
                 self.trace.invalid_environment |= invalid.is_some();
-                Resolved {
-                    path: self.home(rel),
-                    src: Source::Default,
-                }
+                self.home(rel)
             }
         }
     }
@@ -203,22 +216,9 @@ impl Resolver<'_> {
     /// env → config → tool probe; `key` names the value in the config and
     /// probe tables (for example `go:GOPATH`). Non-absolute values from
     /// configuration files or tools are ignored.
-    pub(crate) fn pick_opt(
-        &mut self,
-        env_keys: &[&'static str],
-        key: &'static str,
-    ) -> Option<Resolved> {
-        if let Some(v) = self.getenv(env_keys) {
-            return Some(Resolved {
-                path: v,
-                src: Source::Env,
-            });
-        }
-        if let Some(v) = self.config(key).filter(|v| v.starts_with('/')) {
-            return Some(Resolved {
-                path: clean(v),
-                src: Source::Config,
-            });
+    fn pick(&mut self, env_keys: &[&'static str], key: &'static str) -> Option<Resolved> {
+        if let Some(p) = self.environment(env_keys).or_else(|| self.configured(key)) {
+            return Some(p);
         }
         if let Some(out) = self
             .probes
@@ -234,24 +234,19 @@ impl Resolver<'_> {
         None
     }
 
-    /// [`Resolver::pick_opt`], else the built-in default.
-    pub(crate) fn pick(
-        &mut self,
-        env_keys: &[&'static str],
-        key: &'static str,
-        def: PathBuf,
-    ) -> Resolved {
-        self.pick_opt(env_keys, key).unwrap_or(Resolved {
-            path: def,
-            src: Source::Default,
+    fn configured(&mut self, key: &'static str) -> Option<Resolved> {
+        let v = self.config(key).filter(|v| v.is_absolute())?;
+        Some(Resolved {
+            path: clean_path(v),
+            src: Source::Config,
         })
     }
 
-    pub(crate) fn config(&mut self, key: &'static str) -> Option<&str> {
+    pub(crate) fn config(&mut self, key: &'static str) -> Option<&Path> {
         if let Some(deps) = self.config.dependencies.get(key) {
             self.trace.config.extend_from_slice(deps);
         }
-        self.config.values.get(key).map(String::as_str)
+        self.config.values.get(key).map(PathBuf::as_path)
     }
 }
 
@@ -292,7 +287,7 @@ fn clean_path(p: &Path) -> PathBuf {
     }
 }
 
-/// Returns every registered target with its path resolved for `env`.
+/// Returns the registered targets whose locations can be resolved for this environment.
 ///
 /// Configuration files are read first; tool probes (only if `env.probe` is
 /// set) run in parallel and only for answers not already fixed by the

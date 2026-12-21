@@ -1206,3 +1206,30 @@ fn disconnected_worker_starts_a_new_clock_without_guessing_removals() {
     assert_eq!(t.app().selection.totals.selected, 1);
     assert!(!t.app().selection.totals.unknown);
 }
+
+#[test]
+fn unavailable_home_preserves_explicit_scope_on_mandatory_refresh() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/build/out", 4096, 4096)
+        .file("/r/keep", 10, 10)
+        .file("/r/ignore", 2, 2)
+        .file("/outside/other", 1, 1);
+    let mut cfg = config();
+    cfg.home = crate::Home::new(None);
+    cfg.request.exclude = Exclude::new(&["ignore"]).unwrap();
+    let Case { mut t, .. } = configured_case(fs.clone(), Behavior::Remove, false, cfg);
+    assert!(t.app().home.is_empty());
+    assert_eq!(t.app().selection.set, [node(&t, "/r/build")].into());
+    let old = t.app().generation;
+    let mut gate = blocked(&mut t, &fs);
+    gate.release();
+    finished(&mut t);
+    assert!(t.app().home.is_empty());
+    assert_eq!(t.app().generation, old + 1);
+    let result = t.app().result().unwrap();
+    assert_eq!(result.roots().len(), 1);
+    assert_eq!(result.roots()[0].requested, std::path::Path::new("/r"));
+    assert_eq!(result.totals().skipped, 1);
+    assert_eq!(result.totals().files, 1);
+    assert_eq!(result.totals().allocated, 10);
+}

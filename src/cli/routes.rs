@@ -170,6 +170,10 @@ pub(super) fn gate(platform: Platform, cli: &Cli) -> Result<(), Fail> {
             platform.name()
         )));
     }
+    if let Some(name) = flags.metadata_backend {
+        name.parse::<crate::platform::DarwinBackend>()
+            .map_err(usage)?;
+    }
     if flags.cross_devices && !platform.cross_devices() {
         return Err(usage(format!(
             "--cross-devices is not available on {}: a scan stays on the filesystem of each path; name a mounted filesystem's path to scan it",

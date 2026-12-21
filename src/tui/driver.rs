@@ -62,7 +62,7 @@ pub struct ScanRequest {
 pub struct DriverEnv {
     /// Selects the target registry for discovery.
     pub platform: crate::platform::Platform,
-    pub home: PathBuf,
+    pub home: crate::Home,
     pub getenv: GetEnv,
     pub read_file: ReadFile,
     pub probe: Probe,
@@ -279,6 +279,11 @@ fn generation<P: Provider>(
         message,
         interrupted,
     };
+    if matches!(s.request.scope, Scope::Defaults)
+        && let Err(error) = env.home.require()
+    {
+        return out.send(failed(error.to_string(), false));
+    }
     // Registered locations are needed for classification whatever is
     // scanned, so discovery runs for explicit paths too (on the pool,
     // cancellable). It only decides the roots for the default targets: a

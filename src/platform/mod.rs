@@ -529,6 +529,31 @@ pub trait DirReader: Send {
     fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError>;
 }
 
+/// Parse the macOS backend before any native provider is constructed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DarwinBackend {
+    /// `readdir` + `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` per entry.
+    Fstatat,
+    /// `getattrlistbulk(2)`: names and attributes of many entries per call
+    /// (directories are re-examined with `fstatat`). The default: equivalent
+    /// results, 1.5–2× faster on real trees (docs/performance.md).
+    #[default]
+    Bulk,
+}
+
+impl std::str::FromStr for DarwinBackend {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "fstatat" => Ok(DarwinBackend::Fstatat),
+            "bulk" => Ok(DarwinBackend::Bulk),
+            _ => Err(format!(
+                "unknown metadata backend {s:?} (use fstatat or bulk)"
+            )),
+        }
+    }
+}
+
 /// The operating system whose conventions a run follows: registry tables,
 /// configuration readers, report notes and available routes. `main` chooses
 /// it once; portable code receives it as a value and never asks the OS, so

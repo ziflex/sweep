@@ -10,7 +10,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Configuration {
-    pub values: HashMap<&'static str, String>,
+    pub values: HashMap<&'static str, PathBuf>,
     pub dependencies: HashMap<&'static str, Vec<Arc<Dependency>>>,
 }
 
@@ -33,7 +33,7 @@ const USER_DIRS: [(&str, &str); 6] = [
     ("xdg:VIDEOS", "VIDEOS"),
 ];
 struct File {
-    path: PathBuf,
+    path: Option<PathBuf>,
     selector: Option<&'static str>,
     invalid: bool,
     syntax: Syntax,
@@ -41,17 +41,19 @@ struct File {
 
 pub(super) fn read_all(
     platform: Platform,
-    home: &Path,
+    home: Option<&Path>,
     env: &Inputs,
     read: &ReadConfig<'_>,
     stop: &dyn Fn() -> bool,
 ) -> Configuration {
     let mut out = Configuration::default();
-    let select = |keys: &[&'static str], default: PathBuf, syntax| {
+    let select = |keys: &[&'static str], default: &str, syntax| {
         let mut trace = Trace::default();
         let choice = env.first(keys, &mut trace);
         File {
-            path: choice.map_or(default, |(_, s)| s.into()),
+            path: choice
+                .map(|(_, s)| s.into())
+                .or_else(|| home.map(|h| h.join(default))),
             selector: choice.map(|(k, _)| k),
             invalid: trace.invalid_environment,
             syntax,
@@ -67,13 +69,18 @@ pub(super) fn read_all(
         if keys.is_empty() {
             return;
         }
-        let disabled = file.selector == Some("GOENV") && file.path.as_os_str() == "off";
+        let disabled = file.selector == Some("GOENV")
+            && file.path.as_ref().is_some_and(|p| p.as_os_str() == "off");
         let result = if stop() {
             Err(ConfigError::Cancelled)
         } else if disabled {
             Ok(super::ConfigRead::absent())
+        } else if let Some(path) = &file.path {
+            read(path, stop)
         } else {
-            read(&file.path, stop)
+            // An applicable but unavailable user file leaves a gap even
+            // when a lower priority source supplies a usable location.
+            Err(ConfigError::Environment)
         };
         for &(key, name) in keys {
             let mut links = Vec::new();
@@ -96,7 +103,7 @@ pub(super) fn read_all(
             };
             let state = if file.invalid {
                 InputState::Error(ConfigError::Environment)
-            } else if !disabled && !file.path.is_absolute() {
+            } else if !disabled && file.path.as_deref().is_some_and(|p| !p.is_absolute()) {
                 InputState::Error(ConfigError::Binding)
             } else {
                 state
@@ -113,22 +120,18 @@ pub(super) fn read_all(
                 }));
         }
     };
-    let mut file = select(
-        &["GOENV"],
-        home.join("Library/Application Support/go/env"),
-        Syntax::Go,
-    );
+    let mut file = select(&["GOENV"], "Library/Application Support/go/env", Syntax::Go);
     // Linux: `os.UserConfigDir()/go/env`.
     let xdg_config = |syntax, rel: &str| {
-        let mut xdg = select(&["XDG_CONFIG_HOME"], home.join(".config"), syntax);
+        let mut xdg = select(&["XDG_CONFIG_HOME"], ".config", syntax);
         // A relative value is invalid: Go and the XDG specification reject
         // it, so the default stands in with a gap.
-        if !xdg.path.is_absolute() {
+        if xdg.path.as_deref().is_some_and(|p| !p.is_absolute()) {
             xdg.invalid = true;
             xdg.selector = None;
-            xdg.path = home.join(".config");
+            xdg.path = home.map(|h| h.join(".config"));
         }
-        xdg.path.push(rel);
+        xdg.path = xdg.path.map(|p| p.join(rel));
         xdg
     };
     if file.selector.is_none() && platform == Platform::Linux {
@@ -149,18 +152,20 @@ pub(super) fn read_all(
         &mut out,
         select(
             &["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"],
-            home.join(".npmrc"),
+            ".npmrc",
             Syntax::Npm,
         ),
         &npm,
     );
     if env.unset(&["HOMEBREW_CACHE"]) {
         let keys = [("brew:cache", "HOMEBREW_CACHE")];
-        let mut user = select(&["XDG_CONFIG_HOME"], home.join(".homebrew"), Syntax::Brew);
-        if user.selector.is_some() {
-            user.path.push("homebrew");
+        let mut user = select(&["XDG_CONFIG_HOME"], ".homebrew", Syntax::Brew);
+        if let Some(path) = &mut user.path {
+            if user.selector.is_some() {
+                path.push("homebrew");
+            }
+            path.push("brew.env");
         }
-        user.path.push("brew.env");
         // Last applicable answer wins. A failed user read leaves a gap even
         // when the system file gives a useful discovery fallback.
         observe(&mut out, user, &keys);
@@ -168,7 +173,7 @@ pub(super) fn read_all(
             observe(
                 &mut out,
                 File {
-                    path: "/etc/homebrew/brew.env".into(),
+                    path: Some("/etc/homebrew/brew.env".into()),
                     selector: None,
                     invalid: false,
                     syntax: Syntax::Brew,
@@ -191,9 +196,9 @@ fn parse(
     syntax: Syntax,
     text: &str,
     name: &str,
-    home: &Path,
+    home: Option<&Path>,
     stop: &dyn Fn() -> bool,
-) -> (Option<String>, InputState) {
+) -> (Option<PathBuf>, InputState) {
     if let Syntax::UserDirs = syntax {
         return user_dir(text, name, home, stop);
     }
@@ -249,8 +254,8 @@ fn parse(
     let mut invalid = malformed || raw.contains('\0');
     let value = match syntax {
         // Preserve the original verbatim value, including probe suppression.
-        Syntax::Go => Some(raw.to_owned()),
-        Syntax::Brew | Syntax::UserDirs => raw.starts_with('/').then(|| raw.to_owned()),
+        Syntax::Go => Some(PathBuf::from(raw)),
+        Syntax::Brew | Syntax::UserDirs => raw.starts_with('/').then(|| PathBuf::from(raw)),
         Syntax::Npm => {
             let v = raw.trim();
             let unquoted = v
@@ -263,13 +268,19 @@ fn parse(
             if v.contains("${") {
                 None
             } else if let Some(rest) = v.strip_prefix("~/") {
-                home.join(rest).to_str().map(str::to_owned)
+                let Some(home) = home else {
+                    return (None, InputState::Error(ConfigError::Environment));
+                };
+                Some(crate::home::join(
+                    home,
+                    rest.trim_start_matches('/').as_bytes(),
+                ))
             } else {
-                v.starts_with('/').then(|| v.to_owned())
+                v.starts_with('/').then(|| PathBuf::from(v))
             }
         }
     };
-    let established = !invalid && value.as_ref().is_some_and(|v| v.starts_with('/'));
+    let established = !invalid && value.as_deref().is_some_and(Path::is_absolute);
     (
         value,
         if established {
@@ -296,10 +307,9 @@ fn parse(
 pub(super) fn user_dir(
     text: &str,
     ty: &str,
-    home: &Path,
+    home: Option<&Path>,
     stop: &dyn Fn() -> bool,
-) -> (Option<String>, InputState) {
-    use std::os::unix::ffi::OsStrExt;
+) -> (Option<PathBuf>, InputState) {
     /// `char buffer[512]` read with `fgets`.
     const PIECE: usize = 511;
     let blanks = |p: &[u8]| -> usize { p.iter().take_while(|&&b| b == b' ' || b == b'\t').count() };
@@ -327,18 +337,15 @@ pub(super) fn user_dir(
             continue;
         };
         let p = &p[blanks(p)..];
-        let (mut value, p) = match p.strip_prefix(b"\"") {
-            Some(q) if q.starts_with(b"$HOME/") => {
-                let mut v = home.as_os_str().as_bytes().to_vec();
-                v.push(b'/');
-                (v, &q[6..])
-            }
-            Some(q) if q.starts_with(b"/") => (Vec::new(), q),
+        let (relative, p) = match p.strip_prefix(b"\"") {
+            Some(q) if q.starts_with(b"$HOME/") => (true, &q[6..]),
+            Some(q) if q.starts_with(b"/") => (false, q),
             _ => {
                 rejected = true;
                 continue;
             }
         };
+        let mut value = Vec::new();
         let mut rest = None;
         let mut j = 0;
         while j < p.len() {
@@ -362,20 +369,31 @@ pub(super) fn user_dir(
             rejected = true;
             continue;
         }
-        found = Some(value);
+        found = Some((relative, value));
     }
     if rejected {
         return (None, unsupported);
     }
-    let Some(value) = found else {
+    let Some((relative, value)) = found else {
         return (None, InputState::NoKey);
     };
+    // Validate text from the file separately from the native HOME bytes.
     let Ok(value) = String::from_utf8(value) else {
         return (None, unsupported);
     };
-    let path = super::clean(&value);
-    if home.to_str().is_some_and(|h| super::clean(h) == path) {
+    let path = if relative {
+        let Some(home) = home else {
+            return (None, InputState::Error(ConfigError::Environment));
+        };
+        super::clean_path(&crate::home::join(
+            home,
+            value.trim_start_matches('/').as_bytes(),
+        ))
+    } else {
+        super::clean(&value)
+    };
+    if home.is_some_and(|h| super::clean_path(h) == path) {
         return (None, InputState::Disabled);
     }
-    (path.to_str().map(str::to_owned), InputState::Value)
+    (Some(path), InputState::Value)
 }

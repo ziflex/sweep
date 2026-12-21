@@ -837,7 +837,9 @@ impl<'a> Coordinator<'a> {
             exclude: opts.exclude.patterns().to_vec(),
             finalize: Duration::ZERO,
         };
-        b.finish(records, info)
+        let mut result = b.finish(records, info);
+        result.home_exclusions = opts.exclude.replay.clone();
+        result
     }
 }
 
