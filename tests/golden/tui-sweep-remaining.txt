@@ -1,6 +1,6 @@
  PERMANENT DELETION · NO UNDO
- 32 entries · 16 roots · 0 warnings
- Sweep checks each entry as it goes. A stop won't undo earlier deletions.
+ 32 entries · 16 roots
+ Pause builds and file syncing first. A stop won't undo earlier deletions.
  Skipped groups · 1
  Skipped folder · /r/app/git-shadow
    4 × Creation time missing or epoch unverified · example /r/app/git-shadow/

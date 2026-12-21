@@ -187,7 +187,7 @@ impl Linux {
 
 /// `statx` of `path` without following a final symbolic link or triggering
 /// an automount, under the metadata contract.
-fn stat_path(path: &Path) -> Result<Meta, FsError> {
+fn stat_path(path: &Path) -> Result<(Meta, u64), FsError> {
     let x = rustix::fs::statx(
         CWD,
         path,
@@ -195,7 +195,7 @@ fn stat_path(path: &Path) -> Result<Meta, FsError> {
         statx::REQUEST,
     )
     .map_err(|e| FsError::os(SysOp::Lstat, e.raw_os_error()))?;
-    statx::meta_of(&statx::Record::from(&x)).map(|(meta, _)| meta)
+    statx::meta_of(&statx::Record::from(&x))
 }
 
 /// `f_type` is a signed or unsigned word depending on the architecture.
@@ -298,6 +298,10 @@ impl Provider for Linux {
     type Dir = LinuxDir;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
+        self.resolve_root_with_mount(path).map(|(root, _)| root)
+    }
+
+    fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -306,24 +310,28 @@ impl Provider for Linux {
                 .join(path)
         };
         let resolved = entry_path(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?;
-        let meta = stat_path(&resolved)?;
-        let parent = resolved
-            .parent()
-            .and_then(|p| stat_path(p).ok())
-            .map(|m| m.id());
+        let meta = self.lstat(&resolved)?;
+        let parent = resolved.parent().and_then(|p| stat_path(p).ok());
         // Linux looks names up byte for byte: the requested final component
         // is the stored one. Case-folded directories are not qualified.
         let name = resolved.file_name().map(|n| n.as_bytes().to_vec());
-        Ok(Resolved {
-            path: resolved,
-            meta,
-            parent,
-            name,
-        })
+        Ok((
+            Resolved {
+                path: resolved,
+                meta,
+                parent: parent.map(|(m, _)| m.id()),
+                name,
+            },
+            parent.map(|(_, mount)| mount),
+        ))
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
-        stat_path(path)
+        stat_path(path).map(|(meta, _)| meta)
+    }
+
+    fn lstat_with_mount(&self, path: &Path) -> Result<(Meta, Option<u64>), FsError> {
+        stat_path(path).map(|(meta, mount)| (meta, Some(mount)))
     }
 
     fn open_dir(&self, path: &Path, expect: FileId) -> Result<LinuxDir, FsError> {
@@ -370,6 +378,10 @@ fn open_admitted(at: &OwnedFd, expect: FileId, mnt_id: u64) -> Result<OwnedFd, F
 pub struct LinuxDir(Reader<FdSource>);
 
 impl DirReader for LinuxDir {
+    fn mount_id(&self) -> Option<u64> {
+        Some(self.0.dir_mnt_id)
+    }
+
     fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError> {
         self.0.read_batch(out, max)
     }

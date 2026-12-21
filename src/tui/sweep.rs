@@ -65,6 +65,9 @@ pub(super) struct Preview {
     pub total: usize,
     pub stats: Stats,
     pub warnings: Vec<String>,
+    /// False when classification was unavailable. The warnings then hold
+    /// that notice, not labels.
+    pub classified: bool,
 }
 
 /// Summary for a dispatched Sweep whose report did not arrive before exit.
@@ -146,6 +149,7 @@ fn preview(
         total: req.order().len(),
         stats,
         warnings,
+        classified: index.is_some(),
     })
 }
 
@@ -153,8 +157,7 @@ fn preview(
 // its width less the padding cell on each side.
 const COUNTS_WIDTH: usize = super::views::MIN_WIDTH as usize - 2;
 
-/// Explains a refusal. Only the filesystem boundary depends on the
-/// session's native policy; every other reason is shared.
+/// Explain a refusal using the filesystem rules of the active adapter.
 fn reason(err: engine::Error, protection: engine::Protection) -> String {
     use engine::Error::*;
     match err {
@@ -166,6 +169,14 @@ fn reason(err: engine::Error, protection: engine::Protection) -> String {
         Overlap => "Two marks reach one location by different paths. Unmark one and review again",
         Unexpected => "Directory contents changed. Rescan before retrying",
         Protected => "Protected location, home directory or account restriction",
+        #[cfg(any(target_os = "linux", test))]
+        ProtectedAlias => "This entry also appears in a protected location",
+        #[cfg(any(target_os = "linux", test))]
+        MountMapping => "Cannot verify all backing paths for this mount",
+        #[cfg(any(target_os = "linux", test))]
+        MountChanged => "The mount changed. Rescan before retrying",
+        #[cfg(target_os = "linux")]
+        MountTable => "Cannot read the mount table reliably",
         Boundary => match protection {
             engine::Protection::Darwin => "Requires writable local APFS without mount boundaries",
             engine::Protection::Linux => {

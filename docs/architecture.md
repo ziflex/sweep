@@ -644,7 +644,10 @@ verified procfs descriptor (at most 8 MiB, rejected rather than truncated)
 and parses it with the OS-free `platform::mountinfo`, which rejects a
 malformed record, a repeated mount ID or a table without a final newline.
 Only the mount source may be empty: the kernel prints the source a mount
-was created with, which can be the empty string. A table that is not
+was created with, which can be the empty string. Mount points are always
+absolute. A root is kept as printed: nsfs prints the namespace, such as
+`net:[4026532376]`, for every `ip netns`, Docker or snap namespace file.
+Comparing it with a path never matches. A table that is not
 procfs's or never parses is `FsError::mount_table` ("the mount table
 could not be read reliably"), never an errno.
 `volume_of` canonicalizes the path, takes its mount ID from `statx`,
@@ -955,6 +958,16 @@ pointer nodes):
   allocated only when the scan observed at least one boundary (0 bytes
   otherwise, 4 bytes per directory slot then; reported under `dir_stats`).
   See [Filesystem boundaries](#filesystem-boundaries).
+* Linux manual removal uses a private mount ID per opened directory. The
+  worker reports it with the listing, including an empty listing. During
+  construction the coordinator retains one `(NodeId, u64)` per observation.
+  Publication packs the IDs into 8 bytes per statistics slot, allocated
+  only if the scan supplied directory IDs. A separate map holds the parent
+  ID for each materialized root with complete ancestry and agreeing
+  observations at resolution and during the ancestor walk. Missing evidence
+  stays unknown. Both allocations count toward `MemoryUsage::other`. No
+  extra tree walk, metadata call or per-file field is required. Mount IDs
+  do not participate in deduplication, accounting or JSON output.
 * `NodeId` is a `u32`: more than 4 Gi entries is an explicit `CapacityError`.
 * Link groups: `Vec<(AllocKey, LinkGroup)>` sorted by key, built in the same
   identity sort that attributes `unique_bytes`, only for identities seen
@@ -1154,11 +1167,16 @@ architecture must share.
   trap 'sudo scripts/linux_mounts.sh teardown "$DIR" && rmdir "$parent"' EXIT
   sudo scripts/linux_mounts.sh setup "$DIR" "$(id -u):$(id -g)"
   SWEEP_LINUX_MOUNTS="$DIR" cargo test --locked --test linux -- --ignored --nocapture
-  SWEEP_LINUX_MOUNTS="$DIR" cargo test --locked --lib execute::linux_fixtures::mounts -- --nocapture
+  SWEEP_LINUX_MOUNTS="$DIR" SWEEP_REMOVAL_FIXTURES=required \
+    cargo test --locked --lib execute::linux_fixtures::mounts -- --nocapture
+  SWEEP_LINUX_MOUNTS="$DIR" python3 scripts/linux_mount_change.py
 )
 ```
 
-Check for skipped cases. CI requires the entire suite, including permission
+The [mount transition](execution.md#linux-mount-fixtures) runs last. It
+needs noninteractive sudo for setup and teardown of one additional bind.
+Use a private lab path without mountinfo escapes. Check for skipped cases.
+CI requires the entire suite, including permission
 cases, and fails on skips. See [observer fixtures](qualification.md#linux-regression-map)
 for process privacy, restricted procfs and live filesystem prerequisites.
 

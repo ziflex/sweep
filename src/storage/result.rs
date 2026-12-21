@@ -8,6 +8,7 @@ use super::{Issue, NodeId, RootRecord, RootStatus, State, Stats};
 use crate::platform::{FileId, Kind};
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -124,6 +125,9 @@ pub struct ScanResult {
     /// Distinct top-level trees, sorted by path bytewise.
     trees: Vec<NodeId>,
     roots: Vec<RootRecord>,
+    /// Aligned with directory stats, absent on providers without mount IDs.
+    directory_mounts: Vec<Option<NonZeroU64>>,
+    root_parent_mounts: HashMap<NodeId, u64>,
     /// Per materialized tree, nearest directory first.
     root_parents: HashMap<NodeId, Box<[AllocId]>>,
     /// Allocation identities that may be shared, sorted by key (see
@@ -230,6 +234,8 @@ impl ScanResult {
             mut devs,
             mut issues,
             mut trees,
+            directory_mounts,
+            root_parent_mounts,
             root_parents,
             boundary_hint,
             ..
@@ -372,6 +378,15 @@ impl ScanResult {
             }
         }
 
+        let mut mounts = Vec::new();
+        if !directory_mounts.is_empty() {
+            mounts.resize(ndirs, None);
+            for (id, mount) in directory_mounts {
+                mounts[nodes[id.index()].stats as usize] = NonZeroU64::new(mount);
+            }
+        }
+        let directory_mounts = mounts;
+
         // 5. Post-order aggregation: reverse preorder visits children first.
         //    Filesystem boundaries are counted in the same pass, into a side
         //    table allocated at the first boundary (every count before it is
@@ -448,6 +463,8 @@ impl ScanResult {
             issue_nodes,
             issues,
             trees,
+            directory_mounts,
+            root_parent_mounts,
             root_parents,
             roots,
             links,
@@ -482,6 +499,25 @@ impl ScanResult {
     /// Complete scan-time evidence above a materialized tree, nearest first.
     pub(crate) fn root_parents(&self, id: NodeId) -> Option<&[AllocId]> {
         self.root_parents.get(&id).map(AsRef::as_ref)
+    }
+
+    /// The parent was either listed by this scan or recorded immediately
+    /// above an explicit root. Never infer a mount from an allocation ID.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn parent_mount(&self, node: Node<'_>) -> Option<u64> {
+        match node.parent() {
+            Some(id) => self.directory_mount(id),
+            None => self.root_parent_mounts.get(&node.id()).copied(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn directory_mount(&self, id: NodeId) -> Option<u64> {
+        self.directory_mounts
+            .get(self.nodes[id.index()].stats as usize)
+            .copied()
+            .flatten()
+            .map(NonZeroU64::get)
     }
 
     /// Requested roots, in request order.
@@ -594,6 +630,8 @@ impl ScanResult {
                 + self.weak_peers.capacity() * size_of::<(u16, u64)>()
                 + self.trees.capacity() * 4
                 + self.roots.capacity() * size_of::<RootRecord>()
+                + self.directory_mounts.capacity() * size_of::<Option<NonZeroU64>>()
+                + self.root_parent_mounts.capacity() * size_of::<(NodeId, u64)>()
                 + self.root_parents.capacity() * size_of::<(NodeId, Box<[AllocId]>)>()
                 + self
                     .root_parents

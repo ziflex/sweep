@@ -361,9 +361,10 @@ fn smoke() {
         s.arm();
         s.resize(40, 10);
         s.wait("[ Cancel ]    Delete");
+        s.wait("Pause builds and file syncing first.");
         s.wait("A stop won't undo earlier deletions.");
         s.resize(120, 24);
-        s.wait("as it goes. A stop won't undo earlier deletions.");
+        s.wait("Pause builds and file syncing first. A stop won't undo earlier deletions.");
         s.sync();
         s.key(b"\r", "? help");
         assert!(tree.is_dir());

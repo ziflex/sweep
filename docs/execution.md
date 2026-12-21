@@ -234,8 +234,8 @@ protected `/private/etc`. Applied on Linux, that table would allow
 | Subject | Behavior |
 |---|---|
 | Account | Reject root, differing real and effective user or group IDs, and any effective or permitted capability. Obtain the absolute home path from the user database (`getpwuid_r`), independently of `HOME`. Open the resolved directory without following links and verify its device, inode and creation time. Protect that identity and all three paths described under [Linux operation](#linux-operation). If the home cannot be verified or a mark encloses it, stop before the first effect. |
-| Filesystem | Require every parent to be on writable local ext4. `fstatfs` must report `0xEF53`, and the mount table record for the parent's `statx` mount ID must have type `ext4` with neither its mount nor its superblock options containing `ro`. Reject a case-folded directory. An unreadable or missing mount table is a boundary. ext2 and ext3 share the magic and are refused by the mount table. |
-| Mounts | Reject a mount root: preparation refuses scanned boundaries, and the live checks refuse `STATX_ATTR_MOUNT_ROOT`, automount points and autofs. Reject an entry or listed child whose mount ID differs from its parent's, and a parent whose mount ID changed after its first binding. An item inside another ext4 mount is eligible when its own parent qualifies. Selecting that mount's root is not. |
+| Filesystem | Require every parent to be on writable local ext4. `fstatfs` must report `0xEF53`, and the mount table record for the parent's `statx` mount ID must have type `ext4` with neither its mount nor its superblock options containing `ro`. Reject a case-folded directory. An unreadable or missing mount table prevents path verification. ext2 and ext3 share the magic and are refused by the mount table. |
+| Mounts | Reject a mount root: preparation refuses scanned boundaries, and the live checks refuse `STATX_ATTR_MOUNT_ROOT`, automount points and autofs. Reject an entry or listed child whose mount ID differs from its parent's. Require the scanned enclosing mount ID on every binding, including the first. Check all established visible paths and refuse unresolved mappings. An entry inside a separate ext4 volume or writable bind can qualify. |
 | Core system trees | Reject `/bin`, `/boot`, `/dev`, `/efi`, `/etc`, `/gnu`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/lost+found`, `/nix`, `/proc`, `/root`, `/run`, `/sbin`, `/snap`, `/sys` and their descendants. Reject `/usr` and descendants except the `/usr/local` branch, and `/var` and descendants except the `/var/tmp` branch. |
 | Containers | Reject `/`, `/home`, `/media`, `/mnt`, `/opt`, `/srv`, `/tmp`, `/usr/local` and `/var/tmp` themselves. Their contents are eligible. |
 | Aliases | Both spellings of the merged-`/usr` links (`/bin`, `/sbin`, `/lib*` and their `/usr` targets) and `/var/run` and `/var/lock` are inside protected trees. Scanned parents carry their verified spelling, so selected content appears under the target's path. |
@@ -328,7 +328,39 @@ The Linux adapter follows the same order. Its differences are listed below.
   (`admit`), then a reading descriptor on the admitted object. Before
   anything below a parent is examined, it is qualified as writable local
   ext4 without case folding. `fstatfs` and the inode-flags read run for
-  every open. The mount table runs once per mount ID.
+  every open. The descriptor's mount ID must match the scan's
+  [enclosing mount](architecture.md#storage-model), including for a
+  directly scanned file, link or directory. On entering and removing a
+  directory, check its own listing mount as well. Missing evidence stops
+  the request. A changed ID requires a rescan.
+- **Mount table.** On first use, read and index one verified
+  [mountinfo table](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)
+  per request. The reader caps input at 8 MiB and retries a malformed
+  read at most twice. Match the admitted mount ID and device. Keep the
+  procfs descriptor and [poll for mount events](https://github.com/torvalds/linux/blob/master/fs/proc_namespace.c)
+  before using the index and again before a binding succeeds. Even an
+  unrelated namespace event stops the request. A failed poll or
+  inconsistent table leaves the mapping unverified. A table that cannot
+  be read or parsed is reported apart from an unverified mapping.
+- **Aliases.** Translate the full reviewed name from the admitted mount
+  point to its filesystem-relative root. Project that location through
+  every matching view of the same device, including read-only views.
+  Follow parent IDs in the table to distinguish visible layers from
+  hidden mounts. Apply the system and home rules to each visible path,
+  component by component, including the last name. Require at least one
+  visible view of the entry through a mount of the whole filesystem.
+  Several eligible views are fine. A view whose source was deleted
+  (`//deleted` root) cannot contain a linked entry and adds no location.
+  A lone subtree bind or a self-bind cannot establish the backing path.
+  Before the first step, check every selected root this way through the
+  mount its parent had at scan time, as preparation checks direct paths.
+  A protected alias anywhere in the selection then stops the request with
+  nothing attempted. A root that is itself a mount point is left to the
+  live boundary checks. Each binding checks again. A separate volume mounted at `/mnt/work` may contain
+  `etc/cache` without exposing it under `/etc`. Neither a mount source
+  string nor a filesystem-relative root proves a system path. Projected
+  paths are used only for protection. Sweep still acts on the reviewed
+  name relative to its verified parent.
 - **Paths.** Linux has no `F_GETPATH`. Sweep binds a held parent to its
   reviewed path by resolving that path again without symbolic links. It
   compares device, inode and mount ID at the first binding, immediately
@@ -456,18 +488,15 @@ On Linux, specifically:
 - A rename between the path re-resolution and `unlinkat` can still move
   the held parent. The post-dispatch resolution detects it only after
   the effect.
-- A bind mount of a protected tree mounted elsewhere is a mount root and
-  is refused. Entries inside such a bind mount are judged by their visible
-  path and by ordinary permissions, not by the protected source. Closing
-  this would need source-root resolution from the mount table for every
-  bound parent.
+- Path protection covers locations established in the process's mount
+  namespace. The table cannot recover a historical path or reveal
+  another namespace. A concurrent rename can change an alias without a
+  mount event. A change after the final check can still affect the call.
 - The mount table cannot tell a network block device, iSCSI disk or loop
   image over remote storage from a local disk. All of them report `ext4`.
-- The scan records mount boundaries. Sweep starts tracking a parent's
-  mount ID at its first verified live binding and refuses a different ID
-  on a later binding. A bind mount introduced between the scan and that
-  first binding can go undetected if it preserves the directory's
-  identity and the selected entry still shares its parent's mount.
+- [Mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html) can be
+  reused. Sweep detects observed differences. Matching observations cannot
+  establish uninterrupted identity between scan and removal.
 - Open descriptors, running processes and memory mappings can keep a
   removed file's storage allocated. The executor does not enumerate
   processes.
@@ -643,22 +672,30 @@ following:
 - where the kernel supports it, a case-folding ext4 with a case-folded
   and a plain directory.
 
-Always tear the fixtures down.
+Use the [disposable setup with an exit trap](architecture.md#native-verification).
+Keep teardown armed through partial setup and all failures. Run the
+provider and stable mount tests before the
+[serial controller](../scripts/linux_mount_change.py). It verifies the
+private loop mount and one writable bind, stacks a second bind of the same
+source, and checks both IDs. The confined child signals readiness over a
+bounded local socket after one confirmed removal. Only the controller
+tears down the predetermined top layer and acknowledges the lower ID.
+The test sends no path or command. Setup and teardown use noninteractive
+sudo. A timeout, unexpected layer, busy mount or skipped test fails the run.
 
-```sh
-sudo scripts/linux_mounts.sh setup DIR "$(id -u):$(id -g)"
-SWEEP_LINUX_MOUNTS=DIR SWEEP_REMOVAL_FIXTURES=required \
-  cargo test --locked --lib execute::linux_fixtures::mounts -- --nocapture
-sudo scripts/linux_mounts.sh teardown DIR
-```
-
-The supervisor exclusively creates each directory and its sibling sentinel
-inside the fixture mounts. It grants only those directories. If setup or
-the test fails, it cleans up its own entries in reverse creation order.
+Mount supervisors lock the disposable lab directory through setup, testing
+and cleanup. This keeps a scan of the whole bind from observing another
+case's changing files. The supervisor exclusively creates each directory
+and its sibling sentinel inside the fixture mounts. It grants only those
+directories. If setup or the test fails, it cleans up its own entries in
+reverse creation order.
 
 | Selection | Outcome |
 |---|---|
 | An item inside the separate loop ext4 | Removed |
+| Writable bind of a synthetic protected subtree | Zero attempts. The original and outside sentinels survive. With an eligible sibling in the same request, the protected alias still stops it before any attempt. The sibling alone succeeds through the same bind. |
+| Confined target with the whole-volume view withheld from the table | Unverifiable mapping, zero attempts |
+| Two binds of one directory, same device, inode, birth time and parent stamp across the switch | Both layers independently allow removal. A stale listed entry, direct file and direct tree each stop before the first attempt. Between siblings, only the first removal succeeds and the rest remain unattempted. A saved table also stops on the event for an unchanged path. |
 | Bind, file bind and tmpfs roots inside a scan; the read-only bind, small-inode and casefold roots inside a scan of `DIR` | Blocked in preparation (boundary) |
 | A bind or file bind root that is itself a scan root | Refused live (boundary), nothing attempted |
 | An item on the tmpfs or the read-only bind mount | Refused live (boundary), nothing attempted |
@@ -700,8 +737,8 @@ tests above have run on these hosts:
 
 | Host | Ran | Not run here |
 |---|---|---|
-| x86_64 virtual machine, Linux 6.18, ext4 root, Landlock ABI 7, a disposable unprivileged account | All confined fixtures, the mount case, the existing mount suite and the release smoke | The case-folding fixture (kernel built without ext4 case folding) and the automount fixture (no systemd) |
-| aarch64 | Compiled and Clippy-checked with `--target aarch64-unknown-linux-gnu` | Native runs. The arm64 CI leg runs the same steps. |
+| x86_64 virtual machine, Linux 6.18, ext4 root, Landlock ABI 7, a disposable unprivileged account | Original confined fixtures, mount boundaries, provider suite and release smoke | New alias and transition cases, case folding (unsupported kernel) and automount (no systemd) |
+| aarch64 virtual machine, Linux 7.0.0-44-generic, ext4 root, Landlock ABI 8 | Confined fixtures, release smoke, provider including automount and case folding, writable aliases and the serial mount transition | Other kernels and storage configurations |
 
 CI runs these steps on its x86-64 and arm64 Ubuntu runners as the
 runner's ordinary account. Any skip fails the job. Record new hosts here

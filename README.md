@@ -147,13 +147,19 @@ own selection and cannot authorize deletion.
 
 > [!WARNING]
 > **Manual Sweep bypasses the Trash. There is no backup, rollback or undo.**
-> A marked directory includes hidden and filtered entries. Concurrent changes
-> can cause unexpected loss. Read the [protections](docs/execution.md#hard-protections)
+> A marked directory includes hidden and filtered entries. Pause builds and
+> file syncing before deleting. A concurrent change can cause Sweep to
+> delete a different file. Read the [protections](docs/execution.md#hard-protections)
 > and [filesystem risks](docs/execution.md#residual-risks) before proceeding.
 
 Use an ordinary account in the native explorer. Deletion requires writable
 local APFS on Apple silicon or writable local ext4 without case folding on
 Linux. On Linux, you must be a non-root user with no capabilities.
+For a writable bind mount, Sweep checks each selected name and its other
+visible locations before deleting anything. It stops if a location is
+protected, the mapping cannot be verified or the enclosing mount differs
+from the scan.
+See [Linux operation](docs/execution.md#linux-operation).
 
 <details>
 <summary>Review marks, confirm deletion and check the outcome</summary>
@@ -260,7 +266,8 @@ switch are macOS-specific. Linux reports availability through `statvfs`.
 | Each scan stays on its starting filesystem. Name each mount explicitly. | Define accounting for procfs and sysfs and verify mount boundaries before enabling cross-device traversal. |
 | Deletion requires local ext4. | Verify creation times, mount and subvolume identities and name rules on each additional filesystem. Extend the [safeguards](docs/execution.md#guarding-the-native-operation) and add confined native tests. |
 | Case folding can make differently spelled names match. | Verify exact names under ext4 folding rules and add native tests. |
-| Inside a bind mount, protection checks use the visible path. | Resolve each bound parent's source in the mount table and check it against the protected paths. |
+| Deletion is refused under a self-bind or where only part of the filesystem is mounted, as in many container workspaces. | Establish the backing path of each view from the mount namespace and add confined native tests. |
+| General Linux release with manual deletion | Verify the mount protections, scan-time mount checks and confirmation warnings together on Linux x86-64, Linux arm64 and macOS arm64 before shipping. |
 
 </details>
 

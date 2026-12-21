@@ -347,6 +347,8 @@ fn confirmation_footer_owns_the_last_two_rows() {
         (49, 14),
         (50, 14),
         (51, 14),
+        (74, 10),
+        (75, 10),
         (80, 24),
         (120, 40),
     ] {
@@ -382,10 +384,16 @@ fn confirmation_footer_owns_the_last_two_rows() {
                 assert_eq!(col, right);
             }
             right = col;
-            if h == 10 {
-                assert!(rows[2].contains("checks each entry as it goes"), "{frame}");
-                assert!(rows[3].contains("won't undo earlier deletions"), "{frame}");
-            }
+            assert!(!rows[1].contains("warning"), "{frame}");
+            assert!(
+                rows[2].contains("Pause builds and file syncing first."),
+                "{frame}"
+            );
+            let end = if w < 75 { 3 } else { 2 };
+            assert!(
+                rows[end].contains("A stop won't undo earlier deletions."),
+                "{frame}"
+            );
         }
         t.resize(w, h + 1);
         assert!(t.render().contains("[ Cancel ]"));
@@ -405,6 +413,8 @@ fn preview_pages_and_large_counters_preserve_both_choices() {
     prompt(&mut t);
     t.key(KeyCode::End);
     let last = t.render();
+    assert!(last.contains("Pause builds and file syncing first."));
+    assert!(last.contains("A stop won't undo earlier deletions."));
     assert!(last.lines().nth(8).unwrap().ends_with("2 / 5"));
     t.resize(80, 24);
     assert!(t.render().lines().nth(22).unwrap().ends_with("1 / 4"));
@@ -585,9 +595,29 @@ fn cargo_review_is_separate_and_account_rejection_precedes_removal() {
 /// workflow, and explains refusals in terms of its own filesystem.
 #[test]
 fn linux_session_sweeps_and_explains_its_own_boundary() {
-    for behavior in [
-        Behavior::Remove,
-        Behavior::RejectEnclosing(0, engine::Error::Boundary),
+    for (behavior, reason) in [
+        (Behavior::Remove, ""),
+        (
+            Behavior::RejectEnclosing(0, engine::Error::Boundary),
+            "Requires writable local ext4 without case folding or mount",
+        ),
+        (
+            Behavior::RejectEnclosing(0, engine::Error::ProtectedAlias),
+            "also appears in a protected location",
+        ),
+        (
+            Behavior::RejectEnclosing(0, engine::Error::MountMapping),
+            "Cannot verify all backing paths",
+        ),
+        (
+            Behavior::RejectEnclosing(0, engine::Error::MountChanged),
+            "mount changed. Rescan before retrying",
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            Behavior::RejectEnclosing(0, engine::Error::MountTable),
+            "Cannot read the mount table reliably",
+        ),
     ] {
         let fs = Arc::new(MemFs::new());
         fs.file("/r/build/.hidden", 20, 4096)
@@ -635,10 +665,7 @@ fn linux_session_sweeps_and_explains_its_own_boundary() {
             assert!(calls.load(Ordering::SeqCst) > 0, "{screen}");
             assert!(!screen.contains("APFS"), "{screen}");
         } else {
-            assert!(
-                screen.contains("Requires writable local ext4 without case folding or mount"),
-                "{screen}"
-            );
+            assert!(screen.contains(reason), "{screen}");
             assert_eq!(calls.load(Ordering::SeqCst), 0);
         }
     }
@@ -1069,9 +1096,46 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
         "{screen}"
     );
     assert!(screen.contains("escape") && !screen.contains('\x1b'));
+    assert!(screen.lines().nth(1).unwrap().contains("label warning"));
     accept(&mut t);
     finished(&mut t);
     assert_eq!(calls.load(Ordering::SeqCst), 8);
+
+    let Case { mut t, calls, .. } = case(Behavior::Remove, false);
+    t.rt.app.data.as_mut().unwrap().analysis =
+        crate::tui::app::AnalysisState::Failed("fixture".into());
+    prompt(&mut t);
+    assert!(t.render().contains("Classification unavailable."));
+    t.resize(40, 10);
+    // The notice is not counted as a label warning, even when narrow.
+    let header = t.render().lines().nth(1).unwrap().to_owned();
+    assert!(header.contains("classification unavailable"), "{header}");
+    assert!(!header.contains("label warning"), "{header}");
+    // Stress the compact header independently of the classifier.
+    let original = t.app().sweep.preview.as_ref().unwrap().clone();
+    for n in [2, 100] {
+        t.rt.app.sweep.preview = Some(Arc::new(Preview {
+            stats: original.stats,
+            total: 123456789,
+            roots: original.roots.clone(),
+            warnings: vec![String::new(); n],
+            classified: true,
+        }));
+        t.key(KeyCode::End);
+        let frame = t.render();
+        assert!(
+            frame
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains(&format!("{n} label warnings")),
+            "{frame}"
+        );
+        assert!(frame.contains("Pause builds and file syncing first."));
+        assert!(frame.contains("A stop won't undo earlier deletions."));
+    }
+    t.key(KeyCode::Esc);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

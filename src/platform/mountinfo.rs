@@ -12,6 +12,12 @@
 //! the source a mount was created with, and that may be the empty string
 //! (`mount -t tmpfs '' DIR` gives `... - tmpfs  rw`).
 //!
+//! The mount point (5) is always absolute. The root (4) is a path only for
+//! filesystems without their own `show_path`: nsfs prints the namespace
+//! instead (`net:[4026532376]`), as on every `ip netns`, Docker or snap
+//! namespace file. A root that is not a path is kept as printed, so
+//! comparisons with a path never match it.
+//!
 //! Record layout (space-separated; fields 4, 5 and 9 to 11 escape space, tab,
 //! newline and backslash as `\040`, `\011`, `\012`, `\134`):
 //!
@@ -35,6 +41,8 @@ pub struct Mount {
     pub parent: u64,
     pub major: u32,
     pub minor: u32,
+    /// Usually the mount's path within its filesystem. Some pseudo
+    /// filesystems print a name that is not a path (see the module notes).
     pub root: Vec<u8>,
     pub mount_point: Vec<u8>,
     pub options: Vec<u8>,
@@ -102,7 +110,8 @@ fn record(line: &[u8]) -> Option<Mount> {
     let (major, minor) = device(fields[2])?;
     let root = unescape(fields[3])?;
     let mount_point = unescape(fields[4])?;
-    if !root.starts_with(b"/") || !mount_point.starts_with(b"/") {
+    // The root is non-empty (checked above) but need not be a path.
+    if !mount_point.starts_with(b"/") {
         return None;
     }
     Some(Mount {
@@ -228,6 +237,29 @@ mod tests {
     }
 
     #[test]
+    fn namespace_files_keep_non_path_roots() {
+        // `ip netns add` binds an nsfs inode on a file, and shared
+        // propagation repeats it under another parent. Every record stays.
+        let t = b"22 1 8:2 / / rw - ext4 /dev/sda2 rw\n\
+            30 22 0:25 / /run rw,nosuid,nodev shared:5 - tmpfs tmpfs rw\n\
+            40 30 0:25 /netns /run/netns rw shared:6 - tmpfs tmpfs rw\n\
+            41 40 0:4 net:[4026532376] /run/netns/lab rw shared:7 - nsfs nsfs rw\n\
+            42 30 0:4 net:[4026532376] /run/netns/lab rw shared:7 - nsfs nsfs rw\n\
+            43 22 0:4 mnt:[4026532501] /run/snapd/ns/app.mnt rw - nsfs nsfs rw\n";
+        let m = parse(t).unwrap();
+        assert_eq!(m.len(), 6);
+        assert_eq!(m[3].root, b"net:[4026532376]");
+        assert_eq!(m[3].mount_point, b"/run/netns/lab");
+        assert_eq!((m[3].major, m[3].minor), (0, 4));
+        assert_eq!(m[3].fs_type, b"nsfs");
+        assert_eq!(
+            (m[4].mount_point.clone(), m[4].parent),
+            (m[3].mount_point.clone(), 30)
+        );
+        assert_eq!(m[5].root, b"mnt:[4026532501]");
+    }
+
+    #[test]
     fn malformed_tables_are_rejected() {
         assert_eq!(parse(b""), Err(MountinfoError::Empty));
         let mut cut = ROOT.to_vec();
@@ -242,6 +274,7 @@ mod tests {
             (b"x 1 8:2 / / rw - ext4 /dev/sda2 rw\n", 1),
             (b"-1 1 8:2 / / rw - ext4 /dev/sda2 rw\n", 1),
             (b"22 1 8:2 / relative rw - ext4 /dev/sda2 rw\n", 1),
+            (b"22 1 8:2 net:[1] net:[1] rw - nsfs nsfs rw\n", 1),
             (b"22 1 8:2 / /a\\4 rw - ext4 /dev/sda2 rw\n", 1),
             (b"22 1 8:2 / /a\\400 rw - ext4 /dev/sda2 rw\n", 1),
             (b"22 1 8:2 / /a\\x41 rw - ext4 /dev/sda2 rw\n", 1),

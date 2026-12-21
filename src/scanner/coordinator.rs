@@ -33,6 +33,7 @@ struct RootState {
     resolved: Option<Resolved>,
     error: Option<FsError>,
     ancestors: Vec<(FileId, i64)>,
+    parent_mount: Option<u64>,
     dup_of: Option<usize>,
     status: Option<RootStatus>,
     node: Option<NodeId>,
@@ -149,6 +150,7 @@ impl<'a> Coordinator<'a> {
                 resolved: None,
                 error: None,
                 ancestors: Vec::new(),
+                parent_mount: None,
                 dup_of: None,
                 status: None,
                 node: None,
@@ -334,6 +336,7 @@ impl<'a> Coordinator<'a> {
                 idx,
                 result,
                 ancestors,
+                parent_mount,
             } => {
                 let r = &mut self.roots[idx];
                 if r.answered {
@@ -345,6 +348,7 @@ impl<'a> Coordinator<'a> {
                     Err(e) => r.error = Some(e),
                 }
                 r.ancestors = ancestors;
+                r.parent_mount = parent_mount;
                 self.roots_pending -= 1;
                 if self.roots_pending == 0 {
                     self.classify_roots()?;
@@ -354,9 +358,10 @@ impl<'a> Coordinator<'a> {
             Msg::Dir {
                 node,
                 listing,
+                mount,
                 error,
                 opened,
-            } => self.commit_dir(node, listing, error, opened),
+            } => self.commit_dir(node, listing, mount, error, opened),
         }
     }
 
@@ -437,6 +442,9 @@ impl<'a> Coordinator<'a> {
         if parents.len() == res.path.ancestors().skip(1).count()
             && parents.first().map(|(id, _)| *id) == res.parent
         {
+            if let Some(mount) = self.roots[idx].parent_mount {
+                self.b.root_parent_mounts.insert(id, mount);
+            }
             self.b.root_parents.insert(
                 id,
                 parents
@@ -532,6 +540,7 @@ impl<'a> Coordinator<'a> {
         &mut self,
         node: NodeId,
         mut listing: crate::platform::Listing,
+        mount: Option<u64>,
         error: Option<FsError>,
         opened: bool,
     ) -> Result<(), ScanError> {
@@ -555,6 +564,9 @@ impl<'a> Coordinator<'a> {
             return Ok(());
         }
 
+        if let Some(mount) = mount {
+            self.b.directory_mounts.push((node, mount));
+        }
         listing.sort_by_name();
         let need_path = self.opts.exclude.needs_path();
         if need_path {

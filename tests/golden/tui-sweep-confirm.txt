@@ -1,6 +1,6 @@
  PERMANENT DELETION · NO UNDO
- 3 entries · 1 root · 0 warnings
- Sweep checks each entry as it goes. A stop won't undo earlier deletions.
+ 3 entries · 1 root
+ Pause builds and file syncing first. A stop won't undo earlier deletions.
  Snapshot · 4.1 KB logical · 12.3 KB allocated per path
  Space released is unknown.
  Selected roots · includes hidden items
