@@ -124,7 +124,9 @@ class Assets(Fixture):
                 brew.verify(self.zip.parent, brew.published(TAG))
 
     def test_even_matching_digests_require_the_qualified_layout(self):
-        for name, data in (("sweep", b"other platform"), ("INSTALL.txt", b"wrong revision\n"),
+        wrong = f"Built from commit {'0' * 40}.\n".encode()
+        for name, data in (("sweep", b"other platform"), ("INSTALL.txt", wrong),
+                           ("INSTALL.txt", wrong + self.payload["INSTALL.txt"]),
                            ("THIRD-PARTY-NOTICES.txt", b"unresolved\n")):
             with self.subTest(name=name), patch.dict(self.payload, {name: data}):
                 self.package()
@@ -208,6 +210,21 @@ class Publication(unittest.TestCase):
         self.publish()
         self.assertEqual(git(self.remote, "show", "main:" + FORMULA), newer)
         self.assertEqual(git(self.remote, "rev-parse", "main^"), self.base)
+
+    def test_bounded_contention_then_recovery(self):
+        def race(tag):
+            self.advance("README.md", str(self.published.call_count).encode())
+            return self.release
+
+        self.published.side_effect = race
+        with self.assertRaisesRegex(Failure, "kept advancing"):
+            self.publish()
+        self.assertEqual(self.published.call_count, 3)
+        self.assertFalse(git(self.remote, "ls-tree", "main", FORMULA))
+        self.published.side_effect = None
+        self.publish()
+        self.assertEqual(git(self.remote, "show", "main:README.md"), b"3")
+        self.assertEqual(git(self.remote, "show", "main:" + FORMULA), self.release.ruby)
 
     def test_release_change_after_validation(self):
         for changes in (dict(revision="f"*40), dict(release_id=456),

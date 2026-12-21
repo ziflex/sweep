@@ -120,22 +120,27 @@ def published(tag):
     return Release(version, revision, release["id"], tuple(pins))
 
 
-def verify(directory, release):
-    version = release.version
+def inspect_package(directory, version):
     path = directory / archive.archive_name(version)
-    sums = directory / "SHA256SUMS"
-    for file, (_, size, digest) in zip((path, sums), release.assets, strict=True):
-        require(file.is_file() and not file.is_symlink() and file.stat().st_size == size
-                and sha256(file.read_bytes()) == digest, "GitHub asset mismatch")
-    archive.check_sums(sums, path)
+    digest = archive.check_sums(directory / "SHA256SUMS", path)
     members = archive.inspect_zip(path, version, {})
     with zipfile.ZipFile(path) as package:
         prefix = archive.package_name(version) + "/"
         archive.inspect_macho(package.read(prefix + "sweep"))
         archive.require_no_open_obligations(package.read(prefix + "THIRD-PARTY-NOTICES.txt").decode())
         guide = package.read(prefix + "INSTALL.txt").decode()
-        require(f"Built from commit {release.revision}.\n" in guide, "package revision")
-    return members
+        revisions = re.findall(r"^Built from commit ([0-9a-f]{40})\.$", guide, re.M)
+        require(len(revisions) == 1, "package revision")
+    return digest, members, revisions[0]
+
+
+def verify(directory, release):
+    files = (directory / archive.archive_name(release.version), directory / "SHA256SUMS")
+    for file, (_, size, digest) in zip(files, release.assets, strict=True):
+        require(file.is_file() and not file.is_symlink() and file.stat().st_size == size
+                and sha256(file.read_bytes()) == digest, "GitHub asset mismatch")
+    _, _, revision = inspect_package(directory, release.version)
+    require(revision == release.revision, "package revision mismatch")
 
 
 def prepare(directory, release):
@@ -207,13 +212,14 @@ def candidate(repo, parent, release):
 
 def publish(repo, tag, proof):
     parent = tip(repo)
-    for attempt in range(3):
+    for _ in range(3):
         release = published(tag)
         require(release.proof == proof, "release or formula changed since validation")
         commit = candidate(repo, parent, release)
         if commit is None:
             return
-        result = subprocess.run(["git", "push", "origin", f"{commit}:{MAIN}"], cwd=repo)
+        result = subprocess.run(["git", "push", "origin", f"{commit}:{MAIN}"], cwd=repo,
+                                capture_output=True)
         if result.returncode == 0:
             print(f"Published {FORMULA} in {commit}")
             return

@@ -9,11 +9,10 @@ import platform
 import re
 import subprocess
 import tempfile
-import zipfile
 
 import release_archive as archive
 from release_archive import require, sha256
-from release_homebrew import FORMULA, REPO, formula, git, url
+from release_homebrew import FORMULA, REPO, formula, git, inspect_package, url
 
 NAME = REPO + "/sweep"
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +51,8 @@ def smoke(lab, packages, rehearsal):
     home.mkdir()
     env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_ANALYTICS="1",
-               HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1")
+               HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_AUTOREMOVE="1",
+               HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1")
 
     def brew(*args):
         print("brew", *args, flush=True)
@@ -67,11 +67,7 @@ def smoke(lab, packages, rehearsal):
         for index, directory in enumerate(packages):
             path, = directory.glob("sweep-*.zip")
             version = path.name.removeprefix("sweep-").removesuffix(f"-{archive.TARGET}.zip")
-            digest = archive.check_sums(directory / "SHA256SUMS", path)
-            members = archive.inspect_zip(path, version, {})
-            with zipfile.ZipFile(path) as package:
-                guide = package.read(archive.package_name(version) + "/INSTALL.txt")
-            revision = re.search(rb"Built from commit ([0-9a-f]{40})\.", guide)[1].decode()
+            digest, members, revision = inspect_package(directory, version)
             ruby = formula(version, digest)
             if rehearsal:
                 # Only the disposable package URL differs from the published formula.
@@ -92,6 +88,10 @@ def smoke(lab, packages, rehearsal):
             brew("upgrade" if index else "install", NAME)
             if not index:
                 cleanup.callback(brew, "uninstall", NAME)
+            else:
+                # Automatic cleanup is off. Remove only the old fixture keg
+                # before uninstalling the linked version and untapping.
+                cleanup.callback(brew, "cleanup", NAME)
             keg = cellar / version
             require(link.samefile(keg / "bin/sweep"), "wrong linked Sweep")
             for member in ("sweep", "LICENSE", "THIRD-PARTY-NOTICES.txt"):
