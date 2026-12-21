@@ -28,24 +28,30 @@ def commit(repo, message):
         "commit", "-qm", message)
 
 
+def fixture_version(source, version):
+    for name in ("Cargo.toml", "Cargo.lock"):
+        path = source / name
+        text, changes = re.subn(r'(?m)^name = "sweep"\nversion = "[^"\n]+"$',
+                                f'name = "sweep"\nversion = "{version}"', path.read_text())
+        require(changes == 1, "fixture version")
+        path.write_text(text)
+        git(source, "add", name)
+    if git(source, "diff", "--cached", "--name-only"):
+        commit(source, f"Prepare disposable Sweep {version}")
+
+
 def packages(lab):
-    """Qualify HEAD and a private, patch-bumped copy. Neither has a release tag."""
+    """Exercise a prerelease checkout, then qualify two stable private builds."""
     source = lab / "source"
-    git(ROOT, "clone", "-q", "--no-hardlinks", str(ROOT), str(source))
-    for index in range(2):
-        package = lab / f"package-{index}"
+    git(ROOT, "clone", "-q", "--no-tags", "--no-hardlinks", str(ROOT), str(source))
+    fixture_version(source, "0.2.0-rc.1")
+    print("Rehearsing from disposable checkout 0.2.0-rc.1", flush=True)
+    for version in ("0.9.0", "0.10.0"):
+        fixture_version(source, version)
+        package = lab / f"package-{version}"
         subprocess.run(["python3", "-B", "scripts/release_candidate.py", "--package", package],
                        cwd=source, check=True)
         yield package
-        if index == 0:
-            for path in ("Cargo.toml", "Cargo.lock"):
-                manifest = source / path
-                text, changes = re.subn(r'(name = "sweep"\nversion = "[0-9]+\.[0-9]+\.)([0-9]+)"',
-                                        lambda m: f'{m[1]}{int(m[2]) + 1}"', manifest.read_text())
-                require(changes == 1, "fixture version")
-                manifest.write_text(text)
-                git(source, "add", path)
-            commit(source, "Bump disposable package version")
 
 
 def serve_zips(directory, cleanup):

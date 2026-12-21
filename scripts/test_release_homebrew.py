@@ -9,9 +9,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
+import homebrew_smoke as smoke
 import release_archive as archive
 from release_archive import Failure, sha256
 import release_homebrew as brew
@@ -20,6 +22,45 @@ from test_release_archive import Fixture, REVISION, VERSION, write_zip
 
 TAG = "v" + VERSION
 SOURCE = "a" * 40
+
+
+class Rehearsal(unittest.TestCase):
+    def test_prerelease_checkout_builds_two_committed_stable_fixtures(self):
+        lab = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, HOME=str(lab), GIT_CONFIG_NOSYSTEM="1",
+                                     GIT_ALLOW_PROTOCOL="file"))
+        root = lab / "checkout"
+        git(lab, "init", "-q", "-b", "main", str(root))
+        package = 'name = "sweep"\nversion = "0.2.0-rc.1"\n'
+        dependency = '[[package]]\nname = "other"\nversion = "1.0.0"\n'
+        (root / "Cargo.toml").write_text("[package]\n" + package)
+        (root / "Cargo.lock").write_text(dependency + "[[package]]\n" + package)
+        git(root, "add", ".")
+        smoke.commit(root, "Prerelease")
+        original = git(root, "rev-parse", "HEAD")
+        builds = []
+        run = subprocess.run
+
+        def record(args, **kwargs):
+            if args[0] != "python3":
+                return run(args, **kwargs)
+            self.assertEqual(args[1:4], ["-B", "scripts/release_candidate.py", "--package"])
+            source = kwargs["cwd"]
+            self.assertEqual(source, lab / "source")
+            self.assertFalse(git(source, "status", "--porcelain"))
+            manifest = tomllib.loads(git(source, "show", "HEAD:Cargo.toml").decode())
+            lock = tomllib.loads(git(source, "show", "HEAD:Cargo.lock").decode())
+            self.assertEqual(lock["package"], [dict(name="other", version="1.0.0"),
+                                               manifest["package"]])
+            builds.append(brew.version_of("v" + manifest["package"]["version"]))
+
+        with patch.object(smoke, "ROOT", root), patch("subprocess.run", side_effect=record):
+            self.assertEqual(len(list(smoke.packages(lab))), 2)
+        self.assertEqual(builds, ["0.9.0", "0.10.0"])
+        self.assertEqual(git(root, "rev-parse", "HEAD"), original)
+        self.assertFalse(git(root, "status", "--porcelain"))
+        with self.assertRaises(Failure):
+            brew.version_of("v0.2.0-rc.1")
 
 
 class Assets(Fixture):
