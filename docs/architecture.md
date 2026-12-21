@@ -644,7 +644,10 @@ verified procfs descriptor (at most 8 MiB, rejected rather than truncated)
 and parses it with the OS-free `platform::mountinfo`, which rejects a
 malformed record, a repeated mount ID or a table without a final newline.
 Only the mount source may be empty: the kernel prints the source a mount
-was created with, which can be the empty string. A table that is not
+was created with, which can be the empty string. Mount points are always
+absolute. A root is kept as printed: nsfs prints the namespace, such as
+`net:[4026532376]`, for every `ip netns`, Docker or snap namespace file.
+Comparing it with a path never matches. A table that is not
 procfs's or never parses is `FsError::mount_table` ("the mount table
 could not be read reliably"), never an errno.
 `volume_of` canonicalizes the path, takes its mount ID from `statx`,
