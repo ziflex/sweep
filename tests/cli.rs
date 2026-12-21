@@ -3528,6 +3528,16 @@ fn explicit_scope_without_home_keeps_normal_results_and_errors() {
     }
 }
 
+fn bin_without_home(work: &Path) -> std::process::Command {
+    let mut cmd = bin();
+    // A fixed system PATH lets macOS ASan find atos without adding its own
+    // startup warning to the exact stderr output under test.
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(work);
+    cmd
+}
+
 #[test]
 fn explicit_artifacts_only_uses_working_directory_config_when_selected() {
     let (_dir, base) = tmp();
@@ -3546,10 +3556,8 @@ fn explicit_artifacts_only_uses_working_directory_config_when_selected() {
     .unwrap();
 
     for selected in [false, true] {
-        let mut cmd = bin();
-        cmd.env_clear()
-            .current_dir(&base)
-            .env("HOMEBREW_CACHE", base.join("brew"));
+        let mut cmd = bin_without_home(&base);
+        cmd.env("HOMEBREW_CACHE", base.join("brew"));
         if selected {
             cmd.env("NPM_CONFIG_USERCONFIG", ".npmrc")
                 .env("GOENV", ".config/go/env");
@@ -3586,8 +3594,7 @@ fn binary_home_scope_depends_only_on_the_requested_paths() {
         std::fs::write(p.join(name), name).unwrap();
     }
     let files = |h: Option<&Path>, args: &[&str]| {
-        let mut c = bin();
-        c.env_clear().current_dir(&work);
+        let mut c = bin_without_home(&work);
         if let Some(h) = h {
             c.env("HOME", h);
         }
