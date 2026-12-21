@@ -195,8 +195,12 @@ jobs:
         if: *native
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Rust style (advisory diagnostics)
-        if: matrix.arch == 'x86-64'
+        if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
         run: python3 scripts/style.py
+      - name: Rust spacing (full-tree advisory)
+        if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
+        # The per-rule summary is on stderr. Keep thousands of locations out of CI.
+        run: ./scripts/style-spacing.sh check --all > /dev/null
       - name: Tests (CLI, explorer goldens, pseudoterminal and probe suites included)
         if: *native
         shell: bash

@@ -28,10 +28,29 @@ Only the audit adds [style settings](../scripts/clippy-style.toml) to the
 compiler errors and [denied lints](../Cargo.toml), including the read-only
 guard, fail the run.
 
-**Review.** Apply the reading order below to changed code. Stable rustfmt
-accepts missing blank lines between definitions and after guards. Clippy
-can flag an item group out of order, but cannot decide where an operation
-belongs or which statements form a paragraph.
+**Spacing.** The [spacing script](../scripts/style-spacing.sh) installs the
+pinned [rust-spacing CLI](https://crates.io/crates/rust-spacing) from
+crates.io with its locked dependencies on first use. It reuses the binary
+under `target/rust-spacing/` and leaves global tools alone. Linux x86-64
+CI shows a summary for all tracked Rust files. Findings are advisory.
+Setup and scan failures fail CI.
+
+```sh
+./scripts/style-spacing.sh check --all
+git fetch origin main
+./scripts/style-spacing.sh check --base origin/main
+./scripts/style-spacing.sh fix --base origin/main > spacing.patch
+```
+
+Use `--base` to focus on changed boundaries since the merge base, including
+staged and unstaged edits. Run `git add -N` on new files first. A focused
+check exits 1 for spacing gaps and 2 when it cannot run. The optional
+`fix` command only prints a patch. Review the patch before applying it with
+`git apply --check spacing.patch && git apply spacing.patch`.
+
+**Review.** Apply the reading order below to changed code. Clippy can flag
+an item group out of order, but cannot decide where an operation belongs
+or which statements form a paragraph.
 
 ## Give each file a job
 
@@ -99,6 +118,12 @@ Give a standalone `if`, `match` or loop a blank line on either side when
 another statement is there. Keep comments and attributes attached. Keep
 chains, match arms and compact related bindings together. Leave no empty
 line just inside a brace.
+
+The [spacing rules](https://github.com/ziflex/rust-spacing#rules) cover
+sibling definitions (S001), standalone control flow (S002) and local
+`let` bindings with a multiline `if`, `match`, `loop`, `async` block or
+block-bodied closure as the initializer (S003). A001 flags unrelated
+items between a type and its implementations for review. It never moves code.
 
 The [plan lookup](../src/plan/mod.rs) checks identity before using an index.
 Make that boundary visible.

@@ -115,7 +115,9 @@ private paths and file contents out of docs, tests and commit messages.
 Before submitting Rust changes, make a [readability pass](docs/rust-style.md).
 Read from the caller's entry point, check declaration order and paragraph
 breaks, and explain exceptions. Run `python3 scripts/style.py` alongside
-strict Clippy. New style diagnostics are advisory.
+strict Clippy and `./scripts/style-spacing.sh check --all` for spacing.
+The [spacing script](scripts/style-spacing.sh) installs the pinned CLI
+under `target/` on first use. Style findings are advisory.
 
 Use Rust 2024, rustfmt, typed errors (`thiserror`) and explicit cancellation.
 No global mutable state. Never use `unwrap`, `expect` or `panic!` on paths
