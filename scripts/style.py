@@ -12,6 +12,15 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_STYLE_KEYS = {
+    "source-item-ordering",
+    "module-items-ordered-within-groupings",
+    "inherent-impl-lint-scope",
+    "too-many-lines-threshold",
+    "too-many-arguments-threshold",
+    "excessive-nesting-threshold",
+    "cognitive-complexity-threshold",
+}
 LINTS = (
     "clippy::arbitrary_source_item_ordering",
     "clippy::multiple_inherent_impl",
@@ -30,10 +39,15 @@ def configuration():
     # CLIPPY_CONF_DIR replaces normal lookup. Keep the live read-only policy
     # and reject duplicate keys before invoking Clippy.
     policy = (ROOT / "clippy.toml").read_text(encoding="utf-8")
-    style = (ROOT / "scripts/clippy-style.toml").read_text(encoding="utf-8")
-    combined = policy + "\n" + style
     if not tomllib.loads(policy).get("disallowed-methods"):
         raise ValueError("missing read-only guard in clippy.toml")
+
+    style = (ROOT / "scripts/clippy-style.toml").read_text(encoding="utf-8")
+    missing = sorted(REQUIRED_STYLE_KEYS.difference(tomllib.loads(style)))
+    if missing:
+        raise ValueError(f"missing required keys in scripts/clippy-style.toml: {', '.join(missing)}")
+
+    combined = policy + "\n" + style
     tomllib.loads(combined)
     return combined
 
