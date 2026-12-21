@@ -28,24 +28,30 @@ Only the audit adds [style settings](../scripts/clippy-style.toml) to the
 compiler errors and [denied lints](../Cargo.toml), including the read-only
 guard, fail the run.
 
-**Spacing.** The [spacing script](../scripts/style-spacing.sh) installs the
+**Required spacing check.** The [spacing script](../scripts/style-spacing.sh) installs the
 pinned [rust-spacing CLI](https://crates.io/crates/rust-spacing) from
 crates.io with its locked dependencies on first use. It reuses the binary
 under `target/rust-spacing/` and leaves global tools alone. Linux x86-64
-CI shows a summary for all tracked Rust files. Findings are advisory.
-Setup and scan failures fail CI.
+CI blocks a PR for S001, S002 or S003 gaps at changed boundaries. It
+compares GitHub's merge revision with its first parent after verifying
+that its second parent is the PR head. Both parents must be available.
+The full-tree summary and A001 stay advisory. Tool errors fail CI.
 
 ```sh
-./scripts/style-spacing.sh check --all
 git fetch origin main
 ./scripts/style-spacing.sh check --base origin/main
-./scripts/style-spacing.sh fix --base origin/main > spacing.patch
 ```
 
-Use `--base` to focus on changed boundaries since the merge base, including
-staged and unstaged edits. Run `git add -N` on new files first. A focused
-check exits 1 for spacing gaps and 2 when it cannot run. The optional
-`fix` command only prints a patch. Review the patch before applying it with
+The check includes staged and unstaged edits since the merge base.
+It covers the gap, the adjacent edge lines and any attached comments or
+attributes. Deleting a blank line counts. Untouched gaps and pure renames
+do not block a PR. Run `git add -N` on new files to check them in full.
+Exit 1 means a blocking gap and 2 means the check could not run.
+
+Run `./scripts/style-spacing.sh check --all` to inspect the full tree.
+To get a patch for your changes, run
+`./scripts/style-spacing.sh fix --base origin/main > spacing.patch`.
+Review any nonempty patch before applying it with
 `git apply --check spacing.patch && git apply spacing.patch`.
 
 **Review.** Apply the reading order below to changed code. Clippy can flag
