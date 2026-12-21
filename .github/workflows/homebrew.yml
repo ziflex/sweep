@@ -1,0 +1,77 @@
+name: Homebrew
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag (vX.Y.Z) to retry
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  RELEASE_ID: ${{ github.event.release.id }}
+
+# A late event must not evict a newer pending version. The proposal job
+# reconciles different versions using the actual open PRs.
+concurrency:
+  group: homebrew-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: >-
+      github.repository == 'ziflex/sweep' &&
+      ((github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: macos-latest
+    outputs:
+      main_sha: ${{ steps.source.outputs.commit }}
+      proof: ${{ steps.prepare.outputs.proof }}
+    steps:
+      - uses: actions/checkout@v6
+        id: source
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Verify the published package and generate the formula
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/release_homebrew.py --prepare "$RUNNER_TEMP/package"
+      # The PR check looks up this successful step in this run attempt.
+      - name: Test formula ${{ steps.prepare.outputs.proof }}
+        run: python3 -B scripts/homebrew_smoke.py --package "$RUNNER_TEMP/package"
+      - &retry
+        name: Report how to retry the complete validation
+        if: failure()
+        shell: bash
+        run: |
+          if [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Retry after resolving the failure with \`gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=$RELEASE_TAG\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  propose:
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.validate.outputs.main_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Recheck release and propose only Formula/sweep.rb for maintainer review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATED_PROOF: ${{ needs.validate.outputs.proof }}
+        run: python3 -B scripts/homebrew_pr.py --propose
+      - *retry

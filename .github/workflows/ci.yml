@@ -19,7 +19,41 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  formula:
+    name: Homebrew formula review
+    if: github.event_name == 'pull_request' && github.repository == 'ziflex/sweep' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      only: ${{ steps.check.outputs.only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the PR diff and validation evidence using trusted main
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # The PR introducing this check has no verifier on main yet.
+          if [[ -f scripts/homebrew_pr.py ]]; then
+            python3 -B scripts/homebrew_pr.py --check-pr
+          else
+            echo "No verifier on main yet, running full CI"
+          fi
+
+  # Two independent job chains limit hosted work to two runners. Continue
+  # after failures and run the full suites unless the diff is known exactly.
   macos:
+    needs: [formula, linux]
+    if: &full ${{ !cancelled() && needs.formula.outputs.only != 'true' }}
     name: macOS arm64 (fmt, clippy, tests, release, smoke)
     runs-on: macos-latest
     steps:
@@ -87,12 +121,32 @@ jobs:
             echo "$args -> $n escape bytes"; test "$n" -eq 0
           done
 
+  homebrew:
+    needs: formula
+    if: *full
+    name: Homebrew (two private packages, install, test, upgrade, uninstall)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        id: source
+        with:
+          persist-credentials: false
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: Rehearse in a disposable local tap at ${{ steps.source.outputs.commit }}
+        run: python3 -B scripts/homebrew_smoke.py --rehearse
+
   linux:
+    # Expand both check names even on a formula PR. A job-level skip
+    # happens before GitHub expands the matrix.
+    needs: formula
+    if: ${{ !cancelled() }}
     name: Linux ${{ matrix.arch }} (portable and native tests, clippy, release, smoke)
     runs-on: ${{ matrix.runner }}
     strategy:
       # Each architecture reports its own result; neither cancels the other.
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - arch: x86-64
@@ -107,8 +161,13 @@ jobs:
       EXPECTED_MACHINE: ${{ matrix.uname }}
       EXPECTED_ELF: ${{ matrix.elf }}
     steps:
+      - name: Use the read-only formula review
+        if: needs.formula.outputs.only == 'true'
+        run: echo "Formula-only change, no Linux build needed"
       - uses: actions/checkout@v4
+        if: &native needs.formula.outputs.only != 'true'
       - name: Record runner (architecture, CPU, kernel, glibc, filesystems)
+        if: *native
         run: |
           uname -a
           test "$(uname -m)" = "$EXPECTED_MACHINE"
@@ -118,22 +177,28 @@ jobs:
           for p in . "$RUNNER_TEMP" /tmp; do echo "$p: $(findmnt -no FSTYPE,SOURCE -T "$p")"; done
       - name: Release checker and package controls
         # The checkers cover the Apple silicon package; one leg suffices.
-        if: matrix.arch == 'x86-64'
+        if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
         run: |
           python3 -B scripts/test_release_candidate.py
           python3 -B scripts/test_release_archive.py
+          python3 -B scripts/test_release_homebrew.py
+          python3 -B scripts/test_homebrew_pr.py
       - name: Toolchain (pinned by rust-toolchain.toml)
+        if: *native
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+        if: *native
       - name: Third-party notice coverage (locked aarch64-apple-darwin graph)
-        if: matrix.arch == 'x86-64'
+        if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
         run: python3 -B scripts/release_candidate.py --check-notices
       - name: Clippy
+        if: *native
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Rust style (advisory diagnostics)
         if: matrix.arch == 'x86-64'
         run: python3 scripts/style.py
       - name: Tests (CLI, explorer goldens, pseudoterminal and probe suites included)
+        if: *native
         shell: bash
         # The runner's ext4 lets the live observer confirm names and read
         # birth times: a live fixture that would skip elsewhere fails here.
@@ -176,6 +241,7 @@ jobs:
           grep -q "probe_pty: selection contract held" "$RUNNER_TEMP/native.log" \
             || { echo "::error::probe_pty did not run"; exit 1; }
       - name: Explorer (bare sweep on a pseudoterminal)
+        if: *native
         # Bare `sweep` reads the runner's default targets (metadata of /tmp
         # and /var/tmp) before quitting, so it runs only on disposable hosts.
         shell: bash
@@ -185,6 +251,7 @@ jobs:
           grep -q "test bare_sweep_on_a_terminal_opens_the_explorer ... ok" "$RUNNER_TEMP/bare.log" \
             || { echo "::error::bare sweep did not pass"; exit 1; }
       - name: Linux provider (mount fixtures, unprivileged native suite)
+        if: *native
         # The fixtures need root; the suite runs as the runner user so the
         # permission cases execute. Any skipped case fails the step.
         shell: bash
@@ -223,6 +290,7 @@ jobs:
           grep -q "confined fixture completed" "$change"
           if grep -q 'skipping:' "$change"; then echo "::error::mount transition skipped"; exit 1; fi
       - name: Restricted procfs (PID namespace and hidepid, partial coverage)
+        if: *native
         # Root only to create the namespace and the procfs instance; the
         # observer must report partial coverage in both, never unavailable.
         shell: bash
@@ -241,15 +309,17 @@ jobs:
             if grep -q "skipping:" "$RUNNER_TEMP/$log.log"; then echo "::error::$log case skipped"; exit 1; fi
           done
       - name: Remove mount fixtures
-        if: always()
+        if: always() && needs.formula.outputs.only != 'true'
         run: sudo scripts/linux_mounts.sh teardown "$RUNNER_TEMP/mounts"
       - name: Build
+        if: *native
         run: |
           cargo build --locked --release
           file target/release/sweep | tee "$RUNNER_TEMP/file.txt"
           grep -qF ", $EXPECTED_ELF," "$RUNNER_TEMP/file.txt"
           sha256sum target/release/sweep
       - name: Confined manual Sweep (release binary on a PTY, Landlock)
+        if: *native
         # The production binary removes marked entries from a fresh lab as
         # the runner's ordinary account; any skip fails the step.
         shell: bash
@@ -265,6 +335,7 @@ jobs:
             || { echo "::error::the release smoke did not run"; exit 1; }
           if grep -q "skipping:" "$RUNNER_TEMP/sweep-pty.log"; then echo "::error::release smoke skipped"; exit 1; fi
       - name: CLI smoke (release binary, read-only parity)
+        if: *native
         shell: bash
         run: |
           set -u
@@ -298,6 +369,7 @@ jobs:
             echo "$args -> $n escape bytes"; test "$n" -eq 0
           done
       - name: Controlled sample (same results on every architecture)
+        if: *native
         # File sizes, rankings, labels and plan status are shared expectations
         # for both legs. Directory sizes and allocation depend on the
         # filesystem and are not compared.
@@ -343,6 +415,8 @@ jobs:
           echo "controlled sample: shared results hold"
 
   deny:
+    needs: [formula, macos]
+    if: *full
     name: cargo-deny (advisories, licenses, bans, sources)
     runs-on: ubuntu-latest
     steps:
@@ -352,6 +426,9 @@ jobs:
           command: check advisories licenses bans sources
 
   miri:
+    # Keep the longest job last and independent of a Homebrew retry.
+    needs: [formula, asan-linux]
+    if: *full
     name: Miri (pure modules)
     runs-on: ubuntu-latest
     steps:
@@ -367,6 +444,8 @@ jobs:
         run: python3 scripts/miri.py
 
   asan:
+    needs: [formula, homebrew]
+    if: *full
     name: AddressSanitizer (macOS, platform + scanner)
     runs-on: macos-latest
     steps:
@@ -384,6 +463,8 @@ jobs:
           --lib --test darwin --test scanner --test cli --test tui --test qualification
 
   asan-linux:
+    needs: [formula, deny]
+    if: *full
     name: AddressSanitizer (Linux provider + scanner)
     runs-on: ubuntu-latest
     steps:

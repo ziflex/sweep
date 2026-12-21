@@ -382,6 +382,132 @@ release already exists for the tag. A failed upload can leave an
 incomplete draft. Do not publish it. Inspect it before retrying.
 The workflow never replaces or deletes a release.
 
+## Homebrew publication
+
+**A maintainer distributes an update by merging its formula PR into
+`main`.** Publishing a stable GitHub Release starts the
+[Homebrew workflow](../.github/workflows/homebrew.yml) in `ziflex/sweep`.
+It tests the published Apple silicon ZIP and opens a ready-for-review PR
+changing only `Formula/sweep.rb`. The first merge makes the
+[tap](../README.md#homebrew-on-apple-silicon) available. The explicit
+repository URL points Homebrew here instead of `ziflex/homebrew-sweep`.
+
+Leave the PR open to wait, or close it to decline that version. Either
+choice leaves the live tap unchanged. The published download remains
+available even if validation or PR creation fails.
+
+### Maintainer setup and review
+
+- Under **Settings → Actions → General → Workflow permissions**, enable
+  [Allow GitHub Actions to create and approve pull requests](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#preventing-github-actions-from-creating-or-approving-pull-requests).
+  The workflow never approves or merges. Keep the default token read-only.
+  Allow the proposal job to create `automation/homebrew/vX.Y.Z` branches
+  with `contents: write`, manage PRs with `pull-requests: write` and read
+  validation results with `actions: read`. It uses only `GITHUB_TOKEN`.
+- When the built-in token opens, updates or reopens a PR, GitHub can
+  [hold the PR workflows for approval](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow).
+  A collaborator with write access should inspect the diff and select
+  **Approve workflows to run** in the merge box. This starts CI. Merging
+  remains a separate decision.
+- For enforcement on `main`, [require a PR and status checks](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+  Require **Homebrew formula review** from GitHub Actions and **Require
+  branches to be up to date before merging**. Keep deletion and force
+  pushes blocked, restrict bypasses and reserve merges for maintainers.
+  Retain the project's other required checks. The workflow alone cannot
+  enforce those rules or invalidate an old green check when the base moves.
+- Read the PR's version change, release link, peeled commit, ZIP name and
+  digest, tested `main` revision and Apple silicon run. Confirm the single
+  formula diff and the latest passing check before merging. If only
+  unrelated files advanced, use **Update branch** with a merge commit to
+  retain the original proposal, then review the new run. Automation leaves
+  such manually updated branches for maintainers to manage.
+
+### What automation checks
+
+1. **Validate.** Drafts and prereleases are ineligible. The read-only job
+   checks out `main` without persisting credentials. The
+   [verifier](../scripts/release_homebrew.py) checks the release ID,
+   stable tag and peeled commit. The package version comes from that
+   commit's Cargo manifest, even when `main` has moved to a prerelease.
+   It downloads exactly the ZIP and `SHA256SUMS`, verifies both GitHub
+   digests, checks the checksum line and inspects the archive, Mach-O
+   executable, notices and installation guide revision.
+2. **Test.** On a disposable Apple silicon runner, the
+   [native test](../scripts/homebrew_smoke.py) installs the exact formula
+   from a private Git tap using the published ZIP. It checks installed
+   program, license and notice bytes, commit and version. `brew test`
+   exercises version, help and a synthetic JSON scan. The test uninstalls
+   and untaps. The successful step name records a digest binding the
+   tested `main` SHA, release ID, version, tag commit, both asset IDs,
+   sizes and digests, and the rendered Ruby.
+3. **Propose.** The [proposal job](../scripts/homebrew_pr.py) starts from
+   the tested SHA, regenerates the proof and fetches current `main` with
+   full history. It runs neither the release program nor proposed Ruby.
+   A private Git index and GitHub must agree on the tree, with one regular
+   `100644` formula matching the validated bytes. The job only creates a
+   new branch, never updates an existing ref or pushes to `main`. The
+   summary links to the PR.
+4. **Review.** [Read-only PR CI](../.github/workflows/ci.yml) uses code
+   from `main` and reads the PR head as Git objects. It checks the actual
+   diff from the common ancestor, file mode, bytes against fresh release
+   metadata, version order, current base and the native test in the linked
+   run attempt. Only an isolated formula change skips the Rust, Miri,
+   sanitizer and two-build suites. Both Linux check names still resolve.
+   Mixed or uncertain changes take full CI. An extra file in an automated
+   proposal also fails formula review.
+
+### Recovery and verification
+
+**Retry a failed or missed run** after checking the release, current tap,
+proposal branch and PRs. Use **Actions → Homebrew → Run workflow** on
+`main` with the exact published tag, or replace the example tag below.
+This repeats the entire validation. When rerunning in GitHub, rerun all
+jobs so the attempt includes the native evidence.
+
+```sh
+gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=v0.10.0
+```
+
+- **Duplicate or interrupted run.** The workflow reads remote state after
+  writes, including lost responses. It can finish an intact branch without
+  a PR, reuses an identical open PR and leaves a merged or newer version
+  alone. A moving base gets at most three attempts. Investigate a denied
+  write or a conflicting branch before retrying.
+- **Closed PR.** A retry respects an unmerged closure. To resume, explicitly
+  reopen the original PR on GitHub, restore its original branch first if
+  needed, and approve and review fresh checks. Check for a newer version
+  before reopening.
+- **Overlapping versions.** Versions compare numerically, so `0.10.0` wins
+  over `0.9.0`. Once the newer verified PR is open, the workflow links it
+  in a comment on each older untouched proposal, then closes that PR.
+  It checks the repository, author, target, branch, head, diff and PR
+  text. The close request changes only the state. If an edit arrives
+  during the close, the edit survives and the workflow reports the
+  conflict. Review the PR and reopen it if appropriate. No branch is
+  force-pushed.
+- **Withdrawal or conflict.** A missing formula with prior Git history
+  stops automation, even on a fresh retry. Investigate the withdrawal.
+  If distribution should resume, have maintainers review the recovery
+  separately, document the decision and restore the known-good formula
+  from its verified release on `main` before retrying. A withdrawal
+  simultaneous with PR creation can leave a stale PR visible. Its
+  formula check fails against the withdrawal. Leave it unmerged.
+  Regressions, unexpected edits and conflicting checksums also stop the workflow.
+  Changed validation code requires a new validation. If the release is
+  wrong, qualify a new version. Never replace an asset to make checks pass.
+
+Run `python3 -B scripts/test_release_homebrew.py` for offline release,
+checksum and fixture controls, and `python3 -B scripts/test_homebrew_pr.py`
+for bare Git remotes, simulated GitHub responses and PR checks.
+
+The disposable Apple silicon CI job runs
+`python3 -B scripts/homebrew_smoke.py --rehearse`. In a private clone it
+starts at `0.2.0-rc.1`, then sets both Cargo files to `0.9.0` and `0.10.0`
+before their respective builds. A loopback server and private tap exercise
+checksum rejection, recovery, installation, `brew update`, upgrade, tests
+of both versions, uninstall and untap. This rehearsal creates no GitHub
+release, tag or PR and uploads no package.
+
 ## Qualifying a trusted download
 
 This procedure needs separate authorization for the signing identity,
