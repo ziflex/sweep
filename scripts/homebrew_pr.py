@@ -171,8 +171,9 @@ Approve the workflow run if prompted. Review the formula check against current
     return dict(title=title, body=body)
 
 
-def check_owner(pull, branch, head):
-    require(pull["state"] == "open" and pull["draft"] is False
+def check_owner(pull, branch, head, *, allow_closed=False):
+    closed = allow_closed and pull["state"] == "closed" and not pull["merged_at"]
+    require((pull["state"] == "open" or closed) and pull["draft"] is False
             and pull["user"]["login"] == BOT
             and pull["base"]["repo"]["full_name"] == REPO and pull["base"]["ref"] == "main"
             and (pull["head"]["repo"] or {}).get("full_name") == REPO
@@ -249,12 +250,25 @@ def summary(version, result, pull=None):
 
 def recheck(pull, *, allow_closed=False):
     latest = api(f"pulls/{pull['number']}")
-    if allow_closed and latest["state"] == "closed":
-        return False
-    check_owner(latest, pull["head"]["ref"], pull["head"]["sha"])
+    check_owner(latest, pull["head"]["ref"], pull["head"]["sha"], allow_closed=allow_closed)
     require(latest["title"] == pull["title"] and latest["body"] == pull["body"],
-            "proposal changed during supersession")
-    return True
+            f"PR #{pull['number']} changed during supersession")
+    return latest["state"] == "open"
+
+
+def link_successor(older, successor):
+    # A PATCH of the PR body can overwrite a maintainer edit made after
+    # our last read. Leave the description alone, even when closing.
+    path = f"issues/{older['number']}/comments"
+    message = f"Superseded by {successor['html_url']}."
+
+    def linked():
+        return any((comment["user"] or {}).get("login") == BOT and comment["body"] == message
+                   for comment in api(path + "?per_page=100", paginate=True))
+
+    if not linked():
+        write(path, dict(body=message))
+        require(linked(), "could not confirm successor link")
 
 
 def supersede(repo, tip, active):
@@ -263,6 +277,12 @@ def supersede(repo, tip, active):
     verified_branch(repo, winner, tip, pull=successor)
     require(fetch(repo, MAIN) == tip, "main changed during verification")
     summary(winner, "Ready for maintainer review", successor)
+
+    def still_open(older):
+        require(fetch(repo, MAIN) == tip, "main changed during supersession")
+        recheck(successor)
+        return recheck(older, allow_closed=True)
+
     conflicts = []
     for version, older in active.items():
         if version == winner:
@@ -272,17 +292,15 @@ def supersede(repo, tip, active):
         except Failure as error:
             conflicts.append(f"PR #{older['number']}: {error}")
             continue
-        # Re-read both proposals just before closing. Never rewrite a branch.
-        require(fetch(repo, MAIN) == tip, "main changed during supersession")
-        recheck(successor)
-        if not recheck(older, allow_closed=True):
+
+        if not still_open(older):
             continue
-        path = f"pulls/{older['number']}"
-        body = older["body"] + f"\n\nSuperseded by {successor['html_url']}."
-        write(path, dict(state="closed", body=body), "PATCH")
-        closed = api(path)
-        require(closed["state"] == "closed" and closed["body"] == body,
-                "could not confirm supersession")
+        link_successor(older, successor)
+        if not still_open(older):
+            continue
+        write(f"pulls/{older['number']}", dict(state="closed"), "PATCH")
+        require(not recheck(older, allow_closed=True), "could not confirm supersession")
+        recheck(successor)
     if conflicts:
         raise Failure("Maintainer review required for " + ", ".join(conflicts))
 

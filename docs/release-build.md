@@ -478,16 +478,21 @@ gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=v0.10.0
   needed, and approve and review fresh checks. Check for a newer version
   before reopening.
 - **Overlapping versions.** Versions compare numerically, so `0.10.0` wins
-  over `0.9.0`. Once the newer verified PR is open, the workflow closes
-  older untouched proposals with a link to it. It checks the repository,
-  author, target, branch, head, diff and PR text. Resolve human edits,
-  drafts or other conflicts manually. No branch is force-pushed.
+  over `0.9.0`. Once the newer verified PR is open, the workflow links it
+  in a comment on each older untouched proposal, then closes that PR.
+  It checks the repository, author, target, branch, head, diff and PR
+  text. The close request changes only the state. If an edit arrives
+  during the close, the edit survives and the workflow reports the
+  conflict. Review the PR and reopen it if appropriate. No branch is
+  force-pushed.
 - **Withdrawal or conflict.** A missing formula with prior Git history
   stops automation, even on a fresh retry. Investigate the withdrawal.
   If distribution should resume, have maintainers review the recovery
   separately, document the decision and restore the known-good formula
-  from its verified release on `main` before retrying. Regressions,
-  unexpected edits and conflicting checksums also stop the workflow.
+  from its verified release on `main` before retrying. A withdrawal
+  simultaneous with PR creation can leave a stale PR visible. Its
+  formula check fails against the withdrawal. Leave it unmerged.
+  Regressions, unexpected edits and conflicting checksums also stop the workflow.
   Changed validation code requires a new validation. If the release is
   wrong, qualify a new version. Never replace an asset to make checks pass.
 

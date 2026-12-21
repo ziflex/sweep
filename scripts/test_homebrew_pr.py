@@ -47,6 +47,7 @@ class Remote(unittest.TestCase):
         self.advance("Cargo.toml", b'[package]\nname = "sweep"\nversion = "0.2.0-rc.1"\n')
         git(self.lab, "clone", "-q", self.remote.as_uri(), str(self.repo))
         self.pulls = {}
+        self.comments = {}
         self.runs = {}
         self.releases = {"v" + v: release(v) for v in ("0.8.0", "0.9.0", "0.10.0", "1.0.0")}
         self.writes = []
@@ -151,17 +152,29 @@ class Remote(unittest.TestCase):
                     if p["state"] == "closed" and p["head"]["ref"] == ref]
         if path.startswith("pulls/"):
             return self.pulls[int(path.split("/")[1])]
+        if path.startswith("issues/"):
+            self.assertTrue(paginate and path.endswith("/comments?per_page=100"))
+            return self.comments.get(int(path.split("/")[1]), [])
         self.fail(path)
 
     def mutate(self, path, method, data):
         if method == "PATCH":
-            self.assertEqual(data["state"], "closed")
-            pull = self.pulls[int(path.split("/")[1])]
-            self.assertTrue(any(p["state"] == "open" and p["html_url"] in data["body"]
-                                for p in self.pulls.values() if p != pull))
+            self.assertEqual(data, dict(state="closed"))
+            number = int(path.split("/")[1])
+            pull = self.pulls[number]
+            self.assertTrue(any(p["state"] == "open" and p["html_url"] in c["body"]
+                                for p in self.pulls.values() if p != pull
+                                for c in self.comments[number] if c["user"]["login"] == BOT))
             pull.update(data)
             return pull
         self.assertEqual(method, "POST")
+        if path.startswith("issues/"):
+            self.assertTrue(path.endswith("/comments"))
+            number = int(path.split("/")[1])
+            self.assertEqual(self.pulls[number]["state"], "open")
+            comment = dict(user=dict(login=BOT), body=data["body"])
+            self.comments.setdefault(number, []).append(comment)
+            return comment
         if path == "git/trees":
             entry, = data["tree"]
             self.assertEqual((entry["path"], entry["mode"], entry["type"]), (FORMULA, "100644", "blob"))
@@ -312,16 +325,18 @@ class Lifecycle(Remote):
         self.propose()
         self.assertEqual(self.writes, original)
 
-    def test_lost_branch_pr_and_close_responses_are_confirmed(self):
-        self.lost = {"git/refs", "pulls", "pulls/1"}
+    def test_lost_branch_pr_comment_and_close_responses_are_confirmed(self):
+        self.lost = {"git/refs", "pulls", "issues/1/comments", "pulls/1"}
         self.propose()
+        original = self.pulls[1]["body"]
         self.propose("0.10.0")
         self.assertFalse(self.lost)
         self.assertEqual(self.writes.count("git/refs"), 2)
         self.assertEqual(self.writes.count("pulls"), 2)
         self.assertEqual(self.writes.count("pulls/1"), 1)
         self.assertEqual(self.pulls[1]["state"], "closed")
-        self.assertIn(self.pulls[2]["html_url"], self.pulls[1]["body"])
+        self.assertEqual(self.pulls[1]["body"], original)
+        self.assertIn(self.pulls[2]["html_url"], self.comments[1][0]["body"])
         self.assertEqual(self.pulls[2]["state"], "open")
         self.propose()
         self.assertEqual(len(self.pulls), 2)
@@ -339,7 +354,7 @@ class Lifecycle(Remote):
         self.propose("0.9.0")
         self.assertEqual(self.pulls[1]["state"], "open")
         self.assertEqual(self.pulls[2]["state"], "closed")
-        self.assertIn(self.pulls[1]["html_url"], self.pulls[2]["body"])
+        self.assertIn(self.pulls[1]["html_url"], self.comments[2][0]["body"])
 
     def test_denied_ref_never_falls_back_to_main(self):
         self.deny.add("git/refs")
@@ -379,7 +394,7 @@ class Lifecycle(Remote):
         with self.assertRaisesRegex(Failure, "PR #1"):
             self.propose("1.0.0")
         self.assertEqual(self.pulls[2]["state"], "closed")
-        self.assertIn(self.pulls[3]["html_url"], self.pulls[2]["body"])
+        self.assertIn(self.pulls[3]["html_url"], self.comments[2][0]["body"])
         self.assertNotIn("pulls/1", self.writes)
 
     def test_human_change_during_supersession(self):
@@ -390,6 +405,45 @@ class Lifecycle(Remote):
         self.assertEqual(self.pulls[1]["body"], "wait")
         self.assertEqual(self.pulls[1]["state"], "open")
         self.assertNotIn("pulls/1", self.writes)
+
+    def test_edit_while_linking_stops_closure(self):
+        self.propose()
+        self.before["issues/1/comments"] = lambda: self.pulls[1].update(body="wait")
+        with self.assertRaisesRegex(Failure, "changed during supersession"):
+            self.propose("0.10.0")
+        self.assertEqual(self.pulls[1]["body"], "wait")
+        self.assertEqual(self.pulls[1]["state"], "open")
+        self.assertNotIn("pulls/1", self.writes)
+
+    def test_edit_at_close_is_preserved_and_reported(self):
+        self.propose()
+        mutate = self.mutate
+
+        def edit(path, method, data):
+            if method == "PATCH":
+                self.pulls[1]["body"] = "maintainer note"
+            return mutate(path, method, data)
+
+        with patch.object(self, "mutate", side_effect=edit), \
+                self.assertRaisesRegex(Failure, "changed during supersession"):
+            self.propose("0.10.0")
+        self.assertEqual(self.pulls[1]["body"], "maintainer note")
+        self.assertEqual(self.pulls[2]["state"], "open")
+
+    def test_denied_link_and_close_retry_without_duplicate_comment(self):
+        self.propose()
+        self.deny.add("issues/1/comments")
+        with self.assertRaisesRegex(Failure, "confirm successor link"):
+            self.propose("0.10.0")
+        self.assertEqual(self.pulls[1]["state"], "open")
+        self.assertNotIn("pulls/1", self.writes)
+        self.deny = {"pulls/1"}
+        with self.assertRaisesRegex(Failure, "confirm supersession"):
+            self.propose("0.10.0")
+        self.deny.clear()
+        self.propose("0.10.0")
+        self.assertEqual(self.pulls[1]["state"], "closed")
+        self.assertEqual(len(self.comments[1]), 1)
 
     def test_unverified_successor_cannot_close_an_older_pr(self):
         self.propose()
