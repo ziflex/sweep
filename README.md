@@ -147,8 +147,9 @@ own selection and cannot authorize deletion.
 
 > [!WARNING]
 > **Manual Sweep bypasses the Trash. There is no backup, rollback or undo.**
-> A marked directory includes hidden and filtered entries. Concurrent changes
-> can cause unexpected loss. Read the [protections](docs/execution.md#hard-protections)
+> A marked directory includes hidden and filtered entries. Pause builds and
+> file syncing before deleting. A concurrent change can cause Sweep to
+> delete a different file. Read the [protections](docs/execution.md#hard-protections)
 > and [filesystem risks](docs/execution.md#residual-risks) before proceeding.
 
 Use an ordinary account in the native explorer. Deletion requires writable

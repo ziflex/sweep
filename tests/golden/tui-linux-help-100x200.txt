@@ -69,9 +69,9 @@
 │ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything │
 │ may be deleted.                                                                                  │
 │ Only an explicitly confirmed manual Sweep permanently deletes entries.                           │
+│ Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.   │
+│ A stop won't undo earlier deletions. A call in progress can still finish.                        │
 │ Cargo Review stays read-only.                                                                    │
-│                                                                                                  │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
