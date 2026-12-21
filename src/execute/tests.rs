@@ -76,7 +76,13 @@ fn selection(scan: &ScanResult) -> Selection {
 }
 fn ready() -> Request {
     let s = tree(Kind::Symlink, State::Scanned, false);
-    Request::prepare(s.clone(), selection(&s), &CancelToken::new()).unwrap()
+    Request::prepare(
+        s.clone(),
+        selection(&s),
+        Protection::Darwin,
+        &CancelToken::new(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -105,8 +111,14 @@ fn refuse_unreviewed_descendants_and_mounts() {
         (Kind::Dir, State::Scanned, true, Error::Boundary),
     ] {
         let s = tree(kind, state, mount);
-        let result =
-            Request::prepare_with(s.clone(), selection(&s), &CancelToken::new(), |_| {}).unwrap();
+        let result = Request::prepare_with(
+            s.clone(),
+            selection(&s),
+            Protection::Darwin,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .unwrap();
         let Preparation::Blocked(blocked) = result else {
             panic!("unreviewed descendant approved: {reason:?}")
         };
@@ -216,7 +228,14 @@ fn protected_root_blocks_only_its_group_without_live_checks() {
     assert_eq!(path(locked), Path::new("/private/var/locked"));
     assert_eq!(path(file), Path::new("/private/x/file"));
     let marks = Selection::capture(&scan, 1, &[var, cache, file].into());
-    let result = Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {}).unwrap();
+    let result = Request::prepare_with(
+        scan.clone(),
+        marks,
+        Protection::Darwin,
+        &CancelToken::new(),
+        |_| {},
+    )
+    .unwrap();
     let Preparation::Blocked(blocked) = result else {
         panic!("protected folder approved")
     };
@@ -236,7 +255,8 @@ fn protected_root_blocks_only_its_group_without_live_checks() {
     // A provider panic below the protected root still refuses everything.
     let scan = protected_tree(true);
     let marks = Selection::capture(&scan, 1, &[var, cache, file].into());
-    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {});
+    let result =
+        Request::prepare_with(scan, marks, Protection::Darwin, &CancelToken::new(), |_| {});
     assert_eq!(result.unwrap_err(), Error::Internal.into());
 }
 
@@ -281,7 +301,7 @@ fn unknown_parent_identity_refuses_the_whole_request() {
         }
         let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
         let marks = Selection::capture(&scan, 1, &[file, other].into());
-        Request::prepare_with(scan, marks, &CancelToken::new(), |_| {})
+        Request::prepare_with(scan, marks, Protection::Darwin, &CancelToken::new(), |_| {})
     };
     // Without the directory above a marked tree root, no second spelling
     // of it can be recognized. Nothing may be split off.
@@ -311,7 +331,7 @@ fn component_and_protection_boundaries() {
         "/Applications",
         "/tmp",
     ] {
-        assert!(protected(Path::new(p)), "{p}");
+        assert!(Protection::Darwin.protected(Path::new(p)), "{p}");
     }
     for p in [
         "/Users/u/Documents/f",
@@ -323,12 +343,188 @@ fn component_and_protection_boundaries() {
         "/Applications/example",
         "/private/tmp/x",
     ] {
-        assert!(!protected(Path::new(p)), "{p}");
+        assert!(!Protection::Darwin.protected(Path::new(p)), "{p}");
     }
     for x in [b"".as_slice(), b".", b"..", b"a/b", b"/x", b"a\0b"] {
         assert!(!component(x));
     }
     assert!(component(b".\xff"));
+}
+
+#[test]
+fn linux_protection_matrix() {
+    for p in [
+        // Containers: the entry itself.
+        "/",
+        "/home",
+        "/media",
+        "/mnt",
+        "/opt",
+        "/srv",
+        "/tmp",
+        "/usr/local",
+        "/var/tmp",
+        // Subtrees: the entry and every descendant.
+        "/bin",
+        "/bin/sh",
+        "/boot/vmlinuz",
+        "/dev/null",
+        "/efi/EFI",
+        "/etc",
+        "/etc/passwd",
+        "/etc/ssh/sshd_config",
+        "/gnu/store/x",
+        "/lib",
+        "/lib/modules/6.1",
+        "/lib32/x",
+        "/lib64/ld-linux-x86-64.so.2",
+        "/libx32/x",
+        "/lost+found",
+        "/lost+found/#12",
+        "/nix/store/x-hello",
+        "/proc/1",
+        "/root",
+        "/root/.cache/x",
+        "/run/user/1000",
+        "/sbin/init",
+        "/snap/core/1",
+        "/sys/kernel",
+        // `/usr` and `/var` except one branch each, and their aliases.
+        "/usr",
+        "/usr/bin",
+        "/usr/lib/x",
+        "/usr/share/doc",
+        "/usr/localx",
+        "/var",
+        "/var/lib/dpkg",
+        "/var/log/syslog",
+        "/var/run",
+        "/var/lock",
+        "/var/cache/apt",
+        "/var/tmpx",
+        // An ostree-style home below `/var` is protected (docs/execution.md).
+        "/var/home/u/f",
+    ] {
+        assert!(Protection::Linux.protected(Path::new(p)), "{p}");
+    }
+    for p in [
+        "/home/u",
+        "/home/u/Downloads/f",
+        "/media/u/disk/x",
+        "/mnt/data",
+        "/mnt/data/x",
+        "/opt/tool",
+        "/srv/www",
+        "/tmp/x",
+        "/tmp/a/b",
+        "/usr/local/bin",
+        "/usr/local/share/x",
+        "/var/tmp/x",
+        "/var/tmp/cache/y",
+        "/data/x",
+        // Component comparison, byte for byte: no prefix or case matches.
+        "/etcetera",
+        "/binary",
+        "/libfoo",
+        "/variable",
+        "/usr2",
+        "/ETC/passwd",
+        "/Users/u/Library",
+    ] {
+        assert!(!Protection::Linux.protected(Path::new(p)), "{p}");
+    }
+}
+
+/// D1: the macOS table was applied on Linux. It protects `/private/etc`
+/// but only the `/etc` link itself, so it missed Linux system files.
+#[test]
+fn darwin_rules_never_judge_linux_paths() {
+    for p in [
+        "/etc/passwd",
+        "/boot/vmlinuz",
+        "/root/.ssh",
+        "/var/lib/x",
+        "/lib/x",
+    ] {
+        assert!(!Protection::Darwin.protected(Path::new(p)), "{p}");
+        assert!(Protection::Linux.protected(Path::new(p)), "{p}");
+    }
+    for p in ["/private/etc/hosts", "/System/Library", "/Volumes"] {
+        assert!(Protection::Darwin.protected(Path::new(p)), "{p}");
+    }
+    assert!(!Protection::Linux.protected(Path::new("/Volumes")));
+}
+
+/// A request keeps the policy it was prepared with, and that policy alone
+/// decides the hard protections of its roots.
+#[test]
+fn requests_carry_the_policy_that_prepared_them() {
+    let mut b = ScanBuilder::new();
+    let dir = Meta {
+        kind: Kind::Dir,
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        ..Meta::default()
+    };
+    let root = b.add_tree(b"/etc", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
+    let passwd = b
+        .add_children(
+            root,
+            [ChildSpec {
+                name: b"passwd",
+                kind: Kind::File,
+                meta: Some(&Meta {
+                    kind: Kind::File,
+                    ino: 2,
+                    ..dir
+                }),
+                state: State::Scanned,
+            }],
+        )
+        .unwrap();
+    let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+    let marks = Selection::capture(&scan, 1, &[passwd].into());
+    let token = CancelToken::new();
+    let darwin = Request::prepare(scan.clone(), marks.clone(), Protection::Darwin, &token).unwrap();
+    assert_eq!(darwin.protection(), Protection::Darwin);
+    let linux = Request::prepare_with(
+        scan.clone(),
+        marks.clone(),
+        Protection::Linux,
+        &token,
+        |_| {},
+    )
+    .unwrap();
+    let Preparation::Blocked(blocked) = linux else {
+        panic!("/etc/passwd approved under the Linux policy")
+    };
+    assert_eq!(blocked.groups.len(), 1);
+    assert_eq!(blocked.groups[0].findings[0].error, Error::Protected);
+    // An eligible entry keeps the Linux policy in its request.
+    let mut b = ScanBuilder::new();
+    let root = b.add_tree(b"/srv", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
+    let file = b
+        .add_children(
+            root,
+            [ChildSpec {
+                name: b"site",
+                kind: Kind::File,
+                meta: Some(&Meta {
+                    kind: Kind::File,
+                    ino: 2,
+                    ..dir
+                }),
+                state: State::Scanned,
+            }],
+        )
+        .unwrap();
+    let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+    let marks = Selection::capture(&scan, 1, &[file].into());
+    let req = Request::prepare(scan, marks, Protection::Linux, &token).unwrap();
+    assert_eq!(req.protection(), Protection::Linux);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -406,13 +602,13 @@ fn foreign_empty_stale_and_revised_selections() {
     let token = CancelToken::new();
     let other = ready();
     assert_eq!(
-        Request::prepare(req.scan.clone(), other.selected, &token).unwrap_err(),
+        Request::prepare(req.scan.clone(), other.selected, Protection::Darwin, &token).unwrap_err(),
         Error::Stale
     );
     let mut current = selection(&req.scan);
     current.ids.clear();
     assert_eq!(
-        Request::prepare(req.scan.clone(), current, &token).unwrap_err(),
+        Request::prepare(req.scan.clone(), current, Protection::Darwin, &token).unwrap_err(),
         Error::Empty
     );
     let mut current = selection(&req.scan);
@@ -559,7 +755,8 @@ fn branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix() {
     let selected = Selection::capture(&scan, 1, &[first, a, later].into());
     for failed in [a, b] {
         let token = CancelToken::new();
-        let req = Request::prepare(scan.clone(), selected.clone(), &token).unwrap();
+        let req =
+            Request::prepare(scan.clone(), selected.clone(), Protection::Darwin, &token).unwrap();
         assert_eq!(req.enter, [(0, first), (2, later)]);
         let mut fake = Fake {
             reject: Some((failed, Error::Changed.into())),
@@ -603,11 +800,17 @@ fn branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix() {
 fn preparation_cancellation_discards_any_partition() {
     let scan = tree(Kind::Other, State::Scanned, false);
     let token = CancelToken::new();
-    let result = Request::prepare_with(scan.clone(), selection(&scan), &token, |id| {
-        if id == NodeId(2) {
-            token.cancel();
-        }
-    });
+    let result = Request::prepare_with(
+        scan.clone(),
+        selection(&scan),
+        Protection::Darwin,
+        &token,
+        |id| {
+            if id == NodeId(2) {
+                token.cancel();
+            }
+        },
+    );
     assert_eq!(result.unwrap_err(), Error::Cancelled.into());
 }
 
@@ -616,7 +819,7 @@ fn enclosing_failure_identifies_the_directory_above_a_mark() {
     let scan = tree(Kind::File, State::Scanned, false);
     let marks = Selection::capture(&scan, 1, &[NodeId(2), NodeId(3)].into());
     let token = CancelToken::new();
-    let req = Request::prepare(scan, marks.clone(), &token).unwrap();
+    let req = Request::prepare(scan, marks.clone(), Protection::Darwin, &token).unwrap();
     let failure = InspectionFailure {
         source: CheckSource::Enclosing(Some(NodeId(1))),
         error: Error::Io(libc::EACCES),
@@ -693,7 +896,13 @@ fn unverifiable_ancestry_blocks_only_its_group() {
     };
     let review = |scan: &Arc<ScanResult>, marks: &[NodeId]| {
         let marks = Selection::capture(scan, 1, &marks.iter().copied().collect());
-        Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {})
+        Request::prepare_with(
+            scan.clone(),
+            marks,
+            Protection::Darwin,
+            &CancelToken::new(),
+            |_| {},
+        )
     };
     let found = |b: &Blockers| -> Vec<_> {
         b.groups
@@ -813,6 +1022,7 @@ fn home_protection_matches_identity_or_enclosing_path() {
         Request::prepare(
             scan.clone(),
             Selection::capture(&scan, 1, &[id].into()),
+            Protection::Darwin,
             &token,
         )
         .unwrap()
@@ -905,9 +1115,15 @@ fn epoch_directory_review_partitions_only_unverified_groups() {
         let ids = scan.node(root).children().collect();
         let marks = Selection::capture(&scan, 1, &ids);
         let mut visited = 0;
-        let review = Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {
-            visited += 1;
-        })
+        let review = Request::prepare_with(
+            scan.clone(),
+            marks,
+            Protection::Darwin,
+            &CancelToken::new(),
+            |_| {
+                visited += 1;
+            },
+        )
         .unwrap();
         assert_eq!(visited, 127 + 56);
         match review {
@@ -984,7 +1200,9 @@ fn only_attested_epoch_files_and_directories_are_reviewable() {
             let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
             assert!(scan.node(root).object_id().unwrap().weak());
             let marks = Selection::capture(&scan, 1, &[root].into());
-            let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}).unwrap();
+            let result =
+                Request::prepare_with(scan, marks, Protection::Darwin, &CancelToken::new(), |_| {})
+                    .unwrap();
             if epoch_birth && matches!(kind, Kind::File | Kind::Dir) {
                 assert!(matches!(result, Preparation::Ready(_)));
                 continue;
@@ -1054,7 +1272,9 @@ fn epoch_links_must_agree_even_when_only_one_is_marked() {
             .unwrap();
         let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
         let marks = Selection::capture(&scan, 1, &[first].into());
-        let prepared = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {}).unwrap();
+        let prepared =
+            Request::prepare_with(scan, marks, Protection::Darwin, &CancelToken::new(), |_| {})
+                .unwrap();
         assert_eq!(matches!(prepared, Preparation::Ready(_)), peer == file);
     }
 }
@@ -1106,11 +1326,18 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     b.root_parents.insert(nested, chain.into());
     let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
     let marks = Selection::capture(&scan, 1, &[folder, NodeId(2), nested].into());
-    let result = Request::prepare_with(scan.clone(), marks, &CancelToken::new(), |_| {});
+    let result = Request::prepare_with(
+        scan.clone(),
+        marks,
+        Protection::Darwin,
+        &CancelToken::new(),
+        |_| {},
+    );
     assert_eq!(result.unwrap_err(), Error::Overlap.into());
     // Unmarked, the nested tree is still attached inside the blocked scope.
     let marks = Selection::capture(&scan, 1, &[folder, NodeId(2)].into());
-    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {});
+    let result =
+        Request::prepare_with(scan, marks, Protection::Darwin, &CancelToken::new(), |_| {});
     assert_eq!(result.unwrap_err(), Error::Overlap.into());
 
     // An already-visited alias and a marked file under the directory's
@@ -1155,6 +1382,7 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
         .unwrap();
     let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
     let marks = Selection::capture(&scan, 1, &[alias, child].into());
-    let result = Request::prepare_with(scan, marks, &CancelToken::new(), |_| {});
+    let result =
+        Request::prepare_with(scan, marks, Protection::Darwin, &CancelToken::new(), |_| {});
     assert_eq!(result.unwrap_err(), Error::Overlap.into());
 }

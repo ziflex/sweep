@@ -70,7 +70,9 @@ fn explore_draws_and_q_restores_the_terminal() {
             .is_some_and(|k| k.contains("q quit") && !k.contains("W Sweep"))
     });
     pty.send(b"W");
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    // The binary binds the native backend of each supported platform on a
+    // terminal session (LINUX.4 on Linux).
+    #[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
     {
         pty.wait_for(b"Select entries before starting Sweep");
         pty.send(b" ");
@@ -81,7 +83,7 @@ fn explore_draws_and_q_restores_the_terminal() {
     #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
     pty.wait_for(b"Sweep unavailable");
     #[cfg(target_os = "linux")]
-    linux_read_only_explorer(&mut pty);
+    linux_explorer_views(&mut pty);
     // Raw mode while running: no echo, no line buffering.
     let during = tcgetattr(&pty.slave).unwrap();
     assert_ne!(modes(&during), modes(&before), "raw mode while running");
@@ -93,21 +95,15 @@ fn explore_draws_and_q_restores_the_terminal() {
     assert_restored(&pty, &before);
 }
 
-/// Linux: `W` explains that the explorer is read-only, with or without a
-/// selection; Largest Files, Review and help stay available, and `L` needs
-/// a selected unit.
+/// Linux, with an entry marked: the Selection view announces permanent
+/// deletion after confirmation (no review is started here; the confined
+/// release smoke in tests/linux_sweep_pty.rs confirms one), and Largest
+/// Files, Review and help stay available. `L` needs a selected unit.
 #[cfg(target_os = "linux")]
-fn linux_read_only_explorer(pty: &mut Pty) {
-    let footer = |s: &str| s.lines().nth(29).unwrap_or_default().to_owned();
-    pty.wait_screen(100, 30, |s| s.contains("Sweep is not available on Linux"));
-    pty.send(b" ");
+fn linux_explorer_views(pty: &mut Pty) {
     pty.send(b"4");
     pty.wait_screen(100, 30, |s| {
-        s.contains("read-only on Linux, nothing is deleted") && s.contains("big.bin")
-    });
-    pty.send(b"W");
-    pty.wait_screen(100, 30, |s| {
-        s.contains("Sweep is not available on Linux") && !footer(s).contains("W Sweep")
+        s.contains("Sweep permanently deletes after confirmation") && s.contains("big.bin")
     });
     pty.send(b"3");
     pty.send(b"t0\r");

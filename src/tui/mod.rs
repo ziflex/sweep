@@ -426,7 +426,12 @@ pub fn run<P: Provider>(
             if live {
                 rt.set_inspector(live::Inspect(Arc::new(live::native)));
             }
-            #[cfg(all(not(test), target_os = "macos", target_arch = "aarch64"))]
+            // Manual Sweep needs the native backend of this platform, bound
+            // with its protection policy here, and a terminal to confirm on.
+            #[cfg(all(
+                not(test),
+                any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+            ))]
             {
                 use std::io::IsTerminal;
                 if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {

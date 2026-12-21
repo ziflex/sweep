@@ -15,8 +15,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// `W` where the platform offers no manual Sweep (Linux).
-pub(super) const NO_SWEEP: &str = "Sweep is not available on Linux · the explorer is read-only";
+/// The request no longer matches the installed scan or selection.
+const STALE: &str = "The scan or selection changed. Review again";
 
 mod projection;
 pub use projection::Projection;
@@ -153,18 +153,25 @@ fn preview(
 // its width less the padding cell on each side.
 const COUNTS_WIDTH: usize = super::views::MIN_WIDTH as usize - 2;
 
-fn reason(err: engine::Error) -> String {
+/// Explains a refusal. Only the filesystem boundary depends on the
+/// session's native policy; every other reason is shared.
+fn reason(err: engine::Error, protection: engine::Protection) -> String {
     use engine::Error::*;
     match err {
         Empty => "Select at least one entry",
-        Stale => "The scan or selection changed. Review again",
+        Stale => STALE,
         Incomplete => "Incomplete scan or identity evidence. Rescan before retrying",
         UnverifiedEpoch => "Creation time missing or epoch unverified",
         Changed => "The entry, parent or spelling changed. Rescan before retrying",
         Overlap => "Two marks reach one location by different paths. Unmark one and review again",
         Unexpected => "Directory contents changed. Rescan before retrying",
         Protected => "Protected location, home directory or account restriction",
-        Boundary => "Requires writable local APFS without mount boundaries",
+        Boundary => match protection {
+            engine::Protection::Darwin => "Requires writable local APFS without mount boundaries",
+            engine::Protection::Linux => {
+                "Requires writable local ext4 without case folding or mount boundaries"
+            }
+        },
         Unsupported => "Only files, directories and symbolic links are supported",
         Cancelled => "Cancellation requested",
         Io(errno) => return std::io::Error::from_raw_os_error(errno).to_string(),
@@ -175,16 +182,21 @@ fn reason(err: engine::Error) -> String {
 }
 
 /// Explain the failed check using only evidence from the reviewed scan.
-fn blocked_reason(scan: &ScanResult, err: engine::Error, current: Option<NodeId>) -> String {
+fn blocked_reason(
+    scan: &ScanResult,
+    err: engine::Error,
+    current: Option<NodeId>,
+    protection: engine::Protection,
+) -> String {
     use crate::{platform::ErrClass, storage::State};
     if err != engine::Error::Incomplete {
-        return reason(err);
+        return reason(err, protection);
     }
     if scan.info().interrupted {
         return "The scan was interrupted. Rescan before retrying.".into();
     }
     let Some(id) = current else {
-        return reason(err);
+        return reason(err, protection);
     };
     let node = scan.node(id);
     if let Some(issue) = node
@@ -216,13 +228,18 @@ struct SummaryRow {
 pub(super) struct Diagnostics {
     scan: Arc<ScanResult>,
     groups: Vec<engine::BlockedGroup>,
+    protection: engine::Protection,
     summaries: Vec<SummaryRow>,
     details: Vec<(usize, usize)>,
     skipped: bool,
 }
 
 impl Diagnostics {
-    fn new(scan: Arc<ScanResult>, groups: Vec<engine::BlockedGroup>) -> Self {
+    fn new(
+        scan: Arc<ScanResult>,
+        groups: Vec<engine::BlockedGroup>,
+        protection: engine::Protection,
+    ) -> Self {
         let mut summaries = Vec::new();
         let mut details = Vec::new();
         for (i, g) in groups.iter().enumerate() {
@@ -236,7 +253,7 @@ impl Diagnostics {
             let mut by_reason = std::collections::HashMap::new();
             let mut rows = Vec::with_capacity(g.findings.len());
             for (j, f) in g.findings.iter().enumerate() {
-                let key = (Self::explanation(&scan, f), f.source);
+                let key = (Self::explanation(&scan, f, protection), f.source);
                 let row = *by_reason.entry(key).or_insert_with(|| {
                     summaries.push(SummaryRow {
                         group: i,
@@ -257,6 +274,7 @@ impl Diagnostics {
         Self {
             scan,
             groups,
+            protection,
             summaries,
             details,
             skipped: false,
@@ -268,18 +286,22 @@ impl Diagnostics {
         self
     }
 
-    fn explanation(scan: &ScanResult, f: &engine::Finding) -> String {
+    fn explanation(
+        scan: &ScanResult,
+        f: &engine::Finding,
+        protection: engine::Protection,
+    ) -> String {
         let mut value = match f.source {
             engine::CheckSource::Enclosing(None) => {
                 "Enclosing directory outside scan · identity unavailable".into()
             }
             engine::CheckSource::Enclosing(Some(_)) if f.error != engine::Error::Incomplete => {
-                format!("Enclosing directory · {}", reason(f.error))
+                format!("Enclosing directory · {}", reason(f.error, protection))
             }
             engine::CheckSource::Enclosing(Some(_)) => {
                 "Enclosing directory identity unavailable".into()
             }
-            engine::CheckSource::Entry => blocked_reason(scan, f.error, Some(f.node)),
+            engine::CheckSource::Entry => blocked_reason(scan, f.error, Some(f.node), protection),
         };
         if f.unchecked_contents {
             value.push_str(" · Contents not fully checked.");
@@ -303,7 +325,7 @@ impl Diagnostics {
             ));
         };
         let f = &g.findings[j];
-        let reason = Self::explanation(&self.scan, f);
+        let reason = Self::explanation(&self.scan, f, self.protection);
         let id = match f.source {
             engine::CheckSource::Enclosing(Some(parent)) => parent,
             _ => f.node,
@@ -334,7 +356,7 @@ impl Diagnostics {
         Some(format!(
             "  {} · {}",
             path(&self.scan, f.node),
-            Self::explanation(&self.scan, f)
+            Self::explanation(&self.scan, f, self.protection)
         ))
     }
 }
@@ -430,7 +452,7 @@ impl Record {
                 engine::Error::UnverifiedEpoch => {
                     "Could not verify the reported epoch creation time again. Rescan before retrying".into()
                 }
-                error => reason(error),
+                error => reason(error, r.request.protection()),
             };
             match failure.source {
                 engine::CheckSource::Enclosing(Some(p)) => {
@@ -556,7 +578,8 @@ impl Record {
 #[derive(Debug, Default)]
 pub(super) struct Sweep {
     pub page: Page,
-    pub available: bool,
+    /// The native policy bound to this session, if it can remove at all.
+    pub native: Option<engine::Protection>,
     pub preview: Option<Arc<Preview>>,
     pub record: Option<Arc<Record>>,
     pub blocked: Vec<String>,
@@ -589,6 +612,25 @@ pub(super) struct Sweep {
     action: Option<Action>,
 }
 
+impl Sweep {
+    pub(super) fn available(&self) -> bool {
+        self.native.is_some()
+    }
+}
+
+/// `W` in a session without a native binding: a non-native provider, a
+/// build without an adapter (macOS on Intel) or no terminal.
+fn unavailable(platform: crate::platform::Platform) -> &'static str {
+    match platform {
+        crate::platform::Platform::Darwin => {
+            "Sweep unavailable · requires the native Apple silicon explorer and writable local APFS"
+        }
+        crate::platform::Platform::Linux => {
+            "Sweep unavailable · requires the native Linux explorer and writable local ext4"
+        }
+    }
+}
+
 impl App {
     pub(super) fn provisional(&self) -> bool {
         self.data.as_ref().is_some_and(|d| d.projection.active())
@@ -599,7 +641,7 @@ impl App {
     }
 
     pub(super) fn sweep_eligible(&self) -> bool {
-        self.sweep.available
+        self.sweep.available()
             && !self.scanner_lost
             && self.phase == Phase::Browsing
             && self
@@ -837,7 +879,7 @@ impl App {
             return;
         }
         if !self.sweep_matches() || !self.sweep_eligible() {
-            self.block_sweep(reason(engine::Error::Stale), None);
+            self.block_sweep(STALE.into(), None);
             return;
         }
         let s = &mut self.sweep;
@@ -854,7 +896,7 @@ impl App {
             blocked
                 .groups
                 .sort_by_cached_key(|g| locate::path_of(&blocked.scan, g.root));
-            blocked = Diagnostics::new(blocked.scan, blocked.groups);
+            blocked = Diagnostics::new(blocked.scan, blocked.groups, blocked.protection);
         }
         let skipped = blocked.skipped();
         self.selection.set = ids;
@@ -864,14 +906,10 @@ impl App {
         self.begin_sweep();
     }
     fn begin_sweep(&mut self) {
-        let error = if !self.platform.manual_sweep() {
-            Some(NO_SWEEP)
-        } else if self.provisional() {
+        let error = if self.provisional() {
             Some(self.refresh_guidance())
-        } else if !self.sweep.available {
-            Some(
-                "Sweep unavailable · requires the native Apple silicon explorer and writable local APFS",
-            )
+        } else if !self.sweep.available() {
+            Some(unavailable(self.platform))
         } else if self.scanner_lost {
             Some("Sweep unavailable · scanner stopped")
         } else if !self.sweep_eligible() {
@@ -1108,7 +1146,7 @@ impl App {
         // The controller has consumed the request. Retain only the receipt
         // and the ability to start a *new* review after a fresh scan.
         self.sweep = Sweep {
-            available: self.sweep.available,
+            native: self.sweep.native,
             revision: self.sweep.revision + 1,
             estimates: record.report.is_some(),
             record: Some(record.clone()),
@@ -1138,7 +1176,10 @@ impl App {
     }
 }
 
-#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
 impl App {
     pub(crate) fn sweep_blocked(&self) -> bool {
         self.sweep.page == Page::Blocked
@@ -1152,6 +1193,8 @@ impl App {
     pub(crate) fn sweep_refreshed(&self) -> bool {
         self.sweep_reported() && !self.provisional()
     }
+    // Only the macOS release timing fixture observes the running page.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) fn sweep_removing(&self) -> bool {
         self.sweep.page == Page::Running && self.sweep.progress == "Verifying and deleting"
     }

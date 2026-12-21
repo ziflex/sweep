@@ -6,10 +6,10 @@ use super::{Cli, Cmd, Res, ScanInput, Traversal, usage};
 use crate::platform::Platform;
 use clap::CommandFactory;
 
-const LINUX_ABOUT: &str = "Storage analysis for developer machines (read-only on Linux)";
+const LINUX_ABOUT: &str = "Storage analysis and interactive cleanup for developer machines";
 
 const LINUX_LONG_ABOUT: &str =
-    "sweep measures where storage goes. Reports are read-only; on Linux nothing is ever deleted.
+    "sweep measures where storage goes on Linux. Reports are read-only. Only an explicitly confirmed interactive Sweep permanently deletes selected entries.
 
 On an interactive terminal, sweep opens the explorer on the default targets
 (XDG directories, package managers, toolchains, AI tool data, temporary
@@ -40,9 +40,9 @@ const LINUX_EXPLORE: &str = "Examples:
   sweep explore ~/src ~/.cache --exclude node_modules
 
 Keys: arrows/hjkl navigate, Enter opens, Space selects, m switches the measure,
-s sorts, / filters, F searches, ? shows all keys, q quits. On Linux the explorer
-is read-only: Review describes Cargo units and nothing is deleted. Requires an
-interactive terminal.";
+s sorts, / filters, F searches, ? shows all keys, q quits. W reviews marked entries
+on writable local ext4 for permanent deletion with explicit confirmation. Cargo
+Review only describes Cargo units. Requires an interactive terminal.";
 
 const LINUX_FILES_EXAMPLES: &str = "Examples:
   sweep files ~ --min-size 500MB
@@ -311,8 +311,9 @@ mod tests {
         }
         assert!(linux.contains("sweep --no-theme"), "{linux}");
         let explore = help(Platform::Linux, &["explore", "--help"]);
-        assert!(explore.contains("nothing is deleted"), "{explore}");
-        assert!(!explore.contains("W reviews") && !explore.contains("--cross-devices"));
+        assert!(explore.contains("W reviews marked entries"), "{explore}");
+        assert!(explore.contains("writable local ext4"), "{explore}");
+        assert!(!explore.contains("nothing is deleted") && !explore.contains("--cross-devices"));
         let mac_explore = help(Platform::Darwin, &["explore", "--help"]);
         assert!(
             mac_explore.contains("W reviews marked entries"),

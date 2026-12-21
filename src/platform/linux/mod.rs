@@ -62,6 +62,7 @@ pub mod live;
 pub mod mounts;
 pub mod processes;
 mod reader;
+pub(crate) mod removal;
 mod statx;
 
 use super::{DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, SysOp};

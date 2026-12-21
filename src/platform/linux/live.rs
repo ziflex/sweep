@@ -88,7 +88,7 @@ fn fs_type(fd: &OwnedFd) -> Option<u64> {
 
 /// Decided on an open (non-`O_PATH`) directory before any name is looked
 /// up in it.
-fn confirmable(dir: &OwnedFd) -> bool {
+pub(super) fn confirmable(dir: &OwnedFd) -> bool {
     let Some(t) = fs_type(dir) else {
         return false;
     };

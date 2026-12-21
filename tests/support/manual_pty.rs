@@ -98,14 +98,17 @@ fn session_child(mode: Mode) -> i32 {
     let outcome = crate::tui::run_with_runtime(
         || {
             let mut rt = Runtime::new(Engine::new(fs.clone(), 1), config(), env(), Instant::now())?;
-            rt.fixture_sweep(Arc::new(move || {
-                Ok(Box::new(Fake {
-                    fs: fs.clone(),
-                    calls: Arc::new(AtomicUsize::new(0)),
-                    behavior: Behavior::Remove,
-                    gate: Some((tx.clone(), rx.clone())),
-                }))
-            }));
+            rt.fixture_sweep(crate::execute::Native::fixture(
+                crate::execute::Protection::Darwin,
+                move || {
+                    Ok(Box::new(Fake {
+                        fs: fs.clone(),
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        behavior: Behavior::Remove,
+                        gate: Some((tx.clone(), rx.clone())),
+                    }))
+                },
+            ));
             Ok(rt)
         },
         &mut std::io::BufWriter::new(std::io::stdout()),

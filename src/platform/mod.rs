@@ -8,9 +8,16 @@
 //! anything, and [`Provider::open_dir`] can only open directories, so reading
 //! the contents of a regular file is impossible through it.
 
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
+pub(crate) mod account;
 pub mod attrbuf;
+// Test-only Landlock confinement of the Linux removal fixtures; its own
+// `unsafe` is documented there (docs/architecture.md, *Unsafe inventory*).
 #[cfg(target_os = "macos")]
 pub mod darwin;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/support/landlock.rs"]
+pub(crate) mod landlock;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(unix)]
@@ -532,13 +539,6 @@ impl Platform {
     /// Live inspection of Review candidates (file and process observers).
     pub const fn live_inspection(self) -> bool {
         matches!(self, Platform::Darwin | Platform::Linux)
-    }
-
-    /// Controls manual Sweep hints and whether the explorer may start
-    /// preparation. Dispatch also requires a native session and executor.
-    /// Linux currently refuses the request before preparation.
-    pub const fn manual_sweep(self) -> bool {
-        matches!(self, Platform::Darwin)
     }
 }
 

@@ -159,7 +159,13 @@ fn first_call_uncertainty_is_not_no_effect() {
     let r = Arc::new(b.finish(vec![], ScanInfo::default()));
     for failed in [false, true] {
         let selected = engine::Selection::capture(&r, 1, &[id].into());
-        let request = engine::Request::prepare(r.clone(), selected, &CancelToken::new()).unwrap();
+        let request = engine::Request::prepare(
+            r.clone(),
+            selected,
+            engine::Protection::Darwin,
+            &CancelToken::new(),
+        )
+        .unwrap();
         let record = Record::new(engine::Report {
             request,
             attempts: vec![engine::Attempt {
@@ -294,14 +300,17 @@ fn configured_case(fs: Arc<MemFs>, behavior: Behavior, block: bool, cfg: Config)
     let (release, rx) = bounded(1);
     let network = fs.clone();
     let counter = calls.clone();
-    t.rt.fixture_sweep(Arc::new(move || {
-        Ok(Box::new(Fake {
-            fs: network.clone(),
-            calls: counter.clone(),
-            behavior,
-            gate: block.then(|| (tx.clone(), rx.clone())),
-        }))
-    }));
+    t.rt.fixture_sweep(engine::Native::fixture(
+        engine::Protection::Darwin,
+        move || {
+            Ok(Box::new(Fake {
+                fs: network.clone(),
+                calls: counter.clone(),
+                behavior,
+                gate: block.then(|| (tx.clone(), rx.clone())),
+            }))
+        },
+    ));
     t.chars(" ");
     Case {
         t,
@@ -441,7 +450,7 @@ fn cancelled_stale_and_unsupported_never_dispatch() {
     for change in 0..7 {
         let Case { mut t, calls, .. } = case(Behavior::Remove, false);
         if change == 0 {
-            t.rt.app.sweep.available = false;
+            t.rt.app.sweep.native = None;
             t.chars("W");
             assert!(t.render().contains("Sweep unavailable"));
         } else {
@@ -560,13 +569,101 @@ fn cargo_review_is_separate_and_account_rejection_precedes_removal() {
     t.chars("7W");
     assert_eq!(t.app().sweep.page, Page::Closed);
     t.chars("2");
-    t.rt.fixture_sweep(Arc::new(|| Err(engine::Error::Protected)));
+    t.rt.fixture_sweep(engine::Native::fixture(engine::Protection::Darwin, || {
+        Err(engine::Error::Protected)
+    }));
     prompt(&mut t);
     accept(&mut t);
     finished(&mut t);
     let screen = t.render();
     assert!(screen.contains("Protected location") && screen.contains("3 unattempted"));
     assert!(!screen.contains("Review remaining"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// LINUX.4: a Linux session bound to the Linux backend offers the same
+/// workflow, and explains refusals in terms of its own filesystem.
+#[test]
+fn linux_session_sweeps_and_explains_its_own_boundary() {
+    for behavior in [
+        Behavior::Remove,
+        Behavior::RejectEnclosing(0, engine::Error::Boundary),
+    ] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/build/.hidden", 20, 4096)
+            .file("/r/build/output", 4096, 8192)
+            .file("/r/keep", 1, 1);
+        let linux = crate::platform::Platform::Linux;
+        let cfg = Config {
+            platform: linux,
+            ..config()
+        };
+        let env = DriverEnv {
+            platform: linux,
+            ..env()
+        };
+        let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, env, 100, 18);
+        assert!(t.settle());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let network = fs.clone();
+        t.rt.fixture_sweep(engine::Native::fixture(
+            engine::Protection::Linux,
+            move || {
+                Ok(Box::new(Fake {
+                    fs: network.clone(),
+                    calls: counter.clone(),
+                    behavior,
+                    gate: None,
+                }))
+            },
+        ));
+        assert_eq!(t.app().sweep.native, Some(engine::Protection::Linux));
+        t.chars(" ");
+        assert!(t.render().contains("W Sweep"));
+        t.chars("4");
+        assert!(
+            t.render()
+                .contains("Selected entries · Sweep permanently deletes after confirmation")
+        );
+        t.chars("2");
+        prompt(&mut t);
+        accept(&mut t);
+        finished(&mut t);
+        let screen = t.render();
+        if matches!(behavior, Behavior::Remove) {
+            assert!(calls.load(Ordering::SeqCst) > 0, "{screen}");
+            assert!(!screen.contains("APFS"), "{screen}");
+        } else {
+            assert!(
+                screen.contains("Requires writable local ext4 without case folding or mount"),
+                "{screen}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+/// D1: a reviewed request is never paired with another policy's backend.
+/// A session whose binding changed after review gets no backend at all.
+#[test]
+fn policy_mismatch_refuses_before_any_backend_exists() {
+    let Case { mut t, calls, .. } = case(Behavior::Remove, false);
+    prompt(&mut t);
+    let built = Arc::new(AtomicUsize::new(0));
+    let counter = built.clone();
+    t.rt.fixture_sweep(engine::Native::fixture(
+        engine::Protection::Linux,
+        move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(engine::Error::Protected)
+        },
+    ));
+    accept(&mut t);
+    finished(&mut t);
+    let screen = t.render();
+    assert!(screen.contains("Internal worker error"), "{screen}");
+    assert_eq!(built.load(Ordering::SeqCst), 0);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
@@ -582,16 +679,19 @@ fn gated_review_or_account_check(preparing: bool) -> Case {
     }
     let fs = c.fs.clone();
     let calls = c.calls.clone();
-    c.t.rt.fixture_sweep(Arc::new(move || {
-        tx.send(()).unwrap();
-        rx.recv_timeout(WAIT).unwrap();
-        Ok(Box::new(Fake {
-            fs: fs.clone(),
-            calls: calls.clone(),
-            behavior: Behavior::Remove,
-            gate: None,
-        }))
-    }));
+    c.t.rt.fixture_sweep(engine::Native::fixture(
+        engine::Protection::Darwin,
+        move || {
+            tx.send(()).unwrap();
+            rx.recv_timeout(WAIT).unwrap();
+            Ok(Box::new(Fake {
+                fs: fs.clone(),
+                calls: calls.clone(),
+                behavior: Behavior::Remove,
+                gate: None,
+            }))
+        },
+    ));
     c
 }
 

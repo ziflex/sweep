@@ -1,20 +1,37 @@
 # Manual removal
 
 Only a confirmed manual Sweep of ordinary marks in the native explorer
-can remove entries. The current implementation requires macOS arm64
-and writable local APFS. Linux has no removal adapter. The CLI has no
-destructive command or flag. Cargo Review and live inspection stay
-read-only on both platforms. See the [controls and screenshots](tui.md#manual-sweep) and
+can remove entries. Two native adapters share one executor and one
+confirmation contract:
+
+- **macOS arm64** removes entries on writable local APFS.
+- **Linux** removes entries on writable local ext4 without case folding.
+  One implementation serves every Linux CPU architecture.
+  [Tested hosts](#tested-linux-hosts) lists where the confined native tests
+  have run.
+
+The CLI has no destructive command or flag. Cargo Review and live
+inspection stay read-only on both platforms. See the
+[controls and screenshots](tui.md#manual-sweep) and the
 [historical qualification](research/manual-sweep-qualification.md).
 
 ## Confirmation boundary
 
-`Platform::manual_sweep` controls the hints and the first check in
-`begin_sweep`. Linux refuses `W` before preparation. The native session
-separately requires terminal input and output, a macOS arm64 build and
-the Darwin provider to enable the factory. The production executor's
-`native` factory is itself compiled only for macOS arm64. None of these
-checks grants permission.
+The native session binds one `execute::Native` at setup. It pairs a
+protection policy with the backend factory of the same system:
+`Native::darwin()` for the Darwin provider on macOS arm64, and
+`Native::linux()` for the Linux provider on Linux. Each constructor is
+compiled only for its own system, so neither policy can be paired with the
+other system's backend. The session also requires terminal input and
+output. Without a native session, `W` explains that Sweep is unavailable
+and why. Hints and help describe that session, not the build.
+
+Preparation applies the session's policy (`execute::Protection`) and
+stores it in the request. After confirmation, the executor refuses a
+request prepared under a different policy before it constructs any
+backend, and each backend refuses a request whose policy is not its own.
+Preparation and the live checks therefore judge paths by the same table.
+None of these checks grants permission.
 
 1. `W` captures the ordinary marked set from the installed result outside
    Review. The worker uses only that snapshot. It checks the marks,
@@ -48,19 +65,24 @@ Sweep owns cleanup and never delegates it to tools. Providers and observers
 remain read-only on every platform. [Clippy](../clippy.toml) denies listed
 mutation calls. The [source tests](../tests/readonly.rs) also check open
 flags, executor access and the single statement exception. Only
-`tui::sweep` may import the private executor from the UI. The sole approved
-product dispatch is the descriptor-relative `rustix::fs::unlinkat` in
-`src/platform/darwin/removal.rs`. Extra calls, aliases and calls elsewhere
-must still fail the guard. Limit fixture allowances to fixture code.
+`tui::sweep` may import the private executor from the UI. Each reviewed
+adapter has exactly one approved product dispatch, the descriptor-relative
+`rustix::fs::unlinkat`. One is in `src/platform/darwin/removal.rs` and one
+in `src/platform/linux/removal.rs`. Each dispatch sits under that file's
+only `clippy::disallowed_methods` allowance. Extra calls, aliases, other
+receivers and calls elsewhere must still fail the guard. Limit fixture
+allowances to fixture code.
 
-A Linux feature PR can add a private native adapter. Document its account,
-home, system, filesystem and identity checks and demonstrate the same
-confirmation, drift rejection, cancellation, outcome and refresh guarantees
-with isolated disposable native tests. Review the exact dispatch and its
-narrow guard changes together with the implementation. Keep negative controls
-for extra calls and unauthorized access. Run `cargo test --locked --test readonly`
-and Clippy. The platform-specific paths, flags and APFS checks below
-describe the existing Darwin implementation.
+The guard reads Linux sources up to their first `#[cfg(test)]`, so the
+Linux adapter's tests follow its product code. The adapter adds one
+counted examination (`removal::examine`, a no-follow `statx`). It opens
+directories only through the provider's `open_path` and `open_admitted`.
+`ioctl` stays in the live observer's case-folding check. Adding another
+adapter needs its own documented account, home, system, filesystem and
+identity checks, isolated disposable native tests, and a reviewed guard
+change in the same PR. Keep the negative controls for extra calls and
+unauthorized access. Run `cargo test --locked --test readonly` and
+Clippy.
 
 ## Read-only blocker collection
 
@@ -182,15 +204,42 @@ matching epoch directory also requires fresh evidence.
 Sweep never sets times. `AllocId::weak()`, sharing, rescan reconciliation,
 Cargo planning and live qualification retain their conservative zero rule.
 
+This exception is Darwin-only. On Linux, `statx` either returns a creation
+time in its mask or leaves the identity weak, so Linux needs no epoch
+branch. A missing creation time blocks preparation. For example, ext4
+formatted with 128-byte inodes records none.
+
 ## Hard protections
+
+Each system has its own path table, an `execute::Protection` value. The
+tables compare whole components, with no textual case folding or alias
+retry. Preparation and the live binding of every node use the table that
+the request carries. A table never judges the other system's paths. On
+Darwin, `/etc` is an alias container and its files live under the
+protected `/private/etc`. Applied on Linux, that table would allow
+`/etc/passwd`, which the Linux table protects.
+
+**macOS arm64**
 
 | Subject | Behavior |
 |---|---|
 | Account | Reject root, differing real and effective user or group IDs, and unverifiable home identity. Obtain the account home from the user database independently of environment overrides. Protect the home by identity and path, including a selection enclosing it. |
 | Volume | Require a writable local APFS parent. Reject filesystem roots, mount points, device transitions, differing filesystem IDs, missing directory mount status and observed boundary changes. A separately selected entry inside a volume can use that volume as its own starting point. |
 | Core system trees | Reject `/System`, `/bin`, `/sbin`, `/dev`, `/private/etc`, `/private/var` and their descendants. Reject `/usr` and descendants except the `/usr/local` branch. |
-| Containers and system aliases | Reject `/`, `/Users`, `/Volumes`, `/Library`, `/Applications`, `/opt`, `/private`, `/private/tmp`, `/usr/local`, `/etc`, `/var` and `/tmp` themselves. Resolve scanned parents only by their verified spelling. No textual case folding or alias retry. |
+| Containers and system aliases | Reject `/`, `/Users`, `/Volumes`, `/Library`, `/Applications`, `/opt`, `/private`, `/private/tmp`, `/usr/local`, `/etc`, `/var` and `/tmp` themselves. Resolve scanned parents only by their verified spelling. |
 | Objects | Only regular files, symbolic links themselves and directories are supported. A FIFO, socket, device or unknown entry stops the whole request. |
+
+**Linux**
+
+| Subject | Behavior |
+|---|---|
+| Account | Reject root, differing real and effective user or group IDs, and any effective or permitted capability. Obtain the home from the user database (`getpwuid_r`), never from `HOME`. It must be absolute. Canonicalize it, open it without following links, and require a directory with a strong identity: device, inode and creation time. Protect it by identity and path, including a selection enclosing it. Without a verified home the request stops before the first effect. |
+| Filesystem | Require every parent to be on writable local ext4. `fstatfs` must report `0xEF53`, and the mount table record for the parent's `statx` mount ID must have type `ext4` with neither its mount nor its superblock options containing `ro`. Reject a case-folded directory. An unreadable or missing mount table is a boundary. ext2 and ext3 share the magic and are refused by the mount table. |
+| Mounts | Reject a mount root: preparation refuses scanned boundaries, and the live checks refuse `STATX_ATTR_MOUNT_ROOT`, automount points and autofs. Reject an entry or listed child whose mount ID differs from its parent's, and a parent whose mount ID changed after its first binding. An item inside another ext4 mount is eligible when its own parent qualifies. Selecting that mount's root is not. |
+| Core system trees | Reject `/bin`, `/boot`, `/dev`, `/efi`, `/etc`, `/gnu`, `/lib`, `/lib32`, `/lib64`, `/libx32`, `/lost+found`, `/nix`, `/proc`, `/root`, `/run`, `/sbin`, `/snap`, `/sys` and their descendants. Reject `/usr` and descendants except the `/usr/local` branch, and `/var` and descendants except the `/var/tmp` branch. |
+| Containers | Reject `/`, `/home`, `/media`, `/mnt`, `/opt`, `/srv`, `/tmp`, `/usr/local` and `/var/tmp` themselves. Their contents are eligible. |
+| Aliases | Both spellings of the merged-`/usr` links (`/bin`, `/sbin`, `/lib*` and their `/usr` targets) and `/var/run` and `/var/lock` are inside protected trees. Scanned parents carry their verified spelling, so selected content appears under the target's path. |
+| Objects | As on macOS. |
 
 The same checks cover recursive descendants. Ordinary items in Downloads,
 Documents, Desktop and working directories remain eligible. Normal OS
@@ -204,8 +253,10 @@ A reduced review can exclude a whole affected group. Selecting the home
 or an enclosing directory stops the entire confirmed request before the
 first effect, even if that directory sorts last.
 A writable shared directory can contain files owned by someone
-else. Local APFS can also host synced data, application state and private
-documents. Neither a successful check nor an absent label implies that
+else. On Linux the kernel enforces sticky directories, immutable and
+append-only flags and active swap files. These surface as a failed call
+with its errno and are never retried. Local APFS and ext4 can also host
+synced data, application state and private documents. Neither a successful check nor an absent label implies that
 deletion is advisable. There is no process exclusion or synchronization
 with another machine. Review the [residual risks](#residual-risks) before confirming.
 
@@ -261,6 +312,36 @@ entries. Membership uses binary search in the sorted arena and a temporary
 set for one directory. No per-file sibling listing is needed. At most
 three directory descriptors are held at once. Reopening a path costs work
 proportional to its depth and retains the scanner's path length limit.
+
+### Linux operation
+
+The Linux adapter follows the same order. Its differences are listed below.
+
+- **Opening.** A parent opens like a provider directory: `openat2` with
+  `O_PATH` and `RESOLVE_NO_SYMLINKS`, the automount and object checks
+  (`admit`), then a reading descriptor on the admitted object. Before
+  anything below a parent is examined, it is qualified as writable local
+  ext4 without case folding. `fstatfs` and the inode-flags read run for
+  every open. The mount table runs once per mount ID.
+- **Paths.** Linux has no `F_GETPATH`. Sweep binds a held parent to its
+  reviewed path by resolving that path again without symbolic links. It
+  compares device, inode and mount ID at the first binding, immediately
+  before the dispatch and after it.
+- **Entries.** A parent-relative `statx` with `AT_SYMLINK_NOFOLLOW` and
+  `AT_NO_AUTOMOUNT` must return the type, identity, link count, mode,
+  times, creation time and mount ID. Sweep compares kind, device, inode,
+  creation time, mode and mount ID. For nondirectories it also compares
+  size, mtime, ctime and link count, with the same decrement tracking as
+  Darwin. A parent's stamp is its mtime, ctime, mode and mount ID.
+- **Membership.** A selected directory's names come from the provider's
+  `getdents64` reader on a fresh descriptor. A listed mount point is a
+  boundary. An unreviewed name, or one that vanishes during the listing,
+  is unexpected. A reviewed child missing from the listing is a change.
+  The directory's stamp must still match afterwards. Emptiness needs a
+  fresh listing.
+- **Dispatch.** `rustix::fs::unlinkat` at the verified parent with one
+  raw component, with `REMOVEDIR` only for directories. The observation
+  and reconciliation steps match Darwin's.
 
 ## Cancellation and observations
 
@@ -362,10 +443,37 @@ counterexamples remain relevant.
   result cannot establish continuous identity, byte equality, writer
   exclusion or absence of collateral effects. No recovery is promised.
 
+On Linux, specifically:
+
+- A rename between the path re-resolution and `unlinkat` can still move
+  the held parent. The post-dispatch resolution detects it only after
+  the effect.
+- A bind mount of a protected tree mounted elsewhere is a mount root and
+  is refused. Entries inside such a bind mount are judged by their visible
+  path and by ordinary permissions, not by the protected source. Closing
+  this would need source-root resolution from the mount table for every
+  bound parent.
+- The mount table cannot tell a network block device, iSCSI disk or loop
+  image over remote storage from a local disk. All of them report `ext4`.
+- A mount that appears after the scan and before the dispatch changes the
+  mount ID and is refused. Unit tests cover this comparison. A native
+  demonstration needs a privileged harness that mounts between review and
+  dispatch, which the fixtures do not include.
+- Open descriptors, running processes and memory mappings can keep a
+  removed file's storage allocated. The executor does not enumerate
+  processes.
+- The home lookup uses the C library's account database (NSS). A static
+  build or a home on another filesystem, for example `/var/home` on
+  image-based systems, still gets home protection when it resolves. An
+  unresolvable home stops every request.
+- ext4 case folding is detected and refused. Other filesystems,
+  including btrfs, XFS, tmpfs and overlayfs, are refused as unsupported.
+
 ## Reproduction
 
-Run `cargo test --locked --lib execute::` on Apple silicon. The native
-tests launch their own deny-by-default macOS sandbox. The supervisor
+On macOS, run `cargo test --locked --lib execute::` on Apple silicon. For
+Linux, see [Linux confined fixtures](#linux-confined-fixtures). The native
+macOS tests launch their own deny-by-default macOS sandbox. The supervisor
 creates a fresh temporary parent, a writable child and an outside sentinel.
 The child must observe denial of a write probe outside its grant and
 create its own fresh fixture inside it. It uses a synthetic account home.
@@ -470,3 +578,120 @@ sandbox, probe or account check fails qualification. Do not retry with a
 broader write grant. See [UX.4 measurements](performance.md#ux4-snapshot-review-and-verified-deletion)
 for the timing method and limits and [R3](performance.md#integrated-manual-sweep)
 for the earlier behavior.
+
+### Linux confined fixtures
+
+Run the Linux cases as an ordinary account: not root, with equal real and
+effective IDs and no capabilities. The temporary directory (`TMPDIR`,
+else `/tmp`) must be on writable local ext4, and Landlock must report
+ABI 3 or later. Where `/tmp` is a tmpfs, set `TMPDIR` to a directory on
+ext4.
+
+```sh
+SWEEP_REMOVAL_FIXTURES=required cargo test --locked --lib execute::linux_fixtures
+```
+
+For each case the supervisor creates `sweep-execution-*` in the temporary
+directory, with a `writable` child and an `outside` sentinel. It re-executes the test binary
+for that one case, with a cleared environment and a synthetic `HOME`.
+The child restricts its own thread with Landlock to the writable child
+and sets `no_new_privs`. The restriction covers every write right the
+kernel reports: creation, removal, truncation, renames across directories
+and device ioctls, plus signal scoping from ABI 6. Before the case runs,
+the child must be denied creating a file or directory outside the grant,
+opening the sentinel for writing and removing it, and must succeed in
+creating a file inside. Landlock leaves reads open. Afterwards the
+supervisor checks the sentinel's identity and contents and the lab
+listing independently. Where any condition is missing, a case prints
+`skipping:` and passes. `SWEEP_REMOVAL_FIXTURES=required`, set in CI,
+turns that into a failure. Never rerun the cases without confinement. The
+cases use a synthetic account home with the real account checks.
+
+| Case | Coverage |
+|---|---|
+| `native_removal` | Files, hard links, symlinks themselves, empty and nested directories, hidden and non-UTF-8 names, external and dangling links, and overlapping roots, with one and three workers. Survivor identity, link count and contents are checked. |
+| `changes_protection_and_interruption` | A replaced or substituted entry, a moved directory, a symlink inserted or an ancestor swapped above the parent, a missing entry, edited contents, mode and time drift, a late child, a case-variant name, cancellation before and during the operation, and a new child or a concurrent edit after the first removal (a partial result). The home and a directory enclosing it are refused before the first effect. |
+| `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent fails with `EACCES` and the name remains, without a retry. |
+| `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |
+| `wide_tree_and_deterministic_order` | 1,032 operations across 1,024 leaves in deterministic order. |
+| `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix` | A later replacement stops the explorer's operation with the exact confirmed prefix. |
+| `interactive_changed_ancestor`, `interactive_review_remaining` | The real explorer with the Linux provider: an ancestor change after preview, and a FIFO-blocked group with **Review remaining**, skipped rows and `V` replay. |
+| `interactive_native_sweep` | Overlapping marks (folder, hidden child, file, symlink, hard link), a default Cancel, a change after preview rejected before mutation, deliberate confirmation, report, refresh and a cleared selection. Names, inodes, link counts and contents are checked on disk. |
+
+### Linux mount fixtures
+
+The mount case needs the privileged fixtures of
+[`scripts/linux_mounts.sh`](../scripts/linux_mounts.sh). Setup creates the
+following:
+
+- a loop-mounted ext4 image;
+- a tmpfs;
+- directory, file and stacked bind mounts;
+- a read-only bind mount;
+- an ext4 image with 128-byte inodes, which has no creation times;
+- where the kernel supports it, a case-folding ext4 with a case-folded
+  and a plain directory.
+
+Always tear the fixtures down.
+
+```sh
+sudo scripts/linux_mounts.sh setup DIR "$(id -u):$(id -g)"
+SWEEP_LINUX_MOUNTS=DIR SWEEP_REMOVAL_FIXTURES=required \
+  cargo test --locked --lib execute::linux_fixtures::mounts -- --nocapture
+sudo scripts/linux_mounts.sh teardown DIR
+```
+
+The supervisor creates fresh directories inside the fixture mounts, puts
+a sentinel beside each and grants only those directories. It removes
+them again even when the case fails. Expected outcomes:
+
+| Selection | Outcome |
+|---|---|
+| An item inside the separate loop ext4 | Removed |
+| Bind, file bind and tmpfs roots inside a scan; the read-only bind, small-inode and casefold roots inside a scan of `DIR` | Blocked in preparation (boundary) |
+| A bind or file bind root that is itself a scan root | Refused live (boundary), nothing attempted |
+| An item on the tmpfs or the read-only bind mount | Refused live (boundary), nothing attempted |
+| An item in a case-folded directory | Refused live (boundary). A plain sibling directory on the same filesystem is removed. |
+| An item on the small-inode ext4 | Refused in preparation: the enclosing directory has no creation time |
+
+### Linux release on a pseudoterminal
+
+```sh
+cargo build --locked --release
+SWEEP_REMOVAL_FIXTURES=required \
+  cargo test --locked --test linux_sweep_pty -- --ignored --exact release_smoke --nocapture
+```
+
+The supervisor applies the same freshness rule to the release executable
+as on macOS. It builds a fresh lab in the temporary directory, with a
+sibling sentinel, and
+starts a launcher on a PTY. The launcher restricts itself with Landlock to
+the writable child and the PTY device. It must be denied writes outside,
+then it replaces itself with the release binary. The Landlock domain and
+`no_new_privs` survive that `exec`. Environment discovery uses a synthetic
+`HOME`. The release binary makes the real account-database lookup, so the
+account needs an existing home. That home lies outside the grant and is
+never a scan root.
+
+The keys mark a folder, a file and a hidden file inside the marked folder.
+The first `W` is cancelled with Enter on the default choice. The second
+`W` is confirmed with Right and Enter. The test then waits for the report
+and the refresh, opens the overview, replays the report with `V` and quits.
+The supervisor checks terminal restoration and exit status. It then checks
+on disk that only the hard-link partner remains, with its inode, a link
+count of 1 and its contents, and that the symlink target and the sentinel
+are unchanged.
+
+### Tested Linux hosts
+
+One implementation serves every Linux architecture. The confined native
+tests above have run on these hosts:
+
+| Host | Ran | Not run here |
+|---|---|---|
+| x86_64 virtual machine, Linux 6.18, ext4 root, Landlock ABI 7, a disposable unprivileged account | All confined fixtures, the mount case, the existing mount suite and the release smoke | The case-folding fixture (kernel built without ext4 case folding) and the automount fixture (no systemd) |
+| aarch64 | Compiled and Clippy-checked with `--target aarch64-unknown-linux-gnu` | Native runs. The arm64 CI leg runs the same steps. |
+
+CI runs these steps on its x86-64 and arm64 Ubuntu runners as the
+runner's ordinary account. Any skip fails the job. Record new hosts here
+with their kernel, filesystem and Landlock ABI.

@@ -4329,10 +4329,12 @@ fn linux_harness(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
     t
 }
 
-/// LINUX.1c: every view is offered, Largest Files ranks the scan, and the
-/// session never offers or starts a Sweep.
+/// LINUX.1c: every view is offered and Largest Files ranks the scan.
+/// LINUX.4: a session without the native Linux backend (here the harness;
+/// in the binary, a session without a terminal) explains why Sweep is
+/// unavailable and never starts one.
 #[test]
-fn linux_explorer_offers_every_view_and_never_sweeps() {
+fn linux_explorer_offers_every_view_and_explains_sweep_availability() {
     let fs = fixture();
     let mut t = linux_harness(&fs, &["/r", "/s"], 100, 30);
     for (key, view) in [
@@ -4371,7 +4373,7 @@ fn linux_explorer_offers_every_view_and_never_sweeps() {
     }
     t.resize(100, 30);
 
-    // Mark an entry: the Selection view says nothing is deleted, the
+    // Mark an entry: the Selection view says Sweep is unavailable, the
     // footer has no Sweep, and W changes nothing but the message.
     t.key(KeyCode::Char('2'));
     t.key(KeyCode::Enter);
@@ -4382,7 +4384,7 @@ fn linux_explorer_offers_every_view_and_never_sweeps() {
     t.key(KeyCode::Char('4'));
     let selection = t.render();
     assert!(
-        selection.contains("Selected entries · read-only on Linux, nothing is deleted"),
+        selection.contains("Selected entries · Sweep unavailable"),
         "{selection}"
     );
     for view in ['2', '4'] {
@@ -4391,7 +4393,7 @@ fn linux_explorer_offers_every_view_and_never_sweeps() {
         assert_eq!(t.app().mode, Mode::Normal);
         assert_eq!(
             t.app().message.as_deref(),
-            Some("Sweep is not available on Linux · the explorer is read-only")
+            Some("Sweep unavailable · requires the native Linux explorer and writable local ext4")
         );
         assert!(!t.render().contains("Confirm"));
         assert!(!footer_keys(&mut t).contains("V report"));
@@ -4399,31 +4401,27 @@ fn linux_explorer_offers_every_view_and_never_sweeps() {
     assert_eq!(t.app().selection.set.len(), 1, "the selection is kept");
 }
 
-/// Linux help lists no Sweep key, offers live inspection and explains the
-/// Linux capacity figures; macOS help is unchanged.
+/// Linux help lists the manual Sweep keys, offers live inspection and
+/// explains the Linux capacity figures; macOS help is unchanged.
 #[test]
-fn linux_help_describes_a_read_only_explorer() {
+fn linux_help_describes_manual_sweep() {
     let fs = fixture();
     let mut t = linux_harness(&fs, &["/r", "/s"], 100, 200);
     t.key(KeyCode::Char('?'));
     let help = t.render();
-    for absent in [
-        " W ",
-        "permanent deletion",
-        "cancel active Sweep",
-        "last Sweep report",
-        "macOS",
-        "APFS",
-    ] {
+    for absent in ["macOS", "APFS", "Nothing is deleted on Linux"] {
         assert!(!help.contains(absent), "{absent}: {help}");
     }
     for present in [
+        " W ",
+        "permanent deletion",
+        "last Sweep report",
         "Free now shows filesystem space available to your account.",
         "Space reserved for the superuser is in neither Free now nor Used.",
         "User and group quotas are not reflected.",
         "L inspect",
         "Stop live inspection or Review preparation",
-        "Nothing is deleted on Linux",
+        "Only an explicitly confirmed manual Sweep permanently deletes entries.",
         "reflinks",
         "Cargo Review stays read-only.",
     ] {

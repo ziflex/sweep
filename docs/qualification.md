@@ -213,7 +213,8 @@ LINUX.3 runs the same request, consolidation and worker with Linux
 observers (`platform::linux::live` and `platform::linux::processes`). The
 evidence is never stronger than on macOS: process requirements stay at most
 indeterminate, so no unit can be established, and the report authorizes
-nothing. The current Linux build has no manual removal adapter.
+nothing. Linux [manual removal](execution.md) is separate and never reads
+this evidence.
 
 ### Filesystem evidence on Linux
 

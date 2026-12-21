@@ -41,18 +41,21 @@ fn setup(fs: Arc<MemFs>, behavior: Behavior) -> (Harness, Arc<Log>) {
     assert!(t.settle());
     let log = Arc::new(Log::default());
     let shared = log.clone();
-    t.rt.fixture_sweep(Arc::new(move || {
-        shared.factories.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(Script {
-            log: shared.clone(),
-            fake: Fake {
-                fs: fs.clone(),
-                calls: Arc::default(),
-                behavior,
-                gate: None,
-            },
-        }))
-    }));
+    t.rt.fixture_sweep(engine::Native::fixture(
+        engine::Protection::Darwin,
+        move || {
+            shared.factories.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Script {
+                log: shared.clone(),
+                fake: Fake {
+                    fs: fs.clone(),
+                    calls: Arc::default(),
+                    behavior,
+                    gate: None,
+                },
+            }))
+        },
+    ));
     (t, log)
 }
 fn node(t: &Harness, p: &str) -> NodeId {
@@ -453,13 +456,19 @@ fn global_failures_and_all_blocked_cannot_reduce() {
         let (mut t, log) = two_blocked(Behavior::Remove);
         match mode {
             0 => {
-                t.rt.fixture_sweep(Arc::new(|| Err(engine::Error::Protected)))
+                t.rt.fixture_sweep(engine::Native::fixture(engine::Protection::Darwin, || {
+                    Err(engine::Error::Protected)
+                }))
             }
             1 => {
-                t.rt.fixture_sweep(Arc::new(|| panic!("failed account lookup")))
+                t.rt.fixture_sweep(engine::Native::fixture(engine::Protection::Darwin, || {
+                    panic!("failed account lookup")
+                }))
             }
             _ => {
-                t.rt.fixture_sweep(Arc::new(|| Err(engine::Error::Io(libc::EACCES))))
+                t.rt.fixture_sweep(engine::Native::fixture(engine::Protection::Darwin, || {
+                    Err(engine::Error::Io(libc::EACCES))
+                }))
             }
         }
         prepare(&mut t, "W", Page::Blocked);

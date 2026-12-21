@@ -152,25 +152,14 @@ const NOTES: &[&str] = &[
     "Cargo Review stays read-only.",
 ];
 
-/// Key rows that describe the manual Sweep and its refresh (left out on
-/// Linux), or live inspection: left out where the platform does not offer
-/// them.
-const SWEEP_KEYS: &[&str] = &[
-    "W",
-    "s when blocked",
-    "V",
-    "In report",
-    "x / r",
-    "x / Ctrl+C",
-    "During refresh",
-];
+/// Key rows that describe live inspection: left out where the platform
+/// does not offer it.
 const LIVE_KEYS: &[&str] = &["L inspect"];
 
 /// The key map of `platform`. macOS keeps [`KEYS`] whole.
 pub(in crate::tui) fn keys(platform: Platform) -> Vec<(&'static str, &'static str)> {
     KEYS.iter()
         .copied()
-        .filter(|(k, _)| platform.manual_sweep() || !SWEEP_KEYS.contains(k))
         .filter(|(k, _)| platform.live_inspection() || !LIVE_KEYS.contains(k))
         .map(|(k, v)| match k {
             "x cancel" if !platform.live_inspection() => (k, "Stop Review preparation"),
@@ -188,9 +177,6 @@ pub(in crate::tui) fn notes(platform: Platform) -> Vec<&'static str> {
             Platform::Linux => match n {
                 "None of these is 'reclaimable' space: APFS clones, snapshots and links outside the scan are invisible to a file walk." => {
                     "None of these is 'reclaimable' space: shared extents (reflinks), snapshots and links outside the scan are invisible to a file walk."
-                }
-                "Only an explicitly confirmed manual Sweep permanently deletes entries." => {
-                    "Nothing is deleted on Linux: the explorer, its reports and Review are read-only."
                 }
                 n => n,
             },

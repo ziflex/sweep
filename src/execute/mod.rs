@@ -11,8 +11,13 @@ use std::sync::Arc;
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod fixtures;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_fixtures;
+mod protection;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use protection::Protection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
@@ -69,6 +74,9 @@ impl Selection {
 pub(crate) struct Request {
     scan: Arc<ScanResult>,
     selected: Selection,
+    // The session's native policy at preparation. Live dispatch must use
+    // the same one: `confirmed` refuses a backend bound to another.
+    protection: Protection,
     roots: Vec<NodeId>,
     order: Vec<NodeId>,
     // Enter each directory immediately before its first postorder operation.
@@ -158,6 +166,9 @@ impl Request {
     pub(crate) fn order(&self) -> &[NodeId] {
         &self.order
     }
+    pub(crate) fn protection(&self) -> Protection {
+        self.protection
+    }
     pub(crate) fn matches(&self, scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> bool {
         self.selected.matches(scan, revision, ids)
     }
@@ -190,10 +201,13 @@ impl Request {
     pub(crate) fn prepare(
         scan: Arc<ScanResult>,
         selected: Selection,
+        protection: Protection,
         cancel: &CancelToken,
     ) -> Result<Self, Error> {
         // Tests that expect a partition must inspect `Preparation` itself.
-        match Self::prepare_with(scan, selected, cancel, |_| {}).map_err(|failure| failure.error)? {
+        match Self::prepare_with(scan, selected, protection, cancel, |_| {})
+            .map_err(|failure| failure.error)?
+        {
             Preparation::Ready(req) => Ok(req),
             Preparation::Blocked(b) => {
                 panic!("expected a ready request or a request-wide error, got {b:?}")
@@ -206,6 +220,7 @@ impl Request {
     pub(crate) fn prepare_with(
         scan: Arc<ScanResult>,
         selected: Selection,
+        protection: Protection,
         cancel: &CancelToken,
         mut visiting: impl FnMut(NodeId),
     ) -> Result<Preparation, InspectionFailure> {
@@ -240,7 +255,7 @@ impl Request {
             let root = scan.node(id);
             let path = root.path();
             let mut veto = None;
-            if !path.is_absolute() || path.file_name().is_none() || protected(&path) {
+            if !path.is_absolute() || path.file_name().is_none() || protection.protected(&path) {
                 veto = Some(Error::Protected);
             } else {
                 // Without a namespace key a second spelling of this entry
@@ -343,6 +358,7 @@ impl Request {
         Ok(Preparation::Ready(Self {
             scan,
             selected,
+            protection,
             roots: effective,
             order,
             enter,
@@ -533,36 +549,6 @@ pub(crate) fn parent_id(scan: &ScanResult, n: Node<'_>) -> Result<AllocId, Error
     }
 }
 
-pub(crate) fn protected(p: &Path) -> bool {
-    [
-        "/",
-        "/Users",
-        "/Volumes",
-        "/Library",
-        "/Applications",
-        "/opt",
-        "/private",
-        "/private/tmp",
-        "/usr/local",
-        "/etc",
-        "/var",
-        "/tmp",
-    ]
-    .iter()
-    .any(|x| p == Path::new(x))
-        || [
-            "/System",
-            "/bin",
-            "/sbin",
-            "/dev",
-            "/private/etc",
-            "/private/var",
-        ]
-        .iter()
-        .any(|x| p.starts_with(x))
-        || (p.starts_with("/usr") && !p.starts_with("/usr/local"))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Observation {
     Absent,
@@ -640,21 +626,77 @@ pub(crate) trait Backend {
     -> Result<Attempt, InspectionFailure>;
 }
 
+/// The native removal of one explorer session: a path policy and the
+/// constructor of the backend that enforces it, chosen together at session
+/// setup from the provider. Preparation applies the policy. Only a
+/// confirmed request with the same policy can construct the backend.
+/// Neither part grants permission.
+#[derive(Clone)]
+pub(crate) struct Native {
+    protection: Protection,
+    backend: Arc<dyn Fn() -> Result<Box<dyn Backend>, Error> + Send + Sync>,
+}
+
+impl std::fmt::Debug for Native {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Native")
+            .field("protection", &self.protection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Native {
+    pub(crate) fn protection(&self) -> Protection {
+        self.protection
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(test)))]
+    pub(crate) fn darwin() -> Self {
+        Self {
+            protection: Protection::Darwin,
+            backend: Arc::new(|| Ok(Box::new(crate::platform::darwin::removal::Native::new()?))),
+        }
+    }
+
+    // One implementation for every Linux architecture.
+    #[cfg(all(target_os = "linux", not(test)))]
+    pub(crate) fn linux() -> Self {
+        Self {
+            protection: Protection::Linux,
+            backend: Arc::new(|| Ok(Box::new(crate::platform::linux::removal::Native::new()?))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        protection: Protection,
+        backend: impl Fn() -> Result<Box<dyn Backend>, Error> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            protection,
+            backend: Arc::new(backend),
+        }
+    }
+}
+
 pub(crate) fn confirmed(
     request: Request,
     decision: crate::tui::Affirmed,
     current: &Selection,
-    factory: impl FnOnce() -> Result<Box<dyn Backend>, Error>,
+    native: &Native,
     cancel: &CancelToken,
     progress: impl FnMut(Progress),
 ) -> Report {
-    let backend = if &request.selected == current {
+    let backend = if &request.selected != current {
+        Err(Error::Stale)
+    } else if request.protection != native.protection {
+        // Never pair a reviewed request with another platform's backend.
+        Err(Error::Internal)
+    } else {
         check(cancel).and_then(|_| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (native.backend)()))
                 .unwrap_or(Err(Error::Internal))
         })
-    } else {
-        Err(Error::Stale)
     };
     let grant = AuthorizedRequest::interactive(request, decision);
     match backend {
@@ -667,11 +709,6 @@ pub(crate) fn confirmed(
             interrupted_step: None,
         },
     }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64", not(test)))]
-pub(crate) fn native() -> Result<Box<dyn Backend>, Error> {
-    Ok(Box::new(crate::platform::darwin::removal::Native::new()?))
 }
 
 fn run(

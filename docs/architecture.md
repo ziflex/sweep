@@ -57,7 +57,7 @@ at the [platform boundaries](#platform-boundaries).
 | `platform::Provider` and `DirReader` | Define read-only `resolve_root`, `lstat`, `open_dir(path, expected identity)` and `read_batch` | expose mutation or read regular file contents |
 | Darwin and Linux providers and observers | Use native read-only calls, verify capabilities and respect link, mount and automount boundaries | expose removal, invent missing evidence or fall back to weaker checks |
 | `qualify` | Collect interval-scoped evidence for selected plan handles | grant permission or transfer evidence to the executor |
-| `execute` and private native removal adapters | Consume a confirmed manual request and apply verified serial steps. Today only `platform::darwin::removal` implements this role. | infer authority, accept a public grant, follow links, modify permissions or delegate |
+| `execute` and private native removal adapters | Consume a confirmed manual request and apply verified serial steps. `platform::darwin::removal` and `platform::linux::removal` implement this role, each bound to its own protection policy. | infer authority, accept a public grant, follow links, modify permissions or delegate |
 | `scanner` | Build the tree concurrently under fixed bounds; honour cancellation | decide what is "junk"; print anything |
 | `storage` | Hold the tree, aggregate it, answer queries; resolve a path to an entry (`storage::locate`, the only path-to-node contract) | touch the filesystem |
 | `targets` | Name locations and resolve their paths | read the locations; say whether they are disposable; run tools unless asked |
@@ -711,17 +711,23 @@ invalidates the index, pending answer and return position.
 
 #### Interactive Sweep
 
-The native terminal session enables manual Sweep for the Darwin provider
-on macOS arm64. A constructed runtime, public harness or other provider
-has no native factory. Fixture injection is compiled only for tests.
+The native terminal session binds manual Sweep to its provider at setup.
+`execute::Native::darwin()` serves the Darwin provider on macOS arm64.
+`Native::linux()` serves the Linux provider on Linux, on every
+architecture. Each binding pairs a protection policy (`execute::Protection`)
+with its own adapter's backend factory. Preparation applies that policy and
+records it in the request. The executor refuses a mismatch before it
+constructs a backend. A constructed runtime, public harness or other
+provider has no native binding. Fixture injection is compiled only for
+tests.
 `App` holds display state and a private transition. The runtime keeps
 the non-cloneable request. It checks the scan identity, membership
 revision and exact marked set at handoff. Selection changes and scan
 replacement discard preparation. Only a confirmed job carries a backend
 factory. Manual preparation uses the snapshot. Cargo Review can inspect
 live evidence separately and has no execution path. The [source guard](../tests/readonly.rs)
-confines the executor import to `tui::sweep` and the single mutation
-statement to the Darwin adapter.
+confines the executor import to `tui::sweep` and one mutation statement
+to each reviewed adapter.
 
 One lazy serial worker takes one job at a time on a capacity-one channel.
 It prepares the request from the snapshot, groups blockers, summarizes labels
@@ -1051,9 +1057,9 @@ follows. `main` chooses it and passes it in `cli::Deps`; portable code
 receives it as a value and never asks the OS, so each platform's help,
 wording and tables are testable on every host and under Miri. Capability
 helpers describe current routes. `metadata_backends` and `cross_devices` are
-true for Darwin, and `live_inspection` is true for both platforms.
-`manual_sweep` controls hints and admission to preparation. It cannot enable
-native dispatch by itself (see [execution](execution.md#confirmation-boundary)).
+true for Darwin, and `live_inspection` is true for both platforms. Manual
+Sweep availability follows the session's native binding, not the platform
+value (see [execution](execution.md#confirmation-boundary)).
 
 `cli::run` parses with the same clap definition everywhere and then applies
 the route gate (`cli::routes::gate`) before it creates a provider, reads
@@ -1061,9 +1067,9 @@ configuration, discovers targets or touches the terminal. A route the
 platform does not offer is a usage error (exit 2, nothing on stdout). On
 Linux, the CLI currently refuses `--metadata-backend` and `--cross-devices`
 and offers all [commands](cli.md#linux). The Linux explorer installs its
-native live inspector. It refuses `W` before preparation. Help, selection
-headers, stall diagnostics and capacity notes follow platform conventions
-independently of session eligibility. [Classification rules](classification.md#platforms)
+native live inspector and, on an interactive terminal, the Linux removal
+binding. Help, stall diagnostics and capacity notes follow platform
+conventions. Selection headers and `W` follow the session's binding. [Classification rules](classification.md#platforms)
 use `Rule::only` and the run's platform from `classify::Locations` so
 platform-specific layouts apply only in the corresponding context.
 
@@ -1090,18 +1096,20 @@ and multiple unsafe operations per block.
 | Darwin process sampler (release PTY tests only) | proc_pidinfo task and descriptor samples | The supervisor samples its own child. Require a full task record and whole descriptor records within a fixed array. Reject saturated samples. |
 | `platform/darwin/processes.rs` (test child and observer) | `mmap`, one volatile byte read, `munmap`, `fcntl(F_SETLK/F_GETLK)` | Own 4096-byte fixture files. Check each mapping and keep it valid through the read. Unmap each once. The child locks its fixture and the observer queries the conflict using its own fd and a native flock buffer. |
 | `tests/linux_processes.rs` (fixture child only, 2) | `mmap` | Own 4096-byte fixture file opened read-write and a checked result. The shared mapping stays valid until the child exits; nothing reads through it. |
-| `platform/darwin/removal.rs` | `getpwuid_r`, account record field and `CStr::from_ptr` | Check the result pointer and status before borrowing the account home from the live buffer. |
+| `platform/account.rs` (Darwin and Linux removal) | `getpwuid_r`, account record field and `CStr::from_ptr` | Check the result pointer and status before borrowing the account home from the live buffer. |
 | `platform/darwin/attributes.rs` | `getattrlistat` | Live directory descriptor and terminated component, initialized attribute list, fixed writable buffer. Parse the returned length and attribute masks and compare the stored name. |
 | `platform/darwin/removal.rs` | `fcntl(F_GETPATH)`, `fsid_t` conversion | Live directory descriptor, fixed output buffer with checked length, two Darwin 32-bit words. |
 | `platform/darwin/removal.rs` (fixture only) | `mkfifo`, `getrusage`, `assume_init` | Fresh sandbox name and full writable record, initialized only after success. |
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
+| `tests/support/landlock.rs` (Linux removal fixtures and release smoke only, 6) | `landlock_create_ruleset` (version query and ruleset), `landlock_add_rule`, `OwnedFd::from_raw_fd`, `prctl(PR_SET_NO_NEW_PRIVS)`, `landlock_restrict_self` through `libc::syscall` | Live attribute records of the size passed, with descriptors that stay open for the call. Take ownership only of a new ruleset descriptor. Integer-only `prctl` arguments. The library includes the file only under `cfg(test)`. |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
-The Linux module, including live observers, uses safe wrappers and
-`#![forbid(unsafe_code)]`. The [source guard](../tests/readonly.rs)
-checks this ban and the allowed forms of opening and examining entries.
-The Linux process fixture's `mmap` is outside the product. Shared Unix
-local time conversion is listed separately above.
+The Linux module, including live observers and the removal adapter, uses
+safe wrappers and `#![forbid(unsafe_code)]`. So does `execute`. The
+[source guard](../tests/readonly.rs) checks this ban and the allowed forms
+of opening and examining entries. The Linux process fixture's `mmap` and
+the Landlock fixture helper are outside the product. Shared Unix local
+time conversion and the shared account lookup are listed separately above.
 
 ### Native verification
 
@@ -1123,14 +1131,17 @@ architecture must share.
   `/proc/self` and `/dev/null`, listing its own `/proc/self/fd` and reading
   `/proc/self/mountinfo`. Capacity tests may read `statvfs` figures of listed
   local mounts, never their contents. GNU `du` belongs only in the
-  [qualification experiment](research/linux/ext4.md).
+  [qualification experiment](research/linux/ext4.md). Removal runs only in
+  the [Landlock-confined fixtures](execution.md#linux-confined-fixtures)
+  and the [release smoke](execution.md#linux-release-on-a-pseudoterminal),
+  as an ordinary user.
 - **Linux arm64 on Apple silicon** — A [Lima VM](linux-vm.md) gives a
   native aarch64 guest with its own ext4 disk, systemd automounts and ext4
   casefold. Run the Linux procedures there as on any disposable host.
 - **Linux mounts** — Use a disposable host with loop devices, ext4 tools
   and tmpfs. Full coverage needs systemd automounts and ext4 casefold.
-  Reserve a fresh absolute `DIR` and its sibling image paths `DIR.ext4` and
-  `DIR.fold.ext4` for the [fixture script](../scripts/linux_mounts.sh).
+  Reserve a fresh absolute `DIR` and its sibling image paths `DIR.ext4`,
+  `DIR.fold.ext4` and `DIR.small.ext4` for the [fixture script](../scripts/linux_mounts.sh).
   Never trigger the automount. As in CI, use root only for fixture setup
   and teardown. Run the suite unprivileged and always tear down even after
   a partial setup or failed test.
@@ -1143,6 +1154,7 @@ architecture must share.
   trap 'sudo scripts/linux_mounts.sh teardown "$DIR" && rmdir "$parent"' EXIT
   sudo scripts/linux_mounts.sh setup "$DIR" "$(id -u):$(id -g)"
   SWEEP_LINUX_MOUNTS="$DIR" cargo test --locked --test linux -- --ignored --nocapture
+  SWEEP_LINUX_MOUNTS="$DIR" cargo test --locked --lib execute::linux_fixtures::mounts -- --nocapture
 )
 ```
 
@@ -1158,7 +1170,8 @@ exercises portable representation, ownership, synchronization and
 state transitions, including the parser's borrowed buffer boundary and the
 Linux reader's name queue and statx record contract (on a synthetic source).
 Darwin calls still require native fixtures and the macOS sanitizer gate;
-Linux calls require `tests/linux.rs` and `tests/linux_processes.rs`.
+Linux calls require `tests/linux.rs`, `tests/linux_processes.rs` and the
+confined removal fixtures.
 Selection belongs to verification tooling and introduces no product
 configuration or runtime dependencies.
 
@@ -1167,7 +1180,7 @@ configuration or runtime dependencies.
 | Need | Choice | Why / alternatives |
 |---|---|---|
 | Concurrency | std threads + `crossbeam-channel` (`select!` over results, cancel, ticker) | Blocking syscalls are the workload; an async runtime (Tokio) adds nothing and cannot interrupt them either. `rayon` cannot abandon blocked tasks; `walkdir`/`jwalk` offer neither identity verification nor abandonment. |
-| File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers; on Linux `openat2`, `statx` and `RawDir` over `getdents64`); `libc` for native interfaces in the unsafe inventory above | minimal `unsafe`, none in the Linux provider. `rustix::fs::Dir` is not used on Linux: it reports a `getdents64` `ENOENT` as the end of the directory (LINUX.0a L1) |
+| File system | `rustix` (open/fstat/fstatat/readdir/statfs, safe wrappers; on Linux `openat2`, `statx` and `RawDir` over `getdents64`; the `thread` feature for the removal adapter's capability check, which adds no crate); `libc` for native interfaces in the unsafe inventory above | minimal `unsafe`, none in the Linux provider or removal adapter. `rustix::fs::Dir` is not used on Linux: it reports a `getdents64` `ENOENT` as the end of the directory (LINUX.0a L1) |
 | Important writes | [macOS Core Foundation](release-build.md#evidence) public C API | Direct access to the documented capacity estimate with no shell, Objective-C bridge crate or new Cargo dependency |
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
@@ -1180,7 +1193,8 @@ configuration or runtime dependencies.
 | Errors | `thiserror` | |
 | In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
 | Not adopted | `tracing` (the explorer reports through its own state; no log consumer), `loom` (the shared protocols are channels plus atomic flags; scan state transitions happen on the coordinator thread and explorer state on the UI thread — nothing custom to model) | |
-| Read-only guard | Clippy denies the [listed calls](../clippy.toml) with one product exception in the private Darwin adapter and narrow fixture allowances. [Source tests](../tests/readonly.rs) check the exception and access to the executor. | replaces Go's `internal/guard` |
+| Read-only guard | Clippy denies the [listed calls](../clippy.toml) with one product exception in each private adapter (Darwin and Linux) and narrow fixture allowances. [Source tests](../tests/readonly.rs) check the exceptions and access to the executor. | replaces Go's `internal/guard` |
+| Linux removal confinement (tests) | Landlock through `libc::syscall` in the test-only `tests/support/landlock.rs` | Needs no privilege, unlike namespaces, and no new crate. ABI 3 (Linux 6.2) is the first that covers truncation. Fixtures skip, or fail when required, on older kernels. |
 
 ## How future components consume the data
 
