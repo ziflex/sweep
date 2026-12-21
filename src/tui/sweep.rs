@@ -65,6 +65,9 @@ pub(super) struct Preview {
     pub total: usize,
     pub stats: Stats,
     pub warnings: Vec<String>,
+    /// False when classification was unavailable. The warnings then hold
+    /// that notice, not labels.
+    pub classified: bool,
 }
 
 /// Summary for a dispatched Sweep whose report did not arrive before exit.
@@ -146,6 +149,7 @@ fn preview(
         total: req.order().len(),
         stats,
         warnings,
+        classified: index.is_some(),
     })
 }
 

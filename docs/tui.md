@@ -480,7 +480,8 @@ for your system before use.
    Classification shows representative direct and inherited labels,
    or an unavailable warning if analysis was unfinished. Labels are
    advisory. The count of label warnings covers only that advice and
-   disappears when zero. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
+   disappears when zero. Without classification, the header says
+   "classification unavailable" instead of counting the warning. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
 
    **Nothing deleted** means the selection failed a check. Read the
    reasons under each affected top-level item. The counts distinguish
@@ -510,7 +511,8 @@ for your system before use.
      Check which marks survived and press `W` for a new review. Esc or
      Enter on the blocked screen returns to the original marks.
 
-3. **Choose.** Pause builds and sync before deleting. A change between
+3. **Choose.** Pause builds and file syncing before deleting. The prompt
+   shortens this to "Pause builds and file syncing first." A change between
    the last check and removal can cause Sweep to delete a different file.
    There is no Trash, backup or undo. A stop leaves earlier deletions
    in place. Both warnings stay visible as you scroll. The

@@ -321,14 +321,14 @@ fn release_smoke() {
         s.key(b"\r", ".hidden");
         s.key(b" ", "3 selected");
         s.preview("6 entries");
-        s.wait("Pause builds and sync before deleting. A stop won't undo earlier deletions.");
+        s.wait("Pause builds and file syncing first. A stop won't undo earlier deletions.");
         s.key(b"\x1b[C", "Cancel    [ Delete ]");
         s.resize(40, 10);
         s.wait("[ Cancel ]    Delete");
-        s.wait("Pause builds and sync before deleting.");
+        s.wait("Pause builds and file syncing first.");
         s.wait("A stop won't undo earlier deletions.");
         s.resize(120, 24);
-        s.wait("Pause builds and sync before deleting. A stop won't undo earlier deletions.");
+        s.wait("Pause builds and file syncing first. A stop won't undo earlier deletions.");
         s.sync();
         // Enter on the default choice cancels.
         s.key(b"\r", "? help");

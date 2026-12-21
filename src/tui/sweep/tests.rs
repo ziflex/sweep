@@ -347,8 +347,8 @@ fn confirmation_footer_owns_the_last_two_rows() {
         (49, 14),
         (50, 14),
         (51, 14),
-        (76, 10),
-        (77, 10),
+        (74, 10),
+        (75, 10),
         (80, 24),
         (120, 40),
     ] {
@@ -386,10 +386,10 @@ fn confirmation_footer_owns_the_last_two_rows() {
             right = col;
             assert!(!rows[1].contains("warning"), "{frame}");
             assert!(
-                rows[2].contains("Pause builds and sync before deleting."),
+                rows[2].contains("Pause builds and file syncing first."),
                 "{frame}"
             );
-            let end = if w < 77 { 3 } else { 2 };
+            let end = if w < 75 { 3 } else { 2 };
             assert!(
                 rows[end].contains("A stop won't undo earlier deletions."),
                 "{frame}"
@@ -413,7 +413,7 @@ fn preview_pages_and_large_counters_preserve_both_choices() {
     prompt(&mut t);
     t.key(KeyCode::End);
     let last = t.render();
-    assert!(last.contains("Pause builds and sync before deleting."));
+    assert!(last.contains("Pause builds and file syncing first."));
     assert!(last.contains("A stop won't undo earlier deletions."));
     assert!(last.lines().nth(8).unwrap().ends_with("2 / 5"));
     t.resize(80, 24);
@@ -1090,13 +1090,10 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
     prompt(&mut t);
     assert!(t.render().contains("Classification unavailable."));
     t.resize(40, 10);
-    assert!(
-        t.render()
-            .lines()
-            .nth(1)
-            .unwrap()
-            .contains("1 label warning")
-    );
+    // The notice is not counted as a label warning, even when narrow.
+    let header = t.render().lines().nth(1).unwrap().to_owned();
+    assert!(header.contains("classification unavailable"), "{header}");
+    assert!(!header.contains("label warning"), "{header}");
     // Stress the compact header independently of the classifier.
     let original = t.app().sweep.preview.as_ref().unwrap().clone();
     for n in [2, 100] {
@@ -1105,6 +1102,7 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
             total: 123456789,
             roots: original.roots.clone(),
             warnings: vec![String::new(); n],
+            classified: true,
         }));
         t.key(KeyCode::End);
         let frame = t.render();
@@ -1116,7 +1114,7 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
                 .contains(&format!("{n} label warnings")),
             "{frame}"
         );
-        assert!(frame.contains("Pause builds and sync before deleting."));
+        assert!(frame.contains("Pause builds and file syncing first."));
         assert!(frame.contains("A stop won't undo earlier deletions."));
     }
     t.key(KeyCode::Esc);

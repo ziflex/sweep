@@ -1,6 +1,6 @@
  PERMANENT DELETION · NO UNDO
  32 entries · 16 roots
- Pause builds and sync before deleting. A stop won't undo earlier deletions.
+ Pause builds and file syncing first. A stop won't undo earlier deletions.
  Skipped groups · 1
  Skipped folder · /r/app/git-shadow
    4 × Creation time missing or epoch unverified · example /r/app/git-shadow/

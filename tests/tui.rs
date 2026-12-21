@@ -4422,7 +4422,7 @@ fn linux_help_describes_manual_sweep() {
         "L inspect",
         "Stop live inspection or Review preparation",
         "Only an explicitly confirmed manual Sweep permanently deletes entries.",
-        "Pause builds and sync before deleting.",
+        "Pause builds and file syncing before deleting.",
         "delete a different file.",
         "reflinks",
         "Cargo Review stays read-only.",
@@ -4438,7 +4438,7 @@ fn linux_help_describes_manual_sweep() {
         " W ",
         "L inspect",
         "macOS may count purgeable space",
-        "Pause builds and sync before deleting.",
+        "Pause builds and file syncing before deleting.",
         "delete a different file.",
     ] {
         assert!(help.contains(present), "{present}: {help}");

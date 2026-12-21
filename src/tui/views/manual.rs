@@ -9,13 +9,12 @@ pub(in crate::tui) fn manual_width(width: u16) -> usize {
 }
 
 fn caution(width: u16) -> &'static [&'static str] {
-    const FULL: &str =
-        "Pause builds and sync before deleting. A stop won't undo earlier deletions.";
+    const FULL: &str = "Pause builds and file syncing first. A stop won't undo earlier deletions.";
     if manual_width(width) >= FULL.len() {
         &[FULL]
     } else {
         &[
-            "Pause builds and sync before deleting.",
+            "Pause builds and file syncing first.",
             "A stop won't undo earlier deletions.",
         ]
     }
@@ -86,7 +85,12 @@ fn confirmation_counts(p: &Preview, room: usize) -> String {
         return counts;
     }
     // Classification advice is separate from the risks of every removal.
-    let labels = format!("{n} label {}", if n == 1 { "warning" } else { "warnings" });
+    // Its absence is not a label.
+    let labels = if p.classified {
+        format!("{n} label {}", if n == 1 { "warning" } else { "warnings" })
+    } else {
+        "classification unavailable".to_owned()
+    };
     let full = format!("{counts} · {labels}");
     if text::width(&full) <= room {
         full

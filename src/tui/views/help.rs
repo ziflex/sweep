@@ -149,7 +149,7 @@ const NOTES: &[&str] = &[
     "Nested selections count once in size totals. Unique within the selection counts each shared allocation once.",
     "Labels (Label column, details, artifacts view) say what an entry appears to be and why; ~ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything may be deleted.",
     "Only an explicitly confirmed manual Sweep permanently deletes entries.",
-    "Pause builds and sync before deleting. Changes can cause Sweep to delete a different file.",
+    "Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.",
     "A stop won't undo earlier deletions. A call in progress can still finish.",
     "Cargo Review stays read-only.",
 ];
