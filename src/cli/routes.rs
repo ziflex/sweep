@@ -2,7 +2,7 @@
 //! describes the running platform and routes it does not offer are refused
 //! before any dependency (provider, discovery, terminal) is used.
 
-use super::{Cli, Cmd, Res, ScanInput, Traversal, usage};
+use super::{Cli, Cmd, Fail, ScanInput, Traversal, usage};
 use crate::platform::Platform;
 use clap::CommandFactory;
 
@@ -162,7 +162,7 @@ impl<'x> Flags<'x> {
 
 /// Refuses, as a usage error, what `platform` does not offer. Every route
 /// exists on both platforms; Linux lacks two flags.
-pub(super) fn gate(platform: Platform, cli: &Cli) -> Res {
+pub(super) fn gate(platform: Platform, cli: &Cli) -> Result<(), Fail> {
     let flags = Flags::of(cli);
     if flags.metadata_backend.is_some() && !platform.metadata_backends() {
         return Err(usage(format!(
@@ -181,7 +181,6 @@ pub(super) fn gate(platform: Platform, cli: &Cli) -> Res {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Fail;
     use super::*;
     use clap::FromArgMatches;
 

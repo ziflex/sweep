@@ -23,7 +23,7 @@ use crate::targets::{self, Presence};
 use clap::parser::ValueSource;
 use clap::{Args, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -425,15 +425,13 @@ impl ProbeArgs {
     }
 }
 
-/// Outcome of a command that is not plain success.
+/// Why a command stopped before it had an outcome.
 enum Fail {
     /// Usage error: message, exit 2.
     Usage(String),
-    /// Error with a message (possibly empty) and an exit code.
+    /// Error with a message and an exit code.
     Exit(i32, String),
 }
-
-type Res = Result<(), Fail>;
 
 impl From<ProviderError> for Fail {
     fn from(e: ProviderError) -> Fail {
@@ -444,13 +442,74 @@ impl From<ProviderError> for Fail {
     }
 }
 
+// A scan can produce output and still be interrupted or have a missing
+// root. Keep its status independent of when the writer reports an error.
+struct Outcome {
+    code: i32,
+    write: io::Result<()>,
+}
+
+impl Outcome {
+    fn output(write: io::Result<()>) -> Self {
+        Self {
+            code: EXIT_OK,
+            write,
+        }
+    }
+
+    fn status(code: i32) -> Self {
+        Self {
+            code,
+            write: Ok(()),
+        }
+    }
+
+    fn complete(self, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+        // Always flush. A failed write may leave buffered bytes, so a
+        // second error here must not repeat or replace the first one.
+        let flush = stdout.flush();
+
+        for (action, result) in [("write", self.write), ("flush", flush)] {
+            if let Err(error) = result
+                && error.kind() != io::ErrorKind::BrokenPipe
+            {
+                let _ = writeln!(stderr, "sweep: failed to {action} stdout: {error}");
+                return if self.code == EXIT_OK {
+                    EXIT_ERROR
+                } else {
+                    self.code
+                };
+            }
+        }
+
+        self.code
+    }
+}
+
+type Res = Result<Outcome, Fail>;
+
 fn usage(msg: impl Into<String>) -> Fail {
     Fail::Usage(msg.into())
 }
 
-/// Runs the CLI with `args` (without the program name) and returns the exit
-/// status.
+/// Run the CLI without the program name, flush stdout and return the exit status.
 pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
+    run_with_shutdown(d, args, || {})
+}
+
+/// Drain the binary's probes after the command has settled its status
+/// (shutdown cancels the shared token) and before a possibly blocking flush.
+pub fn run_with_shutdown<P: Provider>(
+    d: &mut Deps<'_, P>,
+    args: &[OsString],
+    shutdown: impl FnOnce(),
+) -> i32 {
+    let outcome = execute(d, args);
+    shutdown();
+    outcome.complete(d.stdout, d.stderr)
+}
+
+fn execute<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> Outcome {
     let argv = std::iter::once(OsString::from("sweep")).chain(args.iter().cloned());
     let parsed = command(d.platform)
         .try_get_matches_from(argv)
@@ -460,26 +519,25 @@ pub fn run<P: Provider>(d: &mut Deps<'_, P>, args: &[OsString]) -> i32 {
         Err(e) => {
             let code = e.exit_code();
             let text = e.render().to_string();
+
             if code == 0 {
-                let _ = write!(d.stdout, "{text}");
-            } else {
-                let _ = write!(d.stderr, "{text}");
+                return Outcome::output(write!(d.stdout, "{text}"));
             }
-            return if code == 0 { EXIT_OK } else { EXIT_USAGE };
+
+            let _ = write!(d.stderr, "{text}");
+            return Outcome::status(EXIT_USAGE);
         }
     };
-    let res = gate(d.platform, &cli).and_then(|()| dispatch(d, cli, &matches));
-    match res {
-        Ok(()) => EXIT_OK,
+
+    match gate(d.platform, &cli).and_then(|()| dispatch(d, cli, &matches)) {
+        Ok(outcome) => outcome,
         Err(Fail::Usage(m)) => {
             let _ = writeln!(d.stderr, "sweep: {m}\nRun 'sweep --help' for usage.");
-            EXIT_USAGE
+            Outcome::status(EXIT_USAGE)
         }
         Err(Fail::Exit(code, m)) => {
-            if !m.is_empty() {
-                let _ = writeln!(d.stderr, "sweep: {m}");
-            }
-            code
+            let _ = writeln!(d.stderr, "sweep: {m}");
+            Outcome::status(code)
         }
     }
 }
@@ -557,7 +615,7 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
         }) => run_plan(d, &input, &paths, min_size.as_deref(), top),
         Some(Cmd::Targets { json, probe }) => run_targets(d, json, &probe),
         Some(Cmd::Disk { json, paths }) => run_disk(d, json, &paths),
-        Some(Cmd::Version) => run_version(d),
+        Some(Cmd::Version) => Ok(Outcome::output(run_version(d))),
     }
 }
 
@@ -633,21 +691,14 @@ impl<P: Provider> Deps<'_, P> {
         &mut self,
         v: &T,
         json: bool,
-        text: impl FnOnce(&T, &mut dyn Write, &TextOptions) -> std::io::Result<()>,
-    ) -> Res {
+        text: impl FnOnce(&T, &mut dyn Write, &TextOptions) -> io::Result<()>,
+    ) -> io::Result<()> {
         let opts = self.text_options();
-        let r = if json {
+
+        if json {
             report::write_json(&mut *self.stdout, v)
         } else {
             text(v, &mut *self.stdout, &opts)
-        };
-        // A closed stdout (for example `sweep | head`) is not an error worth
-        // reporting.
-        match r {
-            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
-                Err(Fail::Exit(EXIT_ERROR, e.to_string()))
-            }
-            _ => Ok(()),
         }
     }
 }
@@ -761,8 +812,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         let _ = writeln!(d.stderr, "sweep: recovered internal error: {m}");
     }
     match outcome.result {
-        Ok(0) => Ok(()),
-        Ok(code) => Err(Fail::Exit(code, String::new())),
+        Ok(code) => Ok(Outcome::status(code)),
         Err(e) => Err(Fail::Exit(EXIT_ERROR, e.to_string())),
     }
 }
@@ -863,18 +913,21 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
     };
     let t0 = Instant::now();
     let rep = report::build_scan(&res, opts, &meta);
-    d.emit(&rep, a.common.input.json, |r, w, o| {
+    let write = d.emit(&rep, a.common.input.json, |r, w, o| {
         report::write_scan_text(r, w, o)
-    })?;
+    });
+
     if a.common.timings {
         print_timings(d, &res, t0.elapsed());
     }
+
     let scope = if explicit {
         ReportScope::Explicit
     } else {
         ReportScope::DefaultTargets
     };
-    finish(d, &res, a.common.input.json, scope)
+    let code = finish(d, &res, a.common.input.json, scope);
+    Ok(Outcome { code, write })
 }
 
 fn compile_exclude<P: Provider>(d: &Deps<'_, P>, raw: &[String]) -> Result<Exclude, Fail> {
@@ -927,18 +980,18 @@ fn finish<P: Provider>(
     res: &ScanResult,
     json: bool,
     scope: ReportScope<'_>,
-) -> Res {
+) -> i32 {
     if res.info().interrupted {
-        return Err(Fail::Exit(
-            EXIT_INTERRUPTED,
-            "interrupted: results are partial".into(),
-        ));
+        let _ = writeln!(d.stderr, "sweep: interrupted: results are partial");
+        return EXIT_INTERRUPTED;
     }
+
     let default_targets = matches!(scope, ReportScope::DefaultTargets);
     let complete = match scope {
         ReportScope::Plan(plan) => plan.complete(),
         _ => res.complete_with(default_targets),
     };
+
     if json && !complete {
         // Only planning treats skips as lost coverage. A warning-only issue
         // (e.g. a symlink root) need not explain the incompleteness.
@@ -956,6 +1009,7 @@ fn finish<P: Provider>(
             "sweep: scan incomplete (see {fields} in the JSON output)"
         );
     }
+
     if !default_targets {
         let missing: Vec<String> = res
             .roots()
@@ -963,14 +1017,18 @@ fn finish<P: Provider>(
             .filter(|r| r.status == RootStatus::Missing)
             .map(|r| report::safe(r.requested.as_os_str().as_bytes()))
             .collect();
+
         if !missing.is_empty() {
-            return Err(Fail::Exit(
-                EXIT_ERROR,
-                format!("no such file or directory: {}", missing.join(", ")),
-            ));
+            let _ = writeln!(
+                d.stderr,
+                "sweep: no such file or directory: {}",
+                missing.join(", ")
+            );
+            return EXIT_ERROR;
         }
     }
-    Ok(())
+
+    EXIT_OK
 }
 
 fn print_timings<P: Provider>(
@@ -1034,13 +1092,16 @@ fn run_files<P: Provider>(
         },
         &meta,
     );
-    d.emit(&rep, t.input.json, |r, w, o| {
+    let write = d.emit(&rep, t.input.json, |r, w, o| {
         report::write_files_text(r, w, o)
-    })?;
+    });
+
     if t.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, t.input.json, ReportScope::Explicit)
+
+    let code = finish(d, &res, t.input.json, ReportScope::Explicit);
+    Ok(Outcome { code, write })
 }
 
 struct ArtifactArgs<'x> {
@@ -1140,13 +1201,16 @@ fn run_artifacts<P: Provider>(
         u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
     )
     .map_err(|e| Fail::Exit(EXIT_ERROR, e.to_string()))?;
-    d.emit(&rep, t.input.json, |r, w, o| {
+    let write = d.emit(&rep, t.input.json, |r, w, o| {
         report::write_artifacts_text(r, w, o)
-    })?;
+    });
+
     if t.timings {
         print_timings(d, &res, t0.elapsed());
     }
-    finish(d, &res, t.input.json, ReportScope::Explicit)
+
+    let code = finish(d, &res, t.input.json, ReportScope::Explicit);
+    Ok(Outcome { code, write })
 }
 
 fn run_plan<P: Provider>(
@@ -1203,8 +1267,9 @@ fn run_plan<P: Provider>(
     if stop() {
         return Err(interrupted());
     }
-    d.emit(&rep, input.json, |r, w, o| report::write_plan_text(r, w, o))?;
-    finish(d, &res, input.json, ReportScope::Plan(&rep))
+    let write = d.emit(&rep, input.json, |r, w, o| report::write_plan_text(r, w, o));
+    let code = finish(d, &res, input.json, ReportScope::Plan(&rep));
+    Ok(Outcome { code, write })
 }
 
 fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) -> Res {
@@ -1227,7 +1292,8 @@ fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) 
         })
         .collect();
     let rep = report::build_targets(&ts, &status, &d.meta(), d.platform);
-    d.emit(&rep, json, |r, w, o| report::write_targets_text(r, w, o))
+    let write = d.emit(&rep, json, |r, w, o| report::write_targets_text(r, w, o));
+    Ok(Outcome::output(write))
 }
 
 /// Volumes listed beside the home directory's when `disk` has no paths:
@@ -1311,10 +1377,11 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
         crate::capacity::Estimates::default().fill(&mut vols, read, &d.cancel);
     }
     let rep = report::build_disk(&vols, &d.meta(), d.platform);
-    d.emit(&rep, json, |r, w, o| report::write_disk_text(r, w, o))
+    let write = d.emit(&rep, json, |r, w, o| report::write_disk_text(r, w, o));
+    Ok(Outcome::output(write))
 }
 
-fn run_version<P: Provider>(d: &mut Deps<'_, P>) -> Res {
+fn run_version<P: Provider>(d: &mut Deps<'_, P>) -> io::Result<()> {
     let v = &d.version;
     let mut s = format!(
         "sweep {}",
@@ -1340,7 +1407,7 @@ fn run_version<P: Provider>(d: &mut Deps<'_, P>) -> Res {
         std::env::consts::OS,
         std::env::consts::ARCH
     ));
-    writeln!(d.stdout, "{s}").map_err(|e| Fail::Exit(EXIT_ERROR, e.to_string()))
+    writeln!(d.stdout, "{s}")
 }
 
 #[cfg(test)]

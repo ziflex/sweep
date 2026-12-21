@@ -115,7 +115,7 @@ fn serve<P: sweep::platform::Provider>(
     cancel: sweep::scanner::CancelToken,
     tui: std::sync::Arc<sweep::tui::TuiSlot>,
 ) -> i32 {
-    use std::io::{IsTerminal, Write};
+    use std::io::IsTerminal;
     use std::os::fd::AsFd;
     use std::path::PathBuf;
     use sweep::cli::{self, Deps};
@@ -151,11 +151,7 @@ fn serve<P: sweep::platform::Provider>(
         tui,
         terminal_fd: &|| std::io::stdout().as_fd().try_clone_to_owned(),
     };
-    let code = cli::run(&mut d, &args);
-    drop(d);
-    probes.shutdown();
-    let _ = out.flush();
-    code
+    cli::run_with_shutdown(&mut d, &args, || probes.shutdown())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

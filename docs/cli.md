@@ -217,6 +217,12 @@ inspect `scan.complete`, `scan.interrupted` and the issues. When present,
 check root statuses and skipped counts too. Treat paths as potentially
 sensitive. Progress and diagnostics go to stderr. Keep it separate from stdout.
 
+If Sweep reports a write or flush failure on stdout, **discard the redirected
+file**. It may contain only part of the report, even for a small scan. Sweep
+exits 1 if the command otherwise succeeded. An earlier error or interruption
+keeps its exit code. A consumer such as `head` can close a pipe early without
+an output diagnostic.
+
 See [output and cancellation](json-output.md#exit-codes) for details.
 For example, with `jq` installed, this command succeeds only for a complete
 schema v1 scan and prints its allocated byte count.
