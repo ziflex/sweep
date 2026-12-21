@@ -17,8 +17,8 @@ env:
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
   RELEASE_ID: ${{ github.event.release.id }}
 
-# Duplicate deliveries share a queue. Different versions race via ordinary
-# fast-forward pushes so a late old event cannot evict a newer pending run.
+# A late event must not evict a newer pending version. The proposal job
+# reconciles different versions using the actual open PRs.
 concurrency:
   group: homebrew-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
@@ -44,7 +44,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/release_homebrew.py --prepare "$RUNNER_TEMP/package"
-      - name: Install, test and remove the exact formula on Apple silicon
+      # The PR check looks up this successful step in this run attempt.
+      - name: Test formula ${{ steps.prepare.outputs.proof }}
         run: python3 -B scripts/homebrew_smoke.py --package "$RUNNER_TEMP/package"
       - &retry
         name: Report how to retry the complete validation
@@ -55,19 +56,22 @@ jobs:
             echo "Retry after resolving the failure with \`gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=$RELEASE_TAG\`" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
-  publish:
+  propose:
     needs: validate
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.validate.outputs.main_sha }}
           fetch-depth: 0
-      - name: Recheck release and push only Formula/sweep.rb
+          persist-credentials: false
+      - name: Recheck release and propose only Formula/sweep.rb for maintainer review
         env:
           GH_TOKEN: ${{ github.token }}
           VALIDATED_PROOF: ${{ needs.validate.outputs.proof }}
-        run: python3 -B scripts/release_homebrew.py --publish
+        run: python3 -B scripts/homebrew_pr.py --propose
       - *retry

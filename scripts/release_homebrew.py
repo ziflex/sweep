@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify one published Sweep release, or publish its already tested formula."""
+"""Verify one published Sweep release and prepare its formula for native testing."""
 
 import argparse
 import base64
@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 import tomllib
 import zipfile
 
@@ -85,11 +84,18 @@ class Release:
         return sha256(json.dumps(identity).encode() + self.ruby)
 
 
-def api(path):
-    return json.loads(subprocess.check_output(["gh", "api", f"repos/{REPO}/{path}"]))
+def api(path, *, method="GET", data=None, paginate=False):
+    args = ["gh", "api", f"repos/{REPO}/{path}", "--method", method]
+    if paginate:
+        args.extend(["--paginate", "--slurp"])
+    if data is not None:
+        args.extend(["--input", "-"])
+    result = json.loads(subprocess.check_output(
+        args, input=None if data is None else json.dumps(data).encode()))
+    return [item for page in result for item in page] if paginate else result
 
 
-def published(tag):
+def published(tag, *, event=True):
     version = version_of(tag)
     release = api(f"releases/tags/{tag}")
     require(release["tag_name"] == tag and release["published_at"]
@@ -97,7 +103,7 @@ def published(tag):
             "expected a published stable release")
     revision = api(f"commits/refs/tags/{tag}")["sha"]
     require(archive.REVISION.fullmatch(revision), "tag commit")
-    if os.environ.get("GITHUB_EVENT_NAME") == "release":
+    if event and os.environ.get("GITHUB_EVENT_NAME") == "release":
         require(str(release["id"]) == os.environ["RELEASE_ID"]
                 and revision == os.environ["GITHUB_SHA"], "release or tag moved")
     manifest = api(f"contents/Cargo.toml?ref={revision}")
@@ -157,130 +163,31 @@ def prepare(directory, release, source):
         print(f"proof={release.proof(source)}", file=output)
 
 
-def needs_update(current, release):
-    if current is None:
-        return True
-    version = re.search(rb'^  version "([0-9.]+)"$', current, re.M)
-    digest = re.search(rb'^  sha256 "([0-9a-f]{64})"$', current, re.M)
-    require(version and digest, "unrecognized formula")
-    old = version[1].decode()
-    require(current == formula(old, digest[1].decode()), "refusing to overwrite modified formula")
-    if old == release.version:
-        require(current == release.ruby, "same version has different bytes")
-        print(f"Already published v{old}")
-        return False
-    if tuple(map(int, old.split("."))) > tuple(map(int, release.version.split("."))):
-        print(f"Keeping newer v{old}")
-        return False
-    return True
-
-
 def git(repo, *args, **kwargs):
     return subprocess.check_output(["git", *args], cwd=repo, **kwargs)
 
 
-def tip(repo):
-    git(repo, "fetch", "--quiet", "--no-tags", "origin", MAIN)
-    return git(repo, "rev-parse", "FETCH_HEAD").decode().strip()
-
-
-def candidate(repo, parent, release):
-    # Read only the committed tree. A separate index avoids staging runner
-    # files or following a symlink in a checkout, even after a concurrent push.
-    entry = git(repo, "ls-tree", parent, "Formula")
-    require(not entry or entry.startswith(b"040000 tree "), "unexpected Formula path")
-    entry = git(repo, "ls-tree", parent, FORMULA)
-    require(not entry or entry.startswith(b"100644 blob "), "unexpected formula mode")
-    current = git(repo, "show", f"{parent}:{FORMULA}") if entry else None
-    if not needs_update(current, release):
-        return None
-
-    with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
-        git(repo, "read-tree", parent, env=env)
-        blob = git(repo, "hash-object", "-w", "--stdin", input=release.ruby).decode().strip()
-        git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{FORMULA}", env=env)
-        tree = git(repo, "write-tree", env=env).decode().strip()
-    changed = git(repo, "diff-tree", "-r", "--no-renames", "--name-only", "-z", parent, tree)
-    require(changed == FORMULA.encode() + b"\0", "unexpected paths in formula commit")
-    require(git(repo, "ls-tree", tree, FORMULA) == f"100644 blob {blob}\t{FORMULA}\n".encode(),
-            "unexpected staged formula")
-    return git(repo, "-c", "user.name=github-actions[bot]", "-c",
-               "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-               "commit-tree", tree, "-p", parent, "-m",
-               f"sweep {release.version} (Homebrew)").decode().strip()
-
-
-def summary(release, source, commit, result):
-    tag = "v" + release.version
-    message = f"""### Homebrew · {result}
-
-- [{tag}](https://github.com/{REPO}/releases/tag/{tag})
-- Tag commit `{release.revision}`
-- ZIP SHA-256 `{release.assets[0][2]}`
-- Validated main `{source}`
-- [Result commit](https://github.com/{REPO}/commit/{commit}) `{commit}`
-"""
-    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
-        print(message, file=output)
-
-
-def includes(repo, tip, commit):
-    return subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=repo).returncode == 0
-
-
-def publish(repo, tag, proof):
-    source = git(repo, "rev-parse", "HEAD").decode().strip()
-    parent = tip(repo)
-    for _ in range(3):
-        require(includes(repo, parent, source), "validated revision no longer on main")
-        changes = git(repo, "diff", "--name-only", source, parent, "--",
-                      ".github/workflows/homebrew.yml", "scripts/release_homebrew.py",
-                      "scripts/homebrew_smoke.py", "scripts/release_archive.py")
-        require(not changes, "Homebrew tooling changed, rerun validation on main")
-        release = published(tag)
-        require(release.proof(source) == proof, "release or formula changed since validation")
-        commit = candidate(repo, parent, release)
-        if commit is None:
-            summary(release, source, parent, "Already current or newer")
-            return
-        result = subprocess.run(["git", "push", "origin", f"{commit}:{MAIN}"], cwd=repo,
-                                capture_output=True)
-        if result.returncode == 0:
-            print(f"Published {FORMULA} in {commit}")
-            summary(release, source, commit, "Published")
-            return
-        latest = tip(repo)
-        if includes(repo, latest, commit):
-            summary(release, source, commit, "Push confirmed on remote")
-            return
-        require(latest != parent, "push denied or failed, check main rules and token permissions")
-        print("main advanced, rechecking release and formula")
-        parent = latest
-    raise Failure("main kept advancing, rerun the workflow")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--prepare", type=Path)
-    mode.add_argument("--publish", action="store_true")
-    args = parser.parse_args()
+def requested_tag():
     require(os.environ["GITHUB_REPOSITORY"] == REPO, "unexpected repository")
     event = os.environ["GITHUB_EVENT_NAME"]
     require(event == "release" or (event == "workflow_dispatch" and os.environ["GITHUB_REF"] == MAIN),
             "expected release publication or manual retry from main")
     tag = os.environ["RELEASE_TAG"]
     version_of(tag)
-    if args.prepare:
-        source = git(Path.cwd(), "rev-parse", "HEAD").decode().strip()
-        prepare(args.prepare, published(tag), source)
-    else:
-        publish(Path.cwd(), tag, os.environ["VALIDATED_PROOF"])
+    return tag
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--prepare", type=Path, required=True)
+    args = parser.parse_args()
+    tag = requested_tag()
+    source = git(Path.cwd(), "rev-parse", "HEAD").decode().strip()
+    prepare(args.prepare, published(tag), source)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Failure as error:
-        raise SystemExit(f"Homebrew publication stopped: {error}") from None
+        raise SystemExit(f"Homebrew validation stopped: {error}") from None

@@ -2,7 +2,6 @@
 """Offline release controls. Git may talk only to a disposable file remote."""
 
 import base64
-from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
@@ -132,7 +131,7 @@ class Assets(Fixture):
         for event in ("workflow_dispatch", "pull_request", "push"):
             with patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/other",
                             GITHUB_REPOSITORY=brew.REPO), \
-                    patch.object(sys, "argv", ["publisher", "--publish"]), self.assertRaises(Failure):
+                    patch.object(sys, "argv", ["verifier", "--prepare", str(self.dest)]), self.assertRaises(Failure):
                 brew.main()
         self.api.assert_not_called()
 
@@ -192,172 +191,6 @@ class Assets(Fixture):
                 self.package()
                 with self.assertRaises(Failure):
                     brew.verify(self.zip.parent, brew.published(TAG))
-
-
-class Publication(unittest.TestCase):
-    def setUp(self):
-        directory = self.enterContext(tempfile.TemporaryDirectory())
-        self.enterContext(patch.dict(os.environ, GIT_ALLOW_PROTOCOL="file", HOME=directory,
-                                     GIT_CONFIG_NOSYSTEM="1"))
-        self.repo = Path(directory)
-        self.summary = self.repo / "summary"
-        self.enterContext(patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary)))
-        self.remote = self.repo / "remote.git"
-        git(self.repo, "init", "-q", "--bare", "-b", "main", str(self.remote))
-        git(self.repo, "init", "-q", "-b", "main")
-        git(self.repo, "config", "user.name", "Fixture")
-        git(self.repo, "config", "user.email", "fixture@example.invalid")
-        git(self.repo, "remote", "add", "origin", self.remote.as_uri())
-        self.base = self.advance("README.md", b"original")
-        self.release = brew.Release("0.9.0", REVISION, 123, ((1, 1, "a"*64), (2, 1, "b"*64)))
-        self.published = self.enterContext(patch.object(brew, "published", return_value=self.release))
-
-    def advance(self, name, data):
-        path = self.repo / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        git(self.repo, "add", name)
-        git(self.repo, "commit", "-qm", "unrelated")
-        git(self.repo, "push", "-q", "origin", "main")
-        return self.head()
-
-    def head(self):
-        return git(self.remote, "rev-parse", "main")
-
-    def publish(self):
-        source = git(self.repo, "rev-parse", "HEAD").decode().strip()
-        brew.publish(self.repo, "v" + self.release.version, self.release.proof(source))
-
-    def test_initial_idempotent_upgrade_and_out_of_order(self):
-        (self.repo / "dirty").write_text("keep this")
-        git(self.repo, "add", "dirty")
-        self.publish()
-        first = self.head()
-        self.assertEqual(git(self.remote, "rev-parse", "main^"), self.base)
-        self.assertEqual(git(self.remote, "diff", "--name-only", "main^", "main"), b"Formula/sweep.rb\n")
-        self.assertEqual(git(self.remote, "show", "main:" + FORMULA), self.release.ruby)
-        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), b"dirty\n")
-        self.publish()
-        self.assertEqual(first, self.head())
-        old = self.release
-        self.release = self.published.return_value = replace(old, version="0.10.0")
-        self.publish()
-        second = self.head()
-        self.assertNotEqual(first, second)
-        self.assertEqual(git(self.remote, "show", "main:" + FORMULA), self.release.ruby)
-        self.release = self.published.return_value = old
-        self.publish()
-        self.assertEqual(second, self.head())
-
-    def test_concurrent_main_advance_is_preserved(self):
-        def race(tag):
-            self.published.side_effect = None
-            self.advance("README.md", b"new")
-            return self.release
-
-        self.published.side_effect = race
-        self.publish()
-        self.assertEqual(self.published.call_count, 2)
-        self.assertEqual(git(self.remote, "show", "main:README.md"), b"new")
-        self.assertEqual(git(self.remote, "show", "main:" + FORMULA), self.release.ruby)
-
-    def test_concurrent_higher_version_wins(self):
-        newer = brew.formula("1.0.0", "c" * 64)
-
-        def race(tag):
-            self.published.side_effect = None
-            self.advance(FORMULA, newer)
-            return self.release
-
-        self.published.side_effect = race
-        self.publish()
-        self.assertEqual(git(self.remote, "show", "main:" + FORMULA), newer)
-        self.assertEqual(git(self.remote, "rev-parse", "main^"), self.base)
-
-    def test_bounded_contention_then_recovery(self):
-        def race(tag):
-            self.advance("README.md", str(self.published.call_count).encode())
-            return self.release
-
-        self.published.side_effect = race
-        with self.assertRaisesRegex(Failure, "kept advancing"):
-            self.publish()
-        self.assertEqual(self.published.call_count, 3)
-        self.assertFalse(git(self.remote, "ls-tree", "main", FORMULA))
-        self.published.side_effect = None
-        self.publish()
-        self.assertEqual(git(self.remote, "show", "main:README.md"), b"3")
-        self.assertEqual(git(self.remote, "show", "main:" + FORMULA), self.release.ruby)
-
-    def test_release_change_after_validation(self):
-        for changes in (dict(revision="f"*40), dict(release_id=456),
-                        dict(assets=((3, 1, "a"*64), self.release.assets[1]))):
-            self.published.return_value = replace(self.release, **changes)
-            with self.assertRaisesRegex(Failure, "changed since validation"):
-                self.publish()
-            self.assertEqual(self.head(), self.base)
-
-    def test_wrong_validation_or_changed_tooling_blocks_write(self):
-        for proof in ("", self.release.proof(SOURCE), "0" * 64):
-            with self.assertRaisesRegex(Failure, "changed since validation"):
-                brew.publish(self.repo, "v0.9.0", proof)
-            self.assertEqual(self.head(), self.base)
-        changed = self.advance("scripts/release_homebrew.py", b"new publisher")
-        git(self.repo, "checkout", "-q", "--detach", self.base.strip())
-        with self.assertRaisesRegex(Failure, "tooling changed"):
-            self.publish()
-        self.assertEqual(self.head(), changed)
-        self.assertFalse(git(self.remote, "ls-tree", "main", FORMULA))
-
-    def test_remote_accepts_push_but_response_is_lost(self):
-        pushes = []
-        run = subprocess.run
-
-        def lose_response(args, **kwargs):
-            result = run(args, **kwargs)
-            if args[:2] == ["git", "push"]:
-                self.assertEqual(result.returncode, 0)
-                pushes.append(args)
-                result.returncode = 1
-            return result
-
-        with patch("subprocess.run", side_effect=lose_response):
-            self.publish()
-        self.assertEqual(len(pushes), 1)
-        self.assertEqual(git(self.remote, "rev-parse", "main^"), self.base)
-        self.assertEqual(git(self.remote, "show", "main:" + FORMULA), self.release.ruby)
-        report = self.summary.read_text()
-        for expected in ("Push confirmed on remote", "releases/tag/v0.9.0", REVISION,
-                         self.release.assets[0][2], self.head().decode().strip()):
-            self.assertIn(expected, report)
-
-    def test_same_version_conflict_manual_edits_and_symlinks(self):
-        for content in (brew.formula(self.release.version, "d"*64),
-                        brew.formula("0.1.0", "c"*64) + b"# manual edit\n", b""):
-            head = self.advance(FORMULA, content)
-            with self.assertRaises(Failure):
-                self.publish()
-            self.assertEqual(self.head(), head)
-        path = self.repo / FORMULA
-        path.unlink()
-        path.symlink_to("../README.md")
-        git(self.repo, "commit", "-qam", "symlink")
-        git(self.repo, "push", "-q", "origin", "main")
-        head = self.head()
-        with self.assertRaises(Failure):
-            self.publish()
-        self.assertEqual(self.head(), head)
-
-    def test_push_denied_then_recovered(self):
-        hook = self.remote / "hooks/pre-receive"
-        hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o755)
-        with self.assertRaisesRegex(Failure, "push denied"):
-            self.publish()
-        self.assertEqual(self.head(), self.base)
-        hook.unlink()
-        self.publish()
-        self.assertEqual(git(self.remote, "show", "main:" + FORMULA), self.release.ruby)
 
 
 if __name__ == "__main__":
