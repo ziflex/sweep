@@ -166,6 +166,9 @@ jobs:
         run: echo "Formula-only change, no Linux build needed"
       - uses: actions/checkout@v4
         if: &native needs.formula.outputs.only != 'true'
+        with:
+          # Keep both parents of GitHub's PR merge for the spacing check.
+          fetch-depth: 2
       - name: Record runner (architecture, CPU, kernel, glibc, filesystems)
         if: *native
         run: |
@@ -195,8 +198,32 @@ jobs:
         if: *native
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Rust style (advisory diagnostics)
-        if: matrix.arch == 'x86-64'
+        if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
         run: python3 scripts/style.py
+      - name: Rust spacing (full-tree advisory)
+        if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
+        # The per-rule summary is on stderr. Keep thousands of locations out of CI.
+        run: ./scripts/style-spacing.sh check --all > /dev/null
+      - name: Rust spacing (changed boundaries, blocking)
+        if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64' && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # HEAD is GitHub's merge revision: HEAD^2 is the pull request head and
+          # HEAD^1 the base tip it was merged onto. Compare with that tip.
+          head=$(git rev-parse --verify HEAD^2)
+          if [ "$head" != "$PR_HEAD" ]; then
+            echo "::error::merge revision parent $head is not the pull request head $PR_HEAD"
+            exit 2
+          fi
+          base=$(git rev-parse --verify HEAD^1)
+          if [ "$base" != "$PR_BASE" ]; then
+            echo "::notice::comparing with base tip $base, which GitHub merged onto; the event recorded $PR_BASE"
+          fi
+          ./scripts/style-spacing.sh check --base "$base"
       - name: Tests (CLI, explorer goldens, pseudoterminal and probe suites included)
         if: *native
         shell: bash

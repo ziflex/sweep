@@ -28,10 +28,35 @@ Only the audit adds [style settings](../scripts/clippy-style.toml) to the
 compiler errors and [denied lints](../Cargo.toml), including the read-only
 guard, fail the run.
 
-**Review.** Apply the reading order below to changed code. Stable rustfmt
-accepts missing blank lines between definitions and after guards. Clippy
-can flag an item group out of order, but cannot decide where an operation
-belongs or which statements form a paragraph.
+**Required spacing check.** The [spacing script](../scripts/style-spacing.sh) installs the
+pinned [rust-spacing CLI](https://crates.io/crates/rust-spacing) from
+crates.io with its locked dependencies on first use. It reuses the binary
+under `target/rust-spacing/` and leaves global tools alone. Linux x86-64
+CI blocks a PR for S001, S002 or S003 gaps at changed boundaries. It
+compares GitHub's merge revision with its first parent after verifying
+that its second parent is the PR head. Both parents must be available.
+The full-tree summary and A001 stay advisory. Tool errors fail CI.
+
+```sh
+git fetch origin main
+./scripts/style-spacing.sh check --base origin/main
+```
+
+The check includes staged and unstaged edits since the merge base.
+It covers the gap, the adjacent edge lines and any attached comments or
+attributes. Deleting a blank line counts. Untouched gaps and pure renames
+do not block a PR. Run `git add -N` on new files to check them in full.
+Exit 1 means a blocking gap and 2 means the check could not run.
+
+Run `./scripts/style-spacing.sh check --all` to inspect the full tree.
+To get a patch for your changes, run
+`./scripts/style-spacing.sh fix --base origin/main > spacing.patch`.
+Review any nonempty patch before applying it with
+`git apply --check spacing.patch && git apply spacing.patch`.
+
+**Review.** Apply the reading order below to changed code. Clippy can flag
+an item group out of order, but cannot decide where an operation belongs
+or which statements form a paragraph.
 
 ## Give each file a job
 
@@ -99,6 +124,12 @@ Give a standalone `if`, `match` or loop a blank line on either side when
 another statement is there. Keep comments and attributes attached. Keep
 chains, match arms and compact related bindings together. Leave no empty
 line just inside a brace.
+
+The [spacing rules](https://github.com/ziflex/rust-spacing#rules) cover
+sibling definitions (S001), standalone control flow (S002) and local
+`let` bindings with a multiline `if`, `match`, `loop`, `async` block or
+block-bodied closure as the initializer (S003). A001 flags unrelated
+items between a type and its implementations for review. It never moves code.
 
 The [plan lookup](../src/plan/mod.rs) checks identity before using an index.
 Make that boundary visible.
