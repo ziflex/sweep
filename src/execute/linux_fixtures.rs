@@ -1306,6 +1306,23 @@ fn mounts_alias_protection() {
             assert_eq!(fs::read(src.join("eligible")).unwrap(), b"ok");
         }
 
+        // An eligible sibling and a protected alias in one request: the
+        // alias is refused before the sibling's step.
+        let mut native = Native::fixture(home.clone()).unwrap();
+        native.fixture_alias(protected.clone(), None);
+        let req = request(&listed, &[&sibling, &target]).unwrap();
+        let stop = listed
+            .entry_points()
+            .find(target.as_os_str().as_bytes())
+            .unwrap();
+        let report = dispatch_with(native, req, &CancelToken::new(), |_| {});
+        let (at, failure) = report.stopped.unwrap();
+        assert_eq!((at, failure.error), (Some(stop), Error::ProtectedAlias));
+        assert!(report.attempts.is_empty());
+        assert_eq!(report.unattempted().len(), 2);
+        assert_eq!(fs::read(src.join("eligible")).unwrap(), b"ok");
+        assert_eq!(snapshot(&protected.join("item")), original);
+
         // Same writable bind, same extra protection, eligible sibling.
         let mut native = Native::fixture(home).unwrap();
         native.fixture_alias(protected.clone(), None);

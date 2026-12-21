@@ -340,7 +340,8 @@ The Linux adapter follows the same order. Its differences are listed below.
   procfs descriptor and [poll for mount events](https://github.com/torvalds/linux/blob/master/fs/proc_namespace.c)
   before using the index and again before a binding succeeds. Even an
   unrelated namespace event stops the request. A failed poll or
-  inconsistent table leaves the mapping unverified.
+  inconsistent table leaves the mapping unverified. A table that cannot
+  be read or parsed is reported apart from an unverified mapping.
 - **Aliases.** Translate the full reviewed name from the admitted mount
   point to its filesystem-relative root. Project that location through
   every matching view of the same device, including read-only views.
@@ -348,8 +349,14 @@ The Linux adapter follows the same order. Its differences are listed below.
   hidden mounts. Apply the system and home rules to each visible path,
   component by component, including the last name. Require at least one
   visible view of the entry through a mount of the whole filesystem.
-  Several eligible views are fine. A lone subtree bind cannot establish
-  the backing path. A separate volume mounted at `/mnt/work` may contain
+  Several eligible views are fine. A view whose source was deleted
+  (`//deleted` root) cannot contain a linked entry and adds no location.
+  A lone subtree bind or a self-bind cannot establish the backing path.
+  Before the first step, check every selected root this way through the
+  mount its parent had at scan time, as preparation checks direct paths.
+  A protected alias anywhere in the selection then stops the request with
+  nothing attempted. A root that is itself a mount point is left to the
+  live boundary checks. Each binding checks again. A separate volume mounted at `/mnt/work` may contain
   `etc/cache` without exposing it under `/etc`. Neither a mount source
   string nor a filesystem-relative root proves a system path. Projected
   paths are used only for protection. Sweep still acts on the reviewed
@@ -686,7 +693,7 @@ reverse creation order.
 | Selection | Outcome |
 |---|---|
 | An item inside the separate loop ext4 | Removed |
-| Writable bind of a synthetic protected subtree | Zero attempts. The original and outside sentinels survive. An eligible sibling through the same bind succeeds. |
+| Writable bind of a synthetic protected subtree | Zero attempts. The original and outside sentinels survive. With an eligible sibling in the same request, the protected alias still stops it before any attempt. The sibling alone succeeds through the same bind. |
 | Confined target with the whole-volume view withheld from the table | Unverifiable mapping, zero attempts |
 | Two binds of one directory, same device, inode, birth time and parent stamp across the switch | Both layers independently allow removal. A stale listed entry, direct file and direct tree each stop before the first attempt. Between siblings, only the first removal succeeds and the rest remain unattempted. A saved table also stops on the event for an unchanged path. |
 | Bind, file bind and tmpfs roots inside a scan; the read-only bind, small-inode and casefold roots inside a scan of `DIR` | Blocked in preparation (boundary) |

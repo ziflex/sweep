@@ -608,6 +608,7 @@ execute::tests::epoch_directory_review_partitions_only_unverified_groups
 execute::tests::only_attested_epoch_files_and_directories_are_reviewable
 execute::tests::component_and_protection_boundaries
 execute::tests::distinguish_failure_and_uncertain_success
+execute::tests::every_root_is_checked_before_the_first_step
 execute::tests::exact_namespace_and_postorder
 execute::tests::foreign_empty_stale_and_revised_selections
 execute::tests::refuse_unreviewed_descendants_and_mounts
@@ -746,4 +747,6 @@ A mount-paths Check Linux mount coordinates, visibility, protection and cancella
 execute::mount_paths::tests::aliases_depend_on_visible_layers_and_raw_components
 execute::mount_paths::tests::cancelled_index_and_projection_stop
 execute::mount_paths::tests::complete_paths_and_home_rules_apply_through_binds
+execute::mount_paths::tests::deleted_bind_sources_add_no_location
+execute::mount_paths::tests::roots_use_their_scanned_parent_mount
 execute::mount_paths::tests::unresolved_conflicting_and_hidden_views_fail_closed

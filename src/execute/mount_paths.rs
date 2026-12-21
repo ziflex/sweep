@@ -133,7 +133,14 @@ impl MountPaths {
         for &view in views {
             check(cancel)?;
             let m = self.record(view).ok_or(Error::MountMapping)?;
-            if !canonical(&m.root) || m.fs_type != selected.fs_type {
+            if m.fs_type != selected.fs_type {
+                return Err(Error::MountMapping);
+            }
+            // A removed directory or file cannot contain the linked entry.
+            if unlinked(&m.root) {
+                continue;
+            }
+            if !canonical(&m.root) {
                 return Err(Error::MountMapping);
             }
             let Ok(suffix) = internal.strip_prefix(path(&m.root)) else {
@@ -163,6 +170,33 @@ impl MountPaths {
         }
         Ok(())
     }
+
+    /// Before any effect, check a selected root through the mount its
+    /// parent had at scan time. A root that is itself a mount point is
+    /// left to the live boundary checks.
+    pub(crate) fn verify_root(
+        &self,
+        parent_mount: u64,
+        parent: &Path,
+        entry: &Path,
+        home_paths: &[PathBuf],
+        cancel: &CancelToken,
+    ) -> Result<(), Error> {
+        check(cancel)?;
+        if self.visible(parent)? != parent_mount {
+            return Err(Error::MountChanged);
+        }
+        if self.visible(entry)? != parent_mount {
+            return Ok(());
+        }
+        self.verify(parent_mount, entry, home_paths, cancel)
+    }
+}
+
+/// `dentry_path` appends `//deleted` to an unlinked root. No canonical
+/// path contains an empty component, so the suffix is unambiguous.
+fn unlinked(raw: &[u8]) -> bool {
+    raw.strip_suffix(b"//deleted").is_some_and(canonical)
 }
 
 #[cfg(test)]
@@ -252,6 +286,7 @@ mod tests {
             "5 6 8:1 / /loop rw - ext4 dev rw\n6 5 8:1 / /loop rw - ext4 dev rw\n",
             "5 2 8:1 / /elsewhere rw - ext4 dev rw\n",
             "5 1 8:1 /.. /bad rw - ext4 dev rw\n",
+            "5 1 8:1 /..//deleted /bad rw - ext4 dev rw\n",
             "5 1 8:1 / /alias rw - ext4 dev rw\n",
             "5 9 8:1 / /missing rw - ext4 dev rw\n",
             "5 1 8:1 / /bad rw - tmpfs dev rw\n",
@@ -264,6 +299,66 @@ mod tests {
                 Err(Error::MountMapping),
             );
         }
+    }
+
+    #[test]
+    fn deleted_bind_sources_add_no_location() {
+        let table = b"1 0 8:1 / / rw - ext4 dev rw\n\
+            2 1 8:1 /gone//deleted /stale rw - ext4 dev rw\n\
+            3 1 8:1 /etc/old//deleted /stale-etc ro - ext4 dev rw\n";
+        verify(table, 1, b"/work/x", Ok(()));
+        verify(table, 1, b"/etc/x", Err(Error::ProtectedAlias));
+        // Nothing can be selected below a removed source.
+        verify(table, 2, b"/stale/x", Err(Error::MountMapping));
+    }
+
+    // Every root is judged through its parent's mount at scan time.
+    fn root(table: &[u8], mount: u64, entry: &[u8], expected: Result<(), Error>) {
+        let cancel = CancelToken::new();
+        let mut records = parse(table).unwrap();
+        let entry = path(entry);
+        for _ in 0..2 {
+            let result = MountPaths::new(records.clone(), &cancel).and_then(|paths| {
+                paths.verify_root(
+                    mount,
+                    entry.parent().unwrap(),
+                    entry,
+                    &["/people/owner".into()],
+                    &cancel,
+                )
+            });
+            assert_eq!(result, expected, "{entry:?}");
+            records.reverse();
+        }
+    }
+
+    #[test]
+    fn roots_use_their_scanned_parent_mount() {
+        let table = b"1 0 8:1 / / rw - ext4 dev rw\n\
+            2 1 8:1 / /mnt/r rw - ext4 dev rw\n\
+            3 1 8:2 / /data rw - ext4 other rw\n\
+            4 3 8:1 /srv /data/mounted rw - ext4 dev rw\n";
+        // Containers and protected trees refuse their aliases up front.
+        for name in [
+            "/mnt/r/tmp",
+            "/mnt/r/usr/local",
+            "/mnt/r/etc/x",
+            "/mnt/r/people",
+        ] {
+            root(table, 2, name.as_bytes(), Err(Error::ProtectedAlias));
+        }
+        root(table, 2, b"/mnt/r/work/x", Ok(()));
+        root(table, 3, b"/data/x", Ok(()));
+        // The parent now shows another mount, or its mount is gone.
+        root(table, 1, b"/mnt/r/x", Err(Error::MountChanged));
+        root(table, 9, b"/work/x", Err(Error::MountChanged));
+        // A mount point is left to the live boundary checks.
+        root(table, 3, b"/data/mounted", Ok(()));
+        root(table, 1, b"/mnt/r", Ok(()));
+        // An unresolved mapping is refused before any effect as well.
+        let unresolved = b"1 0 8:1 / / rw - ext4 dev rw\n\
+            2 1 8:3 /subtree /lone rw - ext4 dev rw\n";
+        root(unresolved, 2, b"/lone/x", Err(Error::MountMapping));
     }
 
     #[test]

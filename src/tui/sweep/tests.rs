@@ -599,10 +599,14 @@ fn linux_session_sweeps_and_explains_its_own_boundary() {
             Behavior::RejectEnclosing(0, engine::Error::MountMapping),
             "Cannot verify all backing paths",
         ),
-        #[cfg(target_os = "linux")]
         (
             Behavior::RejectEnclosing(0, engine::Error::MountChanged),
             "mount changed. Rescan before retrying",
+        ),
+        #[cfg(target_os = "linux")]
+        (
+            Behavior::RejectEnclosing(0, engine::Error::MountTable),
+            "Cannot read the mount table reliably",
         ),
     ] {
         let fs = Arc::new(MemFs::new());

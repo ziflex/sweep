@@ -343,9 +343,27 @@ impl Native {
     }
 
     fn load_mounts(&mut self, cancel: &CancelToken) -> Result<(), Error> {
-        let (table, fd) = mounts::watched_table().map_err(|_| Error::MountMapping)?;
-        self.mounts = Some((MountPaths::new(table, cancel)?, fd));
+        if self.mounts.is_none() {
+            let (table, fd) = mounts::watched_table().map_err(|_| Error::MountTable)?;
+            self.mounts = Some((MountPaths::new(table, cancel)?, fd));
+        }
         Ok(())
+    }
+
+    /// Before the first step, judge the root through the mount its parent
+    /// had at scan time, as preparation judges its direct path.
+    fn root_aliases(
+        &mut self,
+        scan: &ScanResult,
+        n: Node<'_>,
+        cancel: &CancelToken,
+    ) -> Result<(), Error> {
+        let path = n.path();
+        let parent = path.parent().ok_or(Error::Protected)?;
+        let mount = scan.parent_mount(n).ok_or(Error::Incomplete)?;
+        self.load_mounts(cancel)?;
+        self.mount_paths()?
+            .verify_root(mount, parent, &path, &self.home_paths, cancel)
     }
 
     // A procfs mountinfo descriptor signals namespace changes with POLLPRI.
@@ -398,9 +416,7 @@ impl Native {
         check(cancel)?;
         verify_path(&fd, path)?;
         check(cancel)?;
-        if self.mounts.is_none() {
-            self.load_mounts(cancel)?;
-        }
+        self.load_mounts(cancel)?;
         self.qualify(&fd, mnt_id, expected.dev)?;
         let current = stamp(e);
         parent_drift(self.parents.get(&expected).copied(), current)?;
@@ -655,6 +671,16 @@ impl Backend for Native {
             request.protect_home(home, self.home_id, cancel)?;
         }
         Ok(())
+    }
+
+    fn check_root(
+        &mut self,
+        scan: &ScanResult,
+        root: Node<'_>,
+        cancel: &CancelToken,
+    ) -> Result<(), InspectionFailure> {
+        self.root_aliases(scan, root, cancel)
+            .map_err(InspectionFailure::from)
     }
 
     fn enter_directory(

@@ -169,8 +169,10 @@ fn reason(err: engine::Error, protection: engine::Protection) -> String {
         ProtectedAlias => "This entry also appears in a protected location",
         #[cfg(any(target_os = "linux", test))]
         MountMapping => "Cannot verify all backing paths for this mount",
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", test))]
         MountChanged => "The mount changed. Rescan before retrying",
+        #[cfg(target_os = "linux")]
+        MountTable => "Cannot read the mount table reliably",
         Boundary => match protection {
             engine::Protection::Darwin => "Requires writable local APFS without mount boundaries",
             engine::Protection::Linux => {
