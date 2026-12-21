@@ -6,6 +6,8 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,6 +19,7 @@ from release_homebrew import FORMULA, git
 from test_release_archive import Fixture, REVISION, VERSION, write_zip
 
 TAG = "v" + VERSION
+SOURCE = "a" * 40
 
 
 class Assets(Fixture):
@@ -63,11 +66,19 @@ class Assets(Fixture):
             shutil.copyfile(self.zip.parent / dest.name, dest)
 
         release = brew.published(TAG)
-        with patch("subprocess.run", side_effect=download):
-            brew.prepare(self.dest / "tap", release)
-        ruby = (self.dest / "tap" / FORMULA).read_bytes()
-        self.assertEqual(ruby, brew.published(TAG).ruby)
-        self.assertEqual((self.temp / "output").read_text(), f"proof={release.proof}\n")
+        for event in ("release", "workflow_dispatch"):
+            dest = self.dest / event
+            output = self.temp / event
+            with patch("subprocess.run", side_effect=download), \
+                    patch.object(brew, "git", return_value=SOURCE.encode()), \
+                    patch.object(sys, "argv", ["publisher", "--prepare", str(dest)]), \
+                    patch.dict(os.environ, GITHUB_EVENT_NAME=event, RELEASE_TAG=TAG,
+                               GITHUB_REPOSITORY=brew.REPO, GITHUB_REF=brew.MAIN,
+                               GITHUB_OUTPUT=str(output)):
+                brew.main()
+            ruby = (dest / FORMULA).read_bytes()
+            self.assertEqual(ruby, release.ruby)
+            self.assertEqual(output.read_text(), f"proof={release.proof(SOURCE)}\n")
         for expected in (f'url "https://github.com/ziflex/sweep/releases/download/{TAG}/{self.zip.name}"',
                          f'sha256 "{self.digest}"', 'license "MIT"', "depends_on :macos",
                          "depends_on arch: :arm64", 'bin.install "sweep"', "THIRD-PARTY-NOTICES.txt",
@@ -75,6 +86,14 @@ class Assets(Fixture):
             self.assertIn(expected, ruby.decode())
         for forbidden in ("cargo", "rustup", "latest", "system ", "sudo", "xattr", "explore"):
             self.assertNotIn(forbidden, ruby.decode())
+
+    def test_untrusted_event_and_dispatch_branch(self):
+        for event in ("workflow_dispatch", "pull_request", "push"):
+            with patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/other",
+                            GITHUB_REPOSITORY=brew.REPO), \
+                    patch.object(sys, "argv", ["publisher", "--publish"]), self.assertRaises(Failure):
+                brew.main()
+        self.api.assert_not_called()
 
     def test_nonstable_and_untrusted_input(self):
         for tag in ("", VERSION, "v1.0", "v1.2.3-rc.1", "v1.2.3+local", "v01.0.0",
@@ -140,6 +159,8 @@ class Publication(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, GIT_ALLOW_PROTOCOL="file", HOME=directory,
                                      GIT_CONFIG_NOSYSTEM="1"))
         self.repo = Path(directory)
+        self.summary = self.repo / "summary"
+        self.enterContext(patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary)))
         self.remote = self.repo / "remote.git"
         git(self.repo, "init", "-q", "--bare", "-b", "main", str(self.remote))
         git(self.repo, "init", "-q", "-b", "main")
@@ -163,7 +184,8 @@ class Publication(unittest.TestCase):
         return git(self.remote, "rev-parse", "main")
 
     def publish(self):
-        brew.publish(self.repo, "v" + self.release.version, self.release.proof)
+        source = git(self.repo, "rev-parse", "HEAD").decode().strip()
+        brew.publish(self.repo, "v" + self.release.version, self.release.proof(source))
 
     def test_initial_idempotent_upgrade_and_out_of_order(self):
         (self.repo / "dirty").write_text("keep this")
@@ -233,6 +255,40 @@ class Publication(unittest.TestCase):
             with self.assertRaisesRegex(Failure, "changed since validation"):
                 self.publish()
             self.assertEqual(self.head(), self.base)
+
+    def test_wrong_validation_or_changed_tooling_blocks_write(self):
+        for proof in ("", self.release.proof(SOURCE), "0" * 64):
+            with self.assertRaisesRegex(Failure, "changed since validation"):
+                brew.publish(self.repo, "v0.9.0", proof)
+            self.assertEqual(self.head(), self.base)
+        changed = self.advance("scripts/release_homebrew.py", b"new publisher")
+        git(self.repo, "checkout", "-q", "--detach", self.base.strip())
+        with self.assertRaisesRegex(Failure, "tooling changed"):
+            self.publish()
+        self.assertEqual(self.head(), changed)
+        self.assertFalse(git(self.remote, "ls-tree", "main", FORMULA))
+
+    def test_remote_accepts_push_but_response_is_lost(self):
+        pushes = []
+        run = subprocess.run
+
+        def lose_response(args, **kwargs):
+            result = run(args, **kwargs)
+            if args[:2] == ["git", "push"]:
+                self.assertEqual(result.returncode, 0)
+                pushes.append(args)
+                result.returncode = 1
+            return result
+
+        with patch("subprocess.run", side_effect=lose_response):
+            self.publish()
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(git(self.remote, "rev-parse", "main^"), self.base)
+        self.assertEqual(git(self.remote, "show", "main:" + FORMULA), self.release.ruby)
+        report = self.summary.read_text()
+        for expected in ("Push confirmed on remote", "releases/tag/v0.9.0", REVISION,
+                         self.release.assets[0][2], self.head().decode().strip()):
+            self.assertIn(expected, report)
 
     def test_same_version_conflict_manual_edits_and_symlinks(self):
         for content in (brew.formula(self.release.version, "d"*64),

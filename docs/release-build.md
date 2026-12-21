@@ -412,16 +412,21 @@ repository, environment approval or release PR is needed. A push with
    notices against the archive, checks the version and commit, runs
    `brew test` (version, help and a synthetic JSON scan), uninstalls and
    untaps. This step has no release credentials. It never rebuilds Sweep.
-3. Only a successful validation enables the write job. It reads current
-   metadata and regenerates the formula on Linux. A single digest binds the
-   validated Ruby, tag version, commit, release ID, asset IDs, sizes and
-   digests. No executable or Ruby from the first job runs in the write job.
+3. Only a successful validation enables the write job. It checks out the
+   tested `main` revision, reads current release metadata and regenerates
+   the formula on Linux. A single digest binds that revision, the validated
+   Ruby, tag version, tag commit, release ID, asset IDs, sizes and digests.
+   No executable or Ruby from the first job runs in the write job.
    A private Git index starts at the fetched tip of `main`. The full diff
    must contain only `Formula/sweep.rb`. The job makes an ordinary push.
    If another commit wins the race, it repeats the checks on the new tip
    for up to three attempts. Equal content and newer versions need no commit.
-   A changed formula, conflicting checksum at the same version or unexpected
-   file type stops publication.
+   Changes to the validation or publication scripts require fresh validation.
+   A modified formula, conflicting checksum at the same version or unexpected
+   file type stops publication. After an uncertain push the writer checks
+   whether the remote already contains the commit. The job summary links
+   to the release and resulting commit and records both source revisions
+   and the ZIP digest.
 
 ### Recovery and verification
 
@@ -429,20 +434,29 @@ The published release remains available if a check or push fails. Check the
 Homebrew run log and the formula on `main` before retrying. For a transient
 failure, rerun all jobs. To recover a missed event, select **Actions →
 Homebrew → Run workflow**, choose `main` and supply the exact published
-tag. Both paths repeat validation. Investigate changed tags, files or
-checksums before proceeding. For a bad release, qualify a new version.
+tag. Or run the command from the failure summary, replacing the example
+tag below with the published tag.
+
+```sh
+gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=v0.1.0
+```
+
+Both paths repeat validation. Investigate changed tags, files or checksums
+before proceeding. For a bad release, qualify a new version.
 Never force a push or replace a published asset to make a check pass.
 
 Run `python3 -B scripts/test_release_homebrew.py` for offline metadata,
 checksum, generation and publication tests. They use synthetic assets and
-a local bare Git remote, including concurrent advances and a denied push.
+a local bare Git remote, including concurrent advances, a denied push
+and a lost response after the remote accepted a commit.
 The Homebrew CI job runs `python3 -B scripts/homebrew_smoke.py --rehearse`
 on a disposable GitHub-hosted Apple silicon runner. It qualifies two private
-packages from a clone, bumping the patch version only in that clone. A
-local file URL replaces the public download URL for these fixtures. The
-job installs the first version, updates only its local tap, upgrades,
-tests both versions and removes the installation and tap. It creates no
-GitHub release or tag and uploads no package.
+packages from a clone, bumping the patch version only in that clone.
+A loopback HTTP server supplies the ZIPs to a local Git tap. The job
+checks that Homebrew rejects a damaged download, restores the verified
+ZIP, installs the first version, runs `brew update` and upgrades. It tests
+both versions and removes the installation and tap. It creates no GitHub
+release or tag and uploads no package.
 
 ## Qualifying a trusted download
 

@@ -78,11 +78,10 @@ class Release:
     def ruby(self):
         return formula(self.version, self.assets[0][2])
 
-    @property
-    def proof(self):
+    def proof(self, source):
         # Only this digest crosses jobs. Bind the tested Ruby and both downloads
-        # to this exact release and peeled commit, including on manual recovery.
-        identity = [self.version, self.revision, self.release_id, self.assets]
+        # to the reviewed main revision, release and peeled tag commit.
+        identity = [source, self.version, self.revision, self.release_id, self.assets]
         return sha256(json.dumps(identity).encode() + self.ruby)
 
 
@@ -143,7 +142,7 @@ def verify(directory, release):
     require(revision == release.revision, "package revision mismatch")
 
 
-def prepare(directory, release):
+def prepare(directory, release, source):
     directory.mkdir()
     for name, (_, size, _) in zip((archive.archive_name(release.version), "SHA256SUMS"),
                                   release.assets, strict=True):
@@ -155,7 +154,7 @@ def prepare(directory, release):
     (directory / FORMULA).write_bytes(release.ruby)
     print(f"Verified v{release.version} at {release.revision}, ZIP SHA-256 {release.assets[0][2]}")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        print(f"proof={release.proof}", file=output)
+        print(f"proof={release.proof(source)}", file=output)
 
 
 def needs_update(current, release):
@@ -204,26 +203,57 @@ def candidate(repo, parent, release):
         tree = git(repo, "write-tree", env=env).decode().strip()
     changed = git(repo, "diff-tree", "-r", "--no-renames", "--name-only", "-z", parent, tree)
     require(changed == FORMULA.encode() + b"\0", "unexpected paths in formula commit")
+    require(git(repo, "ls-tree", tree, FORMULA) == f"100644 blob {blob}\t{FORMULA}\n".encode(),
+            "unexpected staged formula")
     return git(repo, "-c", "user.name=github-actions[bot]", "-c",
                "user.email=41898282+github-actions[bot]@users.noreply.github.com",
                "commit-tree", tree, "-p", parent, "-m",
                f"sweep {release.version} (Homebrew)").decode().strip()
 
 
+def summary(release, source, commit, result):
+    tag = "v" + release.version
+    message = f"""### Homebrew · {result}
+
+- [{tag}](https://github.com/{REPO}/releases/tag/{tag})
+- Tag commit `{release.revision}`
+- ZIP SHA-256 `{release.assets[0][2]}`
+- Validated main `{source}`
+- [Result commit](https://github.com/{REPO}/commit/{commit}) `{commit}`
+"""
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+        print(message, file=output)
+
+
+def includes(repo, tip, commit):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", commit, tip], cwd=repo).returncode == 0
+
+
 def publish(repo, tag, proof):
+    source = git(repo, "rev-parse", "HEAD").decode().strip()
     parent = tip(repo)
     for _ in range(3):
+        require(includes(repo, parent, source), "validated revision no longer on main")
+        changes = git(repo, "diff", "--name-only", source, parent, "--",
+                      ".github/workflows/homebrew.yml", "scripts/release_homebrew.py",
+                      "scripts/homebrew_smoke.py", "scripts/release_archive.py")
+        require(not changes, "Homebrew tooling changed, rerun validation on main")
         release = published(tag)
-        require(release.proof == proof, "release or formula changed since validation")
+        require(release.proof(source) == proof, "release or formula changed since validation")
         commit = candidate(repo, parent, release)
         if commit is None:
+            summary(release, source, parent, "Already current or newer")
             return
         result = subprocess.run(["git", "push", "origin", f"{commit}:{MAIN}"], cwd=repo,
                                 capture_output=True)
         if result.returncode == 0:
             print(f"Published {FORMULA} in {commit}")
+            summary(release, source, commit, "Published")
             return
         latest = tip(repo)
+        if includes(repo, latest, commit):
+            summary(release, source, commit, "Push confirmed on remote")
+            return
         require(latest != parent, "push denied or failed, check main rules and token permissions")
         print("main advanced, rechecking release and formula")
         parent = latest
@@ -237,10 +267,14 @@ def main():
     mode.add_argument("--publish", action="store_true")
     args = parser.parse_args()
     require(os.environ["GITHUB_REPOSITORY"] == REPO, "unexpected repository")
+    event = os.environ["GITHUB_EVENT_NAME"]
+    require(event == "release" or (event == "workflow_dispatch" and os.environ["GITHUB_REF"] == MAIN),
+            "expected release publication or manual retry from main")
     tag = os.environ["RELEASE_TAG"]
     version_of(tag)
     if args.prepare:
-        prepare(args.prepare, published(tag))
+        source = git(Path.cwd(), "rev-parse", "HEAD").decode().strip()
+        prepare(args.prepare, published(tag), source)
     else:
         publish(Path.cwd(), tag, os.environ["VALIDATED_PROOF"])
 

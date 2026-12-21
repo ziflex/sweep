@@ -3,12 +3,17 @@
 
 import argparse
 from contextlib import ExitStack
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
+from threading import Thread
 
 import release_archive as archive
 from release_archive import require, sha256
@@ -43,6 +48,17 @@ def packages(lab):
             commit(source, "Bump disposable package version")
 
 
+def serve_zips(directory, cleanup):
+    directory.mkdir()
+    handler = partial(SimpleHTTPRequestHandler, directory=str(directory))
+    server = cleanup.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), handler))
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    cleanup.callback(thread.join)
+    cleanup.callback(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
 def smoke(lab, packages, rehearsal):
     tap = lab / "tap"
     git(lab, "init", "-q", "-b", "main", str(tap))
@@ -54,16 +70,21 @@ def smoke(lab, packages, rehearsal):
                HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_AUTOREMOVE="1",
                HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1")
 
-    def brew(*args):
+    def brew(*args, stderr=None):
         print("brew", *args, flush=True)
-        return subprocess.check_output(["brew", *args], cwd=home, env=env, text=True).strip()
+        return subprocess.check_output(["brew", *args], cwd=home, env=env, stderr=stderr,
+                                       text=True).strip()
 
     prefix = Path(brew("--prefix"))
+    env["PATH"] = f"{prefix}/bin:{env['PATH']}"
     link = prefix / "bin/sweep"
     cellar = Path(brew("--cellar")) / "sweep"
     require(REPO not in brew("tap").splitlines() and not os.path.lexists(link)
             and not os.path.lexists(cellar), "need a clean disposable Homebrew runner")
     with ExitStack() as cleanup:
+        if rehearsal:
+            downloads = lab / "downloads"
+            server = serve_zips(downloads, cleanup)
         for index, directory in enumerate(packages):
             path, = directory.glob("sweep-*.zip")
             version = path.name.removeprefix("sweep-").removesuffix(f"-{archive.TARGET}.zip")
@@ -71,7 +92,9 @@ def smoke(lab, packages, rehearsal):
             ruby = formula(version, digest)
             if rehearsal:
                 # Only the disposable package URL differs from the published formula.
-                ruby = ruby.replace(url(version, path.name).encode(), path.as_uri().encode())
+                ruby = ruby.replace(url(version, path.name).encode(), f"{server}/{path.name}".encode())
+                served = downloads / path.name
+                shutil.copyfile(path, served)
             else:
                 require(ruby == (directory / FORMULA).read_bytes(), "generated formula changed")
             (tap / FORMULA).write_bytes(ruby)
@@ -82,9 +105,20 @@ def smoke(lab, packages, rehearsal):
                 cleanup.callback(brew, "untap", REPO)
                 checkout = Path(brew("--repository", REPO))
             else:
-                # Update just our local tap without updating Homebrew or other taps.
-                git(checkout, "pull", "--ff-only")
+                brew("update")
             require((checkout / FORMULA).read_bytes() == ruby, "tap formula mismatch")
+            if rehearsal and not index:
+                served.write_bytes(b"damaged fixture")
+                try:
+                    brew("install", NAME, stderr=subprocess.STDOUT)
+                except subprocess.CalledProcessError as error:
+                    require(sha256(served.read_bytes()) in error.output
+                            and not os.path.lexists(link) and not cellar.exists(),
+                            "expected checksum rejection before installation")
+                    print("Homebrew rejected the damaged ZIP", flush=True)
+                else:
+                    raise archive.Failure("Homebrew installed the damaged ZIP")
+                shutil.copyfile(path, served)
             brew("upgrade" if index else "install", NAME)
             if not index:
                 cleanup.callback(brew, "uninstall", NAME)
@@ -93,11 +127,14 @@ def smoke(lab, packages, rehearsal):
                 # before uninstalling the linked version and untapping.
                 cleanup.callback(brew, "cleanup", NAME)
             keg = cellar / version
+            info, = json.loads(brew("info", "--json=v2", NAME))["formulae"]
+            require(info["full_name"] == NAME and info["versions"]["stable"] == version
+                    and info["urls"]["stable"]["checksum"] == digest, "formula discovery")
             require(link.samefile(keg / "bin/sweep"), "wrong linked Sweep")
             for member in ("sweep", "LICENSE", "THIRD-PARTY-NOTICES.txt"):
                 installed = keg / ("bin" if member == "sweep" else "share/doc/sweep") / member
                 require(sha256(installed.read_bytes()) == members[member][1], "installed bytes")
-            result = subprocess.check_output([link, "version"], cwd=home, env=env, text=True)
+            result = subprocess.check_output(["sweep", "version"], cwd=home, env=env, text=True)
             require(result.startswith(f"sweep {version} (commit {revision[:12]}, ")
                     and result.strip().endswith(" macos/aarch64"), "installed provenance")
             print(result.strip(), "· verified payload", flush=True)

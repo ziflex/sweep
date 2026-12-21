@@ -198,7 +198,8 @@ and can leave partial results. See [access limits and prompts](docs/accounting.m
 
 The first stable release that passes [Homebrew validation](docs/release-build.md#homebrew-publication)
 adds `Formula/sweep.rb` to this repository. Until it appears, use the
-[source install](#install-from-source). Linux still needs the source install.
+[source install](#install-from-source). The formula requires macOS and arm64.
+It excludes Intel Macs and Linux. Use the source install on supported Linux hosts.
 
 Once available, the tap installs the same prebuilt Apple silicon ZIP as
 the manual download. Use the full repository URL because the tap lives here.
@@ -206,8 +207,12 @@ the manual download. Use the full repository URL because the tap lives here.
 ```sh
 brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&
 brew install ziflex/sweep/sweep &&
-sweep version
+sweep version &&
+brew test ziflex/sweep/sweep
 ```
+
+Use `brew update && brew upgrade ziflex/sweep/sweep` to upgrade. If
+`sweep version` shows another copy, check `which -a sweep`.
 
 Homebrew checks the ZIP digest. It cannot establish the publisher's identity.
 The executable has only an ad hoc signature and lacks Apple notarization.

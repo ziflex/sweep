@@ -31,9 +31,11 @@ jobs:
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: macos-latest
     outputs:
+      main_sha: ${{ steps.source.outputs.commit }}
       proof: ${{ steps.prepare.outputs.proof }}
     steps:
       - uses: actions/checkout@v6
+        id: source
         with:
           ref: refs/heads/main
           persist-credentials: false
@@ -44,6 +46,14 @@ jobs:
         run: python3 -B scripts/release_homebrew.py --prepare "$RUNNER_TEMP/package"
       - name: Install, test and remove the exact formula on Apple silicon
         run: python3 -B scripts/homebrew_smoke.py --package "$RUNNER_TEMP/package"
+      - &retry
+        name: Report how to retry the complete validation
+        if: failure()
+        shell: bash
+        run: |
+          if [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Retry after resolving the failure with \`gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=$RELEASE_TAG\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
   publish:
     needs: validate
@@ -53,9 +63,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: refs/heads/main
+          ref: ${{ needs.validate.outputs.main_sha }}
+          fetch-depth: 0
       - name: Recheck release and push only Formula/sweep.rb
         env:
           GH_TOKEN: ${{ github.token }}
           VALIDATED_PROOF: ${{ needs.validate.outputs.proof }}
         run: python3 -B scripts/release_homebrew.py --publish
+      - *retry
