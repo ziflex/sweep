@@ -193,9 +193,10 @@ cannot start it.
    focused. Enter or Esc cancels and restores the original marks.
 3. **Deletion bypasses Trash. There is no backup, rollback or undo.**
    Read the [protections](docs/execution.md#hard-protections) and
-   [filesystem risks](docs/execution.md#residual-risks). Concurrent changes
-   can cause unexpected loss. After confirmation Sweep checks the account
-   and home, then verifies each entry as it goes. A later failure leaves
+   [filesystem risks](docs/execution.md#residual-risks). Pause builds and sync
+   before deleting. A concurrent change can cause unintended loss.
+   After confirmation Sweep checks the account and home, then verifies
+   each entry as it goes. A later failure leaves
    earlier deletions in place. To proceed, use → or Tab to focus
    **Delete**, wait for that focus to appear, then press Enter.
    Resizing resets the choice.
