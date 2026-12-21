@@ -470,8 +470,19 @@ pub trait Provider: Send + Sync + 'static {
     /// in every component **except the last**, and `lstat`s the result.
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError>;
 
+    /// Also retain the enclosing mount when resolution observed it.
+    fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
+        self.resolve_root(path).map(|root| (root, None))
+    }
+
     /// `lstat` without following a final symbolic link.
     fn lstat(&self, path: &Path) -> Result<Meta, FsError>;
+
+    /// Like `lstat`, retaining the mount of a requested root's parent
+    /// when the same observation supplies it.
+    fn lstat_with_mount(&self, path: &Path) -> Result<(Meta, Option<u64>), FsError> {
+        self.lstat(path).map(|meta| (meta, None))
+    }
 
     /// Opens the directory at `path` (which must contain no symbolic link in
     /// any component) and verifies that it is the directory identified by
@@ -488,8 +499,16 @@ impl<P: Provider> Provider for std::sync::Arc<P> {
         (**self).resolve_root(path)
     }
 
+    fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
+        (**self).resolve_root_with_mount(path)
+    }
+
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
         (**self).lstat(path)
+    }
+
+    fn lstat_with_mount(&self, path: &Path) -> Result<(Meta, Option<u64>), FsError> {
+        (**self).lstat_with_mount(path)
     }
 
     fn open_dir(&self, path: &Path, expect: FileId) -> Result<Self::Dir, FsError> {
@@ -499,6 +518,11 @@ impl<P: Provider> Provider for std::sync::Arc<P> {
 
 /// Reads entries of an open directory.
 pub trait DirReader: Send {
+    /// Mount of this opened directory, when verified by the provider.
+    fn mount_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Appends up to `max` entries (excluding `.` and `..`) to `out`, with
     /// their metadata. Returns `Ok(true)` if more entries may follow. On a
     /// mid-listing failure the entries read so far stay in `out`.

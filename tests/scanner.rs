@@ -1975,3 +1975,49 @@ fn direct_root_ancestry_preserves_namespace_and_missing_parent_observations() {
         assert_eq!(r.totals().unique, 512);
     }
 }
+
+#[test]
+fn root_mount_evidence_is_optional_consistent_and_schedule_independent() {
+    use std::path::Path;
+    use sweep::platform::{FileId, FsError, Meta, Provider, Resolved};
+
+    struct Mounted(MemFs, Option<u64>);
+    impl Provider for Mounted {
+        type Dir = <MemFs as Provider>::Dir;
+        fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
+            self.0.resolve_root(path)
+        }
+        fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
+            self.resolve_root(path).map(|r| (r, Some(123)))
+        }
+        fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
+            self.0.lstat(path)
+        }
+        fn lstat_with_mount(&self, path: &Path) -> Result<(Meta, Option<u64>), FsError> {
+            self.lstat(path).map(|m| (m, self.1))
+        }
+        fn open_dir(&self, path: &Path, expect: FileId) -> Result<Self::Dir, FsError> {
+            self.0.open_dir(path, expect)
+        }
+    }
+
+    let roots = ["/data/sub", "/data/sub/c.txt", "/data/a.txt"];
+    let baseline = run(sample_fs(), &roots, 1);
+    for workers in [1, 4] {
+        for observed in [None, Some(123), Some(456)] {
+            let fs = Arc::new(Mounted(sample_fs(), observed));
+            let engine = Engine::new(fs, workers);
+            let stop = CancelToken::new();
+            stop.cancel();
+            let interrupted = engine.scan(&opts(&roots), &stop, None).unwrap();
+            assert!(interrupted.info().interrupted);
+            let result = engine
+                .scan(&opts(&roots), &CancelToken::new(), None)
+                .unwrap();
+            assert_eq!(dump(&result), dump(&baseline));
+            let added = result.memory_usage().other - baseline.memory_usage().other;
+            assert_eq!(added > 0, observed == Some(123));
+            assert!(added <= 128);
+        }
+    }
+}

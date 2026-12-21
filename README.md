@@ -233,8 +233,11 @@ Windows is unsupported.
 
 Manual Sweep on Linux supports writable local ext4 without case folding.
 It refuses mount roots, cross-mount entries, read-only mounts and the
-[protected system paths](docs/execution.md#hard-protections). One
-implementation serves every Linux architecture. Its confined native
+[protected system paths](docs/execution.md#hard-protections). For a writable
+bind, Sweep checks the selected name and its other visible locations. It
+stops if a location is protected, the mapping cannot be verified or the
+enclosing mount differs from the scan. See [Linux operation](docs/execution.md#linux-operation).
+One implementation serves every Linux architecture. Its confined native
 tests have run on the hosts listed under
 [tested Linux hosts](docs/execution.md#tested-linux-hosts). CI runs them on
 x86-64 and arm64.
@@ -252,7 +255,7 @@ when provided, is for Apple silicon. Release notes name the macOS versions teste
 | Cross-device traversal | Define accounting for pseudo-filesystems such as procfs and sysfs and verify boundary behavior before enabling the flag. For now, name each mounted filesystem explicitly. |
 | Manual deletion on other filesystems | Linux deletion requires ext4. To add btrfs, XFS or another filesystem, qualify its creation times, mount and subvolume identities and name rules natively, extend the adapter's qualification and the [execution safeguards](docs/execution.md#guarding-the-native-operation), and add confined fixtures for it. |
 | Case-folded ext4 directories | Sweep refuses them because a deleted name could match a differently spelled entry. Supporting them needs exact-name verification through the filesystem's folding rules and native casefold fixtures. |
-| Protected bind-mount sources | An entry inside a bind mount is judged by its visible path, not by the protected tree it may come from. Resolve each bound parent's source from the mount table and apply the protection table to it. |
+| General Linux release with manual deletion | Verify the mount protections, scan-time mount checks and confirmation warnings together on Linux x86-64, Linux arm64 and macOS arm64 before shipping. |
 
 Apple's important-write capacity estimate and the Darwin metadata switch
 are specific to macOS. Linux reports filesystem availability through `statvfs`.

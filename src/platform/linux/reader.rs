@@ -185,7 +185,7 @@ pub(crate) struct Reader<S> {
     src: S,
     /// Mount ID of the directory itself: a child with another one is a
     /// mount point, whatever its kind or device.
-    dir_mnt_id: u64,
+    pub(super) dir_mnt_id: u64,
     pending: Pending,
     end: bool,
 }

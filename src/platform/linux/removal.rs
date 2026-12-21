@@ -21,8 +21,8 @@
 //! **Mounts.** An entry whose mount ID differs from its parent's, or that
 //! reports `STATX_ATTR_MOUNT_ROOT` or an automount, is a boundary. A child
 //! mount point listed in a directory is a boundary. A parent's mount ID is
-//! part of its stamp, so a parent that moves to another mount after its
-//! first binding is refused.
+//! checked against the scan and subsequent stamps. Check every name in
+//! the mount table's visible views before allowing its removal.
 //!
 //! **Paths.** Linux has no `F_GETPATH`. A held descriptor is bound to its
 //! reviewed path by resolving the path again (`O_PATH`,
@@ -34,6 +34,7 @@
 
 use super::reader::{FdSource, Reader};
 use super::{ADMIT, admit, is_autofs, live, mounts, open_admitted, open_path, stat_fd, statx};
+use crate::execute::mount_paths::MountPaths;
 use crate::execute::{
     Attempt, Backend, CheckSource, Error, InspectionFailure, Observation, Protection, Request,
     Step, check, component, parent_id,
@@ -42,6 +43,7 @@ use crate::platform::mountinfo::Mount;
 use crate::platform::{ErrClass, FileId, FsError, Kind, Listing, Meta};
 use crate::scanner::CancelToken;
 use crate::storage::{AllocId, Node, ScanResult};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, CWD, StatxAttributes, StatxFlags};
 use rustix::io::Errno;
@@ -215,11 +217,19 @@ fn same_mount(parent: u64, e: &Examined) -> Result<(), Error> {
     Ok(())
 }
 
+fn scanned_mount(observed: Option<u64>, live: u64) -> Result<(), Error> {
+    match observed {
+        None => Err(Error::Incomplete),
+        Some(id) if id != live => Err(Error::MountChanged),
+        Some(_) => Ok(()),
+    }
+}
+
 /// A directory bound before must still be the directory bound then: on the
 /// same mount, with the same stamp (our own removals update it).
 fn parent_drift(previous: Option<Stamp>, current: Stamp) -> Result<(), Error> {
     match previous {
-        Some(old) if old.mnt_id != current.mnt_id => Err(Error::Boundary),
+        Some(old) if old.mnt_id != current.mnt_id => Err(Error::MountChanged),
         Some(old) if old != current => Err(Error::Changed),
         _ => Ok(()),
     }
@@ -289,15 +299,14 @@ fn checked_entry(
     Ok(e)
 }
 
-/// One fresh instance per request. No cached descriptor survives a step.
+/// One fresh instance per request. Only the mount table watch survives a step.
 pub(crate) struct Native {
     home_paths: Vec<PathBuf>,
     home_id: AllocId,
     parents: HashMap<AllocId, Stamp>,
     decrements: HashMap<AllocId, u32>,
-    /// Mount IDs whose mount table record was qualified in this request.
-    /// `fstatfs` and the case-folding flag are checked on every open.
-    qualified: HashSet<u64>,
+    /// One indexed mount table per request, watched through its procfs descriptor.
+    mounts: Option<(MountPaths, OwnedFd)>,
 }
 
 impl Native {
@@ -329,30 +338,50 @@ impl Native {
             home_id,
             parents: HashMap::new(),
             decrements: HashMap::new(),
-            qualified: HashSet::new(),
+            mounts: None,
         })
+    }
+
+    fn load_mounts(&mut self, cancel: &CancelToken) -> Result<(), Error> {
+        let (table, fd) = mounts::watched_table().map_err(|_| Error::MountMapping)?;
+        self.mounts = Some((MountPaths::new(table, cancel)?, fd));
+        Ok(())
+    }
+
+    // A procfs mountinfo descriptor signals namespace changes with POLLPRI.
+    // Stop on an event or a failed poll. Never reuse a table after an event.
+    fn mount_paths(&self) -> Result<&MountPaths, Error> {
+        let (paths, watch) = self.mounts.as_ref().ok_or(Error::MountMapping)?;
+        let mut fds = [PollFd::new(watch, PollFlags::PRI)];
+        match poll(&mut fds, Some(&Timespec::default())) {
+            Ok(0) => Ok(paths),
+            Ok(_) => Err(Error::MountChanged),
+            Err(_) => Err(Error::MountMapping),
+        }
     }
 
     /// Rejects a directory that is not on writable local ext4 or is
     /// case-folded, before any name is looked up in it.
-    fn qualify(&mut self, fd: &OwnedFd, mnt_id: u64) -> Result<(), Error> {
+    fn qualify(&self, fd: &OwnedFd, mnt_id: u64, dev: u64) -> Result<(), Error> {
         let fs = rustix::fs::fstatfs(fd).map_err(io)?;
         if magic(&fs) != EXT4_MAGIC || !live::confirmable(fd) {
             return Err(Error::Boundary);
         }
-        if !self.qualified.contains(&mnt_id) {
-            // Without a readable kernel mount table nothing qualifies.
-            let table = mounts::table().map_err(|_| Error::Boundary)?;
-            writable_ext4(magic(&fs), table.iter().find(|m| m.id == mnt_id))?;
-            self.qualified.insert(mnt_id);
+        let m = self
+            .mount_paths()?
+            .record(mnt_id)
+            .ok_or(Error::MountMapping)?;
+        if statx::device(m.major, m.minor) != dev {
+            return Err(Error::MountMapping);
         }
-        Ok(())
+        writable_ext4(magic(&fs), Some(m))
     }
 
     fn open_parent(
         &mut self,
         path: &Path,
         expected: AllocId,
+        parent_mount: Option<u64>,
         cancel: &CancelToken,
     ) -> Result<(OwnedFd, Stamp), Error> {
         if expected.weak() {
@@ -360,6 +389,7 @@ impl Native {
         }
         check(cancel)?;
         let (fd, mnt_id) = admitted(CWD, path, file_id(expected))?;
+        scanned_mount(parent_mount, mnt_id)?;
         check(cancel)?;
         let e = examine(&fd, c"")?;
         if e.meta.kind != Kind::Dir || object(e.meta) != expected || e.mnt_id != mnt_id {
@@ -368,7 +398,10 @@ impl Native {
         check(cancel)?;
         verify_path(&fd, path)?;
         check(cancel)?;
-        self.qualify(&fd, mnt_id)?;
+        if self.mounts.is_none() {
+            self.load_mounts(cancel)?;
+        }
+        self.qualify(&fd, mnt_id, expected.dev)?;
         let current = stamp(e);
         parent_drift(self.parents.get(&expected).copied(), current)?;
         Ok((fd, current))
@@ -396,14 +429,19 @@ impl Native {
         let name = CString::new(raw).map_err(|_| Error::Changed)?;
         *source = CheckSource::Enclosing(n.parent());
         let expected = parent_id(scan, n)?;
-        let (fd, current) = self.open_parent(parent, expected, cancel)?;
+        let (fd, current) = self.open_parent(parent, expected, scan.parent_mount(n), cancel)?;
         let first_binding = !self.parents.contains_key(&expected);
         if first_binding {
             self.verify_chain(scan, n, parent, source, cancel)?;
         }
         *source = CheckSource::Entry;
         let m = checked_entry(&fd, &name, n, current.mnt_id, cancel)?;
+        self.mount_paths()?
+            .verify(current.mnt_id, &path, &self.home_paths, cancel)?;
         if n.is_dir() {
+            // The listing may have seen another mount even when the
+            // enclosing directory has stayed put. Check empty trees too.
+            scanned_mount(scan.directory_mount(n.id()), m.mnt_id)?;
             let expected_dir = if removing {
                 self.parents
                     .get(&object(m.meta))
@@ -429,7 +467,7 @@ impl Native {
             // Even an empty directory can fold case when its parent does
             // not. Check before both the initial and the final listing.
             check(cancel)?;
-            self.qualify(&child, mnt_id)?;
+            self.qualify(&child, mnt_id, m.meta.dev)?;
             members(scan, n, child, mnt_id, removing, expected_dir, cancel)?;
         } else {
             let removed = self
@@ -466,6 +504,7 @@ impl Native {
         {
             return Err(Error::Changed);
         }
+        self.mount_paths()?;
         // A standalone file can be the first binding of its parent. Only
         // publish verified stamps, including for a newly entered directory.
         self.parents.entry(expected).or_insert(current);
@@ -689,6 +728,20 @@ impl Native {
     pub(crate) fn fixture(home: PathBuf) -> Result<Self, Error> {
         Self::with_home(home)
     }
+
+    /// Add a synthetic protected subtree to a real mount table. To model
+    /// an unresolved subtree, withhold only its whole-volume view.
+    pub(crate) fn fixture_alias(&mut self, protected: PathBuf, hide: Option<u64>) {
+        let (mut table, watch) = mounts::watched_table().unwrap();
+        if let Some(id) = hide {
+            let source = table.iter_mut().find(|m| m.id == id).unwrap();
+            assert_eq!(source.root, b"/");
+            source.root = b"/unresolved".to_vec();
+        }
+        let mut paths = MountPaths::new(table, &CancelToken::new()).unwrap();
+        paths.fixture_protection = Some(protected);
+        self.mounts = Some((paths, watch));
+    }
 }
 
 #[cfg(test)]
@@ -801,10 +854,13 @@ mod tests {
             mode: 0o755,
             mnt_id: 42,
         };
+        assert_eq!(scanned_mount(None, 42), Err(Error::Incomplete));
+        assert_eq!(scanned_mount(Some(41), 42), Err(Error::MountChanged));
+        assert_eq!(scanned_mount(Some(42), 42), Ok(()));
         assert_eq!(parent_drift(None, s), Ok(()));
         assert_eq!(parent_drift(Some(s), s), Ok(()));
         let moved = Stamp { mnt_id: 43, ..s };
-        assert_eq!(parent_drift(Some(s), moved), Err(Error::Boundary));
+        assert_eq!(parent_drift(Some(s), moved), Err(Error::MountChanged));
         let touched = Stamp { mtime: 5, ..s };
         assert_eq!(parent_drift(Some(s), touched), Err(Error::Changed));
         let chmod = Stamp { mode: 0o700, ..s };

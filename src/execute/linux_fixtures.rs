@@ -5,16 +5,16 @@
 //! child accepts a target argument, and nothing runs on developer data.
 //!
 //! Each case needs an ordinary account (not root, no capabilities) and
-//! Landlock ABI 3 or later; all but the `mounts_` case also need a temporary
+//! Landlock ABI 3 or later. Non-mount cases also need a temporary
 //! directory (`TMPDIR`, else `/tmp`) on writable local ext4. Elsewhere a case
 //! prints `skipping:` and returns; `SWEEP_REMOVAL_FIXTURES=required` (set in
-//! CI) turns the skip into a failure. The `mounts_` case instead needs the
+//! CI) turns the skip into a failure. The mount cases instead need the
 //! privileged fixtures of `scripts/linux_mounts.sh` (`SWEEP_LINUX_MOUNTS`).
 //! See docs/execution.md, *Linux confined fixtures*.
 #![allow(clippy::disallowed_methods)]
 use super::*;
-use crate::platform::landlock;
 use crate::platform::linux::{Linux, mounts, removal::Native};
+use crate::platform::{Provider, landlock};
 use crate::scanner::{Engine, ScanOptions};
 use std::ffi::OsStr;
 use std::fs;
@@ -216,8 +216,21 @@ fn dispatch(
     token: &CancelToken,
     progress: impl FnMut(Progress),
 ) -> Report {
+    dispatch_with(
+        Native::fixture(home.to_owned()).unwrap(),
+        req,
+        token,
+        progress,
+    )
+}
+
+fn dispatch_with(
+    mut native: Native,
+    req: Request,
+    token: &CancelToken,
+    progress: impl FnMut(Progress),
+) -> Report {
     let selected = Selection::capture(&req.scan, 1, &req.selected.ids);
-    let mut native = Native::fixture(home.to_owned()).unwrap();
     run(
         AuthorizedRequest::fixture(req),
         &selected,
@@ -946,6 +959,7 @@ fn interactive_native_sweep() {
 
 const MOUNTS: &str = "SWEEP_LINUX_MOUNTS";
 const LAB: &str = "SWEEP_FIXTURE_LAB";
+const CHANGE: &str = "SWEEP_MOUNT_CHANGE";
 
 /// Fresh directories inside the privileged fixtures of
 /// `scripts/linux_mounts.sh`, named after one lab.
@@ -1079,7 +1093,7 @@ fn supervise_mounts(name: &str, body: fn(&MountLab)) {
     }
     let dir = fs::canonicalize(dir).unwrap();
     let m = MountLab {
-        lab: format!("sweep-removal-{}", std::process::id()),
+        lab: format!("sweep-removal-{}-{name}", std::process::id()),
         dir,
     };
     let fixtures = [m.dir.join("tree/plain/f"), m.dir.join("src/g")];
@@ -1091,12 +1105,12 @@ fn supervise_mounts(name: &str, body: fn(&MountLab)) {
         sentinels.push((sentinel.clone(), snapshot(&sentinel)));
     }
     let lab = m.dir.join(&m.lab);
-    let log = child(
-        name,
-        &lab,
-        &[(MOUNTS, m.dir.as_os_str()), (LAB, OsStr::new(&m.lab))],
-        &m.dir,
-    );
+    let mut env = vec![(MOUNTS, m.dir.as_os_str()), (LAB, OsStr::new(&m.lab))];
+    let control = std::env::var_os(CHANGE);
+    if let Some(socket) = control.as_deref() {
+        env.push((CHANGE, socket));
+    }
+    let log = child(name, &lab, &env, &m.dir);
     for (p, s) in &sentinels {
         assert_eq!(&snapshot(p), s, "{}", p.display());
     }
@@ -1239,5 +1253,170 @@ fn mounts_removal_boundaries() {
         assert!(matches!(failure.source, CheckSource::Enclosing(Some(_))));
         assert_eq!(failure.error, Error::UnverifiedEpoch);
         assert!(small.is_file());
+    });
+}
+
+fn observed_mount(s: &ScanResult, path: &Path) -> u64 {
+    let id = s.entry_points().find(path.as_os_str().as_bytes()).unwrap();
+    s.parent_mount(s.node(id)).unwrap()
+}
+
+#[test]
+fn mounts_alias_protection() {
+    supervise_mounts("execute::linux_fixtures::mounts_alias_protection", |m| {
+        let home = m.dir.join(&m.lab);
+        let src = m.dir.join("src").join(&m.lab);
+        let alias = m.dir.join("tree/bind").join(&m.lab);
+        let protected = src.join("protected");
+        fs::create_dir(&protected).unwrap();
+        fs::write(protected.join("item"), b"original").unwrap();
+        fs::write(src.join("eligible"), b"ok").unwrap();
+        symlink("eligible", src.join("link")).unwrap();
+        let original = snapshot(&protected.join("item"));
+        let target = alias.join("protected/item");
+        let sibling = alias.join("eligible");
+        let source_scan = scan(&[&src], 1);
+        let source_mount = observed_mount(&source_scan, &protected);
+        let listed = scan(&[&alias], 4);
+        let bind_mount = observed_mount(&listed, &target);
+        assert_ne!(source_mount, bind_mount);
+        for p in [&sibling, &alias.join("link"), &alias.join("protected")] {
+            assert_eq!(observed_mount(&listed, p), bind_mount);
+            assert_eq!(observed_mount(&scan(&[p], 1), p), bind_mount);
+        }
+
+        for (path, hide, error) in [
+            (&target, None, Error::ProtectedAlias),
+            (&sibling, Some(source_mount), Error::MountMapping),
+        ] {
+            let mut native = Native::fixture(home.clone()).unwrap();
+            native.fixture_alias(protected.clone(), hide);
+            let req = request(&listed, &[path]).unwrap();
+            let report = dispatch_with(native, req, &CancelToken::new(), |_| {});
+            assert_eq!(report.stopped.unwrap().1.error, error);
+            assert!(report.attempts.is_empty());
+            assert_eq!(report.unattempted().len(), 1);
+            assert_eq!(snapshot(&protected.join("item")), original);
+            assert_eq!(snapshot(&target), original);
+            assert_eq!(fs::read(src.join("eligible")).unwrap(), b"ok");
+        }
+
+        // Same writable bind, same extra protection, eligible sibling.
+        let mut native = Native::fixture(home).unwrap();
+        native.fixture_alias(protected.clone(), None);
+        let req = request(&listed, &[&sibling]).unwrap();
+        let report = dispatch_with(native, req, &CancelToken::new(), |_| {});
+        assert_eq!(report.stopped, None);
+        assert_eq!(report.removed, 1);
+        gone(&src.join("eligible"));
+        assert_eq!(snapshot(&protected.join("item")), original);
+    });
+}
+
+// Only the controller can remove the prearranged upper layer. No paths
+// or commands pass over this connection. The grant, cwd and home stay put.
+fn change_mount(dir: &Path) {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    let linux = Linux::new().unwrap();
+    let (before, top) = linux.lstat_with_mount(dir).unwrap();
+    assert_ne!(before.btime, 0);
+    let mut stream = UnixStream::connect(std::env::var_os(CHANGE).unwrap()).unwrap();
+    stream.set_read_timeout(Some(UI_WAIT)).unwrap();
+    stream.set_write_timeout(Some(UI_WAIT)).unwrap();
+    stream.write_all(b"R").unwrap();
+    let mut ack = [0];
+    stream.read_exact(&mut ack).unwrap();
+    assert_eq!(ack, *b"K");
+    let (after, lower) = linux.lstat_with_mount(dir).unwrap();
+    assert_eq!(before, after);
+    assert_ne!(top.unwrap(), lower.unwrap());
+    println!(
+        "mount ID {:?} -> {:?}, unchanged parent identity and stamp",
+        top, lower
+    );
+}
+
+#[test]
+fn mount_identity_transition() {
+    if std::env::var_os(CHANGE).is_none() {
+        println!("skipping: requires the serial mount change controller");
+        return;
+    }
+    supervise_mounts("execute::linux_fixtures::mount_identity_transition", |m| {
+        let home = m.dir.join(&m.lab);
+        let src = m.dir.join("src").join(&m.lab);
+        let alias = m.dir.join("tree/bind").join(&m.lab);
+        fs::create_dir_all(src.join("first/tree")).unwrap();
+        for name in [
+            "a",
+            "b",
+            "c",
+            "first/listed",
+            "first/direct",
+            "first/tree/child",
+            "upper",
+            "lower",
+        ] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        let upper = alias.join("upper");
+        success(&home, request(&scan(&[&upper], 1), &[&upper]).unwrap());
+        gone(&src.join("upper"));
+
+        // Keep the first-use parent untouched by the sibling removal.
+        let first = alias.join("first");
+        let listed = first.join("listed");
+        let direct = first.join("direct");
+        let tree = first.join("tree");
+        let s = scan(&[&alias], 4);
+        let file = scan(&[&direct], 1);
+        assert_eq!(observed_mount(&s, &listed), observed_mount(&file, &direct));
+        let first_listed = request(&s, &[&listed]).unwrap();
+        let first_direct = request(&file, &[&direct]).unwrap();
+        let first_tree = request(&scan(&[&tree], 1), &[&tree]).unwrap();
+        let linux = Linux::new().unwrap();
+        let (before, top) = linux.lstat_with_mount(&first).unwrap();
+        assert_eq!(top, Some(observed_mount(&s, &listed)));
+
+        // Independently check invalidation of the old table. This path
+        // stays on the original volume when the upper bind disappears.
+        let stable = src.join("lower");
+        let unchanged = request(&scan(&[&stable], 1), &[&stable]).unwrap();
+        let mut watching = Native::fixture(home.clone()).unwrap();
+        watching.fixture_alias(home.clone(), None);
+
+        let paths = ["a", "b", "c"].map(|p| alias.join(p));
+        let req = request(&s, &[&paths[0], &paths[1], &paths[2]]).unwrap();
+        let expected = req.order.clone();
+        let report = dispatch(&home, req, &CancelToken::new(), |p| {
+            if p.phase == Phase::Removing && p.removed == 1 {
+                change_mount(&alias);
+            }
+        });
+        assert_eq!(report.stopped.unwrap().1.error, Error::MountChanged);
+        assert!(report.partial());
+        assert_eq!((report.removed, report.attempts.len()), (1, 1));
+        assert_eq!(report.unattempted(), &expected[1..]);
+        gone(&src.join("a"));
+
+        // Fresh adapters have no earlier binding or watch. Only the scan
+        // can distinguish these parents from their previous mount.
+        let (after, lower) = linux.lstat_with_mount(&first).unwrap();
+        assert_eq!(before, after);
+        assert_ne!(top.unwrap(), lower.unwrap());
+        for request in [first_listed, first_direct, first_tree] {
+            refused(&home, request, Error::MountChanged);
+        }
+        let invalidated = dispatch_with(watching, unchanged, &CancelToken::new(), |_| {});
+        assert_eq!(invalidated.stopped.unwrap().1.error, Error::MountChanged);
+        assert!(invalidated.attempts.is_empty());
+        for name in ["b", "c", "first/listed", "first/direct", "first/tree/child"] {
+            assert_eq!(fs::read(src.join(name)).unwrap(), name.as_bytes());
+        }
+        let lower = alias.join("lower");
+        success(&home, request(&scan(&[&lower], 2), &[&lower]).unwrap());
+        gone(&src.join("lower"));
+        println!("first listed, first direct and later mount checks passed");
     });
 }

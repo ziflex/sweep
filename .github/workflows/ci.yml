@@ -206,9 +206,17 @@ jobs:
             execute::linux_fixtures::mounts -- --nocapture 2>&1 | tee "$removal"
           grep -q "test execute::linux_fixtures::mounts_removal_boundaries ... ok" "$removal" \
             || { echo "::error::mounts_removal_boundaries did not pass"; exit 1; }
-          grep -q "confined fixture completed" "$removal" \
-            || { echo "::error::the confined mount case did not complete"; exit 1; }
+          grep -q "test execute::linux_fixtures::mounts_alias_protection ... ok" "$removal" \
+            || { echo "::error::mounts_alias_protection did not pass"; exit 1; }
+          test "$(grep -c 'confined fixture completed' "$removal")" -eq 2
           if grep -qE "skipping:|no casefold fixture" "$removal"; then echo "::error::a removal case was skipped"; exit 1; fi
+          # Change a real mount only after all stable observations have finished.
+          change="$RUNNER_TEMP/mount-change.log"
+          SWEEP_LINUX_MOUNTS="$mounts" python3 scripts/linux_mount_change.py 2>&1 | tee "$change"
+          grep -q "test execute::linux_fixtures::mount_identity_transition ... ok" "$change"
+          grep -q "first listed, first direct and later mount checks passed" "$change"
+          grep -q "confined fixture completed" "$change"
+          if grep -q 'skipping:' "$change"; then echo "::error::mount transition skipped"; exit 1; fi
       - name: Restricted procfs (PID namespace and hidepid, partial coverage)
         # Root only to create the namespace and the procfs instance; the
         # observer must report partial coverage in both, never unavailable.

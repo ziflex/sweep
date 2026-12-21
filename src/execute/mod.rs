@@ -13,6 +13,8 @@ use std::sync::Arc;
 mod fixtures;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_fixtures;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod mount_paths;
 mod protection;
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,12 @@ pub(crate) enum Error {
     Overlap,
     Unexpected,
     Protected,
+    #[cfg(any(target_os = "linux", test))]
+    ProtectedAlias,
+    #[cfg(any(target_os = "linux", test))]
+    MountMapping,
+    #[cfg(target_os = "linux")]
+    MountChanged,
     Boundary,
     Unsupported,
     Cancelled,
