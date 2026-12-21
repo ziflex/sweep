@@ -63,6 +63,8 @@ jobs:
           uname -a
           test "$(uname -m)" = arm64
           sw_vers
+      - name: Benchmark harness controls (stand-in tools, no gdu, no timing thresholds)
+        run: python3 -B scripts/test_bench_gdu.py
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -186,6 +188,9 @@ jobs:
           python3 -B scripts/test_release_archive.py
           python3 -B scripts/test_release_homebrew.py
           python3 -B scripts/test_homebrew_pr.py
+      - name: Benchmark harness controls (stand-in tools, no gdu, no timing thresholds)
+        if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
+        run: python3 -B scripts/test_bench_gdu.py
       - name: Toolchain (pinned by rust-toolchain.toml)
         if: *native
         run: rustup show active-toolchain || rustup toolchain install

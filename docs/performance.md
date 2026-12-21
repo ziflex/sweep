@@ -7,7 +7,8 @@ for interpreter costs and runner time. The benchmarks below measure the product.
 
 Use `cargo test --locked --benches` for smoke coverage and `cargo bench`
 for measurements. The [Go and du comparison](../scripts/bench.sh) below
-uses the two macOS metadata backends.
+uses the two macOS metadata backends. The opt-in [gdu comparison](#sweep-and-gdu)
+runs on macOS and Linux.
 
 | | |
 |---|---|
@@ -1413,3 +1414,246 @@ are in [the ext4 qualification](research/linux/ext4.md).
 * The VM is shared: the `du -s` median on tree varied from 0.37 to 0.54 s
   between complete runs. The comparison with the APFS figures above is not
   like for like (other hardware, filesystem and kernel).
+
+## Sweep and gdu
+
+[`scripts/bench_gdu.py`](../scripts/bench_gdu.py) compares the Sweep CLI with
+[gdu](https://github.com/dundee/gdu) v6.0.0 on macOS and Linux. It is opt-in:
+builds, tests and CI never need gdu, and CI runs only the harness's
+[controls](../scripts/test_bench_gdu.py), with stand-in tools and no timing
+thresholds. The two platforms below are separate experiments on different
+systems. Do not compare their times with each other.
+
+### Reproducing the comparison
+
+You need Python 3.11 or newer, the [pinned toolchain](../rust-toolchain.toml)
+and a gdu binary for the machine's own architecture. Get gdu from its
+[v6.0.0 release](https://github.com/dundee/gdu/releases/tag/v6.0.0) and check the
+archive before extracting it:
+
+| Archive | SHA-256 of the archive | SHA-256 of the binary |
+|---|---|---|
+| `gdu_darwin_arm64.tgz` | `7c149764a74b7d153a0d192109fa6d35162ccaaa517e5661816949ff1c1b1933` | `7fa9771dc823537c6629edbea8d311be09d468f2b03afe80a077bd0b7276a069` |
+| `gdu_linux_arm64.tgz` | `27c15cf3a7c6d85076e948f02db914501302a91f41e57ea54a7627479900d217` | `265a02888c25092238a38598c5c90369ee5a434fc70fe2e6e81ea2e2d24b3197` |
+| `gdu_linux_amd64.tgz` | `a65ac69f50eba435e3a095e1e83a6749e1c90674773c471887050bee9ea21e66` | not run here |
+
+Then, on either system:
+
+```sh
+python3 scripts/bench_gdu.py --gdu PATH/TO/gdu --gdu-sha256 BINARY_SHA256
+```
+
+This builds Sweep and the fixtures' generator, runs both modes on all five
+fixtures and writes `record.json`, `trials.tsv` and `summary.md` to a new
+directory under `bench-out/`. A full run takes a few minutes. Close other work
+first. `--smoke` checks the setup in seconds on tiny trees, and its figures are
+not measurements. `--work DIR` puts the fixtures on another filesystem: on
+Linux, choose one that is not tmpfs. `--cores N` caps both tools.
+
+The harness creates its fixtures in a fresh directory and removes them. It has
+no option to scan existing data. It refuses to start if gdu's digest or
+architecture is wrong, or if `/etc/gdu.yaml` exists, because gdu always loads
+that file.
+
+### Commands and fixtures
+
+Both tools get the same resolved root, a scrubbed environment and an empty home.
+
+| Mode | Sweep | gdu |
+|---|---|---|
+| Full tree | `scan ROOT --json --no-progress --depth 100000 --top 0` | `--config-file /dev/null --no-cross --no-progress --output-file - ROOT` |
+| Summary | `scan ROOT --json --no-progress --depth 0` | `--config-file /dev/null --no-cross --no-progress --non-interactive --no-color --no-prefix --summarize ROOT` |
+
+`--no-cross` gives gdu the boundary Sweep has by default. The fixtures and sizes
+are those of [Setup](#setup).
+
+Each fixture and mode starts with one recorded warm-up per tool. Ten rounds
+follow, and the tool that goes first alternates. [`runone.py`](../scripts/runone.py)
+measures wall time, user+system CPU and peak RSS of the tool's process and any
+children it waited for. The tables give medians of the ten timed runs.
+
+### Which runs count
+
+A time is reported only if every run of both tools, warm-ups included, agreed
+with an independent `lstat` walk of the fixture:
+
+* **Full tree** — the same paths and kinds, the same allocation for every file,
+  the same unique allocated bytes, and no incomplete or error marks.
+* **Summary** — the same unique allocated bytes. Sweep's entry counts are
+  checked too. gdu's summary prints no counts, so its coverage rests on the
+  total and on the full-tree check of the same fixture.
+* **Both** — exit status 0, nothing on stderr, and an unchanged fixture
+  afterwards.
+
+The first run that fails makes the comparison **invalid**. The report then shows
+the reason in place of the figures, `trials.tsv` keeps the rows, and the harness
+exits 1. Fixtures left out with `--fixtures` are listed as skipped. Checking each
+run matters because a gdu export that could not read a directory exits 0 and
+prints nothing: only a `read_error` mark inside the JSON shows the gap.
+
+### macOS results
+
+| | |
+|---|---|
+| Hardware | Apple M2 Max (8 performance + 4 efficiency cores), 96 GiB, internal SSD, AC power |
+| OS / filesystem | macOS 26.7.3, APFS |
+| Sweep | commit `9b80440`, `cargo build --locked --release`, rustc 1.100.1, 8 workers (default) |
+| gdu | v6.0.0, official `darwin_arm64` build, `GOMAXPROCS` chosen by Go (default) |
+| Conditions | 2026-12-21, warm cache, a desktop in use: load average 9.3 before the run and 8.3 after |
+
+Full tree:
+
+| Fixture (entries) | Tool | Wall median (ms) | min–max (ms) | CV | CPU (ms) | Peak RSS (MiB) | Output (bytes) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| tree (224,694) | sweep | 1342.0 | 1253.8–2281.7 | 24% | 7200.3 | 682.6 | 181,855,163 |
+| tree (224,694) | gdu | 1236.1 | 986.2–2073.2 | 25% | 13091.9 | 108.4 | 13,647,618 |
+| wide (200,001) | sweep | 665.1 | 635.5–723.3 | 4% | 661.1 | 464.2 | 108,334,899 |
+| wide (200,001) | gdu | 448.5 | 421.8–592.3 | 10% | 528.9 | 102.4 | 12,400,237 |
+| deep (801) | sweep | 55.7 | 53.3–58.6 | 3% | 54.9 | 41.9 | 10,379,796 |
+| deep (801) | gdu | 43.5 | 40.6–47.1 | 4% | 42.6 | 19.6 | 55,398 |
+| hardlink (8,005) | sweep | 24.1 | 23.3–24.9 | 2% | 33.8 | 30.5 | 5,016,673 |
+| hardlink (8,005) | gdu | 19.5 | 18.6–21.2 | 4% | 32.8 | 25.5 | 748,122 |
+| sparse (201) | sweep | 6.4 | 6.0–6.9 | 4% | 5.3 | 8.7 | 110,456 |
+| sparse (201) | gdu | 13.0 | 12.4–14.5 | 4% | 10.7 | 17.7 | 13,328 |
+
+Summary:
+
+| Fixture (entries) | Tool | Wall median (ms) | min–max (ms) | CV | CPU (ms) | Peak RSS (MiB) | Output (bytes) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| tree (224,694) | sweep | 873.5 | 713.0–1630.5 | 29% | 6653.2 | 37.5 | 1,727 |
+| tree (224,694) | gdu | 1072.2 | 908.4–2063.1 | 32% | 11382.8 | 33.8 | 15 |
+| wide (200,001) | sweep | 331.3 | 323.7–350.1 | 3% | 328.9 | 57.6 | 1,698 |
+| wide (200,001) | gdu | 379.4 | 370.3–402.2 | 3% | 409.1 | 85.2 | 15 |
+| deep (801) | sweep | 37.4 | 35.7–40.1 | 4% | 38.4 | 8.4 | 1,699 |
+| deep (801) | gdu | 42.5 | 39.5–44.7 | 4% | 41.5 | 18.8 | 15 |
+| hardlink (8,005) | sweep | 11.7 | 10.7–12.6 | 5% | 24.1 | 10.8 | 1,723 |
+| hardlink (8,005) | gdu | 19.2 | 18.7–19.9 | 2% | 33.5 | 22.3 | 19 |
+| sparse (201) | sweep | 6.7 | 5.9–6.8 | 4% | 5.4 | 8.1 | 1,691 |
+| sparse (201) | gdu | 13.3 | 13.0–13.8 | 2% | 11.0 | 17.5 | 17 |
+
+The machine was not idle. This is the first complete run on mains power during which
+no other Rust build ran. Three attempts were stopped because a build started, and
+two earlier complete runs, one on battery and one beside builds, were set aside. In
+every row, the same tool had the lower median in all three complete runs. Other
+applications stayed busy throughout, which shows in `tree`, the only fixture that
+keeps more than about two cores busy: its CV is 24–32%, and the ranges of the two
+tools overlap. By round, Sweep was faster in 3 of 10 for the full tree and in 9 of
+10 for the summary. Read the `tree` ratios as approximate. An older Sweep build measured
+the same summary scan at 0.51 s with a CV of 1% ([above](#scan-time-cpu-and-memory-median-of-5)),
+so these `tree` times include the cost of a busy machine.
+
+### Linux arm64 VM results
+
+| | |
+|---|---|
+| Hardware | 4 virtual CPUs and 8 GiB on the Mac above, under Apple's Virtualization framework |
+| OS / filesystem | Ubuntu 26.04.1 LTS, kernel 7.0.0-44, ext4 |
+| Sweep | commit `9b80440`, `cargo build --locked --release`, rustc 1.100.1, 4 workers (default) |
+| gdu | v6.0.0, official `linux_arm64` build, `GOMAXPROCS` chosen by Go (default) |
+| Conditions | 2026-12-21, warm cache, VM otherwise idle, no Rust build on the Mac but its applications in use |
+
+Full tree:
+
+| Fixture (entries) | Tool | Wall median (ms) | min–max (ms) | CV | CPU (ms) | Peak RSS (MiB) | Output (bytes) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| tree (224,694) | sweep | 672.9 | 633.8–704.9 | 3% | 1015.1 | 685.9 | 179,871,085 |
+| tree (224,694) | gdu | 189.0 | 166.3–204.7 | 6% | 519.0 | 96.1 | 14,134,454 |
+| wide (200,001) | sweep | 506.7 | 502.2–526.0 | 1% | 506.8 | 472.0 | 106,540,318 |
+| wide (200,001) | gdu | 267.0 | 258.0–293.0 | 3% | 329.4 | 83.1 | 12,400,244 |
+| deep (801) | sweep | 49.8 | 44.6–54.2 | 6% | 45.3 | 47.0 | 10,373,314 |
+| deep (801) | gdu | 12.2 | 10.3–13.5 | 7% | 14.6 | 14.9 | 60,737 |
+| hardlink (8,005) | sweep | 21.2 | 20.1–23.9 | 6% | 25.7 | 36.1 | 4,944,640 |
+| hardlink (8,005) | gdu | 12.3 | 10.7–14.5 | 9% | 22.3 | 19.4 | 732,194 |
+| sparse (201) | sweep | 1.9 | 1.8–2.1 | 5% | 2.2 | 15.1 | 108,677 |
+| sparse (201) | gdu | 3.3 | 3.1–3.7 | 6% | 3.6 | 12.9 | 13,332 |
+
+Summary:
+
+| Fixture (entries) | Tool | Wall median (ms) | min–max (ms) | CV | CPU (ms) | Peak RSS (MiB) | Output (bytes) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| tree (224,694) | sweep | 201.2 | 193.4–221.6 | 4% | 536.4 | 43.3 | 1,699 |
+| tree (224,694) | gdu | 106.5 | 99.6–112.5 | 4% | 365.1 | 19.6 | 15 |
+| wide (200,001) | sweep | 224.2 | 221.2–232.4 | 2% | 224.4 | 60.7 | 1,668 |
+| wide (200,001) | gdu | 208.5 | 202.2–223.5 | 4% | 241.0 | 65.5 | 15 |
+| deep (801) | sweep | 27.7 | 26.4–28.9 | 3% | 21.8 | 14.8 | 1,672 |
+| deep (801) | gdu | 11.4 | 10.7–13.3 | 8% | 13.4 | 13.8 | 15 |
+| hardlink (8,005) | sweep | 4.9 | 4.2–5.9 | 12% | 9.3 | 15.8 | 1,693 |
+| hardlink (8,005) | gdu | 7.1 | 6.6–9.0 | 9% | 14.3 | 16.0 | 19 |
+| sparse (201) | sweep | 1.6 | 1.4–1.8 | 9% | 1.9 | 14.8 | 1,661 |
+| sparse (201) | gdu | 3.4 | 2.9–4.0 | 10% | 3.5 | 12.8 | 17 |
+
+On Linux a child's peak RSS includes the process image it replaced, here 12.2 MiB,
+so a smaller peak would be hidden. Every figure above is higher.
+
+### Accounting agreement
+
+All 440 runs, 220 per system with warm-ups, passed the checks above. On each
+fixture, both tools in both modes reported exactly the reference's unique allocated
+bytes:
+
+| Fixture | Entries, root included | macOS, APFS (bytes) | Linux, ext4 (bytes) |
+|---|---:|---:|---:|
+| tree | 224,694 | 766,955,520 | 920,346,624 |
+| wide | 200,001 | 819,200,000 | 823,738,368 |
+| deep | 801 | 1,638,400 | 3,280,896 |
+| hardlink | 8,005 | 24,576,000 | 24,743,936 |
+| sparse | 201 | 819,200 | 823,296 |
+
+The systems differ because ext4 allocates blocks for directories and APFS
+reports none. This is agreement on synthetic trees with one filesystem, readable
+directories and no clones. [Accounting](accounting.md) covers the harder cases.
+
+### What explains the differences
+
+* **Full-tree output is Sweep's weak spot on both systems.** gdu was faster
+  on every fixture except `sparse`: by 1.1–1.5× on macOS and 1.7–4.1× on Linux.
+  The two reports are not equal work. Sweep writes indented JSON with a full path and
+  timestamps for every entry, 7–13× as many bytes as gdu's compact export, and
+  over 170× on `deep`, where each path repeats up to 400 levels. In a separate
+  run with Sweep's `--timings`, writing the report took 453 of 1,357 ms on
+  `tree` on macOS and 436 of 702 ms on Linux.
+* **Sweep's full-tree memory goes to the report, not the scan.** On `tree` on
+  macOS the finished scan holds 24 MB, but the process peaks at 683 MiB.
+  `write_json` builds the whole report as one string and copies it to escape
+  two separator characters before writing it. Writing it as a stream is the
+  clearest optimization this comparison found.
+* **For summaries the systems disagree.** Sweep was faster on all five fixtures
+  on macOS, by 1.1–2.0×. On Linux it was faster on `hardlink` and `sparse`,
+  while gdu was 1.9× faster on `tree`, 2.4× on `deep` and 1.1× on `wide`,
+  where the ranges overlap. The work differs here too: gdu keeps only totals in
+  this mode, and Sweep always builds its full tree.
+* **Handing over directories is the likely main cost on Linux.** A Sweep worker
+  passes each directory's listing to the one [coordinator](architecture.md#ownership-and-lifecycle)
+  thread that owns the tree. On `tree` with one worker, Linux counted 74,008
+  voluntary context switches for 37,449 directories, about two each, against
+  1,381 for gdu. With `--cores 1`, Sweep's summary took about 34 µs more per
+  directory on `tree` and 36 µs more on `deep`. `wide`, a single directory, needs
+  almost no switches, and there the tools nearly tie. No change has been tried,
+  so the possible saving is unknown.
+* **Sweep also makes more system calls per directory on Linux.** On a 28,086-entry
+  tree, `strace` counted 65,558 file calls for Sweep and 51,686 for gdu: three
+  more per directory. They are the second `openat2`, its `close` and the `fstatfs`
+  behind the [identity and automount checks](architecture.md#identity-verified-reads-platformlinux).
+  Both make one metadata call per entry. How much of the time gap the extra
+  calls cause was not measured.
+* **Small fixtures mostly measure process start-up.** On macOS gdu runs
+  `/sbin/mount` when given `--no-cross`. Without that flag its median on
+  `sparse` fell from 13.1 to 8.6 ms, still above Sweep's.
+
+### Limits of this comparison
+
+* Every run has a warm cache. Cold-cache times are not measured.
+* The fixtures are synthetic. They isolate shapes and do not represent a
+  developer's disk, so no single ratio describes either tool.
+* The default concurrency settings are not equivalent. Sweep's `--workers` counts
+  scanner threads. gdu's `--max-cores` sets Go's `GOMAXPROCS`, and gdu may run more
+  directory walkers than that.
+* The Linux figures come from a VM, not bare metal. x86-64 Linux has not
+  been measured, although the harness supports it.
+* These are command-line runs on an explicit root. They say nothing about how
+  responsive either interactive interface is, nor about what each tool scans
+  by default: `sweep scan` starts from known locations and gdu from the
+  current directory.
+
+The [raw measurements](research/gdu/README.md) hold every run, the exact commands and
+the full environment record.

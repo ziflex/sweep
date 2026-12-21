@@ -1,0 +1,250 @@
+{
+  "smoke": false,
+  "started_at": "2026-12-21T23:09:37+00:00",
+  "load_average_before": [
+    0.02978515625,
+    0.04443359375,
+    0.0517578125
+  ],
+  "host": {
+    "kernel": "Linux 7.0.0-44-generic",
+    "machine": "aarch64",
+    "logical_cpus": 4,
+    "memory_bytes": 8297721856,
+    "python": "3.14.4",
+    "os": "Ubuntu 26.04.1 LTS",
+    "cpu": "Apple CPU, model not reported",
+    "virtualization": "apple",
+    "filesystem": "ext4"
+  },
+  "limits": {
+    "nofile": [
+      1024,
+      524288
+    ],
+    "nproc": [
+      28561,
+      28561
+    ],
+    "as": [
+      "unlimited",
+      "unlimited"
+    ],
+    "data": [
+      "unlimited",
+      "unlimited"
+    ],
+    "stack": [
+      8388608,
+      "unlimited"
+    ],
+    "cpu": [
+      "unlimited",
+      "unlimited"
+    ],
+    "nice": 0,
+    "affinity_cpus": 4,
+    "cgroup_cpu.max": "unlimited",
+    "cgroup_memory.max": "unlimited"
+  },
+  "builds": {
+    "sweep": {
+      "sha256": "adde37706bc0a9d66821743a543cb1bc15e285f23f411e3cb670798c31e1693a",
+      "architecture": "aarch64",
+      "version": "sweep 0.1.0 (commit 9b804405fc00, 2026-12-21) rustc 1.100.1 linux/aarch64",
+      "source": "cargo build --locked --release",
+      "build_inputs_modified": false,
+      "commit": "9b804405fc00a5b0ee9be28c5a396aa036aafc9b"
+    },
+    "gdu": {
+      "sha256": "265a02888c25092238a38598c5c90369ee5a434fc70fe2e6e81ea2e2d24b3197",
+      "architecture": "aarch64",
+      "version": "v6.0.0",
+      "built": "Mon Dec  7 09:09:20 PM UTC 2026"
+    }
+  },
+  "concurrency": {
+    "sweep": "4 workers (default)",
+    "gdu": "GOMAXPROCS chosen by Go (default)"
+  },
+  "environment": {
+    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+    "HOME": "$WORK/home",
+    "TMPDIR": "$WORK/tmp",
+    "LC_ALL": "C"
+  },
+  "commands": {
+    "full": {
+      "sweep": [
+        "$SWEEP",
+        "scan",
+        "$WORK/FIXTURE",
+        "--json",
+        "--no-progress",
+        "--depth",
+        "100000",
+        "--top",
+        "0"
+      ],
+      "gdu": [
+        "$GDU",
+        "--config-file",
+        "/dev/null",
+        "--no-cross",
+        "--no-progress",
+        "--output-file",
+        "-",
+        "$WORK/FIXTURE"
+      ]
+    },
+    "summary": {
+      "sweep": [
+        "$SWEEP",
+        "scan",
+        "$WORK/FIXTURE",
+        "--json",
+        "--no-progress",
+        "--depth",
+        "0"
+      ],
+      "gdu": [
+        "$GDU",
+        "--config-file",
+        "/dev/null",
+        "--no-cross",
+        "--no-progress",
+        "--non-interactive",
+        "--no-color",
+        "--no-prefix",
+        "--summarize",
+        "$WORK/FIXTURE"
+      ]
+    }
+  },
+  "runs": 10,
+  "rss_floor_bytes": 12787712,
+  "fixtures": {
+    "tree": {
+      "arguments": [
+        "8",
+        "5",
+        "5"
+      ],
+      "shape": "nested directories, fanout 8, depth 5, 5 small files each",
+      "entries": 224694,
+      "files": 187245,
+      "dirs": 37449,
+      "unique_bytes": 920346624
+    },
+    "wide": {
+      "arguments": [
+        "200000"
+      ],
+      "shape": "one directory of 1-byte files",
+      "entries": 200001,
+      "files": 200000,
+      "dirs": 1,
+      "unique_bytes": 823738368
+    },
+    "deep": {
+      "arguments": [
+        "400"
+      ],
+      "shape": "one chain of nested directories, a file in each",
+      "entries": 801,
+      "files": 400,
+      "dirs": 401,
+      "unique_bytes": 3280896
+    },
+    "hardlink": {
+      "arguments": [
+        "2000",
+        "4"
+      ],
+      "shape": "10 kB files with 4 links each across 4 directories",
+      "entries": 8005,
+      "files": 8000,
+      "dirs": 5,
+      "unique_bytes": 24743936
+    },
+    "sparse": {
+      "arguments": [
+        "200",
+        "64"
+      ],
+      "shape": "sparse files of 64 MiB, one written block each",
+      "entries": 201,
+      "files": 200,
+      "dirs": 1,
+      "unique_bytes": 823296
+    }
+  },
+  "comparisons": [
+    {
+      "fixture": "tree",
+      "mode": "full",
+      "status": "valid",
+      "reason": ""
+    },
+    {
+      "fixture": "tree",
+      "mode": "summary",
+      "status": "valid",
+      "reason": ""
+    },
+    {
+      "fixture": "wide",
+      "mode": "full",
+      "status": "valid",
+      "reason": ""
+    },
+    {
+      "fixture": "wide",
+      "mode": "summary",
+      "status": "valid",
+      "reason": ""
+    },
+    {
+      "fixture": "deep",
+      "mode": "full",
+      "status": "valid",
+      "reason": ""
+    },
+    {
+      "fixture": "deep",
+      "mode": "summary",
+      "status": "valid",
+      "reason": ""
+    },
+    {
+      "fixture": "hardlink",
+      "mode": "full",
+      "status": "valid",
+      "reason": ""
+    },
+    {
+      "fixture": "hardlink",
+      "mode": "summary",
+      "status": "valid",
+      "reason": ""
+    },
+    {
+      "fixture": "sparse",
+      "mode": "full",
+      "status": "valid",
+      "reason": ""
+    },
+    {
+      "fixture": "sparse",
+      "mode": "summary",
+      "status": "valid",
+      "reason": ""
+    }
+  ],
+  "finished_at": "2026-12-21T23:10:38+00:00",
+  "load_average_after": [
+    1.30126953125,
+    0.427734375,
+    0.18701171875
+  ]
+}
