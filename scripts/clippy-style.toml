@@ -1,0 +1,8 @@
+# Applied on top of the root clippy.toml only by scripts/style.py.
+source-item-ordering = ["module"]
+module-items-ordered-within-groupings = "none"
+inherent-impl-lint-scope = "file"
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 6
+excessive-nesting-threshold = 3
+cognitive-complexity-threshold = 25
