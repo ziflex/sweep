@@ -86,11 +86,37 @@ jobs:
           done
 
   linux:
-    name: Linux x86-64 (portable and native tests, clippy, release, smoke)
-    runs-on: ubuntu-latest
+    name: Linux ${{ matrix.arch }} (portable and native tests, clippy, release, smoke)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      # Each architecture reports its own result; neither cancels the other.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-latest
+            uname: x86_64
+            elf: x86-64
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            uname: aarch64
+            elf: ARM aarch64
+    env:
+      EXPECTED_MACHINE: ${{ matrix.uname }}
+      EXPECTED_ELF: ${{ matrix.elf }}
     steps:
       - uses: actions/checkout@v4
+      - name: Record runner (architecture, CPU, kernel, glibc, filesystems)
+        run: |
+          uname -a
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          lscpu | grep -E '^(Vendor ID|Model name|CPU\(s\)):'
+          getconf GNU_LIBC_VERSION
+          echo "page size $(getconf PAGESIZE)"
+          for p in . "$RUNNER_TEMP" /tmp; do echo "$p: $(findmnt -no FSTYPE,SOURCE -T "$p")"; done
       - name: Release checker and package controls
+        # The checkers cover the Apple silicon package; one leg suffices.
+        if: matrix.arch == 'x86-64'
         run: |
           python3 -B scripts/test_release_candidate.py
           python3 -B scripts/test_release_archive.py
@@ -98,6 +124,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Third-party notice coverage (locked aarch64-apple-darwin graph)
+        if: matrix.arch == 'x86-64'
         run: python3 -B scripts/release_candidate.py --check-notices
       - name: Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
@@ -127,6 +154,15 @@ jobs:
           done
           grep -q "probe_pty: selection contract held" "$RUNNER_TEMP/native.log" \
             || { echo "::error::probe_pty did not run"; exit 1; }
+      - name: Explorer (bare sweep on a pseudoterminal)
+        # Bare `sweep` reads the runner's default targets (metadata of /tmp
+        # and /var/tmp) before quitting, so it runs only on disposable hosts.
+        shell: bash
+        run: |
+          cargo test --locked --test tui_pty -- --ignored --exact \
+            bare_sweep_on_a_terminal_opens_the_explorer 2>&1 | tee "$RUNNER_TEMP/bare.log"
+          grep -q "test bare_sweep_on_a_terminal_opens_the_explorer ... ok" "$RUNNER_TEMP/bare.log" \
+            || { echo "::error::bare sweep did not pass"; exit 1; }
       - name: Linux provider (mount fixtures, unprivileged native suite)
         # The fixtures need root; the suite runs as the runner user so the
         # permission cases execute. Any skipped case fails the step.
@@ -169,7 +205,11 @@ jobs:
         if: always()
         run: sudo scripts/linux_mounts.sh teardown "$RUNNER_TEMP/mounts"
       - name: Build
-        run: cargo build --locked --release
+        run: |
+          cargo build --locked --release
+          file target/release/sweep | tee "$RUNNER_TEMP/file.txt"
+          grep -qF ", $EXPECTED_ELF," "$RUNNER_TEMP/file.txt"
+          sha256sum target/release/sweep
       - name: CLI smoke (release binary, read-only parity)
         shell: bash
         run: |
@@ -203,6 +243,50 @@ jobs:
             n=$($B "${argv[@]}" </dev/null 2>/dev/null | LC_ALL=C grep -c $'\x1b' || true)
             echo "$args -> $n escape bytes"; test "$n" -eq 0
           done
+      - name: Controlled sample (same results on every architecture)
+        # File sizes, rankings, labels and plan status are shared expectations
+        # for both legs. Directory sizes and allocation depend on the
+        # filesystem and are not compared.
+        shell: bash
+        run: |
+          B=target/release/sweep
+          S="$RUNNER_TEMP/sample"
+          mkdir -p "$S/app/src" "$S/app/target/debug/deps" "$S/web/node_modules/pad" "$S/media"
+          printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n' >"$S/app/Cargo.toml"
+          printf 'fn main() {}\n' >"$S/app/src/main.rs"
+          printf 'Signature: 8a477f597d28d172789f06886806bc55\n' >"$S/app/target/CACHEDIR.TAG"
+          head -c 6291456 /dev/zero >"$S/app/target/debug/app"
+          head -c 3145728 /dev/zero >"$S/app/target/debug/deps/libapp.rlib"
+          printf '{"name":"web","version":"1.0.0"}\n' >"$S/web/package.json"
+          head -c 1048576 /dev/zero >"$S/web/node_modules/pad/index.js"
+          head -c 8388608 /dev/zero >"$S/media/disk.img"
+          head -c 2048 /dev/zero >"$S/notes.txt"
+          $B scan "$S" --json --no-progress | jq -e '.totals
+            | .files == 9 and .dirs == 9 and .errors == 0 and .warnings == 0 and (.lower_bound | not)'
+          $B files "$S" --min-size 0 --top 4 --json | jq -e --arg s "$S" '[.files[]
+            | [(.path | ltrimstr($s)), .logical_bytes]] == [["/media/disk.img", 8388608],
+              ["/app/target/debug/app", 6291456], ["/app/target/debug/deps/libapp.rlib", 3145728],
+              ["/web/node_modules/pad/index.js", 1048576]]'
+          $B artifacts "$S" --json --no-progress | jq -e --arg s "$S" '.accounting.reconciles
+            and ([.artifacts[] | [(.path | ltrimstr($s)), .rule]] | sort)
+              == [["/app/target", "rust.target"], ["/web/node_modules", "node.node-modules"]]'
+          $B plan "$S" --json --no-progress | jq -e --arg s "$S" '.read_only and .counts.potential == 1
+            and [.candidates[] | [(.path | ltrimstr($s)), .status, .disposition]]
+              == [["/app/target", "potential", "regenerable"]]'
+          # Run each pipeline in the foreground so pipefail catches scan failures.
+          for workers in 1 8; do
+            $B scan "$S" --json --no-progress --workers "$workers" |
+              jq -seS --argjson workers "$workers" '
+                if length != 1 then error("expected exactly one scan report") else .[0] end
+                | if .schema_version == 1 and .kind == "scan" and .scan.workers == $workers
+                    and .scan.complete == true and .scan.interrupted == false and .totals.lower_bound == false
+                  then del(.generated_at, .scan.started_at, .scan.duration_ms, .scan.workers)
+                    | del(.. | .accessed_at?)
+                  else error("expected a complete scan with \($workers) workers") end
+              ' > "$RUNNER_TEMP/scan-$workers.json"
+          done
+          diff -u "$RUNNER_TEMP/scan-1.json" "$RUNNER_TEMP/scan-8.json"
+          echo "controlled sample: shared results hold"
 
   deny:
     name: cargo-deny (advisories, licenses, bans, sources)

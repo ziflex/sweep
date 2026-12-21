@@ -13,7 +13,7 @@ confirmation on writable local APFS. The Linux explorer is read-only.
 
 Install [rustup](https://rustup.rs/) on your PATH and a native linker.
 On an Apple silicon Mac, use Apple's command line developer tools or Xcode.
-On [x86-64 Linux with glibc](docs/cli.md#linux), use your distribution's
+On [x86-64 or arm64 Linux with glibc](docs/cli.md#linux), use your distribution's
 C build tools. Scanning needs Linux 5.8 or later with `openat2` and
 `statx` mount IDs.
 
@@ -225,12 +225,13 @@ Windows is unsupported.
 
 **Proposed v1.0 targets** are macOS arm64 and Linux x86-64 and arm64.
 Release commitments depend on qualification. Current documentation covers
-Apple silicon and x86-64 Linux with glibc. The [download](#download-for-apple-silicon),
+Apple silicon and Linux with glibc on x86-64 and arm64. Linux CI runs natively
+on both architectures. To try arm64 Linux on an Apple silicon Mac, use a
+[Linux VM](docs/linux-vm.md). The [download](#download-for-apple-silicon),
 when provided, is for Apple silicon. Release notes name the macOS versions tested.
 
 | Open Linux work | What would close the gap |
 |---|---|
-| ARM64 qualification | Current Linux CI runs on x86-64. Verify builds, native filesystem and process behavior, terminal handling and safety tests on Linux arm64. |
 | Packages | The release workflow builds an Apple silicon ZIP. Provide and verify Linux packaging, license notices and install checks for each distributed target. |
 | Cross-device traversal | Define accounting for pseudo-filesystems such as procfs and sysfs and verify boundary behavior before enabling the flag. For now, name each mounted filesystem explicitly. |
 | Manual deletion | Implement a private Linux adapter and verify the [execution safeguards](docs/execution.md#guarding-the-native-operation) with disposable native fixtures. |
@@ -239,7 +240,7 @@ Apple's important-write capacity estimate and the Darwin metadata switch
 are specific to macOS. Linux reports filesystem availability through `statvfs`.
 
 - **Using Sweep** · [CLI](docs/cli.md) · [Explorer](docs/tui.md) · [Classification](docs/classification.md) · [JSON reports](docs/json-output.md)
-- **Contributing** · [Project guidelines](AGENTS.md) · [Architecture](docs/architecture.md) · [Policy](docs/policy.md) · [Performance](docs/performance.md) · [Candidate verification](docs/release-build.md)
+- **Contributing** · [Project guidelines](AGENTS.md) · [Architecture](docs/architecture.md) · [Policy](docs/policy.md) · [Performance](docs/performance.md) · [Candidate verification](docs/release-build.md) · [Linux arm64 VM](docs/linux-vm.md)
 
 [Report an issue](https://github.com/ziflex/sweep/issues) with `sweep version`,
 your OS version, CPU architecture, terminal and steps to reproduce. Use sample paths and

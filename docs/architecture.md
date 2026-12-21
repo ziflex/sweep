@@ -1106,10 +1106,13 @@ local time conversion is listed separately above.
 ### Native verification
 
 Use disposable fixtures. Run permission tests as an ordinary user. Keep
-both native CI jobs, both sanitizer jobs, Miri and cargo-deny. The
+both native CI jobs, both sanitizer jobs, Miri and cargo-deny. The Linux job
+runs natively on x86-64 and arm64 runners with the same steps. The
 [CI workflow](../.github/workflows/ci.yml) owns exact selectors, skip checks
 and release-binary CLI smoke commands. The smoke checks use the checkout
-and read target and volume metadata.
+and read target and volume metadata. A controlled sample checks file sizes,
+rankings, labels, plan status and worker determinism that every
+architecture must share.
 
 - **macOS arm64** — `cargo test --locked --test darwin` creates its own
   fixtures. The ignored qualification cases (`-- --ignored`) also read
@@ -1121,6 +1124,9 @@ and read target and volume metadata.
   `/proc/self/mountinfo`. Capacity tests may read `statvfs` figures of listed
   local mounts, never their contents. GNU `du` belongs only in the
   [qualification experiment](research/linux/ext4.md).
+- **Linux arm64 on Apple silicon** — A [Lima VM](linux-vm.md) gives a
+  native aarch64 guest with its own ext4 disk, systemd automounts and ext4
+  casefold. Run the Linux procedures there as on any disposable host.
 - **Linux mounts** — Use a disposable host with loop devices, ext4 tools
   and tmpfs. Full coverage needs systemd automounts and ext4 casefold.
   Reserve a fresh absolute `DIR` and its sibling image paths `DIR.ext4` and
