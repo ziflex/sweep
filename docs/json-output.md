@@ -327,7 +327,9 @@ stdout failure once on stderr, including the underlying error.
 
 Sweep writes a document while serializing it, so a failure partway can leave
 the beginning of one on stdout. An internal serialization error counts as a
-failed write. Nothing more of the document follows either one.
+failed write. After either error the JSON writer discards its own pending
+bytes without retrying. The CLI still flushes bytes that stdout already
+accepted and checks the result.
 
 Discard a redirected file after a stdout failure. A successful flush does
 not guarantee durable storage. A valid document can still describe an

@@ -13,15 +13,22 @@ const BUFFER: usize = 64 * 1024;
 /// Writes `v` as indented JSON followed by a newline, byte-compatible with
 /// Go's `json.Encoder` with `SetIndent("", "  ")` and `SetEscapeHTML(false)`.
 ///
-/// Part of the document may have reached `w` when this fails, whether `w` or
-/// the serialization of `v` caused it. Nothing more is written after an
-/// error. Flushing `w` is left to the caller.
-pub fn write_json<W: Write, T: Serialize>(w: W, v: &T) -> io::Result<()> {
+/// A write or serialization error can leave a partial document in `w`.
+/// This function discards its own pending bytes without retrying. The caller
+/// must check the final flush of `w`, which may still hold accepted bytes.
+///
+/// Passing a buffered writer by value would lose any error on drop.
+///
+/// ```compile_fail,E0308
+/// let out = std::io::BufWriter::new(Vec::new());
+/// sweep::report::write_json(out, &42).unwrap();
+/// ```
+pub fn write_json<W: Write + ?Sized, T: Serialize>(w: &mut W, v: &T) -> io::Result<()> {
     let mut out = BufWriter::with_capacity(BUFFER, w);
     let result = serialize(&mut out, v);
     // Dropping the buffer would retry a failed write, and flushing it would
     // also flush `w`. Taking it apart does neither.
-    let (mut w, tail) = out.into_parts();
+    let (w, tail) = out.into_parts();
     result?;
 
     w.write_all(&tail.map_err(io::Error::other)?)

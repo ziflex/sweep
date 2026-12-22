@@ -612,6 +612,27 @@ impl std::io::Write for Limited {
 }
 
 #[test]
+fn caller_observes_a_buffered_write_failure_on_flush() {
+    use std::io::{BufWriter, ErrorKind, Write};
+
+    let res = scan_fs(fixture(), &["/data"]);
+    let report = report::build_scan(&res, full_tree(), &meta());
+    let doc = json_in_memory(&report);
+    let sink = Limited::new(doc.len() - 1, ErrorKind::StorageFull);
+    let mut out = BufWriter::with_capacity(doc.len() + 1, sink);
+
+    report::write_json(&mut out, &report).unwrap();
+    assert!(out.get_ref().bytes.is_empty());
+    assert_eq!(out.buffer(), doc.as_bytes());
+
+    let error = out.flush().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::StorageFull);
+    let (sink, pending) = out.into_parts();
+    assert_eq!(sink.failures, 1);
+    assert_eq!(pending.unwrap(), b"\n");
+}
+
+#[test]
 fn a_failed_write_ends_the_document_and_keeps_its_error() {
     use std::io::ErrorKind::{BrokenPipe, StorageFull};
 
