@@ -60,6 +60,26 @@ absolute for qualification. Sweep assumes the process environment is stable
 during capture. It neither enumerates the environment nor takes an atomic
 system snapshot.
 
+### Discovery without a home
+
+With [explicit paths](cli.md#home-and-explicit-paths), `artifacts`, `plan`
+and `explore` still resolve locations for classification. If `HOME` is
+unset, empty or relative, Sweep omits defaults and file reads that depend
+on it. It never searches for a replacement home. In particular, a local
+`.npmrc` or `.config` directory cannot become user configuration by accident.
+
+Independent settings still apply in the usual order. For example,
+`NPM_CONFIG_USERCONFIG` can select a file, and an absolute cache path in it
+still works. A value starting with `~/` needs a home. On Linux, an absolute
+`XDG_CONFIG_HOME` can select `user-dirs.dirs`, where absolute entries still
+work and entries starting with `$HOME/` need a home. Sweep preserves native
+home bytes when joining paths to the text read from these files.
+
+Probes remain opt-in and planning stays passive. A lower priority answer
+can help classification even when Sweep could not check a user file.
+The missing input remains a [gap in live evidence](qualification.md#registry-comparison).
+It does not change the coverage of the requested scan.
+
 ### Configuration files (read passively, never executed)
 
 * **Go** uses `GOENV` (`off` disables the file), otherwise
@@ -67,10 +87,13 @@ system snapshot.
   `$XDG_CONFIG_HOME/go/env` or `~/.config/go/env` on Linux. The first exact
   `KEY=VALUE` for each applicable Go key wins, verbatim. The derived module
   cache depends on the first GOPATH entry when GOMODCACHE has no answer.
+  Go also splits its default `~/go`, so a colon in `HOME` ends that entry.
 * **npm and pnpm** share `npm_config_userconfig` / `NPM_CONFIG_USERCONFIG`,
   otherwise `~/.npmrc`. Use the last top-level `cache` and `store-dir`
   assignments before the first section. Strip matching quotes and expand
-  `~/`. Do not evaluate `${…}` interpolation.
+  `~/`. As in npm, the text after `~/` can be absolute: `~//cache` means
+  `/cache`, unlike in [Sweep's own arguments](cli.md#home-and-explicit-paths).
+  Do not evaluate `${…}` interpolation.
 * **Homebrew** uses the last literal `HOMEBREW_CACHE` assignment. A nonempty
   environment answer skips both brew files and affects no other file.
   Otherwise check `$XDG_CONFIG_HOME/homebrew/brew.env` or

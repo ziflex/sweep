@@ -485,8 +485,9 @@ fn run_session(
     signals: &CancelToken,
 ) -> Result<i32, TuiError> {
     // Drop order on every path (return, `?`, unwinding) is the reverse of
-    // declaration: runtime (cancels work), input (stops its thread), guard
-    // (restores the terminal).
+    // declaration: runtime (cancels work), input (stops its thread, with a
+    // bounded wait), guard (restores the terminal). A panic on this thread
+    // restores earlier, in the hook.
     let mut guard = terminal::TerminalGuard::enter(out, session.clone(), slot.clone())?;
     let input = input::InputThread::spawn()?;
     let size = guard.terminal.size()?;
@@ -539,7 +540,7 @@ where
             slot.sweep_presented();
         }
         match rt.next_input(input, signals, None, std::convert::identity) {
-            Next::Msg(m) => rt.handle(m),
+            Next::Msg(m) => deliver(rt, terminal, m).map_err(|e| TuiError::Terminal(e.into()))?,
             Next::Timeout => {}
             Next::InputClosed => return Err(TuiError::InputClosed),
         }
@@ -549,7 +550,9 @@ where
                 break;
             }
             match rt.next_input(input, signals, Some(Duration::ZERO), std::convert::identity) {
-                Next::Msg(m) => rt.handle(m),
+                Next::Msg(m) => {
+                    deliver(rt, terminal, m).map_err(|e| TuiError::Terminal(e.into()))?
+                }
                 Next::Timeout => break,
                 Next::InputClosed => return Err(TuiError::InputClosed),
             }
@@ -558,6 +561,23 @@ where
             return Ok(code);
         }
     }
+}
+
+/// Hands one message to the runtime. Crossterm reports a waiting key before
+/// a waiting resize, so while a deletion prompt is open the resize is applied
+/// first: a key never confirms a choice drawn for another terminal size.
+fn deliver<B: Backend>(rt: &mut Runtime, terminal: &Terminal<B>, msg: Msg) -> Result<(), B::Error> {
+    if matches!(msg, Msg::Key(_)) && rt.app.sweep.page == sweep::Page::Confirm {
+        let size = terminal.size()?;
+
+        if (size.width, size.height) != rt.app.size {
+            rt.handle(Msg::Resize(size.width, size.height));
+        }
+    }
+
+    rt.handle(msg);
+
+    Ok(())
 }
 
 /// Drives a [`Runtime`] against ratatui's `TestBackend` with synthetic
@@ -735,14 +755,14 @@ mod tests {
             },
             measure: state::Measure::Allocated,
             min_size: 0,
-            home: PathBuf::from("/home/u"),
+            home: "/home/u".into(),
             now: std::time::SystemTime::UNIX_EPOCH,
             theme: crate::tui::Theme::Mono,
             platform: crate::platform::Platform::Darwin,
         };
         let env = DriverEnv {
             platform: crate::platform::Platform::Darwin,
-            home: PathBuf::from("/home/u"),
+            home: "/home/u".into(),
             getenv: Arc::new(|_: &str| None),
             read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
             probe: Arc::new(|_, _, _| None),

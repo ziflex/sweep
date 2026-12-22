@@ -576,11 +576,11 @@ class Notices(unittest.TestCase):
         self.assertLess(text.index("\nOpen obligations\n"), text.index("\nRust crates\n"))
 
     def test_parse_tree(self):
-        text = ("sweep v0.1.0 (/somewhere/sweep)\nalpha v1.0.0\nbeta v2.0.0 (proc-macro)\n"
+        text = ("sweep-disk v0.1.0 (/somewhere/sweep)\nalpha v1.0.0\nbeta v2.0.0 (proc-macro)\n"
                 "alpha v1.0.0 (*)\nbeta v2.0.0 (proc-macro) (*)\n\n")
         self.assertEqual(archive.parse_tree(text), {("alpha", "1.0.0"), ("beta", "2.0.0")})
         for bad in ("alpha v1.0.0\n", "other v0.1.0 (/x)\n", "alpha 1.0.0\n",
-                    "sweep v0.1.0 (/x)\nalpha v1.0.0 (git+https://x)\n"):
+                    "sweep-disk v0.1.0 (/x)\nalpha v1.0.0 (git+https://x)\n"):
             with self.assertRaisesRegex(Failure, "^dependency graph$"):
                 archive.parse_tree(bad)
 
@@ -604,6 +604,9 @@ class Repository(unittest.TestCase):
         inventory = archive.load_inventory((ROOT / "packaging/third-party.toml").read_text())
         manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
         archive.check_lockfile(inventory, (ROOT / "Cargo.lock").read_text(), manifest)
+        wrong = (ROOT / "Cargo.lock").read_text().replace('name = "sweep-disk"', 'name = "other"')
+        with self.assertRaisesRegex(Failure, "^lockfile workspace version$"):
+            archive.check_lockfile(inventory, wrong, manifest)
         pin = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
         self.assertEqual(inventory["std"]["toolchain"], pin)
         with self.assertRaisesRegex(Failure, "^lockfile workspace version$"):
@@ -627,7 +630,7 @@ class Repository(unittest.TestCase):
         self.assertIn(f"{PKG}.zip: OK", guide)
         flat = " ".join(guide.split())
         for phrase in ("bypasses the Trash", "no backup, rollback or undo", "quarantine",
-                       "cargo uninstall sweep", "which -a sweep", "sudo", "only read",
+                       "cargo uninstall sweep-disk", "which -a sweep", "sudo", "only read",
                        "Developer ID", "notarized", "Gatekeeper", "before you extract",
                        f"Built from commit {REVISION}", f"git checkout --detach {REVISION}",
                        "cargo install --locked --path .", "cannot show who published"):
@@ -742,7 +745,7 @@ class Repository(unittest.TestCase):
 
 class Graph(unittest.TestCase):
     def test_colour_is_rejected_and_never_requested(self):
-        coloured = "sweep v9.8.7 (/checkout)\nitoa v1.0.0 \x1b[33m(*)\x1b[39m\n"
+        coloured = "sweep-disk v9.8.7 (/checkout)\nitoa v1.0.0 \x1b[33m(*)\x1b[39m\n"
         with self.assertRaises(Failure) as caught:
             archive.parse_tree(coloured)
         self.assertEqual(str(caught.exception), "dependency graph")
@@ -754,7 +757,7 @@ class Graph(unittest.TestCase):
             seen.append(env.get("CARGO_TERM_COLOR"))
             if "metadata" in args:
                 return b'{"packages": []}'
-            return b"sweep v9.8.7 (/checkout)\nitoa v1.0.0\nitoa v1.0.0 (*)\n"
+            return b"sweep-disk v9.8.7 (/checkout)\nitoa v1.0.0\nitoa v1.0.0 (*)\n"
 
         with patch.object(release_candidate, "run", fake_run):
             graph, linked, details, dirs = release_candidate.dependency_graph(

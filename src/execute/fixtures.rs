@@ -1006,14 +1006,14 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
         },
         measure: Measure::Allocated,
         min_size: 0,
-        home: home.to_owned(),
+        home: home.to_owned().into(),
         now: std::time::SystemTime::UNIX_EPOCH,
         theme: crate::tui::Theme::Mono,
         platform: crate::platform::Platform::Darwin,
     };
     let env = DriverEnv {
         platform: crate::platform::Platform::Darwin,
-        home: home.to_owned(),
+        home: home.to_owned().into(),
         getenv: Arc::new(|_| None),
         read_file: Arc::new(|_, _| Ok(crate::targets::ConfigRead::absent())),
         probe: Arc::new(|_, _, _| panic!("unexpected probe")),

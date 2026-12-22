@@ -315,15 +315,27 @@ sum the figures of entries with the same `device`.
 | Code | Meaning |
 |---|---|
 | 0 | success (including scans limited by permissions; see `scan.complete`) |
-| 1 | Error, including a missing explicit path, nothing to scan, an unreadable volume list (`disk` without paths), an internal error or a failed stdout write or flush. |
+| 1 | Error, including an unavailable required home, a missing explicit path, nothing to scan, an unreadable volume list (`disk` without paths), an internal error or a failed stdout write or flush. |
 | 2 | usage error (bad flag, unparsable size, `--follow-symlinks`, ...) |
 | 130 | Interrupted. During traversal, `scan` and `files` can emit a partial document with `scan.interrupted` set. Discovery can stop before output. Do not expect partial `artifacts` or `plan` documents. |
+
+If a command [requires a home](cli.md#home-and-explicit-paths) and `HOME`
+is unset, empty or relative, Sweep leaves stdout empty, even with `--json`.
+One diagnostic on stderr names the reason and asks for an absolute path
+without echoing the value. Argument validation comes first. Usage errors
+keep exit 2, and help and version work with any `HOME`.
 
 Sweep checks writes and the final stdout flush for reports, help and version.
 A broken pipe leaves the command's status unchanged and adds no diagnostic.
 For other output failures, Sweep changes exit 0 to 1 and preserves exits 1,
 2 and 130. It prints the command's diagnostics first, then reports the first
 stdout failure once on stderr, including the underlying error.
+
+Sweep writes a document while serializing it, so a failure partway can leave
+the beginning of one on stdout. An internal serialization error counts as a
+failed write. After either error the JSON writer discards its own pending
+bytes without retrying. The CLI still flushes bytes that stdout already
+accepted and checks the result.
 
 Discard a redirected file after a stdout failure. A successful flush does
 not guarantee durable storage. A valid document can still describe an

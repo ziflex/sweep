@@ -117,12 +117,9 @@ fn serve<P: sweep::platform::Provider>(
 ) -> i32 {
     use std::io::IsTerminal;
     use std::os::fd::AsFd;
-    use std::path::PathBuf;
     use sweep::cli::{self, Deps};
 
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let home = sweep::Home::new(std::env::var_os("HOME"));
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let mut err = std::io::stderr();

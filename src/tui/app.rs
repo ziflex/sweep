@@ -109,7 +109,7 @@ pub struct Config {
     pub measure: Measure,
     /// Initial explorer filter threshold.
     pub min_size: u64,
-    pub home: PathBuf,
+    pub home: crate::Home,
     pub now: SystemTime,
     /// Resolved once at interactive startup.
     pub theme: super::Theme,
@@ -665,7 +665,11 @@ impl App {
             .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
             .unwrap_or(0);
         App {
-            home: cfg.home.as_os_str().as_bytes().to_vec(),
+            home: cfg
+                .home
+                .path()
+                .map(|p| p.as_os_str().as_bytes().to_vec())
+                .unwrap_or_default(),
             now_ns,
             theme: cfg.theme,
             platform: cfg.platform,

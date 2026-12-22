@@ -5,7 +5,7 @@ use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_mai
 use std::path::PathBuf;
 use std::time::SystemTime;
 use sweep::platform::{Kind, Meta};
-use sweep::report::{self, Meta as ReportMeta, Options};
+use sweep::report::{self, Meta as ReportMeta, Options, TextOptions};
 use sweep::storage::{ChildSpec, RootRecord, RootStatus, ScanBuilder, ScanInfo, State};
 
 const FANOUT: usize = 8;
@@ -126,17 +126,14 @@ fn finalize(c: &mut Criterion) {
         ScanInfo::default(),
     );
     let meta = ReportMeta::new("bench", SystemTime::UNIX_EPOCH);
+    let options = Options {
+        depth: 2,
+        top: 20,
+        ..Options::default()
+    };
     g.bench_function("report_depth2_json", |bch| {
         bch.iter(|| {
-            let r = report::build_scan(
-                &res,
-                Options {
-                    depth: 2,
-                    top: 20,
-                    ..Options::default()
-                },
-                &meta,
-            );
+            let r = report::build_scan(&res, options, &meta);
             let mut out = Vec::with_capacity(64 << 10);
             report::write_json(&mut out, &r).unwrap();
             out
@@ -156,6 +153,29 @@ fn finalize(c: &mut Criterion) {
         })
     });
     g.finish();
+
+    // Reuse the report to measure the work each renderer repeats below the root.
+    let report = report::build_scan(&res, options, &meta);
+    repeated_render(c, &report);
+}
+
+fn repeated_render(c: &mut Criterion, report: &report::ScanReport<'_>) {
+    let mut group = c.benchmark_group("render_depth2");
+    group.bench_function("json", |b| {
+        b.iter(|| {
+            let mut out = Vec::with_capacity(64 << 10);
+            report::write_json(&mut out, report).unwrap();
+            out
+        })
+    });
+    group.bench_function("text", |b| {
+        b.iter(|| {
+            let mut out = Vec::with_capacity(64 << 10);
+            report::write_scan_text(report, &mut out, &TextOptions::default()).unwrap();
+            out
+        })
+    });
+    group.finish();
 }
 
 criterion_group!(benches, finalize);

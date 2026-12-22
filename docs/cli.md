@@ -16,9 +16,23 @@ From a checkout, use `cargo build --locked --release` to build
 `./target/release/sweep` or `cargo install --locked --path .` to install it.
 Check the build with `sweep version`.
 
-Use `cargo uninstall sweep` for a Cargo installation. If you chose a custom
+Use `cargo uninstall sweep-disk` for a Cargo installation. If you chose a custom
 root, supply the same `--root DIR` to install and uninstall. Building in the
 checkout alone does not install a command on your path.
+
+Sweep is not on crates.io yet. Until this page gives a registry command, do
+not install a crate named `sweep-disk` from there. A checkout install already
+uses that package name. The command and Rust library are named `sweep`. Only
+the CLI is supported as a product.
+
+Before migrating, check `which -a sweep` and `cargo install --list`
+(add `--root DIR` for a custom prefix). Match the listed package, source
+path or Git URL and its indented `sweep` executable to your earlier
+ziflex/sweep checkout. Only if it is that older package registered as
+`sweep`, run `cargo uninstall sweep` in the same prefix, then install the
+new package. The registry package named `sweep` is unrelated. Leave any
+unknown command, manual copy or Homebrew install alone. Use a fresh
+`--root DIR` and run `DIR/bin/sweep` if there is a conflict.
 
 A release that provides the [Apple silicon download](../README.md#download-for-apple-silicon)
 needs no Rust. Check it with `shasum -a 256 -c SHA256SUMS` before you
@@ -40,7 +54,7 @@ the tap with `brew untap ziflex/sweep`.
 Homebrew, manual and Cargo copies can coexist on your PATH. List them in the
 order the shell tries them with `which -a sweep`, and check the first with
 `sweep version`. Remove the manual copy with `rm "$HOME/.local/bin/sweep"`
-and the Cargo copy with `cargo uninstall sweep`.
+and the Cargo copy with `cargo uninstall sweep-disk`.
 
 ## Choosing a command
 
@@ -55,6 +69,34 @@ and the Cargo copy with `cargo uninstall sweep`.
 | `sweep targets` | Takes no paths | [Registered locations](targets.md), sources and presence |
 | `sweep disk [PATH...]` | Home volume and external local volumes (Linux: local filesystems under `/media`, `/mnt`, `/run/media/$USER`) | Free now, capacity and usage per volume |
 | `sweep version` | Takes no paths | Package version, available build metadata and platform |
+
+### Home and explicit paths
+
+On macOS and Linux, Sweep reads `HOME` once at startup. An unset, empty
+or relative value cannot select a scan scope. Bare `sweep`, `targets` and
+every command that takes paths but receives none then
+[exit 1](json-output.md#exit-codes) before discovery, volume lookup, scanning
+or terminal setup. An absolute path keeps its native bytes. A missing or
+inaccessible directory follows the usual filesystem rules.
+
+To scan the working directory explicitly, include the dot even when
+`HOME` is unavailable.
+
+```sh
+sweep files --json --min-size 0 .
+```
+
+In a path or `--exclude` pattern, a literal `~` or `~` followed by one or
+more slashes requires an absolute home. Quote these arguments to pass them
+directly to Sweep. One such argument with no usable home rejects the whole
+request, even if the first path is valid. Names like `~project` stay literal.
+
+`'~//'` means the home itself. Both `'~/cache'` and `'~///cache'` mean
+the same directory under it. This rule consumes only the slashes immediately
+after the tilde. It leaves `..` and other path components alone. In
+`--exclude '~/cache/*.log'`, glob syntax applies only to `cache/*.log`.
+For example, a home named `dev[1]` matches that exact name and leaves a
+sibling named `dev1` alone.
 
 ## Linux
 

@@ -371,13 +371,21 @@ report::units::tests::count_format
 report::units::tests::durations_match_go
 report::units::tests::quoting_matches_go
 report::units::tests::rfc3339
+report::units::tests::rfc3339_matches_reference_at_edges
 report::units::tests::size_format
 report::units::tests::size_parse
+
+C formatting-spread Compare timestamps with the replaced formatter over a wide fixed walk of safe integer arithmetic. The edge comparison and rfc3339 stay under Miri.
+report::units::tests::rfc3339_matches_reference_over_the_range
+
+A listing-poll Decide when the scan coordinator polls for a listing: failed polls double the waits skipped up to a bound, a success resets them, and a listing that is already there changes nothing.
+scanner::coordinator::tests::failed_polls_back_off_until_one_succeeds
 
 A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.
 scanner::exclude::tests::bad_patterns
 scanner::exclude::tests::go_filepath_match_cases
 scanner::exclude::tests::invalid_utf8_names
+scanner::exclude::tests::literal_home_and_glob_suffix_survive_replay
 scanner::exclude::tests::name_vs_full_path
 
 A locate Follow raw paths, aliases, placeholders and chained attachments across overlapping roots.
@@ -463,6 +471,10 @@ A query-worker Transfer queries across threads and exercise panic recovery, supe
 tui::query::tests::failing_query_becomes_a_failed_answer_and_the_worker_survives
 tui::query::tests::shutdown_ends_the_worker_thread
 tui::query::tests::worker_answers_latest_query
+
+A input-shutdown Stop the input thread while its source is responsive and while it is blocked in a read, using gates.
+tui::input::tests::a_thread_blocked_in_a_read_does_not_hold_up_shutdown
+tui::input::tests::shutdown_joins_a_responsive_thread
 
 A restoration Exercise claims, in-flight operations, deadlines and repeated restoration using pipes.
 tui::terminal::tests::a_claim_waits_for_the_operation_in_flight_and_refuses_later_ones
@@ -554,6 +566,7 @@ targets::probe::tests::timeout_kills_and_reaps
 targets::tests::exec_probe_hardening
 
 native precedence Target defaults, registry contents and override outcomes are ordinary configuration assertions. Parsing and parallel callbacks run separately.
+targets::tests::a_colon_in_home_ends_the_default_gopath_as_it_does_for_go
 targets::tests::caution_notes
 targets::tests::defaults
 targets::tests::env_beats_config_and_goenv_variable_is_honoured
@@ -573,6 +586,7 @@ targets::tests::tool_probes
 targets::tests::whitespace_only_env_counts_as_unset
 
 native app The real Engine fixture reads the realtime clock. Keep state transitions in native tests and ASan.
+scanner::exclude::tests::a_scan_keeps_its_home_exclusions_for_replay
 tui::app::tests::an_analysis_of_another_result_is_never_installed
 tui::app::tests::details_are_a_modal_on_narrow_terminals_and_a_panel_on_wide_ones
 tui::app::tests::filter_form_captures_text_and_never_changes_totals
@@ -593,6 +607,11 @@ tui::terminal::tests::a_failed_write_is_reported_once
 A registry-observation Check key selection, input ownership, parser boundaries, historical provenance and independent contradictions.
 targets::tests::registry_shadowing_and_derived_dependencies
 targets::tests::observation_gaps_are_typed_and_local
+targets::tests::unavailable_home_does_not_supply_configuration_or_targets
+targets::tests::native_home_bytes_survive_configuration_and_probe_selection
+qualify::tests::independent_home_observations_preserve_gaps_and_confirmed_changes
+qualify::tests::each_candidate_gets_its_own_home_observation
+qualify::tests::missing_home_does_not_hide_a_lost_protected_location
 targets::tests::linux_invalid_xdg_values_fall_back_with_a_gap
 qualify::tests::registry_provenance_and_historical_fallback
 qualify::tests::registry_gap_keeps_drift_protection_and_mount_evidence
@@ -658,6 +677,7 @@ tui::sweep::tests::queued_tab_cannot_arm_a_newly_drawn_prompt
 tui::sweep::tests::first_call_uncertainty_is_not_no_effect
 
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
+tui::sweep::tests::a_waiting_resize_resets_the_choice_before_a_key_confirms_it
 tui::sweep::tests::refresh::boundaries::aliased_file_removal_preserves_other_excluded_links
 tui::sweep::tests::refresh::boundaries::details_cannot_enter_review_from_the_provisional_frame
 tui::sweep::tests::refresh::boundaries::excluded_mark_cannot_expand_to_a_measured_tree
@@ -688,6 +708,7 @@ tui::sweep::tests::refresh::provisional_lists_preserve_unknown_sizes_and_reject_
 tui::sweep::tests::refresh::quitting_while_browsing_never_waits_for_the_refresh_read
 tui::sweep::tests::refresh::removed_explicit_root_disappears_and_recreated_path_returns_unmarked
 tui::sweep::tests::refresh::removed_nested_tree_also_hides_its_matching_excluded_row
+tui::sweep::tests::refresh::unavailable_home_preserves_explicit_scope_on_mandatory_refresh
 tui::sweep::tests::refresh::search_details_never_transfer_to_a_replacement_or_the_next_match
 tui::sweep::tests::refresh::temporary_measure_for_shared_allocations_respects_later_input
 tui::sweep::tests::refresh::volume_figures_require_a_fresh_lookup_after_manual_sweep

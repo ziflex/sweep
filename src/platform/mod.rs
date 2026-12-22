@@ -466,6 +466,12 @@ pub trait Provider: Send + Sync + 'static {
     /// An open directory. Dropping it releases the underlying descriptor.
     type Dir: DirReader;
 
+    /// Whether the scanner polls briefly for the next listing before it
+    /// blocks. Worth it where blocking and waking a thread costs more than
+    /// reading a small directory. Set it from measurements only (see
+    /// docs/performance.md, *Listing hand-over*).
+    const POLL_LISTINGS: bool = false;
+
     /// Resolves a requested root: makes it absolute, resolves symbolic links
     /// in every component **except the last**, and `lstat`s the result.
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError>;
@@ -494,6 +500,8 @@ pub trait Provider: Send + Sync + 'static {
 /// that mutate an in-memory filesystem while an engine scans it).
 impl<P: Provider> Provider for std::sync::Arc<P> {
     type Dir = P::Dir;
+
+    const POLL_LISTINGS: bool = P::POLL_LISTINGS;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
         (**self).resolve_root(path)
@@ -527,6 +535,31 @@ pub trait DirReader: Send {
     /// their metadata. Returns `Ok(true)` if more entries may follow. On a
     /// mid-listing failure the entries read so far stay in `out`.
     fn read_batch(&mut self, out: &mut Listing, max: usize) -> Result<bool, FsError>;
+}
+
+/// Parse the macOS backend before any native provider is constructed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DarwinBackend {
+    /// `readdir` + `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` per entry.
+    Fstatat,
+    /// `getattrlistbulk(2)`: names and attributes of many entries per call
+    /// (directories are re-examined with `fstatat`). The default: equivalent
+    /// results, 1.5–2× faster on real trees (docs/performance.md).
+    #[default]
+    Bulk,
+}
+
+impl std::str::FromStr for DarwinBackend {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "fstatat" => Ok(DarwinBackend::Fstatat),
+            "bulk" => Ok(DarwinBackend::Bulk),
+            _ => Err(format!(
+                "unknown metadata backend {s:?} (use fstatat or bulk)"
+            )),
+        }
+    }
 }
 
 /// The operating system whose conventions a run follows: registry tables,

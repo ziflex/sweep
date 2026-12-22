@@ -39,30 +39,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// How entry metadata is obtained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Backend {
-    /// `readdir` + `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` per entry.
-    Fstatat,
-    /// `getattrlistbulk(2)`: names and attributes of many entries per call
-    /// (directories are re-examined with `fstatat`). The default: equivalent
-    /// results, 1.5–2× faster on real trees (docs/performance.md).
-    #[default]
-    Bulk,
-}
-
-impl std::str::FromStr for Backend {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "fstatat" => Ok(Backend::Fstatat),
-            "bulk" => Ok(Backend::Bulk),
-            _ => Err(format!(
-                "unknown metadata backend {s:?} (use fstatat or bulk)"
-            )),
-        }
-    }
-}
+pub use super::DarwinBackend as Backend;
 
 /// Mount points known when the provider was created, grouped by the
 /// directory that contains them.

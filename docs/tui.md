@@ -927,7 +927,9 @@ to find a listed file even when its size is unknown.
   worker, releases the driver's channels and marks the runtime closed so
   late events are ignored. It never joins a thread that may be blocked in a
   kernel call: a cancelled read finishes on the engine's pool and its result
-  is discarded. The input thread polls with a 200 ms timeout and is joined.
+  is discarded. The input thread polls with a 200 ms timeout and normally
+  ends before the terminal is restored. If a terminal `read` blocks it, the
+  explorer leaves it behind after one second and exits.
   During target discovery, Ctrl+C cancels the current generation's
   [tool probes](targets.md#tool-queries--opt-in---probe) even while the
   explorer stays open. Press `r` to retry with fresh discovery. Quitting
@@ -963,6 +965,10 @@ to find a listed file even when its size is unknown.
   (`sweep explore ~ 2>errors.log`) the escape sequences still go to the
   terminal and the log receives none (`tests/tui_pty.rs`). Crossterm
   continues to watch SIGWINCH for resizes.
+* A key and a resize that arrive together both take effect without further
+  input. Crossterm reports the key first. The Sweep confirmation therefore
+  compares the terminal's size before it takes a key, and a changed size
+  [resets the choice](execution.md#confirmation-boundary) first.
 * Not recoverable: SIGKILL and SIGSTOP leave the terminal in raw mode on the
   alternate screen; `reset` or `stty sane` repairs it. Restoration is best
   effort: a write to the terminal can block in the kernel (flow control, a

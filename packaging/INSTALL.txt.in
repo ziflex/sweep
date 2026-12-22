@@ -110,7 +110,10 @@ list every copy on your PATH, in the order the shell tries them:
 
     which -a sweep
 
-Remove a Cargo copy with "cargo uninstall sweep". Remove this manual copy
+Check "cargo install --list" first. Remove the current Cargo package with
+"cargo uninstall sweep-disk". Only use "cargo uninstall sweep" for a
+confirmed older Sweep checkout. Leave unrelated commands alone.
+Remove this manual copy
 as shown under Uninstall.
 
 

@@ -108,7 +108,7 @@ def published(tag, *, event=True):
                 and revision == os.environ["GITHUB_SHA"], "release or tag moved")
     manifest = api(f"contents/Cargo.toml?ref={revision}")
     package = tomllib.loads(base64.b64decode(manifest["content"]).decode())["package"]
-    require(package["name"] == "sweep" and package["version"] == version, "tag/package mismatch")
+    require(package["name"] == archive.CARGO_PACKAGE and package["version"] == version, "tag/package mismatch")
 
     assets = release["assets"]
     require(len(assets) == 2, "expected only ZIP and SHA256SUMS")

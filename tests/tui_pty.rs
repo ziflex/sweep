@@ -9,9 +9,12 @@
 #![allow(clippy::disallowed_methods)] // builds its own fixtures
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, bounded, unbounded};
+#[cfg(target_os = "linux")]
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::io::ioctl_fionread;
 use rustix::process::{Pid, Signal, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use rustix::termios::{Termios, Winsize, tcgetattr, tcsetwinsize};
+use rustix::termios::{Action, Termios, Winsize, tcflow, tcgetattr, tcsetwinsize};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -199,6 +202,83 @@ fn linux_live_inspection_reports_and_restores() {
     }
 }
 
+/// Waits until the explorer has read everything typed so far.
+fn wait_input_read(pty: &Pty) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        // On Linux typed bytes reach the terminal's queue asynchronously;
+        // polling it delivers the ones still on their way.
+        #[cfg(target_os = "linux")]
+        rustix::event::poll(
+            &mut [PollFd::new(&pty.slave, PollFlags::IN)],
+            Some(&Timespec::default()),
+        )
+        .unwrap();
+
+        if ioctl_fionread(&pty.slave).unwrap() == 0 {
+            return;
+        }
+
+        assert!(Instant::now() < deadline, "typed keys were not read");
+        std::thread::yield_now();
+    }
+}
+
+/// A key and a resize that arrive together both take effect without further
+/// input. Crossterm's default source reported only the first of them: the key
+/// then waited for the next one, or the resize was lost.
+#[test]
+fn a_key_and_a_resize_arriving_together_both_act() {
+    let (_d, h) = home();
+    let mut pty = Pty::open(120, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&h)
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_for(b"big.bin");
+    // Details are a side panel only from 120 columns.
+    pty.send(b"i");
+    pty.wait_screen(120, 30, |s| {
+        s.contains("Details") && s.contains("allocated · sort")
+    });
+
+    // Hold the input thread between two polls: the next frame blocks in its
+    // write, and more keys than the event loop takes before that frame (65)
+    // plus the input channel (64) leave the thread waiting to hand one over.
+    tcflow(&pty.slave, Action::OOff).unwrap();
+    fill_output(&pty.path);
+    pty.send(&[b'j'; 200]);
+    wait_input_read(&pty);
+
+    tcsetwinsize(
+        &pty.slave,
+        Winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    kill_process(Pid::from_child(&child), Signal::WINCH).unwrap();
+    pty.send(b"m");
+
+    // Both wait for the thread's next poll. Nothing else is typed.
+    tcflow(&pty.slave, Action::OOn).unwrap();
+    pty.wait_screen(100, 30, |s| {
+        s.contains("logical · sort") && !s.contains("Details")
+    });
+
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
 #[test]
 fn ctrl_c_and_quit_leave_a_sane_terminal() {
     let (_d, h) = home();
@@ -241,6 +321,50 @@ fn sigterm_restores_the_terminal_and_exits_130() {
         .args(["-TERM", &child.id().to_string()])
         .status()
         .unwrap();
+    let status = wait_exit(child);
+    pty.drain();
+    assert_eq!(status.code(), Some(130));
+    assert_restored(&pty, &before);
+}
+
+/// Waits until the child has read everything sent to the terminal. On Linux
+/// a write to the master reaches the line discipline from a kernel worker,
+/// which `poll` on the slave completes first, so "not readable" always means
+/// "already read".
+fn wait_consumed(pty: &Pty) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let deadline = Instant::now() + WAIT;
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    while poll(&mut [PollFd::new(&pty.slave, PollFlags::IN)], Some(&now)).unwrap() > 0 {
+        assert!(Instant::now() < deadline, "the input was not read");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn sigterm_exits_while_a_terminal_read_is_blocked() {
+    // The start of an escape sequence (Alt+[ sends just this) is not an
+    // event yet: crossterm goes back to a `read` without a timeout, and no
+    // key follows to end it. The input thread cannot notice the stop flag.
+    let (_d, h) = home();
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&h)
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_for(b"big.bin");
+    pty.send(b"\x1b[");
+    wait_consumed(&pty);
+
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
     let status = wait_exit(child);
     pty.drain();
     assert_eq!(status.code(), Some(130));
@@ -778,14 +902,14 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         },
         measure: Measure::Allocated,
         min_size: 0,
-        home: PathBuf::from("/home/u"),
+        home: "/home/u".into(),
         now: std::time::SystemTime::now(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     };
     let env = DriverEnv {
         platform: sweep::platform::Platform::Darwin,
-        home: PathBuf::from("/home/u"),
+        home: "/home/u".into(),
         getenv: Arc::new(|_: &str| None),
         read_file: Arc::new(|_, _| Ok(sweep::targets::ConfigRead::absent())),
         probe: Arc::new(|_, _, _| None),
@@ -1453,4 +1577,66 @@ fn cleanup_review_restores_the_terminal_without_mutation() {
     pty.drain();
     assert_restored(&pty, &before);
     assert_eq!(std::fs::read(&artifact).unwrap(), before_bytes);
+}
+
+#[test]
+fn unavailable_home_rejects_defaults_before_terminal_setup_and_allows_explicit_browsing() {
+    let (_dir, h) = home();
+
+    for (args, value, reason) in [
+        (&[][..], None, "unset"),
+        (&["explore"][..], Some(""), "empty"),
+        (
+            &["explore", "proj", "~//proj"][..],
+            Some("proj"),
+            "relative",
+        ),
+    ] {
+        let mut pty = Pty::open(100, 30);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let mut cmd = sweep(&h);
+        cmd.env_remove("HOME");
+
+        if let Some(v) = value {
+            cmd.env("HOME", v);
+        }
+
+        let mut child = cmd
+            .args(args)
+            .stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = child.stderr.take().unwrap();
+        assert_eq!(wait_exit(child).code(), Some(1));
+        let mut stderr = String::new();
+        err.read_to_string(&mut stderr).unwrap();
+        assert_eq!(
+            stderr,
+            format!("sweep: HOME is {reason}. Set HOME to an absolute path.\n")
+        );
+        pty.drain();
+        assert!(pty.seen.is_empty());
+        assert_eq!(modes(&before), modes(&tcgetattr(&pty.slave).unwrap()));
+    }
+
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&h)
+        .env_remove("HOME")
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_for(b"big.bin");
+    std::fs::write(h.join("proj/after-rescan"), b"updated").unwrap();
+    pty.send(b"r");
+    pty.wait_for(b"after-rescan");
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
 }

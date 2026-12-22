@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -58,6 +59,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - name: Verify Apple silicon runner
         run: |
           uname -a
@@ -122,10 +125,26 @@ jobs:
             n=$($B "${argv[@]}" </dev/null 2>/dev/null | LC_ALL=C grep -c $'\x1b' || true)
             echo "$args -> $n escape bytes"; test "$n" -eq 0
           done
+      - name: Install and remove the source crate
+        # A crate build shares no artifacts with the suites above. PRs rehearse
+        # it on Linux x86-64. Main and manual CI cover all three hosts.
+        if: github.event_name != 'pull_request'
+        # Package a PR's head itself, while the existing suites test the merge.
+        env: &crate_env
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: &crate_install |
+          git worktree add --detach "$RUNNER_TEMP/crate" "$SOURCE_SHA"
+          cd "$RUNNER_TEMP/crate"
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            python3 -B scripts/crate_smoke.py --verify
+          else
+            python3 -B scripts/crate_smoke.py
+          fi
 
   homebrew:
-    needs: formula
-    if: *full
+    # PRs use the read-only formula review. Reserve the two builds for main and manual CI.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     name: Homebrew (two private packages, install, test, upgrade, uninstall)
     runs-on: macos-latest
     steps:
@@ -188,6 +207,7 @@ jobs:
           python3 -B scripts/test_release_archive.py
           python3 -B scripts/test_release_homebrew.py
           python3 -B scripts/test_homebrew_pr.py
+          python3 -B scripts/test_release_crate.py
       - name: Benchmark harness controls (stand-in tools, no gdu, no timing thresholds)
         if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
         run: python3 -B scripts/test_bench_gdu.py
@@ -445,6 +465,11 @@ jobs:
           done
           diff -u "$RUNNER_TEMP/scan-1.json" "$RUNNER_TEMP/scan-8.json"
           echo "controlled sample: shared results hold"
+      - name: Install and remove the source crate
+        if: needs.formula.outputs.only != 'true' && (matrix.arch == 'x86-64' || github.event_name != 'pull_request')
+        env: *crate_env
+        shell: bash
+        run: *crate_install
 
   deny:
     needs: [formula, macos]
@@ -461,7 +486,8 @@ jobs:
     # Keep the longest job last and independent of a Homebrew retry.
     needs: [formula, asan-linux]
     if: *full
-    name: Miri (pure modules)
+    # A draft's discovery check must never satisfy the full check on the same SHA.
+    name: ${{ github.event.pull_request.draft && 'Miri (discovery only)' || 'Miri (pure modules)' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -472,7 +498,11 @@ jobs:
           rustup toolchain install nightly --profile minimal --component miri,rust-src
           cargo +nightly miri --version
           cargo +nightly miri setup
+      - name: Check the Miri inventory
+        if: github.event.pull_request.draft
+        run: python3 scripts/miri.py --check
       - name: Miri
+        if: ${{ !github.event.pull_request.draft }}
         run: python3 scripts/miri.py
 
   asan:

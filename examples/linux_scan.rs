@@ -10,6 +10,7 @@
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    use std::io::Write;
     use std::path::PathBuf;
     use std::process::ExitCode;
     use sweep::platform::linux::Linux;
@@ -63,10 +64,13 @@ fn main() -> std::process::ExitCode {
         workers,
     };
     let rep = report::build_scan(&result, report::Options::default(), &meta);
-    if let Err(e) = report::write_json(std::io::stdout().lock(), &rep) {
+    let mut out = std::io::stdout().lock();
+
+    if let Err(e) = report::write_json(&mut out, &rep).and_then(|()| out.flush()) {
         eprintln!("linux_scan: {e}");
         return ExitCode::from(1);
     }
+
     ExitCode::SUCCESS
 }
 

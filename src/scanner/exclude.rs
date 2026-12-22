@@ -9,6 +9,11 @@
 //! pattern against the entry name. Malformed patterns are rejected up front.
 //! Invalid UTF-8 bytes in names are matched as single opaque characters.
 
+use crate::home::{self, HomeExclusions};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Arc;
+
 /// A pattern could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid exclude pattern {pattern:?}: {reason}")]
@@ -37,6 +42,7 @@ struct Pattern {
 pub struct Exclude {
     raw: Vec<String>,
     pats: Vec<Pattern>,
+    pub(crate) replay: Option<Arc<HomeExclusions>>,
 }
 
 /// Decodes one character: valid UTF-8 scalar, or an invalid byte mapped to a
@@ -195,21 +201,61 @@ fn matches(toks: &[Tok], s: &[u32]) -> bool {
 impl Exclude {
     /// Compiles patterns, rejecting malformed ones.
     pub fn new<S: AsRef<str>>(patterns: &[S]) -> Result<Exclude, PatternError> {
-        let mut pats = Vec::with_capacity(patterns.len());
-        let mut raw = Vec::with_capacity(patterns.len());
-        for p in patterns {
-            let p = p.as_ref();
-            let toks = compile(p).map_err(|reason| PatternError {
-                pattern: p.to_string(),
+        Self::with_home(patterns, None)
+    }
+
+    /// Only the CLI expands tilde expressions. Ordinary library callers
+    /// and the glob parser retain their original treatment of tilde.
+    pub(crate) fn with_home<S: AsRef<str>>(
+        patterns: &[S],
+        home: Option<&Path>,
+    ) -> Result<Self, PatternError> {
+        let mut result = Self::default();
+
+        for pattern in patterns {
+            let p = pattern.as_ref();
+            let error = |reason| PatternError {
+                pattern: p.to_owned(),
                 reason,
-            })?;
-            pats.push(Pattern {
-                toks,
-                full_path: p.contains('/'),
-            });
-            raw.push(p.to_string());
+            };
+            if let Some(home) = home
+                && let Some(rest) = home::suffix(p.as_bytes())
+            {
+                let path = home::join(home, rest);
+                let bytes = path.as_os_str().as_bytes();
+                // The split consumes only ASCII separators. Decode the prefix
+                // just like entry names, including opaque non-UTF-8 bytes.
+                let prefix = &bytes[..bytes.len() - rest.len()];
+                let mut toks: Vec<_> = chars(prefix).into_iter().map(Tok::Lit).collect();
+                toks.extend(compile(&p[p.len() - rest.len()..]).map_err(error)?);
+                result.pats.push(Pattern {
+                    toks,
+                    full_path: true,
+                });
+                result.raw.push(path.to_string_lossy().into_owned());
+                result.replay.get_or_insert_with(|| {
+                    Arc::new(HomeExclusions {
+                        home: home.to_owned(),
+                        patterns: patterns.iter().map(|s| s.as_ref().to_owned()).collect(),
+                    })
+                });
+            } else {
+                result.pats.push(Pattern {
+                    toks: compile(p).map_err(error)?,
+                    full_path: p.contains('/'),
+                });
+                result.raw.push(p.to_owned());
+            }
         }
-        Ok(Exclude { raw, pats })
+
+        Ok(result)
+    }
+
+    pub(crate) fn for_scan(scan: &crate::storage::ScanResult) -> Result<Self, PatternError> {
+        match &scan.home_exclusions {
+            Some(inputs) => Self::with_home(&inputs.patterns, Some(&inputs.home)),
+            None => Self::new(&scan.info().exclude),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -257,6 +303,61 @@ mod tests {
 
     fn m(p: &str, s: &str) -> bool {
         matches(&compile(p).unwrap(), &chars(s.as_bytes()))
+    }
+
+    #[test]
+    fn literal_home_and_glob_suffix_survive_replay() {
+        use crate::storage::{ScanBuilder, ScanInfo};
+        use std::ffi::OsStr;
+        let home = Path::new(OsStr::from_bytes(b"/dev[1]?*\\\xff"));
+        let patterns = ["~///cache/*.log", "plain", r"\~"];
+        let original = Exclude::with_home(&patterns, Some(home)).unwrap();
+        let info = ScanInfo {
+            exclude: original.patterns().to_vec(),
+            ..Default::default()
+        };
+        let mut scan = ScanBuilder::new().finish(vec![], info);
+        scan.home_exclusions = original.replay.clone();
+        let replay = Exclude::for_scan(&scan).unwrap();
+
+        for matcher in [original, replay] {
+            assert!(matcher.is_excluded(b"a.log", Some(b"/dev[1]?*\\\xff/cache/a.log")));
+            assert!(!matcher.is_excluded(b"a.log", Some(b"/dev[1]?*\\\xfe/cache/a.log")));
+            assert!(!matcher.is_excluded(b"a.log", Some(b"/other/cache/a.log")));
+            assert!(matcher.is_excluded(b"plain", None));
+            assert!(matcher.is_excluded(b"~", None));
+        }
+
+        let root = Exclude::with_home(&["~//cache/*"], Some(Path::new("/"))).unwrap();
+        assert!(root.is_excluded(b"x", Some(b"/cache/x")));
+        assert!(!root.is_excluded(b"x", Some(b"//cache/x")));
+        let bare = Exclude::with_home(&["~//"], Some(home)).unwrap();
+        assert!(bare.is_excluded(b"unused", Some(home.as_os_str().as_bytes())));
+        let base = crate::Home::from("/home");
+        assert_eq!(
+            base.expand(Path::new("~///../x")).unwrap().as_os_str(),
+            "/home/../x"
+        );
+    }
+
+    #[test]
+    fn a_scan_keeps_its_home_exclusions_for_replay() {
+        use crate::scanner::{CancelToken, Engine, ScanOptions};
+        let home = Path::new("/r/dev[1]");
+        let fs = crate::testkit::MemFs::new();
+        fs.file("/r/dev[1]/cache/a.log", 1, 1)
+            .file("/r/dev1/cache/a.log", 2, 2);
+        let mut options = ScanOptions::new(vec!["/r".into()]);
+        options.exclude = Exclude::with_home(&["~/cache/*.log"], Some(home)).unwrap();
+        let scan = Engine::new(Arc::new(fs), 2)
+            .scan(&options, &CancelToken::new(), None)
+            .unwrap();
+        assert_eq!(scan.totals().skipped, 1);
+
+        // The displayed pattern alone would match the sibling instead.
+        let replay = Exclude::for_scan(&scan).unwrap();
+        assert!(replay.is_excluded(b"a.log", Some(b"/r/dev[1]/cache/a.log")));
+        assert!(!replay.is_excluded(b"a.log", Some(b"/r/dev1/cache/a.log")));
     }
 
     #[test]

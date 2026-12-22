@@ -99,6 +99,23 @@ from the current home, registry environment and applicable files. The
 observer receives no reviewed answers. It never invokes a tool. Review
 shows the result separately from the requirement states.
 
+The CLI and explorer keep their startup observation for scan scope,
+rescans and refresh. Exclusion replay uses the original native home prefix
+and pattern suffixes. For registry evidence, each candidate gets a new
+observation of `HOME` using the same validation rules. The observer never
+fills a gap with the session value. Manual Sweep keeps its independent
+[account protections](execution.md#hard-protections).
+
+Different absolute homes establish a change. An unset, empty or relative
+home on either side makes the comparison incomplete unless an independent
+confirmed change takes precedence. Match each retained location with its
+own evidence in registry order. Missing home defaults can shift the
+positions of other entries without showing that their settings changed.
+On Linux, an absolute personal directory equal to the home is disabled.
+Losing the home alone cannot show that this setting changed.
+Keep prior protective findings when a location is unavailable, even if
+the number of entries stays the same.
+
 * **Equivalent** requires the same home, ordered target identities,
   normalized locations, sources, winning variable names, applicable key
   dependencies, selector names and paths, and configuration link positions

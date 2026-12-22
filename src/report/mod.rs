@@ -6,10 +6,12 @@
 //! and field order (docs/json-output.md); additions are new enum values only.
 
 mod artifacts;
+mod json;
 pub(crate) mod plan;
 mod text;
 pub mod units;
 
+pub use json::write_json;
 pub use plan::{PlanOptions, PlanReport, build_plan, write_plan_text};
 pub use units::{format_bytes, format_count, format_size, format_ucount, parse_size, safe};
 
@@ -18,7 +20,6 @@ use crate::storage::{Issue, NodeId, ScanResult};
 use crate::targets::{Presence, Target};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -215,7 +216,7 @@ pub struct Issues {
 
 /// One filesystem entry in the reported tree.
 #[derive(Debug, Serialize)]
-pub struct Entry {
+pub struct Entry<'a> {
     pub name: String,
     pub path: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -238,8 +239,8 @@ pub struct Entry {
     pub accessed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub children: Vec<Entry>,
+    #[serde(skip_serializing_if = "Children::is_empty")]
+    pub children: Children<'a>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub children_omitted: usize,
     #[serde(skip_serializing_if = "is_zero")]
@@ -249,9 +250,53 @@ pub struct Entry {
     pub raw_name: Vec<u8>,
 }
 
+/// The listed children of a directory in display order. Each entry is built
+/// from the scan result when it is visited: a prebuilt tree takes several
+/// times the memory of the result it copies.
+pub struct Children<'a> {
+    ctx: Ctx<'a>,
+    /// Directory levels shown beneath these children.
+    depth: usize,
+    shown: Vec<NodeId>,
+}
+
+impl<'a> Children<'a> {
+    pub fn len(&self) -> usize {
+        self.shown.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shown.is_empty()
+    }
+
+    /// Builds each entry on demand. For a directory within the depth limit,
+    /// this includes filtering and sorting its children. Each pass repeats
+    /// that work so the report never needs to cache the expanded tree.
+    pub fn iter(&self) -> impl Iterator<Item = Entry<'a>> {
+        self.shown
+            .iter()
+            .map(|&id| self.ctx.entry(id, self.depth, false))
+    }
+}
+
+impl std::fmt::Debug for Children<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Children")
+            .field("len", &self.len())
+            .field("depth", &self.depth)
+            .finish()
+    }
+}
+
+impl Serialize for Children<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
 /// One requested scan root, optionally labelled with registry data.
 #[derive(Debug, Serialize)]
-pub struct Root {
+pub struct Root<'a> {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -269,7 +314,7 @@ pub struct Root {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<IssueItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub entry: Option<Entry>,
+    pub entry: Option<Entry<'a>>,
     /// Raw bytes of the resolved path, or of the request if unresolved.
     #[serde(skip)]
     pub raw_label: Vec<u8>,
@@ -277,7 +322,7 @@ pub struct Root {
 
 /// The document produced by `sweep scan`.
 #[derive(Debug, Serialize)]
-pub struct ScanReport {
+pub struct ScanReport<'a> {
     pub schema_version: u32,
     pub kind: &'static str,
     pub tool: ToolInfo,
@@ -285,7 +330,7 @@ pub struct ScanReport {
     pub scan: ScanSection,
     pub presentation: Presentation,
     pub totals: Totals,
-    pub roots: Vec<Root>,
+    pub roots: Vec<Root<'a>>,
     pub issues: Issues,
     /// Default targets that do not exist on this machine.
     #[serde(rename = "targets_not_present", skip_serializing_if = "Vec::is_empty")]
@@ -644,12 +689,13 @@ fn issues_from<E>(
 
 // ---------------------------------------------------------------- builders
 
+#[derive(Clone, Copy)]
 struct Ctx<'a> {
     res: &'a ScanResult,
     o: Options,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     /// (primary, secondary) sort keys of a node's subtree.
     fn key(&self, id: NodeId) -> (u64, u64) {
         let st = self.res.node(id).stats();
@@ -659,7 +705,7 @@ impl Ctx<'_> {
         }
     }
 
-    fn entry(&self, id: NodeId, depth: usize, root: bool) -> Entry {
+    fn entry(&self, id: NodeId, depth: usize, root: bool) -> Entry<'a> {
         let n = self.res.node(id);
         let st = n.stats();
         let mut path = Vec::new();
@@ -691,7 +737,11 @@ impl Ctx<'_> {
             modified_at: ts(n.mtime_ns()),
             accessed_at: ts(n.atime_ns()),
             created_at: ts(n.btime_ns()),
-            children: Vec::new(),
+            children: Children {
+                ctx: *self,
+                depth: depth.saturating_sub(1),
+                shown: Vec::new(),
+            },
             children_omitted: 0,
             omitted_allocated_bytes: 0,
             raw_name: if root {
@@ -723,16 +773,15 @@ impl Ctx<'_> {
             }
             shown.truncate(self.o.top);
         }
-        e.children = shown
-            .iter()
-            .map(|(c, _)| self.entry(*c, depth - 1, false))
-            .collect();
+
+        e.children.shown = shown.iter().map(|&(c, _)| c).collect();
         e
     }
 }
 
-/// Builds the scan report view model.
-pub fn build_scan(res: &ScanResult, o: Options, m: &Meta) -> ScanReport {
+/// Builds the scan report view model. Rows below the roots are expanded from
+/// `res` while a renderer visits them.
+pub fn build_scan<'a>(res: &'a ScanResult, o: Options, m: &Meta) -> ScanReport<'a> {
     let ctx = Ctx { res, o };
     let mut not_present = m.not_present.clone();
     let roots = res
@@ -923,19 +972,6 @@ pub fn build_disk(vols: &[Volume], m: &Meta, platform: crate::platform::Platform
         },
         platform,
     }
-}
-
-/// Writes `v` as indented JSON followed by a newline, byte-compatible with
-/// Go's `json.Encoder` with `SetIndent("", "  ")` and `SetEscapeHTML(false)`.
-pub fn write_json<W: Write, T: Serialize>(mut w: W, v: &T) -> io::Result<()> {
-    let s = serde_json::to_string_pretty(v).map_err(io::Error::other)?;
-    // Go escapes U+2028/U+2029 even with HTML escaping off; they can only
-    // occur inside strings.
-    let s = s
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    w.write_all(s.as_bytes())?;
-    w.write_all(b"\n")
 }
 
 /// Plain-text rendering options.

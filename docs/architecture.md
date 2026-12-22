@@ -22,6 +22,7 @@ One Cargo package: a library with a thin binary.
 src/main.rs                 signals, real dependencies, exit status (no logic)
 src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer; probe admission
 src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
+src/home.rs                 validated HOME value, tilde expansion and exclusion inputs kept for replay (no OS code)
 src/capacity.rs             bounded optional volume estimates for human output
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
 src/storage/                arena builder, immutable ScanResult, aggregation, path location (no OS code)
@@ -47,7 +48,10 @@ Dependency direction: `cli → report → storage ← scanner → platform ← d
 `cli → tui → report/storage/scanner/targets/classify`; `classify → storage/targets`
 (registered locations only: `targets` types, never the filesystem); `policy → classify/storage`
 (never the reverse: `classify` does not import `policy`); `cli/report → plan →
-policy/classify/storage`; `targets` stands alone.
+policy/classify/storage`; `targets` depends only on
+`platform` types and `home`. `home` depends on no other component and supplies one
+validated value to `cli`, `tui`, `scanner`, `storage`, `classify`, `targets` and the
+live observers.
 Test portable behavior against `testkit::MemFs` and drive the explorer
 through `tui::Harness` on ratatui's `TestBackend`. Keep native integration
 at the [platform boundaries](#platform-boundaries).
@@ -109,6 +113,14 @@ at the [platform boundaries](#platform-boundaries).
   outstanding (one running, one queued, so a worker never idles while the
   coordinator processes its previous listing); the rest wait in a LIFO
   frontier of paths — never descriptors, which a job opens only when it runs.
+  On Linux it polls for at most 50 µs before it blocks for the next listing,
+  because blocking and waking can cost more than reading a small directory.
+  Failed polls back off, so a shared CPU or slow reads cost almost nothing.
+  A provider opts in with `Provider::POLL_LISTINGS`; macOS does not, because
+  it was slower there ([measurements](performance.md#listing-hand-over)). The poll
+  receives nothing: every event still goes through one `select!`, so ticks and
+  cancellation keep their turn
+  (`progress_ticks_take_turns_with_waiting_listings`).
   Default `workers` is `min(CPUs, 8)` (measured; see performance.md).
   **Publication and admission are one step**, so the Go prototype's
   publish-before-admit race cannot occur.
@@ -875,6 +887,14 @@ It settles the status before shutdown cancels the token, then flushes stdout
 after the probe wait. This preserves the [exit code and diagnostics](json-output.md#exit-codes)
 when a partial report also fails to reach its destination.
 
+The CLI streams JSON during serialization. For both text and JSON,
+`Children::iter` builds each scan entry below a root on demand from the
+immutable `ScanResult`. Each pass repeats the filtering and sorting for
+visited directories below the roots. The CLI normally renders once, so a
+[full-tree report](performance.md#full-tree-json-report) avoids keeping
+the document or a second copy of the tree in memory. The explorer reuses
+prepared rows across frames and never sorts while drawing.
+
 The listener stays active throughout. Forced exit skips the probe wait
 and can interrupt a supervisor before it signals the group, leaving even
 an in-group tool and its workers alive. Only the supervisor owns the
@@ -888,7 +908,7 @@ Neither wait joins a thread blocked in the kernel.
 
 `tui::run` declares the guard, then the input thread, then the runtime, so
 every exit — quit, signal, `?` on an I/O error, unwinding — drops them in the
-reverse order: runtime (cancels), input (joined; 200 ms poll), guard
+reverse order: runtime (cancels), input (stopped; waits at most 1 s), guard
 (restores). `Runtime::shutdown` is idempotent and also runs on `Drop`:
 
 1. cancel and abort the current generation's token (scan, discovery,
@@ -914,11 +934,24 @@ Exactly one of the session and the signal handler claims the summary;
 the handler waits (bounded by `RESTORE_WAIT`) for a claimed summary to be
 written before exiting.
 
-No thread that may be blocked in a kernel call is joined; the driver and
-query threads expose an `exited` receiver whose sender lives in the thread,
-so tests observe their exit without sleeps. A disconnected channel yields
-one `Msg::Lost(component)` and is replaced by `never()`, so `select!` never
-spins; the application then shows an explicit degraded state (tui.md).
+No thread that may be blocked in a kernel call is joined; the driver, query
+and input threads have an `exited` receiver whose sender lives in the thread,
+so tests observe their exit without sleeps.
+
+The input thread normally sees its stop flag within one 200 ms `poll` and is
+joined once `exited` disconnects, so it stops reading before the guard
+restores the terminal. A readable terminal does not guarantee that crossterm's
+`read` returns, though. It blocks again after part of an escape sequence. On
+macOS it also blocks on a pending key when line mode returns between `poll`
+and `read`. The panic hook can cause that, because it restores before
+unwinding stops the thread. So can a second signal, which restores and then
+ends the process without waiting for this thread. After 1 s
+(`input::STOP_WAIT`) the thread is detached and ends with the process. Until
+then it can take one more line typed at the terminal, which is dropped.
+
+A disconnected channel yields one `Msg::Lost(component)` and is replaced by
+`never()`, so `select!` never spins; the application then shows an explicit
+degraded state (tui.md).
 
 #### Selection identity
 
@@ -1208,9 +1241,10 @@ configuration or runtime dependencies.
 | Important writes | [macOS Core Foundation](release-build.md#evidence) public C API | Direct access to the documented capacity estimate with no shell, Objective-C bridge crate or new Cargo dependency |
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
-| JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
+| JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped), streamed through a custom formatter |
 | Signals | `signal-hook` 0.3.18, macOS and Linux, default features off, `iterator` explicit | Reuses Crossterm's existing version and features for safe delivery on one thread. This removes the Apple dispatch backend and its [notice gap](release-build.md#why-the-dispatch-backend-was-removed). |
-| Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). Crossterm uses `mio` and the same `signal-hook` for SIGWINCH only |
+| Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). Crossterm uses the same `signal-hook` for SIGWINCH only |
+| Terminal input | `crossterm` named directly for its `use-dev-tty` feature | Unlike its name, the feature reads standard input as before, but asks the system each time whether input is waiting (`select` on macOS, `poll` on Linux). The default `mio` source hears of new input once. When a key and a resize arrive together it returns the first and drops the notice of the second, so the key waits for another key or the resize is lost ([upstream issue](https://github.com/crossterm-rs/crossterm/issues/1126), unfixed in 0.29.0). The feature adds `filedescriptor` (MIT) and `thiserror` 1 next to 2. `mio` stays linked but unused. Alternatives: a patched `crossterm` (Git sources are denied), an input parser of our own (crossterm's is private). Drop the feature once a release fixes the default source and `tests/tui_pty.rs` passes without it. |
 | Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |
 | Licences | `deny.toml` additionally allows `Zlib` | required by `foldhash`, pulled in through `hashbrown` by ratatui's layout solver (`kasuari`) and cache (`lru`); permissive, OSI-approved |
 | Pseudoterminal tests | `rustix` dev-features `pty`, `termios` | safe PTY API. The pseudoterminal suites (Apple silicon and Linux) use `vt100` to reconstruct the current screen from fragmented cursor updates. Matching an old prompt anywhere in the byte stream could authorize a test step on the wrong frame. |

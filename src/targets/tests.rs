@@ -188,6 +188,30 @@ fn env_overrides() {
 }
 
 #[test]
+fn a_colon_in_home_ends_the_default_gopath_as_it_does_for_go() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let targets = resolve(&Env {
+            platform,
+            home: PathBuf::from("/home/a:b"),
+            getenv: &|_| None,
+            read_file: &|_| None,
+            probe: None,
+        });
+        let m: HashMap<_, _> = targets.into_iter().map(|t| (t.id, t)).collect();
+        check(
+            &m,
+            &[
+                ("go.gopath", "/home/a"),
+                ("go.modcache", "/home/a/pkg/mod"),
+                // Other defaults are single paths and keep the colon.
+                ("rust.cargo", "/home/a:b/.cargo"),
+            ],
+            Source::Default,
+        );
+    }
+}
+
+#[test]
 fn whitespace_only_env_counts_as_unset() {
     let m = run(&[("CARGO_HOME", "  ")], &[], None);
     check(&m, &[("rust.cargo", "/home/u/.cargo")], Source::Default);
@@ -947,9 +971,9 @@ fn linux_context_locations_come_from_user_dirs() {
 #[test]
 fn user_dirs_syntax() {
     let home = Path::new("/home/u");
-    let read = |text: &str| config::user_dir(text, "DOWNLOAD", home, &|| false);
+    let read = |text: &str| config::user_dir(text, "DOWNLOAD", Some(home), &|| false);
     let value = |text: &str| match read(text) {
-        (Some(v), InputState::Value) => v,
+        (Some(v), InputState::Value) => v.into_os_string().into_string().unwrap(),
         other => panic!("{text:?}: {other:?}"),
     };
     assert_eq!(
@@ -1015,15 +1039,185 @@ fn user_dirs_syntax() {
             "{text:?}"
         );
     }
-    // A non-UTF-8 home cannot be joined into a configured value.
+
+    // The file contains valid text even if HOME adds non-UTF-8 bytes.
     use std::os::unix::ffi::OsStrExt;
     let odd = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff"));
     assert_eq!(
-        config::user_dir("XDG_DOWNLOAD_DIR=\"$HOME/d\"", "DOWNLOAD", odd, &|| false),
-        (None, InputState::Error(ConfigError::Unsupported))
+        config::user_dir(
+            "XDG_DOWNLOAD_DIR=\"$HOME/d\"",
+            "DOWNLOAD",
+            Some(odd),
+            &|| false
+        ),
+        (Some(odd.join("d")), InputState::Value)
     );
     assert_eq!(
-        config::user_dir("XDG_DOWNLOAD_DIR=\"/d\"", "DOWNLOAD", home, &|| true),
+        config::user_dir("XDG_DOWNLOAD_DIR=\"/d\"", "DOWNLOAD", Some(home), &|| true),
         (None, InputState::Error(ConfigError::Cancelled))
     );
+}
+
+#[test]
+fn unavailable_home_does_not_supply_configuration_or_targets() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        for value in [None, Some(""), Some("cache")] {
+            let home = crate::Home::new(value.map(Into::into));
+            let reads = Mutex::new(Vec::new());
+
+            let read = |p: &Path, _: &dyn Fn() -> bool| {
+                reads.lock().unwrap().push(p.to_owned());
+
+                let text = match p.to_str().unwrap() {
+                    "/etc/homebrew/brew.env" => "HOMEBREW_CACHE=/brew",
+                    "explicit" => "cache=/intentional\nstore-dir=~/store",
+                    "/xdg/user-dirs.dirs" => {
+                        "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"/downloads\""
+                    }
+                    _ => "cache=/decoy\nGOPATH=/decoy",
+                };
+
+                Ok(ConfigRead::present(text.into()))
+            };
+
+            let r = resolve_with_home(platform, home.clone(), &|_| None, &read, None, &|| false);
+            assert_eq!(
+                *reads.lock().unwrap(),
+                [PathBuf::from("/etc/homebrew/brew.env")]
+            );
+            assert!(r.targets.iter().all(|t| t.path.is_absolute()));
+            assert!(
+                r.targets
+                    .iter()
+                    .all(|t| !matches!(t.id, "pkg.npm" | "go.gopath" | "rust.cargo"))
+            );
+            let brew = r
+                .targets
+                .iter()
+                .position(|t| t.id == "pkg.homebrew.cache")
+                .unwrap();
+            assert_eq!(r.targets[brew].path, Path::new("/brew"));
+            assert!(
+                r.evidence.traces[brew]
+                    .gaps()
+                    .any(|e| e == ConfigError::Environment)
+            );
+            let prefix = r
+                .targets
+                .iter()
+                .position(|t| t.id == "pkg.homebrew.prefix")
+                .unwrap();
+            assert!(r.evidence.traces[prefix].gaps().next().is_none());
+
+            reads.lock().unwrap().clear();
+            let r = resolve_with_home(
+                platform,
+                home,
+                &|key| {
+                    Some(
+                        match key {
+                            "NPM_CONFIG_USERCONFIG" => "explicit",
+                            "GOENV" => "off",
+                            "GOPATH" => "/go",
+                            "CARGO_HOME" => "/cargo",
+                            "XDG_CONFIG_HOME" => "/xdg",
+                            "HOMEBREW_CACHE" => "/override",
+                            _ => return None,
+                        }
+                        .into(),
+                    )
+                },
+                &read,
+                None,
+                &|| false,
+            );
+            let mut expected = vec![PathBuf::from("explicit")];
+
+            if platform == Platform::Linux {
+                expected.push("/xdg/user-dirs.dirs".into());
+
+                let ctx = |id| {
+                    r.context
+                        .iter()
+                        .find(|c| c.id == id)
+                        .unwrap()
+                        .path
+                        .as_deref()
+                };
+
+                assert_eq!(ctx("xdg.download"), Some(Path::new("/downloads")));
+                assert_eq!(ctx("xdg.desktop"), None);
+            }
+
+            assert_eq!(*reads.lock().unwrap(), expected);
+            assert_eq!(r.evidence.traces.len(), r.targets.len() + r.context.len());
+
+            for (id, path, source, gap) in [
+                ("pkg.npm", "/intentional", Source::Config, true),
+                ("rust.cargo", "/cargo", Source::Env, false),
+                ("go.modcache", "/go/pkg/mod", Source::Env, false),
+                ("pkg.homebrew.cache", "/override", Source::Env, false),
+            ] {
+                let i = r.targets.iter().position(|t| t.id == id).unwrap();
+                assert_eq!(r.targets[i].path, Path::new(path));
+                assert_eq!(r.targets[i].source, source);
+                assert_eq!(r.evidence.traces[i].gaps().next().is_some(), gap);
+            }
+
+            assert!(!r.targets.iter().any(|t| t.id == "pkg.pnpm"));
+        }
+    }
+}
+
+#[test]
+fn native_home_bytes_survive_configuration_and_probe_selection() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = Path::new(std::ffi::OsStr::from_bytes(b"/home/\xff[1]"));
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let runs = AtomicUsize::new(0);
+
+        let probe = |name: &str, _: &[&str]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(name, "npm");
+            Some("/from-probe".to_owned())
+        };
+
+        for (h, text, expected) in [
+            (Some(home), "cache=~/cache", home.join("cache")),
+            (Some(home), "cache=~//cache", "/cache".into()),
+            (None, "cache=/unread", "/from-probe".into()),
+        ] {
+            let r = resolve_with_home(
+                platform,
+                crate::Home::new(h.map(|p| p.as_os_str().to_owned())),
+                &|key| match key {
+                    "GOENV" => Some("off".into()),
+                    "GOPATH" | "GOCACHE" | "GOMODCACHE" | "HOMEBREW_CACHE" | "HOMEBREW_PREFIX" => {
+                        Some("/fixed".into())
+                    }
+                    _ => None,
+                },
+                &|p, _| {
+                    assert!(p.starts_with(home));
+                    Ok(if p == home.join(".npmrc") {
+                        ConfigRead::present(text.into())
+                    } else {
+                        ConfigRead::absent()
+                    })
+                },
+                Some(&probe),
+                &|| false,
+            );
+            let npm = r.targets.iter().find(|t| t.id == "pkg.npm").unwrap();
+            assert_eq!(npm.path, expected, "{text}");
+
+            if h.is_some() {
+                assert_eq!(npm.source, Source::Config);
+                assert_eq!(runs.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(npm.source, Source::Tool);
+                assert_eq!(runs.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
 }

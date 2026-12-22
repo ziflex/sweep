@@ -176,25 +176,46 @@ pub fn round_ns(d: u64, m: u64) -> u64 {
 
 /// RFC 3339 with nanoseconds, UTC, trailing zeros of the fraction removed
 /// (Go's `time.RFC3339Nano` as used by `encoding/json`).
+///
+/// Full-tree reports format up to three times per entry, so the digits are
+/// written directly instead of through `format!`.
 pub fn rfc3339_utc(ns: i64) -> String {
     let secs = ns.div_euclid(1_000_000_000);
-    let nanos = ns.rem_euclid(1_000_000_000);
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let (y, mo, d) = civil_from_days(days);
-    let mut s = format!(
-        "{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}",
-        sod / 3600,
-        sod / 60 % 60,
-        sod % 60
-    );
+    let nanos = ns.rem_euclid(1_000_000_000) as u32;
+    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    let sod = secs.rem_euclid(86_400) as u32;
+
+    // `i64` nanoseconds span the years 1677 to 2262: always four digits.
+    let mut s = String::with_capacity("YYYY-MM-DDThh:mm:ss.nnnnnnnnnZ".len());
+    push_digits(&mut s, y as u32, 1000);
+    s.push('-');
+    push_digits(&mut s, mo, 10);
+    s.push('-');
+    push_digits(&mut s, d, 10);
+    s.push('T');
+    push_digits(&mut s, sod / 3600, 10);
+    s.push(':');
+    push_digits(&mut s, sod / 60 % 60, 10);
+    s.push(':');
+    push_digits(&mut s, sod % 60, 10);
+
     if nanos != 0 {
-        let f = format!("{nanos:09}");
         s.push('.');
-        s.push_str(f.trim_end_matches('0'));
+        push_digits(&mut s, nanos, 100_000_000);
+        s.truncate(s.trim_end_matches('0').len());
     }
+
     s.push('Z');
     s
+}
+
+/// Appends the decimal digits of `v` from the place value `place` (a power
+/// of ten) down to the units, with leading zeros. Higher digits are dropped.
+fn push_digits(s: &mut String, v: u32, mut place: u32) {
+    while place > 0 {
+        s.push(char::from(b'0' + (v / place % 10) as u8));
+        place /= 10;
+    }
 }
 
 /// `YYYY-MM-DD` of a UTC time.
@@ -414,6 +435,72 @@ mod tests {
         assert_eq!(rfc3339_utc(-1_000_000_000), "1969-12-31T23:59:59Z");
         assert_eq!(rfc3339_utc(951_782_400_000_000_000), "2000-02-29T00:00:00Z");
         assert_eq!(utc_date(1_704_164_645), "2024-01-02");
+    }
+
+    /// The `format!` version that [`rfc3339_utc`] replaced.
+    fn rfc3339_reference(ns: i64) -> String {
+        let secs = ns.div_euclid(1_000_000_000);
+        let nanos = ns.rem_euclid(1_000_000_000);
+        let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+        let sod = secs.rem_euclid(86_400);
+        let mut s = format!(
+            "{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}",
+            sod / 3600,
+            sod / 60 % 60,
+            sod % 60
+        );
+
+        if nanos != 0 {
+            let f = format!("{nanos:09}");
+            s.push('.');
+            s.push_str(f.trim_end_matches('0'));
+        }
+
+        s.push('Z');
+        s
+    }
+
+    #[test]
+    fn rfc3339_matches_reference_at_edges() {
+        const S: i64 = 1_000_000_000;
+
+        for (ns, want) in [
+            (i64::MIN, "1677-09-21T00:12:43.145224192Z"),
+            (i64::MAX, "2262-04-11T23:47:16.854775807Z"),
+            (0, "1970-01-01T00:00:00Z"),
+            (-1, "1969-12-31T23:59:59.999999999Z"),
+            (100_000_000, "1970-01-01T00:00:00.1Z"),
+            (10, "1970-01-01T00:00:00.00000001Z"),
+            (-2_203_891_200 * S, "1900-03-01T00:00:00Z"),
+            (-2_203_891_200 * S - 1, "1900-02-28T23:59:59.999999999Z"),
+            (1_709_164_800 * S, "2024-02-29T00:00:00Z"),
+            (1_735_689_600 * S - 1, "2024-12-31T23:59:59.999999999Z"),
+            (1_735_689_600 * S, "2025-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(rfc3339_utc(ns), want, "{ns}");
+            assert_eq!(rfc3339_reference(ns), want, "{ns}");
+        }
+
+        // Every fraction length, on both sides of the epoch.
+        let powers = (0..=18).map(|exp| 10_i64.pow(exp));
+        for ns in powers.flat_map(|p| [p, p - 1, 1 - p, -p]) {
+            assert_eq!(rfc3339_utc(ns), rfc3339_reference(ns), "{ns}");
+        }
+    }
+
+    #[test]
+    fn rfc3339_matches_reference_over_the_range() {
+        // A fixed walk over all of `i64`: the odd stride never repeats a value.
+        let mut ns = i64::MIN;
+
+        for _ in 0..100_000 {
+            ns = ns.wrapping_add(0x1E37_79B9_7F4A_7C15);
+            assert_eq!(rfc3339_utc(ns), rfc3339_reference(ns), "{ns}");
+
+            // The walk rarely meets a short fraction, so shorten this one.
+            let millis = ns - ns % 1_000_000;
+            assert_eq!(rfc3339_utc(millis), rfc3339_reference(millis), "{millis}");
+        }
     }
 
     #[test]

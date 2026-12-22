@@ -24,7 +24,7 @@ use clap::parser::ValueSource;
 use clap::{Args, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -109,7 +109,7 @@ pub struct Deps<'a, P: Provider> {
     pub stderr: &'a mut dyn Write,
     pub getenv: GetEnv,
     pub read_file: ReadFile,
-    pub home: PathBuf,
+    pub home: crate::Home,
     pub version: Version,
     pub now: SystemTime,
     /// Tool queries, used only with `--probe`.
@@ -433,6 +433,12 @@ enum Fail {
     Exit(i32, String),
 }
 
+impl From<crate::home::Unavailable> for Fail {
+    fn from(error: crate::home::Unavailable) -> Self {
+        Fail::Exit(EXIT_ERROR, error.to_string())
+    }
+}
+
 impl From<ProviderError> for Fail {
     fn from(e: ProviderError) -> Fail {
         match e {
@@ -620,19 +626,25 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
 }
 
 impl<P: Provider> Deps<'_, P> {
-    fn expand(&self, p: &Path) -> PathBuf {
-        let b = p.as_os_str().as_bytes();
-        if b == b"~" {
-            return self.home.clone();
+    /// Resolve the whole request before the first provider or terminal call.
+    /// An empty vector selects the default registry for scan and explore.
+    fn roots(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>, Fail> {
+        if paths.is_empty() {
+            self.home.require()?;
         }
-        if let Some(rest) = b.strip_prefix(b"~/") {
-            return self.home.join(OsString::from_vec(rest.to_vec()));
-        }
-        p.to_path_buf()
+
+        paths
+            .iter()
+            .map(|p| self.home.expand(p).map_err(Fail::from))
+            .collect()
     }
 
-    fn expand_str(&self, p: &str) -> String {
-        self.expand(Path::new(p)).to_string_lossy().into_owned()
+    fn roots_or_home(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>, Fail> {
+        if paths.is_empty() {
+            return Ok(vec![self.home.require()?.to_owned()]);
+        }
+
+        self.roots(paths)
     }
 
     fn version_string(&self) -> String {
@@ -649,7 +661,7 @@ impl<P: Provider> Deps<'_, P> {
 
     fn text_options(&self) -> TextOptions {
         TextOptions {
-            home: Some(self.home.clone()),
+            home: self.home.path().map(Path::to_owned),
         }
     }
 
@@ -750,6 +762,8 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         None => 0,
     };
     let exclude = compile_exclude(d, l.exclude)?;
+    let roots = d.roots(paths)?;
+
     if !d.interactive {
         return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
     }
@@ -763,7 +777,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
     let scope = if paths.is_empty() {
         crate::tui::Scope::Defaults
     } else {
-        crate::tui::Scope::Paths(paths.iter().map(|p| d.expand(p)).collect())
+        crate::tui::Scope::Paths(roots)
     };
     let cfg = crate::tui::Config {
         request: crate::tui::ScanRequest {
@@ -863,14 +877,13 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
         _ => 0,
     };
     plan.exclude = compile_exclude(d, &a.common.input.exclude)?;
+    let mut roots = d.roots(paths)?;
     let provider = (d.provider)(a.common.input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let engine = Engine::new(provider, plan.workers);
 
-    let mut roots = Vec::new();
     let mut labels = Vec::new();
-    if explicit {
-        roots = paths.iter().map(|p| d.expand(p)).collect();
-    } else {
+
+    if !explicit {
         // Every default target is a root: whether it exists is decided by
         // root resolution inside the (cancellable) scan, not by a separate
         // synchronous check. Missing ones are reported as not present.
@@ -931,13 +944,23 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
 }
 
 fn compile_exclude<P: Provider>(d: &Deps<'_, P>, raw: &[String]) -> Result<Exclude, Fail> {
-    let expanded: Vec<String> = raw.iter().map(|e| d.expand_str(e)).collect();
-    Exclude::new(&expanded).map_err(|e| {
+    // Check all pattern syntax before reporting a missing home.
+    let compiled = Exclude::with_home(raw, d.home.path()).map_err(|e| {
         usage(format!(
             "invalid --exclude pattern {:?}: {}",
             e.pattern, e.reason
         ))
-    })
+    })?;
+
+    if d.home.path().is_none()
+        && raw
+            .iter()
+            .any(|p| crate::home::suffix(p.as_bytes()).is_some())
+    {
+        d.home.require()?;
+    }
+
+    Ok(compiled)
 }
 
 /// Runs the scan. Cancellation (first Ctrl+C) returns a finalized partial
@@ -956,7 +979,7 @@ fn scan<P: Provider>(
     let cancel = d.cancel.clone();
     let res = if d.progress && !t.no_progress {
         let width = progress::terminal_width(&|k| (d.getenv)(k).and_then(|v| v.into_string().ok()));
-        let mut p = progress::Printer::new(&mut *d.stderr, d.home.clone(), width, d.platform);
+        let mut p = progress::Printer::new(&mut *d.stderr, d.home.path(), width, d.platform);
         let mut cb = |s: &scanner::Progress| p.update(s);
         let r = engine.scan(&opts, &cancel, Some(&mut cb));
         p.clear();
@@ -1067,12 +1090,8 @@ fn run_files<P: Provider>(
     let mut plan = validate(&t.input, &t.sort, top)?;
     let min = report::parse_size(min_size).map_err(Fail::Usage)?;
     plan.exclude = compile_exclude(d, &t.input.exclude)?;
+    let roots = d.roots_or_home(paths)?;
     let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::from)?;
-    let roots = if paths.is_empty() {
-        vec![d.home.clone()]
-    } else {
-        paths.iter().map(|p| d.expand(p)).collect()
-    };
     let engine = Engine::new(provider, plan.workers);
     let res = scan(d, &engine, roots, &plan, &t.input)?;
     let mut meta = d.meta();
@@ -1156,12 +1175,8 @@ fn run_artifacts<P: Provider>(
         ))
     })?;
     plan.exclude = compile_exclude(d, &t.input.exclude)?;
+    let roots = d.roots_or_home(paths)?;
     let provider = (d.provider)(t.input.metadata_backend.as_deref()).map_err(Fail::from)?;
-    let roots = if paths.is_empty() {
-        vec![d.home.clone()]
-    } else {
-        paths.iter().map(|p| d.expand(p)).collect()
-    };
     let engine = Engine::new(provider, plan.workers);
     // Registered locations are resolved on the pool (cancellable), also for
     // explicit paths: they decide which scanned directories are recognized
@@ -1230,12 +1245,8 @@ fn run_plan<P: Provider>(
         .map_err(Fail::Usage)?
         .unwrap_or(0);
     traversal.exclude = compile_exclude(d, &input.exclude)?;
+    let mut roots = d.roots_or_home(paths)?;
     let provider = (d.provider)(input.metadata_backend.as_deref()).map_err(Fail::from)?;
-    let mut roots = if paths.is_empty() {
-        vec![d.home.clone()]
-    } else {
-        paths.iter().map(|p| d.expand(p)).collect()
-    };
     // The scanner takes the first spelling of a duplicate root. Order only
     // this command's inputs so the representative is stable across permutations.
     roots.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
@@ -1273,6 +1284,7 @@ fn run_plan<P: Provider>(
 }
 
 fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) -> Res {
+    d.home.require()?;
     let provider = (d.provider)(None).map_err(Fail::from)?;
     let engine = Engine::new(provider, scanner::default_workers());
     let ts = d.resolve_targets(&engine, probe.enabled())?.targets;
@@ -1329,7 +1341,9 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
             vols.push(v);
         }
     }
-    let (paths, external) = if paths.is_empty() {
+    let roots = d.roots_or_home(paths)?;
+
+    let external = if paths.is_empty() {
         let user = (d.getenv)("USER");
         // A failed listing must not pass for a complete report, unlike the
         // Go prototype, which silently omitted the external volumes.
@@ -1348,11 +1362,12 @@ fn run_disk<P: Provider>(d: &mut Deps<'_, P>, json: bool, paths: &[PathBuf]) -> 
             .filter(|v| v.local && listed_by_default(d.platform, &v.mount_point, user.as_deref()))
             .collect();
         ext.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
-        (vec![d.home.clone()], ext)
+        ext
     } else {
-        (paths.iter().map(|p| d.expand(p)).collect(), Vec::new())
+        Vec::new()
     };
-    for p in &paths {
+
+    for p in &roots {
         match (d.volume_of)(p) {
             Ok(v) => add(&mut vols, v),
             Err(e) => {

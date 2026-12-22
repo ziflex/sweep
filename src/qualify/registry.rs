@@ -59,69 +59,88 @@ pub(super) fn compare(
     }
     let before = &old.locations;
     let after = &mut current.locations;
-    if !before.home.starts_with(b"/") || !after.home.starts_with(b"/") {
+    let missing_home = !before.home.starts_with(b"/") || !after.home.starts_with(b"/");
+
+    if missing_home {
         record(observed, Reason::Environment);
         gap = true;
     } else if before.home != after.home {
         changed = true;
     }
-    if before.targets.len() != after.targets.len() || before.platform != after.platform {
-        changed = true;
-    }
-    let mut established = Vec::new();
-    for (i, target) in after.targets.iter().enumerate() {
-        let Some(trace) = b.traces.get(i) else {
+
+    // A missing home can remove a definition anywhere in the table. Pair
+    // each location with its own trace before comparing the common IDs.
+    changed |= before.platform != after.platform
+        || (!missing_home && before.targets.len() != after.targets.len());
+
+    let mut known = |trace: Option<&crate::targets::Trace>, source, historical| {
+        let Some(trace) = trace else {
             gap = true;
             record(observed, Reason::UnobservedContext);
-            continue;
+            return false;
         };
-        let mut known = true;
+        let mut complete = true;
+
         for e in trace.gaps() {
-            gap = true;
-            known = false;
-            record(observed, reason(e));
+            complete = false;
+
+            let why = if historical && e == ConfigError::Cancelled {
+                Reason::UnobservedContext
+            } else {
+                reason(e)
+            };
+
+            record(observed, why);
         }
-        if target.2 == Source::Tool {
-            known = false;
-            gap = true;
+
+        if source == Source::Tool {
+            complete = false;
             record(observed, Reason::ToolContext);
         }
-        if known {
+
+        gap |= !complete;
+        complete
+    };
+
+    let original: Vec<_> = before
+        .targets
+        .iter()
+        .enumerate()
+        .map(|(i, target)| known(a.traces.get(i), target.2, true))
+        .collect();
+    let mut established = Vec::new();
+    let mut previous_index = None;
+
+    for (i, target) in after.targets.iter().enumerate() {
+        let live = known(b.traces.get(i), target.2, false);
+
+        if live {
             established.push(target.clone());
         }
-        let Some(prior) = before.targets.get(i) else {
-            changed = true;
+
+        let Some(j) = before.targets.iter().position(|t| t.0 == target.0) else {
+            changed |= !missing_home;
             continue;
         };
-        if prior.0 != target.0 {
-            changed = true;
+        changed |= previous_index.is_some_and(|index| index >= j);
+        previous_index = Some(j);
+
+        // A confirmed difference for a common target outweighs gaps elsewhere.
+        if !live || !original[j] {
             continue;
         }
-        let Some(original) = a.traces.get(i) else {
-            gap = true;
-            record(observed, Reason::UnobservedContext);
+
+        let (prior, fresh) = (&a.traces[j], &b.traces[i]);
+        let previous = &before.targets[j];
+
+        if previous == target && prior.equivalent(fresh) {
             continue;
-        };
-        for e in original.gaps() {
-            gap = true;
-            known = false;
-            record(
-                observed,
-                if e == ConfigError::Cancelled {
-                    Reason::UnobservedContext
-                } else {
-                    reason(e)
-                },
-            );
         }
-        if prior.2 == Source::Tool {
-            gap = true;
-            known = false;
-            record(observed, Reason::ToolContext);
-        }
-        if known && (prior != target || !original.equivalent(trace)) {
-            changed = true;
-        }
+
+        let same_directory = missing_home
+            && (prior.same_disabled_directory(&before.home, fresh, &target.1)
+                || fresh.same_disabled_directory(&after.home, prior, &previous.1));
+        changed |= !same_directory;
     }
     unit.registry = if changed {
         record(observed, Reason::PolicyChanged);

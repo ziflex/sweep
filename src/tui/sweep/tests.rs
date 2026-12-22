@@ -121,6 +121,39 @@ fn early_focus_keys_disarm_delete() {
 }
 
 #[test]
+fn a_waiting_resize_resets_the_choice_before_a_key_confirms_it() {
+    let enter = || Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a", 1, 8);
+
+    for resized in [false, true] {
+        let mut t = Harness::new(Engine::new(fs.clone(), 1), config(), env(), 80, 24);
+        assert!(t.settle());
+        t.rt.app.sweep.page = Page::Confirm;
+        t.render();
+        t.key(KeyCode::Right);
+        t.render();
+        assert!(t.app().sweep.delete && t.app().sweep.drawn);
+
+        // The terminal has its new size, but the resize is still unread.
+        if resized {
+            t.terminal.backend_mut().resize(100, 30);
+        }
+
+        // Without a request, a confirmation that got through is refused.
+        crate::tui::deliver(&mut t.rt, &t.terminal, enter()).unwrap();
+
+        if resized {
+            assert_eq!(t.app().size, (100, 30));
+            assert_eq!(t.app().sweep.page, Page::Confirm);
+            assert!(!t.app().sweep.delete);
+        } else {
+            assert_ne!(t.app().sweep.page, Page::Confirm);
+        }
+    }
+}
+
+#[test]
 fn first_call_uncertainty_is_not_no_effect() {
     let mut b = ScanBuilder::new();
     let meta = Meta {
@@ -293,7 +326,11 @@ fn fixture_case(fs: Arc<MemFs>, behavior: Behavior, block: bool) -> Case {
 }
 
 fn configured_case(fs: Arc<MemFs>, behavior: Behavior, block: bool, cfg: Config) -> Case {
-    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, env(), 100, 18);
+    let driver = DriverEnv {
+        home: cfg.home.clone(),
+        ..env()
+    };
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, driver, 100, 18);
     assert!(t.settle());
     let calls = Arc::new(AtomicUsize::new(0));
     let (tx, entered) = bounded(1);

@@ -186,7 +186,7 @@ fn app(res: &Arc<ScanResult>) -> App {
         },
         measure: Measure::Allocated,
         min_size: 0,
-        home: PathBuf::from("/home/u"),
+        home: "/home/u".into(),
         now: UNIX_EPOCH + Duration::from_secs(1_700_100_000),
         theme: sweep::tui::Theme::Terminal,
         platform: sweep::platform::Platform::Darwin,
