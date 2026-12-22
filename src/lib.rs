@@ -1,5 +1,8 @@
 //! `sweep` — storage analysis and interactive manual cleanup for developer machines.
 //!
+//! The supported product is the CLI. The library is an implementation detail
+//! without an independent stable API commitment.
+//!
 //! The crate is a library with a thin binary (`src/main.rs`). Data flows one
 //! way: [`platform`] reads metadata → [`scanner`] builds a
 //! [`storage::ScanResult`] → [`report`] turns it into text or JSON → [`cli`]

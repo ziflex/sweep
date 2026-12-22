@@ -48,6 +48,12 @@ Already cloned Sweep? Start at `rustup toolchain install` in the checkout
 to use the [pinned Rust version](rust-toolchain.toml). If your shell can't
 find `sweep`, check that `~/.cargo/bin` is on your `PATH`.
 
+Once published on crates.io, you can also use Rust 1.100 or later with the
+same native build tools and run `cargo install sweep-disk --locked`, then
+`sweep version` and `sweep --help`. Remove it with `cargo uninstall sweep-disk`.
+If you already have a `sweep` command, [identify its owner first](docs/cli.md#installation).
+The CLI is the supported product. Its Rust library is internal.
+
 [Build and uninstall options](docs/cli.md#installation) ·
 [Homebrew on Apple silicon](#homebrew-on-apple-silicon) ·
 [Apple silicon release ZIPs](#download-for-apple-silicon)

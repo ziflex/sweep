@@ -30,7 +30,7 @@ class Rehearsal(unittest.TestCase):
                                      GIT_ALLOW_PROTOCOL="file"))
         root = lab / "checkout"
         git(lab, "init", "-q", "-b", "main", str(root))
-        package = 'name = "sweep"\nversion = "0.2.0-rc.1"\n'
+        package = 'name = "sweep-disk"\nversion = "0.2.0-rc.1"\n'
         dependency = '[[package]]\nname = "other"\nversion = "1.0.0"\n'
         (root / "Cargo.toml").write_text("[package]\n" + package)
         (root / "Cargo.lock").write_text(dependency + "[[package]]\n" + package)
@@ -68,7 +68,7 @@ class Assets(Fixture):
         self.payload["INSTALL.txt"] = f"Built from commit {REVISION}.\n".encode()
         self.payload["THIRD-PARTY-NOTICES.txt"] = (
             archive.OPEN_SECTION + "None.\n" + archive.CRATES_SECTION).encode()
-        self.manifest = f'[package]\nname = "sweep"\nversion = "{VERSION}"\n'
+        self.manifest = f'[package]\nname = "sweep-disk"\nversion = "{VERSION}"\n'
         self.data = dict(tag_name=TAG, id=123, published_at="2026-01-01", draft=False,
                          prerelease=False)
         self.package()
@@ -143,6 +143,11 @@ class Assets(Fixture):
         self.api.assert_not_called()
         with self.assertRaises(Failure):
             brew.formula(VERSION, "a" * 64 + "\n")
+
+    def test_unrelated_package(self):
+        self.manifest = self.manifest.replace("sweep-disk", "other")
+        with self.assertRaisesRegex(Failure, "tag/package mismatch"):
+            brew.published(TAG)
 
     def test_ineligible_or_moved_release(self):
         for field, value in (("draft", True), ("prerelease", True), ("published_at", None),

@@ -44,7 +44,7 @@ class Remote(unittest.TestCase):
         git(self.lab, "init", "-q", "--bare", "-b", "main", str(self.remote))
         git(self.lab, "init", "-q", "-b", "main", str(self.owner))
         git(self.owner, "remote", "add", "origin", self.remote.as_uri())
-        self.advance("Cargo.toml", b'[package]\nname = "sweep"\nversion = "0.2.0-rc.1"\n')
+        self.advance("Cargo.toml", b'[package]\nname = "sweep-disk"\nversion = "0.2.0-rc.1"\n')
         git(self.lab, "clone", "-q", self.remote.as_uri(), str(self.repo))
         self.pulls = {}
         self.comments = {}
@@ -127,7 +127,7 @@ class Remote(unittest.TestCase):
             return dict(sha=self.releases[path.split("/")[-1]].revision)
         if path.startswith("contents/Cargo.toml?ref="):
             value, = [r for r in self.releases.values() if path.endswith("=" + r.revision)]
-            manifest = f'[package]\nname = "sweep"\nversion = "{value.version}"\n'
+            manifest = f'[package]\nname = "sweep-disk"\nversion = "{value.version}"\n'
             return dict(content=base64.b64encode(manifest.encode()).decode())
         if path.startswith("commits/"):
             sha = path.split("/")[-1]

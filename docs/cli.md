@@ -16,9 +16,23 @@ From a checkout, use `cargo build --locked --release` to build
 `./target/release/sweep` or `cargo install --locked --path .` to install it.
 Check the build with `sweep version`.
 
-Use `cargo uninstall sweep` for a Cargo installation. If you chose a custom
+Use `cargo uninstall sweep-disk` for a Cargo installation. If you chose a custom
 root, supply the same `--root DIR` to install and uninstall. Building in the
 checkout alone does not install a command on your path.
+
+Once published, `cargo install sweep-disk --locked` builds the CLI from
+crates.io with Rust 1.100 or later and the same native build tools.
+The package name is `sweep-disk` for both installs. The command and Rust
+library are named `sweep`. Only the CLI is supported as a product.
+
+Before migrating, check `which -a sweep` and `cargo install --list`
+(add `--root DIR` for a custom prefix). Match the listed package, source
+path or Git URL and its indented `sweep` executable to your earlier
+ziflex/sweep checkout. Only if it is that older package registered as
+`sweep`, run `cargo uninstall sweep` in the same prefix, then install the
+new package. The registry package named `sweep` is unrelated. Leave any
+unknown command, manual copy or Homebrew install alone. Use a fresh
+`--root DIR` and run `DIR/bin/sweep` if there is a conflict.
 
 A release that provides the [Apple silicon download](../README.md#download-for-apple-silicon)
 needs no Rust. Check it with `shasum -a 256 -c SHA256SUMS` before you
@@ -40,7 +54,7 @@ the tap with `brew untap ziflex/sweep`.
 Homebrew, manual and Cargo copies can coexist on your PATH. List them in the
 order the shell tries them with `which -a sweep`, and check the first with
 `sweep version`. Remove the manual copy with `rm "$HOME/.local/bin/sweep"`
-and the Cargo copy with `cargo uninstall sweep`.
+and the Cargo copy with `cargo uninstall sweep-disk`.
 
 ## Choosing a command
 

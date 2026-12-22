@@ -1,16 +1,26 @@
 [package]
-name = "sweep"
+name = "sweep-disk"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Storage analysis for developer machines on macOS and Linux"
 license = "MIT"
 repository = "https://github.com/ziflex/sweep"
-readme = "README.md"
-publish = false
+readme = "README-crates.md"
+documentation = "https://github.com/ziflex/sweep/blob/main/docs/cli.md"
+keywords = ["disk", "storage", "terminal", "tui", "disk-usage"]
+categories = ["command-line-utilities", "filesystem"]
+publish = ["crates-io"]
+include = [
+    "/src/", "/build.rs", "/LICENSE", "/README-crates.md", "/Cargo.lock",
+    "/tests/", "/benches/", "/examples/",
+    # Tests compile these references into the library test harness.
+    "/docs/classification.md", "/docs/policy.md", "/docs/research/sources.md",
+]
 default-run = "sweep"
 
 [lib]
+name = "sweep"
 path = "src/lib.rs"
 
 [[bin]]
