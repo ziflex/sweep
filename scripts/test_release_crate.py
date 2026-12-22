@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import release_crate as crate
 from release_archive import Failure, sha256
@@ -18,6 +18,16 @@ SHA = "a" * 40
 TAG = "v1.2.3"
 DIGEST = sha256(b"candidate")
 MATCH = dict(crate="sweep-disk", num="1.2.3", checksum=DIGEST, yanked=False)
+CRATE = Path("target/package/sweep-disk-1.2.3.crate")
+WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/crates.yml"
+PUBLISH = ["cargo", "publish", "--locked", "--registry", "crates-io"]
+
+
+def unanswered():
+    """Registry answers that prove nothing. Build them anew, since a body reads once."""
+    return (HTTPError("", 404, "", {}, io.BytesIO(b'{"errors":[]}')),
+            HTTPError("", 404, "", {}, io.BytesIO(b"<html>")),
+            HTTPError("", 503, "", {}, io.BytesIO()), TimeoutError(), URLError("reset"))
 
 
 class Publication(unittest.TestCase):
@@ -40,6 +50,11 @@ class Publication(unittest.TestCase):
         self.accept = True
         self.bad_dry_run = False
         self.content = b"candidate"
+        self.rewritten = None
+        self.head = SHA
+        self.status = b""
+        self.phase = None
+        self.during_packaging = self.after_upload = lambda: None
         self.enterContext(patch.object(crate, "api", side_effect=self.github))
         self.enterContext(patch.object(crate, "urlopen", side_effect=self.registry))
         self.enterContext(patch.object(subprocess, "check_output", side_effect=self.git))
@@ -50,7 +65,7 @@ class Publication(unittest.TestCase):
                 f"commits/refs/tags/{TAG}": {"sha": self.revision}}[path]
 
     def git(self, args):
-        return {"rev-parse": SHA.encode(), "status": b""}[args[1]]
+        return {"rev-parse": self.head.encode(), "status": self.status}[args[1]]
 
     def registry(self, request, timeout):
         self.assertEqual(request.full_url, "https://crates.io/api/v1/crates/sweep-disk/1.2.3")
@@ -66,21 +81,29 @@ class Publication(unittest.TestCase):
 
     def cargo(self, args, check):
         if args[:2] == ["cargo", "package"]:
-            path = Path("target/package/sweep-disk-1.2.3.crate")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(self.content)
+            # Only qualification may build. The publisher holds the registry token.
+            isolated = {"qualify": [], "publish": ["--no-verify"]}[self.phase]
+            self.assertEqual((args, check), (["cargo", "package", "--locked", *isolated], True))
+            CRATE.parent.mkdir(parents=True, exist_ok=True)
+            CRATE.write_bytes(self.content)
+            if self.phase == "publish":
+                self.during_packaging()
         elif "--dry-run" in args:
-            self.assertTrue(check)
+            self.assertEqual((self.phase, args, check), ("qualify", [*PUBLISH, "--dry-run"], True))
             if self.bad_dry_run:
                 raise subprocess.CalledProcessError(1, args)
+            if self.rewritten:
+                CRATE.write_bytes(self.rewritten)
         else:
             self.uploads += 1
-            self.assertEqual(args, ["cargo", "publish", "--locked", "--registry", "crates-io", "--no-verify"])
+            self.assertEqual((self.phase, args), ("publish", [*PUBLISH, "--no-verify"]))
             if self.accept:
                 self.record = MATCH
+            self.after_upload()
             return subprocess.CompletedProcess(args, int(self.lost))
 
     def step(self, phase):
+        self.phase = phase
         Path("out").write_text("")
         with patch.object(sys, "argv", ["release_crate", phase]):
             crate.main()
@@ -113,11 +136,18 @@ class Publication(unittest.TestCase):
         self.assertEqual(self.uploads, 0)
 
     def test_manifest_and_qualification(self):
-        for old in ("sweep-disk", "1.2.3"):
+        for old in ("sweep-disk", "1.2.3", "crates-io"):
             Path("Cargo.toml").write_text(self.manifest.replace(old, "other"))
             with self.assertRaisesRegex(Failure, "tag/package"):
                 self.attempt()
         Path("Cargo.toml").write_text(self.manifest)
+        for field, value in (("head", "b" * 40), ("status", b" M src/lib.rs\n")):
+            with self.subTest(field=field), patch.object(self, field, value), \
+                    self.assertRaisesRegex(Failure, "wrong or dirty checkout"):
+                self.attempt()
+        with patch.object(self, "rewritten", b"different"), \
+                self.assertRaisesRegex(Failure, "dry run changed"):
+            self.attempt()
         self.bad_dry_run = True
         with self.assertRaises(subprocess.CalledProcessError):
             self.attempt()
@@ -133,15 +163,39 @@ class Publication(unittest.TestCase):
             self.attempt()
         self.assertEqual(self.uploads, 0)
 
+    def test_release_replaced_between_jobs(self):
+        # A manual retry has no event ID, so only the qualified ID can catch this.
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
+                        GITHUB_REF="refs/heads/main", RETRY_REVISION=SHA), \
+                self.assertRaisesRegex(Failure, "^release changed$"):
+            self.attempt(lambda: self.current.update(id=999))
+        self.assertEqual(self.uploads, 0)
+
+    def test_release_changed_while_the_publisher_packages(self):
+        self.during_packaging = lambda: setattr(self, "revision", "b" * 40)
+        with self.assertRaisesRegex(Failure, "tag moved"):
+            self.attempt()
+        self.assertEqual(self.uploads, 0)
+
     def test_registry_conflicts_and_uncertainty(self):
         for record in (MATCH | {"yanked": True}, MATCH | {"checksum": "0" * 64},
-                       MATCH | {"num": "2.0.0"}, MATCH | {"crate": "sweep"}, False,
-                       HTTPError("", 404, "", {}, io.BytesIO(b'{"errors":[]}')),
-                       HTTPError("", 503, "", {}, io.BytesIO()), TimeoutError()):
-            with self.subTest(record=record), self.assertRaises((Failure, TimeoutError)):
+                       MATCH | {"num": "2.0.0"}, MATCH | {"crate": "sweep"}, {}, False, *unanswered()):
+            with self.subTest(record=record), self.assertRaisesRegex(Failure, "registry"):
                 self.attempt(lambda: setattr(self, "record", record))
             self.record = None
         self.assertEqual(self.uploads, 0)
+
+    def test_failed_confirmation_after_upload_reports_how_to_recover(self):
+        cases = [(record, "unresolved registry lookup") for record in unanswered()]
+        cases.append((MATCH | {"checksum": "0" * 64}, "registry conflict"))
+        self.lost = True
+        for uploads, (record, reason) in enumerate(cases, 1):
+            self.after_upload = lambda: setattr(self, "record", record)
+            with self.subTest(record=record), self.assertRaisesRegex(
+                    Failure, rf"^{reason}.*\(cargo exit 1\), inspect registry before retry$"):
+                self.attempt()
+            self.assertEqual(self.uploads, uploads)
+            self.record = None
 
     def test_matching_version_before_upload(self):
         self.attempt(lambda: setattr(self, "record", MATCH))
@@ -159,12 +213,18 @@ class Publication(unittest.TestCase):
     def test_interrupted_upload_without_confirmation(self):
         self.lost = True
         self.accept = False
-        with self.assertRaisesRegex(Failure, "unresolved"):
+        with self.assertRaisesRegex(Failure, "^version still absent.*inspect registry before retry$"):
             self.attempt()
         self.assertEqual(self.uploads, 1)
         self.record = MATCH
         self.attempt()
         self.assertEqual(self.uploads, 1)
+
+    def test_only_the_protected_job_can_request_a_token(self):
+        validate, publish = WORKFLOW.read_text().split("\n  publish:\n")
+        self.assertNotIn("id-token", validate)
+        self.assertIn("\n    environment: crates-io\n", publish)
+        self.assertIn("\n      id-token: write\n", publish)
 
 
 if __name__ == "__main__":

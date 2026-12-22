@@ -72,6 +72,9 @@ jobs:
     needs: validate
     if: needs.validate.outputs.digest != '' && vars.CRATES_ENABLED == 'true'
     runs-on: ubuntu-latest
+    # A branch can edit every guard in this file. Only the environment's
+    # reviewer and ref rules, which crates.io also requires, hold against that.
+    environment: crates-io
     permissions:
       contents: read
       id-token: write

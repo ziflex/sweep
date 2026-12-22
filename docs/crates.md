@@ -50,9 +50,10 @@ different merge or release revision. These are local source installs.
    the checks above and review the dry run before proceeding. Confirm a
    verified email on your crates.io account. Recheck both spellings just
    before upload. Require two explicit crate-does-not-exist 404 responses.
-   A lookup error is inconclusive. If either exists, stop and check
-   `cargo owner --list --registry crates-io sweep-disk` and the published
-   versions before any further action. The registry name `sweep` is taken.
+   A lookup error is inconclusive. If either exists, stop and check its
+   published versions and its owners at
+   `https://crates.io/api/v1/crates/NAME/owners` before any further action.
+   Neither request needs a token. The registry name `sweep` is taken.
 
    ```sh
    for name in sweep-disk sweep_disk; do
@@ -94,11 +95,28 @@ different merge or release revision. These are local source installs.
    cargo uninstall sweep-disk --root "$prefix"
    ```
 
-4. As an owner, open **sweep-disk → Settings → Trusted Publishing** on
+   Then open a PR that replaces the "not on crates.io yet" notes in the
+   [README](../README.md#install-from-source) and the
+   [CLI guide](cli.md#installation) with `cargo install sweep-disk --locked`.
+   Never advertise the command earlier. Until the first upload anyone can
+   register the name.
+
+4. Create the GitHub environment `crates-io` under the repository's
+   **Settings → Environments** before the steps below. GitHub creates a
+   missing environment without any protection when a job first names it.
+
+   - Add yourself as a required reviewer. Leave **Prevent self-review** off
+     while you are the only maintainer.
+   - Do not allow administrators to bypass the rules.
+   - Limit deployments to the branch `main` and tags matching `v*`.
+
+5. As an owner, open **sweep-disk → Settings → Trusted Publishing** on
    crates.io. [Add a GitHub publisher](https://crates.io/docs/trusted-publishing)
    for owner `ziflex`, repository `sweep`, workflow filename `crates.yml`
-   (the file is [.github/workflows/crates.yml](../.github/workflows/crates.yml)).
-   Leave environment blank. Review who can change workflows, publish
+   (the file is [.github/workflows/crates.yml](../.github/workflows/crates.yml))
+   and environment `crates-io`. Never leave the environment blank. crates.io
+   does not check the branch, so an edited workflow on any branch could
+   otherwise request a token. Review who can change workflows, publish
    releases, dispatch workflows and move tags. Protect those operations.
    Only then create the repository **Actions variable** `CRATES_ENABLED`
    with value `true` under Settings → Secrets and variables → Actions →
@@ -108,12 +126,14 @@ different merge or release revision. These are local source installs.
 
 Publishing a stable GitHub Release starts validation. A read-only job
 resolves the current release ID and peeled revision, checks the tagged
-manifest and qualifies the archive with the tagged toolchain. A separate
-publisher uses the same verifier revision, short-lived OIDC authentication
-and a fresh checkout of the same source. It repackages without executing
-the tagged build script, checks the digest, release and registry again,
-then lets Cargo perform one upload. The authentication action revokes its
-token when the job ends. Attempts serialize by tag.
+manifest and qualifies the archive with the tagged toolchain. The run then
+waits for approval in the `crates-io` environment. Read the tag, revision and
+digest in the validation log before you approve. A separate publisher uses
+the same verifier revision, short-lived OIDC authentication and a fresh
+checkout of the same source. It repackages without executing the tagged
+build script, checks the digest, release and registry again, then lets Cargo
+perform one upload. The authentication action revokes its token when the job
+ends. Attempts serialize by tag.
 
 For **any interrupted or failed upload**, first query the exact version
 as above. Compare the checksum with the qualified digest in the log.
@@ -129,6 +149,9 @@ gh workflow run crates.yml --repo ziflex/sweep --ref main -f tag="$tag" -f revis
 ```
 
 Never overwrite, yank or bump a version to recover. A moved tag or changed
-release needs maintainer investigation. Disable the variable to suspend
-new attempts. Run `python3 -B scripts/test_release_crate.py` for offline
-event, registry and recovery simulations.
+release needs maintainer investigation. Unset the variable to pause the
+workflow as committed. It is a switch, not a security control. To revoke
+access, remove the publisher on crates.io.
+
+Run `python3 -B scripts/test_release_crate.py` for offline event, registry
+and recovery simulations.

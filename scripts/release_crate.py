@@ -3,6 +3,7 @@
 
 import argparse
 from dataclasses import dataclass
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -61,25 +62,29 @@ def lookup(version):
     request = Request(f"https://crates.io/api/v1/crates/{CARGO_PACKAGE}/{version}",
                       headers={"User-Agent": "Sweep release (https://github.com/ziflex/sweep)"})
     try:
-        with urlopen(request, timeout=30) as response:
-            require(response.status == 200, "unresolved registry status")
-            record = json.load(response)["version"]
-            require(isinstance(record, dict), "invalid registry record")
-            return record
-    except HTTPError as error:
-        # A missing crate, generic 404 or proxy error must never authorize bootstrap.
-        detail = f"crate `{CARGO_PACKAGE}` does not have a version `{version}`"
-        require(error.code == 404 and json.load(error) == {"errors": [{"detail": detail}]},
-                "unresolved registry lookup")
+        try:
+            with urlopen(request, timeout=30) as response:
+                status, body = response.status, json.load(response)
+        except HTTPError as error:
+            status, body = error.code, json.load(error)
+    except (OSError, HTTPException, ValueError):
+        raise Failure("unresolved registry lookup") from None
+
+    # A missing crate, generic 404 or proxy error must never authorize bootstrap.
+    detail = f"crate `{CARGO_PACKAGE}` does not have a version `{version}`"
+    if status == 404 and body == {"errors": [{"detail": detail}]}:
         return None
+    record = body.get("version") if isinstance(body, dict) else None
+    require(status == 200 and isinstance(record, dict), "unresolved registry lookup")
+    return record
 
 
 def complete(release, digest):
     record = lookup(release.version)
     if record is None:
         return False
-    require(record["crate"] == CARGO_PACKAGE and record["num"] == release.version
-            and record["yanked"] is False and record["checksum"] == digest,
+    require(record.get("crate") == CARGO_PACKAGE and record.get("num") == release.version
+            and record.get("yanked") is False and record.get("checksum") == digest,
             "registry conflict: wrong identity, yanked or different bytes")
     print(f"Confirmed {CARGO_PACKAGE} {release.version} SHA-256 {digest}")
     return True
@@ -111,8 +116,12 @@ def publish(release, digest):
         return
     # The response can be lost after crates.io has committed the version.
     result = subprocess.run([*PUBLISH, "--no-verify"], check=False)
-    require(complete(release, digest),
-            f"upload unresolved (cargo exit {result.returncode}), inspect registry before retry")
+    try:
+        problem = None if complete(release, digest) else "version still absent"
+    except Failure as error:
+        problem = error
+    require(problem is None, f"{problem} after an upload attempt (cargo exit {result.returncode}), "
+            "inspect registry before retry")
 
 
 def main():
