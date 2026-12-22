@@ -30,11 +30,32 @@ and tool caches.
 
 ## Install from source
 
-You'll need Git, [rustup](https://rustup.rs/) and the build tools for your system.
+**Install directly from GitHub.** With Rust 1.100 or newer and your system's
+build tools, you can install the latest code from `main` without cloning the repo.
 
-- **macOS on Apple silicon** — Install Xcode or the Command Line Tools.
-- **Linux on x86-64 or arm64** — Install your distribution's C build tools.
-  Sweep needs glibc and [Linux 5.8 or later with `openat2` and `statx` mount IDs](docs/cli.md#linux).
+```sh
+cargo install --locked --git https://github.com/ziflex/sweep.git sweep-disk &&
+sweep version
+```
+
+**New to Rust?** Start with the build tools for your system.
+
+- **macOS on Apple silicon** — Run `xcode-select --install` if you don't
+  already have Xcode or the Command Line Tools.
+- **Linux on x86-64 or arm64** — Install your distribution's C build tools
+  (on Debian or Ubuntu, run `sudo apt install build-essential`). Sweep needs
+  glibc and [Linux 5.8 or later with `openat2` and `statx` mount IDs](docs/cli.md#linux).
+
+Then install Rust and Cargo with [rustup](https://rustup.rs/), open a new
+terminal and run the commands above. If your shell can't find `sweep`, try
+`~/.cargo/bin/sweep version` and add `~/.cargo/bin` to your `PATH`.
+If you already have a `sweep` command, [identify its owner first](docs/cli.md#installation).
+
+<details>
+<summary>Install from a local checkout with the pinned Rust version</summary>
+
+You'll need Git and rustup. If you've already cloned Sweep, start at
+`rustup toolchain install` in the checkout to use the [pinned Rust version](rust-toolchain.toml).
 
 ```sh
 git clone https://github.com/ziflex/sweep.git &&
@@ -44,14 +65,10 @@ cargo install --locked --path . &&
 sweep version
 ```
 
-Already cloned Sweep? Start at `rustup toolchain install` in the checkout
-to use the [pinned Rust version](rust-toolchain.toml). If your shell can't
-find `sweep`, check that `~/.cargo/bin` is on your `PATH`.
+</details>
 
-Sweep is not on crates.io yet, so install it from this checkout. Cargo lists
-the package as `sweep-disk`. Remove it with `cargo uninstall sweep-disk`.
-If you already have a `sweep` command, [identify its owner first](docs/cli.md#installation).
-The CLI is the supported product. Its Rust library is internal.
+Cargo lists the package as `sweep-disk` and installs the `sweep` command.
+To remove it, run `cargo uninstall sweep-disk`. Sweep isn't on crates.io yet.
 
 [Build and uninstall options](docs/cli.md#installation) ·
 [Homebrew on Apple silicon](#homebrew-on-apple-silicon) ·
@@ -59,8 +76,7 @@ The CLI is the supported product. Its Rust library is internal.
 
 ## First exploration
 
-Try this in the Sweep checkout or any small project. The dot means
-“scan the current directory.”
+Try this in any small project. The dot means “scan the current directory.”
 
 ```sh
 sweep explore .
@@ -319,6 +335,8 @@ cargo install --locked --path .
 </details>
 
 ## Status and contributing
+
+The CLI is the supported product. Its Rust library is internal.
 
 Sweep **0.1.0** supports source builds on Apple silicon and
 [Linux with glibc on x86-64 and arm64](docs/cli.md#linux). Both platforms
