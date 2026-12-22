@@ -879,6 +879,14 @@ It settles the status before shutdown cancels the token, then flushes stdout
 after the probe wait. This preserves the [exit code and diagnostics](json-output.md#exit-codes)
 when a partial report also fails to reach its destination.
 
+The CLI streams JSON during serialization. For both text and JSON,
+`Children::iter` builds each scan entry below a root on demand from the
+immutable `ScanResult`. Each pass repeats the filtering and sorting for
+visited directories below the roots. The CLI normally renders once, so a
+[full-tree report](performance.md#full-tree-json-report) avoids keeping
+the document or a second copy of the tree in memory. The explorer reuses
+prepared rows across frames and never sorts while drawing.
+
 The listener stays active throughout. Forced exit skips the probe wait
 and can interrupt a supervisor before it signals the group, leaving even
 an in-group tool and its workers alive. Only the supervisor owns the
@@ -1225,7 +1233,7 @@ configuration or runtime dependencies.
 | Important writes | [macOS Core Foundation](release-build.md#evidence) public C API | Direct access to the documented capacity estimate with no shell, Objective-C bridge crate or new Cargo dependency |
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
-| JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped) |
+| JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped), streamed through a custom formatter |
 | Signals | `signal-hook` 0.3.18, macOS and Linux, default features off, `iterator` explicit | Reuses Crossterm's existing version and features for safe delivery on one thread. This removes the Apple dispatch backend and its [notice gap](release-build.md#why-the-dispatch-backend-was-removed). |
 | Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). Crossterm uses the same `signal-hook` for SIGWINCH only |
 | Terminal input | `crossterm` named directly for its `use-dev-tty` feature | Unlike its name, the feature reads standard input as before, but asks the system each time whether input is waiting (`select` on macOS, `poll` on Linux). The default `mio` source hears of new input once. When a key and a resize arrive together it returns the first and drops the notice of the second, so the key waits for another key or the resize is lost ([upstream issue](https://github.com/crossterm-rs/crossterm/issues/1126), unfixed in 0.29.0). The feature adds `filedescriptor` (MIT) and `thiserror` 1 next to 2. `mio` stays linked but unused. Alternatives: a patched `crossterm` (Git sources are denied), an input parser of our own (crossterm's is private). Drop the feature once a release fixes the default source and `tests/tui_pty.rs` passes without it. |

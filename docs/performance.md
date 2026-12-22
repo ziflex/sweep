@@ -89,6 +89,30 @@ B/entry (caches, longer names); Go ≈ 350 B/entry (tree) and ≈ 435 B/entry
 (caches), consistent with the 340–410 B the prototype reported. Ten million
 entries would need ≈ 1.4–2.4 GB with Rust.
 
+## Full-tree JSON report
+
+`sweep scan ROOT --json --no-progress --depth 100000 --top 0` on the tree
+fixture writes about 176 MB. Before, the whole document and a report entry
+for every row were built in memory first. Now entries are built and
+serialized as they are written. Medians of 11 runs per binary, alternating,
+with stdout discarded (min–max in parentheses). Report time comes from
+`--timings` in separate runs.
+
+| Host | Version | Wall (ms) | User + system (ms) | Peak RSS (MiB) | Report (ms) |
+|---|---|---:|---:|---:|---:|
+| M2 Max, APFS | `cab13b9` | 1,556 (1,191–1,990) | 725 + 4,086 | 659 | 419 (415–464) |
+| | streamed | 1,413 (1,278–1,720) | 733 + 3,793 | **38** | 409 (398–452) |
+| arm64 Linux VM (4 vCPUs), ext4 | `cab13b9` | 658 (620–728) | 550 + 373 | 669 | 404 (398–433) |
+| | streamed | 597 (561–672) | 494 + 377 | **42** | 381 (352–427) |
+
+* The document is byte-identical apart from its times.
+* Peak RSS now matches a `--depth 0` scan of the same tree (37 and 43 MiB).
+  Streaming the text alone left 152 MiB on macOS. The prebuilt entries were
+  most of the rest.
+* This saves memory, not much time. The macOS wall times overlap and include
+  other work on the machine. In a profile of the report phase about 40% of
+  the samples were in timestamp formatting (`rfc3339_utc`).
+
 ## Worker scaling (tree fixture, wall s, median of 5)
 
 | Workers | Rust bulk | Rust fstatat | Go |

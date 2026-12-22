@@ -1913,6 +1913,8 @@ mod redirected_stdout {
         &["scan", "--json", "small"],
         &["files", "--json", "--min-size", "0", "small"],
         &["files", "--json", "--min-size", "0", "--top", "0", "large"],
+        // Outgrows the JSON buffer too, so it fails while serializing.
+        &["scan", "--json", "--top", "0", "large"],
     ];
 
     // Re-exec the test binary so the parent keeps its limits and signal
@@ -1951,7 +1953,7 @@ mod redirected_stdout {
             let fixture = root.join(name);
             fs::create_dir(&fixture).unwrap();
 
-            for i in 0..if large { 128 } else { 1 } {
+            for i in 0..if large { 256 } else { 1 } {
                 fs::write(fixture.join(format!("entry-{i:03}.bin")), b"fixture").unwrap();
             }
 

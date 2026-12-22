@@ -66,7 +66,7 @@ fn home_bytes(o: &TextOptions) -> Option<&[u8]> {
 }
 
 /// Renders a scan report for people.
-pub fn write_scan_text<W: Write>(r: &ScanReport, w: W, o: &TextOptions) -> io::Result<()> {
+pub fn write_scan_text<W: Write>(r: &ScanReport<'_>, w: W, o: &TextOptions) -> io::Result<()> {
     let mut t = T {
         w,
         home: home_bytes(o),
@@ -120,7 +120,7 @@ pub fn write_scan_text<W: Write>(r: &ScanReport, w: W, o: &TextOptions) -> io::R
     write_issues(t.w, o, &r.issues, &r.scan)
 }
 
-fn write_root<W: Write>(t: &mut T<'_, W>, root: &Root) -> io::Result<()> {
+fn write_root<W: Write>(t: &mut T<'_, W>, root: &Root<'_>) -> io::Result<()> {
     let mut label = t.display(&root.raw_label);
     if !root.name.is_empty() {
         label = format!("{}  {label}", root.name);
@@ -169,9 +169,10 @@ fn write_root<W: Write>(t: &mut T<'_, W>, root: &Root) -> io::Result<()> {
     write_children(t, e, 1)
 }
 
-fn write_children<W: Write>(t: &mut T<'_, W>, e: &Entry, level: usize) -> io::Result<()> {
+fn write_children<W: Write>(t: &mut T<'_, W>, e: &Entry<'_>, level: usize) -> io::Result<()> {
     let indent = "  ".repeat(level);
-    for c in &e.children {
+
+    for c in e.children.iter() {
         let files = if c.kind == "dir" {
             format_ucount(c.files)
         } else {
@@ -186,7 +187,7 @@ fn write_children<W: Write>(t: &mut T<'_, W>, e: &Entry, level: usize) -> io::Re
             safe(&c.raw_name),
             state_tag(c.state)
         )?;
-        write_children(t, c, level + 1)?;
+        write_children(t, &c, level + 1)?;
     }
     if e.children_omitted > 0 {
         writeln!(
