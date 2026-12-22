@@ -1,13 +1,13 @@
 {
   "smoke": false,
-  "started_at": "2026-12-21T23:09:37+00:00",
+  "started_at": "2026-12-22T11:39:36+00:00",
   "load_average_before": [
-    0.02978515625,
-    0.04443359375,
-    0.0517578125
+    0.52880859375,
+    0.22216796875,
+    0.0830078125
   ],
   "host": {
-    "kernel": "Linux 7.0.0-44-generic",
+    "kernel": "Linux 7.0.0-48-generic",
     "machine": "aarch64",
     "logical_cpus": 4,
     "memory_bytes": 8297721856,
@@ -49,12 +49,12 @@
   },
   "builds": {
     "sweep": {
-      "sha256": "adde37706bc0a9d66821743a543cb1bc15e285f23f411e3cb670798c31e1693a",
+      "sha256": "166bf5c24260335c455ba068075b160ca7c4f2a9467806723a84ba33cb4844f8",
       "architecture": "aarch64",
-      "version": "sweep 0.1.0 (commit 9b804405fc00, 2026-12-21) rustc 1.100.1 linux/aarch64",
+      "version": "sweep 0.1.0 (commit 442d473a4c77, 2026-12-21) rustc 1.100.1 linux/aarch64",
       "source": "cargo build --locked --release",
       "build_inputs_modified": false,
-      "commit": "9b804405fc00a5b0ee9be28c5a396aa036aafc9b"
+      "commit": "442d473a4c7757cd02efaca75df984d9b7d03f0d"
     },
     "gdu": {
       "sha256": "265a02888c25092238a38598c5c90369ee5a434fc70fe2e6e81ea2e2d24b3197",
@@ -122,7 +122,7 @@
     }
   },
   "runs": 10,
-  "rss_floor_bytes": 12787712,
+  "rss_floor_bytes": 13221888,
   "fixtures": {
     "tree": {
       "arguments": [
@@ -241,10 +241,10 @@
       "reason": ""
     }
   ],
-  "finished_at": "2026-12-21T23:10:38+00:00",
+  "finished_at": "2026-12-22T11:40:31+00:00",
   "load_average_after": [
-    1.30126953125,
-    0.427734375,
-    0.18701171875
+    1.390625,
+    0.5341796875,
+    0.201171875
   ]
 }

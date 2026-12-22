@@ -1568,92 +1568,90 @@ prints nothing: only a `read_error` mark inside the JSON shows the gap.
 |---|---|
 | Hardware | Apple M2 Max (8 performance + 4 efficiency cores), 96 GiB, internal SSD, AC power |
 | OS / filesystem | macOS 26.7.3, APFS |
-| Sweep | commit `9b80440`, `cargo build --locked --release`, rustc 1.100.1, 8 workers (default) |
+| Sweep | commit `442d473`, `cargo build --locked --release`, rustc 1.100.1, 8 workers (default) |
 | gdu | v6.0.0, official `darwin_arm64` build, `GOMAXPROCS` chosen by Go (default) |
-| Conditions | 2026-12-21, warm cache, a desktop in use: load average 9.3 before the run and 8.3 after |
+| Conditions | 2026-12-22, warm cache, load average 3.1 before the run and 5.2 after. An unrelated low-priority process kept one core busy |
 
 Full tree:
 
 | Fixture (entries) | Tool | Wall median (ms) | min–max (ms) | CV | CPU (ms) | Peak RSS (MiB) | Output (bytes) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| tree (224,694) | sweep | 1342.0 | 1253.8–2281.7 | 24% | 7200.3 | 682.6 | 181,855,163 |
-| tree (224,694) | gdu | 1236.1 | 986.2–2073.2 | 25% | 13091.9 | 108.4 | 13,647,618 |
-| wide (200,001) | sweep | 665.1 | 635.5–723.3 | 4% | 661.1 | 464.2 | 108,334,899 |
-| wide (200,001) | gdu | 448.5 | 421.8–592.3 | 10% | 528.9 | 102.4 | 12,400,237 |
-| deep (801) | sweep | 55.7 | 53.3–58.6 | 3% | 54.9 | 41.9 | 10,379,796 |
-| deep (801) | gdu | 43.5 | 40.6–47.1 | 4% | 42.6 | 19.6 | 55,398 |
-| hardlink (8,005) | sweep | 24.1 | 23.3–24.9 | 2% | 33.8 | 30.5 | 5,016,673 |
-| hardlink (8,005) | gdu | 19.5 | 18.6–21.2 | 4% | 32.8 | 25.5 | 748,122 |
-| sparse (201) | sweep | 6.4 | 6.0–6.9 | 4% | 5.3 | 8.7 | 110,456 |
-| sparse (201) | gdu | 13.0 | 12.4–14.5 | 4% | 10.7 | 17.7 | 13,328 |
+| tree (224,694) | sweep | 1018.7 | 1002.5–1598.4 | 16% | 5960.2 | 37.6 | 181,855,541 |
+| tree (224,694) | gdu | 1085.7 | 948.3–1302.7 | 12% | 11237.6 | 109.9 | 13,647,618 |
+| wide (200,001) | sweep | 516.2 | 513.5–520.1 | 0% | 513.1 | 60.9 | 108,335,335 |
+| wide (200,001) | gdu | 427.2 | 418.1–437.9 | 2% | 508.6 | 102.0 | 12,400,237 |
+| deep (801) | sweep | 52.4 | 51.6–53.3 | 1% | 53.4 | 9.2 | 10,379,819 |
+| deep (801) | gdu | 41.8 | 40.8–53.3 | 8% | 41.2 | 19.6 | 55,398 |
+| hardlink (8,005) | sweep | 19.6 | 18.9–20.9 | 3% | 31.6 | 10.9 | 5,016,753 |
+| hardlink (8,005) | gdu | 20.0 | 18.4–20.9 | 4% | 34.8 | 25.5 | 748,122 |
+| sparse (201) | sweep | 5.8 | 5.6–6.3 | 4% | 4.9 | 8.3 | 110,430 |
+| sparse (201) | gdu | 12.2 | 11.7–13.5 | 4% | 10.1 | 17.8 | 13,328 |
 
 Summary:
 
 | Fixture (entries) | Tool | Wall median (ms) | min–max (ms) | CV | CPU (ms) | Peak RSS (MiB) | Output (bytes) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| tree (224,694) | sweep | 873.5 | 713.0–1630.5 | 29% | 6653.2 | 37.5 | 1,727 |
-| tree (224,694) | gdu | 1072.2 | 908.4–2063.1 | 32% | 11382.8 | 33.8 | 15 |
-| wide (200,001) | sweep | 331.3 | 323.7–350.1 | 3% | 328.9 | 57.6 | 1,698 |
-| wide (200,001) | gdu | 379.4 | 370.3–402.2 | 3% | 409.1 | 85.2 | 15 |
-| deep (801) | sweep | 37.4 | 35.7–40.1 | 4% | 38.4 | 8.4 | 1,699 |
-| deep (801) | gdu | 42.5 | 39.5–44.7 | 4% | 41.5 | 18.8 | 15 |
-| hardlink (8,005) | sweep | 11.7 | 10.7–12.6 | 5% | 24.1 | 10.8 | 1,723 |
-| hardlink (8,005) | gdu | 19.2 | 18.7–19.9 | 2% | 33.5 | 22.3 | 19 |
-| sparse (201) | sweep | 6.7 | 5.9–6.8 | 4% | 5.4 | 8.1 | 1,691 |
-| sparse (201) | gdu | 13.3 | 13.0–13.8 | 2% | 11.0 | 17.5 | 17 |
+| tree (224,694) | sweep | 695.5 | 667.0–792.8 | 6% | 5521.2 | 37.6 | 1,727 |
+| tree (224,694) | gdu | 1059.8 | 814.1–2030.5 | 28% | 11550.8 | 35.7 | 15 |
+| wide (200,001) | sweep | 327.2 | 321.4–332.1 | 1% | 325.6 | 57.6 | 1,696 |
+| wide (200,001) | gdu | 373.5 | 362.9–385.4 | 2% | 402.1 | 84.8 | 15 |
+| deep (801) | sweep | 36.6 | 36.0–37.6 | 1% | 37.8 | 8.4 | 1,699 |
+| deep (801) | gdu | 41.1 | 40.5–42.0 | 1% | 40.5 | 18.6 | 15 |
+| hardlink (8,005) | sweep | 10.8 | 9.7–12.6 | 6% | 22.9 | 10.8 | 1,723 |
+| hardlink (8,005) | gdu | 17.6 | 15.7–18.7 | 5% | 32.1 | 22.4 | 19 |
+| sparse (201) | sweep | 5.8 | 5.7–6.1 | 2% | 4.9 | 8.2 | 1,691 |
+| sparse (201) | gdu | 12.2 | 11.6–12.8 | 4% | 10.2 | 17.6 | 17 |
 
-The machine was not idle. This is the first complete run on mains power during which
-no other Rust build ran. Three attempts were stopped because a build started, and
-two earlier complete runs, one on battery and one beside builds, were set aside. In
-every row, the same tool had the lower median in all three complete runs. Other
-applications stayed busy throughout, which shows in `tree`, the only fixture that
-keeps more than about two cores busy: its CV is 24–32%, and the ranges of the two
-tools overlap. By round, Sweep was faster in 3 of 10 for the full tree and in 9 of
-10 for the summary. Read the `tree` ratios as approximate. An older Sweep build measured
-the same summary scan at 0.51 s with a CV of 1% ([above](#scan-time-cpu-and-memory-median-of-5)),
-so these `tree` times include the cost of a busy machine.
+This is the first and only complete run of this build, and no Rust build ran beside
+it. The machine was quieter than for the [first run](#change-since-the-first-run) but
+not idle. That shows most in `tree`, the only fixture that keeps more than about two
+cores busy: its CV reaches 28%. For the full tree, the ranges of the two tools overlap
+on `tree` and `hardlink`, where Sweep was faster in 6 and 7 of 10 rounds. Treat both as
+ties. They also touch on `deep`, because of one slow gdu run: gdu was faster in the other 9. An older Sweep build measured the `tree` summary scan at 0.51 s with a CV of 1%
+([above](#scan-time-cpu-and-memory-median-of-5)), so these `tree` times include the cost
+of a busy machine.
 
 ### Linux arm64 VM results
 
 | | |
 |---|---|
 | Hardware | 4 virtual CPUs and 8 GiB on the Mac above, under Apple's Virtualization framework |
-| OS / filesystem | Ubuntu 26.04.1 LTS, kernel 7.0.0-44, ext4 |
-| Sweep | commit `9b80440`, `cargo build --locked --release`, rustc 1.100.1, 4 workers (default) |
+| OS / filesystem | Ubuntu 26.04.1 LTS, kernel 7.0.0-48, ext4 |
+| Sweep | commit `442d473`, `cargo build --locked --release`, rustc 1.100.1, 4 workers (default) |
 | gdu | v6.0.0, official `linux_arm64` build, `GOMAXPROCS` chosen by Go (default) |
-| Conditions | 2026-12-21, warm cache, VM otherwise idle, no Rust build on the Mac but its applications in use |
+| Conditions | 2026-12-22, warm cache, VM otherwise idle. The same unrelated process kept one core of the Mac busy |
 
 Full tree:
 
 | Fixture (entries) | Tool | Wall median (ms) | min–max (ms) | CV | CPU (ms) | Peak RSS (MiB) | Output (bytes) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| tree (224,694) | sweep | 672.9 | 633.8–704.9 | 3% | 1015.1 | 685.9 | 179,871,085 |
-| tree (224,694) | gdu | 189.0 | 166.3–204.7 | 6% | 519.0 | 96.1 | 14,134,454 |
-| wide (200,001) | sweep | 506.7 | 502.2–526.0 | 1% | 506.8 | 472.0 | 106,540,318 |
-| wide (200,001) | gdu | 267.0 | 258.0–293.0 | 3% | 329.4 | 83.1 | 12,400,244 |
-| deep (801) | sweep | 49.8 | 44.6–54.2 | 6% | 45.3 | 47.0 | 10,373,314 |
-| deep (801) | gdu | 12.2 | 10.3–13.5 | 7% | 14.6 | 14.9 | 60,737 |
-| hardlink (8,005) | sweep | 21.2 | 20.1–23.9 | 6% | 25.7 | 36.1 | 4,944,640 |
-| hardlink (8,005) | gdu | 12.3 | 10.7–14.5 | 9% | 22.3 | 19.4 | 732,194 |
-| sparse (201) | sweep | 1.9 | 1.8–2.1 | 5% | 2.2 | 15.1 | 108,677 |
-| sparse (201) | gdu | 3.3 | 3.1–3.7 | 6% | 3.6 | 12.9 | 13,332 |
+| tree (224,694) | sweep | 418.8 | 400.5–455.0 | 5% | 767.3 | 42.5 | 179,646,298 |
+| tree (224,694) | gdu | 178.5 | 168.3–183.3 | 3% | 503.7 | 95.4 | 14,134,453 |
+| wide (200,001) | sweep | 389.0 | 382.3–409.5 | 2% | 389.3 | 60.9 | 106,336,680 |
+| wide (200,001) | gdu | 281.0 | 271.3–302.1 | 3% | 363.1 | 88.0 | 12,400,243 |
+| deep (801) | sweep | 28.3 | 22.9–36.3 | 14% | 36.5 | 15.2 | 10,372,868 |
+| deep (801) | gdu | 11.5 | 10.9–12.8 | 7% | 13.6 | 14.8 | 60,736 |
+| hardlink (8,005) | sweep | 12.6 | 11.8–14.2 | 6% | 17.5 | 15.6 | 4,936,372 |
+| hardlink (8,005) | gdu | 11.7 | 11.0–12.7 | 5% | 21.2 | 19.3 | 732,193 |
+| sparse (201) | sweep | 1.7 | 1.5–2.1 | 12% | 2.1 | 14.6 | 108,473 |
+| sparse (201) | gdu | 3.3 | 2.9–3.9 | 8% | 3.4 | 12.9 | 13,331 |
 
 Summary:
 
 | Fixture (entries) | Tool | Wall median (ms) | min–max (ms) | CV | CPU (ms) | Peak RSS (MiB) | Output (bytes) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| tree (224,694) | sweep | 201.2 | 193.4–221.6 | 4% | 536.4 | 43.3 | 1,699 |
-| tree (224,694) | gdu | 106.5 | 99.6–112.5 | 4% | 365.1 | 19.6 | 15 |
-| wide (200,001) | sweep | 224.2 | 221.2–232.4 | 2% | 224.4 | 60.7 | 1,668 |
-| wide (200,001) | gdu | 208.5 | 202.2–223.5 | 4% | 241.0 | 65.5 | 15 |
-| deep (801) | sweep | 27.7 | 26.4–28.9 | 3% | 21.8 | 14.8 | 1,672 |
-| deep (801) | gdu | 11.4 | 10.7–13.3 | 8% | 13.4 | 13.8 | 15 |
-| hardlink (8,005) | sweep | 4.9 | 4.2–5.9 | 12% | 9.3 | 15.8 | 1,693 |
-| hardlink (8,005) | gdu | 7.1 | 6.6–9.0 | 9% | 14.3 | 16.0 | 19 |
-| sparse (201) | sweep | 1.6 | 1.4–1.8 | 9% | 1.9 | 14.8 | 1,661 |
-| sparse (201) | gdu | 3.4 | 2.9–4.0 | 10% | 3.5 | 12.8 | 17 |
+| tree (224,694) | sweep | 130.2 | 124.5–135.2 | 2% | 469.0 | 43.2 | 1,695 |
+| tree (224,694) | gdu | 107.3 | 95.9–112.6 | 4% | 368.6 | 19.4 | 15 |
+| wide (200,001) | sweep | 229.7 | 223.8–236.0 | 2% | 229.9 | 60.0 | 1,664 |
+| wide (200,001) | gdu | 220.1 | 212.9–226.0 | 2% | 260.1 | 65.6 | 15 |
+| deep (801) | sweep | 9.4 | 7.9–10.4 | 10% | 17.4 | 14.6 | 1,668 |
+| deep (801) | gdu | 10.9 | 10.1–12.8 | 9% | 12.9 | 13.7 | 15 |
+| hardlink (8,005) | sweep | 4.3 | 3.9–5.1 | 10% | 8.7 | 15.4 | 1,689 |
+| hardlink (8,005) | gdu | 6.8 | 6.0–7.4 | 7% | 13.8 | 16.1 | 19 |
+| sparse (201) | sweep | 1.6 | 1.3–1.7 | 7% | 1.8 | 14.5 | 1,657 |
+| sparse (201) | gdu | 3.3 | 2.8–3.8 | 10% | 3.4 | 12.8 | 17 |
 
-On Linux a child's peak RSS includes the process image it replaced, here 12.2 MiB,
+On Linux a child's peak RSS includes the process image it replaced, here 12.6 MiB,
 so a smaller peak would be hidden. Every figure above is higher.
 
 ### Accounting agreement
@@ -1676,43 +1674,70 @@ directories and no clones. [Accounting](accounting.md) covers the harder cases.
 
 ### What explains the differences
 
-* **Full-tree output is Sweep's weak spot on both systems.** gdu was faster
-  on every fixture except `sparse`: by 1.1–1.5× on macOS and 1.7–4.1× on Linux.
-  The two reports are not equal work. Sweep writes indented JSON with a full path and
-  timestamps for every entry, 7–13× as many bytes as gdu's compact export, and
-  over 170× on `deep`, where each path repeats up to 400 levels. In a separate
-  run with Sweep's `--timings`, writing the report took 453 of 1,357 ms on
-  `tree` on macOS and 436 of 702 ms on Linux.
-* **Sweep's full-tree memory goes to the report, not the scan.** On `tree` on
-  macOS the finished scan holds 24 MB, but the process peaks at 683 MiB.
-  `write_json` builds the whole report as one string and copies it to escape
-  two separator characters before writing it. Writing it as a stream is the
-  clearest optimization this comparison found.
-* **For summaries the systems disagree.** Sweep was faster on all five fixtures
-  on macOS, by 1.1–2.0×. On Linux it was faster on `hardlink` and `sparse`,
-  while gdu was 1.9× faster on `tree`, 2.4× on `deep` and 1.1× on `wide`,
-  where the ranges overlap. The work differs here too: gdu keeps only totals in
-  this mode, and Sweep always builds its full tree.
-* **Handing over directories is the likely main cost on Linux.** A Sweep worker
-  passes each directory's listing to the one [coordinator](architecture.md#ownership-and-lifecycle)
-  thread that owns the tree. On `tree` with one worker, Linux counted 74,008
-  voluntary context switches for 37,449 directories, about two each, against
-  1,381 for gdu. With `--cores 1`, Sweep's summary took about 34 µs more per
-  directory on `tree` and 36 µs more on `deep`. `wide`, a single directory, needs
-  almost no switches, and there the tools nearly tie. No change has been tried,
-  so the possible saving is unknown.
-* **Sweep also makes more system calls per directory on Linux.** On a 28,086-entry
-  tree, `strace` counted 65,558 file calls for Sweep and 51,686 for gdu: three
-  more per directory. They are the second `openat2`, its `close` and the `fstatfs`
-  behind the [identity and automount checks](architecture.md#identity-verified-reads-platformlinux).
-  Both make one metadata call per entry. How much of the time gap the extra
-  calls cause was not measured.
+* **Full-tree output is still Sweep's weaker mode.** On Linux gdu was 2.3× faster on
+  `tree`, 2.5× on `deep` and 1.4× on `wide`. On macOS it was 1.2× faster on `wide` and
+  1.3× on `deep`. `hardlink` is close on both systems, `tree` is a tie on macOS, and Sweep
+  was about twice as fast on `sparse`. The two reports are not equal work. Sweep writes
+  indented JSON with a full path and timestamps for every entry, 7–13× as many bytes
+  as gdu's compact export, and over 170× on `deep`, where each path repeats up to
+  400 levels. In a separate run with Sweep's `--timings`, writing the report took 316 of
+  1,049 ms on `tree` on macOS and 282 of 418 ms on Linux.
+* **The report no longer costs memory.** Sweep [streams it](#full-tree-json-report), so a
+  full tree peaks about as low as a summary: 38 MiB on `tree` on macOS, against 110 MiB
+  for gdu. Sweep's full-tree peak is lower than gdu's on every fixture on macOS, and on
+  `tree`, `wide` and `hardlink` on Linux.
+* **For summaries, Sweep leads on macOS and the tools are close on Linux.** Sweep was faster
+  on all five fixtures on macOS, by 1.1–2.1×. On Linux it was faster on `hardlink`
+  (1.6×), `sparse` (2.1×) and `deep` (1.2×, with overlapping ranges), while gdu was 1.2×
+  faster on `tree` and 1.04× on `wide`, where the ranges overlap. The work differs here too:
+  gdu keeps only totals in this mode, and Sweep always builds its full tree.
+* **Handing over directories is no longer the main cost on Linux.** The coordinator now
+  [polls briefly](#listing-hand-over) before it blocks. On `tree` with one worker,
+  voluntary context switches fell from 74,008 to 75. With `--cores 1`, the `tree` summary
+  took 309 ms against gdu's 324 ms, where it used to take 1,585 ms. That is not one core for
+  Sweep: `--workers 1` leaves the coordinator on a thread of its own, and the scan
+  used 602 ms of CPU against 328 ms.
+* **What remains on Linux is only partly explained.** On a 28,086-entry tree, `strace`
+  counted 65,558 file calls for Sweep and 51,654 for gdu: three more per directory. They
+  are the second `openat2`, its `close` and the `fstatfs` behind the
+  [identity and automount checks](architecture.md#identity-verified-reads-platformlinux).
+  They were [measured](#listing-hand-over) at about 0.6 µs per directory, or some 23 ms of
+  work on `tree` in all. Four workers share that, so it explains only part of the 23 ms
+  between the two `tree` summaries. For the full tree, writing the report alone takes
+  longer than the whole gap.
 * **Small fixtures mostly measure process start-up.** On macOS gdu runs
   `/sbin/mount` when given `--no-cross`. Without that flag its median on
-  `sparse` fell from 13.1 to 8.6 ms, still above Sweep's.
+  `sparse` fell from 12.5 to 8.4 ms, still above Sweep's.
+
+### Change since the first run
+
+The first run measured Sweep `9b80440` on 2026-12-21 with the same gdu binary,
+fixtures and machine. This table gives Sweep's median wall time divided by gdu's, before
+and after. Below 1, Sweep is faster:
+
+| Fixture | macOS, full tree | macOS, summary | Linux VM, full tree | Linux VM, summary |
+|---|---:|---:|---:|---:|
+| tree | 1.09 → 0.94 | 0.81 → 0.66 | 3.56 → 2.35 | 1.89 → 1.21 |
+| wide | 1.48 → 1.21 | 0.87 → 0.88 | 1.90 → 1.38 | 1.08 → 1.04 |
+| deep | 1.28 → 1.25 | 0.88 → 0.89 | 4.06 → 2.46 | 2.43 → 0.86 |
+| hardlink | 1.24 → 0.98 | 0.61 → 0.61 | 1.73 → 1.08 | 0.70 → 0.63 |
+| sparse | 0.49 → 0.48 | 0.50 → 0.48 | 0.57 → 0.53 | 0.47 → 0.48 |
+
+gdu did not change, yet its own medians moved by −12% to +3% on macOS and
+−6% to +6% in the VM. That is the drift between two runs on different days.
+Use the ratios, not the times, to compare the two runs: the Mac was busier in the first
+one, and the VM's kernel has been updated since. On `tree` on macOS the noise is too large
+to say how much of the change is Sweep's.
+
+Between the two builds, Sweep started to [stream the JSON report](#full-tree-json-report),
+format its timestamps faster and [poll for listings on Linux](#listing-hand-over). This
+comparison does not separate them. The linked sections measure two of them alone. The
+full-tree peak on `tree` fell from 683 to 38 MiB on macOS and from 686 to 43 MiB on Linux.
 
 ### Limits of this comparison
 
+* Each system was measured once per build. Repeat the run before relying on a small
+  difference.
 * Every run has a warm cache. Cold-cache times are not measured.
 * The fixtures are synthetic. They isolate shapes and do not represent a
   developer's disk, so no single ratio describes either tool.
@@ -1726,5 +1751,5 @@ directories and no clones. [Accounting](accounting.md) covers the harder cases.
   by default: `sweep scan` starts from known locations and gdu from the
   current directory.
 
-The [raw measurements](research/gdu/README.md) hold every run, the exact commands and
-the full environment record.
+The [raw measurements](research/gdu/README.md) hold every run of both builds, the exact
+commands and the full environment records.

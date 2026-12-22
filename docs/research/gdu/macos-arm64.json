@@ -1,10 +1,10 @@
 {
   "smoke": false,
-  "started_at": "2026-12-21T23:03:02+00:00",
+  "started_at": "2026-12-22T11:35:17+00:00",
   "load_average_before": [
-    9.25537109375,
-    8.7958984375,
-    6.73388671875
+    3.078125,
+    3.06884765625,
+    2.6650390625
   ],
   "host": {
     "kernel": "Darwin 25.6.0",
@@ -46,12 +46,12 @@
   },
   "builds": {
     "sweep": {
-      "sha256": "e752bb2f43ab12570b0f5a03da67150ebb6cf062daad6666baaaf4a4f976feb2",
+      "sha256": "cf51a455fe32dcb8667d7d0afd7c387c15bce6e6d1e1964242d2dca1b8e61f25",
       "architecture": "aarch64",
-      "version": "sweep 0.1.0 (commit 9b804405fc00, 2026-12-21) rustc 1.100.1 macos/aarch64",
+      "version": "sweep 0.1.0 (commit 442d473a4c77, 2026-12-21) rustc 1.100.1 macos/aarch64",
       "source": "cargo build --locked --release",
       "build_inputs_modified": false,
-      "commit": "9b804405fc00a5b0ee9be28c5a396aa036aafc9b"
+      "commit": "442d473a4c7757cd02efaca75df984d9b7d03f0d"
     },
     "gdu": {
       "sha256": "7fa9771dc823537c6629edbea8d311be09d468f2b03afe80a077bd0b7276a069",
@@ -238,10 +238,10 @@
       "reason": ""
     }
   ],
-  "finished_at": "2026-12-21T23:06:03+00:00",
+  "finished_at": "2026-12-22T11:37:58+00:00",
   "load_average_after": [
-    8.345703125,
-    10.36474609375,
-    7.8984375
+    5.23779296875,
+    4.3193359375,
+    3.26513671875
   ]
 }
