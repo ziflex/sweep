@@ -160,12 +160,11 @@ fn read_only_subtrees_preserve_home_checks_on_both_platforms() {
         assert_eq!(blocked.remaining, [NodeId(2), NodeId(3), NodeId(4)].into());
         assert_eq!(blocked.remaining_roots, 3);
 
-        let marks = Selection::capture(&scan, 2, &blocked.remaining);
-        let mut req = Request::prepare(scan.clone(), marks, protection, &cancel).unwrap();
-        req.protect_split_roots(&scan, &blocked.groups, &cancel)
-            .unwrap();
+        let marks = Selection::reduced(&scan, 2, &blocked.remaining, &blocked.groups);
+        let req = Request::prepare(scan.clone(), marks.clone(), protection, &cancel).unwrap();
         assert_eq!(req.order, [NodeId(2), NodeId(3), other, NodeId(4)]);
-        assert_eq!(req.split_roots, [root]);
+        assert_eq!(req.roots, [NodeId(2), NodeId(3), NodeId(4)]);
+        assert_eq!(req.selected.split_roots, [root]);
         assert_eq!(
             req.protect_home(Path::new("/build/user"), TOP, &cancel),
             Err(Error::Protected)
@@ -178,6 +177,26 @@ fn read_only_subtrees_preserve_home_checks_on_both_platforms() {
         assert_eq!(
             req.protect_home(Path::new("/elsewhere"), TOP, &cancel),
             Ok(())
+        );
+
+        // The same ids without the split mark are another selection.
+        let bare = Selection::capture(&scan, 2, &blocked.remaining);
+        let mut fake = Fake::default();
+        let r = run(
+            AuthorizedRequest::fixture(req),
+            &bare,
+            &mut fake,
+            &cancel,
+            |_| {},
+        );
+        assert_eq!(r.stopped, Some((None, Error::Stale.into())));
+        assert!(r.attempts.is_empty() && fake.trace.is_empty() && fake.roots.is_empty());
+
+        let mut foreign = marks;
+        foreign.split_roots.push(NodeId(scan.len() as u32));
+        assert_eq!(
+            Request::prepare(scan.clone(), foreign, protection, &cancel).unwrap_err(),
+            Error::Stale
         );
     }
 }

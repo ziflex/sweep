@@ -4,17 +4,39 @@ use std::sync::Mutex;
 #[derive(Default)]
 struct Log {
     factories: AtomicUsize,
+    // Each checked root with the number of attempts made before it.
+    roots: Mutex<Vec<(NodeId, usize)>>,
     checked: Mutex<Vec<NodeId>>,
     attempts: Mutex<Vec<NodeId>>,
 }
 struct Script {
     log: Arc<Log>,
     fake: Fake,
+    // Enforced as the native adapters do, by path and by identity.
+    home: Option<&'static str>,
 }
 impl engine::Backend for Script {
     fn begin(&mut self, req: &engine::Request, cancel: &CancelToken) -> Result<(), engine::Error> {
+        if let Some(home) = self.home {
+            let id = locate::find(req.scan(), home.as_bytes()).unwrap();
+            let id = req.scan().node(id).object_id().unwrap();
+            req.protect_home(std::path::Path::new(home), id, cancel)?;
+        }
+
         self.fake.begin(req, cancel)
     }
+
+    fn check_root(
+        &mut self,
+        _: &ScanResult,
+        root: crate::storage::Node<'_>,
+        _: &CancelToken,
+    ) -> Result<(), engine::InspectionFailure> {
+        let attempts = self.log.attempts.lock().unwrap().len();
+        self.log.roots.lock().unwrap().push((root.id(), attempts));
+        Ok(())
+    }
+
     fn enter_directory(
         &mut self,
         scan: &ScanResult,
@@ -37,6 +59,14 @@ impl engine::Backend for Script {
     }
 }
 fn setup(fs: Arc<MemFs>, behavior: Behavior) -> (Harness, Arc<Log>) {
+    setup_home(fs, behavior, None)
+}
+
+fn setup_home(
+    fs: Arc<MemFs>,
+    behavior: Behavior,
+    home: Option<&'static str>,
+) -> (Harness, Arc<Log>) {
     let mut t = Harness::new(Engine::new(fs.clone(), 2), config(), env(), 80, 24);
     assert!(t.settle());
     let log = Arc::new(Log::default());
@@ -53,6 +83,7 @@ fn setup(fs: Arc<MemFs>, behavior: Behavior) -> (Harness, Arc<Log>) {
                     behavior,
                     gate: None,
                 },
+                home,
             }))
         },
     ));
@@ -122,6 +153,11 @@ fn read_only_folders_keep_ancestors_and_review_only_siblings() {
     accept(&mut t);
     finished(&mut t);
     assert_eq!(*log.attempts.lock().unwrap(), [other, file, fresh]);
+    // The kept parent is still judged, before any effect on its contents.
+    assert_eq!(
+        *log.roots.lock().unwrap(),
+        [(root, 0), (other, 0), (fresh, 0)]
+    );
 
     for _ in 0..2 {
         let report = t.render();
@@ -132,6 +168,39 @@ fn read_only_folders_keep_ancestors_and_review_only_siblings() {
         assert!(!report.contains("removed  /r/build/cache/locked"));
         t.key(KeyCode::Esc);
         t.chars("V");
+    }
+}
+
+#[test]
+fn split_marks_cannot_bypass_home_protection() {
+    // The home is the mark itself, the folder that stays in place, or
+    // inside that folder.
+    for home in ["/r/home", "/r/home/locked", "/r/home/locked/user"] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/r/home/locked/user/item", 1, 1)
+            .set_mode("/r/home/locked", 0o555)
+            .file("/r/home/documents/thesis", 1, 1)
+            .file("/r/home/notes", 1, 1);
+        let (mut t, log) = setup_home(fs, Behavior::Remove, Some(home));
+        mark(&mut t, "/r/home");
+        prepare(&mut t, "W", Page::Blocked);
+        let reduced = prepare(&mut t, "s", Page::Confirm);
+        assert!(reduced.contains("3 entries · 2 roots"), "{reduced}");
+        accept(&mut t);
+        finished(&mut t);
+        let report = t.render();
+        assert!(
+            report.contains("Rejected before mutation")
+                && report.contains("Protected location, home directory")
+                && report.contains("3 unattempted"),
+            "{home}\n{report}"
+        );
+        assert_eq!(log.factories.load(Ordering::SeqCst), 1);
+        assert!(log.attempts.lock().unwrap().is_empty());
+
+        for kept in ["/r/home/documents/thesis", "/r/home/notes"] {
+            node(&t, kept);
+        }
     }
 }
 

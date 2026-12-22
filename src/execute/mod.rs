@@ -67,19 +67,45 @@ pub(crate) struct Selection {
     scan: ScanIdentity,
     revision: u64,
     ids: BTreeSet<NodeId>,
+    // Marks that `ids` replaced with their siblings. They stay in place,
+    // but still take part in the home and alias checks.
+    split_roots: Vec<NodeId>,
 }
 
 impl Selection {
-    pub(crate) fn matches(&self, scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> bool {
-        &self.scan == scan.identity() && self.revision == revision && &self.ids == ids
-    }
-
     pub(crate) fn capture(scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> Self {
         Self {
             scan: scan.identity().clone(),
             revision,
             ids: ids.clone(),
+            split_roots: Vec::new(),
         }
+    }
+
+    /// Splitting a mark into siblings must not turn a home or a protected
+    /// alias into an ordinary selection. Capture the split marks with the
+    /// ids that replace them: preparation then retains the original checks,
+    /// and dispatch refuses a selection that lost them. `scan` is the one
+    /// that produced `groups`.
+    pub(crate) fn reduced(
+        scan: &ScanResult,
+        revision: u64,
+        ids: &BTreeSet<NodeId>,
+        groups: &[BlockedGroup],
+    ) -> Self {
+        Self {
+            split_roots: groups.iter().filter(|g| g.split).map(|g| g.root).collect(),
+            ..Self::capture(scan, revision, ids)
+        }
+    }
+
+    pub(crate) fn matches(&self, scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> bool {
+        &self.scan == scan.identity() && self.revision == revision && &self.ids == ids
+    }
+
+    /// Every root the home and alias checks cover, split marks first.
+    fn guarded<'a>(&'a self, roots: &'a [NodeId]) -> impl Iterator<Item = NodeId> + 'a {
+        self.split_roots.iter().chain(roots).copied()
     }
 }
 
@@ -91,12 +117,11 @@ pub(crate) struct Request {
     // the same one: `confirmed` refuses a backend bound to another.
     protection: Protection,
     roots: Vec<NodeId>,
-    // Retained ancestors still participate in home and alias checks.
-    split_roots: Vec<NodeId>,
     order: Vec<NodeId>,
     // Enter each directory immediately before its first postorder operation.
     // Nested directories may share an offset, outermost first.
     enter: Vec<(usize, NodeId)>,
+    // The selected directories and every directory below a split mark.
     directories: HashSet<crate::platform::FileId>,
 }
 
@@ -206,51 +231,12 @@ impl Request {
             return Err(Error::Protected);
         }
 
-        for &root in self.split_roots.iter().chain(&self.roots) {
+        for root in self.selected.guarded(&self.roots) {
             check(cancel)?;
             if home.starts_with(self.scan.node(root).path()) {
                 return Err(Error::Protected);
             }
         }
-        Ok(())
-    }
-
-    /// Splitting a mark into siblings must not turn a home or a protected
-    /// alias into an ordinary selection. Retain the original checks without
-    /// adding any operations or including kept entries in the totals.
-    pub(crate) fn protect_split_roots(
-        &mut self,
-        scan: &ScanResult,
-        groups: &[BlockedGroup],
-        cancel: &CancelToken,
-    ) -> Result<(), Error> {
-        if self.scan.identity() != scan.identity() {
-            return Err(Error::Stale);
-        }
-
-        let mut stack = Vec::new();
-
-        for group in groups.iter().filter(|g| g.split) {
-            self.split_roots.push(group.root);
-            stack.push(group.root);
-
-            while let Some(id) = stack.pop() {
-                check(cancel)?;
-                let dir = scan.node(id);
-
-                if !self.directories.insert(dir.file_id()) {
-                    continue;
-                }
-
-                for child in dir.children() {
-                    check(cancel)?;
-                    if scan.node(child).is_dir() {
-                        stack.push(child);
-                    }
-                }
-            }
-        }
-
         Ok(())
     }
 
@@ -283,7 +269,11 @@ impl Request {
     ) -> Result<Preparation, InspectionFailure> {
         check(cancel)?;
         if &selected.scan != scan.identity()
-            || selected.ids.iter().any(|id| id.index() >= scan.len())
+            || selected
+                .ids
+                .iter()
+                .chain(&selected.split_roots)
+                .any(|id| id.index() >= scan.len())
         {
             return Err(Error::Stale.into());
         }
@@ -433,17 +423,50 @@ impl Request {
         if remaining != selected.ids {
             return Err(Error::Stale.into());
         }
+
+        // Only now: a retained ancestor is not an overlapping selection.
+        add_split_directories(&scan, &selected.split_roots, &mut dirs, cancel)?;
+
         Ok(Preparation::Ready(Self {
             scan,
             selected,
             protection,
             roots: effective,
-            split_roots: Vec::new(),
             order,
             enter,
             directories: dirs,
         }))
     }
+}
+
+// Protect the whole original tree by identity without adding operations or
+// counting kept entries in the totals.
+fn add_split_directories(
+    scan: &ScanResult,
+    split_roots: &[NodeId],
+    dirs: &mut HashSet<crate::platform::FileId>,
+    cancel: &CancelToken,
+) -> Result<(), Error> {
+    let mut stack = split_roots.to_vec();
+
+    while let Some(id) = stack.pop() {
+        check(cancel)?;
+        let dir = scan.node(id);
+
+        // A directory already present was selected with all its contents.
+        if !dirs.insert(dir.file_id()) {
+            continue;
+        }
+
+        for child in dir.children() {
+            check(cancel)?;
+            if scan.node(child).is_dir() {
+                stack.push(child);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 // Whether each unmarked ancestor is itself covered by a mark.
@@ -829,7 +852,7 @@ fn run(
             let scan = &request.scan;
 
             // A refusal here names its root and leaves every step unattempted.
-            for &root in request.split_roots.iter().chain(&request.roots) {
+            for root in request.selected.guarded(&request.roots) {
                 state.current = Some(root);
                 check(cancel)?;
                 backend.check_root(scan, scan.node(root), cancel)?;

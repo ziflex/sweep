@@ -128,9 +128,11 @@ anywhere in the group still excludes the whole group.
 Pressing `s` replaces ordinary marks with the remaining roots and marks
 through the normal revision and accounting update. A fresh worker job
 recomputes the request, totals and warnings for exactly those marks from
-the same scan. A split mark retains its original home identity, enclosing
-path and root alias checks before any effect. Only the reduced selection
-can supply removal steps. Skipped groups stay visible above the reduced review.
+the same scan. The captured selection records each split mark with the marks
+that replace it. Preparation keeps the original home identity, enclosing
+path and root alias checks for it, and dispatch refuses a selection that
+does not name the same split marks. Only the reduced marks can supply
+removal steps. Skipped groups stay visible above the reduced review.
 Cancelling or leaving for Selection or Rescan restores the original
 marks with a new revision only if the same scan, revision and reduced
 membership still match. A newer edit wins.
@@ -546,6 +548,8 @@ contents and link count on disk independently of scanner output.
 `execute::fixtures::interactive_review_remaining` uses both readers in the
 same sandbox. A nested FIFO blocks one group in the snapshot. The test
 checks the removed sibling, skipped entries, sentinel, replay and refresh.
+`permission_and_unsupported_object` also uses both readers to keep a nested
+`0555` folder, remove its sibling and refuse a split account home.
 `verified_epoch_files_and_replaced_identity` exercises 48 normalized
 files per reader plus hard links, a direct file root and a replacement
 with matching creation and modification times.
@@ -673,7 +677,7 @@ cases use a synthetic account home with the real account checks.
 | `changes_protection_and_interruption` | A replaced or substituted entry, a moved directory, a symlink inserted or an ancestor swapped above the parent, a missing entry, edited contents, mode and time drift, a late child, a case-variant name, cancellation before and during the operation, and a new child or a concurrent edit after the first removal (a partial result). The home and a directory enclosing it are refused before the first effect. |
 | `symlinked_home_protects_every_spelling` | The configured home has a symlinked parent and a final symlink. Marking either link, the destination or an enclosing folder stops the whole request. An ordinary file inside the home and an unrelated link remain eligible. |
 | `mount_lab_preserves_collisions` | A pre-existing grant directory or sentinel survives partial setup. The supervisor cleans up only the entries it created. |
-| `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. |
+| `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. Splitting the account home is refused before the first effect. |
 | `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |
 | `wide_tree_and_deterministic_order` | 1,032 operations across 1,024 leaves in deterministic order. |
 | `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix` | A later replacement stops the explorer's operation with the exact confirmed prefix. |

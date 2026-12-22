@@ -843,6 +843,71 @@ fn permission_and_unsupported_object() {
             }
 
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let build = base.join("build");
+            let archive = build.join("archive");
+            let sibling = build.join("other");
+            fs::create_dir(&build).unwrap();
+            fs::create_dir(&archive).unwrap();
+            fs::write(archive.join("b"), b"x").unwrap();
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o555)).unwrap();
+
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                fs::write(&sibling, b"other").unwrap();
+                let mut t = explorer(base, reader);
+                mark(&mut t, &build);
+                t.chars("W");
+                assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+                assert!(t.render().contains("Review remaining"));
+                t.chars("s");
+                assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+                assert!(t.render().contains("Kept parent"));
+                confirm(&mut t);
+                assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+                assert!(!sibling.try_exists().unwrap());
+                assert_eq!(fs::read(archive.join("b")).unwrap(), b"x");
+                assert_eq!(
+                    fs::metadata(&archive).unwrap().permissions().mode() & 0o777,
+                    0o555
+                );
+            }
+
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Splitting the account's home offers its ordinary contents.
+            // The confirmed request must still protect the whole home.
+            let account = base.join("account");
+            let kept = account.join("kept");
+            let notes = account.join("notes");
+            fs::create_dir_all(&kept).unwrap();
+
+            for p in [&kept.join("item"), &notes] {
+                fs::write(p, b"home").unwrap();
+            }
+
+            fs::set_permissions(&kept, fs::Permissions::from_mode(0o555)).unwrap();
+
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                let mut t = explorer_for(base, &account, reader);
+                mark(&mut t, &account);
+                t.chars("W");
+                assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+                t.render();
+                t.chars("s");
+                assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+                assert!(t.render().contains("1 entry · 1 root"));
+                confirm(&mut t);
+                assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+                let screen = t.render();
+                assert!(
+                    screen.contains("Rejected before mutation") && screen.contains("1 unattempted"),
+                    "{screen}"
+                );
+                assert_eq!(fs::read(&notes).unwrap(), b"home");
+                assert_eq!(fs::read(kept.join("item")).unwrap(), b"home");
+            }
+
+            fs::set_permissions(&kept, fs::Permissions::from_mode(0o755)).unwrap();
         },
     );
 }
@@ -1024,10 +1089,14 @@ fn direct_roots_verify_parent_before_first_effect() {
 }
 
 fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
+    explorer_for(home, home, reader)
+}
+
+fn explorer_for(scope: &Path, home: &Path, reader: Reader) -> crate::tui::Harness {
     use crate::tui::{Config, DriverEnv, Harness, ScanRequest, Scope, state::Measure};
     let cfg = Config {
         request: ScanRequest {
-            scope: Scope::Paths(vec![home.to_owned()]),
+            scope: Scope::Paths(vec![scope.to_owned()]),
             exclude: Default::default(),
             exclude_raw: Vec::new(),
             cross_devices: false,

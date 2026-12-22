@@ -50,7 +50,6 @@ enum Work {
         Option<Arc<Analysis>>,
         u16,
         engine::Protection,
-        Option<Arc<Diagnostics>>,
     ),
     Commit(
         engine::Native,
@@ -120,7 +119,7 @@ fn serve(job: Job) {
         });
     };
     let reply = match work {
-        Work::Prepare(scan, selection, analysis, width, protection, skipped) => {
+        Work::Prepare(scan, selection, analysis, width, protection) => {
             #[cfg(test)]
             if let Some((entered, release)) = prepare_gate {
                 let _ = entered.try_send(());
@@ -141,8 +140,7 @@ fn serve(job: Job) {
                         });
                     },
                 )?;
-
-                let mut req = match prepared {
+                let req = match prepared {
                     engine::Preparation::Ready(req) => req,
                     engine::Preparation::Blocked(b) => {
                         let groups = Diagnostics::new(scan.clone(), b.groups, protection);
@@ -154,11 +152,6 @@ fn serve(job: Job) {
                         ));
                     }
                 };
-
-                if let Some(skipped) = skipped {
-                    req.protect_split_roots(&skipped.scan, &skipped.groups, &cancel)?;
-                }
-
                 send("Preparing confirmation", None, &String::new);
                 let display = preview(&req, analysis.as_deref(), &cancel)?;
                 // Wrapping all selected paths can also be expensive.
@@ -403,7 +396,7 @@ impl Runtime {
                         Work::Commit(
                             native,
                             Box::new(req),
-                            engine::Selection::capture(r, a.sweep.revision, &a.selection.set),
+                            a.capture_selection(r),
                             decision,
                             tx,
                             a.sweep.skipped.clone(),
@@ -429,7 +422,6 @@ impl Runtime {
                             d.analysis.ready().cloned(),
                             a.size.0,
                             protection,
-                            a.sweep.skipped.clone(),
                         ),
                         cancel,
                     )?;

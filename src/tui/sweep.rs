@@ -817,6 +817,19 @@ impl App {
             s.lines = super::views::sweep_lines(s, self.size);
         }
     }
+
+    /// The current marks, with any split marks of a reduced review.
+    fn capture_selection(&self, scan: &ScanResult) -> engine::Selection {
+        let (revision, ids) = (self.sweep.revision, &self.selection.set);
+
+        match &self.sweep.skipped {
+            // Bind to the scan the groups belong to. If another scan was
+            // installed since, the selection is stale.
+            Some(list) => engine::Selection::reduced(&list.scan, revision, ids, &list.groups),
+            None => engine::Selection::capture(scan, revision, ids),
+        }
+    }
+
     fn sweep_matches(&self) -> bool {
         self.result().is_some_and(|r| {
             self.sweep
@@ -959,12 +972,9 @@ impl App {
             return;
         };
         self.dismiss_details();
+        let selected = self.capture_selection(&scan);
         let s = &mut self.sweep;
-        s.binding = Some(Arc::new(engine::Selection::capture(
-            &scan,
-            s.revision,
-            &self.selection.set,
-        )));
+        s.binding = Some(Arc::new(selected));
         s.report_anchor = Default::default();
         s.report_top = Default::default();
         s.page = Page::Preparing;
