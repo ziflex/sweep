@@ -113,6 +113,26 @@ with stdout discarded (min–max in parentheses). Report time comes from
   other work on the machine. In a profile of the report phase about 40% of
   the samples were in timestamp formatting (`rfc3339_utc`).
 
+Line breaks and indentation make up 54% of the tree report and 32% of the wide
+one. `serde_json`'s `PrettyFormatter` writes an indent one level at a time.
+Sweep now writes each line break together with its indent (`GoFormatter` in
+`src/report/json.rs`). Same command with `--timings` in every run, warm cache,
+15 rounds with both builds in random order. Times are medians (min–max). Ratios
+are medians of the per-round ratios with a bootstrap 95% interval.
+
+| Host | Fixture | Report, `442d473` (ms) | Report, one piece (ms) | Report ratio | Wall ratio |
+|---|---|---:|---:|---:|---:|
+| M2 Max, APFS | tree | 282 (278–287) | 196 (192–203) | 0.69 (0.69–0.70) | 0.90 (0.88–0.93) |
+| | wide | 176 (174–178) | 156 (154–161) | 0.89 (0.88–0.91) | 0.97 (0.97–0.98) |
+| arm64 Linux VM (4 vCPUs), ext4 | tree | 251 (242–294) | 140 (136–147) | 0.56 (0.49–0.56) | 0.70 (0.66–0.74) |
+| | wide | 138 (136–165) | 111 (106–121) | 0.79 (0.73–0.80) | 0.92 (0.91–0.92) |
+
+* Both builds write the same document. Only `generated_at`, `started_at` and
+  `duration_ms` differ.
+* The gain grows with nesting, because deeper lines have longer indents. The
+  wide fixture has one level of files.
+* x86-64 and bare-metal Linux were not measured.
+
 ## Worker scaling (tree fixture, wall s, median of 5)
 
 | Workers | Rust bulk | Rust fstatat | Go |
