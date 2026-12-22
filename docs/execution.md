@@ -43,9 +43,11 @@ None of these checks grants permission.
    thread timestamps events when it reads them. Right, Tab or BackTab can
    arm deletion only after the prompt frame. Enter must follow the frame
    showing the new focus. An early Left or toggle can still disarm Delete.
-   Resize resets the choice, even if Enter is read before the resize is
-   reported. Bracketed paste, explicit repeat events and undersized frames
-   cannot authorize. The timestamp does not establish
+   A pending SIGWINCH or a change in terminal size resets the choice to
+   **Cancel** before Enter can confirm. This applies even if the terminal
+   shrinks and returns to its original size before the key is handled.
+   Bracketed paste, explicit repeat events and undersized frames cannot
+   authorize. The timestamp does not establish
    when a person typed bytes still buffered in a terminal. A party
    controlling terminal input can act as the user.
 3. The private session controller takes the pending request once. It

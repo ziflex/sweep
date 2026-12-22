@@ -555,6 +555,7 @@ platform::linux::processes::tests::large_selection_builds_one_inode_index_per_in
 platform::linux::processes::tests::oversized_files_are_rejected_not_truncated
 platform::linux::processes::tests::this_process_is_seen_in_its_own_namespace
 platform::signals::tests::one_worker_drains_distinct_pending_signals_and_stops
+platform::signals::tests::resize_watch_only_marks_the_current_session
 targets::probe::tests::cancellation_either_side_of_spawn
 targets::probe::tests::cancellation_is_prompt
 targets::probe::tests::descendant_escaping_the_group_cannot_pin_the_probe
@@ -677,6 +678,7 @@ tui::sweep::tests::queued_tab_cannot_arm_a_newly_drawn_prompt
 tui::sweep::tests::first_call_uncertainty_is_not_no_effect
 
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
+tui::sweep::tests::a_delivered_resize_allows_a_fresh_choice
 tui::sweep::tests::a_waiting_resize_resets_the_choice_before_a_key_confirms_it
 tui::sweep::tests::refresh::boundaries::aliased_file_removal_preserves_other_excluded_links
 tui::sweep::tests::refresh::boundaries::details_cannot_enter_review_from_the_provisional_frame

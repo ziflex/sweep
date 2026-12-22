@@ -50,6 +50,7 @@ use ratatui::backend::{Backend, TestBackend};
 use ratatui::crossterm::event::Event;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Redraw cadence while a scan runs (elapsed time, progress).
@@ -485,10 +486,13 @@ fn run_session(
     signals: &CancelToken,
 ) -> Result<i32, TuiError> {
     // Drop order on every path (return, `?`, unwinding) is the reverse of
-    // declaration: runtime (cancels work), input (stops its thread, with a
-    // bounded wait), guard (restores the terminal). A panic on this thread
+    // declaration. Cancel work, stop input with a bounded wait, unregister
+    // the resize watch and restore the terminal. A panic on this thread
     // restores earlier, in the hook.
     let mut guard = terminal::TerminalGuard::enter(out, session.clone(), slot.clone())?;
+    let resized = Arc::new(AtomicBool::new(false));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let _watch = crate::platform::signals::ResizeWatch::new(resized.clone())?;
     let input = input::InputThread::spawn()?;
     let size = guard.terminal.size()?;
     let mut rt = make_runtime()?;
@@ -499,6 +503,7 @@ fn run_session(
         &mut guard.terminal,
         Some(&session),
         &input.events,
+        &resized,
         signals.waiter(),
     )
 }
@@ -510,6 +515,7 @@ fn event_loop<B: Backend>(
     terminal: &mut Terminal<B>,
     session: Option<&terminal::Session>,
     input: &Receiver<(Instant, Event)>,
+    resized: &AtomicBool,
     signals: &Receiver<()>,
 ) -> Result<i32, TuiError>
 where
@@ -540,7 +546,9 @@ where
             slot.sweep_presented();
         }
         match rt.next_input(input, signals, None, std::convert::identity) {
-            Next::Msg(m) => deliver(rt, terminal, m).map_err(|e| TuiError::Terminal(e.into()))?,
+            Next::Msg(m) => {
+                deliver(rt, terminal, resized, m).map_err(|e| TuiError::Terminal(e.into()))?
+            }
             Next::Timeout => {}
             Next::InputClosed => return Err(TuiError::InputClosed),
         }
@@ -551,7 +559,7 @@ where
             }
             match rt.next_input(input, signals, Some(Duration::ZERO), std::convert::identity) {
                 Next::Msg(m) => {
-                    deliver(rt, terminal, m).map_err(|e| TuiError::Terminal(e.into()))?
+                    deliver(rt, terminal, resized, m).map_err(|e| TuiError::Terminal(e.into()))?
                 }
                 Next::Timeout => break,
                 Next::InputClosed => return Err(TuiError::InputClosed),
@@ -563,16 +571,25 @@ where
     }
 }
 
-/// Hands one message to the runtime. Crossterm reports a waiting key before
-/// a waiting resize, so while a deletion prompt is open the resize is applied
-/// first: a key never confirms a choice drawn for another terminal size.
-fn deliver<B: Backend>(rt: &mut Runtime, terminal: &Terminal<B>, msg: Msg) -> Result<(), B::Error> {
-    if matches!(msg, Msg::Key(_)) && rt.app.sweep.page == sweep::Page::Confirm {
-        let size = terminal.size()?;
+/// Crossterm can deliver a key before a pending resize. Check the flag
+/// after reading the size so a resize during the query also disarms Delete.
+fn deliver<B: Backend>(
+    rt: &mut Runtime,
+    terminal: &Terminal<B>,
+    resized: &AtomicBool,
+    msg: Msg,
+) -> Result<(), B::Error> {
+    match msg {
+        // This event already resets the choice, even at the same size.
+        Msg::Resize(..) => resized.store(false, Ordering::SeqCst),
+        Msg::Key(_) if rt.app.sweep.page == sweep::Page::Confirm => {
+            let size = terminal.size()?;
 
-        if (size.width, size.height) != rt.app.size {
-            rt.handle(Msg::Resize(size.width, size.height));
+            if resized.swap(false, Ordering::SeqCst) || (size.width, size.height) != rt.app.size {
+                rt.handle(Msg::Resize(size.width, size.height));
+            }
         }
+        _ => {}
     }
 
     rt.handle(msg);
@@ -795,7 +812,14 @@ mod tests {
             },
         )
         .unwrap();
-        let r = event_loop(&mut rt, &mut term, None, &input, &never());
+        let r = event_loop(
+            &mut rt,
+            &mut term,
+            None,
+            &input,
+            &AtomicBool::new(false),
+            &never(),
+        );
         assert!(matches!(r, Err(TuiError::InputClosed)));
         let (d, q) = (rt.driver_exited().clone(), rt.queries_exited().clone());
         drop(rt); // what `run` does on the error path
@@ -822,7 +846,14 @@ mod tests {
             },
         )
         .unwrap();
-        let r = event_loop(&mut rt, &mut term, None, &never(), &never());
+        let r = event_loop(
+            &mut rt,
+            &mut term,
+            None,
+            &never(),
+            &AtomicBool::new(false),
+            &never(),
+        );
         assert!(matches!(r, Err(TuiError::Terminal(e)) if e.to_string().contains("injected")));
         let d = rt.driver_exited().clone();
         drop(rt);

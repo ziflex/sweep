@@ -864,7 +864,7 @@ The low-level handlers flag pending numbers and wake one ordinary thread.
 Only that thread runs the CLI callback, including locking, cancellation,
 restoration, reporting and forced exit. It remembers whether it already
 handled a delivery. Equal pending signals can coalesce. Distinct pending
-numbers each count once in unspecified order. Crossterm keeps SIGWINCH.
+numbers each count once in unspecified order.
 
 The first delivery cancels the token shared by the scanner and opt-in
 probes. An interrupted traversal finalizes a partial report and exits 130.
@@ -904,12 +904,21 @@ iterator. The owner waits up to one second for the worker to finish, so
 a forced summary can be flushed even when the reporting wait wakes first.
 Neither wait joins a thread blocked in the kernel.
 
+Crossterm delivers resize events. Before starting the input thread, each
+explorer session also registers a SIGWINCH flag with `signal-hook`. This
+flag is independent of the termination listener. It remembers a resize
+even when the terminal returns to its original dimensions before the
+next key. At the [deletion prompt](execution.md#confirmation-boundary),
+the UI reads the size and then consumes the flag before handling a key.
+Either a changed size or a pending flag resets the choice to Cancel.
+A resize event consumes the flag and always resets the choice itself.
+
 #### Runtime shutdown contract
 
-`tui::run` declares the guard, then the input thread, then the runtime, so
-every exit — quit, signal, `?` on an I/O error, unwinding — drops them in the
-reverse order: runtime (cancels), input (stopped; waits at most 1 s), guard
-(restores). `Runtime::shutdown` is idempotent and also runs on `Drop`:
+On quit, a signal, an I/O error or unwinding, `tui::run_session` drops
+resources in reverse order. It cancels the runtime, waits up to 1 s
+for the input thread to stop, unregisters the resize flag and restores
+the terminal. `Runtime::shutdown` is idempotent and also runs on `Drop`.
 
 1. cancel and abort the current generation's token (scan, discovery,
    basic volume lookups on the pool and optional capacity waits);

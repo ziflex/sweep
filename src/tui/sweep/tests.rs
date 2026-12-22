@@ -6,7 +6,7 @@ use crate::{
     testkit::MemFs,
     tui::{Config, DriverEnv, Harness, Msg, ScanRequest, Scope, state::Measure},
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 #[path = "../../../tests/support/diagnostic_fixture.rs"]
@@ -122,34 +122,72 @@ fn early_focus_keys_disarm_delete() {
 
 #[test]
 fn a_waiting_resize_resets_the_choice_before_a_key_confirms_it() {
-    let enter = || Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let fs = Arc::new(MemFs::new());
-    fs.file("/r/a", 1, 8);
+    use crate::tui::deliver;
+
+    let key = |code| Msg::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+    // No notification yet, a round trip through an undersized terminal,
+    // or a SIGWINCH with unchanged rows and columns.
+    for (sizes, notified) in [
+        (&[(80, 24)][..], false),
+        (&[(39, 9), (100, 18)], true),
+        (&[], true),
+    ] {
+        let Case { mut t, calls, .. } = case(Behavior::Remove, false);
+        prompt(&mut t);
+        t.key(KeyCode::Right);
+        assert!(t.render().contains("Cancel    [ Delete ]"));
+
+        // Leave the crossterm resize event unread until after Enter.
+        let pending = AtomicBool::new(notified);
+
+        for &(w, h) in sizes {
+            t.terminal.backend_mut().resize(w, h);
+        }
+
+        deliver(&mut t.rt, &t.terminal, &pending, key(KeyCode::Enter)).unwrap();
+        assert_eq!(t.app().size, sizes.last().copied().unwrap_or((100, 18)));
+        assert!(!pending.load(Ordering::SeqCst));
+        assert_eq!(t.app().sweep.page, Page::Confirm);
+        assert!(!t.app().sweep.delete && !t.app().sweep.drawn);
+
+        for code in [
+            KeyCode::Right,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Enter,
+        ] {
+            deliver(&mut t.rt, &t.terminal, &pending, key(code)).unwrap();
+        }
+
+        assert!(t.render().contains("[ Cancel ]    Delete"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_delivered_resize_allows_a_fresh_choice() {
+    use crate::tui::deliver;
 
     for resized in [false, true] {
-        let mut t = Harness::new(Engine::new(fs.clone(), 1), config(), env(), 80, 24);
-        assert!(t.settle());
-        t.rt.app.sweep.page = Page::Confirm;
-        t.render();
-        t.key(KeyCode::Right);
-        t.render();
-        assert!(t.app().sweep.delete && t.app().sweep.drawn);
-
-        // The terminal has its new size, but the resize is still unread.
-        if resized {
-            t.terminal.backend_mut().resize(100, 30);
-        }
-
-        // Without a request, a confirmation that got through is refused.
-        crate::tui::deliver(&mut t.rt, &t.terminal, enter()).unwrap();
+        let Case { mut t, calls, .. } = case(Behavior::Remove, false);
+        let pending = AtomicBool::new(false);
+        prompt(&mut t);
 
         if resized {
-            assert_eq!(t.app().size, (100, 30));
-            assert_eq!(t.app().sweep.page, Page::Confirm);
-            assert!(!t.app().sweep.delete);
-        } else {
-            assert_ne!(t.app().sweep.page, Page::Confirm);
+            t.key(KeyCode::Right);
+            assert!(t.render().contains("Cancel    [ Delete ]"));
+            pending.store(true, Ordering::SeqCst);
+            deliver(&mut t.rt, &t.terminal, &pending, Msg::Resize(100, 18)).unwrap();
+            assert!(t.render().contains("[ Cancel ]    Delete"));
         }
+
+        let key = |code| Msg::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        deliver(&mut t.rt, &t.terminal, &pending, key(KeyCode::Right)).unwrap();
+        assert!(t.render().contains("Cancel    [ Delete ]"));
+        deliver(&mut t.rt, &t.terminal, &pending, key(KeyCode::Enter)).unwrap();
+        finished(&mut t);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }
 
