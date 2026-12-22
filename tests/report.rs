@@ -163,6 +163,64 @@ fn depth_top_min_size_are_view_only() {
 }
 
 #[test]
+fn repeated_scan_renders_preserve_nested_order_and_omissions() {
+    let fs = MemFs::new();
+    fs.file("/r/tiny", 1, 512)
+        .file("/r/wide/z-largest", 1, 8192);
+
+    for i in 0..128 {
+        fs.file(&format!("/r/wide/item-{i:03}"), 1, 4096);
+    }
+
+    let res = scan_fs(fs, &["/r"]);
+    let opts = Options {
+        depth: 2,
+        top: 3,
+        min_size: 4096,
+        ..Options::default()
+    };
+    let report = report::build_scan(&res, opts, &meta());
+    let doc = json(&report);
+    let text = text_scan(&report, None);
+
+    let parsed: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    let root = &parsed["roots"][0]["entry"];
+    let wide = &root["children"][0];
+    let names: Vec<_> = wide["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["z-largest", "item-000", "item-001"]);
+    assert_eq!(root["children_omitted"], 1);
+    assert_eq!(root["omitted_allocated_bytes"], 512);
+    assert_eq!(wide["children_omitted"], 126);
+    assert_eq!(wide["omitted_allocated_bytes"], 126 * 4096);
+    assert_eq!(parsed["totals"]["files"], 130);
+    assert_eq!(parsed["totals"]["allocated_bytes"], 512 + 8192 + 128 * 4096);
+
+    let mut lines = text.lines();
+
+    for name in names {
+        assert!(lines.any(|line| line.ends_with(name)), "{text}");
+    }
+
+    assert!(text.contains("... 126 more") && text.contains("... 1 more"));
+    assert!(!text.contains("tiny") && !text.contains("item-002"));
+    assert_eq!(text_scan(&report, None), text);
+    assert_eq!(json(&report), doc);
+}
+
+#[test]
+fn debugging_a_scan_does_not_expand_children() {
+    let res = scan_fs(fixture(), &["/data"]);
+    let report = report::build_scan(&res, full_tree(), &meta());
+    let debug = format!("{report:?}");
+    assert!(!debug.contains("big.bin") && !debug.contains("small.txt"));
+}
+
+#[test]
 fn sorting_deterministic() {
     let res = scan_fs(fixture(), &["/data"]);
     for _ in 0..5 {

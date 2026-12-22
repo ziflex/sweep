@@ -269,6 +269,9 @@ impl<'a> Children<'a> {
         self.shown.is_empty()
     }
 
+    /// Builds each entry on demand. For a directory within the depth limit,
+    /// this includes filtering and sorting its children. Each pass repeats
+    /// that work so the report never needs to cache the expanded tree.
     pub fn iter(&self) -> impl Iterator<Item = Entry<'a>> {
         self.shown
             .iter()
@@ -278,7 +281,10 @@ impl<'a> Children<'a> {
 
 impl std::fmt::Debug for Children<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
+        f.debug_struct("Children")
+            .field("len", &self.len())
+            .field("depth", &self.depth)
+            .finish()
     }
 }
 

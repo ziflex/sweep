@@ -875,10 +875,13 @@ It settles the status before shutdown cancels the token, then flushes stdout
 after the probe wait. This preserves the [exit code and diagnostics](json-output.md#exit-codes)
 when a partial report also fails to reach its destination.
 
-JSON is written while it is serialized. The scan report builds each entry
-below a root from the `ScanResult` when a renderer reaches it, so a
-[full-tree report](performance.md#full-tree-json-report) holds neither the
-document nor a second copy of the tree.
+The CLI streams JSON during serialization. For both text and JSON,
+`Children::iter` builds each scan entry below a root on demand from the
+immutable `ScanResult`. Each pass repeats the filtering and sorting for
+visited directories below the roots. The CLI normally renders once, so a
+[full-tree report](performance.md#full-tree-json-report) avoids keeping
+the document or a second copy of the tree in memory. The explorer reuses
+prepared rows across frames and never sorts while drawing.
 
 The listener stays active throughout. Forced exit skips the probe wait
 and can interrupt a supervisor before it signals the group, leaving even
