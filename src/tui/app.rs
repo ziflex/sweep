@@ -1061,7 +1061,15 @@ impl App {
         ] {
             self.effects.push(Effect::CancelQuery(kind));
         }
-        self.selection = SelectionState::default();
+
+        // The frozen set matches the confirmed request, including any
+        // reduction. Seed it once. Edits and retries use this same set.
+        let mut set = std::mem::take(&mut self.selection.set);
+        set.retain(|&id| projection.unfinished(id));
+        self.selection = SelectionState {
+            set,
+            ..SelectionState::default()
+        };
         self.artifacts = ArtifactsState::default();
         let row = self.explorer_row();
         let Some(d) = self.data.as_mut() else { return };
@@ -1091,6 +1099,7 @@ impl App {
             std::iter::successors(Some(dir), |&id| d.result.node(id).parent()).find_map(visible)
         });
         d.projection = projection;
+        self.selection_changed();
         self.explorer.listing = None;
         self.explorer.root_row = None;
         self.explorer.dir = dir;
@@ -1173,9 +1182,22 @@ impl App {
             let marks = reconcile::capture(scan, self.selection.set.iter().copied());
             let carried = marks.len();
             let reconciled = reconcile::reconcile(marks, scan, &result);
-            if !reconciled.dropped.is_empty() {
+
+            if refreshing && carried != 0 {
+                let dropped = reconciled.dropped.len();
+                let kept = reconciled.kept.len();
+
+                let hint = if dropped == 0 {
+                    ""
+                } else {
+                    " · 4 then D for reasons"
+                };
+
+                notes.push(format!("Marks · {kept} kept · {dropped} dropped{hint}"));
+            } else if !reconciled.dropped.is_empty() {
                 notes.push(selection_note(carried, &reconciled));
             }
+
             selection.set.extend(reconciled.kept);
             selection.dropped = reconciled.dropped;
             if refreshing {

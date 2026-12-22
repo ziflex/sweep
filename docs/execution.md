@@ -445,12 +445,20 @@ logical items (summary, optional detail, heading and operations), so it
 can stay the same for several rows of one path. Home and End show the first
 and last page. Navigation formats only the required entries.
 
-Every dispatched outcome consumes the active request, clears the completed
-batch, previews and Cargo Review, and starts one automatic scan of the same
-scope while the session and scanner remain available. The old arena and
-receipt support [provisional browsing](tui.md#manual-sweep) and report
-replay. They confer no authority. A pre-dispatch rejection still leaves the
-original marks available and starts no refresh.
+Dispatch consumes the active request and retires its preview. Every
+dispatched outcome clears Cargo Review and starts one automatic scan of
+the same scope while the session and scanner remain available. The old
+arena and receipt support [provisional browsing](tui.md#manual-sweep)
+and report replay. They confer no authority. A pre-dispatch rejection
+still leaves the original marks available and starts no refresh.
+
+Only the explicit marks bound to that confirmation can carry forward.
+After `s` these are the reduced marks, including any offered siblings.
+Keep failed and unattempted marks and partially completed folders. Omit
+confirmed removals even if the path reappears. Withhold any mark on or
+above an uncertain effect. A lost receipt recovers no marks. Pending
+marks are editable immediately. A clear, unmark or addition wins through
+retry, late replies and report replay.
 
 The first rendered report enables navigation. A new `W` while browsing
 provisional data explains the current state and keeps any new marks. It
@@ -465,8 +473,9 @@ provisional browsing. Reconciliation uses the latest selection and the
 appear as missing, even if all roots have gone. An unrelated unreadable
 location retains its warning and leaves other entries subject to the
 ordinary checks. Only a new `W` can start review of the new snapshot,
-including the current contents of any retained folder. The new prompt
-starts on Cancel and requires fresh explicit confirmation.
+including the current contents of any retained folder. A later review
+pages through the new operation order after the totals, roots and warnings.
+It starts on Cancel and requires fresh explicit confirmation.
 
 On early exit the runtime requests cancellation. After terminal
 restoration the session waits at most 5 seconds for an outstanding result

@@ -764,12 +764,18 @@ the viewport or move. End works backwards from the final item. No worker
 writes to the terminal. A disconnect during execution yields an uncertain
 outcome. Cancellation never starts replacement work over a running call.
 
-Each dispatched result clears the completed selection, Cargo Review,
-prepared work, analysis, volumes and pending query IDs. After sending the
+Dispatch retires the preview and the original marks from before any
+reduction. A result must match the frozen scan, revision and exact set
+of confirmed marks. The result clears Cargo Review, prepared work,
+analysis, volumes and pending query IDs. After sending the
 retained receipt, the same worker builds a sparse `tui::sweep::Projection`
 from the confirmed prefix, other operation statuses and affected ancestor
 statistics. The UI shares it with list and selection queries over the
-same immutable arena. See [the accounting limits](accounting.md#estimates-during-background-refresh).
+same immutable arena. The projection filters the confirmed marks once,
+leaving only unfinished entries outside uncertain effects. The ordinary
+selection then owns all edits. Neither a retry nor report replay reads
+the marked set back from the receipt.
+See [the accounting limits](accounting.md#estimates-during-background-refresh).
 The report can remain open over any view. Its first rendered frame enables
 navigation independently of the scan. Input timestamps also protect retry
 and newly enabled controls.

@@ -253,6 +253,8 @@ fn first_call_uncertainty_is_not_no_effect() {
         let projection = Projection::build(&r, &record);
         assert!(projection.unknown(Some(id)) && projection.unknown(Some(dir)));
         assert!(projection.unknown(None));
+        assert!(!projection.unfinished(id));
+        assert!(!projection.unfinished(dir));
         assert!(!projection.hidden(id));
         assert!(projection.status(id).unwrap().contains("uncertain"));
         let other = ScanBuilder::new().finish(vec![], ScanInfo::default());
@@ -1197,6 +1199,7 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
             roots: original.roots.clone(),
             warnings: vec![String::new(); n],
             classified: true,
+            contents: None,
         }));
         t.key(KeyCode::End);
         let frame = t.render();
@@ -1233,6 +1236,7 @@ fn gated_call_retains_result_and_blocks_conflicts() {
     t.chars("W rR7");
     t.key(KeyCode::Enter);
     assert_eq!(t.app().selection.set.len(), 1);
+    assert!(t.app().sweep.preview.is_none());
     assert_eq!(t.app().generation, 1);
     capture("progress", &t.render());
     t.chars("qq");
@@ -1244,6 +1248,8 @@ fn gated_call_retains_result_and_blocks_conflicts() {
     let result = t.render();
     assert!(result.contains("Partially completed · cancelled"));
     assert!(result.contains("2 unattempted"));
+    assert_eq!(t.app().selection.set.len(), 1);
+    assert_eq!(t.app().selection.totals.logical, 4096);
     capture("partial", &result);
     t.chars("q");
     assert_eq!(t.app().exit, Some(0));
@@ -1516,7 +1522,10 @@ fn validation_failure_partial_uncertain_and_worker_panic() {
         let screen = t.render();
         assert!(screen.contains(label), "{screen}");
         assert!(screen.contains(&format!("{untouched} unattempted")));
-        assert!(t.app().selection.set.is_empty());
+        assert_eq!(
+            t.app().selection.set.is_empty(),
+            matches!(behavior, Behavior::Unknown | Behavior::Panic)
+        );
         assert!(screen.contains("1 Overview · Esc back · q quit"));
         t.chars("1");
         assert_eq!(t.app().view, View::Overview);
@@ -1818,7 +1827,8 @@ fn report_resize_preserves_the_last_page_until_navigation() {
     t.key(KeyCode::End);
     assert_eq!(t.render(), last);
     t.key(KeyCode::Esc);
-    t.chars("g ");
+    assert_eq!(t.app().selection.set.len(), 1);
+    t.render();
     prompt(&mut t);
     accept(&mut t);
     finished(&mut t);

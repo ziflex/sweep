@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::Mutex;
 
+mod recovery;
+
 #[derive(Default)]
 struct Log {
     factories: AtomicUsize,
@@ -619,7 +621,10 @@ fn exclusions_require_fresh_input_and_report_separately() {
         accept(&mut t);
         finished(&mut t);
         assert_eq!(*log.attempts.lock().unwrap(), order);
-        assert!(t.app().selection.set.is_empty());
+        assert_eq!(
+            t.app().selection.set,
+            ["/r/d", "/r/e"].map(|p| node(&t, p)).into()
+        );
         for _ in 0..2 {
             let screen = t.render();
             for text in [

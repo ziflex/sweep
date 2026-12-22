@@ -201,8 +201,11 @@ See [Linux operation](docs/execution.md#linux-operation).
    can mean an entry was deleted even if the report confirms zero removals.
 
 Press `1` in the report to browse while Sweep refreshes. Sizes are
-estimates during refresh and hidden if it fails. Press `V` to reopen the
-report or `r` to retry a failed refresh. Each batch needs a fresh confirmation.
+estimates during refresh and hidden if it fails. You can edit unfinished
+marks in `4` Selection. Only marks verified at the same path survive
+refresh. Check `D` in Selection for dropped marks. Press `V` to reopen
+the report or `r` to retry a failed scan. Sweep never retries deletion
+automatically. Press `W` to review current contents and confirm again.
 See the [manual Sweep walkthrough](docs/tui.md#manual-sweep).
 
 </details>

@@ -50,6 +50,7 @@ enum Work {
         Option<Arc<Analysis>>,
         u16,
         engine::Protection,
+        bool,
     ),
     Commit(
         engine::Native,
@@ -119,7 +120,7 @@ fn serve(job: Job) {
         });
     };
     let reply = match work {
-        Work::Prepare(scan, selection, analysis, width, protection) => {
+        Work::Prepare(scan, selection, analysis, width, protection, after_sweep) => {
             #[cfg(test)]
             if let Some((entered, release)) = prepare_gate {
                 let _ = entered.try_send(());
@@ -153,7 +154,7 @@ fn serve(job: Job) {
                     }
                 };
                 send("Preparing confirmation", None, &String::new);
-                let display = preview(&req, analysis.as_deref(), &cancel)?;
+                let display = preview(&req, analysis.as_deref(), after_sweep, &cancel)?;
                 // Wrapping all selected paths can also be expensive.
                 let lines = super::super::views::preview_lines(&display, width);
                 engine::check(&cancel)?;
@@ -353,6 +354,8 @@ impl Runtime {
             self.app.block_sweep(message, None);
         } else if self.app.sweep.page == Page::Running {
             self.app.sweep.original = None;
+            self.app.sweep.preview = None;
+            self.app.sweep.lines.clear();
         }
     }
 
@@ -422,6 +425,7 @@ impl Runtime {
                             d.analysis.ready().cloned(),
                             a.size.0,
                             protection,
+                            a.sweep.record.is_some(),
                         ),
                         cancel,
                     )?;
@@ -467,6 +471,23 @@ impl Runtime {
         {
             return;
         }
+
+        // Only the request confirmed for this frozen selection can seed
+        // its refresh. A late receipt must not consume a newer job.
+        if let Ok(Reply::Finished(record, _)) = &reply {
+            let a = &self.app;
+
+            if a.sweep.page != Page::Running {
+                return;
+            }
+
+            if let (Some(r), Some(scan)) = (&record.report, a.result())
+                && !r.request.matches(scan, a.sweep.revision, &a.selection.set)
+            {
+                return;
+            }
+        }
+
         self.manual.reset();
         if self.app.sweep.page == Page::Running {
             let (record, projection) = match reply {

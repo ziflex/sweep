@@ -564,16 +564,22 @@ for your system before use.
    size restores your position, including within a wrapped path. Scrolling
    sets a new position from the visible page. Reopening the report starts
    at the summary. The report never claims a number of bytes freed.
-6. **Resume browsing immediately.** Every dispatched outcome clears the
-   completed batch and Cargo Review and starts one refresh of the same
+6. **Resume browsing immediately.** Every dispatched outcome retires the
+   confirmation, clears Cargo Review and starts one refresh of the same
    locations. The report stays open until you dismiss it, even if the scan
    finishes first. From any scroll position, press `1` or Enter for
    Overview. Esc goes back to the previous view. If the current folder was
    removed, you return to the nearest surviving ancestor or Overview.
    Press `q` to quit. Keys queued before the report appeared cannot open
    another view.
-7. **Mark the next batch.** Open a location with Enter, use Space to
-   mark or unmark and `4` to see Selection. Search, Largest Files, sorting,
+7. **Edit unfinished marks.** Failed and unattempted marks stay selected,
+   including folders with only some contents removed. After `s`, only
+   the marks you confirmed can return. Sweep withholds removed marks,
+   marks on or above uncertain effects and all marks if the report was
+   lost. Open a location with Enter, use Space to mark or unmark and
+   `4` to see Selection. Use `-` to unmark an entry or `U` to clear all.
+   Your changes persist through a refresh retry or report replay.
+   Search, Largest Files, sorting,
    filters and Details work during refresh. The header shows elapsed time
    and flags [estimated sizes](accounting.md#estimates-during-background-refresh).
    Only confirmed removals disappear. Other operations show their last
@@ -586,11 +592,13 @@ for your system before use.
    keep Details open for a verified entry while the new list loads. If the
    entry was replaced or no longer matches, Details closes. This includes
    rows hidden when Explorer's label filters resume. Only marks
-   verified at the same path survive. In Selection, `D` explains dropped
+   verified at the same path survive. The status line shows how many
+   marks the refresh kept and dropped. In Selection, `D` explains dropped
    marks. Recreated paths can return unmarked. Missing roots and unreadable
    locations keep the ordinary incomplete-scan warnings. Press `W` again
-   to review every marked folder, including any new files. Check the
-   scope and explicitly confirm again. Pressing `W` while refreshing only
+   to review every marked folder. Scroll past the roots and warnings
+   to see **Current contents** in deletion order, including new files.
+   Check the scope and explicitly confirm again. Pressing `W` while refreshing only
    gives guidance. It never queues an action. Wait for the refreshed view
    before editing the new selection or entering Cargo Review. Sweep ignores
    keys for these actions queued before that view appeared.

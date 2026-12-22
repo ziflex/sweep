@@ -725,6 +725,12 @@ tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
 tui::sweep::tests::remaining::direct_root_uses_its_recorded_parent_mode
 tui::sweep::tests::remaining::mixed_split_and_whole_blockers_explain_both
 tui::sweep::tests::remaining::split_marks_cannot_bypass_home_protection
+tui::sweep::tests::remaining::recovery::late_receipt_cannot_replace_a_new_confirmed_request
+tui::sweep::tests::remaining::recovery::partial_folder_requires_new_review_and_replaced_marks_are_explained
+tui::sweep::tests::remaining::recovery::reduced_review_recovers_only_confirmed_sibling_marks
+tui::sweep::tests::remaining::recovery::ten_entries_recover_the_unfinished_marks
+tui::sweep::tests::remaining::recovery::uncertainty_withholds_only_covering_marks
+tui::sweep::tests::remaining::recovery::unmark_clear_and_new_marks_win_through_retry_and_replay
 tui::sweep::tests::remaining::read_only_folders_keep_ancestors_and_review_only_siblings
 tui::sweep::tests::remaining::read_only_parents_block_direct_marks_and_cannot_hide_other_blockers
 tui::sweep::tests::remaining::epoch_directory_reviews_use_only_the_bound_scan

@@ -68,6 +68,15 @@ pub(super) struct Preview {
     /// False when classification was unavailable. The warnings then hold
     /// that notice, not labels.
     pub classified: bool,
+    // On a fresh review, expose the new contents even when the user
+    // kept the same folder mark. Format only the visible paths.
+    contents: Option<Contents>,
+}
+
+#[derive(Debug)]
+struct Contents {
+    scan: Arc<ScanResult>,
+    order: Vec<NodeId>,
 }
 
 /// Summary for a dispatched Sweep whose report did not arrive before exit.
@@ -82,6 +91,7 @@ fn path(scan: &ScanResult, id: NodeId) -> String {
 fn preview(
     req: &engine::Request,
     analysis: Option<&Analysis>,
+    after_sweep: bool,
     stop: &CancelToken,
 ) -> Result<Preview, engine::Error> {
     use std::collections::BTreeMap;
@@ -150,6 +160,10 @@ fn preview(
         stats,
         warnings,
         classified: index.is_some(),
+        contents: (after_sweep && req.order().len() > req.roots().len()).then(|| Contents {
+            scan: scan.clone(),
+            order: req.order().to_vec(),
+        }),
     })
 }
 

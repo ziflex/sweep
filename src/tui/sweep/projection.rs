@@ -96,6 +96,14 @@ impl Projection {
         self.0.as_ref().is_some_and(|c| c.removed(id))
     }
 
+    /// A missing receipt cannot establish which marks are unfinished.
+    /// Uncertainty also covers each enclosing directory in this arena.
+    pub(in crate::tui) fn unfinished(&self, id: NodeId) -> bool {
+        self.0.as_ref().is_some_and(|c| {
+            c.operations.contains_key(&id) && !c.removed(id) && !self.unknown(Some(id))
+        })
+    }
+
     pub(in crate::tui) fn status(&self, id: NodeId) -> Option<&'static str> {
         self.0.as_ref()?.operations.get(&id).map(|op| op.label())
     }

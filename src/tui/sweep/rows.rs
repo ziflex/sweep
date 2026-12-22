@@ -86,9 +86,13 @@ impl<F: Fn(usize) -> String> Rows<F> {
 }
 
 impl Sweep {
+    fn contents(&self) -> Option<&super::Contents> {
+        self.preview.as_ref()?.contents.as_ref()
+    }
+
     pub(in crate::tui) fn paged(&self) -> bool {
         matches!(self.page, Page::Report | Page::Blocked)
-            || self.page == Page::Confirm && self.skipped.is_some()
+            || self.page == Page::Confirm && (self.skipped.is_some() || self.contents().is_some())
     }
     pub(in crate::tui) fn can_reduce(&self) -> bool {
         self.remaining.is_some()
@@ -104,6 +108,7 @@ impl Sweep {
                     self.blocked_groups
                         .as_ref()
                         .map_or(0, |b| b.summaries.len() + b.details_len())
+                        + self.contents().map_or(0, |c| 1 + c.order.len())
                         + self
                             .skipped
                             .as_ref()
@@ -145,6 +150,20 @@ impl Sweep {
                 return self.lines.get(i).cloned();
             }
             i -= self.lines.len();
+
+            if let Some(contents) = self.contents() {
+                if i == 0 {
+                    return Some("Current contents · deletion order".into());
+                }
+
+                i -= 1;
+
+                if let Some(&id) = contents.order.get(i) {
+                    return Some(super::path(&contents.scan, id));
+                }
+
+                i -= contents.order.len();
+            }
         }
         if let Some(b) = &self.blocked_groups {
             if i < b.details_len() {

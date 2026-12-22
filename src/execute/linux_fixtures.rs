@@ -991,9 +991,10 @@ fn interactive_native_sweep() {
             }
             assert!(t.settle());
             t.key(KeyCode::Esc);
-            for p in selected {
-                mark(&mut t, p);
-            }
+            let points = t.app().result().unwrap().entry_points();
+            let expected = selected.map(|p| points.find(p.as_os_str().as_bytes()).unwrap());
+            assert_eq!(t.app().selection.set, expected.into());
+            assert!(t.render().contains("5 kept · 0 dropped"));
             t.chars("W");
             assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
             confirm(&mut t);
