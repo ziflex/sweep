@@ -34,13 +34,19 @@ new package. The registry package named `sweep` is unrelated. Leave any
 unknown command, manual copy or Homebrew install alone. Use a fresh
 `--root DIR` and run `DIR/bin/sweep` if there is a conflict.
 
-A release that provides the [Apple silicon download](../README.md#download-for-apple-silicon)
-needs no Rust. Check it with `shasum -a 256 -c SHA256SUMS` before you
-extract it, and stop on anything but `OK`. Its `INSTALL.txt` installs a
-manual copy in `~/.local/bin`. That copy is not signed with a Developer ID
-or notarized, so Gatekeeper may block it. If it does, remove it and use the
-source install at the commit that `INSTALL.txt` names. Never weaken
-security settings to run it.
+A [release archive](../README.md#download-a-release) needs no Rust. There is
+one for macOS on Apple silicon and one each for Linux on x86-64 and arm64,
+which need glibc 2.35 or later. Download the one for your computer and
+`SHA256SUMS`, run the [check for that archive](../README.md#download-a-release)
+before you extract it, and stop on anything but `OK`. A plain
+`-c SHA256SUMS` fails because the file also lists the archives you did not
+download. `INSTALL.txt` installs a manual copy in `~/.local/bin`.
+
+No archive carries a publisher signature. The macOS copy is not signed with a
+Developer ID or notarized, so Gatekeeper may block it. If it does, or if a
+Linux copy does not run on your system, remove it and use the source install
+at the commit that `INSTALL.txt` names. Never weaken security settings to
+run it.
 
 The [Homebrew tap](../README.md#homebrew-on-apple-silicon) offers the
 same Apple silicon ZIP once a maintainer [merges its formula PR](release-build.md#homebrew-publication).

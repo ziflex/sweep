@@ -55,7 +55,7 @@ The CLI is the supported product. Its Rust library is internal.
 
 [Build and uninstall options](docs/cli.md#installation) ·
 [Homebrew on Apple silicon](#homebrew-on-apple-silicon) ·
-[Apple silicon release ZIPs](#download-for-apple-silicon)
+[Release archives](#download-a-release)
 
 ## First exploration
 
@@ -231,40 +231,82 @@ Homebrew checks the ZIP digest. It cannot establish the publisher's identity.
 The executable has only an ad hoc signature and lacks Apple notarization.
 If Gatekeeper blocks it, keep security settings and quarantine intact.
 [Uninstall the Homebrew copy](docs/cli.md#installation) and use the
-[source fallback at the release commit](#download-for-apple-silicon).
+[source fallback at the release commit](#download-a-release).
 See the [CLI guide](docs/cli.md#installation) for upgrades and PATH conflicts.
 
-## Download for Apple silicon
+## Download a release
 
 Use the [source install](#install-from-source) unless a
-[GitHub Release](https://github.com/ziflex/sweep/releases) includes both
-`sweep-VERSION-aarch64-apple-darwin.zip` and `SHA256SUMS`.
+[GitHub Release](https://github.com/ziflex/sweep/releases) includes the
+archive for your computer and `SHA256SUMS`.
+
+| Your computer | Archive |
+| --- | --- |
+| Mac with Apple silicon | `sweep-VERSION-aarch64-apple-darwin.zip` |
+| Linux on x86-64 with glibc 2.35 or later | `sweep-VERSION-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux on arm64 with glibc 2.35 or later | `sweep-VERSION-aarch64-unknown-linux-gnu.tar.gz` |
+
+On Linux, `uname -m` prints `x86_64` or `aarch64` and `getconf GNU_LIBC_VERSION`
+prints the glibc version. Linux also needs
+[kernel 5.8 or later](docs/cli.md#linux). Build from source on an older glibc.
 
 <details>
-<summary>Verify and install a release ZIP, or handle a Gatekeeper warning</summary>
+<summary>Verify and install a release archive, or handle a Gatekeeper warning</summary>
 
-Download both files from the same release into one folder. GitHub's
-**Source code** archives contain only source and aren't covered by
-`SHA256SUMS`. In the download folder, check the ZIP before extracting it.
+Download your archive and `SHA256SUMS` from the same release into one folder.
+You don't need the other archives. GitHub's **Source code** archives contain
+only source and aren't covered by `SHA256SUMS`. In the download folder, check
+the archive before extracting it. Replace `VERSION` with the release's version.
+
+On macOS:
 
 ```sh
-shasum -a 256 -c SHA256SUMS
+LC_ALL=C awk -v name=sweep-VERSION-aarch64-apple-darwin.zip '
+  length($1) != 64 || $0 !~ /^[0-9a-f]+  [A-Za-z0-9._-]+$/ { bad = 1 }
+  $2 == name { rows++; row = $0 }
+  END { if (!bad && rows == 1) print row }
+' SHA256SUMS | shasum -a 256 -c -
 ```
 
-Continue only if the ZIP name is followed by `: OK`. Otherwise stop, delete
-both files and do not extract anything. The checksum detects changed bytes
-but comes from the same page and cannot show who published the ZIP.
+On Linux. For arm64, write `aarch64` in place of `x86_64`:
 
-Extract with `ditto -x -k` as shown in the release notes. Follow `INSTALL.txt`
-to install in `~/.local/bin`, update your PATH, upgrade or roll back.
-Use `which -a sweep` and `sweep version` to check which copy runs first.
-To uninstall the manual copy, run `rm "$HOME/.local/bin/sweep"`.
+```sh
+LC_ALL=C awk -v name=sweep-VERSION-x86_64-unknown-linux-gnu.tar.gz '
+  length($1) != 64 || $0 !~ /^[0-9a-f]+  [A-Za-z0-9._-]+$/ { bad = 1 }
+  $2 == name { rows++; row = $0 }
+  END { if (!bad && rows == 1) print row }
+' SHA256SUMS | sha256sum -c -
+```
 
-The ZIP's executable has no Apple Developer ID signature or notarization.
-If Gatekeeper blocks it, leave quarantine and security settings intact.
-Remove the blocked copy and build from the same revision. Replace `COMMIT`
-with the full commit ID from the release notes or `INSTALL.txt`. Run the
-whole block in a fresh folder. If a step fails, stop and retry in a new folder.
+Continue only if the result is the archive's name followed by `: OK`. Otherwise
+stop, delete both files and do not extract anything. The checksum detects
+changed bytes but comes from the same page and cannot show who published the
+archive.
+
+Then extract it on macOS:
+
+```sh
+ditto -x -k sweep-VERSION-aarch64-apple-darwin.zip .
+```
+
+Or on Linux, again with `aarch64` for arm64:
+
+```sh
+tar -xzf sweep-VERSION-x86_64-unknown-linux-gnu.tar.gz
+```
+
+Follow `INSTALL.txt` in the extracted folder to install in `~/.local/bin`,
+update your PATH, upgrade or roll back. Use `which -a sweep` and
+`sweep version` to check which copy runs first. To uninstall the manual copy,
+run `rm "$HOME/.local/bin/sweep"`.
+
+No archive carries a publisher signature. The macOS executable has no Apple
+Developer ID signature or notarization. If Gatekeeper blocks it, leave
+quarantine and security settings intact. Remove the blocked copy and build
+from the same revision. Do the same if a Linux build does not run on your
+system. Replace `COMMIT` with the full commit ID from the release notes or
+`INSTALL.txt`. Run the whole block in a fresh folder. If a step fails, stop
+and retry in a new folder.
 
 ```sh
 git clone https://github.com/ziflex/sweep.git sweep-source &&
@@ -297,7 +339,7 @@ switch are macOS-specific. Linux reports availability through `statvfs`.
 
 | Linux limitation | What would close the gap |
 | --- | --- |
-| The release workflow only packages an Apple silicon ZIP. | Verify Linux packages, license notices and installation on each distributed target. |
+| Release archives need glibc 2.35 or later and have no Linux package manager. Homebrew offers only the Apple silicon build. | Verify a Linux formula against the published archives, then native distribution packages. Older glibc and musl need their own build and tests. |
 | Each scan stays on its starting filesystem. Name each mount explicitly. | Define accounting for procfs and sysfs and verify mount boundaries before enabling cross-device traversal. |
 | Deletion requires local ext4. | Verify creation times, mount and subvolume identities and name rules on each additional filesystem. Extend the [safeguards](docs/execution.md#guarding-the-native-operation) and add confined native tests. |
 | Case folding can make differently spelled names match. | Verify exact names under ext4 folding rules and add native tests. |

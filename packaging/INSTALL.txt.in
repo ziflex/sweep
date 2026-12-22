@@ -30,14 +30,23 @@ Gatekeeper may refuse to open it. See "If macOS blocks Sweep".
 Check the ZIP before you extract or open it. Open Terminal in the folder
 that holds the ZIP and the SHA256SUMS file from the same release, then run:
 
-    shasum -a 256 -c SHA256SUMS
+    LC_ALL=C awk -v name=@ARCHIVE@ '
+      length($1) != 64 || $0 !~ /^[0-9a-f]+  [A-Za-z0-9._-]+$/ { bad = 1 }
+      $2 == name { rows++; row = $0 }
+      END { if (!bad && rows == 1) print row }
+    ' SHA256SUMS | shasum -a 256 -c -
 
-Continue only if it prints "sweep-@VERSION@-aarch64-apple-darwin.zip: OK".
+Continue only if it prints this line and nothing else:
+
+    @ARCHIVE@: OK
+
 On any other result, stop. Do not extract or run anything from the ZIP.
 Delete both files and download them again from the release page.
 
-The checksum detects damaged or changed bytes. It comes from the same
-page as the ZIP, so it cannot show who published them.
+SHA256SUMS lists the archives for every system. The command checks only
+the row for this ZIP, so you do not need the others. The checksum detects
+damaged or changed bytes. It comes from the same page as the ZIP, so it
+cannot show who published them.
 
 
 2. Extract

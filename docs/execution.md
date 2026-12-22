@@ -751,5 +751,7 @@ tests above have run on these hosts:
 | aarch64 virtual machine, Linux 7.0.0-44-generic, ext4 root, Landlock ABI 8 | Confined fixtures, release smoke, provider including automount and case folding, writable aliases and the serial mount transition | Other kernels and storage configurations |
 
 CI runs these steps on its x86-64 and arm64 Ubuntu runners as the
-runner's ordinary account. Any skip fails the job. Record new hosts here
-with their kernel, filesystem and Landlock ABI.
+runner's ordinary account. Any skip fails the job. The
+[package jobs](release-build.md#local-package-rehearsal) repeat the release
+smoke on the packaged executable. Record new hosts here with their kernel,
+filesystem and Landlock ABI.

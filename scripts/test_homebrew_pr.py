@@ -18,14 +18,17 @@ import homebrew_pr as pr
 import release_archive as archive
 import release_homebrew as brew
 from homebrew_pr import BOT, FORMULA, MAIN, PREFIX, REPO, WEB, git, rev
-from release_archive import Failure, sha256
+from release_archive import MACOS, Failure, sha256
 
 
 def release(version):
     digest = sha256(version.encode())
-    sums = archive.sums_text(digest, archive.archive_name(version)).encode()
-    return brew.Release(version, digest[:40], int(digest[:6], 16),
-                        ((1, 1000, digest), (2, len(sums), sha256(sums))))
+    digests = {name: sha256(name.encode()) for name in archive.archive_names(version)}
+    digests[archive.archive_name(version, MACOS)] = digest
+    sums = archive.sums_text(digests).encode()
+    return brew.Release(version, digest[:40], int(digest[:6], 16), (
+        *((index, 1000 + index, value) for index, value in enumerate(digests.values(), 1)),
+        (4, len(sums), sha256(sums))))
 
 
 class Remote(unittest.TestCase):
@@ -51,6 +54,7 @@ class Remote(unittest.TestCase):
         self.runs = {}
         self.releases = {"v" + v: release(v) for v in ("0.8.0", "0.9.0", "0.10.0", "1.0.0")}
         self.writes = []
+        self.turn = 0
         self.deny = set()
         self.lost = set()
         self.before = {}
@@ -117,10 +121,12 @@ class Remote(unittest.TestCase):
         if path.startswith("releases/tags/"):
             tag = path.split("/")[-1]
             value = self.releases[tag]
-            names = (archive.archive_name(value.version), "SHA256SUMS")
             assets = [dict(name=name, id=asset, state="uploaded", size=size,
                            browser_download_url=brew.url(value.version, name), digest="sha256:" + digest)
-                      for name, (asset, size, digest) in zip(names, value.assets, strict=True)]
+                      for name, (asset, size, digest) in value.pins.items()]
+            # Every lookup returns another order.
+            self.turn += 1
+            assets = assets[self.turn % 4:] + assets[:self.turn % 4]
             return dict(tag_name=tag, id=value.release_id, published_at="2026-01-01",
                         draft=False, prerelease=False, assets=assets)
         if path.startswith("commits/refs/tags/"):
@@ -253,13 +259,53 @@ class Baseline(Remote):
     def test_wrong_proof_or_changed_tooling(self):
         value = release("0.9.0")
         for change in (dict(revision="a"*40), dict(release_id=23),
-                       dict(assets=((4, 1000, "a"*64), value.assets[1]))):
-            with self.assertRaisesRegex(Failure, "changed since validation"):
+                       # Any asset, also those that Homebrew does not install.
+                       *(dict(assets=(*value.assets[:i], (9, 1000, "a"*64), *value.assets[i + 1:]))
+                         for i in range(4))):
+            with self.subTest(change=change), \
+                    self.assertRaisesRegex(Failure, "changed since validation"):
                 self.propose(validated=replace(value, **change))
-        self.advance("scripts/homebrew_pr.py", b"new")
-        with self.assertRaisesRegex(Failure, "tooling changed"):
-            self.propose()
         self.assertFalse(self.writes)
+
+    def test_changed_validation_files_need_a_new_run(self):
+        source = rev(self.repo, "HEAD")
+        for path in ("scripts/homebrew_pr.py", "scripts/release_archive.py",
+                     "scripts/release_linux.py", "scripts/release_draft.py",
+                     "scripts/release_transfer.py",
+                     ".github/workflows/package.yml", ".github/workflows/release.yml"):
+            with self.subTest(path=path):
+                git(self.repo, "checkout", "-q", "--detach", source)
+                self.advance(path, path.encode())
+                with self.assertRaisesRegex(Failure, "tooling changed"):
+                    self.propose()
+                self.checkout()
+                source = rev(self.repo, "HEAD")
+        self.assertFalse(self.writes)
+
+    def test_tooling_names_existing_files(self):
+        root = Path(__file__).resolve().parents[1]
+        for path in pr.TOOLING:
+            self.assertTrue((root / path).is_file(), path)
+
+    def test_release_without_all_four_assets_opens_nothing(self):
+        lookup = self.get
+        for case, change in {
+            "missing Linux archive": lambda assets: assets[1:],
+            "unfinished upload": lambda assets: [dict(assets[0], state="starter"), *assets[1:]],
+            "extra asset": lambda assets: [*assets, dict(assets[0], name="other.tar.gz")],
+        }.items():
+            def changed(path, paginate, change=change):
+                found = lookup(path, paginate)
+                if path.startswith("releases/tags/"):
+                    found["assets"] = change(sorted(found["assets"], key=lambda a: -len(a["name"])))
+                return found
+
+            with self.subTest(case=case), patch.object(self, "get", changed), \
+                    self.assertRaises(Failure):
+                self.propose()
+        self.assertFalse(self.writes)
+        self.assertFalse(self.pulls)
+        self.assertEqual(git(self.remote, "branch", "--format=%(refname)"), b"refs/heads/main\n")
 
     def test_same_version_with_other_digest(self):
         self.advance(FORMULA, brew.formula("0.9.0", "a" * 64))
@@ -298,7 +344,7 @@ class Lifecycle(Remote):
         value = release("0.10.0")
         pull = self.pulls[1]
         self.assertIn("0.9.0 → 0.10.0", pull["title"])
-        for text in (value.revision, value.assets[0][2], archive.archive_name(value.version),
+        for text in (value.revision, value.digest, archive.archive_name(value.version, MACOS),
                      "/releases/tag/v0.10.0", source, "/actions/runs/1/attempts/1", "brew test"):
             self.assertIn(text, pull["body"])
         self.assertEqual(self.check(), "only=true\n")

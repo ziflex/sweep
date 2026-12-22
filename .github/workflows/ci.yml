@@ -68,6 +68,10 @@ jobs:
           sw_vers
       - name: Benchmark harness controls (stand-in tools, no gdu, no timing thresholds)
         run: python3 -B scripts/test_bench_gdu.py
+      - name: Candidate controls and download commands (this system's awk, shasum and ditto)
+        run: |
+          python3 -B scripts/test_release_candidate.py
+          python3 -B scripts/test_release_download.py
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -157,6 +161,45 @@ jobs:
       - name: Rehearse in a disposable local tap at ${{ steps.source.outputs.commit }}
         run: python3 -B scripts/homebrew_smoke.py --rehearse
 
+  package:
+    # The release's own package jobs, one at a time. Also reserved for main and
+    # manual CI, but independent of the Homebrew result.
+    needs: homebrew
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    name: Release packages
+    uses: ./.github/workflows/package.yml
+    with:
+      max-parallel: 1
+      records-only: ${{ github.ref != 'refs/heads/main' || vars.SWEEP_PACKAGE_CERT == '' }}
+
+  draft:
+    needs: package
+    name: Release draft rehearsal (simulated GitHub)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          path: ${{ runner.temp }}/transfer
+      - name: Decrypt real packages on configured main
+        if: github.ref == 'refs/heads/main' && vars.SWEEP_PACKAGE_CERT != ''
+        env:
+          SWEEP_PACKAGE_KEY: ${{ secrets.SWEEP_PACKAGE_KEY }}
+        run: python3 -B scripts/release_transfer.py --unseal "$RUNNER_TEMP/transfer" "$RUNNER_TEMP/artifacts"
+      - name: Assemble the four files without a token or a release
+        env:
+          QUALIFIED: ${{ toJSON(needs.package.outputs) }}
+          RECORDS_ONLY: ${{ github.ref != 'refs/heads/main' || vars.SWEEP_PACKAGE_CERT == '' }}
+        run: |
+          if [[ "$RECORDS_ONLY" == true ]]; then
+            python3 -B scripts/draft_smoke.py --records "$RUNNER_TEMP/transfer" --output "$RUNNER_TEMP/release"
+          else
+            python3 -B scripts/draft_smoke.py --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"
+          fi
+
   linux:
     # Expand both check names even on a formula PR. A job-level skip
     # happens before GitHub expands the matrix.
@@ -200,11 +243,14 @@ jobs:
           echo "page size $(getconf PAGESIZE)"
           for p in . "$RUNNER_TEMP" /tmp; do echo "$p: $(findmnt -no FSTYPE,SOURCE -T "$p")"; done
       - name: Release checker and package controls
-        # The checkers cover the Apple silicon package; one leg suffices.
+        # The checkers read synthetic packages of every platform; one leg suffices.
         if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
         run: |
           python3 -B scripts/test_release_candidate.py
           python3 -B scripts/test_release_archive.py
+          python3 -B scripts/test_release_linux.py
+          python3 -B scripts/test_release_draft.py
+          python3 -B scripts/test_release_download.py
           python3 -B scripts/test_release_homebrew.py
           python3 -B scripts/test_homebrew_pr.py
           python3 -B scripts/test_release_crate.py
@@ -216,7 +262,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         if: *native
-      - name: Third-party notice coverage (locked aarch64-apple-darwin graph)
+      - name: Third-party notice coverage (locked graph of every released target)
         if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
         run: python3 -B scripts/release_candidate.py --check-notices
       - name: Clippy
@@ -506,7 +552,7 @@ jobs:
         run: python3 scripts/miri.py
 
   asan:
-    needs: [formula, homebrew]
+    needs: [formula, draft]
     if: *full
     name: AddressSanitizer (macOS, platform + scanner)
     runs-on: macos-latest

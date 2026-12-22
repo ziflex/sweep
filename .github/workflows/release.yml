@@ -5,87 +5,65 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency: release-${{ github.ref }}
 
 jobs:
-  draft:
+  # Fails within seconds, before three builds start for a mistyped tag.
+  tag:
     if: ${{ !github.event.deleted }}
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-
-      - name: Verify the tag and build the Apple silicon package
+      - name: Match the tag with the version in Cargo.toml
         shell: bash
+        env:
+          SWEEP_PACKAGE_CERT: ${{ vars.SWEEP_PACKAGE_CERT }}
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Expected tag v$version from Cargo.toml"
             exit 1
           fi
-          rustup toolchain install
-          python3 -B scripts/release_candidate.py --package "$RUNNER_TEMP/sweep"
+          if [[ -z "$SWEEP_PACKAGE_CERT" ]]; then
+            echo "::error::Configure package transfer as described in docs/release-build.md"
+            exit 1
+          fi
 
-      - name: Create a draft with the ZIP and checksum
-        shell: bash
+  package:
+    needs: tag
+    uses: ./.github/workflows/package.yml
+    with:
+      max-parallel: 2
+
+  # The only job that can write. It runs only if all three packages passed,
+  # creates one draft and never replaces, deletes or publishes a release.
+  draft:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          path: ${{ runner.temp }}/transfer
+      - name: Decrypt the qualified packages
+        env:
+          SWEEP_PACKAGE_KEY: ${{ secrets.SWEEP_PACKAGE_KEY }}
+        run: python3 -B scripts/release_transfer.py --unseal "$RUNNER_TEMP/transfer" "$RUNNER_TEMP/artifacts"
+      - name: Verify the three packages and create one draft
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          tag=$GITHUB_REF_NAME
-          commit=$(git rev-parse HEAD)
-          macos=$(sw_vers -productVersion)
-          zip="sweep-${tag#v}-aarch64-apple-darwin.zip"
-          cd "$RUNNER_TEMP/sweep" || exit 1
-          for file in "$zip" SHA256SUMS; do
-            if [[ ! -f "$file" || -L "$file" || ! -s "$file" ]]; then
-              echo "::error::Invalid $file"
-              exit 1
-            fi
-          done
-
-          # Include unpublished drafts, even after a partial upload.
-          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
-          if grep -Fxq -- "$tag" <<< "$releases"; then
-            echo "::error::A release or draft already exists for $tag"
-            exit 1
-          fi
-          # The full ref peels annotated and signed tags. The tags/ shorthand
-          # answers 422 for them.
-          remote=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
-          if [[ "$remote" != "$commit" ]]; then
-            echo "::error::The tag no longer points to the packaged commit"
-            exit 1
-          fi
-
-          gh release create "$tag" "$zip" SHA256SUMS --repo "$GITHUB_REPOSITORY" \
-            --draft --verify-tag --title "Sweep $tag" --notes-file - <<EOF
-          Sweep for macOS on Apple silicon, built from commit $commit.
-          Tested on macOS $macos on the build host only.
-
-          Download $zip and SHA256SUMS together. GitHub's Source code archives are separate.
-          Check the ZIP before extraction. The checksum detects changes but cannot show who published it.
-
-              shasum -a 256 -c SHA256SUMS
-
-          Stop unless the result is **$zip: OK**. Then extract and follow INSTALL.txt.
-
-              ditto -x -k $zip .
-
-          This build has only the linker's ad hoc signature, no Developer ID or notarization.
-          If Gatekeeper blocks launch, leave quarantine and security settings intact.
-          Remove the blocked copy as INSTALL.txt describes, then use the
-          [locked source install](https://github.com/$GITHUB_REPOSITORY/blob/$commit/README.md#install-from-source)
-          at this revision in a fresh folder.
-
-              git clone https://github.com/$GITHUB_REPOSITORY.git sweep-source &&
-              cd sweep-source &&
-              git checkout --detach $commit &&
-              rustup toolchain install &&
-              cargo install --locked --path .
-
-          Use \`which -a sweep\` and \`sweep version\` to check which copy runs first.
-          EOF
+          QUALIFIED: ${{ toJSON(needs.package.outputs) }}
+        run: >
+          python3 -B scripts/release_draft.py
+          --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"

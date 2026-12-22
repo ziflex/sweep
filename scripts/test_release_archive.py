@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable controls for the release package. Synthetic inputs only.
+"""Portable controls for the release packages. Synthetic inputs only.
 
 No test runs a process, and no fixture executable is ever executed: the
 Mach-O fixtures are headers and load commands without code.
@@ -8,11 +8,11 @@ Mach-O fixtures are headers and load commands without code.
 import io
 import os
 from pathlib import Path
-import shlex
 import stat
 import struct
 import subprocess
 import tempfile
+import textwrap
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -20,7 +20,7 @@ import warnings
 import zipfile
 
 import release_archive as archive
-from release_archive import Failure
+from release_archive import LINUX_ARM64, LINUX_X86_64, MACOS, SUMS, TARGETS, Failure
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = "9.8.7"
@@ -28,7 +28,7 @@ REVISION = "0123456789abcdef" * 2 + "01234567"
 # Advice that would weaken Gatekeeper or remove quarantine. Never in user docs.
 WEAKENING = ("xattr", "com.apple.quarantine", "master-disable", "global-disable",
              "--add --label", "Open Anyway")
-PKG = archive.package_name(VERSION)
+PKG = archive.package_name(VERSION, MACOS)
 LIBRARIES = ["/usr/lib/libSystem.B.dylib", "/usr/lib/libiconv.2.dylib"]
 
 
@@ -112,6 +112,13 @@ def flip_byte(raw, offset):
     return bytes(changed)
 
 
+def sums_with(name, digest):
+    """A complete SHA256SUMS with this digest in the archive's own row."""
+    return archive.sums_text({
+        **{other: archive.sha256(other.encode()) for other in archive.archive_names(VERSION)},
+        name: digest})
+
+
 def python_extract(source, dest):
     """Test extractor: recreate names and modes as an archive tool would."""
     with zipfile.ZipFile(source) as z:
@@ -145,10 +152,10 @@ class Fixture(unittest.TestCase):
             (top / name).write_bytes(data)
             os.chmod(top / name, archive.MODES[name])
         os.chmod(top, archive.DIRECTORY_MODE)
-        self.approved = archive.inspect_tree(self.stage, VERSION)
-        self.zip = self.temp / "out" / archive.archive_name(VERSION)
+        self.approved = archive.inspect_tree(self.stage, VERSION, MACOS)
+        self.zip = self.temp / "out" / archive.archive_name(VERSION, MACOS)
         self.zip.parent.mkdir()
-        self.sums = self.zip.parent / "SHA256SUMS"
+        self.sums = self.zip.parent / SUMS
         self.dest = self.temp / "extract"
         self.dest.mkdir()
         self.calls = []
@@ -180,12 +187,12 @@ class Fixture(unittest.TestCase):
         if damage is not None:
             self.zip.write_bytes(damage(self.zip.read_bytes()))
         digest = archive.sha256(self.zip.read_bytes())
-        self.sums.write_text(sums if sums is not None
-                             else archive.sums_text(digest, self.zip.name))
+        self.sums.write_text(sums if sums is not None else sums_with(self.zip.name, digest))
         try:
-            archive.verify_then_extract(self.zip, self.sums, VERSION, self.roots,
-                                        self.approved, self.dest, self.extractor,
-                                        reference=self.stage)
+            archive.verify_then_extract(
+                self.zip, self.sums, VERSION, MACOS,
+                lambda path: archive.inspect_zip(path, VERSION, self.roots, self.approved),
+                self.approved, self.dest, self.extractor, reference=self.stage)
         except Failure as error:
             message = str(error)
             self.assertNotIn(str(self.temp), message)
@@ -248,7 +255,8 @@ class Gate(Fixture):
     def test_valid_package_is_extracted_once_after_the_gate(self):
         self.assertIsNone(self.gate())
         self.assertEqual(self.calls, [self.zip])
-        self.assertEqual(archive.inspect_tree(self.dest, VERSION), self.approved)
+        self.assertEqual(archive.inspect_tree(self.dest, VERSION, MACOS), self.approved)
+        self.assertEqual(archive.inspect_zip(self.zip, VERSION, self.roots), self.payload)
 
     def test_damaged_archive(self):
         self.assertEqual(self.gate(damage=lambda raw: raw[:-30]), "archive structure")
@@ -263,17 +271,15 @@ class Gate(Fixture):
         self.assertEqual(self.gate(damage=lambda raw: b"junk" + raw), "archive structure")
 
     def test_bad_checksum(self):
-        name = self.zip.name
-        self.assertEqual(self.gate(sums="0" * 64 + f"  {name}\n"), "checksum mismatch")
-        self.assertEqual(self.gate(sums="0" * 64 + "  other.zip\n"), "checksum name")
+        self.assertEqual(self.gate(sums=sums_with(self.zip.name, "0" * 64)), "checksum mismatch")
+        # The archive has another package's digest.
+        other = archive.archive_name(VERSION, LINUX_X86_64)
         write_zip(self.zip, self.members())
-        good = archive.sums_text(archive.sha256(self.zip.read_bytes()), name)
-        self.assertEqual(self.gate(sums=good + good), "checksum format")
-        self.assertEqual(self.gate(sums=good.replace("  ", " *")), "checksum format")
+        digest = archive.sha256(self.zip.read_bytes())
+        self.assertEqual(self.gate(sums=sums_with(other, digest)), "checksum mismatch")
         self.sums.unlink()
-        with self.assertRaises(Failure) as caught:
-            archive.check_sums(self.sums, self.zip)
-        self.assertEqual(str(caught.exception), "checksum file")
+        with self.assertRaisesRegex(Failure, "^checksum file$"):
+            archive.check_sums(self.sums, self.zip, VERSION)
 
     def test_substituted_executable_with_recomputed_checksum(self):
         other = entry(f"{PKG}/sweep", macho(padding=b"\0" * 8), 0o755)
@@ -401,35 +407,35 @@ class Tree(Fixture):
         top = self.stage / PKG
         (top / "._sweep").write_bytes(b"x")
         with self.assertRaisesRegex(Failure, "^extracted tree$"):
-            archive.inspect_tree(self.stage, VERSION)
+            archive.inspect_tree(self.stage, VERSION, MACOS)
         (top / "._sweep").unlink()
         os.chmod(top / "sweep", 0o700)
         with self.assertRaisesRegex(Failure, r"^extracted mode \(sweep\)$"):
-            archive.inspect_tree(self.stage, VERSION)
+            archive.inspect_tree(self.stage, VERSION, MACOS)
         self.assertEqual(stat.S_IMODE(os.lstat(top / "sweep").st_mode), 0o700)
         os.chmod(top / "sweep", 0o755)
         (top / "LICENSE").unlink()
         (top / "LICENSE").symlink_to("INSTALL.txt")
         with self.assertRaisesRegex(Failure, r"^extracted type \(LICENSE\)$"):
-            archive.inspect_tree(self.stage, VERSION)
+            archive.inspect_tree(self.stage, VERSION, MACOS)
         (top / "LICENSE").unlink()
         os.link(top / "INSTALL.txt", top / "LICENSE")
         with self.assertRaisesRegex(Failure, r"^extracted type \(LICENSE\)$"):
-            archive.inspect_tree(self.stage, VERSION)
+            archive.inspect_tree(self.stage, VERSION, MACOS)
 
     def test_payloads_match_staging(self):
         copy = self.temp / "copy"
         copy.mkdir()
         python_extract(self._zip(), copy)
-        self.assertEqual(archive.inspect_tree(copy, VERSION, self.approved, self.stage),
+        self.assertEqual(archive.inspect_tree(copy, VERSION, MACOS, self.approved, self.stage),
                          self.approved)
         (copy / PKG / "INSTALL.txt").write_bytes(b"Changed.\n")
         with self.assertRaisesRegex(Failure, r"^payload bytes \(INSTALL.txt\)$"):
-            archive.inspect_tree(copy, VERSION, self.approved, self.stage)
+            archive.inspect_tree(copy, VERSION, MACOS, self.approved, self.stage)
         with self.assertRaisesRegex(Failure, "^payload digest$"):
-            archive.inspect_tree(copy, VERSION, self.approved)
+            archive.inspect_tree(copy, VERSION, MACOS, self.approved)
         with self.assertRaisesRegex(Failure, "^extracted tree$"):
-            archive.inspect_tree(self.temp, VERSION)
+            archive.inspect_tree(self.temp, VERSION, MACOS)
 
     def _zip(self):
         write_zip(self.zip, self.members())
@@ -495,10 +501,11 @@ class Notices(unittest.TestCase):
         self.assertEqual(self.coverage(), [])
         self.assertEqual(self.inventory["obligations"], {})
         digest = "ab" * 32
-        text = archive.render_notices(VERSION, self.inventory, self.details, "Rust std\n", {}, digest)
+        text = archive.render_notices(VERSION, MACOS, self.inventory, self.details,
+                                      "Rust std\n", {}, digest)
         reversed_entries = dict(reversed(self.inventory["packages"].items()))
         self.assertEqual(text, archive.render_notices(
-            VERSION, dict(self.inventory, packages=reversed_entries), self.details,
+            VERSION, MACOS, dict(self.inventory, packages=reversed_entries), self.details,
             "Rust std\n", {}, digest))
         self.assertIn("Open obligations\n----------------\n\nNone.\n\nRust crates", text)
         self.assertIn(digest, text)
@@ -510,7 +517,7 @@ class Notices(unittest.TestCase):
     def test_release_requires_an_empty_obligations_section(self):
         def render(inventory):
             return archive.render_notices(
-                VERSION, inventory, self.details, "Rust std\n",
+                VERSION, MACOS, inventory, self.details, "Rust std\n",
                 {"MIT": "MIT License\n"}, "ab" * 32)
 
         with self.assertRaisesRegex(Failure, "^open notice obligations$"):
@@ -555,13 +562,54 @@ class Notices(unittest.TestCase):
         for broken in (INVENTORY.replace('unresolved = "family"', 'unresolved = "other"'),
                        INVENTORY.replace('files = [], unresolved = "family"', "files = []"),
                        INVENTORY.replace('role = "linked"', 'role = "bundled"', 1),
-                       INVENTORY.replace('toolchain = "1.2.3"', "")):
+                       INVENTORY.replace('toolchain = "1.2.3"', ""),
+                       *(INVENTORY.replace('files = ["LICENSE"]', 'files = ["LICENSE"], targets = '
+                                           + targets)
+                         for targets in ("[]", '"aarch64-apple-darwin"', '["sparc"]',
+                                         '["aarch64-apple-darwin", "aarch64-apple-darwin"]'))):
             with self.assertRaisesRegex(Failure, "^notice inventory$"):
                 archive.load_inventory(broken)
 
+    def test_an_entry_can_belong_to_some_packages_only(self):
+        limited = archive.load_inventory(INVENTORY.replace(
+            'files = ["LICENSE"]',
+            f'files = ["LICENSE"], targets = ["{LINUX_ARM64.triple}", "{LINUX_X86_64.triple}"]'))
+        beta = ("beta", "2.0.0")
+        for target in TARGETS:
+            with self.subTest(target=target.triple):
+                self.inventory = archive.for_target(limited, target)
+                self.assertEqual(beta in self.inventory["packages"], target != MACOS)
+                expected = "notice coverage (missing beta 2.0.0)" if target == MACOS else [
+                    ("gamma 0.1.0", "family")]
+                self.assertEqual(self.coverage(), expected)
+        # A package without the entry must not have the crate, and the reverse.
+        self.inventory = archive.for_target(limited, MACOS)
+        self.assertEqual(self.coverage(graph=self.graph - {beta}), [("gamma 0.1.0", "family")])
+
+    def test_notices_name_their_own_package(self):
+        for target in TARGETS:
+            startup, other = (None, "x") if target == MACOS else ("Startup terms\n", None)
+
+            def render(startup):
+                return archive.render_notices(
+                    VERSION, target, self.inventory, self.details, "Rust std\n",
+                    {"MIT": "MIT License\n"}, "ab" * 32, startup)
+
+            with self.subTest(target=target.triple):
+                text = render(startup)
+                with self.assertRaisesRegex(Failure, "^startup notice$"):
+                    render(other)
+                self.assertEqual(text.endswith("\nGNU C Library startup code\n"
+                                               "--------------------------\n\nStartup terms\n"),
+                                 target != MACOS)
+                self.assertIn(f"Sweep {VERSION} for {target.title} ({target.triple})\n", text)
+                flat = " ".join(text.split())
+                self.assertEqual("macOS system libraries" in flat, target == MACOS)
+                self.assertEqual("GNU C library" in flat, target != MACOS)
+
     def test_rendering_is_deterministic_and_deduplicated(self):
         render = lambda: archive.render_notices(  # noqa: E731
-            "0.0.1", self.inventory, self.details, "Rust std notice\n",
+            "0.0.1", MACOS, self.inventory, self.details, "Rust std notice\n",
             {"MIT": "MIT License\nCopyright (c) <year> <copyright holders>\n"}, "ab" * 32)
         text = render()
         self.assertEqual(text, render())
@@ -616,93 +664,104 @@ class Repository(unittest.TestCase):
         with self.assertRaisesRegex(Failure, r"^notice coverage \(not in Cargo.lock alpha 0.0.0\)$"):
             archive.check_lockfile(stale, (ROOT / "Cargo.lock").read_text(), manifest)
 
-    def test_packaged_guide_shows_every_tested_step(self):
-        template = (ROOT / "packaging/INSTALL.txt.in").read_text()
-        guide = archive.render_guide(template, VERSION, REVISION)
-        steps = archive.guide_steps(guide, VERSION)
-        self.assertEqual(set(steps), set(archive.STEPS))
-        self.assertEqual(steps["uninstall"], 'rm "$HOME/.local/bin/sweep"')
-        uninstall = guide.split("\nUninstall\n")[1].split("\nPrivacy\n")[0]
-        self.assertEqual([line.strip() for line in uninstall.splitlines()
-                          if line.startswith("    ")], [steps["uninstall"]])
-        self.assertEqual(steps["profile"],
-                         r'''printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zprofile"''')
-        self.assertIn(f"{PKG}.zip: OK", guide)
-        flat = " ".join(guide.split())
-        for phrase in ("bypasses the Trash", "no backup, rollback or undo", "quarantine",
-                       "cargo uninstall sweep-disk", "which -a sweep", "sudo", "only read",
-                       "Developer ID", "notarized", "Gatekeeper", "before you extract",
-                       f"Built from commit {REVISION}", f"git checkout --detach {REVISION}",
-                       "cargo install --locked --path .", "cannot show who published"):
-            self.assertIn(phrase, flat, phrase)
-        for phrase in WEAKENING:
-            self.assertNotIn(phrase, guide, phrase)
-        broken = template.replace("already exists; see Upgrade", "exists", 1)
-        with self.assertRaisesRegex(Failure, r"^guide step \(install\)$"):
-            archive.guide_steps(archive.render_guide(broken, VERSION, REVISION), VERSION)
-        with self.assertRaisesRegex(Failure, "^guide template$"):
-            archive.render_guide(template + "@OTHER@\n", VERSION, REVISION)
-        for revision in ("main", REVISION[:12], REVISION.upper(), REVISION + "\n"):
-            with self.subTest(revision=revision), self.assertRaisesRegex(
-                    Failure, "^guide revision$"):
-                archive.render_guide(template, VERSION, revision)
+    def test_startup_notice_has_the_complete_license(self):
+        """The LGPL text is glibc's own COPYING.LIB, which nobody may change."""
+        license_text = (ROOT / "packaging/LGPL-2.1.txt").read_bytes()
+        self.assertEqual(archive.sha256(license_text),
+                         "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551")
+        notice = (ROOT / "packaging/glibc-startup.txt").read_bytes()
+        archive.check_text(notice, "startup notice")
+        for phrase in (b"2.1 or later", b"unlimited\n   permission to link", b"glibc-2.35",
+                       b"sysdeps/aarch64/start.S", b"csu/init.c"):
+            self.assertIn(phrase, notice)
 
-    def draft_notes(self):
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        body = workflow.split("--notes-file - <<EOF\n", 1)[1].split("EOF", 1)[0]
-        return (body.replace("$GITHUB_REPOSITORY", "ziflex/sweep")
-                .replace("$commit", REVISION).replace("$zip", f"{PKG}.zip"))
+    def guide(self, target, change=lambda template: template):
+        template = (ROOT / archive.guide_template(target)).read_text()
+        return archive.render_guide(change(template), VERSION, target, REVISION)
 
-    def test_only_release_command_creates_a_draft(self):
-        workflow = (ROOT / ".github/workflows/release.yml").read_text().replace("\\\n", " ")
-        calls = [shlex.split(line) for line in workflow.splitlines() if "gh release " in line]
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][:6], ["gh", "release", "create", "$tag", "$zip", "SHA256SUMS"])
-        self.assertIn("--draft", calls[0])
-        self.assertIn("--verify-tag", calls[0])
+    def test_packaged_guides_show_every_tested_step(self):
+        for target in TARGETS:
+            name = archive.archive_name(VERSION, target)
+            profile = ".zprofile" if target == MACOS else ".profile"
+            with self.subTest(target=target.triple):
+                guide = self.guide(target)
+                steps = archive.guide_steps(guide, VERSION, target)
+                self.assertEqual(set(steps), set(archive.STEPS))
+                self.assertEqual(steps["uninstall"], 'rm "$HOME/.local/bin/sweep"')
+                uninstall = guide.split("\nUninstall\n")[1].split("\nPrivacy\n")[0]
+                self.assertEqual([line.strip() for line in uninstall.splitlines()
+                                  if line.startswith("    ")], [steps["uninstall"]])
+                self.assertEqual(steps["profile"], r'''printf '\n%s\n' 'export PATH="$HOME/'''
+                                 r'''.local/bin:$PATH"' >> "$HOME/''' + profile + '"')
+                self.assertIn(f"    {name}: OK\n", guide)
+                self.assertLess(guide.index(textwrap.indent(steps["verify"], "    ")),
+                                guide.index(steps["extract"]))
+                flat = " ".join(guide.split())
+                for phrase in ("bypasses the Trash", "no backup, rollback or undo",
+                               "cargo uninstall sweep-disk", "which -a sweep", "sudo", "only read",
+                               "before you extract", f"Built from commit {REVISION}",
+                               f"git checkout --detach {REVISION}",
+                               "cargo install --locked --path .", "cannot show who published",
+                               "checks only the row for this", target.title):
+                    self.assertIn(phrase, flat, phrase)
+                for phrase in WEAKENING:
+                    self.assertNotIn(phrase, guide, phrase)
+                for other in TARGETS:
+                    if other != target:
+                        self.assertNotIn(other.triple, guide)
 
-    def test_tag_recheck_peels_annotated_tags(self):
-        # GitHub's commits API returns the tagged commit for refs/tags/TAG
-        # and HTTP 422 for an annotated or signed tag named as tags/TAG.
-        workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        lookups = [line.strip() for line in workflow.splitlines()
-                   if "gh api" in line and "/commits/" in line]
-        self.assertEqual(lookups, [
-            'remote=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)'])
+    def test_guides_state_their_own_platform_requirements(self):
+        macos, *others = map(self.guide, TARGETS)
+        for phrase in ("quarantine", "Developer ID", "notarized", "Gatekeeper"):
+            self.assertIn(phrase, macos)
+        for target, guide in zip(TARGETS[1:], others, strict=True):
+            flat = " ".join(guide.split())
+            for phrase in ("glibc 2.35 or later", "version 5.8 or later", "without glibc cannot run",
+                           "no publisher signature", f'"uname -m" prints {target.machine} ', "ext4"):
+                with self.subTest(target=target.triple, phrase=phrase):
+                    self.assertIn(phrase, flat)
+            self.assertNotIn("Gatekeeper", guide)
+
+    def test_guides_are_complete_and_name_one_revision(self):
+        for target in TARGETS:
+            with self.subTest(target=target.triple):
+                broken = self.guide(target, lambda t: t.replace(
+                    "already exists; see Upgrade", "exists", 1))
+                with self.assertRaisesRegex(Failure, r"^guide step \(install\)$"):
+                    archive.guide_steps(broken, VERSION, target)
+                with self.assertRaisesRegex(Failure, "^guide template$"):
+                    self.guide(target, lambda t: t + "@OTHER@\n")
+                template = (ROOT / archive.guide_template(target)).read_text()
+                for revision in ("main", REVISION[:12], REVISION.upper(), REVISION + "\n"):
+                    with self.subTest(revision=revision), self.assertRaisesRegex(
+                            Failure, "^guide revision$"):
+                        archive.render_guide(template, VERSION, target, revision)
 
     def test_user_docs_show_the_rehearsed_commands(self):
-        steps = archive.STEPS
         readme = (ROOT / "README.md").read_text()
         cli = (ROOT / "docs/cli.md").read_text()
-        notes = self.draft_notes()
-        for name, doc in (("README", readme), ("cli", cli), ("notes", notes)):
-            for step in ("verify", "copies"):
-                with self.subTest(doc=name, step=step):
-                    self.assertIn(steps[step], doc)
         for name, doc in (("README", readme), ("cli", cli)):
-            with self.subTest(doc=name):
-                self.assertIn(steps["uninstall"], doc)
-        extract = steps["extract"].replace("@VERSION@", VERSION)
-        self.assertLess(notes.index(steps["verify"]), notes.index(extract))
-        self.assertIn(f"{PKG}.zip: OK", notes)
-        self.assertIn("Tested on macOS $macos on the build host only.", notes)
-        self.assertIn(f"/blob/{REVISION}/README.md#install-from-source", notes)
-        for name, doc in (("README", readme), ("notes", notes)):
-            flat = " ".join(doc.split())
-            for phrase in ("Source code", "Gatekeeper", "Developer ID", "before",
-                           "cargo install --locked --path .", "git checkout --detach",
-                           "cannot show who published", "which -a sweep"):
-                with self.subTest(doc=name, phrase=phrase):
-                    self.assertIn(phrase, flat)
+            for step in ("copies", "uninstall"):
+                with self.subTest(doc=name, step=step):
+                    self.assertIn(archive.STEPS[step], doc)
+        for target in (MACOS, LINUX_X86_64):
+            verify, extract = (archive.fill(archive.STEPS[step], "VERSION", target) + "\n"
+                               for step in ("verify", "extract"))
+            with self.subTest(target=target.triple):
+                self.assertLess(readme.index(verify), readme.index(extract))
+        flat = " ".join(readme.split())
+        for name in archive.asset_names("VERSION"):
+            self.assertIn(f"`{name}`", flat)
+        for phrase in ("Source code", "Gatekeeper", "Developer ID", "before", "glibc 2.35",
+                       "cargo install --locked --path .", "git checkout --detach",
+                       "cannot show who published", "which -a sweep"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, flat)
 
     def test_source_fallback_stops_at_first_failure(self):
-        guide = archive.render_guide((ROOT / "packaging/INSTALL.txt.in").read_text(),
-                                     VERSION, REVISION)
-        for name, doc, revision in (
-            ("README", (ROOT / "README.md").read_text(), "COMMIT"),
-            ("INSTALL", guide, REVISION),
-            ("notes", self.draft_notes(), REVISION),
-        ):
+        docs = {"README": ((ROOT / "README.md").read_text(), "COMMIT"),
+                **{target.triple: (self.guide(target), REVISION) for target in TARGETS}}
+        for name, (doc, revision) in docs.items():
             with self.subTest(doc=name):
                 commands = [
                     "git clone https://github.com/ziflex/sweep.git sweep-source",
@@ -721,26 +780,123 @@ class Repository(unittest.TestCase):
                       "sweep version\n", install)
 
     def test_user_docs_never_advise_weakening_security(self):
-        docs = {
-            "README": (ROOT / "README.md").read_text(),
-            "cli": (ROOT / "docs/cli.md").read_text(),
-            "INSTALL": (ROOT / "packaging/INSTALL.txt.in").read_text(),
-            "notes": self.draft_notes(),
-        }
-        for name, doc in docs.items():
+        for name in ("README.md", "docs/cli.md"):
+            doc = (ROOT / name).read_text()
             for phrase in WEAKENING:
                 with self.subTest(doc=name, phrase=phrase):
                     self.assertNotIn(phrase, doc)
 
-    def test_checksum_line_round_trip(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / archive.archive_name(VERSION)
-            path.write_bytes(b"zip bytes")
-            sums = Path(temp) / "SHA256SUMS"
-            digest = archive.sha256(b"zip bytes")
-            sums.write_text(archive.sums_text(digest, path.name))
-            self.assertEqual(sums.read_text(), f"{digest}  {path.name}\n")
-            self.assertEqual(archive.check_sums(sums, path), digest)
+
+class Checksums(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.temp = Path(temp.name)
+        self.sums = self.temp / SUMS
+        self.names = archive.archive_names(VERSION)
+        self.digests = {}
+        for name in self.names:
+            (self.temp / name).write_bytes(name.encode())
+            self.digests[name] = archive.sha256(name.encode())
+        self.text = archive.sums_text(self.digests)
+
+    def reject(self, text, category):
+        self.sums.write_text(text)
+        with self.assertRaises(Failure) as caught:
+            archive.read_sums(self.sums, VERSION)
+        self.assertEqual(str(caught.exception), category)
+
+    def test_one_ordered_row_per_archive(self):
+        self.assertEqual(self.names, sorted(self.names))
+        self.assertEqual(archive.asset_names(VERSION), [
+            "sweep-9.8.7-aarch64-apple-darwin.zip",
+            "sweep-9.8.7-aarch64-unknown-linux-gnu.tar.gz",
+            "sweep-9.8.7-x86_64-unknown-linux-gnu.tar.gz", "SHA256SUMS"])
+        # The order of the inputs does not matter.
+        self.assertEqual(archive.sums_text(dict(reversed(self.digests.items()))), self.text)
+        self.assertEqual(self.text, "".join(f"{self.digests[name]}  {name}\n"
+                                            for name in self.names))
+        self.sums.write_text(self.text)
+        self.assertEqual(archive.read_sums(self.sums, VERSION), self.digests)
+        for name in self.names:
+            self.assertEqual(archive.check_sums(self.sums, self.temp / name, VERSION),
+                             self.digests[name])
+        (self.temp / "other.zip").write_bytes(b"other")
+        with self.assertRaisesRegex(Failure, "^checksum name$"):
+            archive.check_sums(self.sums, self.temp / "other.zip", VERSION)
+
+    def test_incomplete_or_ambiguous_files(self):
+        rows = self.text.splitlines(keepends=True)
+        for case, changed in {
+            "missing": rows[1:],
+            "duplicate": rows + rows[:1],
+            "swapped order": [rows[1], rows[0], rows[2]],
+            "extra": rows + [rows[0].replace(VERSION, "9.8.8")],
+            "another version": [row.replace(VERSION, "9.8.8") for row in rows],
+            "empty": [],
+        }.items():
+            with self.subTest(case=case):
+                self.reject("".join(changed), "checksum names")
+        for case, changed in {
+            "binary marker": self.text.replace("  ", " *", 1),
+            "upper case": self.text.replace(rows[0][:64], rows[0][:64].upper()),
+            "short digest": self.text[1:],
+            "blank line": self.text + "\n",
+            "no final newline": self.text[:-1],
+            "carriage return": self.text.replace("\n", "\r\n"),
+            "path": self.text.replace("  sweep", "  ./sweep", 1),
+        }.items():
+            with self.subTest(case=case):
+                self.reject(changed, "checksum format")
+        self.reject("\u00e9" + self.text, "checksum file")
+        self.reject(self.text * 30, "checksum file")
+
+
+class Records(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.data = archive.record_bytes(MACOS, VERSION, REVISION, self.zip.name, b"zip bytes",
+                                         self.approved, {"Tested": "synthetic"})
+
+    def test_round_trip(self):
+        record = archive.read_record(self.data)
+        self.assertEqual((record["target"], record["version"], record["revision"]),
+                         (MACOS.triple, VERSION, REVISION))
+        self.assertEqual(record["archive"], {"name": self.zip.name, "size": 9,
+                                             "sha256": archive.sha256(b"zip bytes")})
+        self.assertEqual({name: (entry["size"], entry["sha256"])
+                          for name, entry in record["members"].items()}, self.approved)
+        self.assertEqual(record["evidence"], {"Tested": "synthetic"})
+
+    def test_malformed_records(self):
+        text = self.data.decode()
+        for case, changed in {
+            "not JSON": text[:-3], "list": "[]", "schema": text.replace('"schema": 1', '"schema": 2'),
+            "extra key": text.replace('"schema": 1', '"schema": 1, "other": 1'),
+            "missing key": text.replace('"revision"', '"commit"'),
+            "missing member": text.replace('"LICENSE"', '"OTHER"'),
+            "size": text.replace('"size": 9', '"size": "9"'),
+            "digest": text.replace(archive.sha256(b"zip bytes"), "ab"),
+            "evidence": text.replace('{\n    "Tested": "synthetic"\n  }', '"synthetic"'),
+        }.items():
+            self.assertNotEqual(changed, text, case)
+            with self.subTest(case=case), self.assertRaisesRegex(
+                    Failure, "^qualification record$"):
+                archive.read_record(changed.encode())
+
+    def test_package_revision(self):
+        guide = f"Sweep\n\nBuilt from commit {REVISION}.\n".encode()
+        clean = (archive.OPEN_SECTION + "None.\n" + archive.CRATES_SECTION).encode()
+        members = {"INSTALL.txt": guide, "THIRD-PARTY-NOTICES.txt": clean}
+        self.assertEqual(archive.package_revision(members), REVISION)
+        for case, change, category in (
+            ("no revision", {"INSTALL.txt": b"Sweep\n"}, "package revision"),
+            ("two revisions", {"INSTALL.txt": guide * 2}, "package revision"),
+            ("open obligation", {"THIRD-PARTY-NOTICES.txt": clean.replace(b"None.", b"[x] y")},
+             "open notice obligations"),
+        ):
+            with self.subTest(case=case), self.assertRaisesRegex(Failure, f"^{category}$"):
+                archive.package_revision({**members, **change})
 
 
 class Graph(unittest.TestCase):
@@ -761,7 +917,7 @@ class Graph(unittest.TestCase):
 
         with patch.object(release_candidate, "run", fake_run):
             graph, linked, details, dirs = release_candidate.dependency_graph(
-                ["cargo"], ROOT, {"CARGO_TERM_COLOR": "always"})
+                ["cargo"], ROOT, {"CARGO_TERM_COLOR": "always"}, MACOS)
         self.assertEqual(seen, ["never"] * 3)
         self.assertEqual(graph, {("itoa", "1.0.0")})
         self.assertEqual(linked, graph)

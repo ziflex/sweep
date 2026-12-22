@@ -13,8 +13,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import release_archive as archive
 import release_candidate as candidate
-from release_archive import Failure, sha256, sums_text
+from release_archive import LINUX_ARM64, LINUX_X86_64, MACOS, RECORD, SUMS, Failure, sha256
+from test_release_linux import elf
 
 REVISION = "0123456789abcdef" * 2 + "01234567"
 
@@ -62,6 +64,18 @@ class Checker(unittest.TestCase):
         self.binary.write_bytes(b"plain text")
         self.assertIn("arm64 Mach-O", self.check(False))
 
+    def test_linux_executables(self):
+        for target, label in ((LINUX_X86_64, "x86-64 ELF"), (LINUX_ARM64, "arm64 ELF")):
+            with self.subTest(target=target.triple):
+                raw = elf(target)
+                self.binary.write_bytes(raw)
+                self.assertIn(f"{label} · paths clear · SHA-256 {sha256(raw)}", self.check(True))
+                self.binary.write_bytes(raw + os.fsencode(self.root))
+                self.assertIn("embedded paths", self.check(False))
+                # Another platform's build is never accepted for this one.
+                with self.assertRaises(Failure):
+                    candidate.verify(self.binary, {}, MACOS)
+
     def test_system_working_directory_is_not_a_build_root(self):
         # The executable embeds system paths. Checking from one must pass.
         self.addCleanup(os.chdir, os.getcwd())
@@ -83,6 +97,8 @@ class NoticePins(unittest.TestCase):
         (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
         (self.root / "notice.html").write_text("<p>Standard library notice</p>\n")
         (self.root / "packaging").mkdir()
+        for name in ("glibc-startup.txt", "LGPL-2.1.txt"):
+            (self.root / "packaging" / name).write_text(f"Terms in {name}\n")
         self.enterContext(patch.object(candidate, "ROOT", self.root))
         self.enterContext(patch.object(candidate, "dependency_graph",
                                        return_value=(set(), set(), {}, {})))
@@ -95,12 +111,17 @@ class NoticePins(unittest.TestCase):
 
     def build(self, pin, signing=candidate.AD_HOC):
         """Stand in for the native build and evidence steps of package()."""
-        build = SimpleNamespace(src=self.root, home=self.root, tmp=self.root, cache=self.root,
-                                version="0.1.0", sha=REVISION, cargo=[], env={}, pin=pin,
-                                roots={"sysroot": self.root})
+        self.host = candidate.MacOS()
+        build = SimpleNamespace(host=self.host, target=MACOS, src=self.root, home=self.root,
+                                tmp=self.root, cache=self.root, version="0.1.0", sha=REVISION,
+                                cargo=[], env={}, pin=pin, roots={"sysroot": self.root})
         self.enterContext(patch.object(candidate, "prepare", return_value=build))
+        self.enterContext(patch.object(candidate, "source_evidence", return_value={}))
         self.enterContext(patch.object(candidate, "platform_evidence", return_value=(signing, {
             "Build host": "synthetic", "SDK": "test", "Mach-O": "test"})))
+
+    def package(self, dest=None):
+        candidate.package(self.host, self.root, dest or self.root / "out", self.rollback)
 
     def open_obligation(self):
         """A build-time crate without license files: --check-notices still passes."""
@@ -151,8 +172,52 @@ class NoticePins(unittest.TestCase):
         self.enterContext(patch.object(candidate, "run", return_value=os.fsencode(self.root)))
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(candidate.main(), 0)
-        self.assertIn("open notice obligations: 1", out.getvalue())
+        for target in archive.TARGETS:
+            self.assertIn(f"{target.triple}: open notice obligations: 1", out.getvalue())
         self.assertIn("(family); they block distribution", out.getvalue())
+
+    def test_check_notices_covers_every_released_target(self):
+        """A crate that only some targets use needs exactly those targets."""
+        key = ("gamma", "1.0.0")
+        self.inventory("1.100.1")
+        with (self.root / "Cargo.lock").open("a") as lock:
+            lock.write('[[package]]\nname = "gamma"\nversion = "1.0.0"\n'
+                       'source = "registry+https://example.invalid"\n')
+        inventory = self.root / "packaging/third-party.toml"
+        text = inventory.read_text() + (
+            '[[packages]]\nname = "gamma"\nversion = "1.0.0"\nlicense = "MIT"\n'
+            'role = "linked"\nfiles = ["LICENSE"]\n')
+        details = {key: {"license": "MIT", "files": ["LICENSE"], "texts": {"LICENSE": b"MIT\n"}}}
+
+        def graph(cargo, cwd, env, target):
+            return (set(), set(), {}, {}) if target == MACOS else ({key}, {key}, details, {})
+
+        self.enterContext(patch.object(candidate, "dependency_graph", graph))
+        self.enterContext(patch.object(sys, "argv", ["release_candidate", "--check-notices"]))
+        self.enterContext(patch.object(candidate, "run", return_value=os.fsencode(self.root)))
+        linux = [LINUX_ARM64.triple, LINUX_X86_64.triple]
+        for targets, status in ((None, 1), (linux[:1], 1), ([MACOS.triple, *linux], 1),
+                                (linux, 0)):
+            with self.subTest(targets=targets):
+                inventory.write_text(text + (f"targets = {targets}\n" if targets else ""))
+                with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                    self.assertEqual(candidate.main(), status)
+        self.assertIn(f"{LINUX_X86_64.triple}: notices cover 1 crates (1 linked", out.getvalue())
+        self.assertIn(f"{MACOS.triple}: notices cover 0 crates", out.getvalue())
+
+    def test_linux_packages_need_the_startup_notice(self):
+        self.inventory("1.100.1")
+        render = lambda target: candidate.notices(  # noqa: E731
+            archive.load_inventory((self.root / "packaging/third-party.toml").read_text()), target,
+            set(), set(), {}, self.root, "0.1.0", "ab" * 32, pin="1.100.1",
+            packaging=self.root / "packaging")[1]
+        for target in archive.TARGETS:
+            self.assertEqual("Terms in glibc-startup.txt\n\nTerms in LGPL-2.1.txt\n"
+                             in render(target), target != MACOS)
+        (self.root / "packaging/LGPL-2.1.txt").unlink()
+        render(MACOS)
+        with self.assertRaisesRegex(Failure, "^toolchain or startup notice$"):
+            render(LINUX_ARM64)
 
     def test_package_uses_exported_build_pin(self):
         # Deliberately different from the checkout pin.
@@ -161,10 +226,10 @@ class NoticePins(unittest.TestCase):
                                        side_effect=candidate.Failure("reached rendering")))
         self.inventory("1.99.0")
         with self.assertRaisesRegex(candidate.Failure, "^reached rendering$"):
-            candidate.package(self.root, self.root / "out", self.rollback)
+            self.package()
         self.inventory("1.100.1")
         with self.assertRaisesRegex(candidate.Failure, "^notice toolchain$"):
-            candidate.package(self.root, self.root / "out", self.rollback)
+            self.package()
 
     def test_package_refuses_open_obligations_that_check_notices_accepts(self):
         self.open_obligation()
@@ -176,7 +241,7 @@ class NoticePins(unittest.TestCase):
         self.build("1.100.1")
         dest = self.root / "candidate"
         with self.assertRaisesRegex(Failure, r"^open notice obligations \(1\)$"):
-            candidate.package(self.root, dest, self.rollback)
+            self.package(dest)
         self.assertFalse(os.path.lexists(self.root / "stage"))
         self.assertFalse(os.path.lexists(dest))
 
@@ -185,7 +250,7 @@ class NoticePins(unittest.TestCase):
         self.build("1.100.1")
         with patch.object(candidate.archive, "render_notices", return_value="missing section"):
             with self.assertRaisesRegex(Failure, "^open notice obligations$"):
-                candidate.package(self.root, self.root / "out", self.rollback)
+                self.package()
         self.assertFalse(os.path.lexists(self.root / "stage"))
 
     def test_package_requires_the_ad_hoc_signature(self):
@@ -194,7 +259,7 @@ class NoticePins(unittest.TestCase):
             with self.subTest(signing=signing):
                 self.build("1.100.1", signing=signing)
                 with self.assertRaisesRegex(Failure, "^ad hoc signature$"):
-                    candidate.package(self.root, self.root / "out", self.rollback)
+                    self.package()
         self.assertFalse(os.path.lexists(self.root / "out"))
 
     def test_package_uses_the_exported_revision_in_the_guide(self):
@@ -203,12 +268,110 @@ class NoticePins(unittest.TestCase):
         (self.root / "packaging/INSTALL.txt.in").write_text("Sweep @VERSION@ at @REVISION@\n")
         with patch.object(candidate.archive, "guide_steps", side_effect=Failure("guide")) as steps:
             with self.assertRaisesRegex(Failure, "^guide$"):
-                candidate.package(self.root, self.root / "out", self.rollback)
-        steps.assert_called_once_with(f"Sweep 0.1.0 at {REVISION}\n", "0.1.0")
+                self.package()
+        steps.assert_called_once_with(f"Sweep 0.1.0 at {REVISION}\n", "0.1.0", MACOS)
+
+
+class Refusals(unittest.TestCase):
+    def test_every_case_breaks_only_the_selected_row(self):
+        digests = {name: sha256(name.encode()) for name in archive.archive_names("9.8.7")}
+        text = archive.sums_text(digests)
+        for name in digests:
+            cases = candidate.refusals(text, name)
+            self.assertEqual(len(set(cases.values()) | {text}), len(cases) + 1)
+            for case, changed in cases.items():
+                good = f"{digests[name]}  {name}\n"
+                with self.subTest(name=name, case=case):
+                    if case in ("conflicting row", "binary duplicate", "conflicting binary row"):
+                        self.assertEqual(changed.count(good), 1)
+                    else:
+                        self.assertNotEqual(changed.count(good), 1)
+                    if case != "empty file":
+                        for other in digests.keys() - {name}:
+                            self.assertIn(f"{digests[other]}  {other}\n", changed)
+
+
+class Container(unittest.TestCase):
+    """The commands that isolate the Linux build and its clean userland."""
+
+    def test_no_network_privileges_or_host_files_beyond_the_named_ones(self):
+        lab, sysroot = Path("/srv/lab"), Path("/srv/toolchain")
+        command = candidate.container("image@sha256:x", "cargo", "build", writable=[lab],
+                                      readable=[sysroot], cwd=lab, env={"HOME": "/srv/lab/home"})
+        options, inner = command[:command.index("image@sha256:x")], command[-2:]
+        self.assertEqual(command[:2], ("docker", "run"))
+        self.assertEqual(inner, ("cargo", "build"))
+        for option in ("--network=none", "--read-only", "--cap-drop=ALL", "--pull=never",
+                       "--security-opt=no-new-privileges", f"--user={os.getuid()}:{os.getgid()}",
+                       "--env=HOME=/srv/lab/home"):
+            self.assertIn(option, options)
+        self.assertEqual([o for o in options if o.startswith("--volume")],
+                         ["--volume=/srv/lab:/srv/lab", "--volume=/srv/toolchain:/srv/toolchain:ro"])
+        self.assertNotIn("--privileged", options)
+
+    def test_images_are_pinned_by_digest(self):
+        for image in (candidate.BUILD_IMAGE, candidate.BASELINE_IMAGE):
+            self.assertRegex(image, r"^[a-z-]+:22\.04@sha256:[0-9a-f]{64}$")
+
+    def test_native_linux_host_requirements(self):
+        host = candidate.Linux(LINUX_X86_64)
+        pulls = []
+        with (patch.object(candidate.platform, "system", return_value="Linux"),
+              patch.object(candidate.platform, "machine", return_value="x86_64") as machine,
+              # Model resolved Linux paths. On Darwin /tmp and /var link into /private.
+              patch.object(Path, "resolve", lambda path: path),
+              patch.object(os, "geteuid", return_value=1000) as user,
+              patch.object(candidate, "run", lambda *args: pulls.append(args[-1]))):
+            host.labs = "/srv/runner/temp"
+            host.start()
+            self.assertEqual(pulls, [candidate.BUILD_IMAGE, candidate.BASELINE_IMAGE])
+            for labs in ("/tmp", "/var/tmp/runner"):
+                host.labs = labs
+                with self.assertRaisesRegex(Failure, "^TMPDIR outside /tmp$"):
+                    host.start()
+            host.labs = "/srv/runner/temp"
+            user.return_value = 0
+            with self.assertRaisesRegex(Failure, "^ordinary account$"):
+                host.start()
+            user.return_value = 1000
+            machine.return_value = "aarch64"
+            with self.assertRaisesRegex(Failure, "^native linux/x86_64 host$"):
+                host.start()
+            self.assertEqual(candidate.native_host().target, LINUX_ARM64)
+        self.assertEqual(len(pulls), 2)
+
+    def test_linux_rejects_a_temporary_directory_through_an_alias(self):
+        host = candidate.Linux(LINUX_X86_64)
+        host.labs = "/srv/runner/alias"
+        with (patch.object(candidate.platform, "system", return_value="Linux"),
+              patch.object(candidate.platform, "machine", return_value="x86_64"),
+              patch.object(os, "geteuid", return_value=1000),
+              patch.object(Path, "resolve", return_value=Path("/tmp/runner")),
+              patch.object(candidate, "run") as run):
+            with self.assertRaisesRegex(Failure, "^TMPDIR outside /tmp$"):
+                host.start()
+            run.assert_not_called()
+
+    def test_smoke_requires_the_executed_case(self):
+        host = candidate.Linux(LINUX_X86_64)
+        build = SimpleNamespace(cargo=["cargo"], src=Path("."), env={}, roots={"home": Path(".")})
+        passed = (b"Landlock ABI 6: the release binary removed the marked entries; kept\n"
+                  b"test release_smoke ... ok\n")
+        for log, ok in ((passed, True), (b"test result: ok. 0 passed\n", False),
+                        (b"skipping: no Landlock\ntest release_smoke ... ok\n", False),
+                        (passed + b"skipping: another case\n", False)):
+            with self.subTest(log=log), patch.object(candidate, "run", return_value=log) as run:
+                if ok:
+                    host.smoke(build)
+                    self.assertEqual(run.call_args.kwargs["env"]["SWEEP_REMOVAL_FIXTURES"],
+                                     "required")
+                else:
+                    with self.assertRaisesRegex(Failure, "^missing PTY pass$"):
+                        host.smoke(build)
 
 
 class Publish(unittest.TestCase):
-    """Final output layout and failure paths. Python stands in for shasum."""
+    """Final output layout and failure paths."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -219,43 +382,35 @@ class Publish(unittest.TestCase):
         self.zip = built / "sweep-9.8.7-aarch64-apple-darwin.zip"
         self.zip.write_bytes(b"PK synthetic archive bytes")
         self.digest = sha256(self.zip.read_bytes())
-        self.sums = built / "SHA256SUMS"
-        self.sums.write_text(sums_text(self.digest, self.zip.name))
+        self.record = b'{"synthetic": "record"}\n'
         self.symbols = self.temp / "sweep.dSYM"
         (self.symbols / "Contents/Resources/DWARF").mkdir(parents=True)
         (self.symbols / "Contents/Resources/DWARF/sweep").write_bytes(b"synthetic symbols")
         self.dest = self.temp / "candidate"
-        self.gated, self.checked = [], []
+        self.gated = []
         for name in ("run", "Popen", "call", "check_call", "check_output"):
             self.enterContext(patch.object(subprocess, name,
                                            side_effect=AssertionError("no process")))
-        self.enterContext(patch.object(candidate, "run", self.shasum))
-
-    def shasum(self, category, *args, cwd=None, env=None, data=None):
-        self.assertEqual(args, ("/usr/bin/shasum", "-a", "256", "-c", "SHA256SUMS"))
-        self.checked.append(cwd)
-        digest, name = (cwd / "SHA256SUMS").read_text().rstrip("\n").split("  ")
-        candidate.require(sha256((cwd / name).read_bytes()) == digest, category)
-        return f"{name}: OK\n".encode()
 
     def gate(self, path):
         self.gated.append(path)
 
-    def package(self, lab, dest, rollback, gate=None):
-        report = "synthetic report\n"
-        candidate.publish(dest, rollback, self.zip, self.sums, self.symbols, report,
-                          self.digest, {}, gate or self.gate)
+    def package(self, host, lab, dest, rollback, gate=None):
+        candidate.publish(dest, rollback, self.zip, self.digest, self.record,
+                          "synthetic report\n", self.symbols, gate or self.gate)
         return self.zip.name
 
     def publish(self, gate=None):
         with ExitStack() as rollback:
-            self.package(self.temp, self.dest, rollback, gate)
+            self.package(None, self.temp, self.dest, rollback, gate)
             rollback.pop_all()
 
     def command(self, *, console=None, cleanup=None, package=None):
         args = ["release_candidate", "--package", str(self.dest)]
         with (patch.object(sys, "argv", args), patch.object(os, "umask"),
               patch.object(os, "geteuid", return_value=501),
+              patch.object(candidate.MacOS, "start"),
+              patch.object(candidate, "native_host", candidate.MacOS),
               patch.object(tempfile, "TemporaryDirectory") as lab,
               patch.object(candidate, "package", package or self.package),
               redirect_stdout(console or io.StringIO()) as out,
@@ -272,45 +427,46 @@ class Publish(unittest.TestCase):
     def assert_nothing_published(self):
         self.assertFalse(os.path.lexists(self.dest))
 
-    def test_package_identifies_only_the_two_workflow_assets(self):
+    def test_package_identifies_only_the_two_assembly_inputs(self):
         status, out, err = self.command()
         self.assertEqual((status, err), (0, ""))
-        self.assertIn(f"{self.zip.name} and SHA256SUMS", out)
+        self.assertIn(f"{self.zip.name} and {RECORD}", out)
         self.assertIn("local rehearsal output private", out)
         self.assertNotIn("synthetic report", out)
+        # A single package has no SHA256SUMS. The release draft writes it.
         self.assertEqual(self.listing(self.dest),
-                         sorted([self.zip.name, "SHA256SUMS", "symbols", candidate.REPORT]))
+                         sorted([self.zip.name, RECORD, "symbols", candidate.REPORT]))
         self.assertEqual(self.gated, [self.dest / self.zip.name])
-        self.assertEqual(self.checked, [self.dest])
         self.assertEqual((self.dest / self.zip.name).read_bytes(), self.zip.read_bytes())
-        self.assertEqual((self.dest / "SHA256SUMS").read_text(),
-                         f"{self.digest}  {self.zip.name}\n")
+        self.assertEqual((self.dest / RECORD).read_bytes(), self.record)
         self.assertEqual(stat.S_IMODE(os.stat(self.dest).st_mode), 0o700)
         self.assertEqual((self.dest / candidate.REPORT).read_text(),
                          "synthetic report\n")
 
-    def test_private_report_names_the_workflow_assets(self):
+    def test_package_without_separate_symbols(self):
+        self.symbols = None
+        self.publish()
+        self.assertEqual(self.listing(self.dest),
+                         sorted([self.zip.name, RECORD, candidate.REPORT]))
+
+    def test_private_report_names_the_assembly_inputs(self):
         b = SimpleNamespace(digest="ab" * 32)
         report = candidate.package_report(b, {"Source": REVISION}, self.zip.name, 1, self.digest)
         self.assertIn("PRIVATE REPORT", report)
-        self.assertIn(f"Tag workflow assets: {self.zip.name} and SHA256SUMS", report)
+        self.assertIn(f"Release assembly inputs: {self.zip.name} and {RECORD}", report)
+        self.assertNotIn(SUMS, report)
         self.assertIn(f"Source: {REVISION}", report)
 
-    def test_tampered_assets_are_refused(self):
+    def test_tampered_output_is_refused(self):
         write = candidate.write_new
-        substitute = b"PK substituted archive"
-        for case, change in (
-            ("damaged", lambda name, data: data + b"x" if name == self.zip.name else data),
-            ("substituted with a recomputed checksum", lambda name, data: (
-                substitute if name == self.zip.name
-                else sums_text(sha256(substitute), self.zip.name).encode()
-                if name == "SHA256SUMS" else data)),
-        ):
-            with self.subTest(case=case), patch.object(
-                    candidate, "write_new", lambda path, data: write(path, change(path.name, data))):
-                with self.assertRaises(Failure) as caught:
+        for name, category in ((self.zip.name, "published archive digest"),
+                               (RECORD, "package output")):
+            def tampered(path, data, name=name):
+                write(path, data + b"x" if path.name == name else data)
+
+            with self.subTest(name=name), patch.object(candidate, "write_new", tampered):
+                with self.assertRaisesRegex(Failure, f"^{category}$"):
                     self.publish()
-                self.assertIn(str(caught.exception), ("checksum mismatch", "published archive digest"))
                 self.assert_nothing_published()
 
     def test_late_failures_leave_no_assets(self):
@@ -337,11 +493,6 @@ class Publish(unittest.TestCase):
                 with self.assertRaises(Failure):
                     self.publish(**kwargs)
                 self.assert_nothing_published()
-        with self.subTest(case="checksum tool"), patch.object(
-                candidate, "run", side_effect=Failure("checksum tool")):
-            with self.assertRaisesRegex(Failure, "^checksum tool$"):
-                self.publish()
-            self.assert_nothing_published()
         write = candidate.write_new
 
         def report_fails(path, data):
@@ -369,7 +520,7 @@ class Publish(unittest.TestCase):
                 if failure == "lab cleanup":
                     self.assertEqual(out, "")
                 self.assert_nothing_published()
-        self.assertEqual(len(self.checked), 3)
+        self.assertEqual(len(self.gated), 3)
 
     def test_initial_stat_failure_removes_empty_destination(self):
         with patch.object(Path, "lstat", side_effect=OSError()):
@@ -425,7 +576,7 @@ class Publish(unittest.TestCase):
             self.publish()
         self.assertEqual(self.listing(self.dest), ["keep"])
         self.assertEqual((self.dest / "keep").read_bytes(), b"keep")
-        self.assertEqual(self.checked, [])
+        self.assertEqual(self.gated, [])
 
 
 class Arguments(unittest.TestCase):
