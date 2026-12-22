@@ -371,8 +371,12 @@ report::units::tests::count_format
 report::units::tests::durations_match_go
 report::units::tests::quoting_matches_go
 report::units::tests::rfc3339
+report::units::tests::rfc3339_matches_reference_at_edges
 report::units::tests::size_format
 report::units::tests::size_parse
+
+C formatting-spread Compare timestamps with the replaced formatter over a wide fixed walk of safe integer arithmetic. The edge comparison and rfc3339 stay under Miri.
+report::units::tests::rfc3339_matches_reference_over_the_range
 
 A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.
 scanner::exclude::tests::bad_patterns
