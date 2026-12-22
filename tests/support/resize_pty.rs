@@ -32,6 +32,8 @@ include!("pty.rs");
 const TEST: &str = "a_resize_undone_before_enter_is_read_resets_the_choice";
 const COLS: u16 = 100;
 const ROWS: u16 = 22;
+/// Shrinks the window and restores it, as columns and rows.
+const RESIZES: [(u16, u16); 2] = [(39, 9), (COLS, ROWS)];
 const CANCEL_FOCUSED: &str = "[ Cancel ]    Delete";
 const DELETE_FOCUSED: &str = "Cancel    [ Delete ]";
 /// Ratatui hides the cursor last on every draw.
@@ -113,7 +115,7 @@ impl<W: Write> Held<W> {
         }
 
         if self.resized {
-            for (cols, rows) in [(39, 9), (COLS, ROWS)] {
+            for (cols, rows) in RESIZES {
                 tcsetwinsize(
                     std::io::stdout(),
                     Winsize {
@@ -218,6 +220,39 @@ fn button_row(screen: &str) -> &str {
     screen.lines().nth(usize::from(ROWS) - 2).unwrap_or("")
 }
 
+/// The first frame that shows Cancel focused after the resizes: what the
+/// terminal shows, and what it would show had it kept every cell. Shrinking
+/// drops the cells outside the window, and growing does not restore them.
+fn screens_after_resize(seen: &[u8]) -> (String, String) {
+    let end = |hay: &[u8], needle: &[u8]| {
+        let start = hay.windows(needle.len()).position(|w| w == needle);
+        start.map(|n| n + needle.len())
+    };
+
+    let mut shown = vt100::Parser::new(ROWS, COLS, 0);
+    let mut whole = vt100::Parser::new(ROWS, COLS, 0);
+    let (before, mut rest) = seen.split_at(end(seen, HELD).unwrap());
+    shown.process(before);
+    whole.process(before);
+
+    for (cols, rows) in RESIZES {
+        shown.screen_mut().set_size(rows, cols);
+    }
+
+    while let Some(n) = end(rest, FRAME_END) {
+        shown.process(&rest[..n]);
+        whole.process(&rest[..n]);
+        rest = &rest[n..];
+        let expected = whole.screen().contents();
+
+        if button_row(&expected).contains(CANCEL_FOCUSED) {
+            return (shown.screen().contents(), expected);
+        }
+    }
+
+    panic!("no frame reset the choice");
+}
+
 /// Waits for the prompt, then for one more frame: the explorer has then
 /// recorded the first one, and a key sent now may act on it.
 fn wait_prompt(pty: &mut Pty) {
@@ -269,8 +304,8 @@ fn wait_keys_read(pty: &Pty) {
 
 /// Enter waits for the event loop while the window shrinks and grows back.
 /// The size is unchanged when the explorer handles the key, so only the
-/// session's SIGWINCH flag can disarm Delete. Without a resize the same
-/// key confirms.
+/// session's SIGWINCH flag can disarm Delete. The prompt must be whole again
+/// on the frame that shows it. Without a resize the same key confirms.
 #[test]
 fn a_resize_undone_before_enter_is_read_resets_the_choice() {
     if std::env::var("SWEEP_PTY_CHILD").is_ok_and(|test| test == TEST) {
@@ -299,6 +334,12 @@ fn a_resize_undone_before_enter_is_read_resets_the_choice() {
             cancelled.get() || s.contains("1 confirmed removed")
         });
         assert_eq!(cancelled.get(), resized, "resized: {resized}");
+
+        if resized {
+            let (shown, whole) = screens_after_resize(&pty.seen);
+            assert!(whole.contains("first.bin"), "{whole}");
+            assert_eq!(shown, whole, "the prompt was not redrawn");
+        }
 
         explorer.signal(Signal::TERM);
         let calls = format!("simulated calls: {}", u8::from(!resized));

@@ -969,7 +969,9 @@ to find a listed file even when its size is unknown.
   input. Crossterm can report the key first. The Sweep confirmation checks
   both the terminal size and a [separate SIGWINCH flag](architecture.md#process-signals)
   before handling a key. A resize [resets the choice](execution.md#confirmation-boundary)
-  even if the window has already returned to its original size.
+  even if the window has already returned to its original size. The next
+  frame then repaints the whole screen, because shrinking drops cells that
+  growing back does not restore.
 * Not recoverable: SIGKILL and SIGSTOP leave the terminal in raw mode on the
   alternate screen; `reset` or `stty sane` repairs it. Restoration is best
   effort: a write to the terminal can block in the kernel (flow control, a

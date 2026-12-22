@@ -145,7 +145,8 @@ fn a_waiting_resize_resets_the_choice_before_a_key_confirms_it() {
             t.terminal.backend_mut().resize(w, h);
         }
 
-        deliver(&mut t.rt, &t.terminal, &pending, key(KeyCode::Enter)).unwrap();
+        let repaint = deliver(&mut t.rt, &t.terminal, &pending, key(KeyCode::Enter)).unwrap();
+        assert!(repaint, "the terminal can have dropped cells");
         assert_eq!(t.app().size, sizes.last().copied().unwrap_or((100, 18)));
         assert!(!pending.load(Ordering::SeqCst));
         assert_eq!(t.app().sweep.page, Page::Confirm);
@@ -157,7 +158,7 @@ fn a_waiting_resize_resets_the_choice_before_a_key_confirms_it() {
             KeyCode::BackTab,
             KeyCode::Enter,
         ] {
-            deliver(&mut t.rt, &t.terminal, &pending, key(code)).unwrap();
+            assert!(!deliver(&mut t.rt, &t.terminal, &pending, key(code)).unwrap());
         }
 
         assert!(t.render().contains("[ Cancel ]    Delete"));
@@ -178,7 +179,7 @@ fn a_delivered_resize_allows_a_fresh_choice() {
             t.key(KeyCode::Right);
             assert!(t.render().contains("Cancel    [ Delete ]"));
             pending.store(true, Ordering::SeqCst);
-            deliver(&mut t.rt, &t.terminal, &pending, Msg::Resize(100, 18)).unwrap();
+            assert!(deliver(&mut t.rt, &t.terminal, &pending, Msg::Resize(100, 18)).unwrap());
             assert!(t.render().contains("[ Cancel ]    Delete"));
         }
 

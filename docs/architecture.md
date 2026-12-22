@@ -912,6 +912,8 @@ next key. At the [deletion prompt](execution.md#confirmation-boundary),
 the UI reads the size and then consumes the flag before handling a key.
 Either a changed size or a pending flag resets the choice to Cancel.
 A resize event consumes the flag and always resets the choice itself.
+Both ways make the next frame repaint the whole screen. Ratatui would
+otherwise send only changed cells to a terminal that has dropped others.
 
 #### Runtime shutdown contract
 
