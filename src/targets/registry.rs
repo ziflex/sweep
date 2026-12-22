@@ -6,7 +6,7 @@
 //! of locations that mean the same thing and gives each changed default its
 //! source in docs/targets.md (*Linux*).
 
-use super::{Category as C, Resolved, Resolver, Source};
+use super::{Category as C, Resolved, Resolver};
 use crate::platform::Platform;
 use std::path::PathBuf;
 
@@ -86,9 +86,9 @@ macro_rules! env_or_home {
 fn go_path(r: &mut Resolver<'_>) -> Option<Resolved> {
     let mut p = r.pick(&["GOPATH"], "go:GOPATH").or_else(|| r.home("go"))?;
 
-    // Only a GOPATH setting is a list. A colon in HOME is a literal path byte.
-    if p.src != Source::Default
-        && let Some(s) = p.path.to_str()
+    // GOPATH may list several entries; the first one holds the module cache.
+    // Go also splits its default, so a colon in HOME ends the first entry.
+    if let Some(s) = p.path.to_str()
         && let Some(i) = s.find(':')
     {
         p.path = PathBuf::from(&s[..i]);

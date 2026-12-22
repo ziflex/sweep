@@ -22,6 +22,7 @@ One Cargo package: a library with a thin binary.
 src/main.rs                 signals, real dependencies, exit status (no logic)
 src/cli/                    clap commands; scan -> build report -> render; progress line; launches the explorer; probe admission
 src/tui/                    interactive explorer: state machine, scan driver, query worker, terminal, views
+src/home.rs                 validated HOME value, tilde expansion and exclusion inputs kept for replay (no OS code)
 src/capacity.rs             bounded optional volume estimates for human output
 src/report/                 view model (depth/top/min-size/sort), text + JSON renderers, units
 src/storage/                arena builder, immutable ScanResult, aggregation, path location (no OS code)
@@ -47,7 +48,10 @@ Dependency direction: `cli → report → storage ← scanner → platform ← d
 `cli → tui → report/storage/scanner/targets/classify`; `classify → storage/targets`
 (registered locations only: `targets` types, never the filesystem); `policy → classify/storage`
 (never the reverse: `classify` does not import `policy`); `cli/report → plan →
-policy/classify/storage`; `targets` stands alone.
+policy/classify/storage`; `targets` depends only on
+`platform` types and `home`. `home` depends on no other component and supplies one
+validated value to `cli`, `tui`, `scanner`, `storage`, `classify`, `targets` and the
+live observers.
 Test portable behavior against `testkit::MemFs` and drive the explorer
 through `tui::Harness` on ratatui's `TestBackend`. Keep native integration
 at the [platform boundaries](#platform-boundaries).

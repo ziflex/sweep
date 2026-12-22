@@ -281,10 +281,9 @@ fn parse(
                 let Some(home) = home else {
                     return (None, InputState::Error(ConfigError::Environment));
                 };
-                Some(crate::home::join(
-                    home,
-                    rest.trim_start_matches('/').as_bytes(),
-                ))
+                // npm removes only `~/` and resolves the rest against HOME.
+                // In `~//cache` the rest is absolute, so HOME drops out.
+                Some(crate::home::join(home, rest.as_bytes()))
             } else {
                 v.starts_with('/').then(|| PathBuf::from(v))
             }

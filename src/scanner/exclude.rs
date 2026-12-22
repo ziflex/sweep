@@ -341,6 +341,26 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_keeps_its_home_exclusions_for_replay() {
+        use crate::scanner::{CancelToken, Engine, ScanOptions};
+        let home = Path::new("/r/dev[1]");
+        let fs = crate::testkit::MemFs::new();
+        fs.file("/r/dev[1]/cache/a.log", 1, 1)
+            .file("/r/dev1/cache/a.log", 2, 2);
+        let mut options = ScanOptions::new(vec!["/r".into()]);
+        options.exclude = Exclude::with_home(&["~/cache/*.log"], Some(home)).unwrap();
+        let scan = Engine::new(Arc::new(fs), 2)
+            .scan(&options, &CancelToken::new(), None)
+            .unwrap();
+        assert_eq!(scan.totals().skipped, 1);
+
+        // The displayed pattern alone would match the sibling instead.
+        let replay = Exclude::for_scan(&scan).unwrap();
+        assert!(replay.is_excluded(b"a.log", Some(b"/r/dev[1]/cache/a.log")));
+        assert!(!replay.is_excluded(b"a.log", Some(b"/r/dev1/cache/a.log")));
+    }
+
+    #[test]
     fn go_filepath_match_cases() {
         // Cases from Go's path/filepath match_test.go.
         assert!(m("abc", "abc"));

@@ -555,6 +555,7 @@ targets::probe::tests::timeout_kills_and_reaps
 targets::tests::exec_probe_hardening
 
 native precedence Target defaults, registry contents and override outcomes are ordinary configuration assertions. Parsing and parallel callbacks run separately.
+targets::tests::a_colon_in_home_ends_the_default_gopath_as_it_does_for_go
 targets::tests::caution_notes
 targets::tests::defaults
 targets::tests::env_beats_config_and_goenv_variable_is_honoured
@@ -574,6 +575,7 @@ targets::tests::tool_probes
 targets::tests::whitespace_only_env_counts_as_unset
 
 native app The real Engine fixture reads the realtime clock. Keep state transitions in native tests and ASan.
+scanner::exclude::tests::a_scan_keeps_its_home_exclusions_for_replay
 tui::app::tests::an_analysis_of_another_result_is_never_installed
 tui::app::tests::details_are_a_modal_on_narrow_terminals_and_a_panel_on_wide_ones
 tui::app::tests::filter_form_captures_text_and_never_changes_totals

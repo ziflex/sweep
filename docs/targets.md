@@ -87,10 +87,13 @@ It does not change the coverage of the requested scan.
   `$XDG_CONFIG_HOME/go/env` or `~/.config/go/env` on Linux. The first exact
   `KEY=VALUE` for each applicable Go key wins, verbatim. The derived module
   cache depends on the first GOPATH entry when GOMODCACHE has no answer.
+  Go also splits its default `~/go`, so a colon in `HOME` ends that entry.
 * **npm and pnpm** share `npm_config_userconfig` / `NPM_CONFIG_USERCONFIG`,
   otherwise `~/.npmrc`. Use the last top-level `cache` and `store-dir`
   assignments before the first section. Strip matching quotes and expand
-  `~/`. Do not evaluate `${…}` interpolation.
+  `~/`. As in npm, the text after `~/` can be absolute: `~//cache` means
+  `/cache`, unlike in [Sweep's own arguments](cli.md#home-and-explicit-paths).
+  Do not evaluate `${…}` interpolation.
 * **Homebrew** uses the last literal `HOMEBREW_CACHE` assignment. A nonempty
   environment answer skips both brew files and affects no other file.
   Otherwise check `$XDG_CONFIG_HOME/homebrew/brew.env` or

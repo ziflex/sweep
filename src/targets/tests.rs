@@ -188,6 +188,30 @@ fn env_overrides() {
 }
 
 #[test]
+fn a_colon_in_home_ends_the_default_gopath_as_it_does_for_go() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let targets = resolve(&Env {
+            platform,
+            home: PathBuf::from("/home/a:b"),
+            getenv: &|_| None,
+            read_file: &|_| None,
+            probe: None,
+        });
+        let m: HashMap<_, _> = targets.into_iter().map(|t| (t.id, t)).collect();
+        check(
+            &m,
+            &[
+                ("go.gopath", "/home/a"),
+                ("go.modcache", "/home/a/pkg/mod"),
+                // Other defaults are single paths and keep the colon.
+                ("rust.cargo", "/home/a:b/.cargo"),
+            ],
+            Source::Default,
+        );
+    }
+}
+
+#[test]
 fn whitespace_only_env_counts_as_unset() {
     let m = run(&[("CARGO_HOME", "  ")], &[], None);
     check(&m, &[("rust.cargo", "/home/u/.cargo")], Source::Default);
@@ -1158,7 +1182,11 @@ fn native_home_bytes_survive_configuration_and_probe_selection() {
             Some("/from-probe".to_owned())
         };
 
-        for h in [Some(home), None] {
+        for (h, text, expected) in [
+            (Some(home), "cache=~/cache", home.join("cache")),
+            (Some(home), "cache=~//cache", "/cache".into()),
+            (None, "cache=/unread", "/from-probe".into()),
+        ] {
             let r = resolve_with_home(
                 platform,
                 crate::Home::new(h.map(|p| p.as_os_str().to_owned())),
@@ -1172,7 +1200,7 @@ fn native_home_bytes_survive_configuration_and_probe_selection() {
                 &|p, _| {
                     assert!(p.starts_with(home));
                     Ok(if p == home.join(".npmrc") {
-                        ConfigRead::present("cache=~//cache".into())
+                        ConfigRead::present(text.into())
                     } else {
                         ConfigRead::absent()
                     })
@@ -1181,13 +1209,13 @@ fn native_home_bytes_survive_configuration_and_probe_selection() {
                 &|| false,
             );
             let npm = r.targets.iter().find(|t| t.id == "pkg.npm").unwrap();
+            assert_eq!(npm.path, expected, "{text}");
+
             if h.is_some() {
                 assert_eq!(npm.source, Source::Config);
-                assert_eq!(npm.path, home.join("cache"));
                 assert_eq!(runs.load(Ordering::Relaxed), 0);
             } else {
                 assert_eq!(npm.source, Source::Tool);
-                assert_eq!(npm.path, Path::new("/from-probe"));
                 assert_eq!(runs.load(Ordering::Relaxed), 1);
             }
         }
