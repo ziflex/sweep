@@ -976,12 +976,13 @@ fn child() {
         return; // only meaningful as a re-executed child
     };
 
+    // Crossterm asks /dev/tty for the size before trying stdout. Drop
+    // the runner's controlling terminal so it measures our PTY instead.
+    rustix::process::setsid().unwrap();
+
     if matches!(case.as_str(), "resize" | "resize-review") {
         use std::os::unix::process::CommandExt;
 
-        // Crossterm asks /dev/tty for the size before trying stdout. Drop
-        // the runner's controlling terminal so it measures our PTY instead.
-        rustix::process::setsid().unwrap();
         let mut explorer = sweep(&std::env::current_dir().unwrap());
         explorer.args(["explore", "proj"]);
 
@@ -1520,7 +1521,8 @@ fn live_qualification_cancels_and_restores_while_worker_is_blocked() {
     pty.send(b"AV");
     pty.wait_for(b"SUMMARY");
     pty.send(b"L");
-    pty.wait_for(b"Inspecting");
+    // The diff can skip letters already present on the summary screen.
+    pty.wait_screen(120, 30, |s| s.contains("Inspecting process resources"));
     pty.send(b"xq");
     assert_eq!(wait_exit(child).code(), Some(0));
     pty.drain();
