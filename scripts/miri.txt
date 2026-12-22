@@ -367,6 +367,11 @@ qualify::tests::q7a_13_summary_is_bounded_and_order_independent
 qualify::tests::q7a_13_usage_limit_preserves_each_material_kind
 
 A formatting Exercise byte escaping, numeric parsing, time arithmetic and buffer boundaries.
+report::json::tests::a_line_break_and_its_indent_are_one_write
+report::json::tests::a_sequence_of_unknown_length_matches_serde_json
+report::json::tests::empty_containers_match_serde_json
+report::json::tests::nested_containers_match_serde_json
+report::json::tests::nesting_deeper_than_the_prepared_indent_matches_serde_json
 report::units::tests::count_format
 report::units::tests::durations_match_go
 report::units::tests::quoting_matches_go
