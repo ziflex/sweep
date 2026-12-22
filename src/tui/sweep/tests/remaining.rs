@@ -250,6 +250,42 @@ fn read_only_parents_block_direct_marks_and_cannot_hide_other_blockers() {
 }
 
 #[test]
+fn mixed_split_and_whole_blockers_explain_both() {
+    let whole = "Other blocked items are skipped whole";
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/split/locked/item", 1, 1)
+        .set_mode("/r/split/locked", 0o555)
+        .file("/r/split/log", 1, 1)
+        .file("/r/whole/file", 1, 1)
+        .other("/r/whole/socket")
+        .file("/r/plain", 1, 1);
+    let (mut t, _) = setup(fs, Behavior::Remove);
+    mark(&mut t, "/r/split");
+    let split = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        split.contains("Review includes siblings") && !split.contains(whole),
+        "{split}"
+    );
+    t.key(KeyCode::Esc);
+    mark(&mut t, "/r/whole");
+    mark(&mut t, "/r/plain");
+    let mixed = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        mixed.contains("Review includes siblings") && mixed.contains(whole),
+        "{mixed}"
+    );
+    let reduced = prepare(&mut t, "s", Page::Confirm);
+    assert!(
+        reduced.contains("Kept parent · /r/split")
+            && reduced.contains("Skipped folder · /r/whole")
+            && reduced.contains("2 entries · 2 roots"),
+        "{reduced}"
+    );
+    let kept = ["/r/split/log", "/r/plain"].map(|p| node(&t, p));
+    assert_eq!(t.app().selection.set, kept.into());
+}
+
+#[test]
 fn both_reviews_use_only_the_snapshot() {
     let fs = Arc::new(MemFs::new());
     for i in 0..4 {

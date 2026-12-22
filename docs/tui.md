@@ -505,6 +505,9 @@ for your system before use.
    review. A read-only file or empty directory can still be removed from a
    writable parent. Permissions can change, and access rules can still
    stop deletion after confirmation. Sweep never changes permissions.
+   On macOS an ACL can allow a deletion that the mode bits rule out. Sweep
+   still keeps such a folder. To include one, change its mode yourself and
+   rescan.
 
    - **`s` Review remaining** leaves each read-only subtree intact,
      including any marks inside it. **Kept parent** identifies a selection

@@ -125,6 +125,12 @@ entries. A file's own mode and an empty directory's own mode do not
 trigger this check. Missing modes stay unknown. A different blocker
 anywhere in the group still excludes the whole group.
 
+The check can also keep a folder whose contents could be deleted. On macOS
+an ACL entry that allows `delete` on an item or `delete_child` on its folder
+[takes precedence over the mode](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_subr.c).
+The scan does not read ACLs, and there is no override. To include such a
+folder, change its mode outside Sweep and rescan.
+
 Pressing `s` replaces ordinary marks with the remaining roots and marks
 through the normal revision and accounting update. A fresh worker job
 recomputes the request, totals and warnings for exactly those marks from

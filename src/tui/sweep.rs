@@ -900,6 +900,13 @@ impl App {
                     "Review includes siblings. Read-only folders and their parents stay in place."
                         .into(),
                 );
+
+                if details.groups.iter().any(|g| !g.split) {
+                    s.blocked.push(
+                        "Other blocked items are skipped whole, with all marks inside them.".into(),
+                    );
+                }
+
                 s.remaining = Some(remaining);
             } else if left > 0 && !remaining.is_empty() {
                 s.blocked
