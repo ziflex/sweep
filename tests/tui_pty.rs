@@ -232,11 +232,8 @@ fn a_key_and_a_resize_arriving_together_both_act() {
     let (_d, h) = home();
     let mut pty = Pty::open(120, 30);
     let before = tcgetattr(&pty.slave).unwrap();
-    let child = sweep(&h)
-        .args(["explore", "proj"])
-        .stdin(pty.stdio())
-        .stdout(pty.stdio())
-        .stderr(pty.stdio())
+    let child = child_command("resize", &pty, pty.stdio())
+        .current_dir(&h)
         .spawn()
         .unwrap();
     pty.wait_for(b"big.bin");
@@ -978,9 +975,31 @@ fn child() {
     let Ok(case) = std::env::var("SWEEP_PTY_CHILD") else {
         return; // only meaningful as a re-executed child
     };
+
+    // These cases never draw, so the measured size does not matter. One
+    // reopens the terminal by path: when it also leads a session, the
+    // parent's descriptor is unusable on macOS once the child exits.
     if case.starts_with("life-") {
         lifecycle_child(&case);
     }
+
+    // Crossterm asks /dev/tty for the size before trying stdout. Drop
+    // the runner's controlling terminal so it measures our PTY instead.
+    rustix::process::setsid().unwrap();
+
+    if matches!(case.as_str(), "resize" | "resize-review") {
+        use std::os::unix::process::CommandExt;
+
+        let mut explorer = sweep(&std::env::current_dir().unwrap());
+        explorer.args(["explore", "proj"]);
+
+        if case == "resize-review" {
+            explorer.args(["--exclude", "review-gap"]);
+        }
+
+        panic!("could not exec the explorer: {}", explorer.exec());
+    }
+
     let fs = Arc::new(MemFs::new());
     fs.mkdir_all("/r/bad")
         .file("/r/alpha.bin", 1 << 20, 1 << 20)
@@ -1000,8 +1019,9 @@ fn child() {
     std::process::exit(code);
 }
 
-fn spawn_child(case: &str, pty: &Pty, stderr: Stdio) -> Child {
-    Command::new(std::env::current_exe().unwrap())
+fn child_command(case: &str, pty: &Pty, stderr: Stdio) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", "child", "--nocapture", "--test-threads=1", "-q"])
         .env_clear()
         .env("SWEEP_PTY_CHILD", case)
@@ -1010,9 +1030,12 @@ fn spawn_child(case: &str, pty: &Pty, stderr: Stdio) -> Child {
         .env("RUST_BACKTRACE", "0")
         .stdin(pty.stdio())
         .stdout(pty.stdio())
-        .stderr(stderr)
-        .spawn()
-        .unwrap()
+        .stderr(stderr);
+    command
+}
+
+fn spawn_child(case: &str, pty: &Pty, stderr: Stdio) -> Child {
+    child_command(case, pty, stderr).spawn().unwrap()
 }
 
 fn position(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1502,7 +1525,8 @@ fn live_qualification_cancels_and_restores_while_worker_is_blocked() {
     pty.send(b"AV");
     pty.wait_for(b"SUMMARY");
     pty.send(b"L");
-    pty.wait_for(b"Inspecting");
+    // The diff can skip letters already present on the summary screen.
+    pty.wait_screen(120, 30, |s| s.contains("Inspecting process resources"));
     pty.send(b"xq");
     assert_eq!(wait_exit(child).code(), Some(0));
     pty.drain();
@@ -1527,11 +1551,8 @@ fn cleanup_review_restores_the_terminal_without_mutation() {
     let before_bytes = std::fs::read(&artifact).unwrap();
     let mut pty = Pty::open(120, 30);
     let before = tcgetattr(&pty.slave).unwrap();
-    let child = sweep(&h)
-        .args(["explore", "proj", "--exclude", "review-gap"])
-        .stdin(pty.stdio())
-        .stdout(pty.stdio())
-        .stderr(pty.stdio())
+    let child = child_command("resize-review", &pty, pty.stdio())
+        .current_dir(&h)
         .spawn()
         .unwrap();
     pty.wait_for(b"big.bin");
@@ -1552,13 +1573,7 @@ fn cleanup_review_restores_the_terminal_without_mutation() {
             },
         )
         .unwrap();
-        assert!(
-            Command::new("kill")
-                .args(["-WINCH", &child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        kill_process(Pid::from_child(&child), Signal::WINCH).unwrap();
     };
     resize(&mut pty, 39, 9);
     pty.wait_for(b"Terminal"); // cursor moves can split words at blank cells

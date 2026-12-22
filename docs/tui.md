@@ -966,9 +966,10 @@ to find a listed file even when its size is unknown.
   terminal and the log receives none (`tests/tui_pty.rs`). Crossterm
   continues to watch SIGWINCH for resizes.
 * A key and a resize that arrive together both take effect without further
-  input. Crossterm reports the key first. The Sweep confirmation therefore
-  compares the terminal's size before it takes a key, and a changed size
-  [resets the choice](execution.md#confirmation-boundary) first.
+  input. Crossterm can report the key first. The Sweep confirmation checks
+  both the terminal size and a [separate SIGWINCH flag](architecture.md#process-signals)
+  before handling a key. A resize [resets the choice](execution.md#confirmation-boundary)
+  even if the window has already returned to its original size.
 * Not recoverable: SIGKILL and SIGSTOP leave the terminal in raw mode on the
   alternate screen; `reset` or `stty sane` repairs it. Restoration is best
   effort: a write to the terminal can block in the kernel (flow control, a

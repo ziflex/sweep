@@ -39,7 +39,7 @@ src/platform/mountinfo.rs   strict parser for the Linux mount table             
 src/platform/darwin/        macOS implementation (rustix, libc, Core Foundation), volumes, bulk reader
 src/platform/linux/         Linux provider (rustix, no unsafe): openat2, statx, getdents64; configuration reads; mounts; live file and /proc process observers
 src/platform/procfs.rs      strict parsers for procfs process records (stat, fdinfo, maps, locks)   (no OS code)
-src/platform/signals.rs     termination signal listener (signal-hook), macOS and Linux
+src/platform/signals.rs     termination signal listener and explorer resize watch (signal-hook), macOS and Linux
 src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
 ```
@@ -864,7 +864,7 @@ The low-level handlers flag pending numbers and wake one ordinary thread.
 Only that thread runs the CLI callback, including locking, cancellation,
 restoration, reporting and forced exit. It remembers whether it already
 handled a delivery. Equal pending signals can coalesce. Distinct pending
-numbers each count once in unspecified order. Crossterm keeps SIGWINCH.
+numbers each count once in unspecified order.
 
 The first delivery cancels the token shared by the scanner and opt-in
 probes. An interrupted traversal finalizes a partial report and exits 130.
@@ -904,12 +904,21 @@ iterator. The owner waits up to one second for the worker to finish, so
 a forced summary can be flushed even when the reporting wait wakes first.
 Neither wait joins a thread blocked in the kernel.
 
+Crossterm delivers resize events. Before starting the input thread, each
+explorer session also registers a SIGWINCH flag with `signal-hook`. This
+flag is independent of the termination listener. It remembers a resize
+even when the terminal returns to its original dimensions before the
+next key. At the [deletion prompt](execution.md#confirmation-boundary),
+the UI reads the size and then consumes the flag before handling a key.
+Either a changed size or a pending flag resets the choice to Cancel.
+A resize event consumes the flag and always resets the choice itself.
+
 #### Runtime shutdown contract
 
-`tui::run` declares the guard, then the input thread, then the runtime, so
-every exit — quit, signal, `?` on an I/O error, unwinding — drops them in the
-reverse order: runtime (cancels), input (stopped; waits at most 1 s), guard
-(restores). `Runtime::shutdown` is idempotent and also runs on `Drop`:
+On quit, a signal, an I/O error or unwinding, `tui::run_session` drops
+resources in reverse order. It cancels the runtime, waits up to 1 s
+for the input thread to stop, unregisters the resize flag and restores
+the terminal. `Runtime::shutdown` is idempotent and also runs on `Drop`.
 
 1. cancel and abort the current generation's token (scan, discovery,
    basic volume lookups on the pool and optional capacity waits);
@@ -1242,7 +1251,7 @@ configuration or runtime dependencies.
 | Probe supervision | `rustix` `event` feature (`poll`) and `process` (`waitid(WNOWAIT)`, `kill_process_group`) | one thread multiplexes pipe, deadline and cancellation; no reader thread, no async runtime |
 | CLI | `clap` (derive) | usage errors exit 2 |
 | JSON | `serde`, `serde_json` | output byte-compatible with Go's encoder (U+2028/2029 escaped), streamed through a custom formatter |
-| Signals | `signal-hook` 0.3.18, macOS and Linux, default features off, `iterator` explicit | Reuses Crossterm's existing version and features for safe delivery on one thread. This removes the Apple dispatch backend and its [notice gap](release-build.md#why-the-dispatch-backend-was-removed). |
+| Signals | `signal-hook` 0.3.18, macOS and Linux, default features off, `iterator` explicit | Reuses Crossterm's existing version and features for safe delivery on one thread. This removes the Apple dispatch backend and its [notice gap](release-build.md#why-the-dispatch-backend-was-removed). The explorer's resize watch uses its `flag` module, which needs no feature. |
 | Terminal UI | `ratatui` 0.30 (`default-features = false`, `crossterm` backend) with the `crossterm` it re-exports (no second copy) | immediate-mode rendering with diffing and `TestBackend` for golden tests; no async runtime. Alternatives: `cursive` (retained widgets, own event loop and callbacks — harder to drive from scanner channels and to test), raw `crossterm` (re-implements layout, diffing, width handling). Crossterm uses the same `signal-hook` for SIGWINCH only |
 | Terminal input | `crossterm` named directly for its `use-dev-tty` feature | Unlike its name, the feature reads standard input as before, but asks the system each time whether input is waiting (`select` on macOS, `poll` on Linux). The default `mio` source hears of new input once. When a key and a resize arrive together it returns the first and drops the notice of the second, so the key waits for another key or the resize is lost ([upstream issue](https://github.com/crossterm-rs/crossterm/issues/1126), unfixed in 0.29.0). The feature adds `filedescriptor` (MIT) and `thiserror` 1 next to 2. `mio` stays linked but unused. Alternatives: a patched `crossterm` (Git sources are denied), an input parser of our own (crossterm's is private). Drop the feature once a release fixes the default source and `tests/tui_pty.rs` passes without it. |
 | Display width | `unicode-width` | width-aware truncation that never splits a wide character (already a ratatui dependency) |
