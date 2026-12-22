@@ -139,6 +139,7 @@ pub struct ScanResult {
     weak_peers: Vec<(u16, u64)>,
     totals: Stats,
     info: ScanInfo,
+    pub(crate) home_exclusions: Option<Arc<crate::home::HomeExclusions>>,
 }
 
 /// Allocation identity: `(device, inode, birth time)`, the only key for
@@ -471,6 +472,7 @@ impl ScanResult {
             weak_peers,
             totals,
             info,
+            home_exclusions: None,
         }
     }
 
@@ -626,6 +628,11 @@ impl ScanResult {
             dir_stats: self.stats.capacity() * size_of::<Stats>() + self.fs_bounds.capacity() * 4,
             issues: self.issues.capacity() * size_of::<Issue>() + self.issue_nodes.capacity() * 4,
             other: self.devs.capacity() * 8
+                + self.home_exclusions.as_ref().map_or(0, |inputs| {
+                    inputs.home.capacity()
+                        + inputs.patterns.capacity() * size_of::<String>()
+                        + inputs.patterns.iter().map(String::capacity).sum::<usize>()
+                })
                 + self.links.capacity() * size_of::<LinkRecord>()
                 + self.weak_peers.capacity() * size_of::<(u16, u64)>()
                 + self.trees.capacity() * 4

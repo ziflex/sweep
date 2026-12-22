@@ -6,7 +6,7 @@
 //! of locations that mean the same thing and gives each changed default its
 //! source in docs/targets.md (*Linux*).
 
-use super::{Category as C, Resolved, Resolver, Source};
+use super::{Category as C, Resolved, Resolver};
 use crate::platform::Platform;
 use std::path::PathBuf;
 
@@ -15,7 +15,7 @@ pub(super) struct Def {
     pub name: &'static str,
     pub cat: C,
     pub notes: &'static str,
-    pub path: fn(&mut Resolver<'_>) -> Resolved,
+    pub path: fn(&mut Resolver<'_>) -> Option<Resolved>,
 }
 
 macro_rules! note_app_data {
@@ -37,20 +37,14 @@ macro_rules! note_metadata {
 /// A fixed location under the home directory.
 macro_rules! home {
     ($rel:literal) => {
-        |r: &mut Resolver<'_>| Resolved {
-            path: r.home($rel),
-            src: Source::Default,
-        }
+        |r: &mut Resolver<'_>| r.home($rel)
     };
 }
 
 /// A fixed absolute location.
 macro_rules! abs {
     ($p:literal) => {
-        |_: &mut Resolver<'_>| Resolved {
-            path: PathBuf::from($p),
-            src: Source::Default,
-        }
+        |_: &mut Resolver<'_>| Some(Resolved::default_path(PathBuf::from($p)))
     };
 }
 
@@ -61,18 +55,15 @@ macro_rules! xdg {
         |r: &mut Resolver<'_>| r.xdg($k, $rel)
     };
     ($k:literal, $rel:literal, $sub:literal) => {
-        |r: &mut Resolver<'_>| r.xdg($k, $rel).join($sub)
+        |r: &mut Resolver<'_>| Some(r.xdg($k, $rel)?.join($sub))
     };
 }
 
-/// First set environment variable among `keys`, else a subdirectory of an
-/// XDG base directory.
+/// First set environment variable among keys, else an XDG subdirectory.
 macro_rules! env_or_xdg {
     ([$($k:literal),+], $x:literal, $rel:literal, $sub:literal) => {
-        |r: &mut Resolver<'_>| match r.getenv(&[$($k),+]) {
-            Some(path) => Resolved { path, src: Source::Env },
-            None => r.xdg($x, $rel).join($sub),
-        }
+        |r: &mut Resolver<'_>| r.environment(&[$($k),+])
+            .or_else(|| Some(r.xdg($x, $rel)?.join($sub)))
     };
 }
 
@@ -85,150 +76,86 @@ impl Resolved {
     }
 }
 
-/// First set environment variable among `keys`, else a home-relative default.
+/// First set environment variable among keys, else a home-relative default.
 macro_rules! env_or_home {
     ([$($k:literal),+], $rel:literal) => {
-        |r: &mut Resolver<'_>| match r.getenv(&[$($k),+]) {
-            Some(path) => Resolved { path, src: Source::Env },
-            None => Resolved { path: r.home($rel), src: Source::Default },
-        }
+        |r: &mut Resolver<'_>| r.environment(&[$($k),+]).or_else(|| r.home($rel))
     };
 }
 
-fn go_path(r: &mut Resolver<'_>) -> Resolved {
-    let mut p = r.pick(&["GOPATH"], "go:GOPATH", r.home("go"));
+fn go_path(r: &mut Resolver<'_>) -> Option<Resolved> {
+    let mut p = r.pick(&["GOPATH"], "go:GOPATH").or_else(|| r.home("go"))?;
+
     // GOPATH may list several entries; the first one holds the module cache.
+    // Go also splits its default, so a colon in HOME ends the first entry.
     if let Some(s) = p.path.to_str()
         && let Some(i) = s.find(':')
     {
         p.path = PathBuf::from(&s[..i]);
     }
-    p
+
+    Some(p)
 }
 
-fn go_modcache(r: &mut Resolver<'_>) -> Resolved {
-    match r.pick_opt(&["GOMODCACHE"], "go:GOMODCACHE") {
-        Some(p) => p,
-        None => {
-            let base = go_path(r);
-            Resolved {
-                path: base.path.join("pkg/mod"),
-                src: base.src,
-            }
-        }
-    }
+fn go_modcache(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.pick(&["GOMODCACHE"], "go:GOMODCACHE")
+        .or_else(|| Some(go_path(r)?.join("pkg/mod")))
 }
 
-fn go_buildcache(r: &mut Resolver<'_>) -> Resolved {
-    r.pick(
-        &["GOCACHE"],
-        "go:GOCACHE",
-        r.home("Library/Caches/go-build"),
-    )
+fn go_buildcache(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.pick(&["GOCACHE"], "go:GOCACHE")
+        .or_else(|| r.home("Library/Caches/go-build"))
 }
 
-/// Linux: `$GOCACHE`, the Go env file, `go env`, else
-/// `os.UserCacheDir()/go-build`.
-fn go_buildcache_xdg(r: &mut Resolver<'_>) -> Resolved {
-    match r.pick_opt(&["GOCACHE"], "go:GOCACHE") {
-        Some(p) => p,
-        None => r.xdg("XDG_CACHE_HOME", ".cache").join("go-build"),
-    }
+/// Linux: GOCACHE, the Go env file, go env, else os.UserCacheDir()/go-build.
+fn go_buildcache_xdg(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.pick(&["GOCACHE"], "go:GOCACHE")
+        .or_else(|| Some(r.xdg("XDG_CACHE_HOME", ".cache")?.join("go-build")))
 }
 
-fn npm(r: &mut Resolver<'_>) -> Resolved {
-    r.pick(
-        &["npm_config_cache", "NPM_CONFIG_CACHE"],
-        "npm:cache",
-        r.home(".npm"),
-    )
+fn npm(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.pick(&["npm_config_cache", "NPM_CONFIG_CACHE"], "npm:cache")
+        .or_else(|| r.home(".npm"))
 }
 
-fn pnpm(r: &mut Resolver<'_>) -> Resolved {
-    pnpm_or(r, |r| Resolved {
-        path: r.home("Library/pnpm/store"),
-        src: Source::Default,
-    })
+fn pnpm(r: &mut Resolver<'_>) -> Option<Resolved> {
+    pnpm_override(r).or_else(|| r.home("Library/pnpm/store"))
 }
 
-/// Linux: the pnpm data directory is `$XDG_DATA_HOME/pnpm`.
-fn pnpm_xdg(r: &mut Resolver<'_>) -> Resolved {
-    pnpm_or(r, |r| {
-        r.xdg("XDG_DATA_HOME", ".local/share").join("pnpm/store")
-    })
+fn pnpm_xdg(r: &mut Resolver<'_>) -> Option<Resolved> {
+    pnpm_override(r).or_else(|| Some(r.xdg("XDG_DATA_HOME", ".local/share")?.join("pnpm/store")))
 }
 
-fn pnpm_or(r: &mut Resolver<'_>, default: fn(&mut Resolver<'_>) -> Resolved) -> Resolved {
-    if let Some(path) = r.getenv(&["npm_config_store_dir", "PNPM_STORE_DIR"]) {
-        return Resolved {
-            path,
-            src: Source::Env,
-        };
-    }
-    if let Some(v) = r.getenv(&["PNPM_HOME"]) {
-        return Resolved {
-            path: v.join("store"),
-            src: Source::Env,
-        };
-    }
-    if let Some(v) = r.config("npm:store-dir").filter(|v| v.starts_with('/')) {
-        return Resolved {
-            path: super::clean(v),
-            src: Source::Config,
-        };
-    }
-    default(r)
+fn pnpm_override(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.environment(&["npm_config_store_dir", "PNPM_STORE_DIR"])
+        .or_else(|| Some(r.environment(&["PNPM_HOME"])?.join("store")))
+        .or_else(|| r.configured("npm:store-dir"))
 }
 
-fn brew_cache(r: &mut Resolver<'_>) -> Resolved {
-    r.pick(
-        &["HOMEBREW_CACHE"],
-        "brew:cache",
-        r.home("Library/Caches/Homebrew"),
-    )
+fn brew_cache(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.pick(&["HOMEBREW_CACHE"], "brew:cache")
+        .or_else(|| r.home("Library/Caches/Homebrew"))
 }
 
-/// Linux: `brew` reads `XDG_CACHE_HOME` (as `HOMEBREW_XDG_CACHE_HOME`).
-fn brew_cache_xdg(r: &mut Resolver<'_>) -> Resolved {
-    match r.pick_opt(&["HOMEBREW_CACHE"], "brew:cache") {
-        Some(p) => p,
-        None => r.xdg("XDG_CACHE_HOME", ".cache").join("Homebrew"),
-    }
+fn brew_cache_xdg(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.pick(&["HOMEBREW_CACHE"], "brew:cache")
+        .or_else(|| Some(r.xdg("XDG_CACHE_HOME", ".cache")?.join("Homebrew")))
 }
 
-fn brew_prefix_linux(r: &mut Resolver<'_>) -> Resolved {
-    r.pick(
-        &["HOMEBREW_PREFIX"],
-        "brew:prefix",
-        PathBuf::from("/home/linuxbrew/.linuxbrew"),
-    )
+fn brew_prefix_linux(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.pick(&["HOMEBREW_PREFIX"], "brew:prefix")
+        .or_else(|| Some(Resolved::default_path("/home/linuxbrew/.linuxbrew".into())))
 }
 
-fn brew_prefix(r: &mut Resolver<'_>) -> Resolved {
-    r.pick(
-        &["HOMEBREW_PREFIX"],
-        "brew:prefix",
-        PathBuf::from("/opt/homebrew"),
-    )
+fn brew_prefix(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.pick(&["HOMEBREW_PREFIX"], "brew:prefix")
+        .or_else(|| Some(Resolved::default_path("/opt/homebrew".into())))
 }
 
-fn bun_cache(r: &mut Resolver<'_>) -> Resolved {
-    if let Some(path) = r.getenv(&["BUN_INSTALL_CACHE_DIR"]) {
-        return Resolved {
-            path,
-            src: Source::Env,
-        };
-    }
-    if let Some(v) = r.getenv(&["BUN_INSTALL"]) {
-        return Resolved {
-            path: v.join("install/cache"),
-            src: Source::Env,
-        };
-    }
-    Resolved {
-        path: r.home(".bun/install/cache"),
-        src: Source::Default,
-    }
+fn bun_cache(r: &mut Resolver<'_>) -> Option<Resolved> {
+    r.environment(&["BUN_INSTALL_CACHE_DIR"])
+        .or_else(|| Some(r.environment(&["BUN_INSTALL"])?.join("install/cache")))
+        .or_else(|| r.home(".bun/install/cache"))
 }
 
 /// The table for `platform`.

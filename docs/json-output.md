@@ -315,9 +315,15 @@ sum the figures of entries with the same `device`.
 | Code | Meaning |
 |---|---|
 | 0 | success (including scans limited by permissions; see `scan.complete`) |
-| 1 | Error, including a missing explicit path, nothing to scan, an unreadable volume list (`disk` without paths), an internal error or a failed stdout write or flush. |
+| 1 | Error, including an unavailable required home, a missing explicit path, nothing to scan, an unreadable volume list (`disk` without paths), an internal error or a failed stdout write or flush. |
 | 2 | usage error (bad flag, unparsable size, `--follow-symlinks`, ...) |
 | 130 | Interrupted. During traversal, `scan` and `files` can emit a partial document with `scan.interrupted` set. Discovery can stop before output. Do not expect partial `artifacts` or `plan` documents. |
+
+If a command [requires a home](cli.md#home-and-explicit-paths) and `HOME`
+is unset, empty or relative, Sweep leaves stdout empty, even with `--json`.
+One diagnostic on stderr names the reason and asks for an absolute path
+without echoing the value. Argument validation comes first. Usage errors
+keep exit 2, and help and version work with any `HOME`.
 
 Sweep checks writes and the final stdout flush for reports, help and version.
 A broken pipe leaves the command's status unchanged and adds no diagnostic.

@@ -383,11 +383,13 @@ impl FileObserver for Live {
         Ok(RootBinding { parents, entry })
     }
     fn live_registry(&self, stop: &dyn Fn() -> bool) -> Option<crate::classify::RegistryContext> {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = crate::Home::new(std::env::var_os("HOME"));
+
         if stop() {
             return None;
         }
-        let resolved = crate::targets::resolve_observed(
+
+        let resolved = crate::targets::resolve_with_home(
             Platform::Linux,
             home,
             &|k| std::env::var_os(k),

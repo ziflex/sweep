@@ -50,20 +50,25 @@ pub(crate) enum InputState {
 pub(crate) struct Dependency {
     pub key: &'static str,
     pub selector: Option<&'static str>,
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
     pub links: Vec<(PathBuf, OsString)>,
     pub state: InputState,
 }
 
 impl Dependency {
-    // The supported key's absence has the same effect in a missing file and
-    // in an independently parsed file with only unrelated settings.
-    pub(crate) fn equivalent(&self, other: &Self) -> bool {
-        use InputState::{Absent, NoKey};
+    fn same_binding(&self, other: &Self) -> bool {
         self.key == other.key
             && self.selector == other.selector
-            && self.path.as_os_str() == other.path.as_os_str()
+            && self.path.as_deref().map(Path::as_os_str)
+                == other.path.as_deref().map(Path::as_os_str)
             && self.links == other.links
+    }
+
+    // The supported key's absence has the same effect in a missing file and
+    // in an independently parsed file with only unrelated settings.
+    fn equivalent(&self, other: &Self) -> bool {
+        use InputState::{Absent, NoKey};
+        self.same_binding(other)
             && (self.state == other.state
                 || matches!((self.state, other.state), (Absent | NoKey, Absent | NoKey)))
     }
@@ -85,6 +90,24 @@ impl Trace {
                 .zip(&other.config)
                 .all(|(a, b)| a.equivalent(b))
     }
+
+    /// An absolute XDG directory equal to HOME is disabled. The same setting
+    /// observed without HOME still supplies a path, but establishes no drift.
+    pub(crate) fn same_disabled_directory(&self, home: &[u8], other: &Self, path: &[u8]) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let ([disabled], [value]) = (&self.config[..], &other.config[..]) else {
+            return false;
+        };
+        disabled.key.starts_with("xdg:")
+            && disabled.state == InputState::Disabled
+            && value.state == InputState::Value
+            && disabled.same_binding(value)
+            && super::clean_path(Path::new(std::ffi::OsStr::from_bytes(home)))
+                .as_os_str()
+                .as_bytes()
+                == path
+    }
+
     pub(crate) fn gaps(&self) -> impl Iterator<Item = ConfigError> + '_ {
         self.invalid_environment
             .then_some(ConfigError::Environment)
@@ -121,7 +144,7 @@ pub(crate) struct Context {
 #[derive(Debug)]
 pub struct Resolution {
     pub(crate) platform: Platform,
-    pub(crate) home: PathBuf,
+    pub(crate) home: crate::Home,
     pub(crate) targets: Vec<Target>,
     pub(crate) context: Vec<Context>,
     pub(crate) evidence: Evidence,
@@ -205,7 +228,7 @@ pub type DiscoveryProbe = dyn Fn(&str, &[&str], &dyn Fn() -> bool) -> Option<Str
 /// Passive callers of `resolve_observed` need no thread-safe stop predicate.
 pub(crate) fn resolve_discovery(
     platform: Platform,
-    home: PathBuf,
+    home: crate::Home,
     getenv: &dyn Fn(&str) -> Option<OsString>,
     read: &ReadConfig<'_>,
     probe: Option<&DiscoveryProbe>,
@@ -219,7 +242,7 @@ pub(crate) fn resolve_discovery(
             run(name, args, stop).filter(|_| !stop())
         }
     });
-    resolve_observed(
+    resolve_with_home(
         platform,
         home,
         getenv,
@@ -239,8 +262,20 @@ pub fn resolve_observed(
     probe: Option<&ProbeFn<'_>>,
     stop: &dyn Fn() -> bool,
 ) -> Resolution {
+    resolve_with_home(platform, home.into(), getenv, read, probe, stop)
+}
+
+pub(crate) fn resolve_with_home(
+    platform: Platform,
+    home: crate::Home,
+    getenv: &dyn Fn(&str) -> Option<OsString>,
+    read: &ReadConfig<'_>,
+    probe: Option<&ProbeFn<'_>>,
+    stop: &dyn Fn() -> bool,
+) -> Resolution {
     let inputs = Inputs::capture(getenv);
-    let config = config::read_all(platform, &home, &inputs, read, stop);
+    let config = config::read_all(platform, home.path(), &inputs, read, stop);
+
     let probes = match probe {
         Some(p) if !stop() => run_probes(p, &|keys, key| {
             inputs.unset(keys) && !config.values.contains_key(key)
@@ -248,7 +283,7 @@ pub fn resolve_observed(
         _ => HashMap::new(),
     };
     let mut resolver = Resolver {
-        home: &home,
+        home: home.path(),
         inputs: &inputs,
         config,
         probes,
@@ -257,25 +292,27 @@ pub fn resolve_observed(
     let mut evidence = Evidence::default();
     let targets = registry::defs(platform)
         .iter()
-        .map(|d| {
-            let p = (d.path)(&mut resolver);
+        .filter_map(|d| {
+            let answer = (d.path)(&mut resolver);
+            // A skipped definition must not pass its dependencies to the next target.
             let mut trace = std::mem::take(&mut resolver.trace);
+            let p = answer?;
             trace.invalid_environment |= !p.path.is_absolute() && p.src != Source::Tool;
             evidence.traces.push(trace);
-            Target {
+            Some(Target {
                 id: d.id,
                 name: d.name,
                 category: d.cat,
                 path: p.path,
                 source: p.src,
                 notes: d.notes,
-            }
+            })
         })
         .collect();
     let context = registry::context(platform)
         .iter()
         .map(|c| {
-            let path = resolver.config(c.key).map(super::clean);
+            let path = resolver.config(c.key).map(Path::to_owned);
             evidence.traces.push(std::mem::take(&mut resolver.trace));
             Context { id: c.id, path }
         })

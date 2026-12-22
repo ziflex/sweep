@@ -2021,3 +2021,27 @@ fn root_mount_evidence_is_optional_consistent_and_schedule_independent() {
         }
     }
 }
+
+#[test]
+fn ordinary_library_globs_do_not_expand_tilde_or_reinterpret_escaped_prefixes() {
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/dev[1]/cache/a.log", 1, 1)
+            .file("/r/dev1/cache/a.log", 2, 2)
+            .file("/r/~project", 3, 3);
+        let mut options = opts(&["/r"]);
+        options.exclude =
+            Exclude::new(&["~/cache/*.log", r"/r/dev\[1\]/cache/*.log", "~project"]).unwrap();
+        let result = run_with(&Engine::new(fs, workers), &options);
+        assert_eq!(
+            result.node(find(&result, "/r/dev[1]/cache/a.log")).state(),
+            State::Excluded
+        );
+        assert_eq!(
+            result.node(find(&result, "/r/~project")).state(),
+            State::Excluded
+        );
+        assert_eq!(result.totals().files, 1);
+        assert_eq!(result.totals().allocated, 2);
+    }
+}

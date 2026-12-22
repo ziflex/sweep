@@ -382,6 +382,7 @@ A glob Exercise path and name matching across invalid UTF-8, classes and malform
 scanner::exclude::tests::bad_patterns
 scanner::exclude::tests::go_filepath_match_cases
 scanner::exclude::tests::invalid_utf8_names
+scanner::exclude::tests::literal_home_and_glob_suffix_survive_replay
 scanner::exclude::tests::name_vs_full_path
 
 A locate Follow raw paths, aliases, placeholders and chained attachments across overlapping roots.
@@ -558,6 +559,7 @@ targets::probe::tests::timeout_kills_and_reaps
 targets::tests::exec_probe_hardening
 
 native precedence Target defaults, registry contents and override outcomes are ordinary configuration assertions. Parsing and parallel callbacks run separately.
+targets::tests::a_colon_in_home_ends_the_default_gopath_as_it_does_for_go
 targets::tests::caution_notes
 targets::tests::defaults
 targets::tests::env_beats_config_and_goenv_variable_is_honoured
@@ -577,6 +579,7 @@ targets::tests::tool_probes
 targets::tests::whitespace_only_env_counts_as_unset
 
 native app The real Engine fixture reads the realtime clock. Keep state transitions in native tests and ASan.
+scanner::exclude::tests::a_scan_keeps_its_home_exclusions_for_replay
 tui::app::tests::an_analysis_of_another_result_is_never_installed
 tui::app::tests::details_are_a_modal_on_narrow_terminals_and_a_panel_on_wide_ones
 tui::app::tests::filter_form_captures_text_and_never_changes_totals
@@ -597,6 +600,11 @@ tui::terminal::tests::a_failed_write_is_reported_once
 A registry-observation Check key selection, input ownership, parser boundaries, historical provenance and independent contradictions.
 targets::tests::registry_shadowing_and_derived_dependencies
 targets::tests::observation_gaps_are_typed_and_local
+targets::tests::unavailable_home_does_not_supply_configuration_or_targets
+targets::tests::native_home_bytes_survive_configuration_and_probe_selection
+qualify::tests::independent_home_observations_preserve_gaps_and_confirmed_changes
+qualify::tests::each_candidate_gets_its_own_home_observation
+qualify::tests::missing_home_does_not_hide_a_lost_protected_location
 targets::tests::linux_invalid_xdg_values_fall_back_with_a_gap
 qualify::tests::registry_provenance_and_historical_fallback
 qualify::tests::registry_gap_keeps_drift_protection_and_mount_evidence
@@ -692,6 +700,7 @@ tui::sweep::tests::refresh::provisional_lists_preserve_unknown_sizes_and_reject_
 tui::sweep::tests::refresh::quitting_while_browsing_never_waits_for_the_refresh_read
 tui::sweep::tests::refresh::removed_explicit_root_disappears_and_recreated_path_returns_unmarked
 tui::sweep::tests::refresh::removed_nested_tree_also_hides_its_matching_excluded_row
+tui::sweep::tests::refresh::unavailable_home_preserves_explicit_scope_on_mandatory_refresh
 tui::sweep::tests::refresh::search_details_never_transfer_to_a_replacement_or_the_next_match
 tui::sweep::tests::refresh::temporary_measure_for_shared_allocations_respects_later_input
 tui::sweep::tests::refresh::volume_figures_require_a_fresh_lookup_after_manual_sweep

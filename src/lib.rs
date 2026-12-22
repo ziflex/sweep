@@ -14,6 +14,8 @@ pub mod cli;
     allow(dead_code)
 )]
 mod execute;
+mod home;
+pub use home::Home;
 pub mod plan;
 pub mod platform;
 pub mod policy;
