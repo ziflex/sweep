@@ -1,8 +1,24 @@
 # Portable Miri qualification
 
-The required **Miri (pure modules)** job runs a single isolated Linux library
-suite. Use Python 3 and rustup with the pinned stable toolchain and a nightly
-that supplies Miri and rust-src. The command targets Linux even from macOS.
+Keep a PR in draft while iterating. [CI](../.github/workflows/ci.yml) runs
+**Miri (discovery only)** on draft PRs. It checks the selector and reconciles
+the inventory with Miri's test list without executing the suite. Both Linux
+jobs still check the inventory against passing native tests.
+
+Marking a PR **Ready for review** starts fresh CI even without a new commit.
+**Miri (pure modules)** runs the full suite then and whenever a ready PR
+opens, reopens or receives a push. Pushes to `main` and manual CI runs also
+use the full suite. The [formula-only exception](release-build.md#what-automation-checks)
+still applies to PRs.
+
+Before merging, check the full result on the latest revision. To enforce
+this in branch rules, require **Miri (pure modules)**. The draft check has
+a separate name so it cannot satisfy that requirement.
+
+## Running locally
+
+Use Python 3 and rustup with the pinned stable toolchain and a nightly that
+supplies Miri and rust-src. The command targets Linux even from macOS.
 
 ```sh
 rustup toolchain install nightly --profile minimal --component miri,rust-src

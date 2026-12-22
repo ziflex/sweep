@@ -451,10 +451,10 @@ available even if validation or PR creation fails.
    from `main` and reads the PR head as Git objects. It checks the actual
    diff from the common ancestor, file mode, bytes against fresh release
    metadata, version order, current base and the native test in the linked
-   run attempt. Only an isolated formula change skips the Rust, Miri,
-   sanitizer and two-build suites. Both Linux check names still resolve.
-   Mixed or uncertain changes take full CI. An extra file in an automated
-   proposal also fails formula review.
+   run attempt. Only an isolated formula change skips the Rust, Miri
+   and sanitizer jobs. Both Linux check names still resolve.
+   Mixed or uncertain changes get the normal PR checks. An extra file
+   in an automated proposal also fails formula review.
 
 ### Recovery and verification
 
@@ -500,7 +500,11 @@ Run `python3 -B scripts/test_release_homebrew.py` for offline release,
 checksum and fixture controls, and `python3 -B scripts/test_homebrew_pr.py`
 for bare Git remotes, simulated GitHub responses and PR checks.
 
-The disposable Apple silicon CI job runs
+The two-package Homebrew rehearsal runs only on pushes to `main` and
+manual **CI** runs. To test a branch before merging, select
+**Actions → CI → Run workflow** and choose the branch.
+
+The disposable Apple silicon runner executes
 `python3 -B scripts/homebrew_smoke.py --rehearse`. In a private clone it
 starts at `0.2.0-rc.1`, then sets both Cargo files to `0.9.0` and `0.10.0`
 before their respective builds. A loopback server and private tap exercise

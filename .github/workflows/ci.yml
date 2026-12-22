@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -122,8 +123,8 @@ jobs:
           done
 
   homebrew:
-    needs: formula
-    if: *full
+    # PRs use the read-only formula review. Reserve the two builds for main and manual CI.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     name: Homebrew (two private packages, install, test, upgrade, uninstall)
     runs-on: macos-latest
     steps:
@@ -456,7 +457,8 @@ jobs:
     # Keep the longest job last and independent of a Homebrew retry.
     needs: [formula, asan-linux]
     if: *full
-    name: Miri (pure modules)
+    # A draft's discovery check must never satisfy the full check on the same SHA.
+    name: ${{ github.event.pull_request.draft && 'Miri (discovery only)' || 'Miri (pure modules)' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -467,7 +469,11 @@ jobs:
           rustup toolchain install nightly --profile minimal --component miri,rust-src
           cargo +nightly miri --version
           cargo +nightly miri setup
+      - name: Check the Miri inventory
+        if: github.event.pull_request.draft
+        run: python3 scripts/miri.py --check
       - name: Miri
+        if: ${{ !github.event.pull_request.draft }}
         run: python3 scripts/miri.py
 
   asan:

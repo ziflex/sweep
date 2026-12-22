@@ -371,8 +371,12 @@ report::units::tests::count_format
 report::units::tests::durations_match_go
 report::units::tests::quoting_matches_go
 report::units::tests::rfc3339
+report::units::tests::rfc3339_matches_reference_at_edges
 report::units::tests::size_format
 report::units::tests::size_parse
+
+C formatting-spread Compare timestamps with the replaced formatter over a wide fixed walk of safe integer arithmetic. The edge comparison and rfc3339 stay under Miri.
+report::units::tests::rfc3339_matches_reference_over_the_range
 
 A listing-poll Decide when the scan coordinator polls for a listing: failed polls double the waits skipped up to a bound, a success resets them, and a listing that is already there changes nothing.
 scanner::coordinator::tests::failed_polls_back_off_until_one_succeeds
