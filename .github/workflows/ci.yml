@@ -123,8 +123,8 @@ jobs:
           done
 
   homebrew:
-    needs: formula
-    if: *full
+    # PRs use the read-only formula review. Reserve the two builds for main and manual CI.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     name: Homebrew (two private packages, install, test, upgrade, uninstall)
     runs-on: macos-latest
     steps:
