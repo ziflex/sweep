@@ -521,9 +521,18 @@ fn event_loop<B: Backend>(
 where
     B::Error: Into<std::io::Error>,
 {
+    let mut repaint = false;
+
     loop {
         let mut size = (0, 0);
         let mut draw = || {
+            // Not `Terminal::clear`: it asks the terminal for the cursor
+            // position. Resizing clears too, even to the same size.
+            if std::mem::take(&mut repaint) {
+                let area = terminal.size().map_err(Into::into)?.into();
+                terminal.resize(area).map_err(Into::into)?;
+            }
+
             terminal
                 .draw(|f| {
                     size = (f.area().width, f.area().height);
@@ -547,7 +556,8 @@ where
         }
         match rt.next_input(input, signals, None, std::convert::identity) {
             Next::Msg(m) => {
-                deliver(rt, terminal, resized, m).map_err(|e| TuiError::Terminal(e.into()))?
+                repaint |=
+                    deliver(rt, terminal, resized, m).map_err(|e| TuiError::Terminal(e.into()))?;
             }
             Next::Timeout => {}
             Next::InputClosed => return Err(TuiError::InputClosed),
@@ -559,7 +569,8 @@ where
             }
             match rt.next_input(input, signals, Some(Duration::ZERO), std::convert::identity) {
                 Next::Msg(m) => {
-                    deliver(rt, terminal, resized, m).map_err(|e| TuiError::Terminal(e.into()))?
+                    repaint |= deliver(rt, terminal, resized, m)
+                        .map_err(|e| TuiError::Terminal(e.into()))?;
                 }
                 Next::Timeout => break,
                 Next::InputClosed => return Err(TuiError::InputClosed),
@@ -573,12 +584,17 @@ where
 
 /// Crossterm can deliver a key before a pending resize. Check the flag
 /// after reading the size so a resize during the query also disarms Delete.
+///
+/// Returns whether the next frame must repaint the whole screen. A terminal
+/// that shrank has dropped cells, and ratatui notices only a changed size.
 fn deliver<B: Backend>(
     rt: &mut Runtime,
     terminal: &Terminal<B>,
     resized: &AtomicBool,
     msg: Msg,
-) -> Result<(), B::Error> {
+) -> Result<bool, B::Error> {
+    let mut repaint = matches!(msg, Msg::Resize(..));
+
     match msg {
         // This event already resets the choice, even at the same size.
         Msg::Resize(..) => resized.store(false, Ordering::SeqCst),
@@ -587,6 +603,7 @@ fn deliver<B: Backend>(
 
             if resized.swap(false, Ordering::SeqCst) || (size.width, size.height) != rt.app.size {
                 rt.handle(Msg::Resize(size.width, size.height));
+                repaint = true;
             }
         }
         _ => {}
@@ -594,7 +611,7 @@ fn deliver<B: Backend>(
 
     rt.handle(msg);
 
-    Ok(())
+    Ok(repaint)
 }
 
 /// Drives a [`Runtime`] against ratatui's `TestBackend` with synthetic
