@@ -1,0 +1,2 @@
+# An empty last column (no reason) leaves a trailing tab. Keep the raw files as written.
+*.tsv whitespace=-blank-at-eol

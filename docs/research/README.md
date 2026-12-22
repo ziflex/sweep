@@ -9,6 +9,8 @@ experiments, portable CLI controls and paired explorer runs.
 [The ext4 qualification](linux/ext4.md) records LINUX.1a: the read-only
 Linux provider against an independent `lstat` walk and GNU du, with its
 native suite, mount suite, Miri and ASan results.
+[Sweep and gdu](gdu/README.md) holds the raw measurements behind the
+[published comparison](../performance.md#sweep-and-gdu).
 
 [Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the decisions then pending. Its proposals are historical.
 [Tasks 7b.R1–R3](../execution.md) document the private engine and
