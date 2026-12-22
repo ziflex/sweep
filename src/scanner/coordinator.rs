@@ -18,6 +18,66 @@ use std::time::{Duration, Instant, SystemTime};
 /// one queued (see [`Coordinator::dispatch`]).
 const OUTSTANDING_PER_WORKER: usize = 2;
 
+/// How long one poll for the next listing may last (see [`ListingPoll`]).
+const POLL_LIMIT: Duration = Duration::from_micros(50);
+
+/// Most waits in a row that go without a poll after failed ones.
+const MAX_SKIPPED_POLLS: u32 = 512;
+
+/// Brief polling before the coordinator blocks for the next listing, for
+/// providers that ask for it ([`crate::platform::Provider::POLL_LISTINGS`]).
+///
+/// Reading a small cached directory takes about 10 µs, and blocking and
+/// waking a thread can cost several times that. A poll that sees the listing
+/// arrive saves both.
+///
+/// A poll only wastes time when the listing cannot arrive soon: the worker
+/// shares this thread's CPU, or the directory is large or slow. Each failed
+/// poll therefore doubles the number of waits that skip polling, up to
+/// [`MAX_SKIPPED_POLLS`], and the next success resets it. It spins instead
+/// of yielding because on a busy machine one yield can give up a time slice
+/// of several milliseconds. Measurements are in docs/performance.md.
+#[derive(Debug, Default)]
+struct ListingPoll {
+    /// Waits left that go without a poll.
+    skip: u32,
+    /// Waits to skip after the latest failed poll; 0 after a success.
+    penalty: u32,
+}
+
+impl ListingPoll {
+    /// Returns once `ready` holds, [`POLL_LIMIT`] has passed or this wait is
+    /// one to skip.
+    fn wait(&mut self, ready: impl Fn() -> bool) {
+        if ready() {
+            return;
+        }
+
+        if self.skip > 0 {
+            self.skip -= 1;
+            return;
+        }
+
+        let start = Instant::now();
+
+        loop {
+            std::hint::spin_loop();
+
+            if ready() {
+                self.penalty = 0;
+                return;
+            }
+
+            if start.elapsed() >= POLL_LIMIT {
+                break;
+            }
+        }
+
+        self.penalty = (self.penalty * 2).clamp(1, MAX_SKIPPED_POLLS);
+        self.skip = self.penalty;
+    }
+}
+
 /// A directory waiting to be read.
 #[derive(Debug, Clone, Copy)]
 struct Pending {
@@ -106,6 +166,8 @@ pub(crate) struct Coordinator<'a> {
     inflight: HashMap<NodeId, (Instant, u64)>,
     outstanding: usize,
     starved: bool,
+    /// Absent when the provider does not ask for polling.
+    poll: Option<ListingPoll>,
     last_dispatched: Option<NodeId>,
     entries: u64,
     dirs_read: u64,
@@ -124,6 +186,7 @@ impl<'a> Coordinator<'a> {
         cancel: CancelToken,
         workers: usize,
         jobs: &'a Sender<Job>,
+        poll_listings: bool,
     ) -> Self {
         let (tx, rx) = unbounded();
         let shared = Arc::new(ScanShared {
@@ -174,6 +237,7 @@ impl<'a> Coordinator<'a> {
             inflight: HashMap::new(),
             outstanding: 0,
             starved: false,
+            poll: poll_listings.then(ListingPoll::default),
             last_dispatched: None,
             entries: 0,
             dirs_read: 0,
@@ -246,6 +310,13 @@ impl<'a> Coordinator<'a> {
                 never()
             };
             let waiter = self.cancel.waiter().clone();
+
+            // Only looks: `select!` still receives every event, so progress
+            // ticks and cancellation keep their turn.
+            if let Some(poll) = &mut self.poll {
+                poll.wait(|| !self.rx.is_empty() || self.cancel.is_cancelled());
+            }
+
             select! {
                 recv(self.rx) -> m => {
                     if let Ok(msg) = m {
@@ -852,5 +923,54 @@ fn absolute_lexical(path: &Path) -> PathBuf {
     match std::env::current_dir() {
         Ok(cwd) => cwd.join(path),
         Err(_) => path.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn failed_polls_back_off_until_one_succeeds() {
+        let mut poll = ListingPoll::default();
+        let mut gaps = Vec::new();
+        let mut skipped = 0;
+
+        while gaps.len() < 12 {
+            if poll.skip == 0 {
+                gaps.push(skipped);
+                skipped = 0;
+            } else {
+                skipped += 1;
+            }
+
+            poll.wait(|| false);
+        }
+
+        assert_eq!(gaps, [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 512]);
+
+        // A listing that is already there needs no poll and says nothing
+        // about whether polling would pay off.
+        let skip = poll.skip;
+        poll.wait(|| true);
+        assert_eq!((poll.skip, poll.penalty), (skip, MAX_SKIPPED_POLLS));
+
+        // Skipped waits look once. The next poll sees the listing arrive.
+        for _ in 0..skip {
+            let looks = Cell::new(0);
+            poll.wait(|| {
+                looks.set(looks.get() + 1);
+                false
+            });
+            assert_eq!(looks.get(), 1);
+        }
+
+        let looks = Cell::new(0);
+        poll.wait(|| {
+            looks.set(looks.get() + 1);
+            looks.get() == 2
+        });
+        assert_eq!((poll.skip, poll.penalty), (0, 0));
     }
 }

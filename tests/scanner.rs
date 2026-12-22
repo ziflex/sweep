@@ -169,6 +169,60 @@ fn deterministic_across_worker_counts() {
     }
 }
 
+/// The coordinator polls briefly for the next listing before it blocks.
+/// Whether polls succeed depends on the schedule: a chain delivers one
+/// listing at a time, and a gated read leaves nothing to receive. Neither
+/// may show in the result.
+#[test]
+fn deterministic_whether_listings_arrive_at_once_or_late() {
+    let tree = || {
+        let fs = Arc::new(rich_fs());
+        let mut chain = String::from("/data/chain");
+
+        for level in 0..40 {
+            chain.push_str("/d");
+            fs.file(&format!("{chain}/f"), level, 4096);
+        }
+
+        fs
+    };
+
+    let o = opts(&["/data"]);
+    let fs = tree();
+    let reference = dump(
+        &Engine::new(fs.clone(), 1)
+            .scan(&o, &CancelToken::new(), None)
+            .unwrap(),
+    );
+    let reads = fs.opened().len();
+
+    for workers in [1, 2, 3, 8, 32] {
+        let engine = Engine::new(tree(), workers);
+        let got = engine.scan(&o, &CancelToken::new(), None).unwrap();
+        assert_eq!(dump(&got), reference, "workers={workers}");
+
+        let fs = tree();
+        let mut gate = fs.gate("/data/wide");
+        let engine = Arc::new(Engine::new(fs.clone(), workers));
+        let handle = engine.spawn_scan(o.clone());
+        gate.entered.recv().unwrap();
+
+        if workers > 1 {
+            // Once every other directory is read, the coordinator waits for
+            // the gated one alone.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while fs.opened().len() + 1 < reads {
+                assert!(Instant::now() < deadline, "workers={workers}");
+                std::thread::yield_now();
+            }
+        }
+
+        gate.release();
+        let got = handle.join().unwrap();
+        assert_eq!(dump(&got), reference, "gated, workers={workers}");
+    }
+}
+
 #[test]
 fn hard_links_counted_once_first_path_owns() {
     let fs = MemFs::new();
@@ -1254,6 +1308,58 @@ fn progress_phases_are_ordered_and_done_is_last() {
     let last = seen.last().unwrap();
     assert!(last.done && last.phase == Phase::Complete);
     assert_eq!(last.entries, r.totals().entries());
+}
+
+/// Listings that are ready to receive must not starve the progress ticks.
+/// The ticker is always due here, and each snapshot holds the coordinator
+/// until every outstanding directory was opened. Nearly all their listings
+/// are then waiting, so a coordinator that drained them first would commit
+/// that many before the next snapshot.
+#[test]
+fn progress_ticks_take_turns_with_waiting_listings() {
+    const WORKERS: usize = 8;
+    let fs = Arc::new(MemFs::new());
+
+    for d in 0..400 {
+        fs.file(&format!("/r/d{d}/f"), 1, 4096);
+    }
+
+    let mut o = opts(&["/r"]);
+    o.progress_interval = Duration::from_nanos(1);
+
+    let mut held_at = None;
+    let mut committed = Vec::new();
+
+    let mut cb = |p: &Progress| {
+        if let Some(dirs_read) = held_at.take() {
+            committed.push(p.dirs_read - dirs_read);
+        }
+
+        if p.phase != Phase::Traversing || p.in_flight < WORKERS {
+            return;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        while fs.opened().len() < p.dirs_read as usize + p.in_flight {
+            assert!(Instant::now() < deadline, "outstanding reads never ran");
+            std::thread::yield_now();
+        }
+
+        held_at = Some(p.dirs_read);
+    };
+
+    let r = Engine::new(fs.clone(), WORKERS)
+        .scan(&o, &CancelToken::new(), Some(&mut cb))
+        .unwrap();
+    assert!(r.complete());
+
+    // A tick wins about half of the turns, so four listings in a row are rare.
+    let prompt = committed
+        .iter()
+        .filter(|&&n| n < WORKERS as u64 / 2)
+        .count();
+    assert!(prompt > committed.len() / 2, "{committed:?}");
 }
 
 /// Cancellation that arrives while the result is being finalized does not

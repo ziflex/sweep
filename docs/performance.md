@@ -144,6 +144,53 @@ worker in addition to the running one), a single worker waited for the
 coordinator after every directory: 1.76 s at 1 worker (25% slower than Go) and
 0.93 s at the old default of 16.
 
+## Listing hand-over
+
+Each directory listing passes from a worker to the coordinator. On Linux the
+coordinator used to block for nearly every one. It now polls for at most
+50 µs first, and failed polls back off (`ListingPoll` in
+`src/scanner/coordinator.rs`).
+
+Measured on an ext4 disk in an arm64 Lima VM (4 vCPUs, kernel 7.0, Apple M2
+Max host in normal desktop use), warm cache, `--depth 0 --no-progress --json`.
+Both builds ran in random order in every round. The ratio is the median of the
+per-round wall ratios with a bootstrap 95% interval. Switches are voluntary
+context switches (`ru_nvcsw`).
+
+| Fixture | Workers | Rounds | Before (ms) | After (ms) | Ratio | Switches |
+|---|---:|---:|---:|---:|---:|---:|
+| tree | 4 (default) | 21 | 224.5 | 156.7 | 0.67 (0.63–0.70) | 19,470 → 1,409 |
+| tree | 2 | 11 | 671.1 | 211.0 | 0.31 (0.30–0.33) | 41,917 → 451 |
+| tree | 1 | 11 | 1,715.8 | 355.2 | 0.21 (0.20–0.24) | 73,987 → 175 |
+| deep | 4 (default) | 21 | 24.0 | 11.2 | 0.46 (0.44–0.50) | 822 → 439 |
+| deep | 1 | 21 | 23.1 | 5.4 | 0.24 (0.22–0.26) | 807 → 71 |
+| wide | 4 (default) | 21 | 250.1 | 254.8 | 1.01 (0.99–1.03) | 17 → 18 |
+| tree, pinned to 1 CPU | 1 | 11 | 524.7 | 513.7 | 0.99 (0.98–1.03) | 74,880 → 74,857 |
+
+* **The hand-over was the cost, not the safety checks.** In an experiment
+  that read directories on the coordinator thread, tree took 326 ms instead of
+  1,838 ms at one worker: about 40 µs per directory. Leaving out the second
+  `openat2`, its `close` and `fstatfs` saved another 23 ms, 0.6 µs per
+  directory. The checks stay.
+* **Rejected: draining every waiting listing per wake-up** changed nothing.
+  The coordinator was asleep between listings, not behind on them.
+* **Rejected: more queued jobs per worker** helped at one worker (0.2–0.5)
+  and barely at the default (0.91–0.98).
+* **Rejected: a poll without backoff.** Spinning was 4.6 times slower on one
+  CPU. Yielding instead was faster there, but with every CPU busy it took a
+  deep chain from 26 ms to 1,027 ms, because each yield gives up a time slice.
+  With backoff and four busy loops on the four CPUs, tree took 1.00
+  (0.99–1.01) at one worker and 0.78 (0.69–0.87) at the default, and deep
+  1.06 (0.96–1.12) at the default.
+* **macOS does not poll.** Over 80 rounds of tree at the default of 8 workers
+  polling was 3% slower (1.030, 1.014–1.039) and used about 9% more CPU,
+  although it was 17% faster at 1 and 4 workers. Without it the same
+  comparison gives 1.00 (0.97–1.02).
+
+The wake-up cost depends on the host. A virtual CPU that went idle is
+expensive to wake, so expect a smaller gain on bare metal, which was not
+measured. Neither was x86-64.
+
 ## Overlapping roots
 
 Tree fixture as four roots (the root, two nested directories, and a duplicate):

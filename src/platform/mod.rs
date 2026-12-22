@@ -466,6 +466,12 @@ pub trait Provider: Send + Sync + 'static {
     /// An open directory. Dropping it releases the underlying descriptor.
     type Dir: DirReader;
 
+    /// Whether the scanner polls briefly for the next listing before it
+    /// blocks. Worth it where blocking and waking a thread costs more than
+    /// reading a small directory. Set it from measurements only (see
+    /// docs/performance.md, *Listing hand-over*).
+    const POLL_LISTINGS: bool = false;
+
     /// Resolves a requested root: makes it absolute, resolves symbolic links
     /// in every component **except the last**, and `lstat`s the result.
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError>;
@@ -494,6 +500,8 @@ pub trait Provider: Send + Sync + 'static {
 /// that mutate an in-memory filesystem while an engine scans it).
 impl<P: Provider> Provider for std::sync::Arc<P> {
     type Dir = P::Dir;
+
+    const POLL_LISTINGS: bool = P::POLL_LISTINGS;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
         (**self).resolve_root(path)

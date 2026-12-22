@@ -168,7 +168,15 @@ impl<P: Provider> Engine<P> {
         if opts.roots.is_empty() {
             return Err(ScanError::NoRoots);
         }
-        Coordinator::new(opts, cancel.clone(), self.workers, &self.jobs).run(progress)
+
+        Coordinator::new(
+            opts,
+            cancel.clone(),
+            self.workers,
+            &self.jobs,
+            P::POLL_LISTINGS,
+        )
+        .run(progress)
     }
 
     /// Runs `f` on the engine's fixed pool and waits for its result, or

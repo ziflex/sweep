@@ -378,6 +378,9 @@ report::units::tests::size_parse
 C formatting-spread Compare timestamps with the replaced formatter over a wide fixed walk of safe integer arithmetic. The edge comparison and rfc3339 stay under Miri.
 report::units::tests::rfc3339_matches_reference_over_the_range
 
+A listing-poll Decide when the scan coordinator polls for a listing: failed polls double the waits skipped up to a bound, a success resets them, and a listing that is already there changes nothing.
+scanner::coordinator::tests::failed_polls_back_off_until_one_succeeds
+
 A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.
 scanner::exclude::tests::bad_patterns
 scanner::exclude::tests::go_filepath_match_cases

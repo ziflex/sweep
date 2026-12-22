@@ -770,6 +770,9 @@ impl DirReader for MemDir {
 impl Provider for MemFs {
     type Dir = MemDir;
 
+    /// Exercises polling on every host.
+    const POLL_LISTINGS: bool = true;
+
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
         #[cfg(test)]
         self.stats.reads.fetch_add(1, Ordering::SeqCst);
