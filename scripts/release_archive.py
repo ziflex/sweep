@@ -808,9 +808,10 @@ def render_notices(version, target, inventory, sources, std_text, fallbacks, loc
 # --ignore-missing would accept a check of some other file. The digest length
 # matters because shasum picks its algorithm from it.
 VERIFY = """\
-awk -v name=@ARCHIVE@ '
-  $2 == name { rows++; row = $0; digest = $1 }
-  END { if (rows == 1 && length(digest) == 64) print row }
+LC_ALL=C awk -v name=@ARCHIVE@ '
+  length($1) != 64 || $0 !~ /^[0-9a-f]+  [A-Za-z0-9._-]+$/ { bad = 1 }
+  $2 == name { rows++; row = $0 }
+  END { if (!bad && rows == 1) print row }
 ' SHA256SUMS | @SHA256@ -c -"""
 
 # Exact commands from INSTALL.txt. The rehearsal runs these strings, and

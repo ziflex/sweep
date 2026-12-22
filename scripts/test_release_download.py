@@ -14,12 +14,13 @@ import tempfile
 import textwrap
 import unittest
 
+from draft_smoke import pack, payload
 import release_archive as archive
 from release_archive import LINUX_ARM64, LINUX_X86_64, MACOS, SUMS, TARGETS, sha256
 from release_candidate import SYSTEM_PATH, refusals
 import release_draft
 from test_release_archive import REVISION, VERSION
-from test_release_draft import TESTED, pack, payload
+from test_release_draft import TESTED
 
 ROOT = Path(__file__).resolve().parents[1]
 # These commands use tools of one system, so each system runs its own.

@@ -5,6 +5,10 @@ name: Package
 on:
   workflow_call:
     inputs:
+      records-only:
+        description: Keep the archive on its runner for a CI rehearsal without a transfer key
+        type: boolean
+        default: false
       max-parallel:
         description: Package jobs that may run at the same time
         type: number
@@ -66,13 +70,27 @@ jobs:
           cd "$RUNNER_TEMP/package"
           digest=$(shasum -a 256 < record.json)
           echo "$TARGET=${digest%% *}" | tee -a "$GITHUB_OUTPUT"
-      # The private report and the symbols stay on the runner.
+      # Repository readers can download every artifact. Never upload from
+      # the package directory itself, even on a tag.
+      - name: Stage the public record and, when configured, the encrypted archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          RECORDS_ONLY: ${{ inputs.records-only }}
+          SWEEP_PACKAGE_CERT: ${{ vars.SWEEP_PACKAGE_CERT }}
+        run: |
+          if [[ "$RUNNER_OS" == macOS && "$RECORDS_ONLY" == false ]]; then
+            prefix=$(brew --prefix openssl@3)
+            export PATH="$prefix/bin:$PATH"
+          fi
+          mode=()
+          if [[ "$RECORDS_ONLY" == true ]]; then mode=(--records-only); fi
+          python3 -B scripts/release_transfer.py --stage "$TARGET" "${mode[@]}" \
+            "$RUNNER_TEMP/package" "$RUNNER_TEMP/transfer"
       - uses: actions/upload-artifact@v7
         with:
           name: package-${{ matrix.target }}
-          path: |
-            ${{ runner.temp }}/package/sweep-*-${{ matrix.target }}.*
-            ${{ runner.temp }}/package/record.json
+          path: ${{ runner.temp }}/transfer/
           if-no-files-found: error
           overwrite: true
           retention-days: 1

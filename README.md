@@ -261,18 +261,20 @@ the archive before extracting it. Replace `VERSION` with the release's version.
 On macOS:
 
 ```sh
-awk -v name=sweep-VERSION-aarch64-apple-darwin.zip '
-  $2 == name { rows++; row = $0; digest = $1 }
-  END { if (rows == 1 && length(digest) == 64) print row }
+LC_ALL=C awk -v name=sweep-VERSION-aarch64-apple-darwin.zip '
+  length($1) != 64 || $0 !~ /^[0-9a-f]+  [A-Za-z0-9._-]+$/ { bad = 1 }
+  $2 == name { rows++; row = $0 }
+  END { if (!bad && rows == 1) print row }
 ' SHA256SUMS | shasum -a 256 -c -
 ```
 
 On Linux. For arm64, write `aarch64` in place of `x86_64`:
 
 ```sh
-awk -v name=sweep-VERSION-x86_64-unknown-linux-gnu.tar.gz '
-  $2 == name { rows++; row = $0; digest = $1 }
-  END { if (rows == 1 && length(digest) == 64) print row }
+LC_ALL=C awk -v name=sweep-VERSION-x86_64-unknown-linux-gnu.tar.gz '
+  length($1) != 64 || $0 !~ /^[0-9a-f]+  [A-Za-z0-9._-]+$/ { bad = 1 }
+  $2 == name { rows++; row = $0 }
+  END { if (!bad && rows == 1) print row }
 ' SHA256SUMS | sha256sum -c -
 ```
 

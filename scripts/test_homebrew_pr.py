@@ -271,6 +271,7 @@ class Baseline(Remote):
         source = rev(self.repo, "HEAD")
         for path in ("scripts/homebrew_pr.py", "scripts/release_archive.py",
                      "scripts/release_linux.py", "scripts/release_draft.py",
+                     "scripts/release_transfer.py",
                      ".github/workflows/package.yml", ".github/workflows/release.yml"):
             with self.subTest(path=path):
                 git(self.repo, "checkout", "-q", "--detach", source)

@@ -21,10 +21,16 @@ jobs:
           persist-credentials: false
       - name: Match the tag with the version in Cargo.toml
         shell: bash
+        env:
+          SWEEP_PACKAGE_CERT: ${{ vars.SWEEP_PACKAGE_CERT }}
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Expected tag v$version from Cargo.toml"
+            exit 1
+          fi
+          if [[ -z "$SWEEP_PACKAGE_CERT" ]]; then
+            echo "::error::Configure package transfer as described in docs/release-build.md"
             exit 1
           fi
 
@@ -49,7 +55,11 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           pattern: package-*
-          path: ${{ runner.temp }}/artifacts
+          path: ${{ runner.temp }}/transfer
+      - name: Decrypt the qualified packages
+        env:
+          SWEEP_PACKAGE_KEY: ${{ secrets.SWEEP_PACKAGE_KEY }}
+        run: python3 -B scripts/release_transfer.py --unseal "$RUNNER_TEMP/transfer" "$RUNNER_TEMP/artifacts"
       - name: Verify the three packages and create one draft
         env:
           GH_TOKEN: ${{ github.token }}

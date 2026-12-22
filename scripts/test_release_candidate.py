@@ -282,8 +282,10 @@ class Refusals(unittest.TestCase):
             for case, changed in cases.items():
                 good = f"{digests[name]}  {name}\n"
                 with self.subTest(name=name, case=case):
-                    self.assertNotEqual(changed.count(good), 1 if case not in (
-                        "conflicting row",) else 0)
+                    if case in ("conflicting row", "binary duplicate", "conflicting binary row"):
+                        self.assertEqual(changed.count(good), 1)
+                    else:
+                        self.assertNotEqual(changed.count(good), 1)
                     if case != "empty file":
                         for other in digests.keys() - {name}:
                             self.assertIn(f"{digests[other]}  {other}\n", changed)
@@ -316,6 +318,8 @@ class Container(unittest.TestCase):
         pulls = []
         with (patch.object(candidate.platform, "system", return_value="Linux"),
               patch.object(candidate.platform, "machine", return_value="x86_64") as machine,
+              # Model resolved Linux paths. On Darwin /tmp and /var link into /private.
+              patch.object(Path, "resolve", lambda path: path),
               patch.object(os, "geteuid", return_value=1000) as user,
               patch.object(candidate, "run", lambda *args: pulls.append(args[-1]))):
             host.labs = "/srv/runner/temp"
@@ -335,6 +339,18 @@ class Container(unittest.TestCase):
                 host.start()
             self.assertEqual(candidate.native_host().target, LINUX_ARM64)
         self.assertEqual(len(pulls), 2)
+
+    def test_linux_rejects_a_temporary_directory_through_an_alias(self):
+        host = candidate.Linux(LINUX_X86_64)
+        host.labs = "/srv/runner/alias"
+        with (patch.object(candidate.platform, "system", return_value="Linux"),
+              patch.object(candidate.platform, "machine", return_value="x86_64"),
+              patch.object(os, "geteuid", return_value=1000),
+              patch.object(Path, "resolve", return_value=Path("/tmp/runner")),
+              patch.object(candidate, "run") as run):
+            with self.assertRaisesRegex(Failure, "^TMPDIR outside /tmp$"):
+                host.start()
+            run.assert_not_called()
 
     def test_smoke_requires_the_executed_case(self):
         host = candidate.Linux(LINUX_X86_64)

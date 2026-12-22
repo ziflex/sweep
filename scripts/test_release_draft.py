@@ -9,21 +9,22 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import draft_smoke
-from draft_smoke import CREATE, REPO, Simulation
+from draft_smoke import CREATE, REPO, Simulation, pack, payload
 import release_archive as archive
 from release_archive import (LINUX_ARM64, LINUX_X86_64, MACOS, RECORD, SUMS, TARGETS, Failure,
                              sha256)
 import release_draft
 from release_draft import ARTIFACT, GitHub, Unfinished
 import release_homebrew
-import release_linux as linux
-from test_release_archive import REVISION, VERSION, WEAKENING, entry, macho, write_zip
-from test_release_linux import MTIME, elf
+import release_transfer as transfer
+from test_release_archive import REVISION, VERSION, WEAKENING, macho
+from test_release_linux import elf
 
 ROOT = Path(__file__).resolve().parents[1]
 TAG = f"v{VERSION}"
@@ -35,30 +36,6 @@ TESTED = {
     LINUX_X86_64: "Ubuntu 22.04.5 LTS userland with glibc 2.35 and Debian GNU/Linux 13 (trixie) "
                   "with glibc 2.41, both on Linux 6.12.0",
 }
-
-
-def payload(target, revision=REVISION, obligations="None.\n", **change):
-    return {
-        "sweep": macho() if target == MACOS else elf(target),
-        "LICENSE": b"MIT License\n",
-        "INSTALL.txt": f"Sweep\n\nBuilt from commit {revision}.\n".encode(),
-        "THIRD-PARTY-NOTICES.txt":
-            (archive.OPEN_SECTION + obligations + archive.CRATES_SECTION).encode(),
-        **change,
-    }
-
-
-def pack(target, version, members, path):
-    package = archive.package_name(version, target)
-    if target == MACOS:
-        write_zip(path, [entry(package + "/", mode=0o755, kind=0o040000),
-                         *(entry(f"{package}/{name}", members[name], mode)
-                           for name, mode in archive.MODES.items())])
-        return
-    with tempfile.TemporaryDirectory() as top:
-        for name, data in members.items():
-            (Path(top) / name).write_bytes(data)
-        path.write_bytes(linux.pack(Path(top), version, target, MTIME))
 
 
 class Release(unittest.TestCase):
@@ -123,6 +100,90 @@ class Release(unittest.TestCase):
     def draft(self, github=None):
         """What main() does once it knows the tag."""
         return release_draft.draft(GitHub(REPO, github or self.github), self.assemble())
+
+
+class Transfer(Release):
+    def stage(self, cert):
+        uploads = self.temp / "transfer"
+        uploads.mkdir()
+        for target in TARGETS:
+            source = self.directory(target)
+            (source / "private-report").write_text("private")
+            dest = uploads / source.name
+            transfer.stage(source, dest, self.path(target).name, cert)
+            expected = {RECORD} if cert is None else {RECORD, transfer.ENVELOPE}
+            self.assertEqual(set(os.listdir(dest)), expected)
+            self.assertEqual(sha256((dest / RECORD).read_bytes()), self.qualified[target.triple])
+        return uploads
+
+    def test_public_rehearsal_checks_only_records_before_assembling_fixtures(self):
+        with patch.object(transfer, "cms", side_effect=AssertionError("unexpected transfer")):
+            uploads = self.stage(None)
+        with redirect_stdout(io.StringIO()) as out:
+            draft_smoke.rehearse_records(uploads, self.temp / "simulation", self.qualified)
+        self.assertEqual(out.getvalue().count("Qualified on its native runner"), len(TARGETS))
+        self.assertIn("synthetic", out.getvalue())
+        self.assertIn("Homebrew validation accepts", out.getvalue())
+        with self.assertRaisesRegex(Failure, "artifact files"):
+            release_draft.assemble(uploads, self.temp / "release", REPO, VERSION, REVISION,
+                                   self.qualified)
+        directory = uploads / self.directory(TARGETS[0]).name
+        with redirect_stdout(io.StringIO()):
+            (directory / RECORD).write_bytes(b"{}")
+            with self.assertRaisesRegex(Failure, "record differs"):
+                draft_smoke.rehearse_records(uploads, self.temp / "changed", self.qualified)
+            (directory / self.path(TARGETS[0]).name).touch()
+            with self.assertRaisesRegex(Failure, "artifact files"):
+                draft_smoke.rehearse_records(uploads, self.temp / "extra", self.qualified)
+
+    def test_only_envelopes_and_records_reach_the_artifact_store(self):
+        envelopes = {}
+
+        def openssl(args, *, input, capture_output):
+            self.assertTrue(capture_output)
+            self.assertEqual(args[:3], ["openssl", "cms", "-binary"])
+            self.assertIn("/dev/stdin", args)
+            data = Path(args[args.index("-in") + 1]).read_bytes()
+            if "-encrypt" in args:
+                self.assertEqual(input, b"certificate")
+                result = sha256(data).encode()
+                envelopes[result] = data
+            else:
+                self.assertIn("-decrypt", args)
+                self.assertEqual(input, b"private key")
+                result = envelopes[data]
+            return subprocess.CompletedProcess(args, 0, result)
+
+        restored = self.temp / "restored"
+        with patch.object(transfer.subprocess, "run", openssl):
+            uploads = self.stage("certificate")
+            transfer.unseal(uploads, restored, VERSION, "private key")
+        assembly = release_draft.assemble(restored, self.temp / "release", REPO, VERSION,
+                                          REVISION, self.qualified)
+        for package in assembly.packages:
+            self.assertEqual(package.data, self.path(package.target).read_bytes())
+
+    def test_missing_or_failed_encryption_never_stages_plaintext(self):
+        failure = subprocess.CompletedProcess([], 1, b"partial output")
+        for cert in ("", "bad"):
+            dest = self.temp / ("stage-" + cert)
+            with self.subTest(cert=cert), patch.object(transfer.subprocess, "run", return_value=failure):
+                with self.assertRaises(Failure):
+                    transfer.stage(self.directory(MACOS), dest, self.path(MACOS).name, cert)
+                self.assertFalse(os.listdir(dest))
+
+    def test_no_fallback_for_plaintext_missing_key_or_failed_decryption(self):
+        with self.assertRaisesRegex(Failure, "expected encrypted package"):
+            transfer.unseal(self.artifacts, self.temp / "plaintext", VERSION, "key")
+        with patch.object(transfer, "cms", return_value=b"envelope"):
+            uploads = self.stage("certificate")
+        failure = subprocess.CompletedProcess([], 1, b"partial output")
+        for key in ("", "wrong"):
+            dest = self.temp / ("unseal-" + key)
+            with self.subTest(key=key), patch.object(transfer.subprocess, "run", return_value=failure):
+                with self.assertRaises(Failure):
+                    transfer.unseal(uploads, dest, VERSION, key)
+                self.assertFalse(os.listdir(dest))
 
 
 class Assembly(Release):
@@ -328,8 +389,15 @@ class Draft(Release):
         valid = [[]], {"sha": REVISION}
         for case, answers in {
             "release list": [(1, None)], "no JSON": [(0, None)], "object": [(0, {"a": 1})],
+            "empty object": [(0, {})], "empty page object": [(0, [{}])],
+            "no pages": [(0, [])], "string": [(0, "")], "null page": [(0, [None])],
+            "bad second page": [(0, [[], {}])],
+            "null tag": [(0, [[dict(id=9, tag_name=None, draft=True, assets=[])]])],
+            "blank tag": [(0, [[dict(id=9, tag_name=" ", draft=True, assets=[])]])],
+            "bad asset": [(0, [[dict(id=9, tag_name="v1", draft=False, assets=[{}])]])],
             "unnamed release": [(0, [[{}]])], "tag": [(0, valid[0]), (1, None)],
             "tag without commit": [(0, valid[0]), (0, {})],
+            "invalid commit": [(0, valid[0]), (0, {"sha": ""})],
             "tag list": [(0, valid[0]), (0, [])],
         }.items():
             calls = []
@@ -350,6 +418,8 @@ class Draft(Release):
         self.assertRegex(str(caught.exception), category)
         self.assertEqual(len(github.writes), 1)
         self.assertNotIn(str(self.temp), str(caught.exception) + caught.exception.recovery)
+        self.assertIn("Leave existing releases and drafts intact", caught.exception.recovery)
+        self.assertNotRegex(caught.exception.recovery.lower(), r"delete|remove|cleanup-tag")
         # Whatever is left blocks another attempt instead of being replaced.
         if github.releases:
             left = copy.deepcopy(github.releases)
@@ -365,10 +435,8 @@ class Draft(Release):
                 recovery = self.unfinished(
                     Interrupted(TAG, REVISION, at=at),
                     re.escape("incomplete draft (missing " + ", missing ".join(names[at:]) + ")"))
-                self.assertIn(f"gh api --method DELETE repos/{REPO}/releases/1001", recovery)
-                self.assertIn("This keeps the tag", recovery)
-                self.assertIn("re-run the failed job", recovery)
-                self.assertNotIn("cleanup-tag", recovery)
+                self.assertIn("Draft ID 1001", recovery)
+                self.assertIn("Do not publish or retry", recovery)
         self.assertEqual(sum(call.args[0] for call in self.sleep.call_args_list),
                          4 * sum(release_draft.CONFIRM_DELAYS))
 
@@ -396,29 +464,39 @@ class Draft(Release):
                 assets.append(dict(assets[0], id=1, name="other.zip"))
                 return answer
 
-        class Published(Simulation):
-            def create(self, *args):
-                answer = super().create(*args)
-                self.releases[0]["draft"] = False
-                return answer
-
         first, second, *_ = archive.asset_names(VERSION)
         for simulation, problem in ((Damaged, f"different bytes in {SUMS}"),
                                     (Starting, f"unfinished upload of {second}"),
                                     (Undigested, f"different bytes in {first}"),
-                                    (Extra, "unexpected other.zip"), (Published, "not a draft")):
+                                    (Extra, "unexpected other.zip")):
             with self.subTest(problem=problem):
                 self.unfinished(simulation(TAG, REVISION),
                                 re.escape(f"incomplete draft ({problem})"))
 
-    def test_nothing_was_created(self):
+    def test_no_visible_release_does_not_prove_absence(self):
         class Rejected(Simulation):
             def create(self, *args):
                 return self.answer(1)
 
-        recovery = self.unfinished(Rejected(TAG, REVISION), "^no draft was created$")
-        self.assertIn("nothing to remove", recovery)
-        self.assertNotIn("DELETE", recovery)
+        recovery = self.unfinished(Rejected(TAG, REVISION), "^no release visible after upload$")
+        self.assertIn("Inspect", recovery)
+
+    def test_published_release_or_concurrent_draft_requires_inspection(self):
+        class Published(Simulation):
+            def create(self, *args):
+                answer = super().create(*args)
+                self.publish()
+                return answer
+
+        class Concurrent(Simulation):
+            def create(self, *args):
+                self.releases.append(dict(id=905, tag_name=TAG, draft=True, assets=[]))
+                return self.answer(1)
+
+        recovery = self.unfinished(Published(TAG, REVISION), "release 1001 is already published")
+        self.assertNotIn("Draft ID", recovery)
+        recovery = self.unfinished(Concurrent(TAG, REVISION), "incomplete draft")
+        self.assertIn("Draft ID 905", recovery)
 
     def test_lost_response_and_late_listing_of_a_complete_draft(self):
         class Lost(Simulation):
@@ -470,7 +548,8 @@ class Draft(Release):
         github = Unreachable(TAG, REVISION)
         with self.assertRaisesRegex(Unfinished, "^could not confirm the draft$") as caught:
             self.draft(github)
-        self.assertIn("look for a draft", caught.exception.recovery)
+        self.assertIn("Inspect", caught.exception.recovery)
+        self.assertNotIn("remove", caught.exception.recovery)
         self.assertEqual(len(github.writes), 1)
 
 
@@ -506,19 +585,40 @@ class Command(Release):
             with self.subTest(env=env):
                 status, out = self.main(**env)
                 self.assertEqual(status, 1)
-                self.assertIn("FAIL · expected tag v9.8.7 from Cargo.toml. No draft", out)
+                self.assertIn("FAIL · expected tag v9.8.7 from Cargo.toml. This job did not attempt", out)
         self.assertEqual(self.github.calls, [])
 
     def test_failures_explain_what_to_do(self):
         self.package(LINUX_ARM64, revision=OTHER)
         status, out = self.main()
         self.assertEqual((status, self.github.calls), (1, []))
-        self.assertIn(f"FAIL · mixed revisions ({LINUX_ARM64.triple}). No draft was created.", out)
+        self.assertIn(f"FAIL · mixed revisions ({LINUX_ARM64.triple}). This job did not attempt", out)
         self.package(LINUX_ARM64)
         status, out = self.main(Interrupted(TAG, REVISION, at=2))
         self.assertEqual(status, 1)
-        self.assertIn("Nothing was replaced, deleted or published", out)
-        self.assertIn("releases/1001", out)
+        self.assertIn("Draft ID 1001", out)
+        self.assertNotIn("DELETE", out)
+
+    def test_malformed_readback_is_an_unknown_outcome(self):
+        class Broken(Simulation):
+            def lookup(self, path, paginated=False):
+                if self.writes and path.startswith("releases?"):
+                    return self.reply
+                return super().lookup(path, paginated)
+
+        release = dict(id=1001, tag_name=TAG, draft=True, assets=[])
+        for reply in ({}, [{}], [], [[dict(release, id=True)]], [[dict(release, draft=1)]],
+                      [[dict(release, published_at="2026-01-01")]],
+                      *([[dict(release, assets=assets)]] for assets in
+                        (None, {}, [{}], [None], [dict(name=[], size=1, state="uploaded")]))):
+            with self.subTest(reply=reply):
+                github = Broken(TAG, REVISION)
+                github.reply = reply
+                status, out = self.main(github)
+                self.assertEqual((status, len(github.writes), len(github.releases)), (1, 1, 1))
+                self.assertIn("could not confirm the draft", out)
+                self.assertIn("Inspect", out)
+                self.assertNotRegex(out, "nothing to remove|DELETE|did not attempt")
 
 
 class Homebrew(Release):
@@ -636,6 +736,29 @@ class Workflows(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertNotIn("gh release", text)
                 self.assertEqual("scripts/release_draft.py" in text, name == "release.yml")
+
+    def test_uploads_are_staged_and_tags_always_require_encryption(self):
+        package = self.texts["package.yml"]
+        self.assertIn("scripts/release_transfer.py --stage", package)
+        self.assertIn("vars.SWEEP_PACKAGE_CERT", package)
+        self.assertNotIn("SWEEP_PACKAGE_KEY", package)
+        self.assertEqual(package.count("actions/upload-artifact"), 1)
+        upload = package.split("actions/upload-artifact")[1]
+        self.assertIn("path: ${{ runner.temp }}/transfer/\n", upload)
+        self.assertNotIn("/package/", upload)
+        release = self.texts["release.yml"]
+        self.assertNotIn("records-only", release)
+        self.assertIn('[[ -z "$SWEEP_PACKAGE_CERT" ]]', release)
+        self.assertLess(release.index("--unseal"), release.index("scripts/release_draft.py"))
+        ci = self.texts["ci.yml"]
+        self.assertIn("github.ref != 'refs/heads/main' || vars.SWEEP_PACKAGE_CERT == ''", ci)
+        self.assertIn("draft_smoke.py --records", ci)
+        self.assertIn("if: github.ref == 'refs/heads/main' && vars.SWEEP_PACKAGE_CERT != ''", ci)
+        for text in (ci, release):
+            before, draft = text.split("\n  draft:\n")
+            self.assertNotIn("secrets.SWEEP_PACKAGE_KEY", before)
+            self.assertEqual(draft.count("secrets.SWEEP_PACKAGE_KEY"), 1)
+            self.assertIn("scripts/release_transfer.py --unseal", draft)
 
     def test_tag_commit_is_what_gets_packaged(self):
         release = self.texts["release.yml"]

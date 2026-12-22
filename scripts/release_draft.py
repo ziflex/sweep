@@ -72,17 +72,13 @@ def inspect(path, version, target):
     return members
 
 
-def load(directory, target, qualified, version, revision):
-    """One transferred package, checked against the job that qualified it.
-
-    qualified is the record's digest. It arrives as a job output, so the
-    artifact cannot vouch for itself.
-    """
+def load_record(directory, target, qualified, version, revision, *, records_only=False):
+    """The digest arrives as a job output, so the artifact cannot vouch for itself."""
     where = target.triple
     name = archive.archive_name(version, target)
     try:
-        require(sorted(os.listdir(directory)) == sorted([name, RECORD]),
-                f"artifact files ({where})")
+        expected = {RECORD} if records_only else {name, RECORD}
+        require(set(os.listdir(directory)) == expected, f"artifact files ({where})")
         path = directory / RECORD
         require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 1 << 20,
                 f"qualification record ({where})")
@@ -94,6 +90,15 @@ def load(directory, target, qualified, version, revision):
     require(record["target"] == where, f"record for another target ({where})")
     require(record["version"] == version, f"mixed versions ({where})")
     require(record["revision"] == revision, f"mixed revisions ({where})")
+    require(record["archive"]["name"] == name, f"archive differs from its record ({where})")
+    return record
+
+
+def load(directory, target, qualified, version, revision):
+    """One transferred package, checked against the job that qualified it."""
+    where = target.triple
+    name = archive.archive_name(version, target)
+    record = load_record(directory, target, qualified, version, revision)
 
     data = archive.read_archive(directory / name)
     require(record["archive"] == {"name": name, "size": len(data), "sha256": sha256(data)},
@@ -136,11 +141,8 @@ def checksum_tool(directory):
     return checked.stdout.splitlines()
 
 
-def assemble(artifacts, output, repo, version, revision, qualified):
-    """Check all three packages, then write the four assets and the notes.
-
-    qualified maps each target triple to its record digest.
-    """
+def check_jobs(artifacts, qualified):
+    """Require one artifact and a separate record digest for each platform."""
     triples = [target.triple for target in TARGETS]
     for triple in triples:
         require(re.fullmatch("[0-9a-f]{64}", qualified.get(triple) or ""),
@@ -151,6 +153,11 @@ def assemble(artifacts, output, repo, version, revision, qualified):
     except OSError:
         raise Failure("package artifacts") from None
     require(found == sorted(ARTIFACT + triple for triple in triples), "package artifacts")
+
+
+def assemble(artifacts, output, repo, version, revision, qualified):
+    """Check all three packages, then write the four assets and the notes."""
+    check_jobs(artifacts, qualified)
     packages = tuple(load(artifacts / (ARTIFACT + target.triple), target, qualified[target.triple],
                           version, revision) for target in TARGETS)
 
@@ -196,6 +203,24 @@ def run_gh(*args):
     return subprocess.run(["gh", *args], capture_output=True)
 
 
+def check_release(release):
+    """Reject malformed entries before filtering the list by tag."""
+    require(isinstance(release, dict)
+            and isinstance(release.get("tag_name"), str)
+            and re.fullmatch(r"\S+", release["tag_name"])
+            and type(release.get("id")) is int and release["id"] > 0
+            and type(release.get("draft")) is bool
+            and (not release["draft"] or release.get("published_at") is None)
+            and isinstance(release.get("assets"), list), "GitHub lookup")
+    for asset in release["assets"]:
+        require(isinstance(asset, dict)
+                and isinstance(asset.get("name"), str) and asset["name"].strip()
+                and isinstance(asset.get("state"), str) and asset["state"].strip()
+                and type(asset.get("size")) is int and asset["size"] >= 0
+                and (asset.get("digest") is None or isinstance(asset["digest"], str)),
+                "GitHub lookup")
+
+
 class GitHub:
     """The few GitHub calls of a release. Rehearsals pass their own run."""
 
@@ -203,26 +228,34 @@ class GitHub:
         self.repo, self.run = repo, run or run_gh
 
     def get(self, path, *options):
-        result = self.run("api", *options, f"repos/{self.repo}/{path}")
-        require(result.returncode == 0, "GitHub lookup")
         try:
+            result = self.run("api", *options, f"repos/{self.repo}/{path}")
+            require(result.returncode == 0, "GitHub lookup")
             return json.loads(result.stdout)
-        except ValueError:
+        except (ValueError, OSError):
             raise Failure("GitHub lookup") from None
 
     def releases(self, tag):
         """Every release and unpublished draft for this tag."""
         pages = self.get("releases?per_page=100", "--paginate", "--slurp")
-        try:
-            return [release for page in pages for release in page if release["tag_name"] == tag]
-        except (KeyError, TypeError):
-            raise Failure("GitHub lookup") from None
+        # --slurp wraps even an empty result in a page: [[]]. An empty
+        # mapping also iterates zero times and must never authorize a write.
+        require(isinstance(pages, list) and pages, "GitHub lookup")
+        matches = []
+        for page in pages:
+            require(isinstance(page, list), "GitHub lookup")
+            for release in page:
+                check_release(release)
+                if release["tag_name"] == tag:
+                    matches.append(release)
+        return matches
 
     def commit(self, tag):
         # The full ref peels annotated and signed tags. The tags/ shorthand
         # answers 422 for them.
         found = self.get(f"commits/refs/tags/{tag}")
-        require(isinstance(found, dict) and isinstance(found.get("sha"), str), "GitHub lookup")
+        require(isinstance(found, dict) and isinstance(found.get("sha"), str)
+                and archive.REVISION.fullmatch(found["sha"]), "GitHub lookup")
         return found["sha"]
 
     def create_draft(self, assembly):
@@ -234,9 +267,9 @@ class GitHub:
 
 def differences(release, assembly):
     """What an uploaded draft lacks or has beyond the verified files."""
-    found = [] if release.get("draft") is True else ["not a draft"]
+    found = []
     uploaded = {}
-    for asset in release.get("assets", []):
+    for asset in release["assets"]:
         if asset["name"] in uploaded or asset["name"] not in assembly.assets:
             found.append(f"unexpected {asset['name']}")
         uploaded[asset["name"]] = asset
@@ -251,26 +284,12 @@ def differences(release, assembly):
     return found
 
 
-RETRY = """Then re-run the failed job of this workflow run. The package artifacts expire after
-one day. After that, re-run all jobs."""
-
-
 class Unfinished(Failure):
     """A write was attempted. The maintainer has to look before any retry."""
 
     def __init__(self, category, recovery):
         super().__init__(category)
         self.recovery = recovery
-
-
-def removal(github, release):
-    return f"""\
-1. Open https://github.com/{github.repo}/releases and find draft {release['id']}.
-   Do not publish it. Check that it holds nothing you want to keep.
-2. Remove only that draft. This keeps the tag:
-
-       gh api --method DELETE repos/{github.repo}/releases/{release['id']}
-"""
 
 
 def draft(github, assembly):
@@ -283,44 +302,41 @@ def draft(github, assembly):
             "the tag no longer points to the packaged commit")
 
     code = github.create_draft(assembly)
-    # gh can fail after GitHub accepted the draft, and stop between uploads.
-    # Only what GitHub reports now decides the outcome.
+    # A tag match cannot prove ownership, even after a successful command.
+    # Another writer could have raced us or published during confirmation.
+    inspect = (f"Inspect https://github.com/{github.repo}/releases for {tag} (gh exit {code}). "
+               "Compare the tag, author and files with the run summary. "
+               "Leave existing releases and drafts intact. Do not publish or retry until "
+               "the outcome is clear.")
     try:
         for delay in CONFIRM_DELAYS:
             time.sleep(delay)
             found = github.releases(tag)
-            problems = differences(found[0], assembly) if len(found) == 1 else None
-            if problems == []:
+            if not found:
+                continue
+            if len(found) > 1 or not found[0]["draft"]:
+                break
+            problems = differences(found[0], assembly)
+            if not problems:
                 break
         moved = github.commit(tag) != assembly.revision
     except Failure:
-        raise Unfinished("could not confirm the draft", f"""\
-An upload was attempted for {tag} (gh exit {code}), but GitHub did not answer.
-1. Open https://github.com/{github.repo}/releases and look for a draft of {tag}.
-2. If there is one, remove only that draft and keep the tag.
-{RETRY}
-""") from None
+        raise Unfinished("could not confirm the draft", inspect) from None
     if not found:
-        raise Unfinished("no draft was created", f"""\
-GitHub has no release or draft for {tag} (gh exit {code}). There is nothing to remove.
-{RETRY}
-""")
+        raise Unfinished("no release visible after upload", inspect)
     if len(found) > 1:
         ids = ", ".join(str(release["id"]) for release in found)
-        raise Unfinished("more than one release for the tag", f"""\
-Releases {ids} all name {tag}. Something else created one during this run.
-Do not publish any of them. Decide which to keep before another attempt.
-""")
-    if problems:
-        raise Unfinished("incomplete draft (" + ", ".join(problems) + ")",
-                         removal(github, found[0]) + RETRY + "\n")
+        raise Unfinished("more than one release for the tag", f"Release IDs {ids}. {inspect}")
+    release = found[0]
+    if not release["draft"]:
+        raise Unfinished(f"release {release['id']} is already published", inspect)
+    inspect = f"Draft ID {release['id']}. {inspect}"
     if moved:
-        raise Unfinished("the tag moved while the draft was created", removal(github, found[0])
-                         + f"""\
-3. Find out why {tag} moved. Its packages come from {assembly.revision}.
-   Do not re-run this workflow until the tag names the commit you want to release.
-""")
-    return found[0]
+        raise Unfinished("the tag moved while the draft was created",
+                         f"{inspect} Do not re-run until the tag points at {assembly.revision}.")
+    if problems:
+        raise Unfinished("incomplete draft (" + ", ".join(problems) + ")", inspect)
+    return release
 
 
 def report(text):
@@ -356,11 +372,10 @@ def main():
         report(f"Draft {release['id']} for {tag} holds exactly these "
                f"{len(assembly.assets)} files. Review and publish it by hand.")
     except Unfinished as error:
-        report(f"FAIL · {error}\n\nNothing was replaced, deleted or published. "
-               f"To recover:\n\n{error.recovery}")
+        report(f"FAIL · {error}\n\n{error.recovery}")
         return 1
     except Failure as error:
-        report(f"FAIL · {error}. No draft was created.")
+        report(f"FAIL · {error}. This job did not attempt an upload.")
         return 1
     return 0
 

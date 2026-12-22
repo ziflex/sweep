@@ -137,10 +137,12 @@ def inspect_tar(path, version, target, roots, approved=None):
     require(not found.keys() - expected, "unexpected member")
     require(next(iter(found)) == package + "/", "archive layout")
     kind, mode, data = found.pop(package + "/")
+    require(kind == tarfile.DIRTYPE, "member type")
     require(mode == DIRECTORY_MODE and not data, "member mode")
     members = {}
     for name, (kind, mode, data) in found.items():
         member = name.split("/", 1)[1]
+        require(kind == tarfile.REGTYPE, "member type")
         require(mode == MODES[member], f"member mode ({member})")
         require(0 < len(data) <= MAX_MEMBER.get(member, MAX_TEXT), "member size")
         members[member] = data

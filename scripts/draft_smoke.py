@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse the release draft with the real packages and a simulated GitHub.
+"""Rehearse the release draft with qualified packages or fixtures and a simulated GitHub.
 
 Nothing here can reach GitHub. The stand-in answers the same `gh` calls from
 memory and records them, and test_release_draft.py uses it for failures.
@@ -13,15 +13,43 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from unittest.mock import patch
 
 import release_archive as archive
-from release_archive import Failure, require, sha256
+from release_archive import MACOS, Failure, require, sha256
 import release_draft
 import release_homebrew
+import release_linux as linux
+from test_release_archive import REVISION, entry, macho, write_zip
+from test_release_linux import MTIME, elf
 
 REPO = release_homebrew.REPO
 CREATE = ("release", "create")
+
+
+def payload(target, revision=REVISION, obligations="None.\n", **change):
+    return {
+        "sweep": macho() if target == MACOS else elf(target),
+        "LICENSE": b"MIT License\n",
+        "INSTALL.txt": f"Sweep\n\nBuilt from commit {revision}.\n".encode(),
+        "THIRD-PARTY-NOTICES.txt":
+            (archive.OPEN_SECTION + obligations + archive.CRATES_SECTION).encode(),
+        **change,
+    }
+
+
+def pack(target, version, members, path):
+    package = archive.package_name(version, target)
+    if target == MACOS:
+        write_zip(path, [entry(package + "/", mode=0o755, kind=0o040000),
+                         *(entry(f"{package}/{name}", members[name], mode)
+                           for name, mode in archive.MODES.items())])
+        return
+    with tempfile.TemporaryDirectory() as top:
+        for name, data in members.items():
+            (Path(top) / name).write_bytes(data)
+        path.write_bytes(linux.pack(Path(top), version, target, MTIME))
 
 
 class Simulation:
@@ -143,13 +171,48 @@ def rehearse(artifacts, output, qualified):
     print(f"Homebrew validation accepts the four assets in any order · proof {proofs.pop()}")
 
 
+def rehearse_records(records, output, qualified):
+    """CI without a transfer key checks real records and assembles only fixtures."""
+    version, revision = release_draft.checkout_identity()
+    release_draft.check_jobs(records, qualified)
+    for target in archive.TARGETS:
+        directory = records / (release_draft.ARTIFACT + target.triple)
+        record = release_draft.load_record(directory, target, qualified[target.triple], version,
+                                           revision, records_only=True)
+        print(f"Qualified on its native runner: {target.triple} · {record['archive']['sha256']}")
+
+    print("Record-only rehearsal. All following archive bytes and digests are synthetic.")
+    with tempfile.TemporaryDirectory() as lab:
+        fixtures = Path(lab)
+        digests = {}
+        for target in archive.TARGETS:
+            directory = fixtures / (release_draft.ARTIFACT + target.triple)
+            directory.mkdir()
+            members = payload(target, revision)
+            path = directory / archive.archive_name(version, target)
+            pack(target, version, members, path)
+            data = archive.record_bytes(
+                target, version, revision, path.name, path.read_bytes(),
+                {name: (len(raw), sha256(raw)) for name, raw in members.items()},
+                {"Tested": "synthetic fixture"})
+            (directory / archive.RECORD).write_bytes(data)
+            digests[target.triple] = sha256(data)
+        rehearse(fixtures, output, digests)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifacts", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--artifacts", type=Path)
+    source.add_argument("--records", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        rehearse(args.artifacts, args.output, json.loads(os.environ["QUALIFIED"]))
+        qualified = json.loads(os.environ["QUALIFIED"])
+        if args.records:
+            rehearse_records(args.records, args.output, qualified)
+        else:
+            rehearse(args.artifacts, args.output, qualified)
     except Failure as error:
         print(f"FAIL · {error}", file=sys.stderr)
         return 1

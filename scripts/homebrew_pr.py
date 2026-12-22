@@ -18,7 +18,7 @@ BOT = "github-actions[bot]"
 WEB = f"https://github.com/{REPO}"
 TOOLING = (".github/workflows/homebrew.yml", ".github/workflows/ci.yml",
            ".github/workflows/release.yml", ".github/workflows/package.yml",
-           "scripts/release_candidate.py", "scripts/release_draft.py",
+           "scripts/release_candidate.py", "scripts/release_draft.py", "scripts/release_transfer.py",
            "scripts/homebrew_smoke.py", "scripts/homebrew_pr.py",
            "scripts/release_homebrew.py", "scripts/release_archive.py",
            "scripts/release_linux.py")

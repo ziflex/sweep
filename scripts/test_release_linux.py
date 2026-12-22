@@ -382,6 +382,8 @@ class Gate(unittest.TestCase):
         # A file cannot stand in for the directory, nor the reverse.
         self.assertEqual(self.gate({**self.blocks(), "": header(PKG, mode=0o755)}),
                          "missing member")
+        regular = header(PKG + "/", mode=0o755, kind=tarfile.REGTYPE)
+        self.assertEqual(self.gate({**self.blocks(), "": regular}), "member type")
         folder = header(f"{PKG}/LICENSE", mode=0o755, kind=tarfile.DIRTYPE)
         self.assertEqual(self.gate(self.blocks(LICENSE=folder)), "missing member")
 

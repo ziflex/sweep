@@ -68,8 +68,10 @@ jobs:
           sw_vers
       - name: Benchmark harness controls (stand-in tools, no gdu, no timing thresholds)
         run: python3 -B scripts/test_bench_gdu.py
-      - name: Documented download commands (this system's awk, shasum and ditto)
-        run: python3 -B scripts/test_release_download.py
+      - name: Candidate controls and download commands (this system's awk, shasum and ditto)
+        run: |
+          python3 -B scripts/test_release_candidate.py
+          python3 -B scripts/test_release_download.py
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -168,10 +170,11 @@ jobs:
     uses: ./.github/workflows/package.yml
     with:
       max-parallel: 1
+      records-only: ${{ github.ref != 'refs/heads/main' || vars.SWEEP_PACKAGE_CERT == '' }}
 
   draft:
     needs: package
-    name: Release draft rehearsal (real packages, simulated GitHub)
+    name: Release draft rehearsal (simulated GitHub)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -180,13 +183,22 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           pattern: package-*
-          path: ${{ runner.temp }}/artifacts
+          path: ${{ runner.temp }}/transfer
+      - name: Decrypt real packages on configured main
+        if: github.ref == 'refs/heads/main' && vars.SWEEP_PACKAGE_CERT != ''
+        env:
+          SWEEP_PACKAGE_KEY: ${{ secrets.SWEEP_PACKAGE_KEY }}
+        run: python3 -B scripts/release_transfer.py --unseal "$RUNNER_TEMP/transfer" "$RUNNER_TEMP/artifacts"
       - name: Assemble the four files without a token or a release
         env:
           QUALIFIED: ${{ toJSON(needs.package.outputs) }}
-        run: >
-          python3 -B scripts/draft_smoke.py
-          --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"
+          RECORDS_ONLY: ${{ github.ref != 'refs/heads/main' || vars.SWEEP_PACKAGE_CERT == '' }}
+        run: |
+          if [[ "$RECORDS_ONLY" == true ]]; then
+            python3 -B scripts/draft_smoke.py --records "$RUNNER_TEMP/transfer" --output "$RUNNER_TEMP/release"
+          else
+            python3 -B scripts/draft_smoke.py --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"
+          fi
 
   linux:
     # Expand both check names even on a formula PR. A job-level skip

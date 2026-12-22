@@ -32,9 +32,10 @@ Check the archive before you extract or open it. Open a terminal in the
 folder that holds the archive and the SHA256SUMS file from the same
 release, then run:
 
-    awk -v name=@ARCHIVE@ '
-      $2 == name { rows++; row = $0; digest = $1 }
-      END { if (rows == 1 && length(digest) == 64) print row }
+    LC_ALL=C awk -v name=@ARCHIVE@ '
+      length($1) != 64 || $0 !~ /^[0-9a-f]+  [A-Za-z0-9._-]+$/ { bad = 1 }
+      $2 == name { rows++; row = $0 }
+      END { if (!bad && rows == 1) print row }
     ' SHA256SUMS | sha256sum -c -
 
 Continue only if it prints this line and nothing else:

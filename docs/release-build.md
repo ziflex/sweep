@@ -362,16 +362,18 @@ other two. Every guide uses this command instead, with its own archive name
 and `shasum -a 256` on macOS:
 
 ```sh
-awk -v name=sweep-VERSION-x86_64-unknown-linux-gnu.tar.gz '
-  $2 == name { rows++; row = $0; digest = $1 }
-  END { if (rows == 1 && length(digest) == 64) print row }
+LC_ALL=C awk -v name=sweep-VERSION-x86_64-unknown-linux-gnu.tar.gz '
+  length($1) != 64 || $0 !~ /^[0-9a-f]+  [A-Za-z0-9._-]+$/ { bad = 1 }
+  $2 == name { rows++; row = $0 }
+  END { if (!bad && rows == 1) print row }
 ' SHA256SUMS | sha256sum -c -
 ```
 
-It passes one row on only if exactly one names the archive and its digest has
-64 characters. The checksum tool rejects any other digest and fails on empty
-input. `--ignore-missing` is not enough, because another listed file in the
-same folder could satisfy it.
+Each line must contain 64 lowercase hexadecimal digits, two spaces and a
+basename. A malformed line, including a binary-mode entry with a `*` marker,
+invalidates the check even if a valid row also names the archive. Exactly
+one row must match. Otherwise the checksum tool receives empty input and
+fails. With `--ignore-missing`, another file could satisfy the check.
 
 Gate failures name a fixed category or member and never a local path. Run
 `python3 -B scripts/test_release_archive.py` and
@@ -521,16 +523,21 @@ backup or undo.
 
 ## Unsigned GitHub release
 
+Before tagging, confirm distribution approval, including the
+[C library startup code](#c-library-startup-code), and complete a
+[rehearsal with encrypted packages](#rehearsing-a-draft) on `main`.
+
 1. Push a version tag such as `v0.1.0` on the reviewed commit. It must
    match `v` followed by the package version in `Cargo.toml`.
 2. The [release workflow](../.github/workflows/release.yml) checks the tag,
    then runs the [package workflow](../.github/workflows/package.yml). It
    builds the tag's commit once per target with the same `--package` command
    as the [local rehearsal](#local-package-rehearsal), at most two jobs at a
-   time. These jobs can only read.
-3. If all three packages pass, one job checks them again and creates a GitHub
-   **draft** with the notes and exactly four attached files: the three
-   archives and `SHA256SUMS`. It is the only job that can write. GitHub adds
+   time. These jobs can only read. Each uploads its qualification record
+   and an [encrypted archive](#package-transfer).
+3. If all three packages pass, one job decrypts them and repeats the checks.
+   It creates a GitHub **draft** with the notes, the three archives and
+   `SHA256SUMS`. It is the only job that can write. GitHub adds
    separate source archives. Reports and symbols stay on the runners.
 4. Review the draft notes and all four assets in GitHub. When ready, click
    **Publish release**. Only a maintainer publishes.
@@ -551,15 +558,47 @@ release or draft exists for it. One request creates the draft with four
 files. Afterwards the job reads the draft back and compares every name, size
 and digest. The workflow never replaces, deletes or publishes a release.
 
+### Package transfer
+
+[Repository readers can download Actions artifacts](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts).
+The [transfer script](../scripts/release_transfer.py) stages only
+`record.json` and, for a real transfer, `archive.cms`. The record contains
+public build evidence and digests. The CMS envelope protects the archive
+in transit and in the artifact store. Reports, symbols and plaintext
+packages stay out of the upload directory.
+
+Set up a dedicated RSA certificate and key once. In a new private directory
+outside the checkout, run with OpenSSL 3 or later.
+
+```sh
+umask 077
+openssl req -x509 -newkey rsa:3072 -noenc -days 365 \
+  -subj /CN=sweep-package-transfer -keyout key.pem -out certificate.pem
+```
+
+Under **Settings → Secrets and variables → Actions** in the repository,
+store the contents of `key.pem` as the **secret** `SWEEP_PACKAGE_KEY`.
+Store the contents of `certificate.pem` as the **variable**
+`SWEEP_PACKAGE_CERT`. Keep the private key confidential. Rotate the pair
+before the certificate expires, after any pending retries finish.
+
+The read-only package jobs use only the public certificate. They run
+OpenSSL CMS with AES-256-GCM and RSA-OAEP, using Homebrew's `openssl@3`
+on macOS. Only the decryption step of the draft job receives the secret.
+The draft checks the independent digests after decryption. The transfer
+key grants no signing identity or distribution approval.
+
 ### Recovering from a failure
 
 | Result | What to do |
 | --- | --- |
-| A package job failed | No draft exists. Fix a runner or network problem with **Re-run failed jobs**. The packages that passed are kept for one day. After that, re-run all jobs. A code change needs a new version and tag. |
-| `not qualified` or a mismatch | No draft exists. Re-run all jobs, so that each package and its digest come from the same attempt. |
+| Missing certificate or failed transfer | Check the certificate and matching private key, then re-run all jobs. Tags always require encrypted packages. No release was created by this run. |
+| A package job failed | This run did not attempt an upload to Releases. Fix a runner or network problem with **Re-run failed jobs**. The encrypted packages that passed are kept for one day. After that, re-run all jobs. A code change needs a new version and tag. |
+| `not qualified` or a mismatch | This run stopped before creating a draft. Re-run all jobs so each package and its digest come from the same attempt. |
 | `a release or draft already exists` | Nothing changed. Inspect that release first. |
-| `incomplete draft` | Do not publish it. The job summary lists what is missing and the exact command that removes this draft and keeps the tag. After you remove it, re-run the failed job. |
-| `could not confirm the draft` | Look for the draft on the Releases page. If one exists, compare it with the files in the job summary. |
+| `incomplete draft` | Inspect the ID, author, tag and missing or changed files in the summary. A concurrent writer may own the draft. Leave it intact and resolve the discrepancy with its author before continuing. |
+| Published or multiple releases | Stop. Check the listed IDs and publication history with the other maintainers. |
+| `could not confirm the draft` or no release visible | The upload may have succeeded. Check the Releases page and compare the tag and files with the job summary. Wait until the outcome is clear before retrying. |
 | The tag moved | Do not publish. Find out who moved it and restore it, or release a new version. |
 
 For the independent source package, follow the [crates.io procedure](crates.md).
@@ -567,8 +606,18 @@ The three archives and `SHA256SUMS` remain the only uploaded native assets.
 
 ### Rehearsing a draft
 
-Pushes to `main` and manual **CI** runs build all three packages one after
-another, then run `scripts/draft_smoke.py` on them. It uses the same
+Pushes to `main` and manual **CI** runs build and qualify all three packages
+one after another. With [package transfer](#package-transfer) configured,
+a run on `main` decrypts and assembles the actual archives. A missing or
+mismatched key stops this run.
+
+Other branches and runs without a configured certificate upload only the
+records. CI checks each record against its job digest, target, version and
+commit, then exercises assembly with synthetic packages. This checks the
+workflow without distributing rehearsal builds. It leaves verification of
+the transferred native bytes to a configured run on `main`.
+
+In either mode `scripts/draft_smoke.py` uses the same
 assembly and draft code with a simulated GitHub and no token, prints the
 calls that a real release would make, and passes the simulated release to the
 [Homebrew validation](#what-automation-checks). It creates no tag, release or
