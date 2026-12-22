@@ -247,6 +247,50 @@ fn sigterm_restores_the_terminal_and_exits_130() {
     assert_restored(&pty, &before);
 }
 
+/// Waits until the child has read everything sent to the terminal. On Linux
+/// a write to the master reaches the line discipline from a kernel worker,
+/// which `poll` on the slave completes first, so "not readable" always means
+/// "already read".
+fn wait_consumed(pty: &Pty) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let deadline = Instant::now() + WAIT;
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    while poll(&mut [PollFd::new(&pty.slave, PollFlags::IN)], Some(&now)).unwrap() > 0 {
+        assert!(Instant::now() < deadline, "the input was not read");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn sigterm_exits_while_a_terminal_read_is_blocked() {
+    // The start of an escape sequence (Alt+[ sends just this) is not an
+    // event yet: crossterm goes back to a `read` without a timeout, and no
+    // key follows to end it. The input thread cannot notice the stop flag.
+    let (_d, h) = home();
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&h)
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_for(b"big.bin");
+    pty.send(b"\x1b[");
+    wait_consumed(&pty);
+
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let status = wait_exit(child);
+    pty.drain();
+    assert_eq!(status.code(), Some(130));
+    assert_restored(&pty, &before);
+}
+
 fn assert_launch_theme(cmd: &mut Command, ready: &[u8], expected: Theme) {
     let mut pty = Pty::open(80, 24);
     let before = tcgetattr(&pty.slave).unwrap();

@@ -927,7 +927,9 @@ to find a listed file even when its size is unknown.
   worker, releases the driver's channels and marks the runtime closed so
   late events are ignored. It never joins a thread that may be blocked in a
   kernel call: a cancelled read finishes on the engine's pool and its result
-  is discarded. The input thread polls with a 200 ms timeout and is joined.
+  is discarded. The input thread polls with a 200 ms timeout and normally
+  ends before the terminal is restored. If a terminal `read` blocks it, the
+  explorer leaves it behind after one second and exits.
   During target discovery, Ctrl+C cancels the current generation's
   [tool probes](targets.md#tool-queries--opt-in---probe) even while the
   explorer stays open. Press `r` to retry with fresh discovery. Quitting
