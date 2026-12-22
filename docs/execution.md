@@ -46,6 +46,8 @@ None of these checks grants permission.
    A pending SIGWINCH or a change in terminal size resets the choice to
    **Cancel** before Enter can confirm. This applies even if the terminal
    shrinks and returns to its original size before the key is handled.
+   One gap remains if the process was stopped (SIGSTOP) and resumed: a
+   resize undone during the stop might not be seen before a waiting Enter.
    Bracketed paste, explicit repeat events and undersized frames cannot
    authorize. The timestamp does not establish
    when a person typed bytes still buffered in a terminal. A party
@@ -564,9 +566,10 @@ session waits for the report, including a first signal after keyboard
 exit. The parent checks restoration, exit 130 and a single summary.
 A separate PTY case holds the owner in raw mode after TERM so only
 HUP can trigger emergency restoration and exit. The interruption cases run
-on macOS. On both systems, another PTY case stops the explorer with Delete
-focused, queues Enter and sends real SIGWINCH while the window shrinks and
-grows back. The choice must return to **Cancel** without a simulated call.
+on macOS. On both systems, another PTY case holds the event loop with Delete
+focused until Enter has been read. It then shrinks and restores the window,
+raising real SIGWINCH on that thread, before the loop handles the key. The
+choice must return to **Cancel** without a simulated call.
 Without the resize, the same Enter confirms.
 
 The portable regression
