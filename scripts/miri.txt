@@ -565,6 +565,7 @@ targets::probe::tests::repeated_failing_probes_leak_no_descriptors_or_children
 targets::probe::tests::success_and_failure
 targets::probe::tests::timeout_kills_and_reaps
 targets::tests::exec_probe_hardening
+tui::sweep::tests::resize_pty::a_resize_undone_before_enter_is_read_resets_the_choice
 
 native precedence Target defaults, registry contents and override outcomes are ordinary configuration assertions. Parsing and parallel callbacks run separately.
 targets::tests::a_colon_in_home_ends_the_default_gopath_as_it_does_for_go

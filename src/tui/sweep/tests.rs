@@ -1684,6 +1684,10 @@ fn successful_refresh_and_screens() {
 #[path = "../../../tests/support/manual_pty.rs"]
 mod pty;
 
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), target_os = "linux"))]
+#[path = "../../../tests/support/resize_pty.rs"]
+mod resize_pty;
+
 #[test]
 fn narrow_report_exposes_every_continuation() {
     let Case { mut t, fs, .. } = case(Behavior::Reject, false);

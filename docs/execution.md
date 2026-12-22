@@ -563,7 +563,11 @@ real SIGTERM after the simulated call starts and SIGHUP while the
 session waits for the report, including a first signal after keyboard
 exit. The parent checks restoration, exit 130 and a single summary.
 A separate PTY case holds the owner in raw mode after TERM so only
-HUP can trigger emergency restoration and exit.
+HUP can trigger emergency restoration and exit. The interruption cases run
+on macOS. On both systems, another PTY case stops the explorer with Delete
+focused, queues Enter and sends real SIGWINCH while the window shrinks and
+grows back. The choice must return to **Cancel** without a simulated call.
+Without the resize, the same Enter confirms.
 
 The portable regression
 `execute::tests::epoch_directory_review_partitions_only_unverified_groups`
