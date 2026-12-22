@@ -888,7 +888,7 @@ Neither wait joins a thread blocked in the kernel.
 
 `tui::run` declares the guard, then the input thread, then the runtime, so
 every exit — quit, signal, `?` on an I/O error, unwinding — drops them in the
-reverse order: runtime (cancels), input (joined; 200 ms poll), guard
+reverse order: runtime (cancels), input (stopped; waits at most 1 s), guard
 (restores). `Runtime::shutdown` is idempotent and also runs on `Drop`:
 
 1. cancel and abort the current generation's token (scan, discovery,
@@ -914,11 +914,24 @@ Exactly one of the session and the signal handler claims the summary;
 the handler waits (bounded by `RESTORE_WAIT`) for a claimed summary to be
 written before exiting.
 
-No thread that may be blocked in a kernel call is joined; the driver and
-query threads expose an `exited` receiver whose sender lives in the thread,
-so tests observe their exit without sleeps. A disconnected channel yields
-one `Msg::Lost(component)` and is replaced by `never()`, so `select!` never
-spins; the application then shows an explicit degraded state (tui.md).
+No thread that may be blocked in a kernel call is joined; the driver, query
+and input threads have an `exited` receiver whose sender lives in the thread,
+so tests observe their exit without sleeps.
+
+The input thread normally sees its stop flag within one 200 ms `poll` and is
+joined once `exited` disconnects, so it stops reading before the guard
+restores the terminal. A readable terminal does not guarantee that crossterm's
+`read` returns, though. It blocks again after part of an escape sequence. On
+macOS it also blocks on a pending key when line mode returns between `poll`
+and `read`. The panic hook can cause that, because it restores before
+unwinding stops the thread. So can a second signal, which restores and then
+ends the process without waiting for this thread. After 1 s
+(`input::STOP_WAIT`) the thread is detached and ends with the process. Until
+then it can take one more line typed at the terminal, which is dropped.
+
+A disconnected channel yields one `Msg::Lost(component)` and is replaced by
+`never()`, so `select!` never spins; the application then shows an explicit
+degraded state (tui.md).
 
 #### Selection identity
 

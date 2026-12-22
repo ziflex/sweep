@@ -485,8 +485,9 @@ fn run_session(
     signals: &CancelToken,
 ) -> Result<i32, TuiError> {
     // Drop order on every path (return, `?`, unwinding) is the reverse of
-    // declaration: runtime (cancels work), input (stops its thread), guard
-    // (restores the terminal).
+    // declaration: runtime (cancels work), input (stops its thread, with a
+    // bounded wait), guard (restores the terminal). A panic on this thread
+    // restores earlier, in the hook.
     let mut guard = terminal::TerminalGuard::enter(out, session.clone(), slot.clone())?;
     let input = input::InputThread::spawn()?;
     let size = guard.terminal.size()?;
