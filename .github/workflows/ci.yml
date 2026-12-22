@@ -59,6 +59,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - name: Verify Apple silicon runner
         run: |
           uname -a
@@ -67,6 +69,19 @@ jobs:
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - name: Install and remove the source crate
+        # Package the PR head itself, while the existing suites test the merge.
+        env: &crate_env
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: &crate_install |
+          git worktree add --detach "$RUNNER_TEMP/crate" "$SOURCE_SHA"
+          cd "$RUNNER_TEMP/crate"
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            python3 -B scripts/crate_smoke.py --verify
+          else
+            python3 -B scripts/crate_smoke.py
+          fi
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy (read-only guard included)
@@ -187,11 +202,17 @@ jobs:
           python3 -B scripts/test_release_archive.py
           python3 -B scripts/test_release_homebrew.py
           python3 -B scripts/test_homebrew_pr.py
+          python3 -B scripts/test_release_crate.py
       - name: Toolchain (pinned by rust-toolchain.toml)
         if: *native
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         if: *native
+      - name: Install and remove the source crate
+        if: *native
+        env: *crate_env
+        shell: bash
+        run: *crate_install
       - name: Third-party notice coverage (locked aarch64-apple-darwin graph)
         if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
         run: python3 -B scripts/release_candidate.py --check-notices
