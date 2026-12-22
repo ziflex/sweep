@@ -23,6 +23,7 @@ fn provenance() -> (Option<String>, Option<String>) {
 
     let commit = std::env::var("SWEEP_GIT_COMMIT").ok();
     let date = std::env::var("SWEEP_GIT_DATE").ok();
+
     if commit.is_some() || !Path::new(".git").exists() {
         return (commit, date);
     }
@@ -46,6 +47,7 @@ fn main() {
     for var in ["SWEEP_GIT_COMMIT", "SWEEP_GIT_DATE"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
+
     println!("cargo:rerun-if-changed=build.rs");
 
     let (commit, date) = provenance();
