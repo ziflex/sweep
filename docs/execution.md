@@ -43,9 +43,13 @@ None of these checks grants permission.
    thread timestamps events when it reads them. Right, Tab or BackTab can
    arm deletion only after the prompt frame. Enter must follow the frame
    showing the new focus. An early Left or toggle can still disarm Delete.
-   Resize resets the choice, even if Enter is read before the resize is
-   reported. Bracketed paste, explicit repeat events and undersized frames
-   cannot authorize. The timestamp does not establish
+   A pending SIGWINCH or a change in terminal size resets the choice to
+   **Cancel** before Enter can confirm. This applies even if the terminal
+   shrinks and returns to its original size before the key is handled.
+   One gap remains if the process was stopped (SIGSTOP) and resumed: a
+   resize undone during the stop might not be seen before a waiting Enter.
+   Bracketed paste, explicit repeat events and undersized frames cannot
+   authorize. The timestamp does not establish
    when a person typed bytes still buffered in a terminal. A party
    controlling terminal input can act as the user.
 3. The private session controller takes the pending request once. It
@@ -561,7 +565,12 @@ real SIGTERM after the simulated call starts and SIGHUP while the
 session waits for the report, including a first signal after keyboard
 exit. The parent checks restoration, exit 130 and a single summary.
 A separate PTY case holds the owner in raw mode after TERM so only
-HUP can trigger emergency restoration and exit.
+HUP can trigger emergency restoration and exit. The interruption cases run
+on macOS. On both systems, another PTY case holds the event loop with Delete
+focused until Enter has been read. It then shrinks and restores the window,
+raising real SIGWINCH on that thread, before the loop handles the key. The
+choice must return to **Cancel** without a simulated call.
+Without the resize, the same Enter confirms.
 
 The portable regression
 `execute::tests::epoch_directory_review_partitions_only_unverified_groups`

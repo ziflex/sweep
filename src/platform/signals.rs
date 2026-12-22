@@ -1,9 +1,29 @@
-//! Process termination signals. Crossterm owns SIGWINCH separately.
+//! Process termination signals and the explorer's resize notification.
 
 use crossbeam_channel::{Receiver, bounded};
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::{Handle, Signals};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+
+/// Remember SIGWINCH even if crossterm delivers a key before its resize
+/// event and the terminal has already returned to its original size.
+#[derive(Debug)]
+#[must_use = "keep the resize watch alive for the terminal session"]
+pub(crate) struct ResizeWatch(signal_hook::SigId);
+
+impl ResizeWatch {
+    pub(crate) fn new(pending: Arc<AtomicBool>) -> std::io::Result<Self> {
+        signal_hook::flag::register(SIGWINCH, pending).map(Self)
+    }
+}
+
+impl Drop for ResizeWatch {
+    fn drop(&mut self) {
+        signal_hook::low_level::unregister(self.0);
+    }
+}
 
 /// Routes SIGINT, SIGTERM and SIGHUP to one listener thread while alive.
 /// signal-hook never restores a previous action, so after drop these
@@ -48,29 +68,51 @@ pub(crate) fn listen(mut notify: impl FnMut() + Send + 'static) -> std::io::Resu
 mod tests {
     use super::*;
 
+    // Never install a process-wide handler in the parallel test runner.
+    fn in_child(test: &str) -> bool {
+        const CHILD: &str = "SWEEP_SIGNALS_CHILD";
+
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+
+        let module = module_path!().trim_start_matches("sweep::");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}")])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        false
+    }
+
+    #[test]
+    fn resize_watch_only_marks_the_current_session() {
+        use std::sync::atomic::Ordering;
+
+        if !in_child("resize_watch_only_marks_the_current_session") {
+            return;
+        }
+
+        let first = Arc::new(AtomicBool::new(false));
+        let watch = ResizeWatch::new(first.clone()).unwrap();
+        signal_hook::low_level::raise(SIGWINCH).unwrap();
+        assert!(first.swap(false, Ordering::SeqCst));
+        drop(watch);
+
+        let second = Arc::new(AtomicBool::new(false));
+        let _watch = ResizeWatch::new(second.clone()).unwrap();
+        signal_hook::low_level::raise(SIGWINCH).unwrap();
+        assert!(second.load(Ordering::SeqCst));
+        assert!(!first.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn one_worker_drains_distinct_pending_signals_and_stops() {
-        // A process-wide registration must never intercept a signal to the
-        // parallel test runner.
-        const CHILD: &str = "SWEEP_SIGNALS_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    concat!(
-                        module_path!(),
-                        "::one_worker_drains_distinct_pending_signals_and_stops"
-                    )
-                    .trim_start_matches("sweep::"),
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "{output:?}"
-            );
+        if !in_child("one_worker_drains_distinct_pending_signals_and_stops") {
             return;
         }
 
