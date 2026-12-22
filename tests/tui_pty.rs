@@ -976,6 +976,13 @@ fn child() {
         return; // only meaningful as a re-executed child
     };
 
+    // These cases never draw, so the measured size does not matter. One
+    // reopens the terminal by path: when it also leads a session, the
+    // parent's descriptor is unusable on macOS once the child exits.
+    if case.starts_with("life-") {
+        lifecycle_child(&case);
+    }
+
     // Crossterm asks /dev/tty for the size before trying stdout. Drop
     // the runner's controlling terminal so it measures our PTY instead.
     rustix::process::setsid().unwrap();
@@ -993,9 +1000,6 @@ fn child() {
         panic!("could not exec the explorer: {}", explorer.exec());
     }
 
-    if case.starts_with("life-") {
-        lifecycle_child(&case);
-    }
     let fs = Arc::new(MemFs::new());
     fs.mkdir_all("/r/bad")
         .file("/r/alpha.bin", 1 << 20, 1 << 20)
