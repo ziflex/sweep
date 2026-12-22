@@ -297,6 +297,8 @@ fn entry_path(abs: &Path) -> std::io::Result<PathBuf> {
 impl Provider for Linux {
     type Dir = LinuxDir;
 
+    const POLL_LISTINGS: bool = true;
+
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
         self.resolve_root_with_mount(path).map(|(root, _)| root)
     }

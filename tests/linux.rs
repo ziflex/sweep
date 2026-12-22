@@ -207,6 +207,8 @@ impl<D> Drop for HookedDir<D> {
 impl<P: Provider> Provider for Hooked<P> {
     type Dir = HookedDir<P::Dir>;
 
+    const POLL_LISTINGS: bool = P::POLL_LISTINGS;
+
     fn resolve_root(&self, p: &Path) -> Result<Resolved, FsError> {
         self.inner.resolve_root(p)
     }

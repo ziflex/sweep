@@ -109,6 +109,14 @@ at the [platform boundaries](#platform-boundaries).
   outstanding (one running, one queued, so a worker never idles while the
   coordinator processes its previous listing); the rest wait in a LIFO
   frontier of paths — never descriptors, which a job opens only when it runs.
+  On Linux it polls for at most 50 µs before it blocks for the next listing,
+  because blocking and waking can cost more than reading a small directory.
+  Failed polls back off, so a shared CPU or slow reads cost almost nothing.
+  A provider opts in with `Provider::POLL_LISTINGS`; macOS does not, because
+  it was slower there ([measurements](performance.md#listing-hand-over)). The poll
+  receives nothing: every event still goes through one `select!`, so ticks and
+  cancellation keep their turn
+  (`progress_ticks_take_turns_with_waiting_listings`).
   Default `workers` is `min(CPUs, 8)` (measured; see performance.md).
   **Publication and admission are one step**, so the Go prototype's
   publish-before-admit race cannot occur.
