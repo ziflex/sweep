@@ -12,7 +12,8 @@ import subprocess
 import tomllib
 
 import release_archive as archive
-from release_archive import MACOS, SUMS, Failure, require, sha256
+from release_archive import LINUX_ARM64, LINUX_X86_64, MACOS, SUMS, Failure, require, sha256
+import release_draft
 
 REPO = "ziflex/sweep"
 FORMULA = "Formula/sweep.rb"
@@ -31,18 +32,42 @@ def url(version, name):
     return f"https://github.com/{REPO}/releases/download/v{version}/{name}"
 
 
-def formula(version, digest):
-    require(VERSION.fullmatch(version) and DIGEST.fullmatch(digest), "formula inputs")
+def formula(version, digests):
+    """The tap's one formula. digests maps all three archive names to their SHA-256.
+
+    Every job renders the same bytes, whatever its own platform. Homebrew
+    applies on_macos to Intel Macs too, so the requirement there refuses them.
+    Without any URL the formula would fail to load instead, on every host
+    that checks the tap for all systems.
+    """
+    require(VERSION.fullmatch(version) and digests.keys() == set(archive.archive_names(version))
+            and all(DIGEST.fullmatch(digest) for digest in digests.values()), "formula inputs")
+    mac, arm, intel = (archive.archive_name(version, target)
+                       for target in (MACOS, LINUX_ARM64, LINUX_X86_64))
     return f'''class Sweep < Formula
   desc "Storage analyzer for developer machines"
   homepage "https://github.com/{REPO}"
-  url "{url(version, archive.archive_name(version, MACOS))}"
   version "{version}"
-  sha256 "{digest}"
   license "MIT"
 
-  depends_on arch: :arm64
-  depends_on :macos
+  on_macos do
+    depends_on arch: :arm64
+    url "{url(version, mac)}"
+    sha256 "{digests[mac]}"
+  end
+
+  on_linux do
+    on_arm do
+      depends_on arch: :arm64
+      url "{url(version, arm)}"
+      sha256 "{digests[arm]}"
+    end
+    on_intel do
+      depends_on arch: :x86_64
+      url "{url(version, intel)}"
+      sha256 "{digests[intel]}"
+    end
+  end
 
   def install
     bin.install "sweep"
@@ -78,18 +103,18 @@ class Release:
         return dict(zip(archive.asset_names(self.version), self.assets, strict=True))
 
     @property
-    def digest(self):
-        """The ZIP that the formula installs."""
-        return self.pins[archive.archive_name(self.version, MACOS)][2]
+    def digests(self):
+        """GitHub's SHA-256 of each archive the formula can install."""
+        return {name: pin[2] for name, pin in self.pins.items() if name != SUMS}
 
     @property
     def ruby(self):
-        return formula(self.version, self.digest)
+        return formula(self.version, self.digests)
 
     def proof(self, source):
-        # Only this digest crosses jobs. Bind the tested Ruby and every asset,
-        # including the ones Homebrew does not install, to the reviewed main
-        # revision, release and peeled tag commit.
+        # Only this digest crosses jobs, and every platform records the same
+        # one. It binds the tested Ruby and all four assets to the reviewed
+        # main revision, release and peeled tag commit.
         identity = [source, self.version, self.revision, self.release_id, self.assets]
         return sha256(json.dumps(identity).encode() + self.ruby)
 
@@ -137,46 +162,53 @@ def published(tag, *, event=True):
     return Release(version, revision, release["id"], tuple(pins))
 
 
-def inspect_package(directory, version):
-    """The ZIP against its own row of a complete SHA256SUMS, then its contents."""
-    path = directory / archive.archive_name(version, MACOS)
+def inspect_package(directory, version, target):
+    """One archive against its row of a complete SHA256SUMS, then its contents."""
+    path = directory / archive.archive_name(version, target)
     digest = archive.check_sums(directory / SUMS, path, version)
-    members = archive.inspect_zip(path, version, {})
-    archive.inspect_macho(members[archive.EXECUTABLE])
+    members = release_draft.inspect(path, version, target)
     return digest, members, archive.package_revision(members)
 
 
-def downloads(release):
-    """What this job reads: the ZIP Homebrew installs and the checksums."""
-    return archive.archive_name(release.version, MACOS), SUMS
+def downloads(release, target):
+    """What one platform's job reads: the archive Homebrew installs there and the checksums."""
+    return archive.archive_name(release.version, target), SUMS
 
 
-def verify(directory, release):
-    for name in downloads(release):
+def verify(directory, release, target):
+    for name in downloads(release, target):
         file, (_, size, digest) = directory / name, release.pins[name]
         require(file.is_file() and not file.is_symlink() and file.stat().st_size == size
                 and sha256(file.read_bytes()) == digest, "GitHub asset mismatch")
     # GitHub's own digests cover the archives this job does not download.
-    require(archive.read_sums(directory / SUMS, release.version)
-            == {name: pin[2] for name, pin in release.pins.items() if name != SUMS},
+    require(archive.read_sums(directory / SUMS, release.version) == release.digests,
             "SHA256SUMS differs from GitHub's digests")
-    _, _, revision = inspect_package(directory, release.version)
+    _, _, revision = inspect_package(directory, release.version, target)
     require(revision == release.revision, "package revision mismatch")
 
 
-def prepare(directory, release, source):
+def resolve(release, source):
+    """Fix what every platform of this run must test."""
+    print(f"Sweep v{release.version} at {release.revision}, release {release.release_id}")
+    for name, digest in release.digests.items():
+        print(f"{digest}  {name}")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print(f"proof={release.proof(source)}", file=output)
+
+
+def prepare(directory, release, source, target, proof):
+    require(release.proof(source) == proof, "release or formula changed during this run")
     directory.mkdir()
-    for name in downloads(release):
+    for name in downloads(release, target):
         _, size, _ = release.pins[name]
         subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
                         "--proto", "=https", "--max-filesize", str(size), "--retry", "3",
                         "--output", directory / name, url(release.version, name)], check=True)
-    verify(directory, release)
+    verify(directory, release, target)
     (directory / FORMULA).parent.mkdir()
     (directory / FORMULA).write_bytes(release.ruby)
-    print(f"Verified v{release.version} at {release.revision}, ZIP SHA-256 {release.digest}")
-    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        print(f"proof={release.proof(source)}", file=output)
+    name, _ = downloads(release, target)
+    print(f"Verified v{release.version} at {release.revision}, {name} {release.digests[name]}")
 
 
 def git(repo, *args, **kwargs):
@@ -195,11 +227,20 @@ def requested_tag():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prepare", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--resolve", action="store_true",
+                      help="record the release and formula that every platform must test")
+    mode.add_argument("--prepare", type=Path, help="download and verify one platform's archive")
+    parser.add_argument("--target", type=archive.target_of, help="target triple for --prepare")
     args = parser.parse_args()
+    if bool(args.prepare) != bool(args.target):
+        parser.error("--prepare and --target belong together")
     tag = requested_tag()
     source = git(Path.cwd(), "rev-parse", "HEAD").decode().strip()
-    prepare(args.prepare, published(tag), source)
+    if args.resolve:
+        resolve(published(tag), source)
+    else:
+        prepare(args.prepare, published(tag), source, args.target, os.environ["RESOLVED_PROOF"])
 
 
 if __name__ == "__main__":

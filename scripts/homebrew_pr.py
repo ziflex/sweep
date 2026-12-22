@@ -9,13 +9,17 @@ import subprocess
 import tempfile
 
 import release_archive as archive
-from release_archive import MACOS, Failure, require
+from release_archive import TARGETS, Failure, require
 from release_homebrew import (FORMULA, MAIN, REPO, VERSION, api, formula, git, published,
                               requested_tag, version_of)
 
 PREFIX = "automation/homebrew/v"
 BOT = "github-actions[bot]"
 WEB = f"https://github.com/{REPO}"
+# The validation job of each platform and its test step, as named in homebrew.yml.
+JOB = "validate"
+STEP = "Test formula "
+# A change to any of these invalidates earlier validation runs.
 TOOLING = (".github/workflows/homebrew.yml", ".github/workflows/ci.yml",
            ".github/workflows/release.yml", ".github/workflows/package.yml",
            "scripts/release_candidate.py", "scripts/release_draft.py", "scripts/release_transfer.py",
@@ -38,6 +42,7 @@ def version_key(version):
 
 
 def read_formula(repo, commit):
+    """The committed formula as data. Only its version and digests may vary."""
     entry = git(repo, "ls-tree", commit, "Formula")
     require(not entry or entry.startswith(b"040000 tree "), "unexpected Formula path")
     entry = git(repo, "ls-tree", commit, FORMULA)
@@ -46,10 +51,14 @@ def read_formula(repo, commit):
     require(entry.startswith(b"100644 blob "), "unexpected formula mode")
     ruby = git(repo, "show", f"{commit}:{FORMULA}")
     version = re.search(rb'^  version "([0-9.]+)"$', ruby, re.M)
-    digest = re.search(rb'^  sha256 "([0-9a-f]{64})"$', ruby, re.M)
-    require(version and digest, "unrecognized formula")
+    digests = [digest.decode() for digest in
+               re.findall(rb'^ +sha256 "([0-9a-f]{64})"$', ruby, re.M)]
+    require(version and len(digests) == len(TARGETS), "unrecognized formula")
     version = version[1].decode()
-    require(ruby == formula(version, digest[1].decode()), "modified formula")
+    # The formula and archive_names() list the platforms in the same order.
+    # Comparing the whole file covers the platforms this host cannot run.
+    names = archive.archive_names(version)
+    require(ruby == formula(version, dict(zip(names, digests, strict=True))), "modified formula")
     return version, ruby
 
 
@@ -135,8 +144,11 @@ def write(path, data, method="POST"):
 
 
 def native_check(release, source, run, attempt):
-    # The native job records the exact proof in the successful test step.
-    # A PR body or commit message alone cannot establish that it ran.
+    """Links to the native test of every platform, all from one run attempt.
+
+    Each job records the exact proof in its successful test step. A PR body,
+    a commit message or another job's output cannot establish that it ran.
+    """
     path = f"actions/runs/{run}/attempts/{attempt}"
     workflow = api(path)
     require(workflow["path"].partition("@")[0] == ".github/workflows/homebrew.yml"
@@ -144,30 +156,49 @@ def native_check(release, source, run, attempt):
             and ((workflow["event"] == "release" and workflow["head_sha"] == release.revision)
                  or (workflow["event"] == "workflow_dispatch" and workflow["head_branch"] == "main")),
             "unexpected validation run")
-    step_name = "Test formula " + release.proof(source)
-    require(any(step["name"] == step_name and step["conclusion"] == "success"
-                for job in api(path + "/jobs")["jobs"]
-                if job["name"] == "validate" and job["conclusion"] == "success"
-                for step in job["steps"]), "missing successful native validation for these bytes")
+    listing = api(path + "/jobs?per_page=100")
+    require(listing["total_count"] == len(listing["jobs"]), "incomplete job list")
+    jobs = [job for job in listing["jobs"] if job["name"].startswith(JOB)]
+    require(sorted(job["name"] for job in jobs)
+            == sorted(f"{JOB} ({target.triple})" for target in TARGETS),
+            "expected one native validation per platform")
+    proof = release.proof(source)
+    links = {}
+    for target in TARGETS:
+        job, = [job for job in jobs if job["name"] == f"{JOB} ({target.triple})"]
+        tests = [step for step in job["steps"] if step["name"].startswith(STEP)]
+        require(job["conclusion"] == "success" and len(tests) == 1
+                and tests[0]["name"] == f"{STEP}{target.triple} {proof}"
+                and tests[0]["conclusion"] == "success",
+                f"missing successful native validation for these bytes ({target.triple})")
+        # "Re-run failed jobs" copies earlier successes into the new attempt
+        # under its number. Only their start times still show it.
+        require(job["started_at"] >= workflow["run_started_at"],
+                f"native validation from an earlier attempt ({target.triple}), re-run all jobs")
+        links[target] = f"{WEB}/actions/runs/{run}/job/{job['id']}"
+    return links
 
 
-def description(release, old, source, head, run, attempt):
+def description(release, old, source, head, links):
     version = release.version
     transition = f"Sweep {old[0]} → {version}" if old else f"First install of Sweep {version}"
     title = f"Homebrew · {transition}"
+    rows = "\n".join(f"| {target.title} | `{name}` | `{digest}` | [Passed]({links[target]}) |"
+                     for target, (name, digest) in zip(TARGETS, release.digests.items(), strict=True))
     body = f"""Merge to make [Sweep v{version}]({WEB}/releases/tag/v{version}) available through the tap.
 Hold or close this PR to leave the tap unchanged.
 
+| Platform | Archive | SHA-256 | Native validation |
+| --- | --- | --- | --- |
+{rows}
+
 - Tag commit `{release.revision}`
-- ZIP `{archive.archive_name(version, MACOS)}`
-- SHA-256 `{release.digest}`
 - Validated main `{source}`
 - Proposal `{head}`
 
-[Apple silicon validation]({WEB}/actions/runs/{run}/attempts/{attempt}) checked the
-ZIP against its row in SHA256SUMS, all rows against GitHub's digests, the archive
-and provenance, installed bytes, license and notices, version, help, a fixture
-scan, `brew test`, uninstall and untap. The Linux archives were not installed.
+On its own runner, each validation checked every row of SHA256SUMS against GitHub's
+digests, its archive and provenance, the URL Homebrew selected, installed bytes,
+license and notices, version, help, a fixture scan, `brew test`, uninstall and untap.
 
 Approve the workflow run if prompted. Review the formula check against current
 `main` before merging."""
@@ -214,8 +245,8 @@ def verified_branch(repo, version, tip, *, pull=None, allow_update=False):
     check_diff(repo, parent, original, release)
     if allow_update:
         require(read_formula(repo, head) == (version, release.ruby), "wrong proposed formula bytes")
-    native_check(release, source, run, attempt)
-    text = description(release, old, source, original, run, attempt)
+    links = native_check(release, source, run, attempt)
+    text = description(release, old, source, original, links)
     if pull:
         require(all(pull[key] == value for key, value in text.items()), "proposal text was edited")
     return text
@@ -318,6 +349,9 @@ def propose(repo, tag, proof):
         tip = fetch(repo, MAIN)
         release = published(tag)
         require(release.proof(source) == proof, "release or formula changed since validation")
+        # Before any write, and without relying on job results: a partial
+        # re-run satisfies `needs` with successes from another attempt.
+        native_check(release, source, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
         current = baseline(repo, source, tip)
         if not needs_update(current, release):
             return summary(version, "Already current or newer")

@@ -71,7 +71,7 @@ Cargo lists the package as `sweep-disk` and installs the `sweep` command.
 To remove it, run `cargo uninstall sweep-disk`. Sweep isn't on crates.io yet.
 
 [Build and uninstall options](docs/cli.md#installation) ·
-[Homebrew on Apple silicon](#homebrew-on-apple-silicon) ·
+[Homebrew](#homebrew) ·
 [Release archives](#download-a-release)
 
 ## First exploration
@@ -221,17 +221,17 @@ Homebrew, which may have side effects.
 Sweep never requests elevated privileges. `Ctrl+C` stops an initial scan
 and can leave partial results. See [access limits and prompts](docs/accounting.md#access-errors-and-prompts).
 
-## Homebrew on Apple silicon
+## Homebrew
 
-The tap becomes available when a maintainer merges the first
+One tap serves macOS on Apple silicon and Linux on x86-64 and arm64. It becomes
+available when a maintainer merges the first
 [Homebrew formula PR](docs/release-build.md#homebrew-publication) into `main`.
 Until `Formula/sweep.rb` appears there, use the [source install](#install-from-source).
 Each stable GitHub release can open a new PR. Holding or closing it leaves
-the tap on the previous version. The formula requires macOS on Apple silicon.
-Use the source install on supported Linux hosts.
+the tap on the previous version.
 
-Once available, the tap installs the same prebuilt Apple silicon ZIP as
-the manual download. Use the full repository URL because the tap lives here.
+Once available, these commands install the [release archive](#download-a-release)
+for your computer. Use the full repository URL because the tap lives here.
 
 ```sh
 brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&
@@ -240,13 +240,20 @@ sweep version &&
 brew test ziflex/sweep/sweep
 ```
 
+- **Mac** — Apple silicon only. Homebrew refuses the formula on an Intel Mac.
+- **Linux** — glibc 2.35 or later and [kernel 5.8 or later](docs/cli.md#linux).
+  Homebrew itself [fully supports](https://docs.brew.sh/Support-Tiers#linux) only
+  newer systems, currently with glibc 2.39.
+- **Developer tools** — Homebrew asks for a C compiler, or Apple's command line
+  tools, although nothing is compiled.
+
 Use `brew update && brew upgrade ziflex/sweep/sweep` to upgrade. If
 `sweep version` shows another copy, check `which -a sweep`.
 
-Homebrew checks the ZIP digest. It cannot establish the publisher's identity.
-The executable has only an ad hoc signature and lacks Apple notarization.
-If Gatekeeper blocks it, keep security settings and quarantine intact.
-[Uninstall the Homebrew copy](docs/cli.md#installation) and use the
+Homebrew checks the archive's digest. It cannot establish the publisher's
+identity. The macOS executable has only an ad hoc signature and lacks Apple
+notarization. If Gatekeeper blocks it, keep security settings and quarantine
+intact. [Uninstall the Homebrew copy](docs/cli.md#installation) and use the
 [source fallback at the release commit](#download-a-release).
 See the [CLI guide](docs/cli.md#installation) for upgrades and PATH conflicts.
 
@@ -357,7 +364,7 @@ switch are macOS-specific. Linux reports availability through `statvfs`.
 
 | Linux limitation | What would close the gap |
 | --- | --- |
-| Release archives need glibc 2.35 or later and have no Linux package manager. Homebrew offers only the Apple silicon build. | Verify a Linux formula against the published archives, then native distribution packages. Older glibc and musl need their own build and tests. |
+| Release archives, and the Homebrew formula that installs them, need glibc 2.35 or later. There are no distribution packages. | Add and verify native distribution packages. Older glibc and musl need their own build and tests. |
 | Each scan stays on its starting filesystem. Name each mount explicitly. | Define accounting for procfs and sysfs and verify mount boundaries before enabling cross-device traversal. |
 | Deletion requires local ext4. | Verify creation times, mount and subvolume identities and name rules on each additional filesystem. Extend the [safeguards](docs/execution.md#guarding-the-native-operation) and add confined native tests. |
 | Case folding can make differently spelled names match. | Verify exact names under ext4 folding rules and add native tests. |

@@ -8,6 +8,7 @@ from dataclasses import replace
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,17 +19,36 @@ import homebrew_pr as pr
 import release_archive as archive
 import release_homebrew as brew
 from homebrew_pr import BOT, FORMULA, MAIN, PREFIX, REPO, WEB, git, rev
-from release_archive import MACOS, Failure, sha256
+from release_archive import MACOS, TARGETS, Failure, sha256
 
 
 def release(version):
-    digest = sha256(version.encode())
+    identity = sha256(version.encode())
     digests = {name: sha256(name.encode()) for name in archive.archive_names(version)}
-    digests[archive.archive_name(version, MACOS)] = digest
     sums = archive.sums_text(digests).encode()
-    return brew.Release(version, digest[:40], int(digest[:6], 16), (
+    return brew.Release(version, identity[:40], int(identity[:6], 16), (
         *((index, 1000 + index, value) for index, value in enumerate(digests.values(), 1)),
         (4, len(sums), sha256(sums))))
+
+
+def changed_formula(version, target):
+    """The formula with another checksum on one platform only."""
+    digests = release(version).digests
+    return brew.formula(version, digests | {archive.archive_name(version, target): "a" * 64})
+
+
+def validation(proof, number):
+    """The jobs of one complete run attempt, as GitHub lists them."""
+    def job(index, name, *steps, conclusion="success"):
+        return dict(id=100 * number + index, name=name, conclusion=conclusion, run_attempt=1,
+                    started_at="2026-01-01T00:01:00Z",
+                    steps=[dict(name=step, conclusion="success") for step in steps])
+
+    return [job(0, "resolve", "Identify the published release and its formula"),
+            *(job(index, f"validate ({target.triple})", "Set up job",
+                  f"Test formula {target.triple} {proof}") for index, target in enumerate(TARGETS, 1)),
+            # The proposal job lists itself while it runs.
+            job(4, "propose", conclusion=None)]
 
 
 class Remote(unittest.TestCase):
@@ -58,6 +78,7 @@ class Remote(unittest.TestCase):
         self.deny = set()
         self.lost = set()
         self.before = {}
+        self.evidence = lambda jobs: None
         self.enterContext(patch.object(brew, "api", self.api))
         self.enterContext(patch.object(pr, "api", self.api))
 
@@ -87,7 +108,8 @@ class Remote(unittest.TestCase):
         source = rev(self.repo, "HEAD")
         proof = (validated or value).proof(source)
         run = str(len(self.runs) + 1)
-        self.runs[run] = dict(event=event, proof=proof, revision=value.revision)
+        self.runs[run] = dict(event=event, revision=value.revision, jobs=validation(proof, int(run)))
+        self.evidence(self.runs[run]["jobs"])
         with chdir(self.repo), patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=MAIN,
                 GITHUB_RUN_ID=run, RELEASE_ID=str(value.release_id), GITHUB_SHA=value.revision,
                 RELEASE_TAG="v" + version, VALIDATED_PROOF=proof), \
@@ -143,12 +165,12 @@ class Remote(unittest.TestCase):
                         commit=dict(message=message))
         if path.startswith("actions/runs/"):
             run = self.runs[path.split("/")[2]]
-            if path.endswith("/attempts/1/jobs"):
-                step = dict(name="Test formula " + run["proof"], conclusion="success")
-                return dict(jobs=[dict(name="validate", conclusion="success", steps=[step])])
+            if path.endswith("/attempts/1/jobs?per_page=100"):
+                return dict(total_count=run.get("total", len(run["jobs"])), jobs=run["jobs"])
             self.assertTrue(path.endswith("/attempts/1"))
             return dict(path=".github/workflows/homebrew.yml", head_repository=dict(full_name=REPO),
-                        event=run["event"], head_sha=run["revision"], head_branch="main")
+                        event=run["event"], head_sha=run["revision"], head_branch="main",
+                        run_started_at="2026-01-01T00:00:30Z")
         if path == "pulls?state=open&per_page=100":
             self.assertTrue(paginate)
             return [p for p in self.pulls.values() if p["state"] == "open"]
@@ -228,7 +250,7 @@ class Baseline(Remote):
     def test_regression_digest_only_change_and_other_edits(self):
         self.advance(FORMULA, release("0.10.0").ruby)
         self.checkout()
-        for data in (release("0.8.0").ruby, brew.formula("0.10.0", "a" * 64),
+        for data in (release("0.8.0").ruby, *(changed_formula("0.10.0", target) for target in TARGETS),
                      release("0.10.0").ruby + b"# edited\n"):
             self.advance(FORMULA, data)
             with self.assertRaises(Failure):
@@ -259,7 +281,7 @@ class Baseline(Remote):
     def test_wrong_proof_or_changed_tooling(self):
         value = release("0.9.0")
         for change in (dict(revision="a"*40), dict(release_id=23),
-                       # Any asset, also those that Homebrew does not install.
+                       # Any asset, also SHA256SUMS.
                        *(dict(assets=(*value.assets[:i], (9, 1000, "a"*64), *value.assets[i + 1:]))
                          for i in range(4))):
             with self.subTest(change=change), \
@@ -282,10 +304,22 @@ class Baseline(Remote):
                 source = rev(self.repo, "HEAD")
         self.assertFalse(self.writes)
 
-    def test_tooling_names_existing_files(self):
+    def test_tooling_covers_every_script_the_workflow_uses(self):
         root = Path(__file__).resolve().parents[1]
         for path in pr.TOOLING:
             self.assertTrue((root / path).is_file(), path)
+        used = set(re.findall(r"scripts/\w+\.py",
+                              (root / ".github/workflows/homebrew.yml").read_text()))
+        used.add("scripts/release_candidate.py")
+        while True:
+            imported = {f"scripts/{name}.py" for path in used
+                        for name in re.findall(r"^(?:import|from) (\w+)", (root / path).read_text(), re.M)}
+            found = used | {path for path in imported if (root / path).is_file()}
+            if found == used:
+                break
+            used = found
+        self.assertLessEqual(used, set(pr.TOOLING))
+        self.assertIn("scripts/release_linux.py", used)
 
     def test_release_without_all_four_assets_opens_nothing(self):
         lookup = self.get
@@ -308,12 +342,14 @@ class Baseline(Remote):
         self.assertEqual(git(self.remote, "branch", "--format=%(refname)"), b"refs/heads/main\n")
 
     def test_same_version_with_other_digest(self):
-        self.advance(FORMULA, brew.formula("0.9.0", "a" * 64))
-        self.checkout()
-        with self.assertRaisesRegex(Failure, "different bytes"):
-            self.propose()
-        with self.assertRaisesRegex(Failure, "main formula differs"):
-            self.propose("0.10.0")
+        for target in TARGETS:
+            with self.subTest(target=target.triple):
+                self.advance(FORMULA, changed_formula("0.9.0", target))
+                self.checkout()
+                with self.assertRaisesRegex(Failure, "different bytes"):
+                    self.propose()
+                with self.assertRaisesRegex(Failure, "main formula differs"):
+                    self.propose("0.10.0")
         self.assertFalse(self.writes)
 
     def test_moving_main_has_a_bound(self):
@@ -336,6 +372,113 @@ class Baseline(Remote):
         self.assertFalse(self.writes)
 
 
+class Evidence(Remote):
+    """Three native results from this run attempt, or nothing is written."""
+
+    def job(self, jobs, target):
+        found, = [job for job in jobs if job["name"] == f"validate ({target.triple})"]
+        return found
+
+    def refuse(self, change, reason="native validation"):
+        self.evidence = change
+        before = list(self.writes)
+        with self.assertRaisesRegex(Failure, reason):
+            self.propose()
+        self.assertEqual(self.writes, before)
+        self.assertFalse(self.pulls)
+        self.assertEqual(git(self.remote, "branch", "--format=%(refname)"), b"refs/heads/main\n")
+
+    def test_each_platform_must_have_passed(self):
+        def without(target):
+            return lambda jobs: jobs.remove(self.job(jobs, target))
+
+        def result(target, value):
+            return lambda jobs: self.job(jobs, target).update(conclusion=value)
+
+        def step(target, **values):
+            return lambda jobs: self.job(jobs, target)["steps"][-1].update(values)
+
+        for target in TARGETS:
+            for case, change in {
+                "missing": without(target),
+                **{str(value): result(target, value)
+                   for value in ("failure", "cancelled", "skipped", "timed_out", None)},
+                "failed test": step(target, conclusion="failure"),
+                "skipped test": step(target, conclusion="skipped"),
+                "no test": lambda jobs: self.job(jobs, target)["steps"].pop(),
+                "test of other bytes": step(target, name=f"Test formula {target.triple} {'0' * 64}"),
+                "platform unnamed": step(target, name="Test formula " + "0" * 64),
+            }.items():
+                with self.subTest(target=target.triple, case=case):
+                    self.refuse(change)
+
+    def test_one_platform_cannot_stand_in_for_another(self):
+        for target in TARGETS:
+            for other in TARGETS:
+                if other == target:
+                    continue
+
+                def duplicate(jobs):
+                    jobs[jobs.index(self.job(jobs, target))] = deepcopy(self.job(jobs, other))
+
+                def extra(jobs):
+                    jobs.append(deepcopy(self.job(jobs, other)))
+
+                def mislabeled(jobs):
+                    self.job(jobs, target)["steps"] = deepcopy(self.job(jobs, other)["steps"])
+
+                def twice(jobs):
+                    self.job(jobs, target)["steps"] += deepcopy(self.job(jobs, other)["steps"])
+
+                for change in (duplicate, extra, mislabeled, twice):
+                    with self.subTest(target=target.triple, other=other.triple, case=change.__name__):
+                        self.refuse(change)
+        self.refuse(lambda jobs: self.job(jobs, MACOS).update(name="validate"))
+
+    def test_partial_rerun_keeps_results_of_an_earlier_attempt(self):
+        # GitHub copies them under the new attempt's number. See native_check.
+        for target in TARGETS:
+            with self.subTest(target=target.triple):
+                self.refuse(lambda jobs: self.job(jobs, target).update(
+                    started_at="2025-12-31T23:59:59Z"), "earlier attempt")
+
+    def test_truncated_job_list(self):
+        get = self.get
+
+        def truncated(path, paginate):
+            found = get(path, paginate)
+            return found | {"total_count": 101} if "/jobs?" in path else found
+
+        with patch.object(self, "get", truncated):
+            self.refuse(lambda jobs: None, "incomplete job list")
+
+    def test_review_repeats_the_check(self):
+        self.propose()
+        self.assertEqual(self.check(), "only=true\n")
+        jobs = self.runs["1"]["jobs"]
+        for target in TARGETS:
+            for change in (dict(conclusion="failure"), dict(started_at="2025-12-31T23:59:59Z"),
+                           dict(name="validate (other)"), dict(steps=[])):
+                with self.subTest(target=target.triple, change=change), \
+                        patch.dict(self.job(jobs, target), change), \
+                        self.assertRaisesRegex(Failure, "native validation"):
+                    self.check()
+        # The links in the text belong to the jobs that ran.
+        with patch.dict(self.job(jobs, MACOS), id=999), self.assertRaisesRegex(Failure, "edited"):
+            self.check()
+
+    def test_run_of_another_workflow_or_repository(self):
+        get = self.get
+        for change in (dict(path=".github/workflows/ci.yml"), dict(head_sha="b" * 40),
+                       dict(head_repository=dict(full_name="other/sweep")), dict(event="push")):
+            def other(path, paginate):
+                found = get(path, paginate)
+                return found | change if path.endswith("/attempts/1") else found
+
+            with self.subTest(change=change), patch.object(self, "get", other):
+                self.refuse(lambda jobs: None, "unexpected validation run")
+
+
 class Lifecycle(Remote):
     def test_upgrade_and_duplicates_then_merged(self):
         source = self.advance(FORMULA, release("0.9.0").ruby)
@@ -344,8 +487,9 @@ class Lifecycle(Remote):
         value = release("0.10.0")
         pull = self.pulls[1]
         self.assertIn("0.9.0 → 0.10.0", pull["title"])
-        for text in (value.revision, value.digest, archive.archive_name(value.version, MACOS),
-                     "/releases/tag/v0.10.0", source, "/actions/runs/1/attempts/1", "brew test"):
+        for text in (value.revision, *value.digests, *value.digests.values(),
+                     "/releases/tag/v0.10.0", source, "brew test",
+                     *(f"/actions/runs/1/job/{100 + index}" for index in (1, 2, 3))):
             self.assertIn(text, pull["body"])
         self.assertEqual(self.check(), "only=true\n")
         self.propose("0.10.0")
@@ -497,7 +641,7 @@ class Lifecycle(Remote):
         with self.assertRaisesRegex(Failure, "confirm supersession"):
             self.propose("0.10.0")
         self.deny.clear()
-        self.runs["2"]["proof"] = "0" * 64
+        self.runs["2"]["jobs"] = validation("0" * 64, 2)
         with self.assertRaisesRegex(Failure, "native validation"):
             self.propose("0.10.0")
         self.assertEqual(self.pulls[1]["state"], "open")
@@ -544,16 +688,42 @@ class Review(Remote):
 
     def test_pr_rejects_wrong_checksum_and_preserves_human_commit(self):
         self.propose()
-        self.edit({FORMULA: brew.formula("0.9.0", "a" * 64)})
-        with self.assertRaisesRegex(Failure, "wrong proposed"):
-            self.check()
+        for target in TARGETS:
+            with self.subTest(target=target.triple):
+                self.edit({FORMULA: changed_formula("0.9.0", target)})
+                with self.assertRaisesRegex(Failure, "wrong proposed"):
+                    self.check()
         with self.assertRaisesRegex(Failure, "automation commit"):
             self.propose("0.10.0")
         self.assertEqual(self.pulls[1]["state"], "open")
 
+    def test_tampering_with_a_platform_this_host_does_not_run(self):
+        self.propose()
+        ruby = release("0.9.0").ruby
+        url = brew.url("0.9.0", "").encode()
+        for old, new in ((b"aarch64-unknown-linux-gnu", b"x86_64-unknown-linux-gnu"),
+                         (b"x86_64-unknown-linux-gnu", b"aarch64-unknown-linux-gnu"),
+                         (b"aarch64-apple-darwin.zip", b"x86_64-apple-darwin.zip"),
+                         (url, b"https://example.invalid/"),
+                         (b"    on_intel do\n", b"    on_intel do\n      system \"id\"\n"),
+                         (b"    on_arm do\n", b"    on_arm do\n      system \"id\"\n"),
+                         (b"  on_macos do\n", b"  on_macos do\n    system \"id\"\n"),
+                         (b"      depends_on arch: :x86_64\n", b""),
+                         (b"    depends_on arch: :arm64\n    url", b"    url"),
+                         (b"on_intel do", b"on_system do"),
+                         (b'    end\n  end\n', b'    end\n    url "x"\n    sha256 "'
+                          + b"a" * 64 + b'"\n  end\n'),
+                         (b"  test do\n", b"  test do\n    return\n")):
+            changed = ruby.replace(old, new, 1)
+            self.assertNotEqual(changed, ruby)
+            with self.subTest(old=old, new=new):
+                self.edit({FORMULA: changed})
+                with self.assertRaisesRegex(Failure, "modified formula|unrecognized formula"):
+                    self.check()
+
     def test_no_native_evidence_or_changed_assets(self):
         self.propose()
-        with patch.dict(self.runs["1"], proof="0" * 64), self.assertRaisesRegex(Failure, "native validation"):
+        with patch.dict(self.runs["1"], jobs=validation("0" * 64, 1)), self.assertRaisesRegex(Failure, "native validation"):
             self.check()
         value = self.releases["v0.9.0"]
         self.releases["v0.9.0"] = replace(value, release_id=value.release_id + 1)

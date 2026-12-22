@@ -69,6 +69,14 @@ TARGETS = (MACOS, LINUX_ARM64, LINUX_X86_64)
 SUMS = "SHA256SUMS"
 
 
+def target_of(triple):
+    """The released platform of this name. ValueError suits argparse types."""
+    for target in TARGETS:
+        if target.triple == triple:
+            return target
+    raise ValueError("not a released target")
+
+
 class Failure(Exception):
     """Only fixed categories, never native error messages or paths."""
 

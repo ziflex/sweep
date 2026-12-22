@@ -17,7 +17,7 @@ import tempfile
 from unittest.mock import patch
 
 import release_archive as archive
-from release_archive import MACOS, Failure, require, sha256
+from release_archive import MACOS, TARGETS, Failure, require, sha256
 import release_draft
 import release_homebrew
 import release_linux as linux
@@ -165,10 +165,12 @@ def rehearse(artifacts, output, qualified):
         api = homebrew_api(dict(published, assets=assets), revision, version)
         with patch.object(release_homebrew, "api", api):
             checked = release_homebrew.published(assembly.tag, event=False)
-        release_homebrew.verify(output, checked)
+        for target in TARGETS:
+            release_homebrew.verify(output, checked, target)
         proofs.add(checked.proof(revision))
     require(len(proofs) == 1, "asset order changed the proof")
-    print(f"Homebrew validation accepts the four assets in any order · proof {proofs.pop()}")
+    print("Homebrew validation accepts all three archives with the assets in any order · "
+          f"proof {proofs.pop()}")
 
 
 def rehearse_records(records, output, qualified):

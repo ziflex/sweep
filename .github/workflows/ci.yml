@@ -147,10 +147,22 @@ jobs:
           fi
 
   homebrew:
-    # PRs use the read-only formula review. Reserve the two builds for main and manual CI.
+    # PRs use the read-only formula review. Reserve the six builds for main and
+    # manual CI, one platform at a time in this chain.
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    name: Homebrew (two private packages, install, test, upgrade, uninstall)
-    runs-on: macos-latest
+    name: Homebrew ${{ matrix.target }} (two private packages, install, test, upgrade, uninstall)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@v6
         id: source
@@ -159,7 +171,11 @@ jobs:
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup toolchain install
       - name: Rehearse in a disposable local tap at ${{ steps.source.outputs.commit }}
-        run: python3 -B scripts/homebrew_smoke.py --rehearse
+        env:
+          TARGET: ${{ matrix.target }}
+          # Linux builds and rehearses below this directory, which must be on ext4.
+          TMPDIR: ${{ runner.temp }}
+        run: python3 -B scripts/homebrew_smoke.py --rehearse --target "$TARGET"
 
   package:
     # The release's own package jobs, one at a time. Also reserved for main and

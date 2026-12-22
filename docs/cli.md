@@ -48,10 +48,30 @@ Linux copy does not run on your system, remove it and use the source install
 at the commit that `INSTALL.txt` names. Never weaken security settings to
 run it.
 
-The [Homebrew tap](../README.md#homebrew-on-apple-silicon) offers the
-same Apple silicon ZIP once a maintainer [merges its formula PR](release-build.md#homebrew-publication).
+The [Homebrew tap](../README.md#homebrew) installs the same archives
+once a maintainer [merges its formula PR](release-build.md#homebrew-publication).
 Use the source install until the first merge. A pending or closed PR leaves
-the previous version in place. To upgrade after a merge, run
+the previous version in place, and release archives stay available either way.
+The tap lives in this repository, so give its URL when you add it:
+
+```sh
+brew tap ziflex/sweep https://github.com/ziflex/sweep.git
+brew install ziflex/sweep/sweep
+```
+
+The formula picks the package for macOS on Apple silicon, Linux on x86-64 or
+Linux on arm64. On anything else Homebrew stops before it downloads one, and
+it never builds Sweep from source instead. It asks for a C compiler (on macOS,
+Apple's command line tools) because the formula has no Homebrew bottle, but
+compiles nothing.
+
+On Linux, the program uses your distribution's glibc, which must be 2.35 or
+later. [Homebrew's support tiers](https://docs.brew.sh/Support-Tiers#linux)
+are a separate matter. They currently ask for glibc 2.39, and on an older
+system Homebrew may install a glibc of its own. Sweep does not use that copy.
+If the installed program does not start, uninstall it and use the source install.
+
+To upgrade after a merge, run
 `brew update && brew upgrade ziflex/sweep/sweep`. Check it with
 `brew test ziflex/sweep/sweep` or run `"$(brew --prefix)/bin/sweep" version`.
 To remove it, run `brew uninstall ziflex/sweep/sweep`. Optionally remove
