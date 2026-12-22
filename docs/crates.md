@@ -40,9 +40,11 @@ Native release exports supply both explicitly.
 
 Require passing checks on Apple silicon macOS and glibc Linux x86-64 and
 arm64 for the exact commit. Compare the reported SHA-256 and size on all
-three. CI runs these rehearsals in the native jobs and adds the publishing
-dry run on Linux x86-64. A PR tests its head archive, so requalify a
-different merge or release revision. These are local source installs.
+three. Pushes to `main` and manual **CI** runs rehearse all three and add
+the publishing dry run on Linux x86-64. A PR rehearses only its head archive
+on Linux x86-64, so requalify a different merge or release revision. If the
+release commit has no such run, start one from its tag with
+**Actions → CI → Run workflow**. These are local source installs.
 
 ## First publication by a maintainer
 
