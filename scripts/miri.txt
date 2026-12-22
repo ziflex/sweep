@@ -658,6 +658,7 @@ tui::sweep::tests::queued_tab_cannot_arm_a_newly_drawn_prompt
 tui::sweep::tests::first_call_uncertainty_is_not_no_effect
 
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
+tui::sweep::tests::a_waiting_resize_resets_the_choice_before_a_key_confirms_it
 tui::sweep::tests::refresh::boundaries::aliased_file_removal_preserves_other_excluded_links
 tui::sweep::tests::refresh::boundaries::details_cannot_enter_review_from_the_provisional_frame
 tui::sweep::tests::refresh::boundaries::excluded_mark_cannot_expand_to_a_measured_tree

@@ -9,9 +9,12 @@
 #![allow(clippy::disallowed_methods)] // builds its own fixtures
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, bounded, unbounded};
+#[cfg(target_os = "linux")]
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::io::ioctl_fionread;
 use rustix::process::{Pid, Signal, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use rustix::termios::{Termios, Winsize, tcgetattr, tcsetwinsize};
+use rustix::termios::{Action, Termios, Winsize, tcflow, tcgetattr, tcsetwinsize};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
@@ -197,6 +200,83 @@ fn linux_live_inspection_reports_and_restores() {
         assert_eq!(status.code(), Some(0));
         assert_restored(&pty, &before);
     }
+}
+
+/// Waits until the explorer has read everything typed so far.
+fn wait_input_read(pty: &Pty) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        // On Linux typed bytes reach the terminal's queue asynchronously;
+        // polling it delivers the ones still on their way.
+        #[cfg(target_os = "linux")]
+        rustix::event::poll(
+            &mut [PollFd::new(&pty.slave, PollFlags::IN)],
+            Some(&Timespec::default()),
+        )
+        .unwrap();
+
+        if ioctl_fionread(&pty.slave).unwrap() == 0 {
+            return;
+        }
+
+        assert!(Instant::now() < deadline, "typed keys were not read");
+        std::thread::yield_now();
+    }
+}
+
+/// A key and a resize that arrive together both take effect without further
+/// input. Crossterm's default source reported only the first of them: the key
+/// then waited for the next one, or the resize was lost.
+#[test]
+fn a_key_and_a_resize_arriving_together_both_act() {
+    let (_d, h) = home();
+    let mut pty = Pty::open(120, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&h)
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_for(b"big.bin");
+    // Details are a side panel only from 120 columns.
+    pty.send(b"i");
+    pty.wait_screen(120, 30, |s| {
+        s.contains("Details") && s.contains("allocated · sort")
+    });
+
+    // Hold the input thread between two polls: the next frame blocks in its
+    // write, and more keys than the event loop takes before that frame (65)
+    // plus the input channel (64) leave the thread waiting to hand one over.
+    tcflow(&pty.slave, Action::OOff).unwrap();
+    fill_output(&pty.path);
+    pty.send(&[b'j'; 200]);
+    wait_input_read(&pty);
+
+    tcsetwinsize(
+        &pty.slave,
+        Winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    kill_process(Pid::from_child(&child), Signal::WINCH).unwrap();
+    pty.send(b"m");
+
+    // Both wait for the thread's next poll. Nothing else is typed.
+    tcflow(&pty.slave, Action::OOn).unwrap();
+    pty.wait_screen(100, 30, |s| {
+        s.contains("logical · sort") && !s.contains("Details")
+    });
+
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
 }
 
 #[test]
