@@ -31,8 +31,8 @@ def commit(repo, message):
 def fixture_version(source, version):
     for name in ("Cargo.toml", "Cargo.lock"):
         path = source / name
-        text, changes = re.subn(r'(?m)^name = "sweep"\nversion = "[^"\n]+"$',
-                                f'name = "sweep"\nversion = "{version}"', path.read_text())
+        text, changes = re.subn(r'(?m)^name = "sweep-disk"\nversion = "[^"\n]+"$',
+                                f'name = "sweep-disk"\nversion = "{version}"', path.read_text())
         require(changes == 1, "fixture version")
         path.write_text(text)
         git(source, "add", name)

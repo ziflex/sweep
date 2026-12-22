@@ -382,6 +382,9 @@ release already exists for the tag. A failed upload can leave an
 incomplete draft. Do not publish it. Inspect it before retrying.
 The workflow never replaces or deletes a release.
 
+For the independent source package, follow the [crates.io procedure](crates.md).
+The ZIP and checksum remain the only uploaded native assets.
+
 ## Homebrew publication
 
 **A maintainer distributes an update by merging its formula PR into

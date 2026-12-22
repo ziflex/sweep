@@ -79,7 +79,7 @@ class NoticePins(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         (self.root / "Cargo.toml").write_text('[package]\nversion = "0.1.0"\n')
-        (self.root / "Cargo.lock").write_text('[[package]]\nname = "sweep"\nversion = "0.1.0"\n')
+        (self.root / "Cargo.lock").write_text('[[package]]\nname = "sweep-disk"\nversion = "0.1.0"\n')
         (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
         (self.root / "notice.html").write_text("<p>Standard library notice</p>\n")
         (self.root / "packaging").mkdir()
