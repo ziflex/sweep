@@ -1,0 +1,51 @@
+Sweep for macOS on Apple silicon and for Linux on x86-64 and arm64, built from commit @REVISION@.
+
+| Your computer | Archive | Tested on |
+|---|---|---|
+| Mac with Apple silicon | `@MACOS@` | @MACOS_TESTED@ |
+| Linux on x86-64 | `@LINUX_X86_64@` | @LINUX_X86_64_TESTED@ |
+| Linux on arm64 | `@LINUX_ARM64@` | @LINUX_ARM64_TESTED@ |
+
+Linux needs glibc @GLIBC@ or later and kernel 5.8 or later. Alpine and other systems without glibc cannot run these builds. Permanent deletion works only on a [writable local filesystem that Sweep supports](https://github.com/@REPOSITORY@/blob/@REVISION@/README.md#optional-permanent-deletion).
+
+Download the archive for your computer and SHA256SUMS into one folder. GitHub's Source code archives are separate, and SHA256SUMS does not cover them. Open a terminal in that folder and run only the commands for your archive. The check comes before extraction. It detects changes but cannot show who published the archive.
+
+### macOS on Apple silicon
+
+@MACOS_VERIFY@
+
+Stop unless the result is **@MACOS@: OK**. Then extract and follow INSTALL.txt.
+
+@MACOS_EXTRACT@
+
+This build has only the linker's ad hoc signature, no Developer ID or notarization. If Gatekeeper blocks launch, leave quarantine and security settings intact. Remove the blocked copy as INSTALL.txt describes, then build this revision from source.
+
+### Linux on x86-64
+
+@LINUX_X86_64_VERIFY@
+
+Stop unless the result is **@LINUX_X86_64@: OK**. Then extract and follow INSTALL.txt.
+
+@LINUX_X86_64_EXTRACT@
+
+### Linux on arm64
+
+@LINUX_ARM64_VERIFY@
+
+Stop unless the result is **@LINUX_ARM64@: OK**. Then extract and follow INSTALL.txt.
+
+@LINUX_ARM64_EXTRACT@
+
+The Linux archives carry no publisher signature. If a build does not run on your system, build this revision from source.
+
+### Build this revision from source
+
+The [locked source install](https://github.com/@REPOSITORY@/blob/@REVISION@/README.md#install-from-source) lists what you need. Run the whole block in a fresh folder.
+
+    git clone https://github.com/@REPOSITORY@.git sweep-source &&
+    cd sweep-source &&
+    git checkout --detach @REVISION@ &&
+    rustup toolchain install &&
+    cargo install --locked --path .
+
+Use `which -a sweep` and `sweep version` to check which copy runs first.

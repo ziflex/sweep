@@ -10,10 +10,9 @@ from pathlib import Path
 import re
 import subprocess
 import tomllib
-import zipfile
 
 import release_archive as archive
-from release_archive import Failure, require, sha256
+from release_archive import MACOS, SUMS, Failure, require, sha256
 
 REPO = "ziflex/sweep"
 FORMULA = "Formula/sweep.rb"
@@ -37,7 +36,7 @@ def formula(version, digest):
     return f'''class Sweep < Formula
   desc "Storage analyzer for developer machines"
   homepage "https://github.com/{REPO}"
-  url "{url(version, archive.archive_name(version))}"
+  url "{url(version, archive.archive_name(version, MACOS))}"
   version "{version}"
   sha256 "{digest}"
   license "MIT"
@@ -70,16 +69,27 @@ class Release:
     version: str
     revision: str
     release_id: int
-    # In fixed order: ZIP, SHA256SUMS. Each entry pins ID, size and SHA-256.
+    # All four, in the order of archive.asset_names() and not GitHub's. Each
+    # entry pins ID, size and SHA-256.
     assets: tuple
 
     @property
+    def pins(self):
+        return dict(zip(archive.asset_names(self.version), self.assets, strict=True))
+
+    @property
+    def digest(self):
+        """The ZIP that the formula installs."""
+        return self.pins[archive.archive_name(self.version, MACOS)][2]
+
+    @property
     def ruby(self):
-        return formula(self.version, self.assets[0][2])
+        return formula(self.version, self.digest)
 
     def proof(self, source):
-        # Only this digest crosses jobs. Bind the tested Ruby and both downloads
-        # to the reviewed main revision, release and peeled tag commit.
+        # Only this digest crosses jobs. Bind the tested Ruby and every asset,
+        # including the ones Homebrew does not install, to the reviewed main
+        # revision, release and peeled tag commit.
         identity = [source, self.version, self.revision, self.release_id, self.assets]
         return sha256(json.dumps(identity).encode() + self.ruby)
 
@@ -111,9 +121,11 @@ def published(tag, *, event=True):
     require(package["name"] == archive.CARGO_PACKAGE and package["version"] == version, "tag/package mismatch")
 
     assets = release["assets"]
-    require(len(assets) == 2, "expected only ZIP and SHA256SUMS")
+    names = archive.asset_names(version)
+    require(len(assets) == len(names), "expected only the three archives and SHA256SUMS")
     pins = []
-    for name, limit in ((archive.archive_name(version), archive.MAX_ARCHIVE), ("SHA256SUMS", 4096)):
+    for name in names:
+        limit = 4096 if name == SUMS else archive.MAX_ARCHIVE
         matches = [a for a in assets if a["name"] == name]
         require(len(matches) == 1, "missing or duplicate release asset")
         asset = matches[0]
@@ -126,39 +138,43 @@ def published(tag, *, event=True):
 
 
 def inspect_package(directory, version):
-    path = directory / archive.archive_name(version)
-    digest = archive.check_sums(directory / "SHA256SUMS", path)
+    """The ZIP against its own row of a complete SHA256SUMS, then its contents."""
+    path = directory / archive.archive_name(version, MACOS)
+    digest = archive.check_sums(directory / SUMS, path, version)
     members = archive.inspect_zip(path, version, {})
-    with zipfile.ZipFile(path) as package:
-        prefix = archive.package_name(version) + "/"
-        archive.inspect_macho(package.read(prefix + "sweep"))
-        archive.require_no_open_obligations(package.read(prefix + "THIRD-PARTY-NOTICES.txt").decode())
-        guide = package.read(prefix + "INSTALL.txt").decode()
-        revisions = re.findall(r"^Built from commit ([0-9a-f]{40})\.$", guide, re.M)
-        require(len(revisions) == 1, "package revision")
-    return digest, members, revisions[0]
+    archive.inspect_macho(members[archive.EXECUTABLE])
+    return digest, members, archive.package_revision(members)
+
+
+def downloads(release):
+    """What this job reads: the ZIP Homebrew installs and the checksums."""
+    return archive.archive_name(release.version, MACOS), SUMS
 
 
 def verify(directory, release):
-    files = (directory / archive.archive_name(release.version), directory / "SHA256SUMS")
-    for file, (_, size, digest) in zip(files, release.assets, strict=True):
+    for name in downloads(release):
+        file, (_, size, digest) = directory / name, release.pins[name]
         require(file.is_file() and not file.is_symlink() and file.stat().st_size == size
                 and sha256(file.read_bytes()) == digest, "GitHub asset mismatch")
+    # GitHub's own digests cover the archives this job does not download.
+    require(archive.read_sums(directory / SUMS, release.version)
+            == {name: pin[2] for name, pin in release.pins.items() if name != SUMS},
+            "SHA256SUMS differs from GitHub's digests")
     _, _, revision = inspect_package(directory, release.version)
     require(revision == release.revision, "package revision mismatch")
 
 
 def prepare(directory, release, source):
     directory.mkdir()
-    for name, (_, size, _) in zip((archive.archive_name(release.version), "SHA256SUMS"),
-                                  release.assets, strict=True):
+    for name in downloads(release):
+        _, size, _ = release.pins[name]
         subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
                         "--proto", "=https", "--max-filesize", str(size), "--retry", "3",
                         "--output", directory / name, url(release.version, name)], check=True)
     verify(directory, release)
     (directory / FORMULA).parent.mkdir()
     (directory / FORMULA).write_bytes(release.ruby)
-    print(f"Verified v{release.version} at {release.revision}, ZIP SHA-256 {release.assets[0][2]}")
+    print(f"Verified v{release.version} at {release.revision}, ZIP SHA-256 {release.digest}")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"proof={release.proof(source)}", file=output)
 

@@ -16,7 +16,7 @@ import tempfile
 from threading import Thread
 
 import release_archive as archive
-from release_archive import require, sha256
+from release_archive import MACOS, SUMS, require, sha256
 from release_homebrew import FORMULA, REPO, formula, git, inspect_package, url
 
 NAME = REPO + "/sweep"
@@ -40,6 +40,14 @@ def fixture_version(source, version):
         commit(source, f"Prepare disposable Sweep {version}")
 
 
+def complete_sums(directory, version):
+    """SHA256SUMS as a release has it. Stand-in rows replace the Linux archives."""
+    name = archive.archive_name(version, MACOS)
+    digests = {other: sha256(other.encode()) for other in archive.archive_names(version)}
+    digests[name] = sha256((directory / name).read_bytes())
+    (directory / SUMS).write_text(archive.sums_text(digests), encoding="ascii")
+
+
 def packages(lab):
     """Exercise a prerelease checkout, then qualify two stable private builds."""
     source = lab / "source"
@@ -51,6 +59,7 @@ def packages(lab):
         package = lab / f"package-{version}"
         subprocess.run(["python3", "-B", "scripts/release_candidate.py", "--package", package],
                        cwd=source, check=True)
+        complete_sums(package, version)
         yield package
 
 
@@ -93,7 +102,7 @@ def smoke(lab, packages, rehearsal):
             server = serve_zips(downloads, cleanup)
         for index, directory in enumerate(packages):
             path, = directory.glob("sweep-*.zip")
-            version = path.name.removeprefix("sweep-").removesuffix(f"-{archive.TARGET}.zip")
+            version = path.name.removeprefix("sweep-").removesuffix(f"-{MACOS.triple}.zip")
             digest, members, revision = inspect_package(directory, version)
             ruby = formula(version, digest)
             if rehearsal:
@@ -139,7 +148,7 @@ def smoke(lab, packages, rehearsal):
             require(link.samefile(keg / "bin/sweep"), "wrong linked Sweep")
             for member in ("sweep", "LICENSE", "THIRD-PARTY-NOTICES.txt"):
                 installed = keg / ("bin" if member == "sweep" else "share/doc/sweep") / member
-                require(sha256(installed.read_bytes()) == members[member][1], "installed bytes")
+                require(installed.read_bytes() == members[member], "installed bytes")
             result = subprocess.check_output(["sweep", "version"], cwd=home, env=env, text=True)
             require(result.startswith(f"sweep {version} (commit {revision[:12]}, ")
                     and result.strip().endswith(" macos/aarch64"), "installed provenance")

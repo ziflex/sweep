@@ -1,21 +1,50 @@
-# Verifying an Apple silicon candidate
+# Building and verifying release packages
 
-Run from a reviewed Git checkout on an Apple silicon Mac as an ordinary
-user. Install Apple's command line developer tools, Python 3.11 or newer
-and rustup with the [pinned toolchain](../rust-toolchain.toml). The initial
-build needs registry access. The [release PTY test](execution.md#production-release-on-a-pseudoterminal)
-requires writable local APFS temporary storage and the macOS sandbox.
+One version tag produces one GitHub **draft** with three separately tested
+packages and one checksum file. A maintainer publishes it.
+
+| Package | Built and tested on | Needs |
+| --- | --- | --- |
+| `sweep-VERSION-aarch64-apple-darwin.zip` | Apple silicon runner | macOS on Apple silicon |
+| `sweep-VERSION-x86_64-unknown-linux-gnu.tar.gz` | x86-64 runner, in Ubuntu 22.04 | glibc 2.35, Linux 5.8 |
+| `sweep-VERSION-aarch64-unknown-linux-gnu.tar.gz` | arm64 runner, in Ubuntu 22.04 | glibc 2.35, Linux 5.8 |
+
+VERSION is the version in `Cargo.toml` without a prefix. The tag is
+`vVERSION`. The Cargo package is `sweep-disk`, but the program and every
+archive are named `sweep`.
+
+| To change | Read |
+| --- | --- |
+| Build, package or test one platform | [Local package rehearsal](#local-package-rehearsal) |
+| What an archive may contain | [Archive contract](#archive-contract) |
+| Dependencies or licenses | [Third-party notices](#third-party-notices) |
+| Tags, drafts and failed uploads | [Unsigned GitHub release](#unsigned-github-release) |
+| The formula and its PR | [Homebrew publication](#homebrew-publication) |
+
+## Verifying a candidate
+
+Run from a reviewed Git checkout as an ordinary user, with Python 3.11 or
+newer and rustup with the [pinned toolchain](../rust-toolchain.toml). The
+initial build needs registry access.
+
+- **macOS on Apple silicon** needs Apple's command line developer tools,
+  writable local APFS temporary storage and the macOS sandbox for the
+  [release PTY test](execution.md#production-release-on-a-pseudoterminal).
+- **Linux on x86-64 or arm64** needs Docker, a C compiler for the test
+  harness, Landlock and a temporary directory on ext4 that records creation
+  times. Set `TMPDIR` if the default is elsewhere.
 
 ```sh
 python3 -B scripts/release_candidate.py
 ```
 
-This checks the **committed HEAD** and discards its temporary artifacts.
-Compare the printed revision with the intended source before using the
-result. To retain a copy for the next distribution task, run the same
+This checks the **committed HEAD** for this computer's own platform and
+discards its temporary artifacts. Compare the printed revision with the
+intended source before using the result. To retain a copy, run the same
 command with `--output DIR`, supplying a new directory. The executable is
-`DIR/bin/sweep`. Keep `DIR/symbols/sweep.dSYM` private and separate. A
-nonzero exit leaves no verified candidate. Discard any partial output.
+`DIR/bin/sweep`. On macOS, keep `DIR/symbols/sweep.dSYM` private and
+separate. A nonzero exit leaves no verified candidate. Discard any partial
+output.
 
 ## What the command checks
 
@@ -23,28 +52,46 @@ nonzero exit leaves no verified candidate. Discard any partial output.
    Cargo registry and cache, temporary directory and checkout-local target
    directory. Supply the revision and commit date through the existing build
    metadata overrides. Check the compiler pin and build with
-   `cargo build --locked --release --bin sweep`.
+   `cargo build --locked --release --bin sweep`. Linux builds
+   [inside a pinned image](#linux-build-environment).
 2. Remap source, dependency, toolchain and output prefixes for this build.
-   Keep line tables in a separate packed dSYM and strip debug information
-   from the executable. Remapping alone left linker object paths in a
-   local trial. The ordinary release profile and compiler diagnostics
-   remain unchanged.
-3. Read the final bytes, check the arm64 Mach-O executable header, look
-   for literal build prefixes and record SHA-256. Check the version,
-   commit prefix, date, compiler, platform, help and a schema v1 scan of
-   one synthetic file.
+   macOS keeps line tables in a separate packed dSYM. Both systems strip
+   debug information from the executable. The ordinary release profile and
+   compiler diagnostics remain unchanged.
+3. Read the final bytes, check the executable format and architecture, look
+   for literal build prefixes and record SHA-256. Check the version, commit
+   prefix, date, compiler, platform, help and a schema v1 scan of one
+   synthetic file.
 4. Run the exact confined production smoke in that checkout. The
    supervisor retains its default `target/release/sweep` location, Cargo
    dependency freshness checks and embedded commit check. The test must
    report a pass, including its confinement, sentinel and terminal checks.
-   The executable digest must match before and after the test and on any
-   retained copy. Stop on confinement failure. Never substitute an
-   unconfined removal test.
+   On Linux the command also requires the test's own name and removal line
+   and rejects a skip. The executable digest must match before and after
+   the test and on any retained copy. Stop on confinement failure. Never
+   substitute an unconfined removal test.
 
 The wrapper reports stage outcomes and provenance. It suppresses native
 logs that could expose local paths. Use the ordinary build for compiler
 diagnostics. Run `python3 -B scripts/test_release_candidate.py` for the
 portable checker controls.
+
+### Linux build environment
+
+The runner's distribution must not decide which glibc a release needs. The
+command fetches the locked crates, then builds once in `buildpack-deps:22.04`
+with glibc 2.35 and GCC 11. The container has no network, no capabilities and
+an ordinary user. It mounts the pinned Rust toolchain read-only. Rust links
+its standard library statically, so the image supplies only the linker,
+the glibc stubs and the [startup objects](#c-library-startup-code).
+
+A plain `ubuntu:22.04` image is the clean userland for the package tests. It
+has no compiler, Rust or Python. Both images are pinned by digest in
+`scripts/release_candidate.py`, and one digest covers both architectures.
+To move them, take the new index digest for the same tag, run `--package` on
+both architectures and review the reported glibc, compiler and linked
+libraries. A newer Ubuntu release raises the glibc requirement and is a
+support change.
 
 ## Checking an existing executable
 
@@ -75,8 +122,9 @@ This check makes no signing, notarization or minimum OS support claim.
 
 ## Local package rehearsal
 
-The [tag workflow](#unsigned-github-release) uses this same command.
-Local runs stay private and never contact GitHub to create a release.
+The [tag workflow](#unsigned-github-release) uses this same command on each
+platform's own runner. Local runs stay private and never contact GitHub to
+create a release.
 
 ```sh
 python3 -B scripts/release_candidate.py --package DIR
@@ -86,24 +134,25 @@ Supply a new `DIR` outside the checkout whose parent exists, and run as an
 ordinary user. The command refuses an existing output and runs with umask
 022. It reuses the export, locked build, path checks and provenance checks
 above. Packaging inputs come from the same committed revision. There is no
-second build path. Then it:
+second build path and no cross-compilation. Then it:
 
-1. Records the evidence below and inspects the Mach-O load commands.
-   Requires `codesign --verify --strict`, `Signature=adhoc` and
-   `TeamIdentifier=not set`. The linker supplies the signature.
-   This route needs no Apple account, Developer ID or notarization.
-2. Checks [third-party notice](#third-party-notices) coverage and renders
-   `THIRD-PARTY-NOTICES.txt`. Requires zero open obligations and only
-   `None.` in the rendered `Open obligations` section.
-3. Stages exactly one `sweep-VERSION-aarch64-apple-darwin/` directory and
-   records the size and SHA-256 of each approved input.
-4. Archives it once with `ditto -c -k --norsrc --noextattr --noqtn --noacl
-   --keepParent`, writes `SHA256SUMS` and verifies it with Python and with
-   `shasum -a 256 -c`. The [archive gate](#archive-contract) then inspects
-   the finished ZIP.
-5. Extracts it with `ditto -x -k` into an empty directory. Checks names,
-   types, modes and link counts without repairing anything, then compares
-   every payload with the staged input byte for byte.
+1. Records the evidence below and inspects the executable. macOS requires
+   `codesign --verify --strict`, `Signature=adhoc` and
+   `TeamIdentifier=not set`. The linker supplies that signature. This route
+   needs no Apple account, Developer ID or notarization. Linux requires the
+   [ELF rules](#linux-executable), and `readelf` must agree.
+2. Checks [third-party notice](#third-party-notices) coverage for this
+   target and renders `THIRD-PARTY-NOTICES.txt`. Requires zero open
+   obligations and only `None.` in the rendered `Open obligations` section.
+3. Stages exactly one `sweep-VERSION-TARGET/` directory and records the size
+   and SHA-256 of each approved input.
+4. Archives it once. macOS uses `ditto -c -k --norsrc --noextattr --noqtn
+   --noacl --keepParent`. Linux writes a tar.gz with fixed order, owner 0 and
+   the commit time. The [archive gate](#archive-contract) then inspects the
+   finished file.
+5. Extracts it with the documented command into an empty directory. Checks
+   names, types, modes and link counts without repairing anything, then
+   compares every payload with the staged input byte for byte.
 6. Rehearses the packaged `INSTALL.txt` in synthetic homes. See
    [rehearsal](#rehearsal).
 7. Runs the confined PTY smoke on the installed bytes. In the disposable
@@ -113,10 +162,15 @@ second build path. Then it:
    dependency freshness, embedded commit and sandbox checks. A failed or
    unavailable confinement check blocks native qualification. The run
    finishes the independent checks, then fails.
-8. Creates `DIR` with mode 0700 and copies the ZIP, `SHA256SUMS` and
-   `symbols/sweep.dSYM` into it without replacing anything. Verifies the
-   copies again, including the archive gate, and writes
-   the private `PACKAGE-REPORT.txt` last.
+8. Creates `DIR` with mode 0700 and copies the archive and `record.json` into
+   it without replacing anything. macOS adds `symbols/sweep.dSYM`. Verifies
+   the copies again, including the archive gate, and writes the private
+   `PACKAGE-REPORT.txt` last.
+
+`record.json` names the target, version, revision, archive, every member's
+size and SHA-256, and the evidence below. It has no local paths. The
+[draft job](#unsigned-github-release) uses it to check the transferred
+archive.
 
 The packager keeps rollback active through temporary build cleanup
 and the final console flush. On failure, the command removes the directory
@@ -125,17 +179,20 @@ behind. The command reports a failed rollback without printing local paths.
 Use the output only after a zero exit, even if the report exists.
 
 The built, staged, archived, extracted, installed and PTY-tested
-executables have one SHA-256. The ZIP digest is separate. Only the tag
-workflow attaches the verified ZIP and `SHA256SUMS` to a draft.
+executables have one SHA-256. The archive digest is separate.
 
 ### Evidence
 
-The private report records:
+Every record has:
 
 - the source SHA and date, and the `Cargo.lock` SHA-256
 - the notices SHA-256, graph and compilation counts, build-only entries
   absent from Cargo dependency records and the open obligation count
 - the rustc release, commit, LLVM version and host, and the Cargo version
+- the systems that ran the packaged executable
+
+macOS adds:
+
 - the macOS version and build of the build host, and the SDK version and build
 - the Mach-O architecture, deployment target, SDK and linker version
 - the linked libraries
@@ -144,10 +201,24 @@ The private report records:
 - the `spctl --assess` status, informational only (the expected
   rejection of an ad hoc signature does not block an unsigned release)
 
-It contains no local paths. The deployment target is the value the linker
-recorded, currently Rust's default of 11.0. It is not a tested minimum. The
-oldest macOS tested is the build host until the
-[qualification](#qualifying-a-trusted-download) records more.
+Linux adds:
+
+- the build image, its distribution, glibc and GCC versions
+- the ELF machine, interpreter, linked libraries and symbol versions, and the
+  newest glibc version that the executable needs
+- the clean userland's image, distribution and glibc
+- the runner's distribution, glibc, kernel and architecture
+
+The kernel always belongs to the runner. A container changes only the
+userland, so its glibc is recorded separately. The Ubuntu 22.04 userland
+test shows that glibc 2.35 is enough. It says nothing about Ubuntu 22.04's
+own kernel. The Linux 5.8 requirement comes from
+[the system calls Sweep uses](cli.md#linux), not from a test on 5.8.
+
+The macOS deployment target is the value the linker recorded, currently
+Rust's default of 11.0. It is not a tested minimum. The oldest macOS tested
+is the build host until the [qualification](#qualifying-a-trusted-download)
+records more.
 
 The executable may link three exact macOS system install names.
 
@@ -182,23 +253,52 @@ The inspection also requires:
 A new library fails with `unexpected runtime dependency` until it is
 reviewed here and in `scripts/release_archive.py`.
 
+### Linux executable
+
+The ELF gate reads the file's own dynamic section and requires:
+
+- the package's architecture, 64-bit little-endian and position-independent
+- `/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1` as the
+  interpreter
+- only `libc.so.6`, `libm.so.6`, `libgcc_s.so.1` and the interpreter as
+  linked libraries
+- no `RPATH`, `RUNPATH`, audit or filter entries and no executable stack
+- no glibc symbol version newer than 2.35, no libgcc version newer than
+  `GCC_4.2.0` and no `GLIBC_PRIVATE` symbol
+
+A new library or a newer symbol fails until it is reviewed here and in
+`scripts/release_linux.py`. glibc and libgcc come from the user's system and
+are not bundled.
+
+Debug information is stripped and not kept for Linux. A Linux build of the
+same commit in the pinned image can recreate it if needed.
+
 ### Rehearsal
 
-The guide's commands run as written in `/bin/zsh -f`, under `sandbox-exec`
-with a profile that denies writes outside the rehearsal directory. A probe
-must show a write outside it fails and a write inside it succeeds. The
-environment holds only a synthetic `HOME`, a temporary directory, `TERM`
-and `PATH=/usr/bin:/bin:/usr/sbin:/sbin`. Cargo, rustup, rustc and Sweep
+The guide's commands run as written, and the environment holds only a
+synthetic `HOME`, a temporary directory, `TERM` and
+`PATH=/usr/bin:/bin:/usr/sbin:/sbin`. Cargo, rustup, rustc and Sweep
 must not resolve on that PATH. Every command runs outside the checkout.
 The developer's home, shell files and installations are never read for
 the rehearsal or written.
 
+- **macOS** uses `/bin/zsh -f` under `sandbox-exec` with a profile that denies
+  writes outside the rehearsal directory.
+- **Linux** uses `/bin/bash` in the clean Ubuntu 22.04 userland with a
+  read-only root, no network, no capabilities and one writable directory. The
+  installed bytes then repeat the first run and reports directly on the
+  runner.
+
+A probe must show that a write outside the directory fails and a write
+inside it succeeds.
+
 | Check | Evidence |
 | --- | --- |
-| Download | Copies of the ZIP and `SHA256SUMS` pass the archive gate, the guide's `shasum` and `ditto` steps, and the tree inspection. |
+| Download | The archive and a `SHA256SUMS` with all three rows are the only files. The guide's check passes, then its extraction and the tree inspection. |
+| Refused download | A missing, repeated or renamed row, a malformed digest and a changed digest each fail the guide's check. Nothing is extracted. |
 | Install | The guide's step creates `~/.local/bin/sweep` as a regular 0755 file owned by the user, with the build digest and clean paths. |
 | PATH | The session export puts the installed file before a competing copy in `which -a sweep`. The competing copy is never executed. |
-| Profile | With no `~/.zprofile`, a newline-terminated profile or a final comment without a newline, the guide preserves existing bytes and appends a newline, the literal export and a final newline. A fresh shell sources the profile alone. The installed file resolves first and the original PATH follows unchanged. |
+| Profile | With no `~/.zprofile` or `~/.profile`, a newline-terminated profile or a final comment without a newline, the guide preserves existing bytes and appends a newline, the literal export and a final newline. A fresh shell sources the profile alone. The installed file resolves first and the original PATH follows unchanged. |
 | First run | Exact version, commit prefix, date, compiler and platform. Help renders. A JSON scan of a synthetic fixture finds the expected file and size. The guide's text scan succeeds. |
 | Reports | `scan`, `artifacts` and `plan` run with explicit fixture paths and `--json --no-progress`, with no probes and no default roots. The checks cover schema, kind, a recognized `rust.target` row and one potential Cargo unit. An excluded entry makes the plan incomplete with exactly one warning on stderr. Exit statuses are checked. |
 | Side effects | After extraction, the home changes only by the installed file and the guide's profile line. First use and the reports create no settings or caches. |
@@ -207,85 +307,137 @@ the rehearsal or written.
 | Upgrade and rollback | A successful upgrade creates `sweep.previous` from the old installation. Only then does the rehearsal roll back and verify the restored file's identity. |
 | Uninstall | Only the manual `sweep` copy disappears. PATH no longer finds it. The competing copy, an unrelated file and the profile survive. Users can inspect and remove an intentionally retained backup separately. |
 
+Run `python3 -B scripts/test_release_download.py` on macOS or Linux to test
+the check and extraction commands of the README, the packaged guides and the
+release notes with that system's tools and synthetic archives.
+
 ## Archive contract
 
-`sweep-VERSION-aarch64-apple-darwin.zip` holds one directory of the same
-name, mode 0755, with exactly these regular files. The directory entry
+Each archive holds one directory of the same name without the file
+extension, mode 0755, with exactly these regular files. The directory entry
 itself is required even when every file has the right prefix.
 
 | Member | Mode | Content |
 | --- | --- | --- |
-| `sweep` | 0755 | The verified arm64 executable |
+| `sweep` | 0755 | The verified executable for this target |
 | `LICENSE` | 0644 | The repository license at the source revision |
-| `INSTALL.txt` | 0644 | Rendered from `packaging/INSTALL.txt.in` |
+| `INSTALL.txt` | 0644 | Rendered from `packaging/INSTALL.txt.in` or `packaging/INSTALL-linux.txt.in` |
 | `THIRD-PARTY-NOTICES.txt` | 0644 | Rendered from the inventory and license material |
 
-For each member, the local CRC-32 and compressed and uncompressed sizes
-must match the central directory. With general-purpose bit 3 set, those
-local fields may contain zero placeholders. A data descriptor must then
-follow the compressed bytes and end at the next record. The gate checks
-all three values in the 12-byte descriptor, with or without its optional
-four-byte signature.
+Before extraction, both gates reject any of these:
 
-`SHA256SUMS` sits beside the ZIP. It has one line in `shasum` format with
-the exact basename. Before extraction the gate rejects any of these:
-
-- trailing or prepended data, or an archive or member comment
-- members that are not contiguous
-- local and central headers that disagree
-- encryption, or compression other than stored or deflate
-- extra fields other than ditto's Info-ZIP Unix field (times, plus numeric
-  uid and gid in the local headers)
-- non-Unix metadata
+- trailing or prepended data and comments
 - absolute paths, `.` or `..` components, backslashes or non-ASCII names
 - duplicate names, including case-folded duplicates
 - links, devices and other special files
 - unexpected or missing members, or wrong modes
 - oversized or overcompressed members, or CRC errors
 - text that is not UTF-8 with LF line endings
-- a non-arm64 executable
+- an executable for another target
 - private prefixes in names, comments, extra fields or **decompressed**
   contents
 - any payload whose size or SHA-256 differs from the approved staging input
 
-Failures name a fixed category or member and never a local path. Run
-`python3 -B scripts/test_release_archive.py` for the portable controls.
+**ZIP.** For each member, the local CRC-32 and compressed and uncompressed
+sizes must match the central directory. With general-purpose bit 3 set, those
+local fields may contain zero placeholders. A data descriptor must then
+follow the compressed bytes and end at the next record. The gate checks
+all three values in the 12-byte descriptor, with or without its optional
+four-byte signature. It also rejects members that are not contiguous, local
+and central headers that disagree, encryption, compression other than stored
+or deflate, non-Unix metadata, and extra fields other than ditto's Info-ZIP
+Unix field (times, plus numeric uid and gid in the local headers).
+
+**tar.gz.** The file must be one gzip member without a name, comment or
+extra field, holding a plain USTAR archive. The gate reads each header
+directly. It rejects PAX and GNU extensions, owners other than 0:0, user or
+group names, wrong checksums, nonzero padding, and anything after the two
+closing zero blocks except zero padding.
+
+`SHA256SUMS` lists exactly the three archives, one row each, sorted by file
+name, in the format of `sha256sum` and `shasum`. Only the draft job writes
+it. People download one archive, so a plain `-c SHA256SUMS` would fail on the
+other two. Every guide uses this command instead, with its own archive name
+and `shasum -a 256` on macOS:
+
+```sh
+awk -v name=sweep-VERSION-x86_64-unknown-linux-gnu.tar.gz '
+  $2 == name { rows++; row = $0; digest = $1 }
+  END { if (rows == 1 && length(digest) == 64) print row }
+' SHA256SUMS | sha256sum -c -
+```
+
+It passes one row on only if exactly one names the archive and its digest has
+64 characters. The checksum tool rejects any other digest and fails on empty
+input. `--ignore-missing` is not enough, because another listed file in the
+same folder could satisfy it.
+
+Gate failures name a fixed category or member and never a local path. Run
+`python3 -B scripts/test_release_archive.py` and
+`python3 -B scripts/test_release_linux.py` for the portable controls.
 They use synthetic archives and never execute a fixture.
 
 ## Third-party notices
 
 `packaging/third-party.toml` is the reviewed inventory of every crate in
-`cargo tree -e normal,build --target aarch64-apple-darwin`. Crates outside
-`-e normal,no-proc-macro` are marked `build-time`: procedural macros,
-build-script dependencies and what only they use. Each entry gives the
-declared license expression and every license-like file in the published
-crate. Run this after any dependency or toolchain change. CI runs it in the
-Linux job.
+`cargo tree -e normal,build --target TARGET` for the three released targets.
+Crates outside `-e normal,no-proc-macro` are marked `build-time`: procedural
+macros, build-script dependencies and what only they use. Each entry gives
+the declared license expression and every license-like file in the published
+crate. An entry with `targets` belongs only to those packages. Without it, the
+crate must be in all of them with the same role. Run this after any
+dependency or toolchain change. CI runs it in the Linux job.
 
 ```sh
 python3 -B scripts/release_candidate.py --check-notices
 ```
 
-It fails on a missing, stale or version-changed entry, a changed license
-expression, a changed set of license files or a toolchain mismatch. For a
-new crate it prints a suggested entry. Review the license files before you
-add it. The command compares the inventory with the independent compiler
-pin in `rust-toolchain.toml`. The package run repeats the check against
-the pin used to build the exported revision. It then reads
-the dependency file of every compilation unit in that build. Each registry
-crate the build compiled must be in the inventory, and every `linked` crate
-must have been compiled.
+It checks all three targets on any host. It fails on a missing, stale or
+version-changed entry, a changed license expression, a changed set of license
+files or a toolchain mismatch. For a new crate it prints a suggested entry.
+Review the license files before you add it. The command compares the
+inventory with the independent compiler pin in `rust-toolchain.toml`. The
+package run repeats the check against the pin used to build the exported
+revision. It then reads the dependency file of every compilation unit in that
+build. Each registry crate the build compiled must be in the inventory, and
+every `linked` crate must have been compiled.
+
+| Package | Inventory | Linked | Build-time | Open |
+|---|---:|---:|---:|---:|
+| Apple silicon | 78 | 54 | 24 | 0 |
+| Linux, both architectures | 79 | 55 | 24 | 0 |
+
+The one difference is `linux-raw-sys 0.12.1`, which rustix links on Linux.
 
 `THIRD-PARTY-NOTICES.txt` lists each crate and reproduces all of its
 license files. Byte-identical texts appear once. The notices for the
 statically linked Rust standard library are rendered as plain text from
-the pinned toolchain's `share/doc/rust/COPYRIGHT-library.html`. macOS
-system libraries are not redistributed.
+the pinned toolchain's `share/doc/rust/COPYRIGHT-library.html`. System
+libraries are not redistributed.
 
 **Coverage and open obligations are separate.** A successful
 `--check-notices` can still report unresolved entries. They block
 `--package` and therefore prevent draft creation. Zero open entries
 alone gives no distribution approval.
+
+### C library startup code
+
+A Linux executable uses glibc and libgcc from the user's system, but the
+linker also copies small startup objects into every program. A linker map of
+the x86-64 build and the arm64 image's objects show these:
+
+| Objects | License | Handling |
+| --- | --- | --- |
+| glibc `Scrt1.o`, `crti.o`, `crtn.o` | LGPL-2.1-or-later. Most files add [unlimited permission to link](https://github.com/bminor/glibc/blob/glibc-2.35/sysdeps/x86_64/start.S). | Notice and complete license in both Linux packages |
+| GCC `crtbeginS.o`, `crtendS.o` | GPL-3.0-or-later with the [GCC Runtime Library Exception 3.1](https://www.gnu.org/licenses/gcc-exception-3.1.html) | The exception covers programs compiled this way |
+
+Two glibc 2.35 files have no added permission: `csu/init.c`, one 4-byte
+constant, and [the arm64 entry point](https://github.com/bminor/glibc/blob/glibc-2.35/sysdeps/aarch64/start.S),
+52 bytes of code. glibc 2.37 [added it to the entry point](https://github.com/bminor/glibc/blob/glibc-2.37/sysdeps/aarch64/start.S).
+The packages therefore include `packaging/glibc-startup.txt` and the
+unmodified license text, name the library source and point to the public
+source and build script for relinking. A new build image needs a fresh look at
+these files.
 
 ### Why the dispatch backend was removed
 
@@ -344,16 +496,18 @@ In both builds the two inventory entries absent from Cargo dep-info were
 A successful rehearsal shows that one committed revision produced
 exactly the reviewed bytes, with no local paths, and that the packaged
 guide installs, runs and removes them without Rust or elevated privileges
-on the build host. It does not show who published a download.
+on the tested systems. It does not show who published a download.
 
-- A checksum published beside the ZIP detects damage. It does not prove
+- A checksum published beside an archive detects damage. It does not prove
   identity.
 - The linker's ad hoc signature carries no identity. `spctl` rejects it.
   A browser download of an unsigned build is expected to be blocked by
-  Gatekeeper. Never distribute a rehearsal ZIP, and never tell users to
+  Gatekeeper. Never distribute a rehearsal archive, and never tell users to
   remove quarantine or change security settings.
+- The Linux archives have no signature.
 - Other macOS versions, other Macs, a quarantined download and offline
-  first launch remain untested.
+  first launch remain untested. So do Linux distributions and kernels that
+  the release notes do not name.
 
 The README offers the locked source install and, when a release provides
 one, the [unsigned download](#unsigned-github-release). Its fallback is the
@@ -368,29 +522,85 @@ backup or undo.
 
 1. Push a version tag such as `v0.1.0` on the reviewed commit. It must
    match `v` followed by the package version in `Cargo.toml`.
-2. The [release workflow](../.github/workflows/release.yml) builds that
-   commit once on Apple silicon with the same `--package` command and
-   checks as the [local rehearsal](#local-package-rehearsal). It creates
-   a GitHub **draft** with the notes and exactly two attached files,
-   `sweep-VERSION-aarch64-apple-darwin.zip` and `SHA256SUMS`. GitHub adds
-   separate source archives. The report and symbols stay on the runner.
-3. Review the draft notes and both assets in GitHub. When ready, click
+2. The [release workflow](../.github/workflows/release.yml) checks the tag,
+   then runs the [package workflow](../.github/workflows/package.yml). It
+   builds the tag's commit once per target with the same `--package` command
+   as the [local rehearsal](#local-package-rehearsal), at most two jobs at a
+   time. These jobs can only read.
+3. If all three packages pass, one job checks them again and creates a GitHub
+   **draft** with the notes and exactly four attached files: the three
+   archives and `SHA256SUMS`. It is the only job that can write. GitHub adds
+   separate source archives. Reports and symbols stay on the runners.
+4. Review the draft notes and all four assets in GitHub. When ready, click
    **Publish release**. Only a maintainer publishes.
 
-The job fails if a check fails, the tag moves, or a draft or published
-release already exists for the tag. A failed upload can leave an
-incomplete draft. Do not publish it. Inspect it before retrying.
-The workflow never replaces or deletes a release.
+Before the draft job calls GitHub, `scripts/release_draft.py`:
+
+- requires a record digest from every package job. The digest travels as a
+  job output, apart from the artifact, so an artifact cannot vouch for itself
+- checks each `record.json` against that digest and each archive against its
+  record
+- rejects another target, version or revision, including the revision inside
+  the packaged guide
+- runs the archive and executable gates again on the transferred bytes
+- writes `SHA256SUMS`, reads it back and verifies it with `sha256sum`
+
+It then checks that the tag still points to the packaged commit and that no
+release or draft exists for it. One request creates the draft with four
+files. Afterwards the job reads the draft back and compares every name, size
+and digest. The workflow never replaces, deletes or publishes a release.
+
+### Recovering from a failure
+
+| Result | What to do |
+| --- | --- |
+| A package job failed | No draft exists. Fix a runner or network problem with **Re-run failed jobs**. The packages that passed are kept for one day. After that, re-run all jobs. A code change needs a new version and tag. |
+| `not qualified` or a mismatch | No draft exists. Re-run all jobs, so that each package and its digest come from the same attempt. |
+| `a release or draft already exists` | Nothing changed. Inspect that release first. |
+| `incomplete draft` | Do not publish it. The job summary lists what is missing and the exact command that removes this draft and keeps the tag. After you remove it, re-run the failed job. |
+| `could not confirm the draft` | Look for the draft on the Releases page. If one exists, compare it with the files in the job summary. |
+| The tag moved | Do not publish. Find out who moved it and restore it, or release a new version. |
 
 For the independent source package, follow the [crates.io procedure](crates.md).
-The ZIP and checksum remain the only uploaded native assets.
+The three archives and `SHA256SUMS` remain the only uploaded native assets.
+
+### Rehearsing a draft
+
+Pushes to `main` and manual **CI** runs build all three packages one after
+another, then run `scripts/draft_smoke.py` on them. It uses the same
+assembly and draft code with a simulated GitHub and no token, prints the
+calls that a real release would make, and passes the simulated release to the
+[Homebrew validation](#what-automation-checks). It creates no tag, release or
+PR. To test a branch, select **Actions → CI → Run workflow** and choose it.
+
+Run `python3 -B scripts/test_release_draft.py` for the offline controls:
+missing, swapped, corrupted and mismatched packages, a failed package job, a
+moved tag, an existing draft and interrupted uploads.
+
+### Other installers
+
+The archive names also suit [mise's GitHub backend](https://mise.jdx.dev/dev-tools/backends/github.html).
+mise 2026.12.15 was tested on x86-64 against a loopback copy of the four
+assets, in both asset orders. Without any filter it chose the Linux archive
+for x86-64 and, with `MISE_ARCH=arm64`, the one for arm64. It checked GitHub's
+digest, removed the outer folder and found `sweep`. The x86-64 program ran.
+The arm64 archive was a synthetic stand-in and was not run.
+
+This is **not verified against a published release** and is not a supported
+install route or a release check. After the first release, run this on each
+Linux architecture and compare the commit with the release notes:
+
+```sh
+mise exec github:ziflex/sweep@VERSION -- sweep version
+```
 
 ## Homebrew publication
 
 **A maintainer distributes an update by merging its formula PR into
 `main`.** Publishing a stable GitHub Release starts the
 [Homebrew workflow](../.github/workflows/homebrew.yml) in `ziflex/sweep`.
-It tests the published Apple silicon ZIP and opens a ready-for-review PR
+It tests the published Apple silicon ZIP, the only package in the formula,
+and opens a ready-for-review PR
 changing only `Formula/sweep.rb`. The first merge makes the
 [tap](../README.md#homebrew-on-apple-silicon) available. The explicit
 repository URL points Homebrew here instead of `ziflex/homebrew-sweep`.
@@ -432,8 +642,10 @@ available even if validation or PR creation fails.
    [verifier](../scripts/release_homebrew.py) checks the release ID,
    stable tag and peeled commit. The package version comes from that
    commit's Cargo manifest, even when `main` has moved to a prerelease.
-   It downloads exactly the ZIP and `SHA256SUMS`, verifies both GitHub
-   digests, checks the checksum line and inspects the archive, Mach-O
+   The release must hold exactly the [four assets](#unsigned-github-release),
+   found by name in any order. The job downloads the ZIP and `SHA256SUMS`,
+   verifies both GitHub digests and requires every checksum row to equal
+   GitHub's digest for that archive. It then inspects the ZIP, Mach-O
    executable, notices and installation guide revision.
 2. **Test.** On a disposable Apple silicon runner, the
    [native test](../scripts/homebrew_smoke.py) installs the exact formula
@@ -441,8 +653,9 @@ available even if validation or PR creation fails.
    program, license and notice bytes, commit and version. `brew test`
    exercises version, help and a synthetic JSON scan. The test uninstalls
    and untaps. The successful step name records a digest binding the
-   tested `main` SHA, release ID, version, tag commit, both asset IDs,
-   sizes and digests, and the rendered Ruby.
+   tested `main` SHA, release ID, version, tag commit, the IDs, sizes and
+   digests of all four assets, and the rendered Ruby. A changed Linux
+   archive therefore also invalidates the evidence.
 3. **Propose.** The [proposal job](../scripts/homebrew_pr.py) starts from
    the tested SHA, regenerates the proof and fetches current `main` with
    full history. It runs neither the release program nor proposed Ruby.

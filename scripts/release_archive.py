@@ -1,14 +1,19 @@
-"""Portable checks for the release package. See docs/release-build.md.
+"""Portable checks for the release packages. See docs/release-build.md.
+
+The rules every package shares, then the ZIP and Mach-O checks of the Apple
+silicon package. release_linux.py has the tar.gz and ELF checks.
 
 Everything here reads bytes and files only. It never runs a process,
-extracts an archive or executes a fixture, so the controls run on Linux.
+extracts an archive or executes a fixture, so the controls run on any host.
 Failures carry fixed categories, crate names or member names, never local
 paths or file contents.
 """
 
+from dataclasses import dataclass
 import hashlib
 import html.parser
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -20,7 +25,6 @@ import zipfile
 import zlib
 
 MARKER = "sweep-candidate-"
-TARGET = "aarch64-apple-darwin"
 CARGO_PACKAGE = "sweep-disk"
 EXECUTABLE = "sweep"
 MODES = {"sweep": 0o755, "LICENSE": 0o644, "INSTALL.txt": 0o644,
@@ -33,6 +37,36 @@ MAX_RATIO = 100
 # Info-ZIP Unix extra field, type 1, as written by ditto: access and
 # modification times, plus numeric uid and gid in local headers only.
 UNIX_EXTRA = 0x5855
+
+
+@dataclass(frozen=True)
+class Target:
+    """One released platform. Names and rendered texts derive from it."""
+
+    triple: str
+    suffix: str
+    title: str
+    # The last word of `sweep version`.
+    platform: str
+    # What `uname -m` prints there.
+    machine: str
+    # What the executable uses without shipping it.
+    system: str
+
+
+MACOS = Target("aarch64-apple-darwin", ".zip", "macOS on Apple silicon", "macos/aarch64",
+               "arm64", "macOS system libraries and frameworks, which are part of macOS and not "
+               "included here")
+_GLIBC = ("the GNU C library and the GCC support library of your distribution, which are "
+          "not included here")
+LINUX_ARM64 = Target("aarch64-unknown-linux-gnu", ".tar.gz", "Linux on arm64 with glibc",
+                     "linux/aarch64", "aarch64", _GLIBC)
+LINUX_X86_64 = Target("x86_64-unknown-linux-gnu", ".tar.gz", "Linux on x86-64 with glibc",
+                      "linux/x86_64", "x86_64", _GLIBC)
+# Every release has one archive for each, in this order, which is also the
+# order of their file names in SHA256SUMS.
+TARGETS = (MACOS, LINUX_ARM64, LINUX_X86_64)
+SUMS = "SHA256SUMS"
 
 
 class Failure(Exception):
@@ -48,12 +82,21 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def package_name(version):
-    return f"sweep-{version}-{TARGET}"
+def package_name(version, target):
+    return f"sweep-{version}-{target.triple}"
 
 
-def archive_name(version):
-    return package_name(version) + ".zip"
+def archive_name(version, target):
+    return package_name(version, target) + target.suffix
+
+
+def archive_names(version):
+    return [archive_name(version, target) for target in TARGETS]
+
+
+def asset_names(version):
+    """The exact uploaded files of one release."""
+    return [*archive_names(version), SUMS]
 
 
 def aliases(path):
@@ -79,6 +122,43 @@ def private_matches(raw, roots):
 def require_clear(raw, roots, where):
     found = private_matches(raw, roots)
     require(not found, f"embedded paths in {where} (" + ", ".join(found) + ")")
+
+
+# Checksums ---------------------------------------------------------------
+
+SUMS_LINE = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)\n")
+
+
+def sums_text(digests):
+    """SHA256SUMS from {archive name: digest}, in file name order."""
+    return "".join(f"{digests[name]}  {name}\n" for name in sorted(digests))
+
+
+def read_sums(sums, version):
+    """{archive name: digest}, with exactly one ordered row per archive."""
+    try:
+        require(sums.is_file() and not sums.is_symlink(), "checksum file")
+        require(sums.stat().st_size <= 4096, "checksum file")
+        # Not read_text(), which would accept other line endings.
+        text = sums.read_bytes().decode("ascii")
+    except (OSError, UnicodeDecodeError):
+        raise Failure("checksum file") from None
+    rows = [SUMS_LINE.fullmatch(line) for line in text.splitlines(keepends=True)]
+    require(all(rows), "checksum format")
+    require([row.group(2) for row in rows] == archive_names(version), "checksum names")
+    return {row.group(2): row.group(1) for row in rows}
+
+
+def check_sums(sums, archive, version):
+    """The archive matches its own row of a complete SHA256SUMS."""
+    digests = read_sums(sums, version)
+    require(archive.name in digests, "checksum name")
+    try:
+        digest = sha256(archive.read_bytes())
+    except OSError:
+        raise Failure("checksum file") from None
+    require(digests[archive.name] == digest, "checksum mismatch")
+    return digest
 
 
 # Mach-O ------------------------------------------------------------------
@@ -172,32 +252,7 @@ def inspect_macho(raw):
     }
 
 
-# Checksums ---------------------------------------------------------------
-
-SUMS_LINE = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)\n")
-
-
-def sums_text(digest, name):
-    return f"{digest}  {name}\n"
-
-
-def check_sums(sums, archive):
-    """SHA256SUMS holds exactly one entry: the archive's basename and digest."""
-    try:
-        require(sums.is_file() and not sums.is_symlink(), "checksum file")
-        require(sums.stat().st_size <= 4096, "checksum file")
-        text = sums.read_text(encoding="ascii")
-        data = archive.read_bytes()
-    except (OSError, UnicodeDecodeError):
-        raise Failure("checksum file") from None
-    match = SUMS_LINE.fullmatch(text)
-    require(match is not None, "checksum format")
-    require(match.group(2) == archive.name, "checksum name")
-    require(match.group(1) == sha256(data), "checksum mismatch")
-    return match.group(1)
-
-
-# Archive -----------------------------------------------------------------
+# ZIP ---------------------------------------------------------------------
 
 NAME = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/?")
 EOCD = struct.Struct("<4s4H2LH")
@@ -254,18 +309,35 @@ def _local_layout(raw, infos, start_dir):
         yield info, extra
 
 
-def inspect_zip(path, version, roots, approved=None):
-    """Check the finished archive before anything extracts or runs it.
-
-    Returns {member: (size, sha256)} for the four files.
-    """
-    package = package_name(version)
+def read_archive(path):
     try:
         require(path.is_file() and not path.is_symlink(), "archive input")
         require(0 < path.stat().st_size <= MAX_ARCHIVE, "archive size")
-        raw = path.read_bytes()
+        return path.read_bytes()
     except OSError:
         raise Failure("archive input") from None
+
+
+def check_members(members, roots, approved):
+    """Content rules every package shares, once its structure is accepted."""
+    for member, data in members.items():
+        if member != EXECUTABLE:
+            check_text(data, member)
+        require_clear(data, roots, member)
+    if approved is not None:
+        for member, entry in approved.items():
+            found = members.get(member)
+            require(found is not None and (len(found), sha256(found)) == entry,
+                    f"payload digest ({member})")
+
+
+def inspect_zip(path, version, roots, approved=None):
+    """Check the finished archive before anything extracts or runs it.
+
+    Returns the contents of the four files as {member: bytes}.
+    """
+    package = package_name(version, MACOS)
+    raw = read_archive(path)
     require(raw[:4] == b"PK\x03\x04", "archive structure")
     require(len(raw) >= EOCD.size and raw[-EOCD.size:-EOCD.size + 4] == b"PK\x05\x06",
             "archive structure")
@@ -304,7 +376,7 @@ def inspect_zip(path, version, roots, approved=None):
     present = set(names)
     require(not expected - present, "missing member")
     require(not present - expected, "unexpected member")
-    manifest = {}
+    members = {}
     for info in infos:
         mode = info.external_attr >> 16
         if info.orig_filename == package + "/":
@@ -325,17 +397,13 @@ def inspect_zip(path, version, roots, approved=None):
                 EOFError, NotImplementedError, OSError):
             raise Failure("archive integrity") from None
         require(len(data) == info.file_size, "archive integrity")
-        if member == EXECUTABLE:
-            require(is_arm64_executable(data), "arm64 Mach-O")
-        else:
-            check_text(data, member)
-        require_clear(data, roots, member)
-        manifest[member] = (len(data), sha256(data))
-    if approved is not None:
-        for member, entry in approved.items():
-            require(manifest.get(member) == entry, f"payload digest ({member})")
-    return manifest
+        members[member] = data
+    require(is_arm64_executable(members[EXECUTABLE]), "arm64 Mach-O")
+    check_members(members, roots, approved)
+    return members
 
+
+# Contents ----------------------------------------------------------------
 
 def check_text(data, member):
     try:
@@ -346,13 +414,13 @@ def check_text(data, member):
             and not text.startswith("﻿"), f"text member ({member})")
 
 
-def inspect_tree(base, version, approved=None, reference=None, siblings=()):
+def inspect_tree(base, version, target, approved=None, reference=None, siblings=()):
     """Check an extracted or staged package directory, never repairing it.
 
     Returns {member: (size, sha256)}. With reference, compares bytes with the
     staged files.
     """
-    package = package_name(version)
+    package = package_name(version, target)
     try:
         entries = sorted(os.listdir(base))
         require(entries == sorted([package, *siblings]), "extracted tree")
@@ -380,19 +448,70 @@ def inspect_tree(base, version, approved=None, reference=None, siblings=()):
     return manifest
 
 
-def verify_then_extract(archive_path, sums, version, roots, approved, dest, extractor,
-                        reference=None):
+def verify_then_extract(archive_path, sums, version, target, gate, approved, dest,
+                        extractor, reference=None):
     """Checksum and archive gate first. Only then extract into an empty dest."""
-    check_sums(sums, archive_path)
-    inspect_zip(archive_path, version, roots, approved)
+    check_sums(sums, archive_path, version)
+    gate(archive_path)
     try:
         require(dest.is_dir() and not dest.is_symlink() and not os.listdir(dest),
                 "extraction directory")
     except OSError:
         raise Failure("extraction directory") from None
     extractor(archive_path, dest)
-    return inspect_tree(dest, version, approved, reference)
+    return inspect_tree(dest, version, target, approved, reference)
 
+
+def package_revision(members):
+    """The source revision a complete package names, with no open obligation."""
+    try:
+        notices = members["THIRD-PARTY-NOTICES.txt"].decode()
+        guide = members["INSTALL.txt"].decode()
+    except UnicodeDecodeError:
+        raise Failure("text member") from None
+    require_no_open_obligations(notices)
+    revisions = re.findall(r"^Built from commit ([0-9a-f]{40})\.$", guide, re.M)
+    require(len(revisions) == 1, "package revision")
+    return revisions[0]
+
+
+# Qualification record ----------------------------------------------------
+
+# Travels with the archive from the job that qualified it to the one that
+# assembles the release. Its digest takes a separate route, as a job output.
+RECORD = "record.json"
+RECORD_KEYS = {"schema", "target", "version", "revision", "archive", "members", "evidence"}
+
+
+def record_bytes(target, version, revision, name, data, members, evidence):
+    """members maps each name to (size, sha256). evidence has no local paths."""
+    return (json.dumps({
+        "schema": 1, "target": target.triple, "version": version, "revision": revision,
+        "archive": {"name": name, "size": len(data), "sha256": sha256(data)},
+        "members": {member: {"size": size, "sha256": digest}
+                    for member, (size, digest) in members.items()},
+        "evidence": evidence,
+    }, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def read_record(data):
+    try:
+        record = json.loads(data)
+        require(isinstance(record, dict) and record.keys() == RECORD_KEYS
+                and record["schema"] == 1, "qualification record")
+        archive = record["archive"]
+        entries = [archive, *record["members"].values()]
+        require(record["members"].keys() == MODES.keys() and archive.keys() == {
+            "name", "size", "sha256"} and all(
+                type(e["size"]) is int and re.fullmatch("[0-9a-f]{64}", e["sha256"])
+                for e in entries) and isinstance(record["evidence"], dict),
+            "qualification record")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Failure("qualification record") from None
+    return record
+
+
+# Build inputs ------------------------------------------------------------
 
 def depinfo_paths(text):
     """Inputs of the first rule in a Makefile-style dependency file."""
@@ -452,6 +571,7 @@ def load_inventory(text):
     obligations = data.get("obligations", {})
     require(isinstance(std.get("toolchain"), str) and isinstance(std.get("notice"), str),
             "notice inventory")
+    known = [target.triple for target in TARGETS]
     entries = {}
     for entry in data.get("packages", []):
         key = (entry.get("name"), entry.get("version"))
@@ -465,11 +585,21 @@ def load_inventory(text):
         require(reason is None or (reason in obligations and not entry["files"]),
                 "notice inventory")
         require(reason is not None or entry["files"], "notice inventory")
+        targets = entry.get("targets", known)
+        require(isinstance(targets, list) and targets and len(targets) == len(set(targets))
+                and set(targets) <= set(known), "notice inventory")
         entries[key] = entry
     for name, obligation in obligations.items():
         require(all(isinstance(obligation.get(k), str)
                     for k in ("summary", "source", "fallback")), "notice inventory")
     return {"packages": entries, "std": std, "obligations": obligations}
+
+
+def for_target(inventory, target):
+    """The reviewed entries of one package. Most are shared by all of them."""
+    packages = {key: entry for key, entry in inventory["packages"].items()
+                if target.triple in entry.get("targets", [target.triple])}
+    return dict(inventory, packages=packages)
 
 
 def label(key):
@@ -590,13 +720,16 @@ def html_text(data):
     return re.sub(r"\n{3,}", "\n\n", text).strip("\n") + "\n"
 
 
-def render_notices(version, inventory, sources, std_text, fallbacks, lock_digest):
-    """THIRD-PARTY-NOTICES.txt.
+def render_notices(version, target, inventory, sources, std_text, fallbacks, lock_digest,
+                   startup=None):
+    """THIRD-PARTY-NOTICES.txt for one target's inventory.
 
     sources maps each package to {"authors": [...], "repository": str or
     None, "texts": {file name: bytes}}. fallbacks maps an SPDX id to the
-    standard license text used where a crate publishes none.
+    standard license text used where a crate publishes none. startup covers the
+    C library objects that every Linux executable contains.
     """
+    require((startup is None) == (target == MACOS), "startup notice")
     packages = inventory["packages"]
     obligations = inventory["obligations"]
     pin = inventory["std"]["toolchain"]
@@ -613,15 +746,14 @@ def render_notices(version, inventory, sources, std_text, fallbacks, lock_digest
 
     out = [
         "Third-party notices",
-        f"Sweep {version} for macOS on Apple silicon ({TARGET})",
+        f"Sweep {version} for {target.title} ({target.triple})",
         "",
         *textwrap.wrap(
             "The sweep executable contains the Rust standard library and the "
             "Rust crates marked \"linked\" below, as resolved by the Cargo.lock "
             f"of this release (SHA-256 {lock_digest}). Crates marked "
             "\"build-time\" ran only while compiling and are listed for "
-            "completeness. Sweep also uses macOS system libraries and "
-            "frameworks, which are part of macOS and not included here.", 76),
+            f"completeness. Sweep also uses {target.system}.", 76),
         "",
         "Open obligations",
         "----------------",
@@ -663,25 +795,38 @@ def render_notices(version, inventory, sources, std_text, fallbacks, lock_digest
     out += [f"Rust standard library (rustc {pin})",
             "-" * len(f"Rust standard library (rustc {pin})"), "",
             std_text.rstrip("\n"), ""]
+    if startup:
+        out += ["", "GNU C Library startup code", "--------------------------", "",
+                startup.rstrip("\n"), ""]
     return "\n".join(out)
 
 
 # Packaged guide ----------------------------------------------------------
 
+# Pass only if SHA256SUMS has exactly one row for this archive and the digest
+# matches. A plain `-c SHA256SUMS` fails without the other two archives, and
+# --ignore-missing would accept a check of some other file. The digest length
+# matters because shasum picks its algorithm from it.
+VERIFY = """\
+awk -v name=@ARCHIVE@ '
+  $2 == name { rows++; row = $0; digest = $1 }
+  END { if (rows == 1 && length(digest) == 64) print row }
+' SHA256SUMS | @SHA256@ -c -"""
+
 # Exact commands from INSTALL.txt. The rehearsal runs these strings, and
 # guide_steps() proves that the packaged guide shows each one verbatim.
 STEPS = {
-    "verify": "shasum -a 256 -c SHA256SUMS",
-    "extract": "ditto -x -k sweep-@VERSION@-aarch64-apple-darwin.zip .",
+    "verify": VERIFY,
+    "extract": "@EXTRACT@",
     "install": """\
 mkdir -p "$HOME/.local/bin"
 if [ -e "$HOME/.local/bin/sweep" ] || [ -L "$HOME/.local/bin/sweep" ]; then
   echo "sweep: $HOME/.local/bin/sweep already exists; see Upgrade" >&2; false
 else
-  cp sweep-@VERSION@-aarch64-apple-darwin/sweep "$HOME/.local/bin/sweep"
+  cp @PACKAGE@/sweep "$HOME/.local/bin/sweep"
 fi""",
     "path": 'export PATH="$HOME/.local/bin:$PATH"',
-    "profile": r'''printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zprofile"''',
+    "profile": r'''printf '\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/@PROFILE@"''',
     "which": "command -v sweep\nsweep version",
     "scan": "sweep scan . --depth 1 --top 10",
     "copies": "which -a sweep",
@@ -690,30 +835,51 @@ if [ -e "$HOME/.local/bin/sweep.previous" ] || [ -L "$HOME/.local/bin/sweep.prev
   echo "sweep: move $HOME/.local/bin/sweep.previous aside first" >&2; false
 else
   mv "$HOME/.local/bin/sweep" "$HOME/.local/bin/sweep.previous" &&
-    cp sweep-@VERSION@-aarch64-apple-darwin/sweep "$HOME/.local/bin/sweep"
+    cp @PACKAGE@/sweep "$HOME/.local/bin/sweep"
 fi""",
     "rollback": 'mv "$HOME/.local/bin/sweep.previous" "$HOME/.local/bin/sweep"',
     "uninstall": 'rm "$HOME/.local/bin/sweep"',
 }
-
-
+# Commands that differ by system: checksum tool, extraction and login profile.
+TOOLS = {
+    ".zip": {"SHA256": "shasum -a 256", "EXTRACT": "ditto -x -k @ARCHIVE@ .",
+             "PROFILE": ".zprofile"},
+    ".tar.gz": {"SHA256": "sha256sum", "EXTRACT": "tar -xzf @ARCHIVE@", "PROFILE": ".profile"},
+}
 REVISION = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
-def render_guide(template, version, revision):
+def fill(template, version, target, revision=None):
+    values = {**TOOLS[target.suffix], "ARCHIVE": archive_name(version, target),
+              "PACKAGE": package_name(version, target), "TITLE": target.title,
+              "MACHINE": target.machine,
+              "VERSION": version}
+    if revision is not None:
+        values["REVISION"] = revision
+    # EXTRACT itself names the archive, so it comes first.
+    for name, value in values.items():
+        template = template.replace(f"@{name}@", value)
+    return template
+
+
+def guide_template(target):
+    return "packaging/INSTALL.txt.in" if target == MACOS else "packaging/INSTALL-linux.txt.in"
+
+
+def render_guide(template, version, target, revision):
     """INSTALL.txt names the source revision, so a blocked user can build it."""
     require(REVISION.fullmatch(revision) is not None, "guide revision")
-    text = template.replace("@VERSION@", version).replace("@REVISION@", revision)
-    require(re.search(r"@[A-Z_]+@", text) is None, "guide template")
+    text = fill(template, version, target, revision)
+    require(re.search(r"@[A-Z0-9_]+@", text) is None, "guide template")
     check_text(text.encode(), "INSTALL.txt")
     return text
 
 
-def guide_steps(guide, version):
+def guide_steps(guide, version, target):
     """The rendered steps, each shown verbatim and indented in the guide."""
     steps = {}
     for name, step in STEPS.items():
-        step = step.replace("@VERSION@", version)
+        step = fill(step, version, target)
         require(textwrap.indent(step, "    ") + "\n" in guide, f"guide step ({name})")
         steps[name] = step
     return steps

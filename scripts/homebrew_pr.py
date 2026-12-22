@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 import release_archive as archive
-from release_archive import Failure, require
+from release_archive import MACOS, Failure, require
 from release_homebrew import (FORMULA, MAIN, REPO, VERSION, api, formula, git, published,
                               requested_tag, version_of)
 
@@ -17,9 +17,11 @@ PREFIX = "automation/homebrew/v"
 BOT = "github-actions[bot]"
 WEB = f"https://github.com/{REPO}"
 TOOLING = (".github/workflows/homebrew.yml", ".github/workflows/ci.yml",
-           ".github/workflows/release.yml", "scripts/release_candidate.py",
+           ".github/workflows/release.yml", ".github/workflows/package.yml",
+           "scripts/release_candidate.py", "scripts/release_draft.py",
            "scripts/homebrew_smoke.py", "scripts/homebrew_pr.py",
-           "scripts/release_homebrew.py", "scripts/release_archive.py")
+           "scripts/release_homebrew.py", "scripts/release_archive.py",
+           "scripts/release_linux.py")
 
 
 def rev(repo, ref):
@@ -157,14 +159,15 @@ def description(release, old, source, head, run, attempt):
 Hold or close this PR to leave the tap unchanged.
 
 - Tag commit `{release.revision}`
-- ZIP `{archive.archive_name(version)}`
-- SHA-256 `{release.assets[0][2]}`
+- ZIP `{archive.archive_name(version, MACOS)}`
+- SHA-256 `{release.digest}`
 - Validated main `{source}`
 - Proposal `{head}`
 
-[Apple silicon validation]({WEB}/actions/runs/{run}/attempts/{attempt}) checked both assets,
-the archive and provenance, installed bytes, license and notices, version, help,
-a fixture scan, `brew test`, uninstall and untap.
+[Apple silicon validation]({WEB}/actions/runs/{run}/attempts/{attempt}) checked the
+ZIP against its row in SHA256SUMS, all rows against GitHub's digests, the archive
+and provenance, installed bytes, license and notices, version, help, a fixture
+scan, `brew test`, uninstall and untap. The Linux archives were not installed.
 
 Approve the workflow run if prompted. Review the formula check against current
 `main` before merging."""

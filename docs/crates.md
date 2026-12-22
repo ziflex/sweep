@@ -2,9 +2,10 @@
 
 The supported product is the `sweep` CLI. Its package is `sweep-disk` and
 its Rust library `sweep` is internal. See [installation and migration](cli.md#installation).
-The [native release](release-build.md#unsigned-github-release) and Homebrew
-have separate approvals and recovery. Keep the source crate out of GitHub
-Release assets and SHA256SUMS.
+The [native release](release-build.md#unsigned-github-release) for macOS and
+Linux and the Homebrew formula have separate approvals and recovery. A GitHub
+Release holds exactly the three native archives and SHA256SUMS. Keep the
+source crate out of both.
 
 ## Qualify the source
 

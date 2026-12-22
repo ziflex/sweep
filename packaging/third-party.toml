@@ -1,15 +1,17 @@
-# Reviewed inventory of the third-party components in the
-# aarch64-apple-darwin `sweep` executable. See docs/release-build.md,
-# "Third-party notices". `python3 -B scripts/release_candidate.py
-# --check-notices` compares it with the locked dependency graph.
+# Reviewed inventory of the third-party components in the released `sweep`
+# executables. See docs/release-build.md, "Third-party notices".
+# `python3 -B scripts/release_candidate.py --check-notices` compares it with
+# the locked dependency graph of every released target.
 # macOS supplies Core Foundation for the volume capacity estimate.
 # System libraries are reviewed in docs/release-build.md and never bundled.
+# The C startup code in the Linux executables has its own glibc-startup.txt.
 #
 # role "linked": compiled into the executable. role "build-time": runs only
 # while compiling (procedural macros, build-script dependencies and their
 # dependencies). Both are listed.
 # files: every license-like file in the published crate, all reproduced.
 # An entry without license material names an open obligation instead.
+# targets: the packages that contain the crate. Without it, all of them.
 
 packages = [
   { name = "allocator-api2", version = "0.2.22", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
@@ -47,6 +49,7 @@ packages = [
   { name = "kasuari", version = "0.4.13", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "libc", version = "0.2.191", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "line-clipping", version = "0.3.8", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
+  { name = "linux-raw-sys", version = "0.12.1", license = "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT", role = "linked", files = ["COPYRIGHT", "LICENSE-APACHE", "LICENSE-Apache-2.0_WITH_LLVM-exception", "LICENSE-MIT"], targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] },
   { name = "litrs", version = "1.1.0", license = "MIT OR Apache-2.0", role = "build-time", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "lock_api", version = "0.4.14", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
   { name = "log", version = "0.4.35", license = "MIT OR Apache-2.0", role = "linked", files = ["LICENSE-APACHE", "LICENSE-MIT"] },
