@@ -20,10 +20,10 @@ Use `cargo uninstall sweep-disk` for a Cargo installation. If you chose a custom
 root, supply the same `--root DIR` to install and uninstall. Building in the
 checkout alone does not install a command on your path.
 
-Once published, `cargo install sweep-disk --locked` builds the CLI from
-crates.io with Rust 1.100 or later and the same native build tools.
-The package name is `sweep-disk` for both installs. The command and Rust
-library are named `sweep`. Only the CLI is supported as a product.
+Sweep is not on crates.io yet. Until this page gives a registry command, do
+not install a crate named `sweep-disk` from there. A checkout install already
+uses that package name. The command and Rust library are named `sweep`. Only
+the CLI is supported as a product.
 
 Before migrating, check `which -a sweep` and `cargo install --list`
 (add `--root DIR` for a custom prefix). Match the listed package, source
