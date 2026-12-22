@@ -94,6 +94,7 @@ struct RootState {
     error: Option<FsError>,
     ancestors: Vec<(FileId, i64)>,
     parent_mount: Option<u64>,
+    parent_mode: Option<u16>,
     dup_of: Option<usize>,
     status: Option<RootStatus>,
     node: Option<NodeId>,
@@ -214,6 +215,7 @@ impl<'a> Coordinator<'a> {
                 error: None,
                 ancestors: Vec::new(),
                 parent_mount: None,
+                parent_mode: None,
                 dup_of: None,
                 status: None,
                 node: None,
@@ -408,6 +410,7 @@ impl<'a> Coordinator<'a> {
                 result,
                 ancestors,
                 parent_mount,
+                parent_mode,
             } => {
                 let r = &mut self.roots[idx];
                 if r.answered {
@@ -420,6 +423,7 @@ impl<'a> Coordinator<'a> {
                 }
                 r.ancestors = ancestors;
                 r.parent_mount = parent_mount;
+                r.parent_mode = parent_mode;
                 self.roots_pending -= 1;
                 if self.roots_pending == 0 {
                     self.classify_roots()?;
@@ -516,6 +520,11 @@ impl<'a> Coordinator<'a> {
             if let Some(mount) = self.roots[idx].parent_mount {
                 self.b.root_parent_mounts.insert(id, mount);
             }
+
+            if let Some(mode) = self.roots[idx].parent_mode {
+                self.b.record_root_parent_mode(id, mode);
+            }
+
             self.b.root_parents.insert(
                 id,
                 parents

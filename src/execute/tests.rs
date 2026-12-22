@@ -15,6 +15,7 @@ fn tree(kind: Kind, state: State, mount: bool) -> Arc<ScanResult> {
         ino: 1,
         btime: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         ..Meta::default()
     };
     let file = Meta {
@@ -86,6 +87,102 @@ fn ready() -> Request {
 }
 
 #[test]
+fn read_only_subtrees_preserve_home_checks_on_both_platforms() {
+    fn child<'a>(name: &'a [u8], meta: &'a Meta) -> ChildSpec<'a> {
+        ChildSpec {
+            name,
+            kind: meta.kind,
+            meta: Some(meta),
+            state: State::Scanned,
+        }
+    }
+
+    let mut b = ScanBuilder::new();
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        kind: Kind::Dir,
+        mode: 0o755,
+        ..Meta::default()
+    };
+    let root = b.add_tree(b"/build", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
+    let locked = Meta {
+        ino: 2,
+        mode: 0o555,
+        ..dir
+    };
+    let empty = Meta { ino: 3, ..locked };
+    let file = Meta {
+        ino: 4,
+        kind: Kind::File,
+        mode: 0o444,
+        nlink: 1,
+        ..dir
+    };
+    let missing = Meta {
+        ino: 5,
+        mode: 0,
+        mode_missing: true,
+        ..dir
+    };
+    let archive = b
+        .add_children(
+            root,
+            [
+                child(b"archive", &locked),
+                child(b"empty", &empty),
+                child(b"file", &file),
+                child(b"unknown", &missing),
+            ],
+        )
+        .unwrap();
+    let kept = b
+        .add_children(archive, [child(b"kept", &Meta { ino: 6, ..file })])
+        .unwrap();
+    let other = b
+        .add_children(NodeId(4), [child(b"other", &Meta { ino: 7, ..file })])
+        .unwrap();
+    let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+    let cancel = CancelToken::new();
+
+    for protection in [Protection::Darwin, Protection::Linux] {
+        let marks = Selection::capture(&scan, 1, &[root, kept].into());
+        let Preparation::Blocked(blocked) =
+            Request::prepare_with(scan.clone(), marks, protection, &cancel, |_| {}).unwrap()
+        else {
+            panic!("read-only subtree approved")
+        };
+        assert_eq!(blocked.groups.len(), 1);
+        assert!(blocked.groups[0].split);
+        assert_eq!(blocked.groups[0].findings[0].node, archive);
+        assert_eq!(blocked.remaining, [NodeId(2), NodeId(3), NodeId(4)].into());
+        assert_eq!(blocked.remaining_roots, 3);
+
+        let marks = Selection::capture(&scan, 2, &blocked.remaining);
+        let mut req = Request::prepare(scan.clone(), marks, protection, &cancel).unwrap();
+        req.protect_split_roots(&scan, &blocked.groups, &cancel)
+            .unwrap();
+        assert_eq!(req.order, [NodeId(2), NodeId(3), other, NodeId(4)]);
+        assert_eq!(req.split_roots, [root]);
+        assert_eq!(
+            req.protect_home(Path::new("/build/user"), TOP, &cancel),
+            Err(Error::Protected)
+        );
+        let alias = scan.node(archive).object_id().unwrap();
+        assert_eq!(
+            req.protect_home(Path::new("/elsewhere"), alias, &cancel),
+            Err(Error::Protected)
+        );
+        assert_eq!(
+            req.protect_home(Path::new("/elsewhere"), TOP, &cancel),
+            Ok(())
+        );
+    }
+}
+
+#[test]
 fn exact_namespace_and_postorder() {
     let req = ready();
     assert_eq!(req.roots, [NodeId(1), NodeId(2)]);
@@ -141,6 +238,7 @@ fn protected_tree(panic: bool) -> Arc<ScanResult> {
     let mut b = ScanBuilder::new();
     let dir = Meta {
         kind: Kind::Dir,
+        mode: 0o755,
         dev: 1,
         ino: 1,
         btime: 1,
@@ -266,6 +364,7 @@ fn unknown_parent_identity_refuses_the_whole_request() {
         let mut b = ScanBuilder::new();
         let dir = Meta {
             kind: Kind::Dir,
+            mode: 0o755,
             dev: 1,
             ino: 1,
             btime: 1,
@@ -462,6 +561,7 @@ fn requests_carry_the_policy_that_prepared_them() {
     let mut b = ScanBuilder::new();
     let dir = Meta {
         kind: Kind::Dir,
+        mode: 0o755,
         dev: 1,
         ino: 1,
         btime: 1,
@@ -782,6 +882,7 @@ fn branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix() {
         ino: 1,
         btime: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         ..Meta::default()
     };
     let mut ids = vec![];
@@ -906,6 +1007,7 @@ fn unverifiable_ancestry_blocks_only_its_group() {
         ino: 1,
         btime: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         ..Meta::default()
     };
     let file = |ino| Meta {
@@ -1037,6 +1139,7 @@ fn home_protection_matches_identity_or_enclosing_path() {
         ino: 1,
         btime: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         ..Meta::default()
     };
     let mut b = ScanBuilder::new();
@@ -1239,6 +1342,7 @@ fn only_attested_epoch_files_and_directories_are_reviewable() {
         dev: 1,
         ino: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         btime: 1,
         ..Meta::default()
     };
@@ -1311,6 +1415,7 @@ fn epoch_links_must_agree_even_when_only_one_is_marked() {
                 b"/r",
                 &Meta {
                     kind: Kind::Dir,
+                    mode: 0o755,
                     ino: 2,
                     btime: 1,
                     ..file
@@ -1344,6 +1449,7 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     let mut b = ScanBuilder::new();
     let dir = Meta {
         kind: Kind::Dir,
+        mode: 0o755,
         dev: 1,
         ino: 1,
         btime: 1,

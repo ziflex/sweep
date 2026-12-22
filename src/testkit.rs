@@ -542,6 +542,16 @@ impl MemFs {
         self
     }
 
+    /// Report these permission bits without simulating kernel access checks.
+    pub fn set_mode(&self, path: &str, mode: u16) -> &MemFs {
+        let mut nodes = self.nodes();
+        let (idx, _) = self
+            .walk(&nodes, path.as_bytes(), false, SysOp::Lstat)
+            .expect("path");
+        nodes[idx].meta.mode = mode;
+        self
+    }
+
     /// Sets the reported birth time (0: not reported by the filesystem).
     pub fn set_btime(&self, path: &str, btime: i64) -> &MemFs {
         let mut nodes = self.nodes();

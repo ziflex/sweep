@@ -77,6 +77,110 @@ fn prepare(t: &mut Harness, key: &str, page: Page) -> String {
 }
 
 #[test]
+fn read_only_folders_keep_ancestors_and_review_only_siblings() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/build/cache/locked/nested/file", 256, 512)
+        .set_mode("/r/build/cache/locked", 0o555)
+        .set_mode("/r/build/cache/locked/nested", 0o555)
+        .file("/r/build/cache/preserved/item", 512, 1024)
+        .set_mode("/r/build/cache/preserved", 0o555)
+        .file("/r/build/cache/other", 16, 32)
+        .set_mode("/r/build/cache/other", 0o444)
+        .file("/r/build/fresh/log", 2, 4);
+    let (mut t, log) = setup(fs.clone(), Behavior::Remove);
+    let reads = fs.stats.reads.load(Ordering::SeqCst);
+    let root = mark(&mut t, "/r/build");
+    let hidden = mark(&mut t, "/r/build/cache/locked/nested/file");
+    let other = node(&t, "/r/build/cache/other");
+    let fresh = node(&t, "/r/build/fresh");
+    let file = node(&t, "/r/build/fresh/log");
+
+    for cancel in [true, false] {
+        let blocked = prepare(&mut t, "W", Page::Blocked);
+        assert!(
+            blocked.contains("2 × Read-only folder") && blocked.contains("/r/build/cache/locked"),
+            "{blocked}"
+        );
+        assert!(blocked.contains("s Review remaining") && !blocked.contains("Delete"));
+        let reduced = prepare(&mut t, "s", Page::Confirm);
+        assert!(
+            reduced.contains("Kept parent") && reduced.contains("[ Cancel ]    Delete"),
+            "{reduced}"
+        );
+        assert_eq!(t.app().selection.set, [other, fresh].into());
+        let preview = t.app().sweep.preview.as_ref().unwrap();
+        assert_eq!((preview.total, preview.stats.logical), (3, 18));
+        assert_eq!(fs.stats.reads.load(Ordering::SeqCst), reads);
+        assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+
+        if cancel {
+            t.key(KeyCode::Enter);
+            assert_eq!(t.app().selection.set, [root, hidden].into());
+        }
+    }
+
+    accept(&mut t);
+    finished(&mut t);
+    assert_eq!(*log.attempts.lock().unwrap(), [other, file, fresh]);
+
+    for _ in 0..2 {
+        let report = t.render();
+        assert!(
+            report.contains("3 confirmed removed") && report.contains("Read-only folder"),
+            "{report}"
+        );
+        assert!(!report.contains("removed  /r/build/cache/locked"));
+        t.key(KeyCode::Esc);
+        t.chars("V");
+    }
+}
+
+#[test]
+fn direct_root_uses_its_recorded_parent_mode() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/item", 1, 1).set_mode("/r", 0o555);
+    let mut cfg = config();
+    cfg.request.scope = Scope::Paths(vec!["/r/item".into()]);
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, env(), 100, 24);
+    assert!(t.settle());
+    t.rt.fixture_sweep(engine::Native::fixture(engine::Protection::Darwin, || {
+        panic!("review must not construct a backend")
+    }));
+    t.chars("1 ");
+    assert_eq!(t.app().selection.set, [node(&t, "/r/item")].into());
+    fs.set_mode("/r", 0o755);
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        blocked.contains("Read-only parent folder · /r") && !blocked.contains("Review remaining"),
+        "{blocked}"
+    );
+}
+
+#[test]
+fn read_only_parents_block_direct_marks_and_cannot_hide_other_blockers() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/tree/locked/item", 1, 1)
+        .set_mode("/r/tree/locked", 0o555)
+        .file("/r/tree/writable", 1, 1)
+        .other("/r/tree/unsupported");
+    let (mut t, log) = setup(fs, Behavior::Remove);
+    mark(&mut t, "/r/tree/locked/item");
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        blocked.contains("Read-only folder") && !blocked.contains("Review remaining"),
+        "{blocked}"
+    );
+    t.key(KeyCode::Esc);
+    mark(&mut t, "/r/tree");
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        blocked.contains("/r/tree/unsupported") && !blocked.contains("Review remaining"),
+        "{blocked}"
+    );
+    assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn both_reviews_use_only_the_snapshot() {
     let fs = Arc::new(MemFs::new());
     for i in 0..4 {

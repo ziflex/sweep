@@ -98,6 +98,35 @@ fn sample_fs() -> MemFs {
 }
 
 #[test]
+fn read_only_modes_do_not_change_coverage_or_explicit_roots() {
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/data/archive/item", 23, 4096)
+            .set_mode("/data/archive", 0o555)
+            .set_mode("/data/archive/item", 0o444);
+        let engine = Engine::new(fs, workers);
+
+        for roots in [&["/data"][..], &["/data/archive/item"][..]] {
+            let scan = run_with(&engine, &opts(roots));
+            let item = scan.node(find(&scan, "/data/archive/item"));
+            assert_eq!(item.mode(), 0o444);
+            assert_eq!(item.state(), State::Scanned);
+            assert_eq!(scan.totals().logical, 23);
+            assert!(scan.issues_in_order().is_empty());
+
+            if roots[0] == "/data" {
+                assert_eq!(scan.totals().files, 1);
+                assert_eq!(scan.node(item.parent().unwrap()).mode(), 0o555);
+            } else {
+                // Per-kind counters count descendants of a root.
+                assert_eq!(scan.totals().files, 0);
+                assert!(item.parent().is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn nested_aggregation() {
     let r = run(sample_fs(), &["/data"], 4);
     let s = stats(&r, "/data");

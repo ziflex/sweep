@@ -105,8 +105,8 @@ their specific reasons. A missing enclosing identity names the directory
 when recorded, or identifies a gap above the materialized tree.
 
 A completed pass can return either a request or grouped diagnostics. Only
-the latter can offer **Review remaining**, and only with both blocked and
-independent groups. Sweep refuses to split a request on interruption,
+the latter can offer **Review remaining**, and only when independent
+entries remain. Sweep refuses to split a request on interruption,
 cancellation, invalid state, worker loss or ambiguous overlap.
 This includes a provider panic recorded in the selected scope
 even below another blocker. It also includes a marked entry whose parent
@@ -115,10 +115,22 @@ An overlap means two marks reach one location through different paths.
 A rescan sees the same namespace again, so unmark one and review again.
 A blocked result carries no executable request.
 
-Pressing `s` replaces ordinary marks with the remaining explicit marks
+For an otherwise valid group, the worker checks the recorded mode of
+each directory that would lose a child. No write bits (`mode & 0o222 == 0`)
+on the immediate parent block the whole mark. Within a marked tree,
+keep each outermost such directory, everything below it and each ancestor
+up to the mark. Offer the maximal complete sibling subtrees and individual
+files or links alongside them. Nested marks cannot reintroduce skipped
+entries. A file's own mode and an empty directory's own mode do not
+trigger this check. Missing modes stay unknown. A different blocker
+anywhere in the group still excludes the whole group.
+
+Pressing `s` replaces ordinary marks with the remaining roots and marks
 through the normal revision and accounting update. A fresh worker job
 recomputes the request, totals and warnings for exactly those marks from
-the same scan. Skipped groups stay visible above the reduced review.
+the same scan. A split mark retains its original home identity, enclosing
+path and root alias checks before any effect. Only the reduced selection
+can supply removal steps. Skipped groups stay visible above the reduced review.
 Cancelling or leaving for Selection or Rescan restores the original
 marks with a new revision only if the same scan, revision and reduced
 membership still match. A newer edit wins.
@@ -270,9 +282,9 @@ caches under `/private/var/folders`. The veto on special objects can block
 an otherwise ordinary directory containing a socket.
 Both are conservative usability costs. Selecting individual supported
 siblings remains possible outside protected trees. The snapshot
-cannot establish current identity, membership or permissions. For
-example, a readable, non-writable module directory can stop execution
-after earlier entries were removed.
+cannot establish current identity, membership or effective permissions.
+Mode bits alone cannot resolve ownership, group membership or ACLs.
+An actual denial still stops execution, possibly after earlier removals.
 
 ## Operation and cost
 
@@ -661,7 +673,7 @@ cases use a synthetic account home with the real account checks.
 | `changes_protection_and_interruption` | A replaced or substituted entry, a moved directory, a symlink inserted or an ancestor swapped above the parent, a missing entry, edited contents, mode and time drift, a late child, a case-variant name, cancellation before and during the operation, and a new child or a concurrent edit after the first removal (a partial result). The home and a directory enclosing it are refused before the first effect. |
 | `symlinked_home_protects_every_spelling` | The configured home has a symlinked parent and a final symlink. Marking either link, the destination or an enclosing folder stops the whole request. An ordinary file inside the home and an unrelated link remain eligible. |
 | `mount_lab_preserves_collisions` | A pre-existing grant directory or sentinel survives partial setup. The supervisor cleans up only the entries it created. |
-| `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent fails with `EACCES` and the name remains, without a retry. |
+| `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. |
 | `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |
 | `wide_tree_and_deterministic_order` | 1,032 operations across 1,024 leaves in deterministic order. |
 | `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix` | A later replacement stops the explorer's operation with the exact confirmed prefix. |

@@ -779,7 +779,10 @@ fn permission_and_unsupported_object() {
             for p in [&a, &b, &z] {
                 fs::write(p, b"x").unwrap();
             }
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+            // Group write is set, but the owner still cannot unlink. Exercise
+            // a live denial that the snapshot's mode check cannot predict.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o575)).unwrap();
             let req = request(&scan(&[base], Reader::Bulk, 2), &[&z, &b, &a]).unwrap();
             let r = dispatch(base, req, &CancelToken::new(), |_| {});
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -799,7 +802,7 @@ fn permission_and_unsupported_object() {
             let dir = locked.join("epoch");
             fs::create_dir(&dir).unwrap();
             epoch_dir(&dir, true);
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o575)).unwrap();
             let req = request(&scan(&[base], Reader::Fstatat, 1), &[&dir, &z]).unwrap();
             let r = dispatch(base, req, &CancelToken::new(), |_| {});
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -814,6 +817,32 @@ fn permission_and_unsupported_object() {
             assert_eq!(r.attempts[0].observed, Observation::Remains);
             assert_eq!(r.attempts[0].uncertainty, None);
             assert!(dir.is_dir() && z.try_exists().unwrap());
+
+            // The parent of a directly scanned file has no arena node.
+            // Both readers must still expose its recorded mode to review.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                let scan = scan(&[&b], reader, 1);
+                let marks = Selection::capture(&scan, 1, &[scan.trees()[0]].into());
+                let result = Request::prepare_with(
+                    scan,
+                    marks,
+                    Protection::Darwin,
+                    &CancelToken::new(),
+                    |_| {},
+                );
+                let Ok(Preparation::Blocked(blocked)) = result else {
+                    panic!("direct mark in a read-only parent approved: {result:?}")
+                };
+                assert_eq!(
+                    blocked.groups[0].findings[0].error,
+                    Error::ReadOnlyDirectory
+                );
+                assert!(blocked.remaining.is_empty());
+            }
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         },
     );
 }

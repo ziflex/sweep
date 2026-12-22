@@ -1000,6 +1000,11 @@ pointer nodes):
   kind/state, flags. A `const` assertion pins the size.
 * Names: one byte arena of raw bytes (never assumed UTF-8). A tree root's
   name is its absolute path; paths are rebuilt by walking parents.
+* For a root with complete, matching ancestry, one existing flag bit
+  records whether the immediate parent outside the arena reported no
+  write bits. This uses the existing ancestor lookup. An unset flag
+  includes missing modes and cannot establish permission. Descendants
+  use the recorded mode of their parent for [manual review](execution.md#read-only-blocker-collection).
 * `Stats` only for directories (and nodes with children); issues in parallel
   arrays sorted by node; messages rendered from `errno` at report time.
 * Filesystem boundaries: a `Vec<u32>` aligned with the `Stats` slots, the

@@ -699,7 +699,9 @@ fn stopped_operations() {
     assert_eq!(fs::read_dir(&tree).unwrap().count(), 4);
     drop(listener);
     fs::remove_file(socket).unwrap();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    // Group write is set, but the owner still cannot unlink. Exercise
+    // a live denial that the snapshot's mode check cannot predict.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o575)).unwrap();
     lab.run("one", |s| {
         s.key(b" ", "1 selected");
         s.preview(5);
@@ -712,4 +714,30 @@ fn stopped_operations() {
     assert!(!tree.join("a").try_exists().unwrap());
     assert_eq!(fs::read(locked.join("b")).unwrap(), b"item");
     assert_eq!(fs::read(tree.join("z")).unwrap(), b"item");
+
+    // With no write bit in any class the next scan can offer a subset
+    // before calling the adapter. A read-only sibling file is removable.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(tree.join("z"), fs::Permissions::from_mode(0o444)).unwrap();
+    lab.run("one", |s| {
+        s.key(b" ", "1 selected");
+        s.key(b"W", "Read-only folder");
+        s.wait("s Review remaining");
+        assert!(tree.join("z").is_file());
+        s.key(b"s", "[ Cancel ]    Delete");
+        s.wait("Kept parent");
+        s.wait("1 entry · 1 root");
+        s.sync();
+        s.arm();
+        s.key(
+            b"\r",
+            "1 confirmed removed · 0 failed calls · 0 uncertain · 0 unattempted",
+        );
+        s.wait("Measurements refreshed");
+        s.wait("Read-only folder");
+    });
+    assert!(!tree.join("z").try_exists().unwrap());
+    assert_eq!(fs::read(locked.join("b")).unwrap(), b"item");
+    assert_eq!(fs::metadata(&locked).unwrap().mode() & 0o777, 0o555);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 }

@@ -498,12 +498,22 @@ for your system before use.
    On Linux there is no epoch exception. A filesystem without creation
    times, such as ext4 formatted with 128-byte inodes, cannot pass.
 
-   - **`s` Review remaining** skips each whole blocked folder and every
-     mark inside it, including hidden or filtered entries. Read **Skipped
-     groups** first, then scroll through the updated totals, included roots
-     and warnings. **Details** follows the review. A **Skipped folder** or
-     **Skipped entry** stays outside the deletion request. The shortcut is
-     unavailable if nothing remains or Sweep cannot isolate the failure.
+   **Read-only folder** means the scan found no write bits on a folder
+   that would need to lose a child. For example, if you mark `build` and
+   `build/cache/archive` is read-only, Sweep can keep the archive, `cache`
+   and `build` while offering `build/cache/log` and `build/output` for
+   review. A read-only file or empty directory can still be removed from a
+   writable parent. Permissions can change, and access rules can still
+   stop deletion after confirmation. Sweep never changes permissions.
+
+   - **`s` Review remaining** leaves each read-only subtree intact,
+     including any marks inside it. **Kept parent** identifies a selection
+     where only some contents are up for review. A mark directly inside
+     a read-only folder stays out. Other blockers skip the whole affected
+     mark and all marks inside it. Read **Skipped groups**, then scroll
+     through the updated totals, included roots and warnings. **Details**
+     follows the review. Cancel restores your original marks. The shortcut
+     is unavailable if nothing remains or Sweep cannot isolate the failure.
    - **`4` Selection** restores the original marks and highlights the first
      affected mark when known. Manually removing a folder mark with `-`
      leaves its separately marked children selected.

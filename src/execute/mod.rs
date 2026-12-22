@@ -15,6 +15,7 @@ mod fixtures;
 mod linux_fixtures;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod mount_paths;
+mod permissions;
 mod protection;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,7 @@ pub(crate) enum Error {
     #[cfg(target_os = "linux")]
     MountTable,
     Boundary,
+    ReadOnlyDirectory,
     Unsupported,
     Cancelled,
     Io(i32),
@@ -89,6 +91,8 @@ pub(crate) struct Request {
     // the same one: `confirmed` refuses a backend bound to another.
     protection: Protection,
     roots: Vec<NodeId>,
+    // Retained ancestors still participate in home and alias checks.
+    split_roots: Vec<NodeId>,
     order: Vec<NodeId>,
     // Enter each directory immediately before its first postorder operation.
     // Nested directories may share an offset, outermost first.
@@ -152,6 +156,8 @@ pub(crate) struct Finding {
 pub(crate) struct BlockedGroup {
     pub root: NodeId,
     pub findings: Vec<Finding>,
+    /// The reduced review contains siblings from inside this mark.
+    pub split: bool,
 }
 
 #[derive(Debug)]
@@ -199,12 +205,52 @@ impl Request {
         }) {
             return Err(Error::Protected);
         }
-        for &root in &self.roots {
+
+        for &root in self.split_roots.iter().chain(&self.roots) {
             check(cancel)?;
             if home.starts_with(self.scan.node(root).path()) {
                 return Err(Error::Protected);
             }
         }
+        Ok(())
+    }
+
+    /// Splitting a mark into siblings must not turn a home or a protected
+    /// alias into an ordinary selection. Retain the original checks without
+    /// adding any operations or including kept entries in the totals.
+    pub(crate) fn protect_split_roots(
+        &mut self,
+        scan: &ScanResult,
+        groups: &[BlockedGroup],
+        cancel: &CancelToken,
+    ) -> Result<(), Error> {
+        if self.scan.identity() != scan.identity() {
+            return Err(Error::Stale);
+        }
+
+        let mut stack = Vec::new();
+
+        for group in groups.iter().filter(|g| g.split) {
+            self.split_roots.push(group.root);
+            stack.push(group.root);
+
+            while let Some(id) = stack.pop() {
+                check(cancel)?;
+                let dir = scan.node(id);
+
+                if !self.directories.insert(dir.file_id()) {
+                    continue;
+                }
+
+                for child in dir.children() {
+                    check(cancel)?;
+                    if scan.node(child).is_dir() {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -257,6 +303,7 @@ impl Request {
         let mut effective = Vec::new();
         let mut groups = Vec::new();
         let mut remaining = BTreeSet::new();
+        let mut sibling_roots = 0;
         let mut marks = Vec::new();
         // Include invalid nodes when testing attachment conflicts. A gap in
         // a skipped tree must never promote a separate observation within it.
@@ -296,6 +343,8 @@ impl Request {
             // records every node for the overlap and panic checks.
             let vetoed = veto.is_some();
             let mut findings = Vec::new();
+            let mut read_only = false;
+
             if !vetoed && let Some(failure) = unverified_ancestor(&scan, root, cancel)? {
                 findings.push(Finding {
                     node: id,
@@ -338,6 +387,7 @@ impl Request {
                     });
                 }
                 if node.is_dir() {
+                    read_only |= permissions::blocks_contents(node);
                     enter.push((order.len(), n));
                     stack.push((n, true));
                     stack.extend(node.children().rev().map(|child| (child, false)));
@@ -345,13 +395,30 @@ impl Request {
                     order.push(n);
                 }
             }
+
+            // Structural blockers always keep their whole group. A mode
+            // observation must never hide a failed check deeper in the tree.
+            let mut split = false;
+
+            if findings.is_empty() && (read_only || root.parent_has_no_write_bits()) {
+                let before = remaining.len();
+                findings = permissions::partition(&scan, root, &mut remaining, cancel)?;
+                let added = remaining.len() - before;
+                sibling_roots += added;
+                split = added > 0;
+            }
+
             if findings.is_empty() {
                 effective.push(id);
                 remaining.extend(marks.drain(..));
             } else {
                 marks.clear();
                 findings.sort_by_cached_key(|f| locate::path_of(&scan, f.node));
-                groups.push(BlockedGroup { root: id, findings });
+                groups.push(BlockedGroup {
+                    root: id,
+                    findings,
+                    split,
+                });
             }
         }
         check_isolation(&scan, covered, &dirs, &scope, cancel)?;
@@ -360,7 +427,7 @@ impl Request {
             return Ok(Preparation::Blocked(Blockers {
                 groups,
                 remaining,
-                remaining_roots: effective.len(),
+                remaining_roots: effective.len() + sibling_roots,
             }));
         }
         if remaining != selected.ids {
@@ -371,6 +438,7 @@ impl Request {
             selected,
             protection,
             roots: effective,
+            split_roots: Vec::new(),
             order,
             enter,
             directories: dirs,
@@ -759,8 +827,9 @@ fn run(
             check(cancel)?;
             backend.begin(&request, cancel)?;
             let scan = &request.scan;
+
             // A refusal here names its root and leaves every step unattempted.
-            for &root in &request.roots {
+            for &root in request.split_roots.iter().chain(&request.roots) {
                 state.current = Some(root);
                 check(cancel)?;
                 backend.check_root(scan, scan.node(root), cancel)?;

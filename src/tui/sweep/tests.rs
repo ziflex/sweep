@@ -197,6 +197,7 @@ fn first_call_uncertainty_is_not_no_effect() {
     let mut b = ScanBuilder::new();
     let meta = Meta {
         kind: Kind::Dir,
+        mode: 0o755,
         dev: 1,
         ino: 1,
         btime: 1,

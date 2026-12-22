@@ -637,6 +637,7 @@ execute::tests::component_and_protection_boundaries
 execute::tests::distinguish_failure_and_uncertain_success
 execute::tests::every_root_is_checked_before_the_first_step
 execute::tests::exact_namespace_and_postorder
+execute::tests::read_only_subtrees_preserve_home_checks_on_both_platforms
 execute::tests::foreign_empty_stale_and_revised_selections
 execute::tests::refuse_unreviewed_descendants_and_mounts
 execute::tests::protected_root_blocks_only_its_group_without_live_checks
@@ -721,6 +722,9 @@ tui::sweep::tests::refresh::search_details_never_transfer_to_a_replacement_or_th
 tui::sweep::tests::refresh::temporary_measure_for_shared_allocations_respects_later_input
 tui::sweep::tests::refresh::volume_figures_require_a_fresh_lookup_after_manual_sweep
 tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
+tui::sweep::tests::remaining::direct_root_uses_its_recorded_parent_mode
+tui::sweep::tests::remaining::read_only_folders_keep_ancestors_and_review_only_siblings
+tui::sweep::tests::remaining::read_only_parents_block_direct_marks_and_cannot_hide_other_blockers
 tui::sweep::tests::remaining::epoch_directory_reviews_use_only_the_bound_scan
 tui::sweep::tests::remaining::live_epoch_parent_failures_preserve_the_prefix_and_explain_the_stop
 tui::sweep::tests::remaining::mixed_failures_skip_whole_groups_and_restore_marks

@@ -27,6 +27,8 @@ pub(crate) const F_COUNTED: u8 = 1 << 1;
 pub(crate) const F_MOUNT_POINT: u8 = 1 << 2;
 pub(crate) const F_EPOCH_BIRTH: u8 = 1 << 3;
 pub(crate) const F_MODE_MISSING: u8 = 1 << 4;
+/// Only for a root with a known immediate parent outside the arena.
+pub(crate) const F_PARENT_NO_WRITE_BITS: u8 = 1 << 5;
 
 /// One entry. Field order minimises padding; size is pinned below.
 #[derive(Debug, Clone, Copy)]
@@ -222,6 +224,12 @@ impl ScanBuilder {
         let id = self.push(NONE, path, Some(meta), meta.kind, state)?;
         self.trees.push(id);
         Ok(id)
+    }
+
+    pub(crate) fn record_root_parent_mode(&mut self, root: NodeId, mode: u16) {
+        if mode & 0o222 == 0 {
+            self.nodes[root.index()].flags |= F_PARENT_NO_WRITE_BITS;
+        }
     }
 
     /// Inserts all children of `parent` at once (they become one contiguous,

@@ -189,9 +189,10 @@ See [Linux operation](docs/execution.md#linux-operation).
 1. Mark entries with `Space` outside Cargo Review. Press `4` to check
    the selection and `-` to remove unwanted marks. A symlink mark covers
    only the link itself.
-2. Press `W` to review the paths, operation count and warnings. If you
-   choose `s` (Review remaining), Sweep skips entire blocked groups,
-   including marks inside them. Check the remaining paths again.
+2. Press `W` to review the paths, operation count and warnings. If a
+   folder has no write bits, `s` (Review remaining) can keep that subtree
+   and its parents while you review the siblings. Other blockers exclude
+   the entire affected mark. Check the remaining paths again.
 3. **Cancel** starts focused. Press `Esc` to cancel. To delete permanently,
    use → or `Tab` to focus **Delete**, wait for that focus to appear, then
    press `Enter`.

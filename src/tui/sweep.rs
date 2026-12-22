@@ -183,6 +183,7 @@ fn reason(err: engine::Error, protection: engine::Protection) -> String {
                 "Requires writable local ext4 without case folding or mount boundaries"
             }
         },
+        ReadOnlyDirectory => "Read-only folder · no write bits at scan time",
         Unsupported => "Only files, directories and symbolic links are supported",
         Cancelled => "Cancellation requested",
         Io(errno) => return std::io::Error::from_raw_os_error(errno).to_string(),
@@ -303,6 +304,14 @@ impl Diagnostics {
         protection: engine::Protection,
     ) -> String {
         let mut value = match f.source {
+            engine::CheckSource::Enclosing(None) if f.error == engine::Error::ReadOnlyDirectory => {
+                let path = scan.node(f.node).path();
+                let parent = path
+                    .parent()
+                    .map(|p| text::display(p.as_os_str().as_encoded_bytes()))
+                    .unwrap_or_default();
+                format!("Read-only parent folder · {parent} · no write bits at scan time")
+            }
             engine::CheckSource::Enclosing(None) => {
                 "Enclosing directory outside scan · identity unavailable".into()
             }
@@ -327,6 +336,7 @@ impl Diagnostics {
             return Some(format!(
                 "{} · {}",
                 match (self.skipped, self.scan.node(g.root).is_dir()) {
+                    (true, true) if g.split => "Kept parent",
                     (true, true) => "Skipped folder",
                     (true, false) => "Skipped entry",
                     (false, true) => "Selected folder",
@@ -861,13 +871,24 @@ impl App {
             s.blocked.clear();
             let counts = format!("{count} blocked · {left} remaining");
             let summary = format!("{marks} selected · {counts}");
-            if marks == roots && summary.chars().count() <= COUNTS_WIDTH {
+            let split = details.groups.iter().any(|g| g.split);
+
+            if split {
+                s.blocked_counts = format!("{marks} selected · {left} to review");
+            } else if marks == roots && summary.chars().count() <= COUNTS_WIDTH {
                 s.blocked_counts = summary;
             } else {
                 s.blocked_counts = format!("{marks} marks · {roots} top-level items");
                 s.blocked.push(counts);
             }
-            if left > 0 && !remaining.is_empty() {
+
+            if split {
+                s.blocked.push(
+                    "Review includes siblings. Read-only folders and their parents stay in place."
+                        .into(),
+                );
+                s.remaining = Some(remaining);
+            } else if left > 0 && !remaining.is_empty() {
                 s.blocked
                     .push("Review skips whole blocked folders and all marks inside them.".into());
                 s.remaining = Some(remaining);

@@ -534,7 +534,10 @@ fn permission_and_unsupported_object() {
             for p in [&a, &b, &z] {
                 fs::write(p, b"x").unwrap();
             }
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+            // Group write is set, but the owner still cannot unlink. Exercise
+            // a live denial that the snapshot's mode check cannot predict.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o575)).unwrap();
             let req = request(&scan(&[base], 2), &[&z, &b, &a]).unwrap();
             let r = dispatch(base, req, &CancelToken::new(), |_| {});
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
@@ -549,6 +552,34 @@ fn permission_and_unsupported_object() {
             assert_eq!(r.attempts[1].uncertainty, None);
             assert!(!a.try_exists().unwrap());
             assert!(b.try_exists().unwrap() && z.try_exists().unwrap());
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            let direct = blocked(&scan(&[&b], 1), &[&b]);
+            assert_eq!(direct.groups[0].findings[0].error, Error::ReadOnlyDirectory);
+            assert!(direct.remaining.is_empty());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let build = base.join("build");
+            fs::create_dir(&build).unwrap();
+            let archive = build.join("archive");
+            fs::rename(&locked, &archive).unwrap();
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o555)).unwrap();
+            let sibling = build.join("other");
+            fs::write(&sibling, b"other").unwrap();
+            let mut t = explorer(base);
+            mark(&mut t, &build);
+            t.chars("W");
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+            assert!(t.render().contains("Review remaining"));
+            t.chars("s");
+            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+            assert!(t.render().contains("Kept parent"));
+            confirm(&mut t);
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+            gone(&sibling);
+            assert_eq!(fs::read(archive.join("b")).unwrap(), b"x");
+            assert_eq!(fs::metadata(&archive).unwrap().mode() & 0o777, 0o555);
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o755)).unwrap();
         },
     );
 }
