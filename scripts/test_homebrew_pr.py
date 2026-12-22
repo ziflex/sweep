@@ -37,11 +37,12 @@ def changed_formula(version, target):
     return brew.formula(version, digests | {archive.archive_name(version, target): "a" * 64})
 
 
-def validation(proof, number):
+def validation(proof, number, attempt=1):
     """The jobs of one complete run attempt, as GitHub lists them."""
     def job(index, name, *steps, conclusion="success"):
-        return dict(id=100 * number + index, name=name, conclusion=conclusion, run_attempt=1,
-                    started_at="2026-01-01T00:01:00Z",
+        return dict(id=100 * number + 10 * (attempt - 1) + index, name=name,
+                    conclusion=conclusion, run_attempt=attempt,
+                    started_at=f"2026-01-{attempt:02d}T00:01:00Z",
                     steps=[dict(name=step, conclusion="success") for step in steps])
 
     return [job(0, "resolve", "Identify the published release and its formula"),
@@ -78,7 +79,6 @@ class Remote(unittest.TestCase):
         self.deny = set()
         self.lost = set()
         self.before = {}
-        self.evidence = lambda jobs: None
         self.enterContext(patch.object(brew, "api", self.api))
         self.enterContext(patch.object(pr, "api", self.api))
 
@@ -103,15 +103,21 @@ class Remote(unittest.TestCase):
     def checkout(self):
         git(self.repo, "checkout", "-q", "--detach", pr.fetch(self.repo, MAIN))
 
-    def propose(self, version="0.9.0", event="release", *, validated=None):
+    def propose(self, version="0.9.0", event="release", *, validated=None, attempt=1, change=None):
         value = self.releases["v" + version]
         source = rev(self.repo, "HEAD")
         proof = (validated or value).proof(source)
         run = str(len(self.runs) + 1)
-        self.runs[run] = dict(event=event, revision=value.revision, jobs=validation(proof, int(run)))
-        self.evidence(self.runs[run]["jobs"])
+        attempts = {n: dict(event=event, revision=value.revision,
+                            run_started_at=f"2026-01-{n:02d}T00:00:30Z",
+                            jobs=validation(proof, int(run), n))
+                    for n in range(1, attempt + 1)}
+        self.runs[run] = attempts
+        if change:
+            change(attempts)
         with chdir(self.repo), patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=MAIN,
-                GITHUB_RUN_ID=run, RELEASE_ID=str(value.release_id), GITHUB_SHA=value.revision,
+                GITHUB_RUN_ID=run, GITHUB_RUN_ATTEMPT=str(attempt),
+                RELEASE_ID=str(value.release_id), GITHUB_SHA=value.revision,
                 RELEASE_TAG="v" + version, VALIDATED_PROOF=proof), \
                 patch.object(sys, "argv", ["homebrew_pr.py", "--propose"]):
             pr.main()
@@ -164,13 +170,16 @@ class Remote(unittest.TestCase):
             return dict(committer=dict(login=login), parents=[dict(sha=s) for s in parents.split()],
                         commit=dict(message=message))
         if path.startswith("actions/runs/"):
-            run = self.runs[path.split("/")[2]]
-            if path.endswith("/attempts/1/jobs?per_page=100"):
-                return dict(total_count=run.get("total", len(run["jobs"])), jobs=run["jobs"])
-            self.assertTrue(path.endswith("/attempts/1"))
+            match = re.fullmatch(r"actions/runs/(\d+)/attempts/(\d+)(/jobs\?per_page=100)?", path)
+            self.assertIsNotNone(match, path)
+            run, attempt, listing = match.groups()
+            self.assertIn(int(attempt), self.runs[run], path)
+            record = self.runs[run][int(attempt)]
+            if listing:
+                return dict(total_count=len(record["jobs"]), jobs=record["jobs"])
             return dict(path=".github/workflows/homebrew.yml", head_repository=dict(full_name=REPO),
-                        event=run["event"], head_sha=run["revision"], head_branch="main",
-                        run_started_at="2026-01-01T00:00:30Z")
+                        event=record["event"], head_sha=record["revision"], head_branch="main",
+                        run_attempt=int(attempt), run_started_at=record["run_started_at"])
         if path == "pulls?state=open&per_page=100":
             self.assertTrue(paginate)
             return [p for p in self.pulls.values() if p["state"] == "open"]
@@ -380,12 +389,15 @@ class Evidence(Remote):
         return found
 
     def refuse(self, change, reason="native validation"):
-        self.evidence = change
+        self.refuse_attempt(1, lambda attempts: change(attempts[1]["jobs"]), reason)
+
+    def refuse_attempt(self, attempt, change, reason):
         before = list(self.writes)
         with self.assertRaisesRegex(Failure, reason):
-            self.propose()
+            self.propose(attempt=attempt, change=change)
         self.assertEqual(self.writes, before)
         self.assertFalse(self.pulls)
+        self.assertFalse(self.comments)
         self.assertEqual(git(self.remote, "branch", "--format=%(refname)"), b"refs/heads/main\n")
 
     def test_each_platform_must_have_passed(self):
@@ -435,12 +447,28 @@ class Evidence(Remote):
                         self.refuse(change)
         self.refuse(lambda jobs: self.job(jobs, MACOS).update(name="validate"))
 
-    def test_partial_rerun_keeps_results_of_an_earlier_attempt(self):
-        # GitHub copies them under the new attempt's number. See native_check.
+    def test_full_rerun_uses_the_successful_attempt_for_proposal_and_review(self):
+        def fail_first(attempts):
+            self.job(attempts[1]["jobs"], MACOS)["conclusion"] = "failure"
+
+        self.propose(attempt=2, change=fail_first)
+        pull = self.pulls[1]
+        message = git(self.remote, "show", "-s", "--format=%B", pull["head"]["sha"]).decode()
+        self.assertIn(f"Validated {self.main} in 1/2", message)
         for target in TARGETS:
+            job = self.job(self.runs["1"][2]["jobs"], target)
+            self.assertIn(f"/actions/runs/1/job/{job['id']})", pull["body"])
+        self.assertEqual(self.check(), "only=true\n")
+
+    def test_partial_rerun_keeps_results_of_an_earlier_attempt(self):
+        for target in TARGETS:
+            def carry_over(attempts):
+                # GitHub reports run_attempt=2 even for a job that started in attempt 1.
+                original = self.job(attempts[1]["jobs"], target)
+                self.job(attempts[2]["jobs"], target)["started_at"] = original["started_at"]
+
             with self.subTest(target=target.triple):
-                self.refuse(lambda jobs: self.job(jobs, target).update(
-                    started_at="2025-12-31T23:59:59Z"), "earlier attempt")
+                self.refuse_attempt(2, carry_over, "earlier attempt")
 
     def test_truncated_job_list(self):
         get = self.get
@@ -453,11 +481,13 @@ class Evidence(Remote):
             self.refuse(lambda jobs: None, "incomplete job list")
 
     def test_review_repeats_the_check(self):
-        self.propose()
+        self.propose(attempt=2)
         self.assertEqual(self.check(), "only=true\n")
-        jobs = self.runs["1"]["jobs"]
+        # Attempt 1 stays valid. Review must use the attempt recorded in the commit.
+        first, jobs = self.runs["1"][1]["jobs"], self.runs["1"][2]["jobs"]
         for target in TARGETS:
-            for change in (dict(conclusion="failure"), dict(started_at="2025-12-31T23:59:59Z"),
+            original = self.job(first, target)
+            for change in (dict(conclusion="failure"), dict(started_at=original["started_at"]),
                            dict(name="validate (other)"), dict(steps=[])):
                 with self.subTest(target=target.triple, change=change), \
                         patch.dict(self.job(jobs, target), change), \
@@ -641,7 +671,7 @@ class Lifecycle(Remote):
         with self.assertRaisesRegex(Failure, "confirm supersession"):
             self.propose("0.10.0")
         self.deny.clear()
-        self.runs["2"]["jobs"] = validation("0" * 64, 2)
+        self.runs["2"][1]["jobs"] = validation("0" * 64, 2)
         with self.assertRaisesRegex(Failure, "native validation"):
             self.propose("0.10.0")
         self.assertEqual(self.pulls[1]["state"], "open")
@@ -723,7 +753,8 @@ class Review(Remote):
 
     def test_no_native_evidence_or_changed_assets(self):
         self.propose()
-        with patch.dict(self.runs["1"], jobs=validation("0" * 64, 1)), self.assertRaisesRegex(Failure, "native validation"):
+        with patch.dict(self.runs["1"][1], jobs=validation("0" * 64, 1)), \
+                self.assertRaisesRegex(Failure, "native validation"):
             self.check()
         value = self.releases["v0.9.0"]
         self.releases["v0.9.0"] = replace(value, release_id=value.release_id + 1)
