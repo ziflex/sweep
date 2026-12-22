@@ -28,6 +28,10 @@ thiserror = "2"
 # Terminal explorer (docs/tui.md). Default features off: no layout cache
 # (lru/hashbrown), no macros, no calendar widget.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+# The copy ratatui uses, named only to select its level-triggered input
+# source: the default one can strand a key that arrives with a resize
+# (docs/architecture.md, technology decisions).
+crossterm = { version = "0.29", default-features = false, features = ["use-dev-tty"] }
 unicode-width = "0.2"
 
 # Signal handling is wired by the macOS and Linux binaries (`main.rs`); other
