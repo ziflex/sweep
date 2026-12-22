@@ -31,8 +31,9 @@ initial build needs registry access.
   writable local APFS temporary storage and the macOS sandbox for the
   [release PTY test](execution.md#production-release-on-a-pseudoterminal).
 - **Linux on x86-64 or arm64** needs Docker, a C compiler for the test
-  harness, Landlock and a temporary directory on ext4 that records creation
-  times. Set `TMPDIR` if the default is elsewhere.
+  harness, Landlock and an ext4 temporary directory that records creation
+  times. Set `TMPDIR` to one outside `/tmp` and `/var/tmp`, because Sweep
+  reports build output below those as temporary files.
 
 ```sh
 python3 -B scripts/release_candidate.py
@@ -284,7 +285,7 @@ the rehearsal or written.
 
 - **macOS** uses `/bin/zsh -f` under `sandbox-exec` with a profile that denies
   writes outside the rehearsal directory.
-- **Linux** uses `/bin/bash` in the clean Ubuntu 22.04 userland with a
+- **Linux** uses `/bin/sh` in the clean Ubuntu 22.04 userland with a
   read-only root, no network, no capabilities and one writable directory. The
   installed bytes then repeat the first run and reports directly on the
   runner.
