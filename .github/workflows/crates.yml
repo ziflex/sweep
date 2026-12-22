@@ -1,0 +1,104 @@
+name: Crates.io
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag (vX.Y.Z)
+        required: true
+        type: string
+      revision:
+        description: Original full commit SHA from the reviewed release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CRATES_ENABLED: ${{ vars.CRATES_ENABLED }}
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  RETRY_REVISION: ${{ inputs.revision }}
+
+jobs:
+  validate:
+    if: >-
+      github.repository == 'ziflex/sweep' && vars.CRATES_ENABLED == 'true' &&
+      ((github.event_name == 'release' && github.event.action == 'published' &&
+        !github.event.release.draft && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    outputs:
+      control: ${{ steps.control.outputs.commit }}
+      release_id: ${{ steps.release.outputs.release_id }}
+      revision: ${{ steps.release.outputs.revision }}
+      digest: ${{ steps.qualify.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        id: control
+        with:
+          ref: refs/heads/main
+          path: control
+          persist-credentials: false
+      - name: Resolve published release
+        id: release
+        working-directory: control
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/release_crate.py resolve
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ steps.release.outputs.revision }}
+          path: source
+          persist-credentials: false
+      - name: Verify tagged source and dry-run publication
+        id: qualify
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.release.outputs.revision }}
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+        run: |
+          rustup toolchain install
+          python3 -B ../control/scripts/release_crate.py qualify
+
+  publish:
+    needs: validate
+    if: needs.validate.outputs.digest != '' && vars.CRATES_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    # A branch can edit every guard in this file. Only the environment's
+    # reviewer and ref rules, which crates.io also requires, hold against that.
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.validate.outputs.control }}
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
+          path: source
+          persist-credentials: false
+      - working-directory: source
+        run: rustup toolchain install
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Recheck release, candidate and registry before a single upload
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+          RELEASE_ID: ${{ needs.validate.outputs.release_id }}
+          QUALIFIED_DIGEST: ${{ needs.validate.outputs.digest }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: python3 -B ../control/scripts/release_crate.py publish

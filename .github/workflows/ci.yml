@@ -59,6 +59,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - name: Verify Apple silicon runner
         run: |
           uname -a
@@ -121,6 +123,22 @@ jobs:
             n=$($B "${argv[@]}" </dev/null 2>/dev/null | LC_ALL=C grep -c $'\x1b' || true)
             echo "$args -> $n escape bytes"; test "$n" -eq 0
           done
+      - name: Install and remove the source crate
+        # A crate build shares no artifacts with the suites above. PRs rehearse
+        # it on Linux x86-64. Main and manual CI cover all three hosts.
+        if: github.event_name != 'pull_request'
+        # Package a PR's head itself, while the existing suites test the merge.
+        env: &crate_env
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: &crate_install |
+          git worktree add --detach "$RUNNER_TEMP/crate" "$SOURCE_SHA"
+          cd "$RUNNER_TEMP/crate"
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            python3 -B scripts/crate_smoke.py --verify
+          else
+            python3 -B scripts/crate_smoke.py
+          fi
 
   homebrew:
     # PRs use the read-only formula review. Reserve the two builds for main and manual CI.
@@ -187,6 +205,7 @@ jobs:
           python3 -B scripts/test_release_archive.py
           python3 -B scripts/test_release_homebrew.py
           python3 -B scripts/test_homebrew_pr.py
+          python3 -B scripts/test_release_crate.py
       - name: Toolchain (pinned by rust-toolchain.toml)
         if: *native
         run: rustup show active-toolchain || rustup toolchain install
@@ -441,6 +460,11 @@ jobs:
           done
           diff -u "$RUNNER_TEMP/scan-1.json" "$RUNNER_TEMP/scan-8.json"
           echo "controlled sample: shared results hold"
+      - name: Install and remove the source crate
+        if: needs.formula.outputs.only != 'true' && (matrix.arch == 'x86-64' || github.event_name != 'pull_request')
+        env: *crate_env
+        shell: bash
+        run: *crate_install
 
   deny:
     needs: [formula, macos]

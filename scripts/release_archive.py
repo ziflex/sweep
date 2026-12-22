@@ -21,6 +21,7 @@ import zlib
 
 MARKER = "sweep-candidate-"
 TARGET = "aarch64-apple-darwin"
+CARGO_PACKAGE = "sweep-disk"
 EXECUTABLE = "sweep"
 MODES = {"sweep": 0o755, "LICENSE": 0o644, "INSTALL.txt": 0o644,
          "THIRD-PARTY-NOTICES.txt": 0o644}
@@ -432,7 +433,7 @@ def parse_tree(text):
         require(match is not None, "dependency graph")
         notes = match.group(3)
         if "(/" in notes:
-            require(match.group(1) == "sweep", "dependency graph")
+            require(match.group(1) == CARGO_PACKAGE, "dependency graph")
             roots += 1
             continue
         require(re.fullmatch(r"( \((proc-macro|\*)\))*", notes) is not None,
@@ -513,7 +514,7 @@ def check_lockfile(inventory, lock_text, manifest_version):
     registry = {(p["name"], p["version"]) for p in lock.get("package", [])
                 if str(p.get("source", "")).startswith("registry+")}
     local = [p for p in lock.get("package", []) if "source" not in p]
-    require([(p["name"], p["version"]) for p in local] == [("sweep", manifest_version)],
+    require([(p["name"], p["version"]) for p in local] == [(CARGO_PACKAGE, manifest_version)],
             "lockfile workspace version")
     stale = sorted(inventory["packages"].keys() - registry)
     require(not stale, "notice coverage (" + "; ".join(
