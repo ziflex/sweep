@@ -743,8 +743,13 @@ available even if validation or PR creation fails.
    the three native tests in the linked run attempt. This host cannot run the
    other platforms' branches, but an edit to any of them changes the bytes. Only an isolated formula change skips the Rust, Miri
    and sanitizer jobs. Both Linux check names still resolve.
-   Mixed or uncertain changes get the normal PR checks. An extra file
-   in an automated proposal also fails formula review.
+   Mixed or uncertain changes get the normal PR checks. Those checks
+   never inspect what Homebrew loads from the tap, so such a change fails
+   here for every author unless it is the isolated formula above: the
+   formula beside another file, a second file under `Formula/`, a cask,
+   an alias, an external command, a tap table or a Ruby file at the
+   repository root. A branch that only carries the bytes `main` already
+   has changes nothing and passes.
 
 ### Recovery and verification
 
@@ -782,6 +787,11 @@ gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=v0.10.0
   during the close, the edit survives and the workflow reports the
   conflict. Review the PR and reopen it if appropriate. No branch is
   force-pushed.
+- **Tap files in an ordinary PR.** The formula check fails when a PR
+  changes tap files beside other work, or tap files other than the
+  formula. Split the formula into its own PR, or rebase so the branch
+  carries the tap files of `main`. Removing the formula or adding any
+  other tap file needs a maintainer's manual review of that PR.
 - **Withdrawal or conflict.** A missing formula with prior Git history
   stops automation, even on a fresh retry. Investigate the withdrawal.
   If distribution should resume, have maintainers review the recovery
