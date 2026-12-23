@@ -89,6 +89,7 @@ and the Cargo copy with `cargo uninstall sweep-disk`.
 | `sweep` | Default targets | Interactive explorer when possible, otherwise the scan report |
 | `sweep explore [PATH...]` | Default targets | [Browse one scan](tui.md), including Review |
 | `sweep scan [PATH...]` | Default targets | Measured directory tree and totals |
+| `sweep --home`, `sweep explore --home`, `sweep scan --home` | Home directory | The same three commands over [your whole home](#scan-your-home-directory) |
 | `sweep files [PATH...]` | Home directory | Largest measured regular files |
 | `sweep artifacts [PATH...]` | Home directory | [Groups, labels and supporting evidence](classification.md) |
 | `sweep plan [PATH...]` | Home directory | [Snapshot assessments](planning.md) and potential whole Cargo units |
@@ -123,6 +124,29 @@ after the tilde. It leaves `..` and other path components alone. In
 `--exclude '~/cache/*.log'`, glob syntax applies only to `cache/*.log`.
 For example, a home named `dev[1]` matches that exact name and leaves a
 sibling named `dev1` alone.
+
+### Scan your home directory
+
+If the default targets do not account for your disk usage, add `--home` to
+bare `sweep`, `explore` or `scan`. It replaces the default targets with one
+root, your home directory, exactly as if you had named `~`.
+
+```sh
+sweep --home
+sweep scan --home --depth 2 --json
+```
+
+Bare `sweep --home` still opens the explorer on a terminal and prints the
+report otherwise. A scan of home can take much longer than the default
+targets and, on macOS, can trigger more access prompts. It keeps the same
+filesystem boundaries, exclusions and deletion protections. Default targets
+outside your home, such as `/tmp`, are not included.
+
+`--home` cannot be combined with paths, and other commands do not accept
+it. Both are usage errors (exit 2). It needs a usable `HOME` as described
+above, and a missing home directory is reported like any missing path. If
+`HOME` itself is a symbolic link, Sweep reports the link without following
+it, as it does for `~`. Name the directory it points to instead.
 
 ## Linux
 
@@ -246,6 +270,7 @@ Unreadable locations can leave an incomplete report even on exit 0.
 | Option | Commands | Effect |
 | --- | --- | --- |
 | `--no-theme` | bare sweep, explore | Use your terminal’s colors instead of Sweep’s theme. Has no effect on reports. |
+| `--home` | bare sweep, explore, scan | Use [your home directory](#scan-your-home-directory) instead of the default targets. Takes no paths. |
 | `--json` | scan, files, artifacts, plan, targets, disk | Emit [schema v1](json-output.md) on stdout. Bare `sweep --json` uses scan. |
 | `--exclude GLOB` | scan, explore, files, artifacts, plan | Skip matching entries during traversal. Repeat for more patterns. |
 | `--cross-devices` | Same five on macOS | Enter other filesystems. Review still checks boundaries. |
@@ -254,11 +279,11 @@ Unreadable locations can leave an incomplete report even on exit 0.
 | `--sort allocated` or `--sort logical` | scan, files, artifacts, explore | Order by size or set the explorer's initial measure. Default is allocated. |
 | `--min-size SIZE` | scan, files, artifacts, plan, explore | Filter displayed entries. Files starts at 100 MB, other commands at zero. |
 | `--top N` | scan, files, artifacts, plan | Limit rows, per directory for scan. Default 50 for files and 20 elsewhere. `0` shows all. |
-| `--depth N` | scan | Levels below each root. Defaults to 1 with paths and 0 for default targets. |
+| `--depth N` | scan | Levels below each root. Defaults to 1 with paths or `--home` and 0 for default targets. |
 | `--probe` | targets, default-target scan, artifacts, explore | Allow [external location queries](targets.md) where applicable. These tools can have side effects. |
 
-Bare `sweep` accepts scan options. For explicit paths, `scan` does not
-resolve tool locations. `files` accepts `--probe` but uses no discovery.
+Bare `sweep` accepts scan options. For explicit paths or `--home`, `scan`
+does not resolve tool locations. `files` accepts `--probe` but uses no discovery.
 `artifacts` and `explore` resolve locations even with explicit paths.
 `plan` uses passive discovery. Live inspection runs from the
 Review summary. The hidden compatibility flag `--no-probe` suppresses

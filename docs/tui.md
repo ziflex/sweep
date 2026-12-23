@@ -13,6 +13,7 @@ anything. The Linux live inspection reads metadata, the mount table and
 sweep                         # explore the default targets in Midnight
 sweep --no-theme              # use your terminal’s background and colors
 sweep explore                 # explicitly explore the default targets
+sweep --home                  # explore your home directory (or: sweep explore --home)
 sweep explore --no-theme ~/Developer
 sweep explore ~/Developer ~/.cache
 sweep explore ~/Library/Caches --sort logical --min-size 10MB
@@ -24,7 +25,8 @@ sweep --json                  # report options always print the report
 Bare `sweep` opens the explorer only when **stdin and stdout are both
 terminals** (and `TERM` is not `dumb`) and no report-only option is given
 (`--json`, `--depth`, `--top`, `--no-progress`, `--timings`). Otherwise it
-prints the [default-target report](cli.md). `sweep explore`
+prints the [default-target report](cli.md), or the home report with
+[`--home`](cli.md#scan-your-home-directory). `sweep explore`
 without a capable terminal exits 1 with:
 
 ```text
