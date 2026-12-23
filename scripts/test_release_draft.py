@@ -635,10 +635,11 @@ class Homebrew(Release):
     def test_assembled_release_passes_validation_in_any_order(self):
         self.draft()
         release = self.published()
-        release_homebrew.verify(self.temp / "release-1", release)
-        zip_name = archive.archive_name(VERSION, MACOS)
-        self.assertEqual(release.digest, sha256(self.path(MACOS).read_bytes()))
-        self.assertIn(zip_name.encode(), release.ruby)
+        for target in TARGETS:
+            release_homebrew.verify(self.temp / "release-1", release, target)
+            name = archive.archive_name(VERSION, target)
+            self.assertEqual(release.digests[name], sha256(self.path(target).read_bytes()))
+            self.assertIn(name.encode(), release.ruby)
         self.assertEqual(self.published(lambda assets: assets[::-1]), release)
 
     def test_every_changed_asset_invalidates_the_evidence(self):
@@ -652,8 +653,9 @@ class Homebrew(Release):
             changed = self.published(change)
             with self.subTest(asset=index):
                 self.assertNotEqual(changed.proof(REVISION), proof)
-                with self.assertRaises(Failure):
-                    release_homebrew.verify(self.temp / "release-1", changed)
+                for target in TARGETS:
+                    with self.assertRaises(Failure):
+                        release_homebrew.verify(self.temp / "release-1", changed, target)
 
     def test_rehearsal_uses_the_production_path(self):
         self.enterContext(patch.object(draft_smoke.release_draft, "NOTES", release_draft.NOTES))
@@ -661,7 +663,7 @@ class Homebrew(Release):
             draft_smoke.rehearse(self.artifacts, self.temp / "rehearsal", self.qualified)
         text = out.getvalue()
         self.assertEqual(text.count("  gh release create"), 1)
-        self.assertIn("Homebrew validation accepts the four assets in any order", text)
+        self.assertIn("Homebrew validation accepts all three archives with the assets in any order", text)
         self.assertNotIn(str(self.temp), text)
 
 

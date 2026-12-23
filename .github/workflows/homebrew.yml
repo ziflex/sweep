@@ -24,29 +24,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  validate:
+  # Fixes one main revision, release and formula for every platform below.
+  # Matrix jobs overwrite each other's outputs, so they pass none on.
+  resolve:
     if: >-
       github.repository == 'ziflex/sweep' &&
       ((github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     outputs:
       main_sha: ${{ steps.source.outputs.commit }}
-      proof: ${{ steps.prepare.outputs.proof }}
+      proof: ${{ steps.release.outputs.proof }}
     steps:
       - uses: actions/checkout@v6
         id: source
         with:
           ref: refs/heads/main
           persist-credentials: false
-      - name: Verify the published package and generate the formula
-        id: prepare
+      - name: Identify the published release and its formula
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/release_homebrew.py --prepare "$RUNNER_TEMP/package"
-      # The PR check looks up this successful step in this run attempt.
-      - name: Test formula ${{ steps.prepare.outputs.proof }}
-        run: python3 -B scripts/homebrew_smoke.py --package "$RUNNER_TEMP/package"
+        run: python3 -B scripts/release_homebrew.py --resolve
       - &retry
         name: Report how to retry the complete validation
         if: failure()
@@ -56,8 +55,43 @@ jobs:
             echo "Retry after resolving the failure with \`gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=$RELEASE_TAG\`" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
+  validate:
+    needs: resolve
+    # homebrew_pr.py requires each of these names exactly once per run attempt.
+    name: validate (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      # The same runners as package.yml.
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-26.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve.outputs.main_sha }}
+          persist-credentials: false
+      - name: Verify the published package and generate the formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESOLVED_PROOF: ${{ needs.resolve.outputs.proof }}
+        run: python3 -B scripts/release_homebrew.py --prepare "$RUNNER_TEMP/package" --target "$TARGET"
+      # The proposal and the PR check look up this step in this run attempt.
+      # Homebrew runs here without any token.
+      - name: Test formula ${{ matrix.target }} ${{ needs.resolve.outputs.proof }}
+        run: python3 -B scripts/homebrew_smoke.py --package "$RUNNER_TEMP/package" --target "$TARGET"
+      - *retry
+
   propose:
-    needs: validate
+    needs: [resolve, validate]
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -66,12 +100,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ needs.validate.outputs.main_sha }}
+          ref: ${{ needs.resolve.outputs.main_sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Recheck release and propose only Formula/sweep.rb for maintainer review
         env:
           GH_TOKEN: ${{ github.token }}
-          VALIDATED_PROOF: ${{ needs.validate.outputs.proof }}
+          VALIDATED_PROOF: ${{ needs.resolve.outputs.proof }}
         run: python3 -B scripts/homebrew_pr.py --propose
       - *retry

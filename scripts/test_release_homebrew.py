@@ -2,9 +2,11 @@
 """Offline release controls. Git may talk only to a disposable file remote."""
 
 import base64
+from copy import deepcopy
 import itertools
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,20 +15,31 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
+import draft_smoke
+import homebrew_pr
 import homebrew_smoke as smoke
 import release_archive as archive
-from release_archive import LINUX_ARM64, LINUX_X86_64, MACOS, SUMS, Failure, sha256
+from release_archive import LINUX_ARM64, LINUX_X86_64, MACOS, SUMS, TARGETS, Failure, sha256
 import release_homebrew as brew
 from release_homebrew import FORMULA, git
-from test_release_archive import Fixture, REVISION, VERSION, write_zip
+from test_release_archive import REVISION, VERSION
 
 TAG = "v" + VERSION
 SOURCE = "a" * 40
-GOLDEN = "77fd8d2202f6f2324ee1fbafc48c2c24d20f6b8bb9ea5856f6b3f4ca55284bfd"
+GOLDEN = "0a6dc1dd53f448f037273953f047c9bf585548b4d48f61db4bbb910374f01fcd"
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github/workflows"
+DIGESTS = {name: digit * 64 for name, digit in
+           zip(archive.archive_names(VERSION), "abc", strict=True)}
 
 
 class Rehearsal(unittest.TestCase):
     def test_prerelease_checkout_builds_two_committed_stable_fixtures(self):
+        for target in TARGETS:
+            with self.subTest(target=target.triple):
+                self.rehearse(target)
+
+    def rehearse(self, target):
         lab = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, HOME=str(lab), GIT_CONFIG_NOSYSTEM="1",
                                      GIT_ALLOW_PROTOCOL="file"))
@@ -56,14 +69,14 @@ class Rehearsal(unittest.TestCase):
             version = manifest["package"]["version"]
             builds.append(brew.version_of("v" + version))
             args[4].mkdir()
-            (args[4] / archive.archive_name(version, MACOS)).write_bytes(version.encode())
+            (args[4] / archive.archive_name(version, target)).write_bytes(version.encode())
 
         with patch.object(smoke, "ROOT", root), patch("subprocess.run", side_effect=record):
-            packages = list(smoke.packages(lab))
+            packages = list(smoke.packages(lab, target))
         self.assertEqual(len(packages), 2)
-        # The rehearsal checks each ZIP against a manifest like a release's.
+        # The rehearsal checks each archive against a manifest like a release's.
         for directory, version in zip(packages, builds, strict=True):
-            path = directory / archive.archive_name(version, MACOS)
+            path = directory / archive.archive_name(version, target)
             self.assertEqual(archive.check_sums(directory / SUMS, path, version),
                              sha256(version.encode()))
         self.assertEqual(builds, ["0.9.0", "0.10.0"])
@@ -73,12 +86,138 @@ class Rehearsal(unittest.TestCase):
             brew.version_of("v0.2.0-rc.1")
 
 
-class Assets(Fixture):
+    def test_host_must_have_its_own_package(self):
+        for system, machine, target in (("Darwin", "arm64", MACOS), ("Linux", "x86_64", LINUX_X86_64),
+                                        ("Linux", "aarch64", LINUX_ARM64)):
+            with patch("platform.system", return_value=system), \
+                    patch("platform.machine", return_value=machine):
+                self.assertEqual(smoke.native_target(), target)
+        for system, machine in (("Darwin", "x86_64"), ("Linux", "i686"), ("Linux", "armv7l"),
+                                ("Linux", "riscv64"), ("Linux", "arm64"), ("FreeBSD", "x86_64")):
+            with self.subTest(system=system, machine=machine), \
+                    patch("platform.system", return_value=system), \
+                    patch("platform.machine", return_value=machine), \
+                    self.assertRaisesRegex(Failure, "no released package"):
+                smoke.native_target()
+
+
+class Selection(unittest.TestCase):
+    """The answer of `brew info --variations`, as seen on each host."""
+
+    TAGS = {MACOS: ("arm64_tahoe", "tahoe"), LINUX_ARM64: ("arm64_linux",),
+            LINUX_X86_64: ("x86_64_linux",)}
+
+    def info(self, host, source):
+        urls = {target: dict(stable=dict(url=brew.url(VERSION, name), checksum=DIGESTS[name]))
+                for target, name in zip(TARGETS, DIGESTS, strict=True)}
+        urls[host]["stable"]["url"] = source
+        # Homebrew leaves out what equals the host's own value.
+        return dict(urls=urls[host], variations={
+            tag: dict(urls=urls[target]) for target in TARGETS if target != host
+            for tag in self.TAGS[target]})
+
+    def test_every_host_sees_all_three_packages(self):
+        for host in TARGETS:
+            source = "http://127.0.0.1/" + host.triple
+            info = self.info(host, source)
+            smoke.check_selection(info, VERSION, DIGESTS, host, source)
+            with self.assertRaisesRegex(Failure, "package selected"):
+                smoke.check_selection(info, VERSION, DIGESTS, host, "http://127.0.0.1/other")
+            for tag in info["variations"]:
+                with self.subTest(host=host.triple, tag=tag):
+                    wrong = deepcopy(info)
+                    # Another system would silently receive this host's package.
+                    del wrong["variations"][tag]["urls"]
+                    with self.assertRaisesRegex(Failure, "package selected"):
+                        smoke.check_selection(wrong, VERSION, DIGESTS, host, source)
+            for target in TARGETS:
+                if target != host:
+                    fewer = dict(info, variations={
+                        tag: value for tag, value in info["variations"].items()
+                        if tag not in self.TAGS[target]})
+                    with self.assertRaisesRegex(Failure, "platforms known"):
+                        smoke.check_selection(fewer, VERSION, DIGESTS, host, source)
+
+
+class Formula(unittest.TestCase):
+    def test_bytes_stay_the_same_for_a_version_and_digests(self):
+        # Merged formulas are compared with this output. A change here makes
+        # every published version look modified.
+        ruby = brew.formula(VERSION, DIGESTS)
+        self.assertEqual(sha256(ruby), GOLDEN)
+        for order in itertools.permutations(DIGESTS.items()):
+            self.assertEqual(brew.formula(VERSION, dict(order)), ruby)
+
+    def test_each_system_and_architecture_names_its_own_package(self):
+        text = brew.formula(VERSION, DIGESTS).decode()
+        blocks = {}
+        for name, start, end in ((MACOS, "  on_macos do\n", "\n  end\n"),
+                                 (LINUX_ARM64, "    on_arm do\n", "\n    end\n"),
+                                 (LINUX_X86_64, "    on_intel do\n", "\n    end\n")):
+            self.assertEqual(text.count(start), 1)
+            blocks[name] = text.split(start)[1].split(end)[0]
+        for target, name in zip(TARGETS, DIGESTS, strict=True):
+            requirement = ":x86_64" if target == LINUX_X86_64 else ":arm64"
+            self.assertEqual([line.strip() for line in blocks[target].splitlines()], [
+                f"depends_on arch: {requirement}",
+                f'url "https://github.com/ziflex/sweep/releases/download/{TAG}/{name}"',
+                f'sha256 "{DIGESTS[name]}"'])
+        # Nothing outside those blocks could serve any other system.
+        self.assertEqual((text.count("url "), text.count("sha256 "), text.count("depends_on")),
+                         (3, 3, 3))
+        self.assertLess(text.index("on_linux do"), text.index("on_arm do"))
+        for expected in ('license "MIT"', 'bin.install "sweep"', "THIRD-PARTY-NOTICES.txt",
+                         "sweep version", "sweep --help", "sweep scan fixture --json --no-progress"):
+            self.assertIn(expected, text)
+        for forbidden in ("cargo", "rustup", "latest", "system ", "sudo", "xattr", "explore",
+                          "bottle", "head "):
+            self.assertNotIn(forbidden, text)
+
+    def test_incomplete_or_malformed_inputs(self):
+        first, *others = DIGESTS
+        for digests in ({}, {first: "a" * 64}, {name: DIGESTS[name] for name in others},
+                        DIGESTS | {"sweep-freebsd.tar.gz": "d" * 64}, DIGESTS | {first: "a" * 64 + "\n"},
+                        DIGESTS | {first: "A" * 64}, DIGESTS | {first: ""},
+                        {name.replace(VERSION, "1.0.0"): value for name, value in DIGESTS.items()}):
+            with self.subTest(digests=digests), self.assertRaisesRegex(Failure, "formula inputs"):
+                brew.formula(VERSION, digests)
+        with self.assertRaises(Failure):
+            brew.formula(VERSION + "-rc.1", DIGESTS)
+
+
+class Workflows(unittest.TestCase):
+    """The names and runners that homebrew_pr.py and package.yml agree on."""
+
+    def test_matrices_use_the_runners_that_qualify_the_packages(self):
+        pair = re.compile(r"- target: (\S+)\n +runner: (\S+)\n")
+        qualified = pair.findall((WORKFLOWS / "package.yml").read_text())
+        self.assertEqual({triple for triple, _ in qualified}, {target.triple for target in TARGETS})
+        for name in ("homebrew.yml", "ci.yml"):
+            with self.subTest(workflow=name):
+                self.assertEqual(pair.findall((WORKFLOWS / name).read_text()), qualified)
+
+    def test_evidence_names_and_token_scope(self):
+        text = (WORKFLOWS / "homebrew.yml").read_text()
+        self.assertIn(f"    name: {homebrew_pr.JOB} (${{{{ matrix.target }}}})\n", text)
+        test, = re.findall(rf"      - name: {homebrew_pr.STEP}.*?(?=\n      - )", text, re.S)
+        self.assertTrue(test.startswith(f"      - name: {homebrew_pr.STEP}${{{{ matrix.target }}}} "
+                                        "${{ needs.resolve.outputs.proof }}\n"))
+        self.assertNotIn("GH_TOKEN", test)
+        self.assertNotRegex(text, r"needs\.validate\.outputs")
+        propose = text.index("\n  propose:\n")
+        self.assertNotIn(": write", text[:propose])
+        self.assertEqual(text.count("GH_TOKEN:"), 3)
+
+
+class Assets(unittest.TestCase):
     def setUp(self):
-        super().setUp()
-        self.payload["INSTALL.txt"] = f"Built from commit {REVISION}.\n".encode()
-        self.payload["THIRD-PARTY-NOTICES.txt"] = (
-            archive.OPEN_SECTION + "None.\n" + archive.CRATES_SECTION).encode()
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.dest = self.temp / "dest"
+        self.dest.mkdir()
+        self.packages = self.temp / "packages"
+        self.packages.mkdir()
+        self.sums = self.packages / SUMS
+        self.payloads = {target: draft_smoke.payload(target) for target in TARGETS}
         self.manifest = f'[package]\nname = "sweep-disk"\nversion = "{VERSION}"\n'
         self.data = dict(tag_name=TAG, id=123, published_at="2026-01-01", draft=False,
                          prerelease=False)
@@ -87,29 +226,35 @@ class Assets(Fixture):
                                      GITHUB_SHA=REVISION, GITHUB_OUTPUT=str(self.temp / "output")))
         self.api = self.enterContext(patch.object(brew, "api", side_effect=self.lookup))
 
+    def path(self, target):
+        return self.packages / archive.archive_name(VERSION, target)
+
     def package(self):
-        write_zip(self.zip, self.members())
-        self.digest = sha256(self.zip.read_bytes())
-        self.linux = [self.zip.with_name(archive.archive_name(VERSION, target))
-                      for target in (LINUX_ARM64, LINUX_X86_64)]
-        for file in self.linux:
-            file.write_bytes(b"synthetic " + file.name.encode())
+        for target in TARGETS:
+            draft_smoke.pack(target, VERSION, self.payloads[target], self.path(target))
+        self.list()
+
+    def list(self):
         self.sums.write_text(archive.sums_text({
-            file.name: sha256(file.read_bytes()) for file in (self.zip, *self.linux)}))
+            self.path(target).name: sha256(self.path(target).read_bytes()) for target in TARGETS}))
         self.pin()
 
     def pin(self):
         # GitHub's order is not the manifest's.
+        files = [self.sums, *map(self.path, (LINUX_X86_64, MACOS, LINUX_ARM64))]
         self.data["assets"] = [
             dict(id=index, name=file.name, state="uploaded", size=file.stat().st_size,
                  browser_download_url=brew.url(VERSION, file.name),
                  digest="sha256:" + sha256(file.read_bytes()))
-            for index, file in enumerate((self.sums, self.linux[1], self.zip, self.linux[0]), 1)
+            for index, file in enumerate(files, 1)
         ]
 
     def asset(self, file):
         found, = [asset for asset in self.data["assets"] if asset["name"] == file.name]
         return found
+
+    def verify(self, target):
+        brew.verify(self.packages, brew.published(TAG), target)
 
     def lookup(self, path):
         return {
@@ -119,7 +264,14 @@ class Assets(Fixture):
                 "content": base64.b64encode(self.manifest.encode()).decode()},
         }[path]
 
-    def test_prepare_pins_verified_zip_and_tests_only_synthetic_data(self):
+    def run_main(self, *args, event="release", **env):
+        with patch.object(brew, "git", return_value=SOURCE.encode()), \
+                patch.object(sys, "argv", ["publisher", *map(str, args)]), \
+                patch.dict(os.environ, GITHUB_EVENT_NAME=event, RELEASE_TAG=TAG,
+                           GITHUB_REPOSITORY=brew.REPO, GITHUB_REF=brew.MAIN, **env):
+            brew.main()
+
+    def test_every_platform_prepares_the_same_formula_from_its_own_package(self):
         fetched = []
 
         def download(args, check):
@@ -127,37 +279,51 @@ class Assets(Fixture):
             dest = Path(args[-2])
             fetched.append(dest.name)
             self.assertEqual(args[-1], brew.url(VERSION, dest.name))
-            shutil.copyfile(self.zip.parent / dest.name, dest)
+            shutil.copyfile(self.packages / dest.name, dest)
 
         release = brew.published(TAG)
+        self.assertEqual(release.ruby, brew.formula(VERSION, {
+            self.path(target).name: sha256(self.path(target).read_bytes()) for target in TARGETS}))
         for event in ("release", "workflow_dispatch"):
-            dest = self.dest / event
             output = self.temp / event
-            with patch("subprocess.run", side_effect=download), \
-                    patch.object(brew, "git", return_value=SOURCE.encode()), \
-                    patch.object(sys, "argv", ["publisher", "--prepare", str(dest)]), \
-                    patch.dict(os.environ, GITHUB_EVENT_NAME=event, RELEASE_TAG=TAG,
-                               GITHUB_REPOSITORY=brew.REPO, GITHUB_REF=brew.MAIN,
-                               GITHUB_OUTPUT=str(output)):
-                brew.main()
-            ruby = (dest / FORMULA).read_bytes()
-            self.assertEqual(ruby, release.ruby)
-            self.assertEqual(output.read_text(), f"proof={release.proof(SOURCE)}\n")
-        # Homebrew installs the ZIP alone, so nothing downloads the others.
-        self.assertEqual(fetched, [self.zip.name, SUMS] * 2)
-        for expected in (f'url "https://github.com/ziflex/sweep/releases/download/{TAG}/{self.zip.name}"',
-                         f'sha256 "{self.digest}"', 'license "MIT"', "depends_on :macos",
-                         "depends_on arch: :arm64", 'bin.install "sweep"', "THIRD-PARTY-NOTICES.txt",
-                         "sweep version", "sweep --help", "sweep scan fixture --json --no-progress"):
-            self.assertIn(expected, ruby.decode())
-        for forbidden in ("cargo", "rustup", "latest", "system ", "sudo", "xattr", "explore"):
-            self.assertNotIn(forbidden, ruby.decode())
+            self.run_main("--resolve", event=event, GITHUB_OUTPUT=str(output))
+            proof = output.read_text().removeprefix("proof=").rstrip("\n")
+            self.assertEqual(proof, release.proof(SOURCE))
+            for target in TARGETS:
+                dest = self.dest / f"{event}-{target.triple}"
+                with patch("subprocess.run", side_effect=download):
+                    self.run_main("--prepare", dest, "--target", target.triple, event=event,
+                                  RESOLVED_PROOF=proof)
+                self.assertEqual((dest / FORMULA).read_bytes(), release.ruby)
+                # Homebrew installs one archive, so nothing downloads the others.
+                self.assertEqual(fetched, [self.path(target).name, SUMS])
+                fetched.clear()
+
+    def test_prepare_stops_if_the_release_changed_since_it_was_resolved(self):
+        proof = brew.published(TAG).proof(SOURCE)
+        for target in TARGETS:
+            for changed in TARGETS:
+                with self.subTest(target=target.triple, changed=changed.triple), \
+                        patch.dict(self.asset(self.path(changed)), id=99), \
+                        patch("subprocess.run") as run, \
+                        self.assertRaisesRegex(Failure, "changed during this run"):
+                    self.run_main("--prepare", self.dest / "x", "--target", target.triple,
+                                  RESOLVED_PROOF=proof)
+                run.assert_not_called()
+        self.assertFalse((self.dest / "x").exists())
+
+    def test_unknown_target_is_no_input(self):
+        for args in (["--prepare", self.dest / "x"], ["--resolve", "--target", MACOS.triple],
+                     ["--prepare", self.dest / "x", "--target", "x86_64-apple-darwin"]):
+            with self.subTest(args=args), patch("sys.stderr"), self.assertRaises(SystemExit):
+                self.run_main(*args)
+        self.api.assert_not_called()
 
     def test_untrusted_event_and_dispatch_branch(self):
         for event in ("workflow_dispatch", "pull_request", "push"):
             with patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/other",
                             GITHUB_REPOSITORY=brew.REPO), \
-                    patch.object(sys, "argv", ["verifier", "--prepare", str(self.dest)]), self.assertRaises(Failure):
+                    patch.object(sys, "argv", ["verifier", "--resolve"]), self.assertRaises(Failure):
                 brew.main()
         self.api.assert_not_called()
 
@@ -167,8 +333,6 @@ class Assets(Fixture):
             with self.subTest(tag=tag), self.assertRaises(Failure):
                 brew.published(tag)
         self.api.assert_not_called()
-        with self.assertRaises(Failure):
-            brew.formula(VERSION, "a" * 64 + "\n")
 
     def test_unrelated_package(self):
         self.manifest = self.manifest.replace("sweep-disk", "other")
@@ -189,10 +353,10 @@ class Assets(Fixture):
                 brew.published(TAG)
 
     def test_missing_duplicate_extra_and_invalid_asset(self):
-        sums, x86, zip_asset, arm = assets = self.data["assets"]
-        for changed in ([], [sums, zip_asset], assets[1:], assets[:3], [*assets, zip_asset],
-                        [*assets, dict(x86, name="other.tar.gz")], [sums, x86, zip_asset, x86],
-                        [sums, sums, zip_asset, arm]):
+        sums, x86, mac, arm = assets = self.data["assets"]
+        for changed in ([], [sums, mac], assets[1:], assets[:3], [*assets, mac],
+                        [*assets, dict(x86, name="other.tar.gz")], [sums, x86, mac, x86],
+                        [sums, sums, mac, arm]):
             with patch.dict(self.data, assets=changed), self.assertRaises(Failure):
                 brew.published(TAG)
         for asset in assets:
@@ -203,15 +367,17 @@ class Assets(Fixture):
                     brew.published(TAG)
         with patch.dict(sums, size=4097), self.assertRaises(Failure):
             brew.published(TAG)
-        for field, value in (("name", "linux.zip"), ("state", "starter"), ("size", 0),
-                             ("size", archive.MAX_ARCHIVE + 1), ("digest", None),
-                             ("browser_download_url", "https://example.invalid/sweep.zip")):
-            with self.subTest(field=field), patch.dict(zip_asset, {field: value}), self.assertRaises(Failure):
-                brew.published(TAG)
+        for asset in (x86, mac, arm):
+            for field, value in (("size", archive.MAX_ARCHIVE + 1),
+                                 ("browser_download_url", "https://example.invalid/sweep.zip"),
+                                 ("browser_download_url", sums["browser_download_url"])):
+                with self.subTest(asset=asset["name"], field=field), \
+                        patch.dict(asset, {field: value}), self.assertRaises(Failure):
+                    brew.published(TAG)
 
     def test_asset_order_is_harmless_and_every_asset_is_pinned(self):
         release = brew.published(TAG)
-        self.assertEqual(release.digest, self.digest)
+        self.assertEqual(release.digests, archive.read_sums(self.sums, VERSION))
         self.assertEqual(list(release.pins), archive.asset_names(VERSION))
         for assets in itertools.permutations(self.data["assets"]):
             with patch.dict(self.data, assets=list(assets)):
@@ -223,57 +389,79 @@ class Assets(Fixture):
                         patch.dict(asset, {field: value}):
                     self.assertNotEqual(brew.published(TAG).proof(SOURCE), proof)
 
-    def test_formula_bytes_stay_the_same_for_a_version_and_digest(self):
-        # Merged formulas are compared with this output. A change here makes
-        # every published version look modified.
-        self.assertEqual(sha256(brew.formula(VERSION, "ab" * 32)), GOLDEN)
-
     def test_manifest_rows_match_the_digest_of_each_asset(self):
-        for file in self.linux:
-            with self.subTest(changed=file.name):
-                self.package()
+        for target, changed in itertools.product(TARGETS, repeat=2):
+            with self.subTest(target=target.triple, changed=changed.triple), \
+                    patch.dict(self.asset(self.path(changed)), digest="sha256:" + "0" * 64), \
+                    self.assertRaisesRegex(Failure, "asset mismatch" if target == changed
+                                           else "differs from GitHub's digests"):
                 # GitHub received other bytes than the ones SHA256SUMS lists.
-                with patch.dict(self.asset(file), digest="sha256:" + "0" * 64):
-                    release = brew.published(TAG)
-                with self.assertRaisesRegex(Failure, "differs from GitHub's digests"):
-                    brew.verify(self.zip.parent, release)
-        self.package()
-        brew.verify(self.zip.parent, brew.published(TAG))
+                self.verify(target)
+        for target in TARGETS:
+            self.verify(target)
 
     def test_corruption_and_checksum_contract(self):
-        release = brew.published(TAG)
         text = self.sums.read_bytes()
         rows = text.splitlines(keepends=True)
-        self.zip.write_bytes(b"changed")
-        with self.assertRaisesRegex(Failure, "asset mismatch"):
-            brew.verify(self.zip.parent, release)
+        for index, target in enumerate(TARGETS):
+            path, release = self.path(target), brew.published(TAG)
+            data, digest = path.read_bytes(), sha256(path.read_bytes()).encode()
+            self.assertIn(digest, rows[index])
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(Failure, "asset mismatch"):
+                brew.verify(self.packages, release, target)
+            path.write_bytes(data)
+            for listed in (text * 2, text[:-1], text.replace(b"sweep", b"other"), rows[index],
+                           b"".join(rows[:index] + rows[index + 1:]), b"".join(reversed(rows)),
+                           text.replace(digest, digest.upper()), text.replace(b"  ", b" *")):
+                self.sums.write_bytes(listed)
+                self.pin()
+                with self.subTest(target=target.triple, listed=listed), \
+                        self.assertRaisesRegex(Failure, "checksum"):
+                    self.verify(target)
+            # Rows of other archives cannot vouch for this one.
+            for other in (b"0" * 64, rows[index - 1][:64]):
+                self.sums.write_bytes(text.replace(digest, other))
+                self.pin()
+                with self.assertRaises(Failure):
+                    self.verify(target)
+                with self.assertRaisesRegex(Failure, "checksum mismatch"):
+                    brew.inspect_package(self.packages, VERSION, target)
+            self.sums.write_bytes(text)
+            self.pin()
+            self.verify(target)
+
+    def test_swapped_linux_packages_fail_even_with_matching_digests(self):
+        arm, x86 = self.path(LINUX_ARM64), self.path(LINUX_X86_64)
+        # Whole files under each other's names, then only the executables.
+        first, second = arm.read_bytes(), x86.read_bytes()
+        arm.write_bytes(second)
+        x86.write_bytes(first)
+        self.list()
+        for target in (LINUX_ARM64, LINUX_X86_64):
+            with self.subTest(files=target.triple), self.assertRaisesRegex(Failure, "missing member"):
+                self.verify(target)
+        self.verify(MACOS)
+        programs = {target: self.payloads[target]["sweep"] for target in (LINUX_ARM64, LINUX_X86_64)}
+        self.payloads[LINUX_ARM64]["sweep"] = programs[LINUX_X86_64]
+        self.payloads[LINUX_X86_64]["sweep"] = programs[LINUX_ARM64]
         self.package()
-        self.assertIn(self.digest.encode(), rows[0])
-        for data in (text * 2, text[:-1], text.replace(b"sweep", b"other"), rows[0],
-                     b"".join(rows[1:]), b"".join(reversed(rows))):
-            self.sums.write_bytes(data)
-            self.pin()
-            with self.assertRaisesRegex(Failure, "checksum"):
-                brew.verify(self.zip.parent, brew.published(TAG))
-        # Rows of other archives cannot vouch for the ZIP.
-        for data in (text.replace(self.digest.encode(), b"0" * 64),
-                     text.replace(self.digest.encode(), rows[1][:64])):
-            self.sums.write_bytes(data)
-            self.pin()
-            with self.assertRaises(Failure):
-                brew.verify(self.zip.parent, brew.published(TAG))
-            with self.assertRaisesRegex(Failure, "checksum mismatch"):
-                brew.inspect_package(self.zip.parent, VERSION)
+        for target in (LINUX_ARM64, LINUX_X86_64):
+            with self.subTest(programs=target.triple), \
+                    self.assertRaisesRegex(Failure, f"{target.platform} ELF"):
+                self.verify(target)
 
     def test_even_matching_digests_require_the_qualified_layout(self):
         wrong = f"Built from commit {'0' * 40}.\n".encode()
-        for name, data in (("sweep", b"other platform"), ("INSTALL.txt", wrong),
-                           ("INSTALL.txt", wrong + self.payload["INSTALL.txt"]),
-                           ("THIRD-PARTY-NOTICES.txt", b"unresolved\n")):
-            with self.subTest(name=name), patch.dict(self.payload, {name: data}):
-                self.package()
-                with self.assertRaises(Failure):
-                    brew.verify(self.zip.parent, brew.published(TAG))
+        for target in TARGETS:
+            for name, data in (("sweep", b"other platform"), ("INSTALL.txt", wrong),
+                               ("INSTALL.txt", wrong + self.payloads[target]["INSTALL.txt"]),
+                               ("THIRD-PARTY-NOTICES.txt", b"unresolved\n")):
+                with self.subTest(target=target.triple, name=name), \
+                        patch.dict(self.payloads[target], {name: data}):
+                    self.package()
+                    with self.assertRaises(Failure):
+                        self.verify(target)
 
 
 if __name__ == "__main__":
