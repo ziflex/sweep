@@ -129,6 +129,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         lab = Path(temp).resolve()
         source = unpack(path, listed, lab, version)
+        subprocess.run(["cargo", "test", "--locked", "--test", "readonly"], cwd=source, check=True)
         provenance(lab, source)
         install(source, lab, version)
 
