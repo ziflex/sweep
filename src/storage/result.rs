@@ -527,7 +527,7 @@ impl ScanResult {
     /// claim one for every node with a zero creation time (`true`), so a
     /// native case can show what the removal adapter does without the
     /// scan's evidence, and with evidence the filesystem never gave.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn fixture_node_epochs(mut self, claimed: bool) -> Self {
         for r in &mut self.nodes {
             if claimed && r.btime == 0 && r.flags & F_HAS_META != 0 {
@@ -541,7 +541,7 @@ impl ScanResult {
     }
 
     /// Fixture only: the same for the directories above each tree.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn fixture_root_parent_epochs(mut self, claimed: bool) -> Self {
         self.root_parent_epochs = if claimed {
             self.root_parents
