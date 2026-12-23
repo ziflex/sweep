@@ -15,6 +15,7 @@ On an interactive terminal, sweep opens the explorer on the default targets
 (XDG directories, package managers, toolchains, AI tool data, temporary
 directories). When output is redirected, or with report options such as
 --json or --depth, it prints the report instead (same as 'sweep scan').
+'sweep --home' covers your whole home directory instead of the default targets.
 'sweep targets' lists the default targets. 'sweep explore PATH...' and
 'sweep scan PATH...' work on directories you name, 'sweep files [PATH...]'
 lists the largest files, 'sweep artifacts [PATH...]' labels what tools and
@@ -24,6 +25,7 @@ filesystem capacity.";
 
 const LINUX_EXAMPLES: &str = "Examples:
   sweep
+  sweep --home
   sweep --no-theme
   sweep --json
   sweep explore ~/src
@@ -35,6 +37,7 @@ const LINUX_EXAMPLES: &str = "Examples:
 
 const LINUX_EXPLORE: &str = "Examples:
   sweep explore
+  sweep explore --home
   sweep explore ~/src
   sweep explore --no-theme ~/src
   sweep explore ~/src ~/.cache --exclude node_modules
@@ -50,6 +53,7 @@ const LINUX_FILES_EXAMPLES: &str = "Examples:
 
 const LINUX_SCAN_EXAMPLES: &str = "Examples:
   sweep scan
+  sweep scan --home
   sweep scan ~/src ~/.cache
   sweep scan ~/.cache --depth 3 --top 30
   sweep scan --min-size 100MB --json";
@@ -210,6 +214,7 @@ mod tests {
         for args in [
             &[][..],
             &["scan"],
+            &["--home", "--cross-devices"],
             &["scan", "/x", "--cross-devices", "--probe"],
             &["explore", "--metadata-backend", "bulk"],
             &["files", "/x"],
@@ -241,6 +246,7 @@ mod tests {
         }
         for args in [
             &["--cross-devices"][..],
+            &["--home", "--cross-devices"],
             &["scan", "/x", "--cross-devices"],
             &["explore", "/x", "--cross-devices"],
             &["files", "/x", "--cross-devices"],
@@ -262,6 +268,9 @@ mod tests {
             &[],
             &["--json"],
             &["--probe"],
+            &["--home"],
+            &["scan", "--home", "--json"],
+            &["explore", "--home", "--no-theme"],
             &["scan"],
             &["scan", "--json", "--probe"],
             &["scan", "/x", "/y"],
@@ -315,6 +324,23 @@ mod tests {
             assert!(darwin.contains(&format!("  {name} ")), "{name}: {darwin}");
         }
         assert!(linux.contains("sweep --no-theme"), "{linux}");
+
+        for platform in [Platform::Darwin, Platform::Linux] {
+            for (args, example) in [
+                (&["--help"][..], "  sweep --home\n"),
+                (&["scan", "--help"], "  sweep scan --home\n"),
+                (&["explore", "--help"], "  sweep explore --home\n"),
+            ] {
+                let text = help(platform, args);
+                assert!(text.contains(example), "{platform:?} {args:?}: {text}");
+                assert!(text.contains("      --home"), "{platform:?} {args:?}");
+            }
+
+            for name in ["files", "artifacts", "plan", "targets", "disk"] {
+                assert!(!help(platform, &[name, "--help"]).contains("--home"));
+            }
+        }
+
         let explore = help(Platform::Linux, &["explore", "--help"]);
         assert!(explore.contains("W reviews marked entries"), "{explore}");
         assert!(explore.contains("writable local ext4"), "{explore}");

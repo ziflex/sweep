@@ -117,6 +117,7 @@ See the [full keyboard reference](docs/tui.md#keymap).
 
 | Task | Command |
 | --- | --- |
+| Explore your whole home directory | `sweep --home` |
 | Show the ten largest entries in this directory | `sweep scan . --depth 1 --top 10` |
 | Find the ten largest files anywhere below it | `sweep files . --min-size 0 --top 10` |
 | Compare builds, dependencies and caches | `sweep artifacts . --group-by kind` |
@@ -129,7 +130,9 @@ during the scan, use a command like `sweep scan . --exclude node_modules`.
 
 Run `sweep` without arguments to explore the [default locations](docs/targets.md)
 or print a report when output is redirected. This can trigger macOS access
-prompts. Without a path, `files`, `artifacts` and `plan` scan your home directory.
+prompts. If those locations don't explain your disk usage, `sweep --home`
+[covers your home directory](docs/cli.md#scan-your-home-directory) instead.
+Without a path, `files`, `artifacts` and `plan` scan your home directory.
 
 In JSON scan reports, check `scan.complete` even when the command exits successfully.
 See the [command reference](docs/cli.md) and [JSON format](docs/json-output.md).

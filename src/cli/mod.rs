@@ -147,6 +147,8 @@ const WORKER_HELP: &str =
 
 const NO_THEME_HELP: &str = "Use your terminal’s colors instead of Sweep’s theme.";
 
+const HOME_HELP: &str = "Use your home directory instead of the default targets (same as naming ~)";
+
 const LONG_ABOUT: &str =
     "sweep measures where storage goes on macOS. Reports are read-only. Only an explicitly confirmed interactive Sweep permanently deletes selected entries.
 
@@ -154,6 +156,7 @@ On an interactive terminal, sweep opens the explorer on the default targets
 (caches, logs, package managers, Xcode, AI tool data, ...). Midnight is the
 default theme. When output is redirected, or with report options such as
 --json or --depth, it prints the report instead (same as 'sweep scan').
+'sweep --home' covers your whole home directory instead of the default targets.
 'sweep explore PATH...' explores directories you name; 'sweep scan PATH...'
 reports on them.";
 
@@ -164,6 +167,7 @@ reports on them.";
     long_about = LONG_ABOUT,
     after_help = "Examples:
   sweep
+  sweep --home
   sweep --no-theme
   sweep --json",
     disable_version_flag = true,
@@ -183,6 +187,7 @@ enum Cmd {
     /// Explore default targets or the given directories interactively
     #[command(after_help = "Examples:
   sweep explore
+  sweep explore --home
   sweep explore ~/Developer
   sweep explore --no-theme ~/Developer
   sweep explore ~/Developer ~/.codex ~/.claude
@@ -194,17 +199,20 @@ for permanent deletion with explicit confirmation. Requires an interactive termi
     Explore {
         #[command(flatten)]
         args: ExploreArgs,
+        #[arg(conflicts_with = "home")]
         paths: Vec<PathBuf>,
     },
     /// Scan default targets or the given directories
     #[command(after_help = "Examples:
   sweep scan
+  sweep scan --home
   sweep scan ~/Developer ~/.cache
   sweep scan ~/Library/Caches --depth 3 --top 30
   sweep scan --min-size 100MB --json")]
     Scan {
         #[command(flatten)]
         args: ScanArgs,
+        #[arg(conflicts_with = "home")]
         paths: Vec<PathBuf>,
     },
     /// Find the largest files (default: your home directory)
@@ -317,7 +325,9 @@ An estimate for important writes already includes Free now. JSON v1 keeps the fi
 
 #[derive(Debug, Args)]
 struct ScanArgs {
-    /// Levels of subdirectories to show under each location (default 1 for paths, 0 for default targets)
+    #[arg(long, help = HOME_HELP)]
+    home: bool,
+    /// Levels of subdirectories to show under each location (default 1 for paths and --home, 0 for default targets)
     #[arg(long, allow_negative_numbers = true)]
     depth: Option<i64>,
     /// Hide entries with allocated size below this (e.g. 100MB, 1.5GiB)
@@ -370,6 +380,8 @@ struct ScanInput {
 
 #[derive(Debug, Args)]
 struct ExploreArgs {
+    #[arg(long, help = HOME_HELP)]
+    home: bool,
     #[arg(long, help = NO_THEME_HELP)]
     no_theme: bool,
     /// Initial measure: allocated or logical (m switches, including unique)
@@ -394,6 +406,32 @@ struct ExploreArgs {
     /// Metadata backend: fstatat or bulk (getattrlistbulk)
     #[arg(long, hide = true)]
     metadata_backend: Option<String>,
+}
+
+/// What `scan` and `explore` cover. Home is its own case so that it can
+/// never be mistaken for the empty path list that selects the defaults.
+#[derive(Clone, Copy)]
+enum Selection<'x> {
+    Defaults,
+    Home,
+    Paths(&'x [PathBuf]),
+}
+
+impl<'x> Selection<'x> {
+    /// The parser has already refused `--home` together with paths.
+    fn new(home: bool, paths: &'x [PathBuf]) -> Self {
+        if home {
+            Self::Home
+        } else if paths.is_empty() {
+            Self::Defaults
+        } else {
+            Self::Paths(paths)
+        }
+    }
+
+    fn is_default(self) -> bool {
+        matches!(self, Self::Defaults)
+    }
 }
 
 /// Explorer settings shared by `sweep explore` and bare `sweep`.
@@ -565,10 +603,10 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
                     probe: a.common.probe.enabled(),
                     metadata_backend: a.common.input.metadata_backend.as_deref(),
                 },
-                &[],
+                Selection::new(a.home, &[]),
             )
         }
-        None => run_scan(d, &cli.scan, &[]),
+        None => run_scan(d, &cli.scan, Selection::new(cli.scan.home, &[])),
         Some(Cmd::Explore { args, paths }) => run_explore(
             d,
             &Launch {
@@ -582,9 +620,9 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
                 probe: args.probe.enabled(),
                 metadata_backend: args.metadata_backend.as_deref(),
             },
-            &paths,
+            Selection::new(args.home, &paths),
         ),
-        Some(Cmd::Scan { args, paths }) => run_scan(d, &args, &paths),
+        Some(Cmd::Scan { args, paths }) => run_scan(d, &args, Selection::new(args.home, &paths)),
         Some(Cmd::Files {
             min_size,
             top,
@@ -627,24 +665,24 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
 
 impl<P: Provider> Deps<'_, P> {
     /// Resolve the whole request before the first provider or terminal call.
-    /// An empty vector selects the default registry for scan and explore.
-    fn roots(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>, Fail> {
-        if paths.is_empty() {
-            self.home.require()?;
+    /// The default targets still need a home, but their roots are only known
+    /// after discovery, so they resolve to an empty vector here.
+    fn roots(&self, selection: Selection<'_>) -> Result<Vec<PathBuf>, Fail> {
+        match selection {
+            Selection::Defaults => {
+                self.home.require()?;
+                Ok(Vec::new())
+            }
+            Selection::Home => Ok(vec![self.home.require()?.to_owned()]),
+            Selection::Paths(paths) => paths
+                .iter()
+                .map(|p| self.home.expand(p).map_err(Fail::from))
+                .collect(),
         }
-
-        paths
-            .iter()
-            .map(|p| self.home.expand(p).map_err(Fail::from))
-            .collect()
     }
 
     fn roots_or_home(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>, Fail> {
-        if paths.is_empty() {
-            return Ok(vec![self.home.require()?.to_owned()]);
-        }
-
-        self.roots(paths)
+        self.roots(Selection::new(paths.is_empty(), paths))
     }
 
     fn version_string(&self) -> String {
@@ -744,7 +782,7 @@ fn explorer_theme(getenv: &GetEnv, no_theme: bool) -> crate::tui::Theme {
     }
 }
 
-fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBuf]) -> Res {
+fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Selection<'_>) -> Res {
     if l.follow_symlinks {
         return Err(usage(
             "--follow-symlinks is not available in this release: symbolic links are never followed",
@@ -762,7 +800,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         None => 0,
     };
     let exclude = compile_exclude(d, l.exclude)?;
-    let roots = d.roots(paths)?;
+    let roots = d.roots(selection)?;
 
     if !d.interactive {
         return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
@@ -774,7 +812,8 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         l.workers as usize
     };
     let engine = Engine::new(provider, workers);
-    let scope = if paths.is_empty() {
+
+    let scope = if selection.is_default() {
         crate::tui::Scope::Defaults
     } else {
         crate::tui::Scope::Paths(roots)
@@ -864,20 +903,22 @@ fn validate(t: &ScanInput, sort: &str, top: i64) -> Result<Plan, Fail> {
     })
 }
 
-fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -> Res {
+fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, selection: Selection<'_>) -> Res {
     let mut plan = validate(&a.common.input, &a.common.sort, a.top)?;
     let min_size = match &a.min_size {
         Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
         None => 0,
     };
-    let explicit = !paths.is_empty();
+
+    let explicit = !selection.is_default();
+
     let depth = match a.depth {
         Some(n) if n >= 0 => n as usize,
         _ if explicit => 1,
         _ => 0,
     };
     plan.exclude = compile_exclude(d, &a.common.input.exclude)?;
-    let mut roots = d.roots(paths)?;
+    let mut roots = d.roots(selection)?;
     let provider = (d.provider)(a.common.input.metadata_backend.as_deref()).map_err(Fail::from)?;
     let engine = Engine::new(provider, plan.workers);
 
@@ -1482,6 +1523,7 @@ mod tests {
     fn report_only_options_select_the_report() {
         for args in [
             &[][..],
+            &["--home"],
             &["--no-theme"],
             &["--exclude", "x"],
             &["--workers", "2"],
@@ -1497,7 +1539,7 @@ mod tests {
             &["--top", "10"],
         ] {
             assert!(requested(args), "{args:?} selects the report");
-            let flagged = [&["--no-theme"][..], args].concat();
+            let flagged = [&["--no-theme", "--home"][..], args].concat();
             assert!(requested(&flagged), "{flagged:?} selects the report");
         }
     }

@@ -1601,6 +1601,8 @@ fn unavailable_home_rejects_defaults_before_terminal_setup_and_allows_explicit_b
     for (args, value, reason) in [
         (&[][..], None, "unset"),
         (&["explore"][..], Some(""), "empty"),
+        (&["--home"][..], None, "unset"),
+        (&["explore", "--home"][..], Some("proj"), "relative"),
         (
             &["explore", "proj", "~//proj"][..],
             Some("proj"),
@@ -1654,4 +1656,42 @@ fn unavailable_home_rejects_defaults_before_terminal_setup_and_allows_explicit_b
     assert_eq!(wait_exit(child).code(), Some(0));
     pty.drain();
     assert_restored(&pty, &before);
+}
+
+/// Both launch forms browse the home directory, and a rescan keeps that
+/// scope: a new file in home appears, its neighbors never do.
+#[test]
+fn home_flag_explores_and_rescans_only_the_home_directory() {
+    let (_dir, base) = home();
+    let h = base.join("proj");
+    std::fs::write(base.join("neighbor-file"), b"outside").unwrap();
+
+    for (args, added) in [
+        (&["--home"][..], "added-first"),
+        (&["explore", "--home"][..], "added-second"),
+    ] {
+        let mut pty = Pty::open(100, 30);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let child = sweep(&h)
+            .current_dir(&base)
+            .args(args)
+            .stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(pty.stdio())
+            .spawn()
+            .unwrap();
+        pty.wait_for(ENTER_ALT);
+        pty.wait_for(b"big.bin");
+        std::fs::write(h.join(added), b"new").unwrap();
+        pty.send(b"r");
+        pty.wait_for(added.as_bytes());
+        pty.send(b"q");
+        assert_eq!(wait_exit(child).code(), Some(0));
+        pty.drain();
+        assert_restored(&pty, &before);
+
+        for outside in [&b"neighbor-file"[..], b"Library"] {
+            assert!(!contains(&pty.seen, outside), "{args:?}");
+        }
+    }
 }

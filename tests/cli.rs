@@ -3452,6 +3452,10 @@ fn unavailable_home_rejects_the_entire_request_before_work() {
                 &["--json"],
                 &["scan", "--probe"],
                 &["explore", "--probe"],
+                &["--home"],
+                &["--home", "--json"],
+                &["scan", "--home", "--probe"],
+                &["explore", "--home", "--probe"],
                 &["targets", "--probe"],
                 &["files"],
                 &["artifacts", "--probe"],
@@ -3488,6 +3492,10 @@ fn unavailable_home_rejects_the_entire_request_before_work() {
                 &["plan", "--exclude", "~//["],
                 &["scan", "--metadata-backend", "invalid"],
                 &["explore", "--follow-symlinks"],
+                &["--home", "--workers", "-1"],
+                &["scan", "--home", "--sort", "bogus"],
+                &["scan", "--home", "."],
+                &["explore", "--home", "--exclude", "["],
                 &["targets", "--unknown"],
             ] {
                 assert_eq!(e.run(args), 2, "{args:?}: {}", e.err);
@@ -3509,6 +3517,130 @@ fn unavailable_home_rejects_the_entire_request_before_work() {
                 assert_eq!(count.load(SeqCst), 0);
             }
         }
+    }
+}
+
+/// The scan report without what varies between runs of one fixture.
+/// Reading a real directory can update its access time.
+fn untimed(mut doc: Value) -> Value {
+    fn drop_access_times(v: &mut Value) {
+        match v {
+            Value::Object(fields) => {
+                fields.remove("accessed_at");
+                fields.values_mut().for_each(drop_access_times);
+            }
+            Value::Array(items) => items.iter_mut().for_each(drop_access_times),
+            _ => {}
+        }
+    }
+
+    drop_access_times(&mut doc);
+    let scan = doc["scan"].as_object_mut().unwrap();
+    scan.remove("started_at").unwrap();
+    scan.remove("duration_ms").unwrap();
+    doc
+}
+
+/// `--home` names the same single root as the home path: discovery neither
+/// runs nor adds a registered location outside home.
+#[test]
+fn home_flag_is_the_explicit_home_path() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let fs = fixture();
+        fs.file("/home/neighbor/private", 10, 8192)
+            .file("/moved/cache/blob", 10, 16384);
+        let mut e = Env::with(fs);
+        e.platform = platform;
+        e.vars
+            .insert("XDG_CACHE_HOME".into(), "/moved/cache".into());
+
+        // The default scan finds the moved cache and leaves the project out.
+        for args in [&["--json"][..], &["scan", "--json"]] {
+            assert_eq!(e.run(args), 0, "{}", e.err);
+            assert!(e.out.contains("/moved/cache"), "{}", e.out);
+            assert!(!e.out.contains("/home/u/proj"), "{}", e.out);
+            assert!(!e.out.contains("neighbor"), "{}", e.out);
+            assert_eq!(e.json()["presentation"]["depth"], 0);
+        }
+
+        e.read_file = Some(Arc::new(|p, _| panic!("configuration read: {p:?}")));
+
+        for options in [
+            &[][..],
+            &["--depth", "4", "--top", "0"],
+            &["--exclude", "~/proj/src", "--min-size", "4KB"],
+        ] {
+            let json = |e: &mut Env, scope: &[&str]| {
+                let code = e.run(&[scope, options, &["--json"]].concat());
+                (code, untimed(e.json()), e.err.clone())
+            };
+
+            let expected = json(&mut e, &["scan", "/home/u"]);
+            let (code, doc, err) = &expected;
+            assert_eq!(*code, 0);
+            assert_eq!(doc["roots"].as_array().unwrap().len(), 1);
+            assert_eq!(doc["roots"][0]["requested"], "/home/u");
+            // The unreadable Messages directory stays visible.
+            assert_eq!(doc["scan"]["complete"], false);
+            assert!(err.contains("scan incomplete"), "{err}");
+            let text = doc.to_string();
+            assert!(!text.contains("neighbor") && !text.contains("/moved"));
+
+            for scope in [&["--home"][..], &["scan", "--home"], &["scan", "~"]] {
+                assert_eq!(json(&mut e, scope), expected, "{scope:?} {options:?}");
+            }
+        }
+
+        // The printed report agrees too, apart from the elapsed time.
+        let mut text = |scope: &[&str]| {
+            assert_eq!(e.run(scope), 0, "{}", e.err);
+            let (count, rest) = e.out.split_once(" entries in ").unwrap();
+            let (_, body) = rest.split_once(" (").unwrap();
+            (count.to_owned(), body.to_owned(), e.err.clone())
+        };
+
+        let expected = text(&["scan", "/home/u"]);
+        assert!(expected.1.contains("proj"), "{}", expected.1);
+        assert_eq!(text(&["--home"]), expected);
+        assert_eq!(text(&["scan", "--home"]), expected);
+    }
+}
+
+#[test]
+fn home_flag_refuses_paths_and_other_commands() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let mut e = Env::new();
+        e.platform = platform;
+
+        for args in [
+            &["--home", "/home/u/proj"][..],
+            &["--home", "scan"],
+            &["--home", "files"],
+            &["--home=/home/u"],
+            &["scan", "--home", "/home/u/proj"],
+            &["scan", "/home/u/proj", "--home"],
+            &["scan", "--home", "~"],
+            &["explore", "--home", "/home/u/proj"],
+            &["explore", "~", "--home"],
+            &["files", "--home"],
+            &["artifacts", "--home"],
+            &["plan", "--home"],
+            &["targets", "--home"],
+            &["disk", "--home"],
+            &["version", "--home"],
+        ] {
+            assert_eq!(e.run(args), 2, "{args:?}: {}", e.err);
+            assert!(e.out.is_empty(), "{args:?}: {}", e.out);
+            assert!(!e.err.is_empty(), "{args:?}");
+        }
+
+        assert_eq!(e.run(&["explore", "--home"]), 1);
+        assert!(e.err.contains(cli::EXPLORE_NEEDS_TERMINAL), "{}", e.err);
+        assert_eq!(e.providers.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Crossing mounts is as available as it is for an explicit path.
+        let code = e.run(&["scan", "--home", "--cross-devices"]);
+        assert_eq!(code, if platform == Platform::Linux { 2 } else { 0 });
     }
 }
 
@@ -3687,6 +3819,81 @@ fn binary_home_scope_depends_only_on_the_requested_paths() {
             .unwrap()
             .contains(missing.to_str().unwrap())
     );
+}
+
+#[test]
+fn binary_home_flag_scans_only_the_home_directory() {
+    let (_dir, base) = tmp();
+    let work = base.join("work");
+    let home = base.join("home");
+
+    for p in [
+        work.join("cwd"),
+        home.join(".cache/app/registered"),
+        home.join("Library/Caches/app/registered"),
+        home.join("projects/unregistered"),
+        base.join("neighbor/private"),
+        base.join("moved/registered"),
+    ] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "data").unwrap();
+    }
+
+    let run = |h: Option<&Path>, args: &[&str]| {
+        let mut c = bin_without_home(&work);
+        c.env("XDG_CACHE_HOME", base.join("moved"));
+
+        if let Some(h) = h {
+            c.env("HOME", h);
+        }
+
+        c.args(args).output().unwrap()
+    };
+
+    let options = ["--json", "--depth", "4", "--top", "0"];
+    let path = home.to_str().unwrap();
+    let explicit = run(None, &[&["scan", path][..], &options].concat());
+    assert!(explicit.status.success(), "{explicit:?}");
+    let expected = untimed(serde_json::from_slice(&explicit.stdout).unwrap());
+    assert_eq!(expected["scan"]["complete"], true);
+    assert_eq!(expected["totals"]["files"], 3);
+
+    for scope in [&["--home"][..], &["scan", "--home"]] {
+        let args = [scope, &options].concat();
+        let out = run(Some(&home), &args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let mut doc = untimed(serde_json::from_slice(&out.stdout).unwrap());
+        doc["generated_at"] = expected["generated_at"].clone();
+        assert_eq!(doc, expected, "{scope:?}");
+
+        for (h, reason) in [
+            (None, "unset"),
+            (Some(Path::new("")), "empty"),
+            (Some(Path::new(".")), "relative"),
+        ] {
+            let out = run(h, &args);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap(),
+                format!("sweep: HOME is {reason}. Set HOME to an absolute path.\n")
+            );
+        }
+
+        let missing = base.join("missing");
+        let out = run(Some(&missing), &args);
+        assert_eq!(out.status.code(), Some(1));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["scan"]["complete"], false);
+        assert_eq!(doc["roots"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["roots"][0]["status"], "missing");
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains(missing.to_str().unwrap())
+        );
+    }
 }
 
 #[test]
