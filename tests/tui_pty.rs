@@ -1303,7 +1303,7 @@ fn lifecycle_child(case: &str) -> ! {
     let session = Arc::new(Session::new(tty));
     let slot = TuiSlot::new();
     match case {
-        "life-signals" => {
+        "life-signals" | "life-stderr" | "life-stderr-diagnostic" | "life-diagnostic" => {
             let cancel = CancelToken::new();
             let _listener = sweep::cli::install_signals(cancel.clone(), slot.clone()).unwrap();
             let mut out = std::io::stdout();
@@ -1314,6 +1314,21 @@ fn lifecycle_child(case: &str) -> ! {
                 assert!(Instant::now() < deadline);
                 std::thread::yield_now();
             }
+
+            if case.ends_with("-diagnostic") {
+                let _ = std::thread::spawn(|| panic!("forced exit fixture")).join();
+            }
+
+            if case.starts_with("life-stderr") {
+                // Tell the parent through the PTY only once the writer owns
+                // stderr. The parent keeps the pipe open but never drains it.
+                let mut err = std::io::stderr().lock();
+                println!("writer ready");
+                loop {
+                    err.write_all(&[b'x'; 4096]).unwrap();
+                }
+            }
+
             eprintln!("cancelled");
             // No normal teardown or pending report. Only a second delivery
             // can restore this terminal and exit 130.
@@ -1420,6 +1435,40 @@ fn term_then_hup_forces_exit_with_the_owner_parked() {
     for seq in [PASTE_OFF, SHOW_CURSOR, LEAVE_ALT] {
         assert_eq!(count(&pty.seen, seq), 1);
     }
+}
+
+#[test]
+fn repeated_signals_exit_even_when_stderr_is_blocked() {
+    for case in ["life-stderr", "life-stderr-diagnostic"] {
+        let mut pty = Pty::open(100, 30);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let child = spawn_child(case, &pty, Stdio::piped());
+        let pid = Pid::from_child(&child);
+        pty.wait_for(PASTE_ON);
+        kill_process(pid, Signal::TERM).unwrap();
+        pty.wait_for(b"writer ready");
+        assert!(ioctl_fionread(child.stderr.as_ref().unwrap()).unwrap() > 0);
+        kill_process(pid, Signal::HUP).unwrap();
+        assert_eq!(wait_exit(child).code(), Some(130));
+        pty.drain();
+        assert_restored(&pty, &before);
+    }
+}
+
+#[test]
+fn repeated_signals_deliver_pending_diagnostics_when_stderr_is_writable() {
+    let mut pty = Pty::open(100, 30);
+    let (child, err) = spawn_life("life-diagnostic", &pty);
+    let pid = Pid::from_child(&child);
+    let mut stderr = Vec::new();
+    stderr_until(&err, &mut stderr, b"listening");
+    kill_process(pid, Signal::TERM).unwrap();
+    stderr_until(&err, &mut stderr, b"cancelled");
+    kill_process(pid, Signal::HUP).unwrap();
+    assert_eq!(wait_exit(child).code(), Some(130));
+    pty.drain();
+    stderr_rest(&err, &mut stderr);
+    assert_eq!(count(&stderr, b"forced exit fixture"), 1);
 }
 
 #[test]

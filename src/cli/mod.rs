@@ -55,13 +55,33 @@ pub fn install_signals(
         repeated = true;
         cancel.cancel();
         if let crate::tui::terminal::Signal::Exit(forced) = action {
-            let mut err = std::io::stderr().lock();
-            write_forced_exit(&forced, &mut err);
-            let _ = err.flush();
-            drop(err);
+            report_before_exit(forced);
             std::process::exit(EXIT_INTERRUPTED);
         }
     })
+}
+
+/// The interrupted thread may own stderr, or its reader may have stopped.
+/// Only a forced exit starts this one writer. Never join it on the way out.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn report_before_exit(forced: crate::tui::terminal::Forced) {
+    if forced.summary.is_none() && forced.diagnostics.is_empty() {
+        return;
+    }
+
+    let (done, finished) = crossbeam_channel::bounded::<()>(0);
+    let writer = std::thread::Builder::new()
+        .name("sweep-exit-report".into())
+        .spawn(move || {
+            let mut err = std::io::stderr().lock();
+            write_forced_exit(&forced, &mut err);
+            let _ = err.flush();
+            drop(done);
+        });
+
+    if writer.is_ok() {
+        let _ = finished.recv_timeout(crate::tui::terminal::RESTORE_WAIT);
+    }
 }
 
 /// Writes what only a forced exit can still report: the Sweep summary no

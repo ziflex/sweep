@@ -995,6 +995,9 @@ to find a listed file even when its size is unknown.
   listener what the session recorded: the listener prints an unclaimed Sweep
   summary, then each internal error as `sweep: recovered internal error: …`,
   a terminal that could not be restored among them, and exits 130.
+  With nothing pending it never touches stderr. Otherwise it gives one
+  writer up to one second to deliver the messages. If stderr is blocked,
+  the report can be partial or missing and the process still exits 130.
 * **Failure classes.**
 
   | Failure | Terminal | Report |
