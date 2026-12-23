@@ -10,9 +10,11 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces the run of a pull request. Every commit of main
+# finishes: the release gate requires a successful run of the tagged commit.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -266,6 +268,7 @@ jobs:
           python3 -B scripts/test_release_archive.py
           python3 -B scripts/test_release_linux.py
           python3 -B scripts/test_release_draft.py
+          python3 -B scripts/test_release_gate.py
           python3 -B scripts/test_release_download.py
           python3 -B scripts/test_release_homebrew.py
           python3 -B scripts/test_homebrew_pr.py

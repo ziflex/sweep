@@ -528,9 +528,17 @@ Before tagging, confirm distribution approval, including the
 [rehearsal with encrypted packages](#rehearsing-a-draft) on `main`.
 
 1. Push a version tag such as `v0.1.0` on the reviewed commit. It must
-   match `v` followed by the package version in `Cargo.toml`.
-2. The [release workflow](../.github/workflows/release.yml) checks the tag,
-   then runs the [package workflow](../.github/workflows/package.yml). It
+   match `v` followed by the package version in `Cargo.toml`. The commit
+   must be on `main`, and its [CI](../.github/workflows/ci.yml) run on
+   `main` must have succeeded.
+2. The [release workflow](../.github/workflows/release.yml) checks the tag
+   and runs the [tag gate](../scripts/release_gate.py). The gate fetches
+   `main`, requires the tagged commit in its history, and asks GitHub for
+   a completed, successful CI run of that exact commit on `main` in which
+   every job but the PR-only formula review succeeded. A push never
+   cancels the CI run of an earlier `main` commit, so each commit gets a
+   result. The workflow then runs the
+   [package workflow](../.github/workflows/package.yml). It
    builds the tag's commit once per target with the same `--package` command
    as the [local rehearsal](#local-package-rehearsal), at most two jobs at a
    time. These jobs can only read. Each uploads its qualification record
@@ -592,6 +600,8 @@ key grants no signing identity or distribution approval.
 
 | Result | What to do |
 | --- | --- |
+| `is not on main` | Nothing was built. The tag points at a commit that `main` does not contain. Merge the change through review, then tag the merged commit under a new version, or move nothing and delete the mistaken tag. |
+| `no successful CI run` | Nothing was built. Open **Actions → CI** for that commit on `main`. Wait for a run in progress, or re-run a failed or cancelled one, then re-run the release's failed job. A commit whose suites fail needs a fix and a new tag. |
 | Missing certificate or failed transfer | Check the certificate and matching private key, then re-run all jobs. Tags always require encrypted packages. No release was created by this run. |
 | A package job failed | This run did not attempt an upload to Releases. Fix a runner or network problem with **Re-run failed jobs**. The encrypted packages that passed are kept for one day. After that, re-run all jobs. A code change needs a new version and tag. |
 | `not qualified` or a mismatch | This run stopped before creating a draft. Re-run all jobs so each package and its digest come from the same attempt. |
@@ -626,6 +636,13 @@ PR. To test a branch, select **Actions → CI → Run workflow** and choose it.
 Run `python3 -B scripts/test_release_draft.py` for the offline controls:
 missing, swapped, corrupted and mismatched packages, a failed package job, a
 moved tag, an existing draft and interrupted uploads.
+`python3 -B scripts/test_release_gate.py` covers the tag gate: a commit
+outside `main`, a failed, cancelled, running or foreign CI run, a skipped
+suite and a truncated answer.
+
+The gate guards against a mistaken tag. The workflow and the gate come
+from the tagged commit itself, so restricting who can create `v*` tags
+remains a repository setting.
 
 ### Other installers
 
