@@ -197,6 +197,11 @@ jobs:
     needs: package
     name: Release draft rehearsal (simulated GitHub)
     runs-on: ubuntu-latest
+    # The key is a secret of this environment. A records-only run names none,
+    # so it cannot read the key and the environment's rules cannot stop it.
+    environment:
+      name: ${{ github.ref == 'refs/heads/main' && vars.SWEEP_PACKAGE_CERT != '' && 'package-transfer' || '' }}
+      deployment: false
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

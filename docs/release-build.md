@@ -640,15 +640,24 @@ openssl req -x509 -newkey rsa:3072 -noenc -days 365 \
   -subj /CN=sweep-package-transfer -keyout key.pem -out certificate.pem
 ```
 
-Under **Settings → Secrets and variables → Actions** in the repository,
-store the contents of `key.pem` as the **secret** `SWEEP_PACKAGE_KEY`.
-Store the contents of `certificate.pem` as the **variable**
-`SWEEP_PACKAGE_CERT`. Keep the private key confidential. Rotate the pair
-before the certificate expires, after any pending retries finish.
+1. Under **Settings → Environments** in the repository, create
+   `package-transfer`. Store the contents of `key.pem` as its **secret**
+   `SWEEP_PACKAGE_KEY`.
+2. Limit the environment's deployments to the branch `main` and, as a
+   separate tag rule, `v*`. Required reviewers pause every run on `main`
+   and every release. Custom protection rules fail the job.
+3. Under **Settings → Secrets and variables → Actions**, store the contents
+   of `certificate.pem` as the repository **variable** `SWEEP_PACKAGE_CERT`.
+
+Keep the private key confidential. Rotate the pair before the certificate
+expires, after any pending retries finish.
 
 The read-only package jobs use only the public certificate. They run
 OpenSSL CMS with AES-256-GCM and RSA-OAEP, using Homebrew's `openssl@3`
-on macOS. Only the decryption step of the draft job receives the secret.
+on macOS. Only the draft job names the environment, without
+[recording a deployment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/control-deployments),
+and only its decryption step receives the secret. A rehearsal that uploads
+only records names no environment and cannot read the key.
 The draft checks the independent digests after decryption. The transfer
 key grants no signing identity or distribution approval.
 
@@ -658,7 +667,8 @@ key grants no signing identity or distribution approval.
 | --- | --- |
 | `is not on main` | Nothing was built. The tag points at a commit that `main` does not contain. Merge the change through review, then tag the merged commit under a new version, or move nothing and delete the mistaken tag. |
 | `no successful CI run` | Nothing was built. Open **Actions → CI** for that commit on `main`. Wait for a run in progress, or re-run a failed or cancelled one, then re-run the release's failed job. A commit whose suites fail needs a fix and a new tag. |
-| Missing certificate or failed transfer | Check the certificate and matching private key, then re-run all jobs. Tags always require encrypted packages. No release was created by this run. |
+| Missing certificate or failed transfer | Check the certificate and matching private key, then re-run all jobs. If the draft job reports a missing key, the `package-transfer` environment does not hold it. Tags always require encrypted packages. No release was created by this run. |
+| The draft job is not allowed to deploy | The environment's rules reject this branch or tag. Allow `main` and `v*`, then use **Re-run failed jobs** within one day. After that, re-run all jobs. |
 | The attestation step failed | No draft was created. Check that the repository allows attestations and that the job has its three write scopes, then **Re-run failed jobs**. An outage of the signing service only needs the retry. |
 | `attested files differ from the release files` | No draft was created. The two assemblies of one job disagreed, which the same inputs cannot produce. Treat the runner as compromised or broken: do not retry on it, and investigate before a new attempt. |
 | A package job failed | This run did not attempt an upload to Releases. Fix a runner or network problem with **Re-run failed jobs**. The encrypted packages that passed are kept for one day. After that, re-run all jobs. A code change needs a new version and tag. |

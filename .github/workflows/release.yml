@@ -56,6 +56,10 @@ jobs:
   draft:
     needs: package
     runs-on: ubuntu-latest
+    # The key is a secret of this environment. Its rules must allow v* tags.
+    environment:
+      name: package-transfer
+      deployment: false
     permissions:
       attestations: write
       contents: write

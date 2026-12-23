@@ -1,0 +1,133 @@
+name: Performance
+
+on:
+  schedule:
+    - cron: '43 6 * * *'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'src/**'
+      - 'benches/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'rust-toolchain.toml'
+      - 'scripts/*bench_monitor.py'
+      - '.github/workflows/performance.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  measure:
+    if: github.event.pull_request.draft != true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04","macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check platform and reporting controls
+        run: |
+          echo "RESULTS=$RUNNER_TEMP/measurements" >> "$GITHUB_ENV"
+          case "$(uname -sm)" in
+            'Linux x86_64'|'Darwin arm64') ;;
+            *) uname -a; exit 1 ;;
+          esac
+          python3 -B scripts/test_bench_monitor.py
+          rustup show active-toolchain || rustup toolchain install
+      - name: Measure the PR base and proposed merge on this runner
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          (cd "$RUNNER_TEMP/base" && python3 -B "$GITHUB_WORKSPACE/scripts/bench_monitor.py" \
+            --quick --out "$RESULTS/base")
+          python3 -B scripts/bench_monitor.py --quick --out "$RESULTS/current" \
+            --base "$RESULTS/base/observation.json"
+      - name: Compare the full suite with main history
+        if: github.event_name != 'pull_request'
+        run: |
+          history="$RUNNER_TEMP/history.jsonl"
+          touch "$history"
+          if git rev-parse --verify --quiet origin/benchmark-history &&
+             [[ -n "$(git ls-tree --name-only origin/benchmark-history -- "$RUNNER_OS.jsonl")" ]]; then
+            git show "origin/benchmark-history:$RUNNER_OS.jsonl" > "$history"
+          fi
+          python3 -B scripts/bench_monitor.py --history "$history" --out "$RESULTS/current"
+      - name: Show results or the last build and benchmark messages
+        if: always()
+        run: |
+          if [[ -f "$RESULTS/current/summary.md" ]]; then
+            cat "$RESULTS/current/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Incomplete measurement. Check the logs and raw artifact." >> "$GITHUB_STEP_SUMMARY"
+            for log in "$RESULTS"/*/cargo.log; do
+              if [[ -f "$log" ]]; then tail -60 "$log"; fi
+            done
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: raw-${{ runner.os }}-${{ github.run_attempt }}
+          path: ${{ env.RESULTS }}
+          retention-days: 14
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          name: observation-${{ runner.os }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.RESULTS }}/current/observation.json
+            ${{ env.RESULTS }}/current/summary.md
+          if-no-files-found: error
+
+  # Keep repository write access off the benchmark runners. Preserve a
+  # completed platform even if its sibling failed.
+  record:
+    needs: measure
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' && needs.measure.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: observation-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/observations
+      - name: Append completed observations on the data branch
+        run: |
+          if git rev-parse --verify --quiet origin/benchmark-history; then
+            git switch --track origin/benchmark-history
+          else
+            git switch --orphan benchmark-history
+          fi
+          for os in Linux macOS; do
+            dir="$RUNNER_TEMP/observations/observation-$os-$GITHUB_RUN_ATTEMPT"
+            if [[ -d "$dir" ]]; then
+              cat "$dir/observation.json" >> "$os.jsonl"
+              cp "$dir/summary.md" "$os.md"
+              git add -- "$os.jsonl" "$os.md"
+            fi
+          done
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Record Sweep performance at $GITHUB_SHA (run $GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT)"
+          git push origin HEAD:refs/heads/benchmark-history
