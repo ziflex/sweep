@@ -762,6 +762,20 @@ class Workflows(unittest.TestCase):
             self.assertEqual(draft.count("secrets.SWEEP_PACKAGE_KEY"), 1)
             self.assertIn("scripts/release_transfer.py --unseal", draft)
 
+    def test_only_the_draft_jobs_name_the_environment_of_the_key(self):
+        """GitHub passes an empty environment secret to a job that names no environment."""
+        real = "github.ref == 'refs/heads/main' && vars.SWEEP_PACKAGE_CERT != ''"
+        names = {"release.yml": "package-transfer",
+                 "ci.yml": "${{ " + real + " && 'package-transfer' || '' }}"}
+        for workflow, text in self.texts.items():
+            with self.subTest(workflow=workflow):
+                self.assertEqual(text.count("package-transfer"), int(workflow in names))
+        for workflow, name in names.items():
+            with self.subTest(workflow=workflow):
+                header = self.texts[workflow].split("\n  draft:\n")[1].split("    steps:\n")[0]
+                self.assertIn(f"    environment:\n      name: {name}\n      deployment: false\n",
+                              header)
+
     def test_tag_commit_is_what_gets_packaged(self):
         release = self.texts["release.yml"]
         self.assertIn("tags: ['v*']", release)
