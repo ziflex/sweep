@@ -577,7 +577,7 @@ fn selection_projected(
     // Only identities that may be shared: (paths in the selection, bytes, group).
     let mut seen: HashMap<AllocId, (u32, u64, LinkGroup)> = HashMap::new();
     let done = walk_paths(res, &s.roots, false, cancelled, |n, _| {
-        if n.state().skipped() || projection.hidden(n.id()) {
+        if !n.contributes() || projection.hidden(n.id()) {
             return false;
         }
         acc.entries += 1;

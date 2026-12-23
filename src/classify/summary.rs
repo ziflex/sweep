@@ -507,9 +507,11 @@ struct ArtAcc {
 
 fn node_acc(n: crate::storage::Node<'_>) -> Acc {
     let st = n.state();
-    if st.skipped() {
+
+    if !n.contributes() {
         return Acc {
-            skipped: 1,
+            skipped: u64::from(st.skipped()),
+            incomplete: u64::from(st.incomplete()),
             entries: 1,
             ..Acc::default()
         };
@@ -814,7 +816,8 @@ pub fn unclassified_locations(
     let mut sub: Vec<u64> = vec![0; res.len()];
     walk(res, cls, cancelled, |v, _| {
         let n = res.node(v.node);
-        if v.primary.is_none() && !n.state().skipped() {
+
+        if v.primary.is_none() && n.contributes() {
             sub[v.node.index()] = n.allocated();
         }
         true

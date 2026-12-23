@@ -29,6 +29,8 @@ pub(crate) const F_EPOCH_BIRTH: u8 = 1 << 3;
 pub(crate) const F_MODE_MISSING: u8 = 1 << 4;
 /// Only for a root with a known immediate parent outside the arena.
 pub(crate) const F_PARENT_NO_WRITE_BITS: u8 = 1 << 5;
+/// A second sighting stays uncharged even if its coverage becomes incomplete.
+const F_DIRECTORY_ALIAS: u8 = 1 << 6;
 
 /// One entry. Field order minimises padding; size is pinned below.
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +67,10 @@ impl NodeRecord {
     #[inline]
     pub fn state(&self) -> State {
         State::from_u8(self.kind_state >> 4)
+    }
+
+    pub fn contributes(&self) -> bool {
+        !self.state().skipped() && self.flags & F_DIRECTORY_ALIAS == 0
     }
 
     #[inline]
@@ -164,6 +170,11 @@ impl ScanBuilder {
         let m = meta.copied().unwrap_or_default();
         let dev = self.intern_dev(m.dev)?;
         let mut flags = 0;
+
+        if state == State::AlreadyVisited {
+            flags |= F_DIRECTORY_ALIAS;
+        }
+
         if meta.is_some() {
             flags |= F_HAS_META;
         }

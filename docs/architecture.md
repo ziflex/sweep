@@ -291,7 +291,8 @@ the requested name.
    one, so its contents were counted nowhere. When traversal ends, such a
    second sighting takes the state of the failed claim: `unreadable` with
    a `changed` error, or `not_scanned` after cancellation. Both parents then
-   show lower bounds.
+   show lower bounds. The second sighting keeps its metadata for display,
+   but only the first contributes directory counts and bytes.
 
 ### Nested roots and attachments
 

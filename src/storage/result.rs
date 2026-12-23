@@ -283,7 +283,8 @@ impl ScanResult {
         for (pos, &n) in order.iter().enumerate() {
             let r = &mut nodes[n as usize];
             r.flags &= !F_COUNTED;
-            if r.state().skipped() {
+
+            if !r.contributes() {
                 continue;
             }
             match alloc_key(r) {
@@ -427,7 +428,8 @@ impl ScanResult {
                         *slot = slot.saturating_add(b);
                     }
                 }
-                if !cr.state().skipped() {
+
+                if cr.contributes() {
                     match cr.kind() {
                         Kind::File => s.files += 1,
                         Kind::Dir => s.dirs += 1,
@@ -750,7 +752,7 @@ fn self_stats(r: &NodeRecord, (warnings, errors): (u64, u64)) -> Stats {
     };
     if st.skipped() {
         s.skipped = 1;
-    } else {
+    } else if r.contributes() {
         s.logical = r.logical;
         s.allocated = r.allocated;
         if r.flags & F_COUNTED != 0 {
@@ -810,6 +812,12 @@ impl<'a> Node<'a> {
 
     pub fn is_dir(&self) -> bool {
         self.kind() == Kind::Dir
+    }
+
+    /// Include this entry in content totals. A directory alias can carry
+    /// incomplete coverage without owning a second copy of the directory.
+    pub(crate) fn contributes(&self) -> bool {
+        self.rec().contributes()
     }
 
     pub fn logical(&self) -> u64 {

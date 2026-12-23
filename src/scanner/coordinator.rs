@@ -796,8 +796,6 @@ impl<'a> Coordinator<'a> {
                 self.b.add_issue(id, issue);
             }
             if e.error.is_none() {
-                self.allocated = self.allocated.saturating_add(e.meta.allocated);
-
                 match d.state {
                     State::NotScanned => {
                         self.visited.insert(e.meta.id(), id);
@@ -807,6 +805,8 @@ impl<'a> Coordinator<'a> {
                     _ => {}
                 }
                 if !d.state.skipped() {
+                    self.allocated = self.allocated.saturating_add(e.meta.allocated);
+
                     let bound = if e.meta.kind == Kind::Dir {
                         if self.nested_dirs.is_empty() {
                             None

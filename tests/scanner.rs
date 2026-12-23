@@ -674,6 +674,7 @@ fn directory_renamed_during_scan_not_double_counted() {
     let fs = Arc::new(MemFs::new());
     fs.file("/r/b/sub/f1", 1, 100_000);
     fs.file("/r/b/sub/f2", 1, 100_000);
+    fs.modify("/r/b/sub", 4096);
     fs.mkdir_all("/r/a");
     // One worker holds /r/a before listing it; the other lists /r/b (sub is
     // admitted) and holds /r/b/sub. Independent of dispatch order.
@@ -692,11 +693,17 @@ fn directory_renamed_during_scan_not_double_counted() {
     gate_a.release();
     gate_sub.release();
     let r = t.join().unwrap();
-    assert!(r.totals().allocated <= 200_000, "{}", dump(&r));
+    assert_eq!(r.totals().allocated, 4096, "{}", dump(&r));
+    assert_eq!(r.totals().unique, 4096);
+    assert_eq!(r.totals().logical, 4096);
+    assert_eq!(r.totals().dirs, 3);
     let moved = r.node(find(&r, "/r/a/sub"));
     // Skipped as already claimed, then the claim could not be read. The
     // contents were counted nowhere, so the new location says so as well.
     assert_eq!(moved.state(), State::Unreadable, "{}", dump(&r));
+    assert_eq!(moved.allocated(), 4096); // still available for display
+    assert!(!moved.counted());
+    assert_eq!(moved.stats().allocated, 0);
     assert!(moved.issues()[0].warning);
     assert!(moved.issues().iter().any(|i| !i.warning));
     // The old location vanished before it was read: explicit, not silent.
@@ -705,6 +712,18 @@ fn directory_renamed_during_scan_not_double_counted() {
     // Neither parent presents its total as exact.
     assert!(!stats(&r, "/r/a").complete());
     assert!(!stats(&r, "/r/b").complete());
+
+    // Consumers walking individual nodes must agree with the scan.
+    let cls = sweep::classify::classify(&r, &Default::default(), 1, &|| false).unwrap();
+    let summary = sweep::classify::Summary::compute(&r, &cls, &|| false).unwrap();
+    assert_eq!(summary.unclassified().allocated, 4096);
+    assert_eq!(summary.unclassified().incomplete, 2);
+
+    let selection = sweep::tui::query::SelectionSpec {
+        roots: r.trees().to_vec(),
+    };
+    let selected = sweep::tui::query::selection(&r, &selection, &|| false).unwrap();
+    assert_eq!(selected.unique, 4096);
 }
 
 /// The same race ended by cancellation: the claim is never read, so the
@@ -714,6 +733,7 @@ fn directory_renamed_then_cancelled_is_not_scanned_at_its_new_path() {
     let fs = Arc::new(MemFs::new());
     fs.file("/r/b/sub/f1", 1, 100_000);
     fs.file("/r/a/later/f", 1, 4096);
+    fs.modify("/r/b/sub", 4096);
     let mut gate_a = fs.gate("/r/a");
     let gate_sub = fs.gate("/r/b/sub");
     // Entered only after the listing of /r/a was committed.
@@ -735,6 +755,9 @@ fn directory_renamed_then_cancelled_is_not_scanned_at_its_new_path() {
         dump(&r)
     );
     assert_eq!(r.node(find(&r, "/r/b/sub")).state(), State::NotScanned);
+    assert_eq!(r.totals().allocated, 4096);
+    assert_eq!(r.totals().unique, 4096);
+    assert_eq!(r.totals().not_scanned, 3);
     assert!(!stats(&r, "/r/a").complete());
     drop((gate_sub, gate_later));
 }
