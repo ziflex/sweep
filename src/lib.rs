@@ -12,6 +12,12 @@
 mod capacity;
 pub mod classify;
 pub mod cli;
+#[cfg(all(
+    test,
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
+#[path = "../tests/support/denial_tree.rs"]
+mod denial_tree;
 #[cfg_attr(
     not(all(target_os = "macos", target_arch = "aarch64")),
     allow(dead_code)

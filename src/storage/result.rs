@@ -1,8 +1,8 @@
 //! The finalized, immutable scan result and the aggregation pass.
 
 use super::builder::{
-    F_COUNTED, F_EPOCH_BIRTH, F_HAS_META, F_MODE_MISSING, F_MOUNT_POINT, NONE, NodeRecord,
-    ScanBuilder, name_of, path_bytes_of, path_of,
+    F_COUNTED, F_EPOCH_BIRTH, F_HAS_META, F_MODE_MISSING, F_MOUNT_POINT, F_PARENT_NO_WRITE_BITS,
+    NONE, NodeRecord, ScanBuilder, name_of, path_bytes_of, path_of,
 };
 use super::{Issue, NodeId, RootRecord, RootStatus, State, Stats};
 use crate::platform::{FileId, Kind};
@@ -772,6 +772,18 @@ impl<'a> Node<'a> {
 
     pub(crate) fn has_mode(&self) -> bool {
         self.has_meta() && self.rec().flags & F_MODE_MISSING == 0
+    }
+
+    /// A clear flag includes unknown modes. It cannot establish write access.
+    pub(crate) fn parent_has_no_write_bits(&self) -> bool {
+        match self.parent() {
+            Some(id) => self.r.node(id).has_no_write_bits(),
+            None => self.rec().flags & F_PARENT_NO_WRITE_BITS != 0,
+        }
+    }
+
+    pub(crate) fn has_no_write_bits(&self) -> bool {
+        self.has_mode() && self.mode() & 0o222 == 0
     }
 
     pub fn file_id(&self) -> FileId {

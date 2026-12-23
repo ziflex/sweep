@@ -32,7 +32,7 @@
 │ In report          1 or Enter opens Overview immediately · Esc back · q quit                     │
 │ x / r              stop refresh (also Ctrl+C) / retry the same scan after a stop or failure      │
 │ x / Ctrl+C         cancel active Sweep · Ctrl+C while cancelling quits                           │
-│ During refresh     browse and mark with estimated sizes · press W again after refresh            │
+│ During refresh     edit unfinished marks · sizes are estimates · W needs a fresh scan            │
 │ U                  clear the selection (asks first)                                              │
 │ i                  details of the highlighted entry (panel on wide terminals)                    │
 │ I                  focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list  │
@@ -70,12 +70,12 @@
 │ may be deleted.                                                                                  │
 │ Only an explicitly confirmed manual Sweep permanently deletes entries.                           │
 │ Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.   │
+│ If a denied entry is verified to remain, Sweep keeps its branch and can still delete other       │
+│ confirmed entries.                                                                               │
 │ A stop won't undo earlier deletions. A call in progress can still finish.                        │
+│ Unfinished marks stay only if verified at the same path. Check 4 then D for drops. Sweep never   │
+│ retries deletion automatically.                                                                  │
 │ Cargo Review stays read-only.                                                                    │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

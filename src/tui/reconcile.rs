@@ -32,7 +32,7 @@
 use super::locate;
 use crate::platform::Kind;
 use crate::storage::{AllocId, NodeId, RootRecord, RootStatus, ScanResult, State};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -58,6 +58,9 @@ pub enum Reason {
     Unverifiable,
     /// A skipped row and a measured entry represent different scopes.
     CoverageChanged,
+    /// A reduced review kept a folder and marked its contents. That folder
+    /// was not matched, so its home and alias checks cannot be repeated.
+    SplitUnverified,
 }
 
 impl Reason {
@@ -71,6 +74,7 @@ impl Reason {
             Reason::Replaced => "a different object is at this path now",
             Reason::Unverifiable => "identity could not be established",
             Reason::CoverageChanged => "scan coverage changed between skipped and measured",
+            Reason::SplitUnverified => "the folder kept around it could not be verified",
         }
     }
 }
@@ -176,26 +180,48 @@ impl Reconciled {
 
 /// Carries the selection captured from `old` to `new`.
 pub fn reconcile(carried: Vec<Carried>, old: &ScanResult, new: &ScanResult) -> Reconciled {
+    reconcile_split(carried, &BTreeSet::new(), old, new).0
+}
+
+/// Carries the selection with the folders a reduced review split. A mark
+/// stays only while each such folder around it is the same object and still
+/// encloses it. Otherwise it would silently lose that folder's checks.
+pub(super) fn reconcile_split(
+    carried: Vec<Carried>,
+    split_roots: &BTreeSet<NodeId>,
+    old: &ScanResult,
+    new: &ScanResult,
+) -> (Reconciled, BTreeSet<NodeId>) {
     let scope = Scope::new(old, new);
+    let folders: HashMap<NodeId, Option<NodeId>> = capture(old, split_roots.iter().copied())
+        .iter()
+        .map(|c| (c.node, scope.find(c).ok()))
+        .collect();
+
+    let protected = |c: &Carried, id| {
+        folders.is_empty()
+            || locate::ancestors(old, c.node)
+                .filter_map(|p| folders.get(&p))
+                .all(|f| f.is_some_and(|f| locate::is_below(new, id, f)))
+    };
+
     let mut out = Reconciled::default();
     for c in carried {
-        let reason = match scope.classify(&c) {
-            Ok(id) => match c.fingerprint.check(&Fingerprint::of(new, id)) {
-                Ok(()) => {
-                    out.kept.push(id);
-                    continue;
-                }
-                Err(r) => r,
-            },
-            Err(r) => r,
-        };
-        out.dropped.push(Dropped {
-            path: c.path,
-            reason,
+        let found = scope.find(&c).and_then(|id| {
+            protected(&c, id)
+                .then_some(id)
+                .ok_or(Reason::SplitUnverified)
         });
+        match found {
+            Ok(id) => out.kept.push(id),
+            Err(reason) => out.dropped.push(Dropped {
+                path: c.path,
+                reason,
+            }),
+        }
     }
     out.dropped.sort_by(|a, b| a.path.cmp(&b.path));
-    out
+    (out, folders.into_values().flatten().collect())
 }
 
 /// What the new scan says about where it looked, built once per
@@ -273,6 +299,13 @@ impl<'a> Scope<'a> {
             requests,
             old_roots,
         }
+    }
+
+    /// The carried entry in the new result, or why it cannot be kept.
+    fn find(&self, c: &Carried) -> Result<NodeId, Reason> {
+        let id = self.classify(c)?;
+        c.fingerprint.check(&Fingerprint::of(self.new, id))?;
+        Ok(id)
     }
 
     /// The entry now at the carried path, or why there is none. Precedence:
@@ -801,6 +834,56 @@ mod tests {
             reasons_of(&old, &["/r/d/f"], &narrower),
             [Reason::OutsideScope]
         );
+    }
+
+    #[test]
+    fn split_folders_must_still_enclose_their_marks() {
+        let root =
+            |path: &'static [u8], tree| rec(path, Some(path), RootStatus::Scanned, At::Tree(tree));
+        let old = old_r();
+
+        let split = |paths: &[&str], new| {
+            let ids = |paths: &[&str]| -> BTreeSet<NodeId> {
+                let find = |p: &&str| locate::find(&old, p.as_bytes()).unwrap();
+                paths.iter().map(find).collect()
+            };
+
+            let marks = capture(&old, ids(&["/r/d/f", "/r/e/f"]).into_iter());
+            reconcile_split(marks, &ids(paths), &old, new)
+        };
+
+        let same = old_r();
+        let (marks, folders) = split(&["/r", "/r/d"], &same);
+        assert_eq!((marks.kept.len(), folders.len()), (2, 2));
+
+        // Replacing one folder drops only the marks it protected. The file
+        // below it is a different entry anyway.
+        let replaced = scan(
+            &[(b"/r", 1, State::Scanned, &[(b"d", 9), (b"e", 3)])],
+            vec![root(b"/r", 0)],
+        );
+        let (marks, folders) = split(&["/r/d"], &replaced);
+        assert_eq!(marks.kept, [locate::find(&replaced, b"/r/e/f").unwrap()]);
+        assert_eq!(reasons(&marks), [Reason::Replaced]);
+        assert!(folders.is_empty());
+
+        // A narrower rescan still finds the mark, but not its folder. In
+        // the second scan both exist and the folder no longer encloses it.
+        let e: TreeSpec<'_> = (b"/r/e", 3, State::Scanned, &[]);
+        let narrow = scan(&[e], vec![root(b"/r/e", 0)]);
+        let apart = scan(
+            &[(b"/r", 1, State::Scanned, &[(b"d", 2)]), e],
+            vec![root(b"/r", 0), root(b"/r/e", 1)],
+        );
+
+        for new in [&narrow, &apart] {
+            let mark = capture(&old, [locate::find(&old, b"/r/e").unwrap()].into_iter());
+            assert_eq!(reconcile(mark.clone(), &old, new).kept.len(), 1);
+            let folder = [locate::find(&old, b"/r").unwrap()].into();
+            let (marks, _) = reconcile_split(mark, &folder, &old, new);
+            assert_eq!(reasons(&marks), [Reason::SplitUnverified]);
+            assert_eq!(marks.dropped[0].path, b"/r/e");
+        }
     }
 
     #[test]

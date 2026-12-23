@@ -1,28 +1,54 @@
 use super::*;
 use std::sync::Mutex;
 
+mod protection;
+mod recovery;
+
 #[derive(Default)]
 struct Log {
     factories: AtomicUsize,
+    // Each checked root with the number of attempts made before it.
+    roots: Mutex<Vec<(NodeId, usize)>>,
     checked: Mutex<Vec<NodeId>>,
     attempts: Mutex<Vec<NodeId>>,
 }
 struct Script {
     log: Arc<Log>,
     fake: Fake,
+    // Enforced as the native adapters do, by path and by identity.
+    home: Option<&'static str>,
 }
 impl engine::Backend for Script {
     fn begin(&mut self, req: &engine::Request, cancel: &CancelToken) -> Result<(), engine::Error> {
+        if let Some(home) = self.home {
+            let id = locate::find(req.scan(), home.as_bytes()).unwrap();
+            let id = req.scan().node(id).object_id().unwrap();
+            req.protect_home(std::path::Path::new(home), id, cancel)?;
+        }
+
         self.fake.begin(req, cancel)
     }
-    fn enter_directory(
+
+    fn check_root(
+        &mut self,
+        _: &ScanResult,
+        root: crate::storage::Node<'_>,
+        _: &CancelToken,
+    ) -> Result<(), engine::InspectionFailure> {
+        let attempts = self.log.attempts.lock().unwrap().len();
+        self.log.roots.lock().unwrap().push((root.id(), attempts));
+        Ok(())
+    }
+
+    fn inspect_directory(
         &mut self,
         scan: &ScanResult,
         n: crate::storage::Node<'_>,
+        purpose: engine::BindingCheck,
         cancel: &CancelToken,
     ) -> Result<(), engine::InspectionFailure> {
         self.log.checked.lock().unwrap().push(n.id());
-        self.fake.enter_directory(scan, n, cancel)
+        self.fake.inspect_directory(scan, n, purpose, cancel)
     }
     fn apply(
         &mut self,
@@ -37,6 +63,24 @@ impl engine::Backend for Script {
     }
 }
 fn setup(fs: Arc<MemFs>, behavior: Behavior) -> (Harness, Arc<Log>) {
+    setup_home(fs, behavior, None)
+}
+
+fn setup_home(
+    fs: Arc<MemFs>,
+    behavior: Behavior,
+    home: Option<&'static str>,
+) -> (Harness, Arc<Log>) {
+    setup_with(fs, behavior, home, |_| {})
+}
+
+/// `constructing` runs before each backend exists, with its index.
+fn setup_with(
+    fs: Arc<MemFs>,
+    behavior: Behavior,
+    home: Option<&'static str>,
+    constructing: impl Fn(usize) + Send + Sync + 'static,
+) -> (Harness, Arc<Log>) {
     let mut t = Harness::new(Engine::new(fs.clone(), 2), config(), env(), 80, 24);
     assert!(t.settle());
     let log = Arc::new(Log::default());
@@ -44,7 +88,7 @@ fn setup(fs: Arc<MemFs>, behavior: Behavior) -> (Harness, Arc<Log>) {
     t.rt.fixture_sweep(engine::Native::fixture(
         engine::Protection::Darwin,
         move || {
-            shared.factories.fetch_add(1, Ordering::SeqCst);
+            constructing(shared.factories.fetch_add(1, Ordering::SeqCst));
             Ok(Box::new(Script {
                 log: shared.clone(),
                 fake: Fake {
@@ -53,6 +97,7 @@ fn setup(fs: Arc<MemFs>, behavior: Behavior) -> (Harness, Arc<Log>) {
                     behavior,
                     gate: None,
                 },
+                home,
             }))
         },
     ));
@@ -74,6 +119,151 @@ fn prepare(t: &mut Harness, key: &str, page: Page) -> String {
     let screen = t.render();
     assert_eq!(t.app().sweep.page, page, "{screen}");
     screen
+}
+
+#[test]
+fn read_only_folders_keep_ancestors_and_review_only_siblings() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/build/cache/locked/nested/file", 256, 512)
+        .set_mode("/r/build/cache/locked", 0o555)
+        .set_mode("/r/build/cache/locked/nested", 0o555)
+        .file("/r/build/cache/preserved/item", 512, 1024)
+        .set_mode("/r/build/cache/preserved", 0o555)
+        .file("/r/build/cache/other", 16, 32)
+        .set_mode("/r/build/cache/other", 0o444)
+        .file("/r/build/fresh/log", 2, 4);
+    let (mut t, log) = setup(fs.clone(), Behavior::Remove);
+    let reads = fs.stats.reads.load(Ordering::SeqCst);
+    let root = mark(&mut t, "/r/build");
+    let hidden = mark(&mut t, "/r/build/cache/locked/nested/file");
+    let other = node(&t, "/r/build/cache/other");
+    let fresh = node(&t, "/r/build/fresh");
+    let file = node(&t, "/r/build/fresh/log");
+
+    for cancel in [true, false] {
+        let blocked = prepare(&mut t, "W", Page::Blocked);
+        assert!(
+            blocked.contains("2 × Read-only folder") && blocked.contains("/r/build/cache/locked"),
+            "{blocked}"
+        );
+        assert!(blocked.contains("s Review remaining") && !blocked.contains("Delete"));
+        let reduced = prepare(&mut t, "s", Page::Confirm);
+        assert!(
+            reduced.contains("Kept parent") && reduced.contains("[ Cancel ]    Delete"),
+            "{reduced}"
+        );
+        assert_eq!(t.app().selection.set, [other, fresh].into());
+        let preview = t.app().sweep.preview.as_ref().unwrap();
+        assert_eq!((preview.total, preview.stats.logical), (3, 18));
+        assert_eq!(fs.stats.reads.load(Ordering::SeqCst), reads);
+        assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+
+        if cancel {
+            t.key(KeyCode::Enter);
+            assert_eq!(t.app().selection.set, [root, hidden].into());
+        }
+    }
+
+    accept(&mut t);
+    finished(&mut t);
+    assert_eq!(*log.attempts.lock().unwrap(), [other, file, fresh]);
+    // The kept parent is still judged, before any effect on its contents.
+    assert_eq!(
+        *log.roots.lock().unwrap(),
+        [(root, 0), (other, 0), (fresh, 0)]
+    );
+
+    for _ in 0..2 {
+        let report = t.render();
+        assert!(
+            report.contains("3 confirmed removed") && report.contains("Read-only folder"),
+            "{report}"
+        );
+        assert!(!report.contains("removed  /r/build/cache/locked"));
+        t.key(KeyCode::Esc);
+        t.chars("V");
+    }
+}
+
+#[test]
+fn direct_root_uses_its_recorded_parent_mode() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/item", 1, 1).set_mode("/r", 0o555);
+    let mut cfg = config();
+    cfg.request.scope = Scope::Paths(vec!["/r/item".into()]);
+    let mut t = Harness::new(Engine::new(fs.clone(), 2), cfg, env(), 100, 24);
+    assert!(t.settle());
+    t.rt.fixture_sweep(engine::Native::fixture(engine::Protection::Darwin, || {
+        panic!("review must not construct a backend")
+    }));
+    t.chars("1 ");
+    assert_eq!(t.app().selection.set, [node(&t, "/r/item")].into());
+    fs.set_mode("/r", 0o755);
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        blocked.contains("Read-only parent folder · /r") && !blocked.contains("Review remaining"),
+        "{blocked}"
+    );
+}
+
+#[test]
+fn read_only_parents_block_direct_marks_and_cannot_hide_other_blockers() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/tree/locked/item", 1, 1)
+        .set_mode("/r/tree/locked", 0o555)
+        .file("/r/tree/writable", 1, 1)
+        .other("/r/tree/unsupported");
+    let (mut t, log) = setup(fs, Behavior::Remove);
+    mark(&mut t, "/r/tree/locked/item");
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        blocked.contains("Read-only folder") && !blocked.contains("Review remaining"),
+        "{blocked}"
+    );
+    t.key(KeyCode::Esc);
+    mark(&mut t, "/r/tree");
+    let blocked = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        blocked.contains("/r/tree/unsupported") && !blocked.contains("Review remaining"),
+        "{blocked}"
+    );
+    assert_eq!(log.factories.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn mixed_split_and_whole_blockers_explain_both() {
+    let whole = "Other blocked items are skipped whole";
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/split/locked/item", 1, 1)
+        .set_mode("/r/split/locked", 0o555)
+        .file("/r/split/log", 1, 1)
+        .file("/r/whole/file", 1, 1)
+        .other("/r/whole/socket")
+        .file("/r/plain", 1, 1);
+    let (mut t, _) = setup(fs, Behavior::Remove);
+    mark(&mut t, "/r/split");
+    let split = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        split.contains("Review includes siblings") && !split.contains(whole),
+        "{split}"
+    );
+    t.key(KeyCode::Esc);
+    mark(&mut t, "/r/whole");
+    mark(&mut t, "/r/plain");
+    let mixed = prepare(&mut t, "W", Page::Blocked);
+    assert!(
+        mixed.contains("Review includes siblings") && mixed.contains(whole),
+        "{mixed}"
+    );
+    let reduced = prepare(&mut t, "s", Page::Confirm);
+    assert!(
+        reduced.contains("Kept parent · /r/split")
+            && reduced.contains("Skipped folder · /r/whole")
+            && reduced.contains("2 entries · 2 roots"),
+        "{reduced}"
+    );
+    let kept = ["/r/split/log", "/r/plain"].map(|p| node(&t, p));
+    assert_eq!(t.app().selection.set, kept.into());
 }
 
 #[test]
@@ -410,12 +600,15 @@ fn exclusions_require_fresh_input_and_report_separately() {
         accept(&mut t);
         finished(&mut t);
         assert_eq!(*log.attempts.lock().unwrap(), order);
-        assert!(t.app().selection.set.is_empty());
+        assert_eq!(
+            t.app().selection.set,
+            ["/r/d", "/r/e"].map(|p| node(&t, p)).into()
+        );
         for _ in 0..2 {
             let screen = t.render();
             for text in [
                 "1 confirmed removed",
-                "1 failed calls",
+                "1 failed call",
                 "1 unattempted",
                 "Skipped groups · 2",
                 "unattempted  /r/e",
@@ -480,7 +673,14 @@ fn global_failures_and_all_blocked_cannot_reduce() {
         assert!(
             screen.contains("0 confirmed removed")
                 && screen.contains("3 unattempted")
-                && screen.contains("2 skipped")
+                && screen.contains("Skipped groups · 2 · outside this request")
+                && t.app()
+                    .sweep
+                    .record
+                    .as_ref()
+                    .unwrap()
+                    .counts
+                    .contains("2 excluded at review")
                 && !screen.contains("s Review"),
             "{screen}"
         );

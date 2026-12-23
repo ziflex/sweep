@@ -247,10 +247,11 @@ fn success(home: &Path, req: Request) {
         panic!(
             "stopped at {:?} {reason:?} after {} of {count} attempts",
             id.map(|i| r.request.scan.node(i).name().to_owned()),
-            r.attempts.len()
+            r.attempts().len()
         );
     }
-    assert_eq!(r.removed, count);
+
+    assert_eq!(r.counts().removed, count);
     assert!(r.unattempted().is_empty());
 }
 
@@ -259,7 +260,7 @@ fn refused(home: &Path, req: Request, error: Error) {
     let count = req.order.len();
     let r = dispatch(home, req, &CancelToken::new(), |_| {});
     assert_eq!(r.stopped.map(|s| s.1.error), Some(error));
-    assert!(r.attempts.is_empty());
+    assert!(r.attempts().is_empty());
     assert_eq!(r.unattempted().len(), count);
 }
 
@@ -395,7 +396,7 @@ fn changes_protection_and_interruption() {
                     _ => {}
                 }
                 let report = dispatch(&home, req, &token, |p| {
-                    if p.phase == Phase::Removing && p.removed == 1 {
+                    if p.phase == Phase::Removing && p.counts.removed == 1 {
                         match case {
                             "cancel" => token.cancel(),
                             "partial" => fs::write(dir.join(".new"), b"new").unwrap(),
@@ -452,7 +453,7 @@ fn changes_protection_and_interruption() {
                 );
                 assert_eq!(r.stopped.unwrap().0, None);
                 assert_eq!(r.stopped.unwrap().1.error, Error::Protected);
-                assert!(r.attempts.is_empty());
+                assert!(r.attempts().is_empty());
                 assert_eq!(fs::read(&earlier).unwrap(), b"first");
                 assert_eq!(fs::read(&keep).unwrap(), b"kept");
             }
@@ -491,7 +492,7 @@ fn symlinked_home_protects_every_spelling() {
                 let req = request(&s, &[&earlier, target]).unwrap();
                 let r = dispatch(&configured, req, &CancelToken::new(), |_| {});
                 assert_eq!(r.stopped, Some((None, Error::Protected.into())));
-                assert!(r.attempts.is_empty());
+                assert!(r.attempts().is_empty());
                 assert_eq!(protected.map(|p| snapshot(p)), before);
                 assert_eq!(fs::canonicalize(&configured).unwrap(), resolved);
             }
@@ -524,8 +525,7 @@ fn permission_and_unsupported_object() {
             assert!(pipe.try_exists().unwrap() && sock.try_exists().unwrap());
 
             // The kernel refuses an unlink in a directory without write
-            // permission: the return is kept, nothing is retried, and the
-            // rest stays unattempted.
+            // permission. Preserve that name and continue to the next root.
             let a = base.join("a");
             let locked = base.join("locked");
             let b = locked.join("b");
@@ -534,21 +534,102 @@ fn permission_and_unsupported_object() {
             for p in [&a, &b, &z] {
                 fs::write(p, b"x").unwrap();
             }
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+            // Group write is set, but the owner still cannot unlink. Exercise
+            // a live denial that the snapshot's mode check cannot predict.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o575)).unwrap();
             let req = request(&scan(&[base], 2), &[&z, &b, &a]).unwrap();
             let r = dispatch(base, req, &CancelToken::new(), |_| {});
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(r.partial());
             assert_eq!(
-                (r.removed, r.attempts.len(), r.unattempted().len()),
-                (1, 2, 1)
+                (
+                    r.counts().removed,
+                    r.attempts().len(),
+                    r.unattempted().len()
+                ),
+                (2, 3, 0)
             );
-            assert_eq!(r.stopped.unwrap().1.error, Error::Io(libc::EACCES));
-            assert_eq!(r.attempts[1].call, Err(libc::EACCES));
-            assert_eq!(r.attempts[1].observed, Observation::Remains);
-            assert_eq!(r.attempts[1].uncertainty, None);
+            assert!(r.stopped.is_none());
+            assert_eq!(r.attempts()[1].call, Err(libc::EACCES));
+            assert_eq!(r.attempts()[1].observed, Observation::VerifiedRemains);
+            assert_eq!(r.attempts()[1].uncertainty, None);
             assert!(!a.try_exists().unwrap());
-            assert!(b.try_exists().unwrap() && z.try_exists().unwrap());
+            assert!(b.try_exists().unwrap() && !z.try_exists().unwrap());
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            let direct = blocked(&scan(&[&b], 1), &[&b]);
+            assert_eq!(direct.groups[0].findings[0].error, Error::ReadOnlyDirectory);
+            assert!(direct.remaining.is_empty());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let build = base.join("build");
+            fs::create_dir(&build).unwrap();
+            let archive = build.join("archive");
+            fs::rename(&locked, &archive).unwrap();
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o555)).unwrap();
+            let sibling = build.join("other");
+            fs::write(&sibling, b"other").unwrap();
+            let mut t = explorer(base);
+            mark(&mut t, &build);
+            t.chars("W");
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+            assert!(t.render().contains("Review remaining"));
+            t.chars("s");
+            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+            assert!(t.render().contains("Kept parent"));
+            confirm(&mut t);
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+            gone(&sibling);
+            assert_eq!(fs::read(archive.join("b")).unwrap(), b"x");
+            assert_eq!(fs::metadata(&archive).unwrap().mode() & 0o777, 0o555);
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Splitting the account's home offers its ordinary contents.
+            // The confirmed request must still protect the whole home.
+            let account = base.join("account");
+            let kept = account.join("kept");
+            let notes = account.join("notes");
+            fs::create_dir_all(&kept).unwrap();
+
+            for p in [&kept.join("item"), &notes] {
+                fs::write(p, b"home").unwrap();
+            }
+
+            fs::set_permissions(&kept, fs::Permissions::from_mode(0o555)).unwrap();
+            let mut t = explorer_for(base, &account);
+            mark(&mut t, &account);
+            t.chars("W");
+            assert!(t.pump_until(UI_WAIT, |a| a.sweep_blocked()));
+            t.render();
+            t.chars("s");
+            assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+            assert!(t.render().contains("1 entry · 1 root"));
+
+            // The refused mark survives the refresh. A second review of it
+            // must repeat the home check.
+            for retry in [false, true] {
+                if retry {
+                    assert!(t.settle());
+                    t.key(ratatui::crossterm::event::KeyCode::Esc);
+                    t.render();
+                    t.chars("W");
+                    assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+                }
+
+                confirm(&mut t);
+                assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+                let screen = t.render();
+                assert!(
+                    screen.contains("Rejected before mutation") && screen.contains("1 unattempted"),
+                    "{screen}"
+                );
+                assert_eq!(t.app().selection.set.len(), 1);
+                assert_eq!(fs::read(&notes).unwrap(), b"home");
+                assert_eq!(fs::read(kept.join("item")).unwrap(), b"home");
+            }
+
+            fs::set_permissions(&kept, fs::Permissions::from_mode(0o755)).unwrap();
         },
     );
 }
@@ -577,7 +658,7 @@ fn direct_roots_verify_parent_before_first_effect() {
             fs::hard_link(saved.join("item"), &leaf).unwrap();
             let r = dispatch(base, req, &CancelToken::new(), |_| {});
             assert_eq!(r.stopped.unwrap().1.error, Error::Changed);
-            assert!(r.attempts.is_empty());
+            assert!(r.attempts().is_empty());
             assert_eq!(fs::symlink_metadata(&leaf).unwrap().nlink(), 2);
             assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
             assert_eq!(fs::read(&other).unwrap(), b"unrelated");
@@ -626,7 +707,7 @@ fn wide_tree_and_deterministic_order() {
                     assert_eq!(paths, before);
                     let report = dispatch(base, req, &CancelToken::new(), |_| {});
                     assert_eq!(report.stopped, None);
-                    assert_eq!(report.removed, 1032);
+                    assert_eq!(report.counts().removed, 1032);
                 } else {
                     previous = Some(paths);
                 }
@@ -638,11 +719,15 @@ fn wide_tree_and_deterministic_order() {
 }
 
 fn explorer(home: &Path) -> crate::tui::Harness {
+    explorer_for(home, home)
+}
+
+fn explorer_for(scope: &Path, home: &Path) -> crate::tui::Harness {
     use crate::tui::{Config, DriverEnv, Harness, ScanRequest, Scope, state::Measure};
     let linux = crate::platform::Platform::Linux;
     let cfg = Config {
         request: ScanRequest {
-            scope: Scope::Paths(vec![home.to_owned()]),
+            scope: Scope::Paths(vec![scope.to_owned()]),
             exclude: Default::default(),
             exclude_raw: Vec::new(),
             cross_devices: false,
@@ -691,6 +776,29 @@ fn confirm(t: &mut crate::tui::Harness) {
     t.key(KeyCode::Enter);
 }
 const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[path = "../../tests/support/continuation.rs"]
+mod continuation;
+
+#[test]
+fn permission_denial_boundaries() {
+    supervise(
+        "execute::linux_fixtures::permission_denial_boundaries",
+        |base| {
+            continuation::boundaries(base, |home| scan(&[home], 2));
+        },
+    );
+}
+
+#[test]
+fn interactive_permission_denial() {
+    supervise(
+        "execute::linux_fixtures::interactive_permission_denial",
+        |base| {
+            continuation::interactive(base, explorer);
+        },
+    );
+}
 
 #[test]
 fn later_replacement_keeps_confirmed_prefix_and_unattempted_suffix() {
@@ -871,9 +979,9 @@ fn interactive_review_remaining() {
 
 /// The explorer workflow end to end: overlapping marks (a folder and its
 /// hidden child, a file, a symbolic link itself and one name of a hard
-/// link), a default Cancel, a change after review, a deliberate
-/// confirmation, the report, refresh and the cleared selection. The disk
-/// is inspected independently afterwards.
+/// link), a default Cancel and a change after review. Refresh preserves
+/// the five marks after rejection. A fresh confirmation removes them.
+/// The disk is inspected independently afterwards.
 #[test]
 fn interactive_native_sweep() {
     supervise(
@@ -925,9 +1033,10 @@ fn interactive_native_sweep() {
             }
             assert!(t.settle());
             t.key(KeyCode::Esc);
-            for p in selected {
-                mark(&mut t, p);
-            }
+            let points = t.app().result().unwrap().entry_points();
+            let expected = selected.map(|p| points.find(p.as_os_str().as_bytes()).unwrap());
+            assert_eq!(t.app().selection.set, expected.into());
+            assert!(t.render().contains("5 kept · 0 dropped"));
             t.chars("W");
             assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
             confirm(&mut t);
@@ -1299,7 +1408,7 @@ fn mounts_alias_protection() {
             let req = request(&listed, &[path]).unwrap();
             let report = dispatch_with(native, req, &CancelToken::new(), |_| {});
             assert_eq!(report.stopped.unwrap().1.error, error);
-            assert!(report.attempts.is_empty());
+            assert!(report.attempts().is_empty());
             assert_eq!(report.unattempted().len(), 1);
             assert_eq!(snapshot(&protected.join("item")), original);
             assert_eq!(snapshot(&target), original);
@@ -1318,10 +1427,48 @@ fn mounts_alias_protection() {
         let report = dispatch_with(native, req, &CancelToken::new(), |_| {});
         let (at, failure) = report.stopped.unwrap();
         assert_eq!((at, failure.error), (Some(stop), Error::ProtectedAlias));
-        assert!(report.attempts.is_empty());
+        assert!(report.attempts().is_empty());
         assert_eq!(report.unattempted().len(), 2);
         assert_eq!(fs::read(src.join("eligible")).unwrap(), b"ok");
         assert_eq!(snapshot(&protected.join("item")), original);
+
+        // Reduce the bind spelling around a read-only branch. A home
+        // established later below the source has no identity in this scan.
+        // Only the original root's mount views reveal the protected alias.
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o555)).unwrap();
+        let reviewed = scan(&[&alias], 1);
+        let exclusions = blocked(&reviewed, &[&alias]);
+        assert!(exclusions.groups[0].split);
+        let cancel = CancelToken::new();
+        let split = split_roots(&exclusions.groups).collect();
+        let current = Selection::reduced(&reviewed, 2, &exclusions.remaining, &split);
+        let reduced = Request::prepare(
+            reviewed.clone(),
+            current.clone(),
+            Protection::Linux,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(reduced.order.len(), 2);
+        fs::set_permissions(&protected, fs::Permissions::from_mode(0o755)).unwrap();
+        let late_home = protected.join("home");
+        fs::create_dir(&late_home).unwrap();
+        let mut native = Native::fixture(late_home).unwrap();
+        let report = run(
+            AuthorizedRequest::fixture(reduced),
+            &current,
+            &mut native,
+            &cancel,
+            |_| {},
+        );
+        let (at, failure) = report.stopped.unwrap();
+        assert_eq!(
+            (at, failure.error),
+            (Some(exclusions.groups[0].root), Error::ProtectedAlias)
+        );
+        assert!(report.attempts().is_empty());
+        assert_eq!(snapshot(&target), original);
+        assert_eq!(fs::read(&sibling).unwrap(), b"ok");
 
         // Same writable bind, same extra protection, eligible sibling.
         let mut native = Native::fixture(home).unwrap();
@@ -1329,7 +1476,7 @@ fn mounts_alias_protection() {
         let req = request(&listed, &[&sibling]).unwrap();
         let report = dispatch_with(native, req, &CancelToken::new(), |_| {});
         assert_eq!(report.stopped, None);
-        assert_eq!(report.removed, 1);
+        assert_eq!(report.counts().removed, 1);
         gone(&src.join("eligible"));
         assert_eq!(snapshot(&protected.join("item")), original);
     });
@@ -1370,6 +1517,11 @@ fn mount_identity_transition() {
         let src = m.dir.join("src").join(&m.lab);
         let alias = m.dir.join("tree/bind").join(&m.lab);
         fs::create_dir_all(src.join("first/tree")).unwrap();
+        let locked = src.join("aa");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("held"), b"denied").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o575)).unwrap();
+
         for name in [
             "a",
             "b",
@@ -1379,6 +1531,7 @@ fn mount_identity_transition() {
             "first/tree/child",
             "upper",
             "lower",
+            "during",
         ] {
             fs::write(src.join(name), name).unwrap();
         }
@@ -1404,22 +1557,41 @@ fn mount_identity_transition() {
         // Independently check invalidation of the old table. This path
         // stays on the original volume when the upper bind disappears.
         let stable = src.join("lower");
-        let unchanged = request(&scan(&[&stable], 1), &[&stable]).unwrap();
+        let during = src.join("during");
+        let original = scan(&[&stable, &during], 1);
+        let unchanged = request(&original, &[&stable]).unwrap();
         let mut watching = Native::fixture(home.clone()).unwrap();
         watching.fixture_alias(home.clone(), None);
 
-        let paths = ["a", "b", "c"].map(|p| alias.join(p));
-        let req = request(&s, &[&paths[0], &paths[1], &paths[2]]).unwrap();
+        let paths = ["a", "aa/held", "b", "c"].map(|p| alias.join(p));
+        let req = request(&s, &paths.each_ref().map(PathBuf::as_path)).unwrap();
         let expected = req.order.clone();
-        let report = dispatch(&home, req, &CancelToken::new(), |p| {
-            if p.phase == Phase::Removing && p.removed == 1 {
-                change_mount(&alias);
-            }
+        let mut report = None;
+
+        // The other volume's mount changes while this removal is in flight.
+        // Its own result is still known.
+        let completed = original.entry_points().find(during.as_os_str().as_bytes());
+        let completed = original.node(completed.unwrap());
+        let attempt = watching.fixture_return(&original, completed, Ok(()), || {
+            fs::remove_file(&during).unwrap();
+            report = Some(dispatch(&home, req, &CancelToken::new(), |p| {
+                if p.phase == Phase::Removing && p.counts.failed == 1 {
+                    assert_eq!(p.counts.removed, 1);
+                    assert_eq!(p.current, Some(expected[2]));
+                    change_mount(&alias);
+                }
+            }));
         });
+        let report = report.unwrap();
+        assert_eq!(attempt.uncertainty, None);
+        assert_eq!(Outcome::Attempted(attempt).status(), Status::Removed);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(report.stopped.unwrap().1.error, Error::MountChanged);
         assert!(report.partial());
-        assert_eq!((report.removed, report.attempts.len()), (1, 1));
-        assert_eq!(report.unattempted(), &expected[1..]);
+        assert_eq!(report.outcome(1).status(), Status::Denied);
+        assert_eq!((report.counts().removed, report.attempts().len()), (1, 2));
+        assert_eq!(report.unattempted(), &expected[2..]);
+        assert_eq!(fs::read(locked.join("held")).unwrap(), b"denied");
         gone(&src.join("a"));
 
         // Fresh adapters have no earlier binding or watch. Only the scan
@@ -1432,7 +1604,8 @@ fn mount_identity_transition() {
         }
         let invalidated = dispatch_with(watching, unchanged, &CancelToken::new(), |_| {});
         assert_eq!(invalidated.stopped.unwrap().1.error, Error::MountChanged);
-        assert!(invalidated.attempts.is_empty());
+        assert!(invalidated.attempts().is_empty());
+
         for name in ["b", "c", "first/listed", "first/direct", "first/tree/child"] {
             assert_eq!(fs::read(src.join(name)).unwrap(), name.as_bytes());
         }

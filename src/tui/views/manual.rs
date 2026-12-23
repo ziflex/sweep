@@ -10,12 +10,16 @@ pub(in crate::tui) fn manual_width(width: u16) -> usize {
 
 fn caution(width: u16) -> &'static [&'static str] {
     const FULL: &str = "Pause builds and file syncing first. A stop won't undo earlier deletions.";
-    if manual_width(width) >= FULL.len() {
-        &[FULL]
+    const BRANCH: &str =
+        "If access is denied, Sweep may keep that branch and delete other entries.";
+    if manual_width(width) >= FULL.len().max(BRANCH.len()) {
+        &[FULL, BRANCH]
     } else {
         &[
             "Pause builds and file syncing first.",
             "A stop won't undo earlier deletions.",
+            "If access is denied, Sweep may keep",
+            "that branch and delete other entries.",
         ]
     }
 }
@@ -381,7 +385,7 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
     };
     f.render_widget(Paragraph::new(vec![title, subtitle]), layout.content);
     if s.page == Page::Confirm {
-        // Keep both deletion warnings in view at every scroll position.
+        // Keep all deletion warnings in view at every scroll position.
         let notes = caution(area.width);
         let lines: Vec<_> = notes.iter().map(|v| line(v, t.warn())).collect();
         f.render_widget(Paragraph::new(lines), body);

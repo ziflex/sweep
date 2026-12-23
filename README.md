@@ -189,19 +189,27 @@ See [Linux operation](docs/execution.md#linux-operation).
 1. Mark entries with `Space` outside Cargo Review. Press `4` to check
    the selection and `-` to remove unwanted marks. A symlink mark covers
    only the link itself.
-2. Press `W` to review the paths, operation count and warnings. If you
-   choose `s` (Review remaining), Sweep skips entire blocked groups,
-   including marks inside them. Check the remaining paths again.
+2. Press `W` to review the paths, operation count and warnings. If a
+   folder has no write bits, `s` (Review remaining) can keep that subtree
+   and its parents while you review the siblings. Other blockers exclude
+   the entire affected mark. Check the remaining paths again.
 3. **Cancel** starts focused. Press `Esc` to cancel. To delete permanently,
    use → or `Tab` to focus **Delete**, wait for that focus to appear, then
    press `Enter`.
-4. Press `x` to request a stop. An operation in progress may finish. Stopping or
-   hitting an error leaves earlier deletions in place. An uncertain result
-   can mean an entry was deleted even if the report confirms zero removals.
+4. If a removal is denied and Sweep verifies that the original entry
+   remains, it keeps the affected branch and can still delete other
+   confirmed entries. Check **Partially completed** for the paths and
+   reasons. Other errors or uncertainty stop the batch.
+5. Press `x` to request a stop. An operation in progress may finish.
+   Earlier deletions are permanent. An uncertain result can mean an entry
+   was deleted even if the report confirms zero removals.
 
 Press `1` in the report to browse while Sweep refreshes. Sizes are
-estimates during refresh and hidden if it fails. Press `V` to reopen the
-report or `r` to retry a failed refresh. Each batch needs a fresh confirmation.
+estimates during refresh and hidden if it fails. You can edit unfinished
+marks in `4` Selection. Only marks verified at the same path survive
+refresh. Check `D` in Selection for dropped marks. Press `V` to reopen
+the report or `r` to retry a failed scan. Sweep never retries deletion
+automatically. Press `W` to review current contents and confirm again.
 See the [manual Sweep walkthrough](docs/tui.md#manual-sweep).
 
 </details>

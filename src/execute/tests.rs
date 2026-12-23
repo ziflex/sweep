@@ -2,6 +2,8 @@ use super::*;
 use crate::platform::Meta;
 use crate::storage::{ChildSpec, ScanBuilder, ScanInfo};
 
+mod continuation;
+
 const TOP: AllocId = AllocId {
     dev: 1,
     ino: 99,
@@ -15,6 +17,7 @@ fn tree(kind: Kind, state: State, mount: bool) -> Arc<ScanResult> {
         ino: 1,
         btime: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         ..Meta::default()
     };
     let file = Meta {
@@ -86,6 +89,140 @@ fn ready() -> Request {
 }
 
 #[test]
+fn read_only_subtrees_preserve_home_checks_on_both_platforms() {
+    fn child<'a>(name: &'a [u8], meta: &'a Meta) -> ChildSpec<'a> {
+        ChildSpec {
+            name,
+            kind: meta.kind,
+            meta: Some(meta),
+            state: State::Scanned,
+        }
+    }
+
+    let mut b = ScanBuilder::new();
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        kind: Kind::Dir,
+        mode: 0o755,
+        ..Meta::default()
+    };
+    let root = b.add_tree(b"/build", &dir, State::Scanned).unwrap();
+    b.root_parents.insert(root, [TOP].into());
+    let locked = Meta {
+        ino: 2,
+        mode: 0o555,
+        ..dir
+    };
+    let empty = Meta { ino: 3, ..locked };
+    let file = Meta {
+        ino: 4,
+        kind: Kind::File,
+        mode: 0o444,
+        nlink: 1,
+        ..dir
+    };
+    let missing = Meta {
+        ino: 5,
+        mode: 0,
+        mode_missing: true,
+        ..dir
+    };
+    let archive = b
+        .add_children(
+            root,
+            [
+                child(b"archive", &locked),
+                child(b"empty", &empty),
+                child(b"file", &file),
+                child(b"unknown", &missing),
+            ],
+        )
+        .unwrap();
+    let kept = b
+        .add_children(archive, [child(b"kept", &Meta { ino: 6, ..file })])
+        .unwrap();
+    let other = b
+        .add_children(NodeId(4), [child(b"other", &Meta { ino: 7, ..file })])
+        .unwrap();
+    let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+    let cancel = CancelToken::new();
+
+    for protection in [Protection::Darwin, Protection::Linux] {
+        let marks = Selection::capture(&scan, 1, &[root, kept].into());
+        let Preparation::Blocked(blocked) =
+            Request::prepare_with(scan.clone(), marks, protection, &cancel, |_| {}).unwrap()
+        else {
+            panic!("read-only subtree approved")
+        };
+        assert_eq!(blocked.groups.len(), 1);
+        assert!(blocked.groups[0].split);
+        assert_eq!(blocked.groups[0].findings[0].node, archive);
+        assert_eq!(blocked.remaining, [NodeId(2), NodeId(3), NodeId(4)].into());
+        assert_eq!(blocked.remaining_roots, 3);
+
+        let split = split_roots(&blocked.groups).collect();
+        let marks = Selection::reduced(&scan, 2, &blocked.remaining, &split);
+        let req = Request::prepare(scan.clone(), marks.clone(), protection, &cancel).unwrap();
+        assert_eq!(req.order, [NodeId(2), NodeId(3), other, NodeId(4)]);
+        assert_eq!(req.roots, [NodeId(2), NodeId(3), NodeId(4)]);
+        assert_eq!(req.selected.split_roots, [root]);
+        assert_eq!(
+            req.protect_home(Path::new("/build/user"), TOP, &cancel),
+            Err(Error::Protected)
+        );
+        let alias = scan.node(archive).object_id().unwrap();
+        assert_eq!(
+            req.protect_home(Path::new("/elsewhere"), alias, &cancel),
+            Err(Error::Protected)
+        );
+        assert_eq!(
+            req.protect_home(Path::new("/elsewhere"), TOP, &cancel),
+            Ok(())
+        );
+
+        // The same ids without the split mark are another selection.
+        let bare = Selection::capture(&scan, 2, &blocked.remaining);
+        let mut fake = Fake::default();
+        let r = run(
+            AuthorizedRequest::fixture(req),
+            &bare,
+            &mut fake,
+            &cancel,
+            |_| {},
+        );
+        assert_eq!(r.stopped, Some((None, Error::Stale.into())));
+        assert!(r.attempts().is_empty() && fake.trace.is_empty() && fake.roots.is_empty());
+
+        // With the exact split selection, the original root is checked
+        // before any sibling can acquire a step.
+        let mut fake = Fake {
+            reject_root: Some((root, Error::ProtectedAlias.into())),
+            ..Fake::default()
+        };
+        let req = Request::prepare(scan.clone(), marks.clone(), protection, &cancel).unwrap();
+        let r = run(
+            AuthorizedRequest::fixture(req),
+            &marks,
+            &mut fake,
+            &cancel,
+            |_| {},
+        );
+        assert_eq!(r.stopped, Some((Some(root), Error::ProtectedAlias.into())));
+        assert_eq!(fake.roots, [(root, 1)]);
+        assert!(r.attempts().is_empty());
+
+        let mut foreign = marks;
+        foreign.split_roots.push(NodeId(scan.len() as u32));
+        assert_eq!(
+            Request::prepare(scan.clone(), foreign, protection, &cancel).unwrap_err(),
+            Error::Stale
+        );
+    }
+}
+
+#[test]
 fn exact_namespace_and_postorder() {
     let req = ready();
     assert_eq!(req.roots, [NodeId(1), NodeId(2)]);
@@ -141,6 +278,7 @@ fn protected_tree(panic: bool) -> Arc<ScanResult> {
     let mut b = ScanBuilder::new();
     let dir = Meta {
         kind: Kind::Dir,
+        mode: 0o755,
         dev: 1,
         ino: 1,
         btime: 1,
@@ -266,6 +404,7 @@ fn unknown_parent_identity_refuses_the_whole_request() {
         let mut b = ScanBuilder::new();
         let dir = Meta {
             kind: Kind::Dir,
+            mode: 0o755,
             dev: 1,
             ino: 1,
             btime: 1,
@@ -462,6 +601,7 @@ fn requests_carry_the_policy_that_prepared_them() {
     let mut b = ScanBuilder::new();
     let dir = Meta {
         kind: Kind::Dir,
+        mode: 0o755,
         dev: 1,
         ino: 1,
         btime: 1,
@@ -531,6 +671,7 @@ fn requests_carry_the_policy_that_prepared_them() {
 enum Visit {
     Begin,
     Enter(NodeId),
+    Keep(NodeId),
     Verify(NodeId),
     Remove(NodeId),
 }
@@ -539,6 +680,9 @@ enum Visit {
 struct Fake {
     trace: Vec<Visit>,
     reject: Option<(NodeId, InspectionFailure)>,
+    reject_check: Option<(NodeId, BindingCheck, Error)>,
+    scripted: HashMap<NodeId, Attempt>,
+    panic_on: Option<NodeId>,
     inspected: usize,
     calls: usize,
     fail: Option<Observation>,
@@ -570,14 +714,27 @@ impl Backend for Fake {
         }
     }
 
-    fn enter_directory(
+    fn inspect_directory(
         &mut self,
         _: &ScanResult,
         n: Node<'_>,
+        purpose: BindingCheck,
         _: &CancelToken,
     ) -> Result<(), InspectionFailure> {
         assert!(n.is_dir());
-        self.trace.push(Visit::Enter(n.id()));
+        self.trace.push(match purpose {
+            BindingCheck::Enter => Visit::Enter(n.id()),
+            BindingCheck::Verify => Visit::Keep(n.id()),
+            BindingCheck::Remove => panic!("inspection cannot request removal"),
+        });
+
+        if let Some((id, check, e)) = self.reject_check
+            && id == n.id()
+            && purpose == check
+        {
+            return Err(e.into());
+        }
+
         self.inspected += 1;
         if let Some(reason) = self.veto {
             return Err(reason.into());
@@ -595,6 +752,15 @@ impl Backend for Fake {
         self.last = Some(id);
         self.trace.push(Visit::Remove(id));
         self.calls += 1;
+
+        if self.panic_on == Some(id) {
+            panic!("in-flight call lost its return");
+        }
+
+        if let Some(&attempt) = self.scripted.get(&id) {
+            return Ok(attempt);
+        }
+
         let observed = if self.calls == 2 {
             self.fail.unwrap_or(Observation::Absent)
         } else {
@@ -681,7 +847,7 @@ fn every_root_is_checked_before_the_first_step() {
         assert_eq!(r.stopped, Some((Some(target), failure)));
         assert_eq!(fake.trace, [Visit::Begin]);
         assert_eq!((fake.calls, fake.inspected), (0, 0));
-        assert!(r.attempts.is_empty() && !r.partial());
+        assert!(r.attempts().is_empty() && !r.partial());
         assert_eq!(r.unattempted().len(), 4);
     }
 }
@@ -711,7 +877,8 @@ fn whole_request_veto_and_cooperative_stop() {
             &token,
             |p| {
                 assert_eq!(p.total, 4);
-                if p.phase == Phase::Removing && p.removed == stop {
+
+                if p.phase == Phase::Removing && p.counts.removed == stop {
                     token.cancel();
                 }
                 if p.phase == Phase::Finished {
@@ -721,7 +888,7 @@ fn whole_request_veto_and_cooperative_stop() {
         );
         assert_eq!(finished, 1);
         assert_eq!(fake.calls, if stop >= 5 { 0 } else { stop });
-        assert_eq!(r.removed + r.unattempted().len(), 4);
+        assert_eq!(r.counts().removed + r.unattempted().len(), 4);
         assert_eq!(
             r.stopped.map(|x| x.1.error),
             match stop {
@@ -755,8 +922,8 @@ fn distinguish_failure_and_uncertain_success() {
             |_| {},
         );
         assert!(r.partial());
-        assert_eq!(r.attempts.len(), 2);
-        assert_eq!(r.attempts[1].observed, observed);
+        assert_eq!(r.attempts().len(), 2);
+        assert_eq!(r.attempts()[1].observed, observed);
         assert_eq!(r.unattempted(), [NodeId(1), NodeId(2)]);
         assert_eq!(
             r.stopped,
@@ -782,6 +949,7 @@ fn branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix() {
         ino: 1,
         btime: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         ..Meta::default()
     };
     let mut ids = vec![];
@@ -832,7 +1000,7 @@ fn branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix() {
         assert_eq!(r.stopped, Some((Some(failed), Error::Changed.into())));
         if failed == a {
             assert_eq!(fake.trace, [Begin, Enter(first), Verify(a)]);
-            assert_eq!(r.removed, 0);
+            assert_eq!(r.counts().removed, 0);
             assert_eq!(r.unattempted(), [a, first, b, later]);
         } else {
             assert_eq!(
@@ -849,10 +1017,11 @@ fn branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix() {
                 ]
             );
             assert!(r.partial());
-            assert_eq!(r.removed, 2);
+            assert_eq!(r.counts().removed, 2);
             assert_eq!(r.unattempted(), [b, later]);
         }
-        assert_eq!(r.attempts.len(), r.removed);
+
+        assert_eq!(r.attempts().len(), r.counts().removed);
     }
 }
 
@@ -906,6 +1075,7 @@ fn unverifiable_ancestry_blocks_only_its_group() {
         ino: 1,
         btime: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         ..Meta::default()
     };
     let file = |ino| Meta {
@@ -1037,6 +1207,7 @@ fn home_protection_matches_identity_or_enclosing_path() {
         ino: 1,
         btime: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         ..Meta::default()
     };
     let mut b = ScanBuilder::new();
@@ -1239,6 +1410,7 @@ fn only_attested_epoch_files_and_directories_are_reviewable() {
         dev: 1,
         ino: 1,
         kind: Kind::Dir,
+        mode: 0o755,
         btime: 1,
         ..Meta::default()
     };
@@ -1311,6 +1483,7 @@ fn epoch_links_must_agree_even_when_only_one_is_marked() {
                 b"/r",
                 &Meta {
                     kind: Kind::Dir,
+                    mode: 0o755,
                     ino: 2,
                     btime: 1,
                     ..file
@@ -1344,6 +1517,7 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     let mut b = ScanBuilder::new();
     let dir = Meta {
         kind: Kind::Dir,
+        mode: 0o755,
         dev: 1,
         ino: 1,
         btime: 1,

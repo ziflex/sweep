@@ -343,11 +343,13 @@ jobs:
             execute::linux_fixtures::changes_protection_and_interruption \
             execute::linux_fixtures::symlinked_home_protects_every_spelling \
             execute::linux_fixtures::mount_lab_preserves_collisions \
+            execute::linux_fixtures::permission_denial_boundaries \
             execute::linux_fixtures::permission_and_unsupported_object \
             execute::linux_fixtures::direct_roots_verify_parent_before_first_effect \
             execute::linux_fixtures::wide_tree_and_deterministic_order \
             execute::linux_fixtures::later_replacement_keeps_confirmed_prefix_and_unattempted_suffix \
             execute::linux_fixtures::interactive_changed_ancestor \
+            execute::linux_fixtures::interactive_permission_denial \
             execute::linux_fixtures::interactive_review_remaining \
             execute::linux_fixtures::interactive_native_sweep; do
             grep -q "test $t ... ok" "$RUNNER_TEMP/native.log" || { echo "::error::$t did not pass"; exit 1; }

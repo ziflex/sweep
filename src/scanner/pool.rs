@@ -83,6 +83,7 @@ pub(crate) enum Msg {
         result: Result<Resolved, FsError>,
         ancestors: Vec<(FileId, i64)>,
         parent_mount: Option<u64>,
+        parent_mode: Option<u16>,
     },
     Dir {
         node: NodeId,
@@ -333,6 +334,7 @@ fn worker<P: Provider>(p: &P, rx: &Receiver<Job>, live: &AtomicUsize, busy: &Ato
                 result: Err(internal_error()),
                 ancestors: Vec::new(),
                 parent_mount: None,
+                parent_mode: None,
             }),
             JobKind::Dir { node, .. } => Some(Msg::Dir {
                 node: *node,
@@ -368,6 +370,8 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
             };
             let mut ancestors = Vec::new();
             let mut parent_mount = None;
+            let mut parent_mode = None;
+
             if let Ok(r) = &result {
                 let mut cur: Option<&Path> = r.path.parent();
                 while let Some(a) = cur {
@@ -376,6 +380,8 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
                     }
                     if let Ok((m, mount)) = p.lstat_with_mount(a) {
                         if Some(a) == r.path.parent() && m.kind == crate::platform::Kind::Dir {
+                            parent_mode = (!m.mode_missing).then_some(m.mode);
+
                             // Resolution and the ancestor walk must agree.
                             parent_mount =
                                 mount.filter(|&id| id != 0 && Some(id) == resolved_mount);
@@ -397,6 +403,7 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
                 result,
                 ancestors,
                 parent_mount,
+                parent_mode,
             })
         }
         JobKind::Dir { node, path, expect } => {

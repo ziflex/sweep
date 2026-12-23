@@ -15,11 +15,18 @@ mod fixtures;
 mod linux_fixtures;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod mount_paths;
+mod outcome;
+mod permissions;
 mod protection;
 #[cfg(test)]
 mod tests;
+mod traversal;
 
+pub(crate) use outcome::{
+    Attempt, Counts, Observation, Outcome, Report, Status, permission_denied,
+};
 pub(crate) use protection::Protection;
+use traversal::run;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
@@ -43,6 +50,7 @@ pub(crate) enum Error {
     #[cfg(target_os = "linux")]
     MountTable,
     Boundary,
+    ReadOnlyDirectory,
     Unsupported,
     Cancelled,
     Io(i32),
@@ -65,19 +73,44 @@ pub(crate) struct Selection {
     scan: ScanIdentity,
     revision: u64,
     ids: BTreeSet<NodeId>,
+    // Marks that `ids` replaced with their siblings. They stay in place,
+    // but still take part in the home and alias checks.
+    split_roots: Vec<NodeId>,
 }
 
 impl Selection {
-    pub(crate) fn matches(&self, scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> bool {
-        &self.scan == scan.identity() && self.revision == revision && &self.ids == ids
-    }
-
     pub(crate) fn capture(scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> Self {
         Self {
             scan: scan.identity().clone(),
             revision,
             ids: ids.clone(),
+            split_roots: Vec::new(),
         }
+    }
+
+    /// Splitting a mark into siblings must not turn a home or a protected
+    /// alias into an ordinary selection. Capture the split marks with the
+    /// ids that replace them: preparation then retains the original checks,
+    /// and dispatch refuses a selection that lost them.
+    pub(crate) fn reduced(
+        scan: &ScanResult,
+        revision: u64,
+        ids: &BTreeSet<NodeId>,
+        split_roots: &BTreeSet<NodeId>,
+    ) -> Self {
+        Self {
+            split_roots: split_roots.iter().copied().collect(),
+            ..Self::capture(scan, revision, ids)
+        }
+    }
+
+    pub(crate) fn matches(&self, scan: &ScanResult, revision: u64, ids: &BTreeSet<NodeId>) -> bool {
+        &self.scan == scan.identity() && self.revision == revision && &self.ids == ids
+    }
+
+    /// Every root the home and alias checks cover, split marks first.
+    fn guarded<'a>(&'a self, roots: &'a [NodeId]) -> impl Iterator<Item = NodeId> + 'a {
+        self.split_roots.iter().chain(roots).copied()
     }
 }
 
@@ -93,6 +126,7 @@ pub(crate) struct Request {
     // Enter each directory immediately before its first postorder operation.
     // Nested directories may share an offset, outermost first.
     enter: Vec<(usize, NodeId)>,
+    // The selected directories and every directory below a split mark.
     directories: HashSet<crate::platform::FileId>,
 }
 
@@ -152,6 +186,8 @@ pub(crate) struct Finding {
 pub(crate) struct BlockedGroup {
     pub root: NodeId,
     pub findings: Vec<Finding>,
+    /// The reduced review contains siblings from inside this mark.
+    pub split: bool,
 }
 
 #[derive(Debug)]
@@ -159,6 +195,11 @@ pub(crate) struct Blockers {
     pub groups: Vec<BlockedGroup>,
     pub remaining: BTreeSet<NodeId>,
     pub remaining_roots: usize,
+}
+
+/// The marks that a reduced review replaces with their siblings.
+pub(crate) fn split_roots(groups: &[BlockedGroup]) -> impl Iterator<Item = NodeId> {
+    groups.iter().filter(|g| g.split).map(|g| g.root)
 }
 
 #[derive(Debug)]
@@ -199,7 +240,8 @@ impl Request {
         }) {
             return Err(Error::Protected);
         }
-        for &root in &self.roots {
+
+        for root in self.selected.guarded(&self.roots) {
             check(cancel)?;
             if home.starts_with(self.scan.node(root).path()) {
                 return Err(Error::Protected);
@@ -237,7 +279,11 @@ impl Request {
     ) -> Result<Preparation, InspectionFailure> {
         check(cancel)?;
         if &selected.scan != scan.identity()
-            || selected.ids.iter().any(|id| id.index() >= scan.len())
+            || selected
+                .ids
+                .iter()
+                .chain(&selected.split_roots)
+                .any(|id| id.index() >= scan.len())
         {
             return Err(Error::Stale.into());
         }
@@ -257,6 +303,7 @@ impl Request {
         let mut effective = Vec::new();
         let mut groups = Vec::new();
         let mut remaining = BTreeSet::new();
+        let mut sibling_roots = 0;
         let mut marks = Vec::new();
         // Include invalid nodes when testing attachment conflicts. A gap in
         // a skipped tree must never promote a separate observation within it.
@@ -296,6 +343,8 @@ impl Request {
             // records every node for the overlap and panic checks.
             let vetoed = veto.is_some();
             let mut findings = Vec::new();
+            let mut read_only = false;
+
             if !vetoed && let Some(failure) = unverified_ancestor(&scan, root, cancel)? {
                 findings.push(Finding {
                     node: id,
@@ -338,6 +387,7 @@ impl Request {
                     });
                 }
                 if node.is_dir() {
+                    read_only |= permissions::blocks_contents(node);
                     enter.push((order.len(), n));
                     stack.push((n, true));
                     stack.extend(node.children().rev().map(|child| (child, false)));
@@ -345,13 +395,30 @@ impl Request {
                     order.push(n);
                 }
             }
+
+            // Structural blockers always keep their whole group. A mode
+            // observation must never hide a failed check deeper in the tree.
+            let mut split = false;
+
+            if findings.is_empty() && (read_only || root.parent_has_no_write_bits()) {
+                let before = remaining.len();
+                findings = permissions::partition(&scan, root, &mut remaining, cancel)?;
+                let added = remaining.len() - before;
+                sibling_roots += added;
+                split = added > 0;
+            }
+
             if findings.is_empty() {
                 effective.push(id);
                 remaining.extend(marks.drain(..));
             } else {
                 marks.clear();
                 findings.sort_by_cached_key(|f| locate::path_of(&scan, f.node));
-                groups.push(BlockedGroup { root: id, findings });
+                groups.push(BlockedGroup {
+                    root: id,
+                    findings,
+                    split,
+                });
             }
         }
         check_isolation(&scan, covered, &dirs, &scope, cancel)?;
@@ -360,12 +427,16 @@ impl Request {
             return Ok(Preparation::Blocked(Blockers {
                 groups,
                 remaining,
-                remaining_roots: effective.len(),
+                remaining_roots: effective.len() + sibling_roots,
             }));
         }
         if remaining != selected.ids {
             return Err(Error::Stale.into());
         }
+
+        // Only now: a retained ancestor is not an overlapping selection.
+        add_split_directories(&scan, &selected.split_roots, &mut dirs, cancel)?;
+
         Ok(Preparation::Ready(Self {
             scan,
             selected,
@@ -376,6 +447,36 @@ impl Request {
             directories: dirs,
         }))
     }
+}
+
+// Protect the whole original tree by identity without adding operations or
+// counting kept entries in the totals.
+fn add_split_directories(
+    scan: &ScanResult,
+    split_roots: &[NodeId],
+    dirs: &mut HashSet<crate::platform::FileId>,
+    cancel: &CancelToken,
+) -> Result<(), Error> {
+    let mut stack = split_roots.to_vec();
+
+    while let Some(id) = stack.pop() {
+        check(cancel)?;
+        let dir = scan.node(id);
+
+        // A directory already present was selected with all its contents.
+        if !dirs.insert(dir.file_id()) {
+            continue;
+        }
+
+        for child in dir.children() {
+            check(cancel)?;
+            if scan.node(child).is_dir() {
+                stack.push(child);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 // Whether each unmarked ancestor is itself covered by a mark.
@@ -561,21 +662,6 @@ pub(crate) fn parent_id(scan: &ScanResult, n: Node<'_>) -> Result<AllocId, Error
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Observation {
-    Absent,
-    Remains,
-    Changed,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Attempt {
-    pub(crate) call: Result<(), i32>,
-    pub(crate) observed: Observation,
-    pub(crate) uncertainty: Option<Error>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Removing,
     Finished,
@@ -585,30 +671,27 @@ pub(crate) enum Phase {
 pub(crate) struct Progress {
     pub(crate) phase: Phase,
     pub(crate) current: Option<NodeId>,
-    pub(crate) removed: usize,
+    pub(crate) counts: Counts,
     pub(crate) total: usize,
 }
 
-#[derive(Debug)]
-pub(crate) struct Report {
-    pub(crate) request: Request,
-    // The first N entries in inclusive postorder were attempted. The
-    // remainder is unattempted, never presumed still present.
-    pub(crate) attempts: Vec<Attempt>,
-    pub(crate) stopped: Option<(Option<NodeId>, InspectionFailure)>,
-    pub(crate) removed: usize,
-    // A panic inside apply can prevent the adapter from returning an
-    // observation. Never count this entry as definitely unattempted.
-    pub(crate) interrupted_step: Option<NodeId>,
+/// Compare two observations of the same name around a failed call.
+/// Reads may change access time. Even for a hard link, a denial cannot
+/// explain another change to ctime or link count.
+pub(crate) fn same_entry(before: crate::platform::Meta, after: crate::platform::Meta) -> bool {
+    crate::platform::Meta {
+        atime: after.atime,
+        ..before
+    } == after
 }
 
-impl Report {
-    pub(crate) fn partial(&self) -> bool {
-        self.removed != 0 && self.stopped.is_some()
-    }
-    pub(crate) fn unattempted(&self) -> &[NodeId] {
-        &self.request.order[self.attempts.len() + usize::from(self.interrupted_step.is_some())..]
-    }
+/// Only Enter checks the reviewed membership. Remove requires emptiness.
+/// Verify binds an already checked name again without enumerating it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingCheck {
+    Enter,
+    Remove,
+    Verify,
 }
 
 /// Only this module can construct the non-cloneable, single-name capability.
@@ -638,10 +721,11 @@ pub(crate) trait Backend {
     ) -> Result<(), InspectionFailure> {
         Ok(())
     }
-    fn enter_directory(
+    fn inspect_directory(
         &mut self,
         scan: &ScanResult,
         n: Node<'_>,
+        purpose: BindingCheck,
         cancel: &CancelToken,
     ) -> Result<(), InspectionFailure>;
     // Err is only for stops before dispatch. Once issued, preserve the return.
@@ -724,87 +808,10 @@ pub(crate) fn confirmed(
     let grant = AuthorizedRequest::interactive(request, decision);
     match backend {
         Ok(mut backend) => run(grant, current, &mut *backend, cancel, progress),
-        Err(reason) => Report {
-            request: grant.consume(),
-            attempts: Vec::new(),
-            removed: 0,
-            stopped: Some((None, reason.into())),
-            interrupted_step: None,
-        },
+        Err(reason) => {
+            let mut report = Report::new(grant.consume());
+            report.stopped = Some((None, reason.into()));
+            report
+        }
     }
-}
-
-fn run(
-    grant: AuthorizedRequest,
-    current: &Selection,
-    backend: &mut dyn Backend,
-    cancel: &CancelToken,
-    mut progress: impl FnMut(Progress),
-) -> Report {
-    let request = grant.consume();
-    let total = request.order.len();
-    let mut attempts = Vec::with_capacity(total);
-    let mut state = Progress {
-        phase: Phase::Removing,
-        current: None,
-        removed: 0,
-        total,
-    };
-    let mut interrupted_step = None;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || -> Result<(), InspectionFailure> {
-            if &request.selected != current {
-                return Err(Error::Stale.into());
-            }
-            check(cancel)?;
-            backend.begin(&request, cancel)?;
-            let scan = &request.scan;
-            // A refusal here names its root and leaves every step unattempted.
-            for &root in &request.roots {
-                state.current = Some(root);
-                check(cancel)?;
-                backend.check_root(scan, scan.node(root), cancel)?;
-            }
-            let mut entries = request.enter.iter().peekable();
-            for (index, &id) in request.order.iter().enumerate() {
-                while let Some(&(_, dir)) = entries.next_if(|(at, _)| *at == index) {
-                    state.current = Some(dir);
-                    progress(state);
-                    check(cancel)?;
-                    backend.enter_directory(scan, scan.node(dir), cancel)?;
-                }
-                state.current = Some(id);
-                progress(state);
-                check(cancel)?;
-                interrupted_step = Some(id);
-                let attempt = backend.apply(Step { scan, id }, cancel);
-                interrupted_step = None;
-                let attempt = attempt?;
-                attempts.push(attempt);
-                attempt.call.map_err(Error::Io)?;
-                if let Some(reason) = attempt.uncertainty {
-                    return Err(reason.into());
-                }
-                if attempt.observed != Observation::Absent {
-                    return Err(Error::Uncertain.into());
-                }
-                state.removed += 1;
-            }
-            Ok(())
-        },
-    ))
-    .unwrap_or(Err(Error::Internal.into()));
-    let report = Report {
-        interrupted_step,
-        request,
-        attempts,
-        removed: state.removed,
-        stopped: result.err().map(|err| (state.current, err)),
-    };
-    progress(Progress {
-        phase: Phase::Finished,
-        current: None,
-        ..state
-    });
-    report
 }

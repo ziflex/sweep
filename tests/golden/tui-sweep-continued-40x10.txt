@@ -1,0 +1,10 @@
+ Sweep report
+ Partially completed
+ 5 confirmed removed · 1 failed call ·
+ 1 skipped · 3 kept · 0 uncertain · 0
+ unattempted
+ Permission denied (EACCES) · /r/build/
+ cache/locked/a · original entry
+ Enter opens Overview · Space to mark
+ Measurements refreshed           1 / 13
+ ↑↓ scroll  1 Overview  Esc back  q quit

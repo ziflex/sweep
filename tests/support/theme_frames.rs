@@ -349,7 +349,7 @@ fn explorer_and_confirmation() {
     accept(&mut t);
     finished(&mut t);
     let [_, _, dark, light] = frames(&mut t, "");
-    assert!(screen_text(&dark).contains("0 confirmed removed · 1 failed calls"));
+    assert!(screen_text(&dark).contains("0 confirmed removed · 1 failed call"));
     assert_eq!(dark[(1, 1)].fg, Rgb(255, 151, 143));
     assert_eq!(light[(1, 1)].fg, Rgb(179, 27, 52));
 }
