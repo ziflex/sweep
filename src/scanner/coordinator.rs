@@ -946,6 +946,11 @@ impl<'a> Coordinator<'a> {
 
     fn finish(mut self, interrupted: bool) -> ScanResult {
         self.settle_aliases();
+
+        // Alias settlement is the last use of directory claims. Release
+        // them before the builder allocates its traversal order and stats.
+        drop(self.visited);
+
         let Coordinator {
             roots,
             b,

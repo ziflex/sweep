@@ -762,7 +762,39 @@ fn directory_renamed_then_cancelled_is_not_scanned_at_its_new_path() {
     drop((gate_sub, gate_later));
 }
 
-/// Control for the two tests above: when the path that claimed a directory
+/// All three names occur in one sorted listing. Only the first owns the
+/// directory and its partial contents, but all three lack full coverage.
+#[test]
+fn every_alias_inherits_a_partial_directory_read() {
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/a/one", 1, 4096)
+            .file("/r/a/two", 1, 4096)
+            .link("/r/a", "/r/b")
+            .link("/r/a", "/r/c")
+            .fail_listing_after("/r/a", 1, libc::EIO);
+        fs.modify("/r/a", 512);
+
+        let r = run(fs, &["/r"], workers);
+        let owner = r.node(find(&r, "/r/a"));
+        assert_eq!(owner.state(), State::Unreadable);
+        assert_eq!(owner.child_count(), 1);
+
+        for path in ["/r/b", "/r/c"] {
+            let alias = r.node(find(&r, path));
+            assert_eq!(alias.state(), State::Unreadable);
+            assert_eq!(alias.stats().allocated, 0);
+            assert!(!alias.counted());
+        }
+
+        let totals = r.totals();
+        assert_eq!((totals.dirs, totals.files, totals.unreadable), (1, 1, 3));
+        assert_eq!((totals.allocated, totals.unique), (4608, 4608));
+        assert!(!r.complete());
+    }
+}
+
+/// Control for the tests above: when the path that claimed a directory
 /// was read, the second path stays a policy skip and every total is exact.
 /// Which of two paths reads a shared directory follows the order their
 /// parents were listed in. The totals do not.
