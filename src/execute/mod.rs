@@ -91,16 +91,15 @@ impl Selection {
     /// Splitting a mark into siblings must not turn a home or a protected
     /// alias into an ordinary selection. Capture the split marks with the
     /// ids that replace them: preparation then retains the original checks,
-    /// and dispatch refuses a selection that lost them. `scan` is the one
-    /// that produced `groups`.
+    /// and dispatch refuses a selection that lost them.
     pub(crate) fn reduced(
         scan: &ScanResult,
         revision: u64,
         ids: &BTreeSet<NodeId>,
-        groups: &[BlockedGroup],
+        split_roots: &BTreeSet<NodeId>,
     ) -> Self {
         Self {
-            split_roots: groups.iter().filter(|g| g.split).map(|g| g.root).collect(),
+            split_roots: split_roots.iter().copied().collect(),
             ..Self::capture(scan, revision, ids)
         }
     }
@@ -196,6 +195,11 @@ pub(crate) struct Blockers {
     pub groups: Vec<BlockedGroup>,
     pub remaining: BTreeSet<NodeId>,
     pub remaining_roots: usize,
+}
+
+/// The marks that a reduced review replaces with their siblings.
+pub(crate) fn split_roots(groups: &[BlockedGroup]) -> impl Iterator<Item = NodeId> {
+    groups.iter().filter(|g| g.split).map(|g| g.root)
 }
 
 #[derive(Debug)]

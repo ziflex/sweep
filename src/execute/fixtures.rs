@@ -911,15 +911,30 @@ fn permission_and_unsupported_object() {
                 t.chars("s");
                 assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
                 assert!(t.render().contains("1 entry · 1 root"));
-                confirm(&mut t);
-                assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
-                let screen = t.render();
-                assert!(
-                    screen.contains("Rejected before mutation") && screen.contains("1 unattempted"),
-                    "{screen}"
-                );
-                assert_eq!(fs::read(&notes).unwrap(), b"home");
-                assert_eq!(fs::read(kept.join("item")).unwrap(), b"home");
+
+                // The refused mark survives the refresh. A second review of
+                // it must repeat the home check.
+                for retry in [false, true] {
+                    if retry {
+                        assert!(t.settle());
+                        t.key(ratatui::crossterm::event::KeyCode::Esc);
+                        t.render();
+                        t.chars("W");
+                        assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+                    }
+
+                    confirm(&mut t);
+                    assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+                    let screen = t.render();
+                    assert!(
+                        screen.contains("Rejected before mutation")
+                            && screen.contains("1 unattempted"),
+                        "{screen}"
+                    );
+                    assert_eq!(t.app().selection.set.len(), 1);
+                    assert_eq!(fs::read(&notes).unwrap(), b"home");
+                    assert_eq!(fs::read(kept.join("item")).unwrap(), b"home");
+                }
             }
 
             fs::set_permissions(&kept, fs::Permissions::from_mode(0o755)).unwrap();

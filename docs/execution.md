@@ -135,14 +135,21 @@ folder, change its mode outside Sweep and rescan.
 Pressing `s` replaces ordinary marks with the remaining roots and marks
 through the normal revision and accounting update. A fresh worker job
 recomputes the request, totals and warnings for exactly those marks from
-the same scan. The captured selection records each split mark with the marks
+the same scan. The selection records each split folder with the marks
 that replace it. Preparation keeps the original home identity, enclosing
 path and root alias checks for it, and dispatch refuses a selection that
-does not name the same split marks. Only the reduced marks can supply
+does not name the same split folders. Only the reduced marks can supply
 removal steps. Skipped groups stay visible above the reduced review.
 Cancelling or leaving for Selection or Rescan restores the original
 marks with a new revision only if the same scan, revision and reduced
 membership still match. A newer edit wins.
+
+A split folder stays recorded as long as any mark remains below it. This
+holds through a refusal, a stop, the refresh and any later rescan, so every
+new review of those marks **repeats the folder's checks**. Unmarking the
+last of them or clearing the selection releases it. A rescan carries the
+folder by path and identity like a mark. If it no longer matches or no
+longer encloses a mark, that mark is dropped with a reason.
 
 Live account, volume and drift failures stop the confirmed request.
 The only exception to stopping on an error is a
@@ -514,7 +521,8 @@ and report replay. They confer no authority. A pre-dispatch rejection
 still leaves the original marks available and starts no refresh.
 
 Only the explicit marks bound to that confirmation can carry forward.
-After `s` these are the reduced marks, including any offered siblings.
+After `s` these are the reduced marks, including any offered siblings, with
+the checks of [the folders they replaced](#read-only-blocker-collection).
 Keep failed, skipped, retained and unattempted marks, including partially
 completed folders. Omit confirmed removals even if the path reappears.
 Withhold any mark on or above an uncertain effect.
@@ -626,7 +634,8 @@ contents and link count on disk independently of scanner output.
 same sandbox. A nested FIFO blocks one group in the snapshot. The test
 checks the removed sibling, skipped entries, sentinel, replay and refresh.
 `permission_and_unsupported_object` also uses both readers to keep a nested
-`0555` folder, remove its sibling and refuse a split account home.
+`0555` folder, remove its sibling and refuse a split account home twice, before
+and after the refresh.
 `interactive_permission_denial` runs the [ten-entry example](#verified-permission-denials)
 with both readers. The fixture checks the exact calls, on-disk identities
 and contents, refreshed selection and the entire replayed receipt.
@@ -763,7 +772,7 @@ cases use a synthetic account home with the real account checks.
 | `changes_protection_and_interruption` | A replaced or substituted entry, a moved directory, a symlink inserted or an ancestor swapped above the parent, a missing entry, edited contents, mode and time drift, a late child, a case-variant name, cancellation before and during the operation, and a new child or a concurrent edit after the first removal (a partial result). The home and a directory enclosing it are refused before the first effect. |
 | `symlinked_home_protects_every_spelling` | The configured home has a symlinked parent and a final symlink. Marking either link, the destination or an enclosing folder stops the whole request. An ordinary file inside the home and an unrelated link remain eligible. |
 | `mount_lab_preserves_collisions` | A pre-existing grant directory or sentinel survives partial setup. The supervisor cleans up only the entries it created. |
-| `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. Splitting the account home is refused before the first effect. |
+| `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. Splitting the account home is refused before the first effect, and so is a second review of the marks that survive the refresh. |
 | `interactive_permission_denial` | The ten reviewed entries, six calls, five confirmed removals, surviving identities and contents, one refreshed mark and an identical receipt on replay. |
 | `permission_denial_boundaries` | Entry, parent stamp and home changes during postchecks. Cancellation, a new child, an edit or replacement after denial. Cross-branch hard links, multiple denied branches, a denied directory removal and independently denied roots sharing a parent. |
 | `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |

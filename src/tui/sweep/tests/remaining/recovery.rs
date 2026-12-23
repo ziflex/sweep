@@ -200,7 +200,7 @@ fn late_receipt_cannot_replace_a_new_confirmed_request() {
 fn reduced_review_recovers_only_confirmed_sibling_marks() {
     let fs = workload();
     fs.set_mode("/r/build/cache/locked", 0o555);
-    let (mut t, _) = reviewed(&fs, Behavior::Fail(1));
+    let (mut t, log) = reviewed(&fs, Behavior::Fail(1));
     mark(&mut t, "/r/build/cache/locked/b");
     prepare(&mut t, "W", Page::Blocked);
     prepare(&mut t, "s", Page::Confirm);
@@ -210,7 +210,24 @@ fn reduced_review_recovers_only_confirmed_sibling_marks() {
     );
     accept(&mut t);
     finished(&mut t);
-    check_marks(&t, &["/r/build/cache/ok", "/r/build/z", "/r/other"]);
+    let kept = ["/r/build/cache/ok", "/r/build/z", "/r/other"];
+    check_marks(&t, &kept);
+
+    // A new review of the kept marks repeats the checks of the folder that
+    // was split. It adds no removal and no blocked group.
+    let mut expected = vec![(node(&t, "/r/build"), 0)];
+    expected.extend(kept.map(|p| (node(&t, p), 0)));
+    log.roots.lock().unwrap().clear();
+    log.attempts.lock().unwrap().clear();
+    t.render();
+    t.key(KeyCode::Esc);
+    let review = prepare(&mut t, "W", Page::Confirm);
+    assert!(review.contains("4 entries · 3 roots"), "{review}");
+    accept(&mut t);
+    finished(&mut t);
+    assert_eq!(*log.roots.lock().unwrap(), expected);
+    assert_eq!(log.attempts.lock().unwrap().len(), 2);
+    check_marks(&t, &["/r/build/z", "/r/other"]);
 }
 
 const DENIED: engine::Attempt = engine::Attempt {

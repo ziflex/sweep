@@ -586,7 +586,9 @@ for your system before use.
 7. **Edit unfinished marks.** Marks on failed, skipped, kept and
    unattempted entries stay selected, including folders with only some
    contents removed. After `s`, only the marks you confirmed can return.
-   Sweep withholds removed marks,
+   They stay subject to the checks of the folder they came from. If that
+   folder is or contains your home, Sweep refuses them every time. Unmark
+   them to start over. Sweep withholds removed marks,
    marks on or above uncertain effects and all marks if the report was
    lost. Open a location with Enter, use Space to mark or unmark and
    `4` to see Selection. Use `-` to unmark an entry or `U` to clear all.
@@ -819,6 +821,7 @@ tick (250 ms, only while a scan runs) ────────┘
   | not found, below an unreadable / not-scanned / skipped directory | | dropped | not examined by the rescan (root or parent unavailable, or rescan interrupted) |
   | its requested root is inaccessible, or the rescan was cancelled before the root was resolved or traversed | | dropped | not examined by the rescan (…) |
   | outside every requested root of the new scan (narrower rescan) | | dropped | outside the rescanned scope |
+  | found, but marked by **Review remaining** in a folder that no longer matches or encloses it | same | dropped | the folder kept around it could not be verified |
 
   *Requested scope versus materialized trees.* The new result has two kinds
   of evidence: its trees (what was listed and whether each listing
@@ -917,6 +920,9 @@ to find a listed file even when its size is unknown.
   invisible to a file walk.
 * On rescan the selection is carried only where the same path still names
   the same object (see reconciliation).
+* **Review remaining** marks the contents of a folder in its place. The
+  selection remembers that folder until nothing below it is marked, so
+  each new review [repeats its checks](execution.md#read-only-blocker-collection).
 * Selecting only changes session state. See [manual Sweep](#manual-sweep)
   for the distinct confirmation and execution steps.
 

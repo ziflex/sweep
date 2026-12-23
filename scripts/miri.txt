@@ -433,6 +433,7 @@ tui::reconcile::tests::partial_resolution_and_narrower_scopes
 tui::reconcile::tests::replacements_are_dropped
 tui::reconcile::tests::requests_map_aliased_roots
 tui::reconcile::tests::same_inode_under_a_different_parent_is_another_entry
+tui::reconcile::tests::split_folders_must_still_enclose_their_marks
 tui::reconcile::tests::unavailable_requested_roots_explain_their_entries
 tui::reconcile::tests::unchanged_entries_are_kept
 
@@ -731,7 +732,11 @@ tui::sweep::tests::refresh::volume_figures_require_a_fresh_lookup_after_manual_s
 tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
 tui::sweep::tests::remaining::direct_root_uses_its_recorded_parent_mode
 tui::sweep::tests::remaining::mixed_split_and_whole_blockers_explain_both
-tui::sweep::tests::remaining::split_marks_cannot_bypass_home_protection
+tui::sweep::tests::remaining::protection::a_replaced_split_folder_drops_the_marks_it_protected
+tui::sweep::tests::remaining::protection::cancellation_before_the_home_check_keeps_protection
+tui::sweep::tests::remaining::protection::edits_and_restored_reviews_keep_split_protection
+tui::sweep::tests::remaining::protection::split_marks_cannot_bypass_home_protection
+tui::sweep::tests::remaining::protection::split_protection_survives_a_failed_refresh_and_a_rescan
 tui::sweep::tests::remaining::recovery::every_denied_root_stays_selected_and_snapshot_exclusions_stay_out
 tui::sweep::tests::remaining::recovery::hard_link_names_survive_without_inheriting_marks_or_unique_estimates
 tui::sweep::tests::remaining::recovery::late_receipt_cannot_replace_a_new_confirmed_request

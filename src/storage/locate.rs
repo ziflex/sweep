@@ -73,16 +73,14 @@ pub fn descend_from(
     Ok(at)
 }
 
+/// The entries that enclose `id` in its tree, nearest first.
+pub fn ancestors(res: &ScanResult, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::successors(res.node(id).parent(), |&p| res.node(p).parent())
+}
+
 /// Whether `id` lies strictly below `ancestor`.
 pub fn is_below(res: &ScanResult, id: NodeId, ancestor: NodeId) -> bool {
-    let mut cur = res.node(id).parent();
-    while let Some(p) = cur {
-        if p == ancestor {
-            return true;
-        }
-        cur = res.node(p).parent();
-    }
-    false
+    ancestors(res, id).any(|p| p == ancestor)
 }
 
 /// A place where descent may start.

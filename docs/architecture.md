@@ -779,8 +779,10 @@ from individual confirmed removals, other outcomes and affected ancestor
 statistics. The UI shares it with list and selection queries over the
 same immutable arena. The projection filters the confirmed marks once,
 leaving only unfinished entries outside uncertain effects. The ordinary
-selection then owns all edits. Neither a retry nor report replay reads
-the marked set back from the receipt.
+selection then owns all edits. It also owns the folders that a reduced
+review split, which outlive the review for as long as a mark remains below
+them. Neither a retry nor report replay reads the marked set back from the
+receipt.
 See [the accounting limits](accounting.md#estimates-during-background-refresh).
 The report can remain open over any view. Its first rendered frame enables
 navigation independently of the scan. Input timestamps also protect retry
@@ -983,6 +985,8 @@ Selections are node ids of one result. Across a rescan they are carried by
 `(dev, ino, birth time)` and, for non-directories, the parent directory's
 traversal identity (namespace entry). Rename following and transfer to
 another hard link are excluded by design; every dropped entry has a reason.
+A folder split by a reduced review is carried the same way. A mark stays
+only while each such folder around it is matched and still encloses it.
 
 The reason distinguishes the *requested scope* (`ScanResult::roots`: every
 requested root with its resolution status) from the *materialized trees*

@@ -162,7 +162,8 @@ fn read_only_subtrees_preserve_home_checks_on_both_platforms() {
         assert_eq!(blocked.remaining, [NodeId(2), NodeId(3), NodeId(4)].into());
         assert_eq!(blocked.remaining_roots, 3);
 
-        let marks = Selection::reduced(&scan, 2, &blocked.remaining, &blocked.groups);
+        let split = split_roots(&blocked.groups).collect();
+        let marks = Selection::reduced(&scan, 2, &blocked.remaining, &split);
         let req = Request::prepare(scan.clone(), marks.clone(), protection, &cancel).unwrap();
         assert_eq!(req.order, [NodeId(2), NodeId(3), other, NodeId(4)]);
         assert_eq!(req.roots, [NodeId(2), NodeId(3), NodeId(4)]);

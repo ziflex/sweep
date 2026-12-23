@@ -49,6 +49,10 @@ fn selection_note(carried: usize, r: &reconcile::Reconciled) -> String {
             r.count(Reason::CoverageChanged),
             Reason::CoverageChanged.label(),
         ),
+        (
+            r.count(Reason::SplitUnverified),
+            Reason::SplitUnverified.label(),
+        ),
     ] {
         if n > 0 {
             parts.push(format!("{n} dropped: {what}"));
@@ -589,6 +593,10 @@ pub struct SelectionTotals {
 #[derive(Debug, Clone, Default)]
 pub struct SelectionState {
     pub set: BTreeSet<NodeId>,
+    /// Folders a reduced review kept while marking their contents. They are
+    /// not marks. Every Sweep of a mark below one repeats its home and alias
+    /// checks, so they must outlive the review and the refresh.
+    pub(super) split_roots: BTreeSet<NodeId>,
     /// Explicit marks strictly below each directory, for display only.
     selected_below: HashMap<NodeId, usize>,
     /// Selected entries in path order (rebuilt on change).
@@ -1064,10 +1072,15 @@ impl App {
 
         // The frozen set matches the confirmed request, including any
         // reduction. Seed it once. Edits and retries use this same set.
-        let mut set = std::mem::take(&mut self.selection.set);
+        let SelectionState {
+            mut set,
+            split_roots,
+            ..
+        } = std::mem::take(&mut self.selection);
         set.retain(|&id| projection.unfinished(id));
         self.selection = SelectionState {
             set,
+            split_roots,
             ..SelectionState::default()
         };
         self.artifacts = ArtifactsState::default();
@@ -1181,7 +1194,8 @@ impl App {
             };
             let marks = reconcile::capture(scan, self.selection.set.iter().copied());
             let carried = marks.len();
-            let reconciled = reconcile::reconcile(marks, scan, &result);
+            let (reconciled, split_roots) =
+                reconcile::reconcile_split(marks, &self.selection.split_roots, scan, &result);
 
             if refreshing && carried != 0 {
                 let dropped = reconciled.dropped.len();
@@ -1199,6 +1213,7 @@ impl App {
             }
 
             selection.set.extend(reconciled.kept);
+            selection.split_roots = split_roots;
             selection.dropped = reconciled.dropped;
             if refreshing {
                 explorer.cursor = self.explorer.cursor;
@@ -2673,7 +2688,7 @@ impl App {
             return None;
         }
         let res = self.result()?;
-        ancestors(res, id).find(|&p| self.is_selected(p))
+        locate::ancestors(res, id).find(|&p| self.is_selected(p))
     }
 
     /// Show a count only on folders outside the selection itself.
@@ -2696,12 +2711,16 @@ impl App {
         let mut rows = Vec::with_capacity(self.selection.set.len());
         for &id in &self.selection.set {
             rows.push((locate::path_of(&res, id), id));
-            for p in ancestors(&res, id) {
+            for p in locate::ancestors(&res, id) {
                 *self.selection.selected_below.entry(p).or_default() += 1;
             }
         }
         rows.sort();
         self.selection.rows = rows.into_iter().map(|(_, id)| id).collect();
+        // Only clearing or unmarking everything below a split folder ends
+        // its protection.
+        let below = &self.selection.selected_below;
+        self.selection.split_roots.retain(|r| below.contains_key(r));
         let effective: Vec<NodeId> = self
             .selection
             .rows
@@ -2820,10 +2839,6 @@ pub fn state_label(s: crate::storage::State) -> &'static str {
         State::OtherFs => "other filesystem",
         State::AlreadyVisited => "already visited",
     }
-}
-
-fn ancestors(res: &ScanResult, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-    std::iter::successors(res.node(id).parent(), |&p| res.node(p).parent())
 }
 
 fn build_loaded(

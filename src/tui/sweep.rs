@@ -704,7 +704,8 @@ pub(super) struct Sweep {
     blocked_groups: Option<Diagnostics>,
     remaining: Option<BTreeSet<NodeId>>,
     skipped: Option<Arc<Diagnostics>>,
-    original: Option<BTreeSet<NodeId>>,
+    // The marks and split folders before the reduction.
+    original: Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)>,
     pub progress: String,
     pub counts: String,
     pub current: String,
@@ -914,16 +915,10 @@ impl App {
         }
     }
 
-    /// The current marks, with any split marks of a reduced review.
+    /// The current marks, with the folders any reduced review split.
     fn capture_selection(&self, scan: &ScanResult) -> engine::Selection {
-        let (revision, ids) = (self.sweep.revision, &self.selection.set);
-
-        match &self.sweep.skipped {
-            // Bind to the scan the groups belong to. If another scan was
-            // installed since, the selection is stale.
-            Some(list) => engine::Selection::reduced(&list.scan, revision, ids, &list.groups),
-            None => engine::Selection::capture(scan, revision, ids),
-        }
+        let marks = &self.selection;
+        engine::Selection::reduced(scan, self.sweep.revision, &marks.set, &marks.split_roots)
     }
 
     fn sweep_matches(&self) -> bool {
@@ -953,8 +948,9 @@ impl App {
         s.skipped = None;
         s.lines.clear();
         s.action = Some(Action::Discard);
-        if let Some(original) = s.original.take().filter(|_| restore) {
-            self.selection.set = original;
+        if let Some((set, split_roots)) = s.original.take().filter(|_| restore) {
+            self.selection.set = set;
+            self.selection.split_roots = split_roots;
             self.selection_changed();
         }
     }
@@ -1034,10 +1030,16 @@ impl App {
         let (Some(ids), Some(mut blocked)) = (s.remaining.take(), s.blocked_groups.take()) else {
             return;
         };
+        let marks = &mut self.selection;
         let original = s
             .original
             .take()
-            .unwrap_or_else(|| self.selection.set.clone());
+            .unwrap_or_else(|| (marks.set.clone(), marks.split_roots.clone()));
+        marks.set = ids;
+        marks
+            .split_roots
+            .extend(engine::split_roots(&blocked.groups));
+
         if let Some(old) = s.skipped.take() {
             let old = Arc::unwrap_or_clone(old);
             blocked.groups.extend(old.groups);
@@ -1047,7 +1049,6 @@ impl App {
             blocked = Diagnostics::new(blocked.scan, blocked.groups, blocked.protection);
         }
         let skipped = blocked.skipped();
-        self.selection.set = ids;
         self.selection_changed();
         self.sweep.original = Some(original);
         self.sweep.skipped = Some(Arc::new(skipped));
