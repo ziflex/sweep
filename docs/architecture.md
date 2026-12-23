@@ -753,6 +753,12 @@ fresh preparation after an explicit selection change. Each preparation
 has its own binding and completion channel. A temporary reduction keeps
 the original marks for guarded cancellation only. The report retains
 skipped groups as diagnostic node references outside operation accounting.
+The [executor](execution.md#verified-permission-denials) records outcomes
+in reviewed order. A stack isolates a verified local denial to the
+containing branch. A kept directory has a read-only verification step
+and cannot receive a removal capability. An unsuccessful verification
+ends execution. The worker derives progress and receipt counts from the
+same outcomes, including calls that both failed and have uncertain effects.
 Progress has one replaceable slot, sampled every 100 ms
 within a phase. A separate capacity-one channel carries the result.
 The report stores the last navigation position as a logical item and
@@ -764,12 +770,20 @@ the viewport or move. End works backwards from the final item. No worker
 writes to the terminal. A disconnect during execution yields an uncertain
 outcome. Cancellation never starts replacement work over a running call.
 
-Each dispatched result clears the completed selection, Cargo Review,
-prepared work, analysis, volumes and pending query IDs. After sending the
+Dispatch retires the preview and the original marks from before any
+reduction. A result must match the frozen scan, revision and exact set
+of confirmed marks. The result clears Cargo Review, prepared work,
+analysis, volumes and pending query IDs. After sending the
 retained receipt, the same worker builds a sparse `tui::sweep::Projection`
-from the confirmed prefix, other operation statuses and affected ancestor
+from individual confirmed removals, other outcomes and affected ancestor
 statistics. The UI shares it with list and selection queries over the
-same immutable arena. See [the accounting limits](accounting.md#estimates-during-background-refresh).
+same immutable arena. The projection filters the confirmed marks once,
+leaving only unfinished entries outside uncertain effects. The ordinary
+selection then owns all edits. It also owns the folders that a reduced
+review split, which outlive the review for as long as a mark remains below
+them. Neither a retry nor report replay reads the marked set back from the
+receipt.
+See [the accounting limits](accounting.md#estimates-during-background-refresh).
 The report can remain open over any view. Its first rendered frame enables
 navigation independently of the scan. Input timestamps also protect retry
 and newly enabled controls.
@@ -971,6 +985,8 @@ Selections are node ids of one result. Across a rescan they are carried by
 `(dev, ino, birth time)` and, for non-directories, the parent directory's
 traversal identity (namespace entry). Rename following and transfer to
 another hard link are excluded by design; every dropped entry has a reason.
+A folder split by a reduced review is carried the same way. A mark stays
+only while each such folder around it is matched and still encloses it.
 
 The reason distinguishes the *requested scope* (`ScanResult::roots`: every
 requested root with its resolution status) from the *materialized trees*

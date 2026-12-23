@@ -8,54 +8,18 @@ use crate::storage::{AllocId, Node, NodeId, ScanIdentity, ScanResult, Stats, loc
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Operation {
-    Removed,
-    Failed,
-    Uncertain,
-    FailedUncertain,
-    Unattempted,
-}
+use engine::Status as Operation;
 
-impl Operation {
-    fn at(r: &engine::Report, i: usize) -> Self {
-        if i < r.removed {
-            Self::Removed
-        } else if r.interrupted_step == Some(r.request.order()[i]) {
-            Self::Uncertain
-        } else if let Some(a) = r.attempts.get(i) {
-            if a.call.is_ok() {
-                Self::Uncertain
-            } else if a.uncertainty.is_some() || a.observed != engine::Observation::Remains {
-                Self::FailedUncertain
-            } else {
-                Self::Failed
-            }
-        } else {
-            Self::Unattempted
-        }
+pub(super) fn label(op: Operation) -> &'static str {
+    match op {
+        Operation::Removed => "removed",
+        Operation::Failed | Operation::Denied => "failed",
+        Operation::Uncertain => "uncertain",
+        Operation::FailedUncertain => "failed, uncertain",
+        Operation::Skipped => "skipped",
+        Operation::Kept => "kept",
+        Operation::Unattempted => "unattempted",
     }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Removed => "removed",
-            Self::Failed => "failed",
-            Self::Uncertain => "uncertain",
-            Self::FailedUncertain => "failed, uncertain",
-            Self::Unattempted => "unattempted",
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Changes {
-    scan: ScanIdentity,
-    operations: HashMap<NodeId, Operation>,
-    adjusted: HashMap<NodeId, Stats>,
-    totals: Stats,
-    uncertain: HashSet<NodeId>,
-    unknown: bool,
-    unique_pending: bool,
 }
 
 /// Empty on an ordinary scan. A dispatched outcome, even one with no
@@ -96,8 +60,16 @@ impl Projection {
         self.0.as_ref().is_some_and(|c| c.removed(id))
     }
 
+    /// A missing receipt cannot establish which marks are unfinished.
+    /// Uncertainty also covers each enclosing directory in this arena.
+    pub(in crate::tui) fn unfinished(&self, id: NodeId) -> bool {
+        self.0.as_ref().is_some_and(|c| {
+            c.operations.contains_key(&id) && !c.removed(id) && !self.unknown(Some(id))
+        })
+    }
+
     pub(in crate::tui) fn status(&self, id: NodeId) -> Option<&'static str> {
-        self.0.as_ref()?.operations.get(&id).map(|op| op.label())
+        self.0.as_ref()?.operations.get(&id).copied().map(label)
     }
 
     pub(in crate::tui) fn stats(&self, n: &Node<'_>) -> Stats {
@@ -121,12 +93,6 @@ impl Projection {
         self.0.as_ref().is_some_and(|c| {
             c.unknown || id.map_or_else(|| !c.uncertain.is_empty(), |id| c.uncertain.contains(&id))
         })
-    }
-}
-
-impl Record {
-    pub(super) fn operation_label(r: &engine::Report, i: usize) -> &'static str {
-        Operation::at(r, i).label()
     }
 }
 
@@ -160,16 +126,27 @@ impl<'a> Entry<'a> {
     }
 }
 
+#[derive(Debug)]
+struct Changes {
+    scan: ScanIdentity,
+    operations: HashMap<NodeId, Operation>,
+    adjusted: HashMap<NodeId, Stats>,
+    totals: Stats,
+    uncertain: HashSet<NodeId>,
+    unknown: bool,
+    unique_pending: bool,
+}
+
 impl Changes {
     fn removed(&self, id: NodeId) -> bool {
         self.operations.get(&id) == Some(&Operation::Removed)
     }
 
     fn apply(&mut self, scan: &ScanResult, report: &engine::Report) {
-        let order = report.request.order();
-        self.operations.reserve(order.len());
-        for (i, &id) in order.iter().enumerate() {
-            let op = Operation::at(report, i);
+        self.operations.reserve(report.request.order().len());
+
+        for (id, outcome) in report.entries() {
+            let op = outcome.status();
             self.operations.insert(id, op);
             if matches!(op, Operation::Uncertain | Operation::FailedUncertain) {
                 self.uncertain
@@ -187,10 +164,11 @@ impl Changes {
         }
         self.hide_placeholders(scan);
 
-        // The confirmed prefix is postorder. Subtract the stored stats of
-        // each maximal removed subtree once, folding siblings before walking
-        // up the surviving parent chain. Root rows may alias the same tree.
-        let mut parents = HashMap::<NodeId, Stats>::new();
+        // Charge each maximal removed subtree once. Collect surviving
+        // ancestors parent-first, stopping at the first shared prefix.
+        // The same sparse map holds deltas, then their adjusted stats.
+        let mut ancestors = Vec::new();
+
         for (&id, &op) in &self.operations {
             if op != Operation::Removed {
                 continue;
@@ -203,7 +181,20 @@ impl Changes {
             if self.removed(parent) {
                 continue;
             }
-            let delta = parents.entry(parent).or_default();
+
+            let start = ancestors.len();
+
+            for ancestor in std::iter::successors(Some(parent), |&n| scan.node(n).parent()) {
+                let std::collections::hash_map::Entry::Vacant(slot) = self.adjusted.entry(ancestor)
+                else {
+                    break;
+                };
+                slot.insert(Stats::default());
+                ancestors.push(ancestor);
+            }
+
+            ancestors[start..].reverse();
+            let delta = self.adjusted.entry(parent).or_default();
             delta.add(&n.stats());
             // The node's own kind counts only in its ancestors.
             if !n.state().skipped() {
@@ -215,14 +206,18 @@ impl Changes {
                 }
             }
         }
-        for (parent, delta) in parents {
-            subtract(&mut self.totals, &delta);
-            for id in std::iter::successors(Some(parent), |&n| scan.node(n).parent()) {
-                let stats = self
-                    .adjusted
-                    .entry(id)
-                    .or_insert_with(|| scan.node(id).stats());
-                subtract(stats, &delta);
+
+        // Fold siblings before propagating their combined delta. Many
+        // retained branches can share a long chain of surviving parents.
+        for id in ancestors.into_iter().rev() {
+            let n = scan.node(id);
+            let stats = self.adjusted.entry(id).or_default();
+            let delta = std::mem::replace(stats, n.stats());
+            subtract(stats, &delta);
+            if let Some(parent) = n.parent() {
+                self.adjusted.entry(parent).or_default().add(&delta);
+            } else {
+                subtract(&mut self.totals, &delta);
             }
         }
     }

@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::Mutex;
 
+mod protection;
+mod recovery;
+
 #[derive(Default)]
 struct Log {
     factories: AtomicUsize,
@@ -37,14 +40,15 @@ impl engine::Backend for Script {
         Ok(())
     }
 
-    fn enter_directory(
+    fn inspect_directory(
         &mut self,
         scan: &ScanResult,
         n: crate::storage::Node<'_>,
+        purpose: engine::BindingCheck,
         cancel: &CancelToken,
     ) -> Result<(), engine::InspectionFailure> {
         self.log.checked.lock().unwrap().push(n.id());
-        self.fake.enter_directory(scan, n, cancel)
+        self.fake.inspect_directory(scan, n, purpose, cancel)
     }
     fn apply(
         &mut self,
@@ -67,6 +71,16 @@ fn setup_home(
     behavior: Behavior,
     home: Option<&'static str>,
 ) -> (Harness, Arc<Log>) {
+    setup_with(fs, behavior, home, |_| {})
+}
+
+/// `constructing` runs before each backend exists, with its index.
+fn setup_with(
+    fs: Arc<MemFs>,
+    behavior: Behavior,
+    home: Option<&'static str>,
+    constructing: impl Fn(usize) + Send + Sync + 'static,
+) -> (Harness, Arc<Log>) {
     let mut t = Harness::new(Engine::new(fs.clone(), 2), config(), env(), 80, 24);
     assert!(t.settle());
     let log = Arc::new(Log::default());
@@ -74,7 +88,7 @@ fn setup_home(
     t.rt.fixture_sweep(engine::Native::fixture(
         engine::Protection::Darwin,
         move || {
-            shared.factories.fetch_add(1, Ordering::SeqCst);
+            constructing(shared.factories.fetch_add(1, Ordering::SeqCst));
             Ok(Box::new(Script {
                 log: shared.clone(),
                 fake: Fake {
@@ -168,39 +182,6 @@ fn read_only_folders_keep_ancestors_and_review_only_siblings() {
         assert!(!report.contains("removed  /r/build/cache/locked"));
         t.key(KeyCode::Esc);
         t.chars("V");
-    }
-}
-
-#[test]
-fn split_marks_cannot_bypass_home_protection() {
-    // The home is the mark itself, the folder that stays in place, or
-    // inside that folder.
-    for home in ["/r/home", "/r/home/locked", "/r/home/locked/user"] {
-        let fs = Arc::new(MemFs::new());
-        fs.file("/r/home/locked/user/item", 1, 1)
-            .set_mode("/r/home/locked", 0o555)
-            .file("/r/home/documents/thesis", 1, 1)
-            .file("/r/home/notes", 1, 1);
-        let (mut t, log) = setup_home(fs, Behavior::Remove, Some(home));
-        mark(&mut t, "/r/home");
-        prepare(&mut t, "W", Page::Blocked);
-        let reduced = prepare(&mut t, "s", Page::Confirm);
-        assert!(reduced.contains("3 entries · 2 roots"), "{reduced}");
-        accept(&mut t);
-        finished(&mut t);
-        let report = t.render();
-        assert!(
-            report.contains("Rejected before mutation")
-                && report.contains("Protected location, home directory")
-                && report.contains("3 unattempted"),
-            "{home}\n{report}"
-        );
-        assert_eq!(log.factories.load(Ordering::SeqCst), 1);
-        assert!(log.attempts.lock().unwrap().is_empty());
-
-        for kept in ["/r/home/documents/thesis", "/r/home/notes"] {
-            node(&t, kept);
-        }
     }
 }
 
@@ -619,12 +600,15 @@ fn exclusions_require_fresh_input_and_report_separately() {
         accept(&mut t);
         finished(&mut t);
         assert_eq!(*log.attempts.lock().unwrap(), order);
-        assert!(t.app().selection.set.is_empty());
+        assert_eq!(
+            t.app().selection.set,
+            ["/r/d", "/r/e"].map(|p| node(&t, p)).into()
+        );
         for _ in 0..2 {
             let screen = t.render();
             for text in [
                 "1 confirmed removed",
-                "1 failed calls",
+                "1 failed call",
                 "1 unattempted",
                 "Skipped groups · 2",
                 "unattempted  /r/e",
@@ -689,7 +673,14 @@ fn global_failures_and_all_blocked_cannot_reduce() {
         assert!(
             screen.contains("0 confirmed removed")
                 && screen.contains("3 unattempted")
-                && screen.contains("2 skipped")
+                && screen.contains("Skipped groups · 2 · outside this request")
+                && t.app()
+                    .sweep
+                    .record
+                    .as_ref()
+                    .unwrap()
+                    .counts
+                    .contains("2 excluded at review")
                 && !screen.contains("s Review"),
             "{screen}"
         );

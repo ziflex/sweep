@@ -24,6 +24,9 @@ const PROFILE: &str = r#"
 
 include!("release_binary.rs");
 
+#[path = "denial_pty.rs"]
+mod denial_pty;
+
 fn epoch_directory(path: &Path) {
     let dir = fs::File::open(path).unwrap();
     dir.set_modified(std::time::UNIX_EPOCH).unwrap();
@@ -363,6 +366,8 @@ fn smoke() {
         s.wait("[ Cancel ]    Delete");
         s.wait("Pause builds and file syncing first.");
         s.wait("A stop won't undo earlier deletions.");
+        s.wait("If access is denied, Sweep may keep");
+        s.wait("that branch and delete other entries.");
         s.resize(120, 24);
         s.wait("Pause builds and file syncing first. A stop won't undo earlier deletions.");
         s.sync();
@@ -386,6 +391,9 @@ fn smoke() {
         (m.dev(), m.ino(), m.nlink()),
         (original.dev(), original.ino(), 1)
     );
+
+    let denial = Lab::new();
+    denial_pty::run(&denial.wd.join("root"), |test| denial.run("one", test));
 }
 
 /// Count directories separately so the expected operation count does not
@@ -707,17 +715,20 @@ fn stopped_operations() {
         s.preview(5);
         s.arm();
         s.key(b"\r", "Partially completed");
-        s.wait("1 confirmed removed · 1 failed calls · 0 uncertain · 3 unattempted");
+        s.wait("2 confirmed removed · 1 failed call · 0 skipped · 2 kept");
+        s.wait("0 uncertain · 0 unattempted");
+        s.wait("locked/b");
         s.wait("Measurements refreshed");
     });
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(!tree.join("a").try_exists().unwrap());
     assert_eq!(fs::read(locked.join("b")).unwrap(), b"item");
-    assert_eq!(fs::read(tree.join("z")).unwrap(), b"item");
+    assert!(!tree.join("z").try_exists().unwrap());
 
     // With no write bit in any class the next scan can offer a subset
     // before calling the adapter. A read-only sibling file is removable.
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::write(tree.join("z"), b"second").unwrap();
     fs::set_permissions(tree.join("z"), fs::Permissions::from_mode(0o444)).unwrap();
     lab.run("one", |s| {
         s.key(b" ", "1 selected");

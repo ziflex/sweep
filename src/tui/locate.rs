@@ -6,4 +6,6 @@
 //! itself is the storage layer's single location contract
 //! ([`crate::storage::locate`]); this module only re-exports it.
 
-pub use crate::storage::locate::{Lookup, below, descend_from, find, is_below, lookup, path_of};
+pub use crate::storage::locate::{
+    Lookup, ancestors, below, descend_from, find, is_below, lookup, path_of,
+};

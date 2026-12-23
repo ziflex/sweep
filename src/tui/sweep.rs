@@ -68,6 +68,15 @@ pub(super) struct Preview {
     /// False when classification was unavailable. The warnings then hold
     /// that notice, not labels.
     pub classified: bool,
+    // On a fresh review, expose the new contents even when the user
+    // kept the same folder mark. Format only the visible paths.
+    contents: Option<Contents>,
+}
+
+#[derive(Debug)]
+struct Contents {
+    scan: Arc<ScanResult>,
+    order: Vec<NodeId>,
 }
 
 /// Summary for a dispatched Sweep whose report did not arrive before exit.
@@ -82,6 +91,7 @@ fn path(scan: &ScanResult, id: NodeId) -> String {
 fn preview(
     req: &engine::Request,
     analysis: Option<&Analysis>,
+    after_sweep: bool,
     stop: &CancelToken,
 ) -> Result<Preview, engine::Error> {
     use std::collections::BTreeMap;
@@ -150,6 +160,10 @@ fn preview(
         stats,
         warnings,
         classified: index.is_some(),
+        contents: (after_sweep && req.order().len() > req.roots().len()).then(|| Contents {
+            scan: scan.clone(),
+            order: req.order().to_vec(),
+        }),
     })
 }
 
@@ -186,6 +200,8 @@ fn reason(err: engine::Error, protection: engine::Protection) -> String {
         ReadOnlyDirectory => "Read-only folder · no write bits at scan time",
         Unsupported => "Only files, directories and symbolic links are supported",
         Cancelled => "Cancellation requested",
+        Io(libc::EACCES) => "Permission denied (EACCES)",
+        Io(libc::EPERM) => "Operation not permitted (EPERM)",
         Io(errno) => return std::io::Error::from_raw_os_error(errno).to_string(),
         Uncertain => "Could not verify the effect of the native call",
         Internal => "Internal worker error",
@@ -387,6 +403,7 @@ impl Diagnostics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
     Completed,
+    Partial,
     PartiallyUncertain,
     Uncertain,
     PartiallyCancelled,
@@ -400,6 +417,7 @@ impl Outcome {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Completed => "Removal complete",
+            Self::Partial => "Partially completed",
             Self::PartiallyUncertain => "Partially completed · uncertain effect",
             Self::Uncertain => "Uncertain effect",
             Self::PartiallyCancelled => "Partially completed · cancelled",
@@ -422,27 +440,23 @@ pub(super) struct Record {
 }
 impl Record {
     fn new(r: engine::Report) -> Self {
-        // Only the last attempt can be inconclusive. A failed call can
-        // also have an uncertain postcondition. Report both facts.
-        let last = r.attempts.last();
-        let failed = last.is_some_and(|a| a.call.is_err());
-        let uncertain = r.interrupted_step.is_some()
-            || last.is_some_and(|a| {
-                a.uncertainty.is_some()
-                    || (a.call.is_ok() && a.observed != engine::Observation::Absent)
-                    || (a.call.is_err() && a.observed != engine::Observation::Remains)
-            });
+        let c = r.counts();
         let cancelled = r
             .stopped
             .is_some_and(|(_, f)| f.error == engine::Error::Cancelled);
-        let outcome = if uncertain {
+
+        let outcome = if c.uncertain != 0 {
             if r.partial() {
                 Outcome::PartiallyUncertain
             } else {
                 Outcome::Uncertain
             }
         } else if r.stopped.is_none() {
-            Outcome::Completed
+            match (c.failed, c.removed) {
+                (0, _) => Outcome::Completed,
+                (_, 0) => Outcome::Failed,
+                _ => Outcome::Partial,
+            }
         } else if r.partial() {
             if cancelled {
                 Outcome::PartiallyCancelled
@@ -451,7 +465,7 @@ impl Record {
             }
         } else if cancelled {
             Outcome::Cancelled
-        } else if r.attempts.is_empty()
+        } else if c.failed == 0
             && !r
                 .stopped
                 .is_some_and(|(_, f)| f.error == engine::Error::Internal)
@@ -460,13 +474,33 @@ impl Record {
         } else {
             Outcome::Failed
         };
-        let counts = format!(
-            "{} confirmed removed · {} failed calls · {} uncertain · {} unattempted",
-            r.removed,
-            usize::from(failed),
-            usize::from(uncertain),
-            r.unattempted().len()
+
+        let mut counts = format!(
+            "{} confirmed removed · {} failed call{}",
+            c.removed,
+            c.failed,
+            if c.failed == 1 { "" } else { "s" }
         );
+
+        if c.skipped + c.kept != 0 {
+            counts.push_str(&format!(" · {} skipped · {} kept", c.skipped, c.kept));
+        }
+
+        counts.push_str(&format!(
+            " · {} uncertain · {} unattempted",
+            c.uncertain, c.unattempted
+        ));
+        let detail = Self::details(&r);
+        Self {
+            skipped: None,
+            outcome,
+            counts,
+            detail,
+            report: Some(r),
+        }
+    }
+
+    fn details(r: &engine::Report) -> String {
         let mut detail = String::new();
         if let Some((id, failure)) = r.stopped {
             detail = match failure.error {
@@ -491,31 +525,71 @@ impl Record {
                 detail.push_str(&format!(" · {}", path(r.request.scan(), id)));
             }
         }
-        if let Some(a) = last.filter(|_| r.interrupted_step.is_none() && (failed || uncertain)) {
-            let call = if a.call.is_ok() {
-                "succeeded"
-            } else {
-                "failed"
-            };
-            detail.push_str(&format!(
-                " · call {call}, subsequent observation {:?}",
-                a.observed
-            ));
-            if a.call.is_ok() && uncertain {
-                detail.push_str(" · deletion may have occurred");
+
+        // At most two denial reasons. Keep only counts and one example
+        // of each here. The paged operation list has the full evidence.
+        let mut denials = std::collections::BTreeMap::new();
+
+        if r.counts().failed != 0 || r.counts().uncertain != 0 {
+            for (id, result) in r.entries() {
+                match result {
+                    engine::Outcome::Attempted(a) if result.status() == engine::Status::Denied => {
+                        if let Err(errno) = a.call {
+                            denials.entry(errno).or_insert((0usize, id)).0 += 1;
+                        }
+                    }
+                    engine::Outcome::Attempted(a) if result.status() != engine::Status::Removed => {
+                        let call = if a.call.is_ok() {
+                            "succeeded"
+                        } else {
+                            "failed"
+                        };
+
+                        detail.push_str(&format!(
+                            " · call {call}, subsequent observation {:?}",
+                            a.observed
+                        ));
+
+                        if let Some(error) = a.uncertainty
+                            && r.stopped.is_none_or(|(_, stop)| stop.error != error)
+                        {
+                            detail
+                                .push_str(&format!(" · {}", reason(error, r.request.protection())));
+                        }
+
+                        if a.call.is_ok() {
+                            detail.push_str(" · deletion may have occurred");
+                        } else if result.status() == engine::Status::FailedUncertain {
+                            detail.push_str(" · effect unknown");
+                        }
+                    }
+                    engine::Outcome::Interrupted => {
+                        detail.push_str(" · native result unknown, deletion may have occurred");
+                    }
+                    _ => {}
+                }
             }
         }
-        if r.interrupted_step.is_some() {
-            detail.push_str(" · native result unknown, deletion may have occurred");
+
+        for (errno, (count, id)) in denials {
+            if !detail.is_empty() {
+                detail.push_str(" · ");
+            }
+
+            let why = reason(engine::Error::Io(errno), r.request.protection());
+            let example = path(r.request.scan(), id);
+            if count == 1 {
+                detail.push_str(&format!("{why} · {example} · original entry remains"));
+            } else {
+                detail.push_str(&format!(
+                    "{count} × {why} · example {example} · original entries remain"
+                ));
+            }
         }
-        Self {
-            skipped: None,
-            outcome,
-            counts,
-            detail,
-            report: Some(r),
-        }
+
+        detail
     }
+
     fn lost() -> Self {
         Self {
             skipped: None,
@@ -541,7 +615,7 @@ impl Record {
     fn with_skipped(mut self, skipped: Option<Arc<Diagnostics>>) -> Self {
         if let Some(list) = &skipped {
             self.counts
-                .push_str(&format!(" · {} skipped", list.groups.len()));
+                .push_str(&format!(" · {} excluded at review", list.groups.len()));
         }
         self.skipped = skipped;
         self
@@ -591,8 +665,30 @@ impl Record {
             return self.skipped.as_ref()?.detail(i - operations.len());
         }
         let id = operations[i];
-        let state = Self::operation_label(r, i);
-        Some(format!("{state}  {}", path(r.request.scan(), id)))
+        let outcome = r.outcome(i);
+        let state = projection::label(outcome.status());
+        let scan = r.request.scan();
+        let mut line = format!("{state}  {}", path(scan, id));
+
+        match outcome {
+            engine::Outcome::Attempted(engine::Attempt {
+                call: Err(errno), ..
+            }) => {
+                line.push_str(&format!(
+                    " · {}",
+                    reason(engine::Error::Io(errno), r.request.protection())
+                ));
+            }
+            engine::Outcome::Skipped { denied } => {
+                line.push_str(&format!(" · same branch as {}", path(scan, denied)));
+            }
+            engine::Outcome::Kept { survivor } => {
+                line.push_str(&format!(" · contains {}", path(scan, survivor)));
+            }
+            _ => {}
+        }
+
+        Some(line)
     }
 }
 
@@ -608,7 +704,8 @@ pub(super) struct Sweep {
     blocked_groups: Option<Diagnostics>,
     remaining: Option<BTreeSet<NodeId>>,
     skipped: Option<Arc<Diagnostics>>,
-    original: Option<BTreeSet<NodeId>>,
+    // The marks and split folders before the reduction.
+    original: Option<(BTreeSet<NodeId>, BTreeSet<NodeId>)>,
     pub progress: String,
     pub counts: String,
     pub current: String,
@@ -818,16 +915,10 @@ impl App {
         }
     }
 
-    /// The current marks, with any split marks of a reduced review.
+    /// The current marks, with the folders any reduced review split.
     fn capture_selection(&self, scan: &ScanResult) -> engine::Selection {
-        let (revision, ids) = (self.sweep.revision, &self.selection.set);
-
-        match &self.sweep.skipped {
-            // Bind to the scan the groups belong to. If another scan was
-            // installed since, the selection is stale.
-            Some(list) => engine::Selection::reduced(&list.scan, revision, ids, &list.groups),
-            None => engine::Selection::capture(scan, revision, ids),
-        }
+        let marks = &self.selection;
+        engine::Selection::reduced(scan, self.sweep.revision, &marks.set, &marks.split_roots)
     }
 
     fn sweep_matches(&self) -> bool {
@@ -857,8 +948,9 @@ impl App {
         s.skipped = None;
         s.lines.clear();
         s.action = Some(Action::Discard);
-        if let Some(original) = s.original.take().filter(|_| restore) {
-            self.selection.set = original;
+        if let Some((set, split_roots)) = s.original.take().filter(|_| restore) {
+            self.selection.set = set;
+            self.selection.split_roots = split_roots;
             self.selection_changed();
         }
     }
@@ -938,10 +1030,16 @@ impl App {
         let (Some(ids), Some(mut blocked)) = (s.remaining.take(), s.blocked_groups.take()) else {
             return;
         };
+        let marks = &mut self.selection;
         let original = s
             .original
             .take()
-            .unwrap_or_else(|| self.selection.set.clone());
+            .unwrap_or_else(|| (marks.set.clone(), marks.split_roots.clone()));
+        marks.set = ids;
+        marks
+            .split_roots
+            .extend(engine::split_roots(&blocked.groups));
+
         if let Some(old) = s.skipped.take() {
             let old = Arc::unwrap_or_clone(old);
             blocked.groups.extend(old.groups);
@@ -951,7 +1049,6 @@ impl App {
             blocked = Diagnostics::new(blocked.scan, blocked.groups, blocked.protection);
         }
         let skipped = blocked.skipped();
-        self.selection.set = ids;
         self.selection_changed();
         self.sweep.original = Some(original);
         self.sweep.skipped = Some(Arc::new(skipped));
@@ -1239,6 +1336,11 @@ impl App {
     pub(crate) fn sweep_reported(&self) -> bool {
         self.sweep.page == Page::Report
     }
+
+    pub(crate) fn sweep_receipt(&self) -> &engine::Report {
+        self.sweep.record.as_ref().unwrap().report.as_ref().unwrap()
+    }
+
     pub(crate) fn sweep_refreshed(&self) -> bool {
         self.sweep_reported() && !self.provisional()
     }

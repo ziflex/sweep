@@ -15,12 +15,18 @@ mod fixtures;
 mod linux_fixtures;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod mount_paths;
+mod outcome;
 mod permissions;
 mod protection;
 #[cfg(test)]
 mod tests;
+mod traversal;
 
+pub(crate) use outcome::{
+    Attempt, Counts, Observation, Outcome, Report, Status, permission_denied,
+};
 pub(crate) use protection::Protection;
+use traversal::run;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
@@ -85,16 +91,15 @@ impl Selection {
     /// Splitting a mark into siblings must not turn a home or a protected
     /// alias into an ordinary selection. Capture the split marks with the
     /// ids that replace them: preparation then retains the original checks,
-    /// and dispatch refuses a selection that lost them. `scan` is the one
-    /// that produced `groups`.
+    /// and dispatch refuses a selection that lost them.
     pub(crate) fn reduced(
         scan: &ScanResult,
         revision: u64,
         ids: &BTreeSet<NodeId>,
-        groups: &[BlockedGroup],
+        split_roots: &BTreeSet<NodeId>,
     ) -> Self {
         Self {
-            split_roots: groups.iter().filter(|g| g.split).map(|g| g.root).collect(),
+            split_roots: split_roots.iter().copied().collect(),
             ..Self::capture(scan, revision, ids)
         }
     }
@@ -190,6 +195,11 @@ pub(crate) struct Blockers {
     pub groups: Vec<BlockedGroup>,
     pub remaining: BTreeSet<NodeId>,
     pub remaining_roots: usize,
+}
+
+/// The marks that a reduced review replaces with their siblings.
+pub(crate) fn split_roots(groups: &[BlockedGroup]) -> impl Iterator<Item = NodeId> {
+    groups.iter().filter(|g| g.split).map(|g| g.root)
 }
 
 #[derive(Debug)]
@@ -652,21 +662,6 @@ pub(crate) fn parent_id(scan: &ScanResult, n: Node<'_>) -> Result<AllocId, Error
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Observation {
-    Absent,
-    Remains,
-    Changed,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Attempt {
-    pub(crate) call: Result<(), i32>,
-    pub(crate) observed: Observation,
-    pub(crate) uncertainty: Option<Error>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Removing,
     Finished,
@@ -676,30 +671,27 @@ pub(crate) enum Phase {
 pub(crate) struct Progress {
     pub(crate) phase: Phase,
     pub(crate) current: Option<NodeId>,
-    pub(crate) removed: usize,
+    pub(crate) counts: Counts,
     pub(crate) total: usize,
 }
 
-#[derive(Debug)]
-pub(crate) struct Report {
-    pub(crate) request: Request,
-    // The first N entries in inclusive postorder were attempted. The
-    // remainder is unattempted, never presumed still present.
-    pub(crate) attempts: Vec<Attempt>,
-    pub(crate) stopped: Option<(Option<NodeId>, InspectionFailure)>,
-    pub(crate) removed: usize,
-    // A panic inside apply can prevent the adapter from returning an
-    // observation. Never count this entry as definitely unattempted.
-    pub(crate) interrupted_step: Option<NodeId>,
+/// Compare two observations of the same name around a failed call.
+/// Reads may change access time. Even for a hard link, a denial cannot
+/// explain another change to ctime or link count.
+pub(crate) fn same_entry(before: crate::platform::Meta, after: crate::platform::Meta) -> bool {
+    crate::platform::Meta {
+        atime: after.atime,
+        ..before
+    } == after
 }
 
-impl Report {
-    pub(crate) fn partial(&self) -> bool {
-        self.removed != 0 && self.stopped.is_some()
-    }
-    pub(crate) fn unattempted(&self) -> &[NodeId] {
-        &self.request.order[self.attempts.len() + usize::from(self.interrupted_step.is_some())..]
-    }
+/// Only Enter checks the reviewed membership. Remove requires emptiness.
+/// Verify binds an already checked name again without enumerating it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindingCheck {
+    Enter,
+    Remove,
+    Verify,
 }
 
 /// Only this module can construct the non-cloneable, single-name capability.
@@ -729,10 +721,11 @@ pub(crate) trait Backend {
     ) -> Result<(), InspectionFailure> {
         Ok(())
     }
-    fn enter_directory(
+    fn inspect_directory(
         &mut self,
         scan: &ScanResult,
         n: Node<'_>,
+        purpose: BindingCheck,
         cancel: &CancelToken,
     ) -> Result<(), InspectionFailure>;
     // Err is only for stops before dispatch. Once issued, preserve the return.
@@ -815,88 +808,10 @@ pub(crate) fn confirmed(
     let grant = AuthorizedRequest::interactive(request, decision);
     match backend {
         Ok(mut backend) => run(grant, current, &mut *backend, cancel, progress),
-        Err(reason) => Report {
-            request: grant.consume(),
-            attempts: Vec::new(),
-            removed: 0,
-            stopped: Some((None, reason.into())),
-            interrupted_step: None,
-        },
+        Err(reason) => {
+            let mut report = Report::new(grant.consume());
+            report.stopped = Some((None, reason.into()));
+            report
+        }
     }
-}
-
-fn run(
-    grant: AuthorizedRequest,
-    current: &Selection,
-    backend: &mut dyn Backend,
-    cancel: &CancelToken,
-    mut progress: impl FnMut(Progress),
-) -> Report {
-    let request = grant.consume();
-    let total = request.order.len();
-    let mut attempts = Vec::with_capacity(total);
-    let mut state = Progress {
-        phase: Phase::Removing,
-        current: None,
-        removed: 0,
-        total,
-    };
-    let mut interrupted_step = None;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || -> Result<(), InspectionFailure> {
-            if &request.selected != current {
-                return Err(Error::Stale.into());
-            }
-            check(cancel)?;
-            backend.begin(&request, cancel)?;
-            let scan = &request.scan;
-
-            // A refusal here names its root and leaves every step unattempted.
-            for root in request.selected.guarded(&request.roots) {
-                state.current = Some(root);
-                check(cancel)?;
-                backend.check_root(scan, scan.node(root), cancel)?;
-            }
-            let mut entries = request.enter.iter().peekable();
-            for (index, &id) in request.order.iter().enumerate() {
-                while let Some(&(_, dir)) = entries.next_if(|(at, _)| *at == index) {
-                    state.current = Some(dir);
-                    progress(state);
-                    check(cancel)?;
-                    backend.enter_directory(scan, scan.node(dir), cancel)?;
-                }
-                state.current = Some(id);
-                progress(state);
-                check(cancel)?;
-                interrupted_step = Some(id);
-                let attempt = backend.apply(Step { scan, id }, cancel);
-                interrupted_step = None;
-                let attempt = attempt?;
-                attempts.push(attempt);
-                attempt.call.map_err(Error::Io)?;
-                if let Some(reason) = attempt.uncertainty {
-                    return Err(reason.into());
-                }
-                if attempt.observed != Observation::Absent {
-                    return Err(Error::Uncertain.into());
-                }
-                state.removed += 1;
-            }
-            Ok(())
-        },
-    ))
-    .unwrap_or(Err(Error::Internal.into()));
-    let report = Report {
-        interrupted_step,
-        request,
-        attempts,
-        removed: state.removed,
-        stopped: result.err().map(|err| (state.current, err)),
-    };
-    progress(Progress {
-        phase: Phase::Finished,
-        current: None,
-        ..state
-    });
-    report
 }

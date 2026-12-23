@@ -1,6 +1,7 @@
  PERMANENT DELETION · NO UNDO
  32 entries · 16 roots
  Pause builds and file syncing first. A stop won't undo earlier deletions.
+ If access is denied, Sweep may keep that branch and delete other entries.
  Skipped groups · 1
  Skipped folder · /r/app/git-shadow
    4 × Creation time missing or epoch unverified · example /r/app/git-shadow/
@@ -19,6 +20,5 @@
  directory + contents  /r/app/item-08
  directory + contents  /r/app/item-09
  directory + contents  /r/app/item-10
- directory + contents  /r/app/item-11
  [ Cancel ]    Delete                                         1 / 27 · 1 skipped
  ↑↓ scroll · ←→ choose · Enter select · Esc cancel

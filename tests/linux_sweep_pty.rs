@@ -34,6 +34,10 @@ use sweep::tui::terminal::{LEAVE_ALT, PASTE_OFF, SHOW_CURSOR};
 include!("support/pty.rs");
 include!("support/release_binary.rs");
 
+#[path = "support/denial_pty.rs"]
+mod denial_pty;
+#[path = "support/denial_tree.rs"]
+mod denial_tree;
 #[path = "support/landlock.rs"]
 mod landlock;
 
@@ -281,39 +285,7 @@ fn release_smoke() {
         assert!(!home.starts_with(&wd), "{}", home.display());
     }
 
-    let p = Pty::open(120, 24);
-    let before = tcgetattr(&p.slave).unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "launch",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-            "--quiet",
-        ])
-        .env_clear()
-        .env("HOME", &wd)
-        .env("TMPDIR", &wd)
-        .env(CHILD, &p.path)
-        .env(PARENT, &parent)
-        .current_dir(&wd)
-        .stdin(p.stdio())
-        .stdout(p.stdio())
-        .stderr(p.stdio())
-        .spawn()
-        .unwrap();
-    let mut s = Session {
-        p,
-        child: Some(child),
-        parser: vt100::Parser::new(24, 120, 0),
-        parsed: 0,
-    };
-    s.p.wait_screen(120, 24, |screen| {
-        screen.contains("? help") && screen.contains("build")
-    });
-    assert_ne!(modes(&before), modes(&tcgetattr(&s.p.slave).unwrap()));
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    run_confined(&wd, &parent, &outside, |s| {
         // Largest first: build, file, keep.
         s.key(b" ", "1 selected");
         s.key(b" ", "2 selected");
@@ -327,6 +299,8 @@ fn release_smoke() {
         s.wait("[ Cancel ]    Delete");
         s.wait("Pause builds and file syncing first.");
         s.wait("A stop won't undo earlier deletions.");
+        s.wait("If access is denied, Sweep may keep");
+        s.wait("that branch and delete other entries.");
         s.resize(120, 24);
         s.wait("Pause builds and file syncing first. A stop won't undo earlier deletions.");
         s.sync();
@@ -345,18 +319,7 @@ fn release_smoke() {
         s.key(b"\r", "keep");
         s.key(b"V", "6 confirmed removed");
         s.key(b"1", "Requested locations");
-    }));
-    if let Err(payload) = run {
-        drop(s);
-        assert_eq!(snapshot(&outside), sentinel);
-        std::panic::resume_unwind(payload);
-    }
-    s.p.send(b"q");
-    s.p.wait_for(LEAVE_ALT);
-    let status = wait_exit(s.child.take().unwrap());
-    s.p.drain();
-    assert!(status.success(), "{status}");
-    assert_restored(&s.p, &before);
+    });
 
     // Independent of Sweep's report: names, link counts and contents.
     assert_eq!(names(&root), ["keep"]);
@@ -368,8 +331,64 @@ fn release_smoke() {
     assert_eq!(after.2, 1);
     assert_eq!(snapshot(&outside), sentinel);
     assert_eq!(names(lab.path()), lab_names);
+
+    denial_pty::run(&root, |test| run_confined(&wd, &parent, &outside, test));
+    assert_eq!(snapshot(&keep), after);
+    assert_eq!(snapshot(&outside), sentinel);
+    assert_eq!(names(lab.path()), lab_names);
     println!(
         "Landlock ABI {abi}: the release binary removed the marked entries; \
          the survivor, the symlink target and the outside sentinel are unchanged"
     );
+}
+
+fn run_confined(wd: &Path, parent: &Path, outside: &Path, test: impl FnOnce(&mut Session)) {
+    let sentinel = snapshot(outside);
+    let p = Pty::open(120, 24);
+    let before = tcgetattr(&p.slave).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "launch",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+            "--quiet",
+        ])
+        .env_clear()
+        .env("HOME", wd)
+        .env("TMPDIR", wd)
+        .env(CHILD, &p.path)
+        .env(PARENT, parent)
+        .current_dir(wd)
+        .stdin(p.stdio())
+        .stdout(p.stdio())
+        .stderr(p.stdio())
+        .spawn()
+        .unwrap();
+    let mut s = Session {
+        p,
+        child: Some(child),
+        parser: vt100::Parser::new(24, 120, 0),
+        parsed: 0,
+    };
+    s.p.wait_screen(120, 24, |screen| {
+        screen.contains("? help") && screen.contains("build")
+    });
+    assert_ne!(modes(&before), modes(&tcgetattr(&s.p.slave).unwrap()));
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&mut s)));
+
+    if let Err(payload) = run {
+        drop(s);
+        assert_eq!(snapshot(outside), sentinel);
+        std::panic::resume_unwind(payload);
+    }
+
+    s.p.send(b"q");
+    s.p.wait_for(LEAVE_ALT);
+    let status = wait_exit(s.child.take().unwrap());
+    s.p.drain();
+    assert!(status.success(), "{status}");
+    assert_restored(&s.p, &before);
+    assert_eq!(snapshot(outside), sentinel);
 }

@@ -26,7 +26,7 @@ fn mark(t: &mut Harness, path: &str) -> NodeId {
     id
 }
 
-fn blocked(t: &mut Harness, fs: &MemFs) -> GateHandle {
+pub(super) fn blocked(t: &mut Harness, fs: &MemFs) -> GateHandle {
     blocked_at(t, fs, "/r")
 }
 
@@ -563,7 +563,12 @@ fn partial_and_uncertain_calls_do_not_hide_unconfirmed_names() {
         t.chars("Fbuild");
         t.key(KeyCode::Enter);
         assert!(t.pump_until(WAIT, |a| a.search.list.pending.is_none()));
-        t.chars(" ");
+        assert_eq!(t.app().is_selected(root), status != "uncertain");
+
+        if status == "uncertain" {
+            t.chars(" ");
+        }
+
         assert!(t.app().is_selected(root));
         assert_eq!(t.app().selection.totals.unknown, status == "uncertain");
         if status == "uncertain" {
