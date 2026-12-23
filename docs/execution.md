@@ -290,7 +290,9 @@ apply unchanged: conflicting observations of one zero key withdraw the
 evidence.
 
 An epoch directory above the parent on a filesystem other than ext4 stops
-the request before its first effect. The [confined epoch case](#linux-mount-fixtures)
+the request before its first effect. Preflight examines epoch ancestors for
+every guarded root, including split marks. Binding repeats the checks.
+The [confined epoch case](#linux-mount-fixtures)
 covers removal and each refusal on a real image.
 
 ## Hard protections
@@ -900,14 +902,15 @@ compares the scan's record for every directory up to `/` with it.
 | A file, both names of a hard link, a symbolic link, nested directories and a child of an unmarked parent, from one scan | Removed. The unmarked sibling and the home's contents keep identity and contents. |
 | The epoch home, or the directory that encloses it | Refused before the first effect (protected) |
 | A file replaced by a new inode at its name | Stops as changed at the entry, nothing attempted. The replacement does not report the epoch. |
-| Another epoch directory swapped in above the scan root, with the reviewed parent back at its spelling | Stops as changed above the tree, nothing attempted. Only the inode number differs. |
+| Another epoch directory swapped in above the second root, with the reviewed parent back at its spelling | Stops as changed above the tree. Neither root is attempted, including the valid file that sorts first. |
 | The same tree with the scan's record withheld, from the nodes or from the chain above the tree | Preparation refuses. Asked directly, the adapter refuses the entry as unverified or the chain as incomplete. |
 | An item on the small-inode ext4 under a record the filesystem never gave | Preparation trusts the scan. The adapter's own examination is incomplete, nothing attempted. A home there gets no backend. |
 
 Weakening the adapter's entry check, its ancestor check or its required
-mask makes this case fail. An epoch ancestor on another filesystem cannot
-be built without a filesystem that reports one, so the ext4 requirement
-has a [portable test](miri.md) only.
+mask makes this case fail. The confined case also changes the reported
+type of the epoch mount in a copy of the mount table. Preflight refuses
+the ancestor above a non-epoch parent. A [portable test](miri.md) checks
+both the mount record and the filesystem magic independently.
 
 ### Linux release on a pseudoterminal
 

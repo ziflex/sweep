@@ -1514,6 +1514,17 @@ fn mounts_epoch_creation_times() {
             assert_eq!(fs::symlink_metadata(at("pair-a")).unwrap().nlink(), 2);
             assert_eq!(ino(&at("pair-a")), ino(&at("pair-b")));
 
+            // The immediate parent of the kit has a regular birth time.
+            // Only an ancestor higher up needs the epoch filesystem check.
+            let s = scan(&[&kit], 1);
+            let mut native = Native::fixture(m.dir.join(&m.lab)).unwrap();
+            native.fixture_unverified_filesystem(observed_mount(&s, &kit));
+            let failure = native
+                .check_root(&s, s.node(s.trees()[0]), &CancelToken::new())
+                .unwrap_err();
+            assert_eq!(failure.source, CheckSource::Enclosing(None));
+            assert_eq!(failure.error, Error::UnverifiedEpoch);
+
             // The scan records the report for exactly the directories above
             // a root that have one, up to the filesystem root.
             let x = at("deep/root/x");
@@ -1596,8 +1607,13 @@ fn mounts_epoch_creation_times() {
             // spelling: only the inode number tells the two apart.
             let under = at("swap/under");
             let victim = under.join("victim");
-            let s = scan(&[&under], 1);
-            let req = request(&s, &[&victim]).unwrap();
+            // A valid file sorts first. A veto above the second root must
+            // leave even that first name unattempted.
+            let first = at("keep/stay");
+            let s = scan(&[&first, &under], 1);
+            let req = request(&s, &[&first, &victim]).unwrap();
+            assert_eq!(req.order.len(), 2);
+            assert_eq!(s.node(req.order[0]).path(), first);
             assert_eq!(inspect(&home, &s, &victim), Ok(()));
             let (parent, original) = (ino(&under), ino(&at("swap")));
             let untouched = snapshot(&victim);
@@ -1612,6 +1628,7 @@ fn mounts_epoch_creation_times() {
                 (CheckSource::Enclosing(None), Error::Changed)
             );
             assert_eq!(snapshot(&victim), untouched);
+            assert_eq!(snapshot(&first), stay);
 
             // The same tree with the scan's record withheld. Preparation
             // refuses it, and so does the adapter when asked directly. The

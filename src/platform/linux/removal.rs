@@ -381,6 +381,12 @@ fn checked_entry(
     Ok(e)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainCheck {
+    EpochPreflight,
+    Binding,
+}
+
 /// One fresh instance per request. Only the mount table watch survives a step.
 pub(crate) struct Native {
     home_paths: Vec<PathBuf>,
@@ -438,18 +444,31 @@ impl Native {
 
     /// Before the first step, judge the root through the mount its parent
     /// had at scan time, as preparation judges its direct path.
-    fn root_aliases(
+    fn preflight_root(
         &mut self,
         scan: &ScanResult,
         n: Node<'_>,
         cancel: &CancelToken,
-    ) -> Result<(), Error> {
+    ) -> Result<(), InspectionFailure> {
         let path = n.path();
         let parent = path.parent().ok_or(Error::Protected)?;
         let mount = scan.parent_mount(n).ok_or(Error::Incomplete)?;
         self.load_mounts(cancel)?;
         self.mount_paths()?
-            .verify_root(mount, parent, &path, &self.home_paths, cancel)
+            .verify_root(mount, parent, &path, &self.home_paths, cancel)?;
+
+        // An unsupported epoch anywhere vetoes the whole selection. Check
+        // all such ancestors now, without caching a successful binding.
+        let mut source = CheckSource::Entry;
+        self.verify_chain(
+            scan,
+            n,
+            parent,
+            &mut source,
+            ChainCheck::EpochPreflight,
+            cancel,
+        )
+        .map_err(|error| InspectionFailure { source, error })
     }
 
     // A procfs mountinfo descriptor signals namespace changes with POLLPRI.
@@ -579,7 +598,7 @@ impl Native {
         }
 
         if first_binding || purpose == BindingCheck::Verify {
-            self.verify_chain(scan, n, parent, source, cancel)?;
+            self.verify_chain(scan, n, parent, source, ChainCheck::Binding, cancel)?;
         }
         *source = CheckSource::Entry;
         let m = checked_entry(&fd, &name, n, current.mnt_id, cancel)?;
@@ -684,13 +703,15 @@ impl Native {
     }
 
     /// Verify the scanned ancestors and the recorded parents above the
-    /// scan root on first binding and when corroborating a survivor.
+    /// scan root. Preflight checks only epoch identities. First binding and
+    /// verification of a survivor always check the full chain.
     fn verify_chain(
         &self,
         scan: &ScanResult,
         n: Node<'_>,
         parent: &Path,
         source: &mut CheckSource,
+        mode: ChainCheck,
         cancel: &CancelToken,
     ) -> Result<(), Error> {
         let mut tree = n;
@@ -699,14 +720,20 @@ impl Native {
             *source = CheckSource::Enclosing(Some(id));
             tree = scan.node(id);
             let expected = tree.object_id().ok_or(Error::Incomplete)?;
-            self.verify_ancestor(paths.next(), expected, Reviewed::directory(tree), cancel)?;
+            self.verify_ancestor(
+                paths.next(),
+                expected,
+                Reviewed::directory(tree),
+                mode,
+                cancel,
+            )?;
         }
         *source = CheckSource::Enclosing(None);
         let anchors = scan.root_parents(tree.id()).ok_or(Error::Incomplete)?;
 
         for (depth, &expected) in anchors.iter().enumerate() {
             let reviewed = Reviewed::recorded(scan.root_parent_epoch(tree.id(), depth));
-            self.verify_ancestor(paths.next(), expected, reviewed, cancel)?;
+            self.verify_ancestor(paths.next(), expected, reviewed, mode, cancel)?;
         }
         if paths.next().is_some() {
             return Err(Error::Incomplete);
@@ -722,15 +749,20 @@ impl Native {
         path: Option<&Path>,
         expected: AllocId,
         reviewed: Reviewed,
+        mode: ChainCheck,
         cancel: &CancelToken,
     ) -> Result<(), Error> {
         let path = path.ok_or(Error::Incomplete)?;
+        check(cancel)?;
+
+        if mode == ChainCheck::EpochPreflight && !expected.weak() {
+            return Ok(());
+        }
 
         if expected.weak() && reviewed != Reviewed::Epoch {
             return Err(Error::Incomplete);
         }
 
-        check(cancel)?;
         let at = open_path(CWD, path).map_err(open_failure)?;
         check(cancel)?;
         let e = examine(&at, c"")?;
@@ -917,8 +949,7 @@ impl Backend for Native {
         root: Node<'_>,
         cancel: &CancelToken,
     ) -> Result<(), InspectionFailure> {
-        self.root_aliases(scan, root, cancel)
-            .map_err(InspectionFailure::from)
+        self.preflight_root(scan, root, cancel)
     }
 
     fn inspect_directory(
@@ -989,6 +1020,17 @@ impl Native {
     /// account checks still apply.
     pub(crate) fn fixture(home: PathBuf) -> Result<Self, Error> {
         Self::with_home(home)
+    }
+
+    /// Keep the real descriptor and watch, but withhold the mount table's
+    /// corroboration of the epoch image's filesystem type.
+    pub(crate) fn fixture_unverified_filesystem(&mut self, mount: u64) {
+        let (mut table, watch) = mounts::watched_table().unwrap();
+        let entry = table.iter_mut().find(|m| m.id == mount).unwrap();
+        assert_eq!(entry.fs_type, b"ext4");
+        entry.fs_type = b"other".to_vec();
+        let paths = MountPaths::new(table, &CancelToken::new()).unwrap();
+        self.mounts = Some((paths, watch));
     }
 
     /// Add a synthetic protected subtree to a real mount table. To model
