@@ -13,7 +13,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use crossbeam_channel::{Receiver, Sender, bounded};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -23,6 +23,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use sweep::platform::linux::{Linux, config, mounts};
+use sweep::platform::mountinfo::{self, Mount};
 use sweep::platform::{DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider};
 use sweep::platform::{Resolved, SysOp};
 use sweep::report;
@@ -32,6 +33,10 @@ use sweep::targets::ConfigError;
 
 #[path = "support/driver.rs"]
 mod driver;
+// The selection rules of the full scan study, which no library code uses.
+#[allow(dead_code)]
+#[path = "../examples/full_scan/scope.rs"]
+mod scope;
 
 fn linux() -> Linux {
     Linux::new().expect("this host offers openat2 and statx mount IDs")
@@ -1123,6 +1128,105 @@ fn mounts_stacked_mount_resolves_to_the_visible_one() {
             .iter()
             .all(|v| v.mount_point != m.join("anon"))
     );
+}
+
+/// SCOPE.2. The planned roots of a full scan name each filesystem of the
+/// fixtures once, and together measure what an independent walk of the same
+/// filesystems finds. Neither planning nor scanning mounts anything.
+#[test]
+#[ignore = "needs privileged mount fixtures (scripts/linux_mounts.sh)"]
+fn mounts_full_scope_counts_each_filesystem_once() {
+    use scope::Reason::{Automount, File, Hidden, SameStorage, Virtual};
+
+    /// Loop images stand in for internal disks. Nothing outside the
+    /// fixtures is examined.
+    struct Images(PathBuf);
+
+    impl scope::Facts for Images {
+        fn disk(&self, _: &Mount) -> scope::Disk {
+            scope::Disk::Internal
+        }
+
+        fn is_dir(&self, mount: &Mount) -> bool {
+            let point = Path::new(OsStr::from_bytes(&mount.mount_point));
+            !point.starts_with(&self.0) || fs::symlink_metadata(point).unwrap().is_dir()
+        }
+    }
+
+    let Some(m) = mounts() else { return };
+    let before = mounts_now();
+    let table = mountinfo::parse(&fs::read("/proc/self/mountinfo").unwrap()).unwrap();
+    let points: HashSet<PathBuf> = table
+        .iter()
+        .map(|t| PathBuf::from(OsStr::from_bytes(&t.mount_point)))
+        .collect();
+    let mut plan = scope::linux(&table, &Images(m.clone()), None);
+    plan.roots.retain(|r| r.path.starts_with(&m));
+    plan.skipped.retain(|s| s.path.starts_with(&m));
+
+    // Two fixtures depend on the host: see scripts/linux_mounts.sh.
+    let mut expected = vec![m.clone(), m.join("epoch"), m.join("fold"), m.join("small")];
+    expected.retain(|p| points.contains(p));
+    assert_eq!(plan.paths(), expected);
+
+    let source = || SameStorage(m.join("src"));
+    let mut skipped = vec![
+        ("anon", Virtual),
+        ("auto/point", Automount),
+        ("ro", source()),
+        ("stack", Hidden),
+        ("stack", Virtual),
+        ("tree/bind", source()),
+        ("tree/leaf", File),
+        ("tree/tmp", Virtual),
+    ];
+    skipped.retain(|(p, _)| points.contains(&m.join(p)));
+    let reasons: Vec<_> = plan
+        .skipped
+        .into_iter()
+        .map(|s| (s.path, s.reason))
+        .collect();
+    let skipped: Vec<_> = skipped.into_iter().map(|(p, r)| (m.join(p), r)).collect();
+    assert_eq!(reasons, skipped);
+
+    let roots: Vec<&Path> = expected.iter().map(PathBuf::as_path).collect();
+    let bytes = distinct_bytes(&roots, &points);
+
+    for workers in [1, 4] {
+        let r = scan(&roots, workers);
+        assert!(r.roots().iter().all(|r| r.status == RootStatus::Scanned));
+        assert_eq!(r.totals().unique, bytes, "{workers} workers");
+    }
+
+    assert_eq!(mounts_now(), before, "a mount appeared or went away");
+}
+
+/// Allocated bytes of the distinct files and directories below `roots`, by
+/// a plain walk that enters no mount point other than the roots.
+fn distinct_bytes(roots: &[&Path], points: &HashSet<PathBuf>) -> u64 {
+    let mut seen = HashSet::new();
+    let mut bytes = 0;
+    let mut stack: Vec<PathBuf> = roots.iter().map(|r| r.to_path_buf()).collect();
+
+    while let Some(p) = stack.pop() {
+        let m = fs::symlink_metadata(&p).unwrap();
+
+        if seen.insert((m.dev(), m.ino())) {
+            bytes += m.blocks() * 512;
+        }
+
+        // `lost+found` belongs to root: its own size counts, unread.
+        let Ok(entries) = fs::read_dir(&p) else {
+            continue;
+        };
+        stack.extend(
+            entries
+                .map(|e| e.unwrap().path())
+                .filter(|p| !points.contains(p)),
+        );
+    }
+
+    bytes
 }
 
 // ------------------------------------------------------------- automounts
