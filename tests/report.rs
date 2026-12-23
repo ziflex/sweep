@@ -822,6 +822,45 @@ fn linux_targets_goldens() {
     for s in [&doc, &text] {
         assert!(!s.contains("macOS") && !s.contains("Library"), "{s}");
     }
+
+    // A discovery gap is an added, optional field and a marked row. Without
+    // one the document and the text are the goldens above, byte for byte.
+    let none: Vec<Option<sweep::targets::ConfigError>> = vec![None; ts.len()];
+    let unchanged = report::build_targets(&ts, &st, &meta(), sweep::platform::Platform::Linux)
+        .with_discovery_gaps(&none);
+    assert_eq!(json(&unchanged), doc);
+    let mut gaps = none;
+    gaps[1] = Some(sweep::targets::ConfigError::Incomplete);
+    let gapped = report::build_targets(&ts, &st, &meta(), sweep::platform::Platform::Linux)
+        .with_discovery_gaps(&gaps);
+    let v: serde_json::Value = serde_json::from_str(&json(&gapped)).unwrap();
+
+    for (i, row) in v["targets"].as_array().unwrap().iter().enumerate() {
+        let gap = row.get("discovery_gap").and_then(|g| g.as_str());
+        assert_eq!(gap, (i == 1).then_some("incomplete"), "{row}");
+    }
+
+    let mut out = Vec::new();
+    report::write_targets_text(
+        &gapped,
+        &mut out,
+        &TextOptions {
+            home: Some("/home/u".into()),
+        },
+    )
+    .unwrap();
+    let marked = String::from_utf8(out).unwrap();
+    let rows: Vec<&str> = marked
+        .lines()
+        .filter(|l| l.contains("[not read:"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{marked}");
+    assert!(
+        rows[0].trim_start().starts_with(ts[1].id) && rows[0].ends_with("[not read: incomplete]")
+    );
+    assert!(marked.ends_with("the path shown is a fallback.\n"));
+    assert!(!text.contains("fallback"));
+
     // The same keys as the macOS document.
     let darwin = report::build_targets(&ts, &st, &meta(), sweep::platform::Platform::Darwin);
     let keys = |d: &str| {

@@ -394,6 +394,11 @@ pub struct TargetInfo {
     pub status: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
     pub notes: &'static str,
+    /// Why discovery abandoned a configuration file of this target
+    /// (`targets::ConfigError::as_str`). Absent when every file it tried
+    /// was read. With a gap, `path` and `source` are a fallback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery_gap: Option<&'static str>,
 }
 
 /// The document produced by `sweep targets`.
@@ -407,6 +412,18 @@ pub struct TargetsReport {
     /// Selects the wording of the text notes; not part of the JSON.
     #[serde(skip)]
     pub platform: crate::platform::Platform,
+}
+
+impl TargetsReport {
+    /// Records discovery gaps, one per target in order
+    /// (`targets::Resolution::target_gaps`).
+    pub fn with_discovery_gaps(mut self, gaps: &[Option<crate::targets::ConfigError>]) -> Self {
+        for (target, gap) in self.targets.iter_mut().zip(gaps) {
+            target.discovery_gap = gap.as_ref().map(|e| e.as_str());
+        }
+
+        self
+    }
 }
 
 /// A float encoded like Go's `encoding/json` (integers without `.0`).
@@ -932,6 +949,7 @@ pub fn build_targets(
                 source: t.source.as_str(),
                 status: s.as_str(),
                 notes: t.notes,
+                discovery_gap: None,
             })
             .collect(),
     }

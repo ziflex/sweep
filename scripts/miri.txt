@@ -178,6 +178,7 @@ platform::tests::messages_match_go_wording
 
 A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow, refuse automounts and other objects before a directory is opened or a configuration prefix is bound through, and decide the capability probe from returned errors and masks.
 platform::linux::config::tests::automount_prefixes_are_never_bound_through
+platform::linux::config::tests::a_reported_epoch_birth_time_is_a_birth_time
 platform::linux::statx::tests::allocation_overflow_is_rejected
 platform::linux::statx::tests::automount_attribute_marks_the_record
 platform::linux::statx::tests::complete_records_convert_by_kind
@@ -185,6 +186,7 @@ platform::linux::statx::tests::devices_keep_all_bits_and_share_one_encoding
 platform::linux::statx::tests::every_required_field_is_required
 platform::linux::statx::tests::missing_birth_time_is_the_weak_sentinel
 platform::linux::statx::tests::optional_fields_outside_the_mask_are_not_observations
+platform::linux::statx::tests::reported_epoch_needs_the_whole_mask
 platform::linux::tests::admit_refuses_automounts_and_other_objects
 platform::linux::tests::capabilities_are_required
 
@@ -238,6 +240,9 @@ platform::mountinfo::tests::stacked_and_bind_mounts_are_separate_records
 
 C linux-wording The capability message is a static text search. Its errno wording is covered by platform::tests::errno_text_is_stable_and_clean under Miri.
 platform::linux::tests::capability_errors_explain_the_requirement
+
+C gap-names The discovery gap names are a static mapping checked against literal strings. The typed gaps they name stay under Miri in targets::tests::observation_gaps_are_typed_and_local.
+targets::tests::gap_names_are_stable
 
 A policy-model Check byte formats, bit positions, enum ordering and version representation.
 policy::model::tests::member_name_formats_match_bytes_exactly
@@ -500,6 +505,7 @@ targets::tests::user_dirs_syntax
 A config-walk Bind configuration paths component by component over an in-memory namespace: step and link bounds, link destinations, absence, rejected kinds, changes between steps, cancellation and error meaning.
 targets::walk::tests::a_missing_birth_time_makes_the_observation_incomplete
 targets::walk::tests::a_missing_destination_is_not_absence
+targets::walk::tests::a_reported_epoch_birth_time_binds
 targets::walk::tests::cancellation_is_observed_at_every_step
 targets::walk::tests::changes_between_steps_are_detected
 targets::walk::tests::errors_map_by_meaning
@@ -615,6 +621,7 @@ tui::terminal::tests::a_failed_write_is_reported_once
 A registry-observation Check key selection, input ownership, parser boundaries, historical provenance and independent contradictions.
 targets::tests::registry_shadowing_and_derived_dependencies
 targets::tests::observation_gaps_are_typed_and_local
+targets::tests::a_used_answer_is_not_a_disclosed_gap
 targets::tests::unavailable_home_does_not_supply_configuration_or_targets
 targets::tests::native_home_bytes_survive_configuration_and_probe_selection
 qualify::tests::independent_home_observations_preserve_gaps_and_confirmed_changes

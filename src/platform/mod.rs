@@ -107,7 +107,9 @@ pub struct Meta {
     /// The provider explicitly observed a file or directory's epoch creation
     /// time together with identity, mode, modification and change times
     /// and the applicable file attributes or directory mount status.
-    /// Never infer this from a zero-valued stat field.
+    /// Never infer this from a zero-valued stat field. On macOS the
+    /// evidence is the returned attribute set of `getattrlist`; on Linux
+    /// it is `STATX_BTIME` in the mask `statx` returned.
     pub epoch_birth: bool,
     /// The entry is a mount point of another filesystem. Set by providers
     /// that can tell: the Darwin backends for directories, the Linux

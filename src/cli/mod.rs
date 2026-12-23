@@ -699,6 +699,40 @@ impl<P: Provider> Deps<'_, P> {
             })
     }
 
+    /// One diagnostic naming the targets whose settings discovery could not
+    /// read. Their paths are fallbacks, so the command still succeeds, but
+    /// it must not look as if those settings had been honoured.
+    fn note_discovery_gaps(&mut self, resolved: &targets::Resolution) {
+        const LISTED: usize = 5;
+        let ids: Vec<String> = resolved
+            .targets()
+            .iter()
+            .zip(resolved.target_gaps())
+            .filter_map(|(target, gap)| Some(format!("{}: {}", target.id, gap?.as_str())))
+            .collect();
+
+        if ids.is_empty() {
+            return;
+        }
+
+        let mut names = ids[..ids.len().min(LISTED)].join(", ");
+
+        if ids.len() > LISTED {
+            names.push_str(&format!(" and {} more", ids.len() - LISTED));
+        }
+
+        // A failed diagnostic write cannot change what the command found.
+        let _ = writeln!(
+            self.stderr,
+            "sweep: could not read the settings of {} ({names}): their paths are fallbacks.",
+            if ids.len() == 1 {
+                "1 target".to_owned()
+            } else {
+                format!("{} targets", ids.len())
+            },
+        );
+    }
+
     fn emit<T: serde::Serialize>(
         &mut self,
         v: &T,
@@ -887,10 +921,10 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, paths: &[PathBuf]) -
         // Every default target is a root: whether it exists is decided by
         // root resolution inside the (cancellable) scan, not by a separate
         // synchronous check. Missing ones are reported as not present.
-        for t in d
-            .resolve_targets(&engine, a.common.probe.enabled())?
-            .targets
-        {
+        let resolved = d.resolve_targets(&engine, a.common.probe.enabled())?;
+        d.note_discovery_gaps(&resolved);
+
+        for t in resolved.targets {
             roots.push(t.path.clone());
             labels.push(RootLabel {
                 id: t.id.into(),
@@ -1182,6 +1216,7 @@ fn run_artifacts<P: Provider>(
     // explicit paths: they decide which scanned directories are recognized
     // as a tool's home.
     let targets = d.resolve_targets(&engine, t.probe.enabled())?;
+    d.note_discovery_gaps(&targets);
     let res = scan(d, &engine, roots, &plan, &t.input)?;
     let locs = Arc::new(RegistryContext::from(&targets));
     let cancel = d.cancel.clone();
@@ -1252,6 +1287,7 @@ fn run_plan<P: Provider>(
     roots.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
     let engine = Engine::new(provider, traversal.workers);
     let resolved = d.resolve_targets(&engine, false)?;
+    d.note_discovery_gaps(&resolved);
     let res = scan(d, &engine, roots, &traversal, input)?;
     if res.info().interrupted {
         return Err(Fail::Exit(
@@ -1287,7 +1323,10 @@ fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) 
     d.home.require()?;
     let provider = (d.provider)(None).map_err(Fail::from)?;
     let engine = Engine::new(provider, scanner::default_workers());
-    let ts = d.resolve_targets(&engine, probe.enabled())?.targets;
+    let discovered = d.resolve_targets(&engine, probe.enabled())?;
+    d.note_discovery_gaps(&discovered);
+    let gaps = discovered.target_gaps();
+    let ts = discovered.targets;
     // Presence is root resolution without traversal, on the pool, so a
     // hung mount cannot block cancellation.
     let paths: Vec<PathBuf> = ts.iter().map(|t| t.path.clone()).collect();
@@ -1303,7 +1342,7 @@ fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) 
             Err(_) => Presence::Inaccessible,
         })
         .collect();
-    let rep = report::build_targets(&ts, &status, &d.meta(), d.platform);
+    let rep = report::build_targets(&ts, &status, &d.meta(), d.platform).with_discovery_gaps(&gaps);
     let write = d.emit(&rep, json, |r, w, o| report::write_targets_text(r, w, o));
     Ok(Outcome::output(write))
 }

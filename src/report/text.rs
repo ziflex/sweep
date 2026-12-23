@@ -354,9 +354,13 @@ pub fn write_targets_text<W: Write>(r: &TargetsReport, w: W, o: &TextOptions) ->
             last = x.category;
         }
         let path = t.display(x.path.as_bytes());
+        let gap = x
+            .discovery_gap
+            .map(|why| format!("  [not read: {why}]"))
+            .unwrap_or_default();
         writeln!(
             t.w,
-            "  {:<36} {:<12} {:<8} {path}",
+            "  {:<36} {:<12} {:<8} {path}{gap}",
             x.id, x.status, x.source
         )?;
     }
@@ -368,7 +372,17 @@ pub fn write_targets_text<W: Write>(r: &TargetsReport, w: W, o: &TextOptions) ->
             "'inaccessible' means the system refused to answer (for example permissions): the location may exist."
         }
     };
-    writeln!(t.w, "\n{note}")
+
+    writeln!(t.w, "\n{note}")?;
+
+    if r.targets.iter().any(|x| x.discovery_gap.is_some()) {
+        writeln!(
+            t.w,
+            "'not read' means sweep could not read that location's settings: the path shown is a fallback."
+        )?;
+    }
+
+    Ok(())
 }
 
 /// Renders a disk report.

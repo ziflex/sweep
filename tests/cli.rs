@@ -2199,7 +2199,6 @@ fn binary_linux_targets_read_configuration() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(out.stderr.is_empty());
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         let targets = v["targets"].as_array().unwrap().clone();
         assert_eq!(targets.len(), 26);
@@ -2207,9 +2206,11 @@ fn binary_linux_targets_read_configuration() {
             .into_iter()
             .map(|t| (t["id"].as_str().unwrap().to_owned(), t))
             .collect();
-        by_id
+        (by_id, String::from_utf8(out.stderr).unwrap())
     };
-    let t = run();
+
+    let (t, diagnostics) = run();
+
     if !birth {
         eprintln!("skipped: the temporary directory reports no birth time");
         return;
@@ -2222,6 +2223,9 @@ fn binary_linux_targets_read_configuration() {
     assert_eq!(t["pkg.npm"]["source"], "config");
     assert_eq!(t["pkg.npm"]["path"], path(&home.join("npmc")));
     assert_eq!(t["unix.config"]["source"], "env");
+    // Every file was read: no gap is reported, on either stream.
+    assert_eq!(diagnostics, "");
+    assert!(t.values().all(|row| row.get("discovery_gap").is_none()));
 
     // A FIFO in place of the linked file: rejected before it is opened.
     std::fs::remove_file(home.join("dots/npmrc")).unwrap();
@@ -2233,10 +2237,45 @@ fn binary_linux_targets_read_configuration() {
         0,
     )
     .unwrap();
-    let t = run();
+    let (t, diagnostics) = run();
     assert_eq!(t["pkg.npm"]["source"], "default");
     assert_eq!(t["pkg.npm"]["path"], path(&home.join(".npm")));
     assert_eq!(t["go.gopath"]["source"], "config");
+    // The fallback is disclosed: the abandoned read is named for each
+    // target that depends on it, and for no other.
+    assert_eq!(
+        diagnostics,
+        "sweep: could not read the settings of 2 targets \
+         (pkg.npm: not_regular, pkg.pnpm: not_regular): their paths are fallbacks.\n"
+    );
+
+    for (id, row) in &t {
+        let gap = matches!(id.as_str(), "pkg.npm" | "pkg.pnpm").then_some("not_regular");
+        assert_eq!(
+            row.get("discovery_gap").and_then(Value::as_str),
+            gap,
+            "{id}"
+        );
+    }
+
+    let text = bin()
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("PATH", &root)
+        .env("TERM", "dumb")
+        .current_dir(&root)
+        .arg("targets")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    let marked: Vec<&str> = text
+        .lines()
+        .filter(|l| l.ends_with("[not read: not_regular]"))
+        .map(|l| l.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(marked, ["pkg.npm", "pkg.pnpm"], "{text}");
+    assert!(text.ends_with("the path shown is a fallback.\n"), "{text}");
 }
 
 /// `files` on ext4 fixtures: only measured regular files are ranked, the
@@ -3577,7 +3616,11 @@ fn explicit_artifacts_only_uses_working_directory_config_when_selected() {
 
         let out = cmd.args(["artifacts", "--json", "scope"]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        assert!(out.stderr.is_empty());
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(doc["scan"]["complete"], true);
         let rows = doc["artifacts"].as_array().unwrap();

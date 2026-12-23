@@ -277,10 +277,15 @@ planning exits 130 with no planning document.
 
 ## `kind: "targets"` (`sweep targets`)
 
-`targets: [{id, name, category, path, source, status, notes?}]` where `source` ∈
-`env|config|tool|default` (`config` *(added)*: read from a tool's configuration
-file, see targets.md) and `status` ∈ `present|missing|inaccessible`
-(inaccessible = the OS refused to answer; the location may exist).
+`targets: [{id, name, category, path, source, status, notes?, discovery_gap?}]`
+where `source` ∈ `env|config|tool|default` (`config` *(added)*: read from a
+tool's configuration file, see targets.md) and `status` ∈
+`present|missing|inaccessible` (inaccessible = the OS refused to answer; the
+location may exist). `discovery_gap` *(added)* is present only when a
+configuration file of that target supplied no answer, so `path` and `source`
+are a [fallback](targets.md#configuration-read-contract). Its value names
+the reason: `not_regular`, `too_large`, `changed`, `invalid_utf8`, `binding`,
+`dangling`, `incomplete`, `inaccessible`, `unsupported` or `io`.
 The entries are the running platform's table ([targets.md](targets.md);
 26 on Linux, with ids such as `unix.config` and `tmp.tmp`); the document
 shape and the category values are the same on every platform.

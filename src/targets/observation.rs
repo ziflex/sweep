@@ -53,6 +53,11 @@ pub(crate) struct Dependency {
     pub path: Option<PathBuf>,
     pub links: Vec<(PathBuf, OsString)>,
     pub state: InputState,
+    /// Why this file supplied no answer although it was found or selected:
+    /// the read was abandoned or its setting is unsupported. `state` also
+    /// records gaps in how the file was selected, which leave its answer
+    /// in use.
+    pub unread: Option<ConfigError>,
 }
 
 impl Dependency {
@@ -108,6 +113,12 @@ impl Trace {
                 == path
     }
 
+    /// The first configuration file this target depends on that was found
+    /// or selected but supplied no answer.
+    fn unread(&self) -> Option<ConfigError> {
+        self.config.iter().find_map(|d| d.unread)
+    }
+
     pub(crate) fn gaps(&self) -> impl Iterator<Item = ConfigError> + '_ {
         self.invalid_environment
             .then_some(ConfigError::Environment)
@@ -152,6 +163,20 @@ pub struct Resolution {
 impl Resolution {
     pub fn targets(&self) -> &[Target] {
         &self.targets
+    }
+
+    /// For each target in order, why discovery abandoned a configuration
+    /// file it tried to read, or `None`. A target with such a gap shows a
+    /// fallback: its path and source are not evidence that the tool uses
+    /// that location.
+    ///
+    /// A missing home and an unusable environment value are documented
+    /// omissions (docs/targets.md, *Discovery without a home*), not failed
+    /// reads, and a cancelled pass reports its interruption instead.
+    pub fn target_gaps(&self) -> Vec<Option<ConfigError>> {
+        (0..self.targets.len())
+            .map(|i| self.evidence.traces.get(i).and_then(Trace::unread))
+            .collect()
     }
 }
 

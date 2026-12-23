@@ -19,7 +19,10 @@
 //!
 //! Every stamp needs the birth time. A filesystem that does not report
 //! `STATX_BTIME` makes the observation `Incomplete`: discovery falls back
-//! with error evidence and never binds with a weaker identity.
+//! with error evidence and never binds with a weaker identity. A reported
+//! birth time of exactly the epoch is a birth time: the returned mask tells
+//! it apart from a missing one (`statx::Record::epoch_birth`), as on images
+//! built with zeroed inode times.
 
 use super::statx;
 use crate::platform::{Kind, Meta};
@@ -63,11 +66,14 @@ fn record(dir: impl AsFd, name: &OsStr) -> Result<Option<statx::Record>, Error> 
     }
 }
 
-/// A record's metadata under the `statx` metadata contract.
+/// A record's metadata under the `statx` metadata contract. The walk's
+/// stamp accepts a zero birth time only with this record's own evidence
+/// that the kernel reported it.
 fn meta(r: &statx::Record) -> Result<Meta, Error> {
-    statx::meta_of(r)
-        .map(|(meta, _)| meta)
-        .map_err(|_| Error::Incomplete)
+    let (mut meta, _) = statx::meta_of(r).map_err(|_| Error::Incomplete)?;
+    meta.epoch_birth = r.epoch_birth();
+
+    Ok(meta)
 }
 
 /// The metadata of `name` relative to `dir`, as [`record`].
@@ -373,6 +379,36 @@ mod tests {
         let mut partial = complete(Kind::Dir, 7);
         partial.mask &= !rustix::fs::StatxFlags::INO.bits();
         assert_eq!(admit_prefix(&partial, false), Err(Error::Incomplete));
+    }
+
+    /// The returned mask decides what a zero birth time means: reported, it
+    /// is the epoch and the stamp binds; absent, the stamp stays incomplete.
+    #[test]
+    fn a_reported_epoch_birth_time_is_a_birth_time() {
+        use crate::platform::linux::statx::{Time, tests::record as complete};
+        use rustix::fs::StatxFlags;
+
+        let mut reported = complete(Kind::Dir, 7);
+        reported.btime = Time::default();
+        let prefix = admit_prefix(&reported, false).unwrap();
+        assert!(prefix.btime == 0 && prefix.epoch_birth);
+        assert!(walk::stamp(prefix).is_ok());
+
+        let mut file = complete(Kind::File, 8);
+        file.btime = Time::default();
+        let leaf = meta(&file).unwrap();
+        assert!(walk::stamp(leaf).unwrap().epoch_birth);
+
+        // No creation time at all, as on ext4 with 128-byte inodes.
+        let mut missing = reported;
+        missing.mask &= !StatxFlags::BTIME.bits();
+        let prefix = admit_prefix(&missing, false).unwrap();
+        assert!(prefix.btime == 0 && !prefix.epoch_birth);
+        assert_eq!(walk::stamp(prefix), Err(Error::Incomplete));
+
+        // A later creation time carries no epoch claim.
+        let later = meta(&complete(Kind::File, 9)).unwrap();
+        assert!(later.btime != 0 && !later.epoch_birth);
     }
 
     /// A prefix needs only search permission: its `O_PATH` open reads
