@@ -177,7 +177,10 @@ discovery can display a fallback.
 A fallback is disclosed. When a file that was found or selected supplies
 no answer (the read was abandoned or its setting is unsupported), every
 command that resolves targets prints one line on stderr naming the
-affected targets and the reason. `sweep targets` also marks each row with
+affected targets and the reason. The [explorer](tui.md#scan-diagnostics)
+shows the list under Diagnostics and prints the current scan's warning
+after restoring the terminal. A cancelled rescan retains the previous
+scan's warning. `sweep targets` also marks each row with
 `[not read: REASON]` and adds [`discovery_gap`](json-output.md#kind-targets-sweep-targets)
 to its JSON. The exit status does not change. A lower priority answer does
 not hide the gap, because the unread file could have overridden it. A

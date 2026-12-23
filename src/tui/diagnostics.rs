@@ -215,6 +215,13 @@ pub(super) enum Page {
     Roots,
     Issues,
     Details,
+    Fallbacks,
+}
+
+impl Page {
+    pub(super) fn scrollable(self) -> bool {
+        matches!(self, Self::Details | Self::Fallbacks)
+    }
 }
 
 /// Move the old listing out of the way rather than copying it or clearing
@@ -425,10 +432,10 @@ impl App {
         self.diagnostics
             .roots
             .clamp(data.rows.len() + 1, height(Page::Roots));
-        if self.diagnostics.page == Page::Details {
+        if self.diagnostics.page.scrollable() {
             let max = super::views::diagnostics::details(self)
                 .len()
-                .saturating_sub(height(Page::Details));
+                .saturating_sub(height(self.diagnostics.page));
             self.diagnostics.scroll = self.diagnostics.scroll.min(max);
         }
     }
@@ -442,7 +449,7 @@ impl App {
                 Esc | Left | Backspace | Char('h' | 'q') => {
                     self.diagnostics.page = match page {
                         Page::Details => Page::Issues,
-                        Page::Issues | Page::Roots => Page::Causes,
+                        Page::Issues | Page::Roots | Page::Fallbacks => Page::Causes,
                         Page::Causes => return self.close_diagnostics(),
                     };
                     return;
@@ -474,10 +481,11 @@ impl App {
             Page::Causes => groups.causes.len() + 1,
             Page::Roots => data.rows.len() + 1,
             Page::Issues => issues,
-            Page::Details => super::views::diagnostics::details(self).len(),
+            Page::Details | Page::Fallbacks => super::views::diagnostics::details(self).len(),
         };
         let state = &mut self.diagnostics;
-        if page == Page::Details {
+
+        if page.scrollable() {
             if let Some(n) = scroll_key(&k, state.scroll, height, len.saturating_sub(height)) {
                 state.scroll = n;
                 return;
@@ -497,6 +505,10 @@ impl App {
             return;
         }
         match k.code {
+            Char('d') if page == Page::Causes && !data.fallbacks().is_empty() => {
+                state.scroll = 0;
+                state.page = Page::Fallbacks;
+            }
             Char('f') if page == Page::Causes && !data.rows.is_empty() => {
                 let row = data.rows.iter().position(|r| Some(r.root) == state.root);
                 state.roots.set(

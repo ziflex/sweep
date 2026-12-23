@@ -89,7 +89,7 @@ The source tests also hold these lines:
 | No file but the executor and the adapters names the executor, an adapter or the grant | Paths, and every `use` statement with its groups expanded and aliases dropped. The one bridge import in `tui::sweep` is counted and set aside. |
 | The program starts no process | `Command`, `spawn()` without a closure, `exec` and the C calls, in paths and imports. The opt-in [probe](targets.md) keeps four reviewed lines, one of them its single spawn. The build script may run only `git rev-parse`, `git log` and `rustc --version`. |
 | One statement creates the confirmation token | Exactly the definition and one construction of `Affirmed`, both in `tui::sweep`, with no `Clone`, `Default` or other constructor. |
-| The explorer's runtime changes state only through `App::update` | Every use of the state in the runtime's files. It may call four entry points, ask eight `&self` questions and read two fields. A write, a mutable borrow, another method or interior mutability in the state fails. See [who changes the state](tui.md#who-changes-the-state). |
+| The explorer's runtime changes state only through `App::update` | Every use of the state in the runtime's files. It may call four entry points, ask nine `&self` questions and read two fields. A write, a mutable borrow, another method or interior mutability in the state fails. See [who changes the state](tui.md#who-changes-the-state). |
 | Lint entries that Clippy cannot resolve on every platform still name real functions | Each `allow-invalid` path of `clippy.toml` is imported on the platform that has it, and the two lists must be equal. |
 
 Each list has a negative control that runs through the same matcher as the

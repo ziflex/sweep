@@ -326,8 +326,11 @@ count cannot tell you how many bytes are missing.
 ![The pending read and the completed Diagnostics summary at 40×10 in Mono](screens/diagnostics-40x10.png)
 
 After the scan, press **e** in any ordinary browsing view. Overview shows
-the shortcut when there are issues or incomplete results. A clean scan
-has an empty summary. Cargo Review keeps its own **D** diagnostics.
+the shortcut for issues, incomplete results or target fallbacks. When Sweep
+could not read a target setting, **d** on the summary lists every affected
+target and reason for this scan. This includes explicit paths because
+classification also uses the registry. Fallbacks do not change scan coverage.
+Cargo Review keeps its own **D** diagnostics.
 
 1. Choose **All issues** or one cause and press Enter. To narrow the list
    first, press **f** on the summary, choose a requested root and press
@@ -416,7 +419,7 @@ unavailable and never starts preparation.
 | ← h Backspace | parent directory (from a top-level location: overview) |
 | `[` `]` | previous / next requested location |
 | `e` while browsing | open [scan Diagnostics](#scan-diagnostics) |
-| In Diagnostics | `f` choose a root · Enter list or reveal · `i` full record · Esc back |
+| In Diagnostics | `d` target fallbacks · `f` choose a root · Enter list or reveal · `i` full record · Esc back |
 | Tab Shift+Tab · `1`–`7` | views: overview, explorer, largest files, selection, search, artifacts, review |
 | `m` | measure: allocated → logical → unique |
 | `s` / `S` | sort key (size, name, modified, entries, type) / reverse |

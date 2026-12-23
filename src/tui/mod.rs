@@ -401,6 +401,8 @@ pub struct Outcome {
     /// Panics of background threads recorded during the session (reported
     /// after restoration instead of being printed into the interface).
     pub diagnostics: Vec<String>,
+    /// Settings reads to disclose after restoring the terminal.
+    pub fallbacks: Vec<crate::targets::TargetGap>,
     /// An execution result that could not be shown before restoration.
     pub sweep_summary: Option<String>,
 }
@@ -460,8 +462,16 @@ pub fn run_with_runtime(
     // Sweep retains a second receipt outside the terminal guard, even
     // during unwinding. Restore the terminal before waiting for it; the
     // wait is bounded (`sweep::SHUTDOWN_WAIT`) and never joins the worker.
+    let mut fallbacks = Vec::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_session(make_runtime, out, session.clone(), slot.clone(), signals)
+        run_session(
+            make_runtime,
+            out,
+            session.clone(),
+            slot.clone(),
+            signals,
+            &mut fallbacks,
+        )
     }));
     let sweep_summary = slot.finish_sweep();
     let result = result.unwrap_or_else(|payload| {
@@ -475,6 +485,7 @@ pub fn run_with_runtime(
         result,
         sweep_summary,
         diagnostics: session.take_diagnostics(),
+        fallbacks,
     }
 }
 
@@ -484,6 +495,7 @@ fn run_session(
     session: Arc<terminal::Session>,
     slot: Arc<terminal::TuiSlot>,
     signals: &CancelToken,
+    fallbacks: &mut Vec<crate::targets::TargetGap>,
 ) -> Result<i32, TuiError> {
     // Drop order on every path (return, `?`, unwinding) is the reverse of
     // declaration. Cancel work, stop input with a bounded wait, unregister
@@ -498,14 +510,16 @@ fn run_session(
     let mut rt = make_runtime()?;
     rt.manual.slot = Some(slot);
     rt.begin(size.width, size.height);
-    event_loop(
+    let result = event_loop(
         &mut rt,
         &mut guard.terminal,
         Some(&session),
         &input.events,
         &resized,
         signals.waiter(),
-    )
+    );
+    fallbacks.extend_from_slice(rt.app.fallbacks());
+    result
 }
 
 /// `session`, when the terminal is real: frames are drawn as session output,

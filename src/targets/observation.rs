@@ -132,6 +132,9 @@ impl Trace {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Evidence {
     pub traces: Vec<Trace>,
+    /// Only named targets, never context locations. Kept with the evidence
+    /// so explicit scans can disclose these gaps without retaining labels.
+    pub fallbacks: Vec<super::TargetGap>,
     pub cancelled: bool,
 }
 impl std::fmt::Debug for Evidence {
@@ -323,6 +326,13 @@ pub(crate) fn resolve_with_home(
             let mut trace = std::mem::take(&mut resolver.trace);
             let p = answer?;
             trace.invalid_environment |= !p.path.is_absolute() && p.src != Source::Tool;
+
+            if let Some(reason) = trace.unread() {
+                evidence
+                    .fallbacks
+                    .push(super::TargetGap { id: d.id, reason });
+            }
+
             evidence.traces.push(trace);
             Some(Target {
                 id: d.id,

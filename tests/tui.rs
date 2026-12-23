@@ -1427,6 +1427,57 @@ fn replacement_discovery_finishes_before_a_cancelled_probe_returns() {
 }
 
 #[test]
+fn discovery_fallbacks_follow_the_installed_scan() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use sweep::targets::{ConfigError, ConfigRead};
+
+    for defaults in [false, true] {
+        let fs = fixture();
+        fs.mkdir_all("/home/u/.npm");
+        let unread = Arc::new(AtomicBool::new(true));
+        let active = unread.clone();
+        let mut driver = env();
+        driver.read_file = Arc::new(move |p, _| {
+            if p.ends_with(".npmrc") && active.load(Ordering::SeqCst) {
+                return Err(ConfigError::Inaccessible);
+            }
+
+            Ok(ConfigRead::absent())
+        });
+        let mut cfg = config(&["/r"]);
+
+        if defaults {
+            cfg.request.scope = Scope::Defaults;
+        }
+
+        let mut t = Harness::new(Engine::new(fs, 2), cfg, driver, 100, 24);
+        assert!(t.settle());
+        let screen = t.render();
+        assert!(screen.contains("Target settings unread"), "{screen}");
+        assert!(t.app().data.as_ref().unwrap().complete());
+        t.chars("e");
+        assert!(t.settle());
+        assert!(t.render().contains("d target fallbacks"));
+        t.chars("d");
+        t.resize(40, 10);
+        let screen = t.render();
+        assert!(screen.contains("pkg.npm · inaccessible"), "{screen}");
+        assert!(screen.contains("pkg.pnpm · inaccessible"), "{screen}");
+        t.key(KeyCode::Esc);
+        t.key(KeyCode::Esc);
+        t.resize(100, 24);
+
+        unread.store(false, Ordering::SeqCst);
+        t.chars("r");
+        assert!(t.settle());
+        assert!(t.app().data.as_ref().unwrap().fallbacks().is_empty());
+        t.chars("e");
+        assert!(t.settle());
+        assert!(!t.render().contains("d target fallbacks"));
+    }
+}
+
+#[test]
 fn dropping_the_runtime_during_discovery_cancels_it() {
     let fs = fixture();
     let (entered_tx, entered) = crossbeam_channel::bounded::<()>(16);

@@ -964,9 +964,10 @@ const RUNTIME: [&str; 7] = [
 const STATE_CHANGES: [&str; 4] = ["start", "update", "take_effects", "take_sweep_action"];
 
 /// Questions the runtime may ask. Each takes `&self`.
-const STATE_READS: [&str; 8] = [
+const STATE_READS: [&str; 9] = [
     "accept_sweep_input",
     "confirming_sweep",
+    "fallbacks",
     "needs_tick",
     "sweep_awaits",
     "sweep_binds",

@@ -52,6 +52,31 @@ fn sweep(home: &Path) -> Command {
 const ENTER_ALT: &[u8] = b"\x1b[?1049h";
 
 #[test]
+fn explorer_reports_target_fallbacks_after_restoring_the_terminal() {
+    let (_d, h) = home();
+    std::fs::create_dir(h.join(".npmrc")).unwrap();
+    let mut pty = Pty::open(100, 30);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&h)
+        .args(["explore", "proj"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+
+    pty.wait_for(b"big.bin");
+    pty.send(b"q");
+    assert!(wait_exit(child).success());
+    pty.drain();
+    assert_restored(&pty, &before);
+    let warning = b"sweep: could not read the settings";
+    assert_eq!(count(&pty.seen, warning), 1);
+    assert!(position(&pty.seen, LEAVE_ALT) < position(&pty.seen, warning));
+    assert!(contains(&pty.seen, b"pkg.npm: not_regular"));
+}
+
+#[test]
 fn explore_draws_and_q_restores_the_terminal() {
     let (_d, h) = home();
     let mut pty = Pty::open(100, 30);

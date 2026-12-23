@@ -19,6 +19,7 @@ fn synthetic(mut locations: Locations) -> RegistryContext {
         locations,
         evidence: Some(crate::targets::Evidence {
             traces,
+            fallbacks: Vec::new(),
             cancelled: false,
         }),
     }

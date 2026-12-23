@@ -420,6 +420,14 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// Discovery ran for classification even when the roots were explicit.
+    pub fn fallbacks(&self) -> &[crate::targets::TargetGap] {
+        self.locations
+            .evidence
+            .as_ref()
+            .map_or(&[], |e| &e.fallbacks)
+    }
+
     pub fn default_targets(&self) -> bool {
         self.request.scope == Scope::Defaults
     }
@@ -760,6 +768,11 @@ impl App {
 
     pub fn result(&self) -> Option<&Arc<ScanResult>> {
         self.data.as_ref().map(|d| &d.result)
+    }
+
+    /// Only the installed generation can supply the exit diagnostic.
+    pub(super) fn fallbacks(&self) -> &[crate::targets::TargetGap] {
+        self.data.as_ref().map_or(&[], Loaded::fallbacks)
     }
 
     /// Number of list rows the current view shows (page size).
@@ -1345,6 +1358,11 @@ impl App {
                 "Scan interrupted: figures are partial (lower bounds)".into(),
             );
         }
+
+        if !self.fallbacks().is_empty() {
+            notes.push("Target settings unread · e Diagnostics".into());
+        }
+
         self.message = (!notes.is_empty()).then(|| notes.join("; "));
         self.refresh_help();
         self.clamp_all();

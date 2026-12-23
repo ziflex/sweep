@@ -743,12 +743,14 @@ impl<P: Provider> Deps<'_, P> {
     /// read. Their paths are fallbacks, so the command still succeeds, but
     /// it must not look as if those settings had been honoured.
     fn note_discovery_gaps(&mut self, resolved: &targets::Resolution) {
+        self.write_fallbacks(&resolved.evidence.fallbacks);
+    }
+
+    fn write_fallbacks(&mut self, gaps: &[targets::TargetGap]) {
         const LISTED: usize = 5;
-        let ids: Vec<String> = resolved
-            .targets()
+        let ids: Vec<String> = gaps
             .iter()
-            .zip(resolved.target_gaps())
-            .filter_map(|(target, gap)| Some(format!("{}: {}", target.id, gap?.as_str())))
+            .map(|gap| format!("{}: {}", gap.id, gap.reason.as_str()))
             .collect();
 
         if ids.is_empty() {
@@ -892,6 +894,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         d.tui.sweep_delivered();
     }
 
+    d.write_fallbacks(&outcome.fallbacks);
     write_recovered(&outcome.diagnostics, d.stderr);
     match outcome.result {
         Ok(code) => Ok(Outcome::status(code)),
