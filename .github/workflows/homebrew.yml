@@ -36,7 +36,7 @@ jobs:
       main_sha: ${{ steps.source.outputs.commit }}
       proof: ${{ steps.release.outputs.proof }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         id: source
         with:
           ref: refs/heads/main
@@ -60,6 +60,10 @@ jobs:
     # homebrew_pr.py requires each of these names exactly once per run attempt.
     name: validate (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
+    # Read-only. The second scope lets the verifier read build provenance.
+    permissions:
+      attestations: read
+      contents: read
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -75,7 +79,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.resolve.outputs.main_sha }}
           persist-credentials: false
@@ -98,7 +102,7 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.resolve.outputs.main_sha }}
           fetch-depth: 0

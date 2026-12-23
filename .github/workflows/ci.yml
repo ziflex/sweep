@@ -17,6 +17,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # The nightly for Miri and the sanitizers, by date. scripts/miri.py reads it.
+  # Move the date on purpose, in a change that shows both jobs passing.
+  SWEEP_NIGHTLY: nightly-2026-12-23
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1
@@ -33,7 +36,7 @@ jobs:
     outputs:
       only: ${{ steps.check.outputs.only }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: refs/heads/main
           fetch-depth: 0
@@ -60,7 +63,7 @@ jobs:
     name: macOS arm64 (fmt, clippy, tests, release, smoke)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
       - name: Verify Apple silicon runner
@@ -76,7 +79,7 @@ jobs:
           python3 -B scripts/test_release_download.py
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy (read-only guard included)
@@ -166,7 +169,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-26.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         id: source
         with:
           persist-credentials: false
@@ -195,10 +198,10 @@ jobs:
     name: Release draft rehearsal (simulated GitHub)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: package-*
           path: ${{ runner.temp }}/transfer
@@ -246,7 +249,7 @@ jobs:
       - name: Use the read-only formula review
         if: needs.formula.outputs.only == 'true'
         run: echo "Formula-only change, no Linux build needed"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: &native needs.formula.outputs.only != 'true'
         with:
           # Keep both parents of GitHub's PR merge for the spacing check.
@@ -269,6 +272,7 @@ jobs:
           python3 -B scripts/test_release_linux.py
           python3 -B scripts/test_release_draft.py
           python3 -B scripts/test_release_gate.py
+          python3 -B scripts/test_workflows.py
           python3 -B scripts/test_release_download.py
           python3 -B scripts/test_release_homebrew.py
           python3 -B scripts/test_homebrew_pr.py
@@ -279,7 +283,7 @@ jobs:
       - name: Toolchain (pinned by rust-toolchain.toml)
         if: *native
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: *native
       - name: Third-party notice coverage (locked graph of every released target)
         if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
@@ -547,8 +551,8 @@ jobs:
     name: cargo-deny (advisories, licenses, bans, sources)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories licenses bans sources
 
@@ -560,14 +564,14 @@ jobs:
     name: ${{ github.event.pull_request.draft && 'Miri (discovery only)' || 'Miri (pure modules)' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Qualification negative controls
         run: python3 -B scripts/test_miri.py
       - name: Nightly with Miri
         run: |
-          rustup toolchain install nightly --profile minimal --component miri,rust-src
-          cargo +nightly miri --version
-          cargo +nightly miri setup
+          rustup toolchain install "$SWEEP_NIGHTLY" --profile minimal --component miri,rust-src
+          cargo "+$SWEEP_NIGHTLY" miri --version
+          cargo "+$SWEEP_NIGHTLY" miri setup
       - name: Check the Miri inventory
         if: github.event.pull_request.draft
         run: python3 scripts/miri.py --check
@@ -581,9 +585,9 @@ jobs:
     name: AddressSanitizer (macOS, platform + scanner)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Nightly
-        run: rustup toolchain install nightly --profile minimal --component rust-src
+        run: rustup toolchain install "$SWEEP_NIGHTLY" --profile minimal --component rust-src
       - name: Tests under ASan
         # Exercises the unsafe getattrlistbulk/getfsstat/localtime_r calls on
         # real APFS fixtures and the threaded engine.
@@ -591,7 +595,7 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address
           RUSTDOCFLAGS: -Zsanitizer=address
         run: >
-          cargo +nightly test --target aarch64-apple-darwin
+          cargo "+$SWEEP_NIGHTLY" test --target aarch64-apple-darwin
           --lib --test darwin --test scanner --test cli --test tui --test qualification
 
   asan-linux:
@@ -600,9 +604,9 @@ jobs:
     name: AddressSanitizer (Linux provider + scanner)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Nightly
-        run: rustup toolchain install nightly --profile minimal --component rust-src
+        run: rustup toolchain install "$SWEEP_NIGHTLY" --profile minimal --component rust-src
       - name: Tests under ASan
         # The Linux provider has no unsafe code of its own; this exercises
         # rustix's getdents64 and statx buffers and the threaded engine on
@@ -612,5 +616,5 @@ jobs:
           RUSTDOCFLAGS: -Zsanitizer=address
           SWEEP_LIVE_FIXTURES: required
         run: >
-          cargo +nightly test --locked --target x86_64-unknown-linux-gnu
+          cargo "+$SWEEP_NIGHTLY" test --locked --target x86_64-unknown-linux-gnu
           --lib --test linux --test scanner --test cli

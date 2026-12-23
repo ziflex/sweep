@@ -503,6 +503,9 @@ on the tested systems. It does not show who published a download.
 
 - A checksum published beside an archive detects damage. It does not prove
   identity.
+- [Build provenance](#build-provenance) shows which workflow run produced
+  a release file. It is not a code signature, and no system checks it
+  when a download is opened.
 - The linker's ad hoc signature carries no identity. `spctl` rejects it.
   A browser download of an unsigned build is expected to be blocked by
   Gatekeeper. Never distribute a rehearsal archive, and never tell users to
@@ -544,8 +547,10 @@ Before tagging, confirm distribution approval, including the
    time. These jobs can only read. Each uploads its qualification record
    and an [encrypted archive](#package-transfer).
 3. If all three packages pass, one job decrypts them and repeats the checks.
-   It creates a GitHub **draft** with the notes, the three archives and
-   `SHA256SUMS`. It is the only job that can write. GitHub adds
+   It writes the three archives and `SHA256SUMS`, then records signed
+   [build provenance](#build-provenance) for those four files. Only then
+   does it repeat the checks and create a GitHub **draft** with the notes
+   and the same bytes. It is the only job that can write. GitHub adds
    separate source archives. Reports and symbols stay on the runners.
 4. Review the draft notes and all four assets in GitHub. When ready, click
    **Publish release**. Only a maintainer publishes.
@@ -565,6 +570,57 @@ It then checks that the tag still points to the packaged commit and that no
 release or draft exists for it. One request creates the draft with four
 files. Afterwards the job reads the draft back and compares every name, size
 and digest. The workflow never replaces, deletes or publishes a release.
+
+### Build provenance
+
+The draft job runs the script twice. With `--assemble` it makes every
+check above and writes the four files without calling GitHub.
+[`actions/attest-build-provenance`](https://github.com/actions/attest-build-provenance)
+then signs one statement for them through GitHub's Sigstore instance:
+these digests were produced by the release workflow of this repository,
+at this tag and commit, on a GitHub-hosted runner. The second run, with
+`--attested`, assembles again and requires the attested directory to hold
+exactly the same names and bytes before it creates the draft. Attestation
+comes first, so a failure there leaves no draft and the job can run again.
+
+The job holds three write scopes: `contents` for the draft, and `id-token`
+and `attestations` for the statement. No other job in the workflow can
+write.
+
+Provenance records origin. It is neither a code signature nor
+notarization, and the [trust decision](#trust-decision) for a browser
+download is unchanged. A file that is replaced after the draft, or
+uploaded by hand, has no valid statement. The
+[Homebrew validation](#what-automation-checks) verifies the statement of
+every file it downloads before a formula can pin its digest. Anyone can
+repeat that check on a download:
+
+```sh
+gh attestation verify sweep-0.1.0-aarch64-apple-darwin.zip \
+  --repo ziflex/sweep \
+  --signer-workflow ziflex/sweep/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.1.0
+```
+
+### Pinned actions and toolchains
+
+Every workflow names a third-party action by commit, with its release in
+a trailing comment. A tag can be moved, and a commit cannot. The nightly
+toolchain for [Miri](miri.md) and the sanitizers is named by date in
+[CI](../.github/workflows/ci.yml). `python3 -B scripts/test_workflows.py`
+fails on a tag, a branch, an abbreviated commit or an undated nightly.
+
+To update an action, resolve the new release to its commit, read the
+changes between the two commits, then change the commit and the comment
+together in every workflow.
+
+```sh
+git ls-remote https://github.com/actions/checkout 'refs/tags/v6.1.0' 'refs/tags/v6.1.0^{}'
+```
+
+Use the second line when the command prints two: it is the commit behind
+an annotated tag. To move the nightly, change `SWEEP_NIGHTLY` in a PR and
+require the Miri and sanitizer jobs of that PR.
 
 ### Package transfer
 
@@ -603,6 +659,8 @@ key grants no signing identity or distribution approval.
 | `is not on main` | Nothing was built. The tag points at a commit that `main` does not contain. Merge the change through review, then tag the merged commit under a new version, or move nothing and delete the mistaken tag. |
 | `no successful CI run` | Nothing was built. Open **Actions → CI** for that commit on `main`. Wait for a run in progress, or re-run a failed or cancelled one, then re-run the release's failed job. A commit whose suites fail needs a fix and a new tag. |
 | Missing certificate or failed transfer | Check the certificate and matching private key, then re-run all jobs. Tags always require encrypted packages. No release was created by this run. |
+| The attestation step failed | No draft was created. Check that the repository allows attestations and that the job has its three write scopes, then **Re-run failed jobs**. An outage of the signing service only needs the retry. |
+| `attested files differ from the release files` | No draft was created. The two assemblies of one job disagreed, which the same inputs cannot produce. Treat the runner as compromised or broken: do not retry on it, and investigate before a new attempt. |
 | A package job failed | This run did not attempt an upload to Releases. Fix a runner or network problem with **Re-run failed jobs**. The encrypted packages that passed are kept for one day. After that, re-run all jobs. A code change needs a new version and tag. |
 | `not qualified` or a mismatch | This run stopped before creating a draft. Re-run all jobs so each package and its digest come from the same attempt. |
 | `a release or draft already exists` | Nothing changed. Inspect that release first. |
@@ -735,6 +793,10 @@ available even if validation or PR creation fails.
    both and requires every checksum row to equal GitHub's digest for that
    archive. The [archive and executable gates](#archive-contract) then
    inspect the package, its notices and the revision in its guide.
+   `gh attestation verify` must then find valid
+   [build provenance](#build-provenance) for both files: signed for this
+   repository by its release workflow, at this tag and commit, on a hosted
+   runner. The job can read attestations and nothing else beyond contents.
    The [native test](../scripts/homebrew_smoke.py) has no token. On a
    disposable runner of that platform it installs the exact formula from a
    private Git tap. It checks the URL and checksum that Homebrew selects, for
@@ -809,6 +871,12 @@ gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=v0.10.0
   formula. Split the formula into its own PR, or rebase so the branch
   carries the tap files of `main`. Removing the formula or adding any
   other tap file needs a maintainer's manual review of that PR.
+- **`no valid build provenance`.** The published file was not attested
+  by the release workflow at that tag. Compare the release's files and
+  upload times with the release run's summary. A file replaced or added
+  by hand cannot be repaired: qualify a new version. If the files are the
+  run's own and the attestation service was unavailable, retry the
+  validation.
 - **Withdrawal or conflict.** A missing formula with prior Git history
   stops automation, even on a fresh retry. Investigate the withdrawal.
   If distribution should resume, have maintainers review the recovery
