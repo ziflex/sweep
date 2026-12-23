@@ -79,6 +79,18 @@ only `clippy::disallowed_methods` allowance. Extra calls, aliases, other
 receivers and calls elsewhere must still fail the guard. Limit fixture
 allowances to fixture code.
 
+The source tests also hold these lines:
+
+| Rule | What the test reads |
+|---|---|
+| No file but the executor and the adapters names the executor, an adapter or the grant | Paths, and every `use` statement with its groups expanded and aliases dropped. The one bridge import in `tui::sweep` is counted and set aside. |
+| The program starts no process | `Command`, `spawn()` without a closure, `exec` and the C calls, in paths and imports. The opt-in [probe](targets.md) keeps four reviewed lines, one of them its single spawn. The build script may run only `git rev-parse`, `git log` and `rustc --version`. |
+| One statement creates the confirmation token | Exactly the definition and one construction of `Affirmed`, both in `tui::sweep`, with no `Clone`, `Default` or other constructor. |
+| Lint entries that Clippy cannot resolve on every platform still name real functions | Each `allow-invalid` path of `clippy.toml` is imported on the platform that has it, and the two lists must be equal. |
+
+Each list has a negative control that runs through the same matcher as the
+scan, and a control for near misses that must stay allowed.
+
 The guard reads Linux sources up to their first `#[cfg(test)]`, so the
 Linux adapter's tests follow its product code. The adapter adds one
 counted examination (`removal::examine`, a no-follow `statx`). It opens

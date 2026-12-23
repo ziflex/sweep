@@ -1290,7 +1290,7 @@ configuration or runtime dependencies.
 | Errors | `thiserror` | |
 | In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
 | Not adopted | `tracing` (the explorer reports through its own state; no log consumer), `loom` (the shared protocols are channels plus atomic flags; scan state transitions happen on the coordinator thread and explorer state on the UI thread — nothing custom to model) | |
-| Read-only guard | Clippy denies the [listed calls](../clippy.toml) with one product exception in each private adapter (Darwin and Linux) and narrow fixture allowances. [Source tests](../tests/readonly.rs) check the exceptions and access to the executor. | replaces Go's `internal/guard` |
+| Read-only guard | Clippy denies the [listed calls](../clippy.toml) with one product exception in each private adapter (Darwin and Linux) and narrow fixture allowances. [Source tests](../tests/readonly.rs) check the exceptions, access to the executor through any import, process starts, the single confirmation token and the lint paths that exist on one platform only. | replaces Go's `internal/guard` |
 | Linux removal confinement (tests) | Landlock through `libc::syscall` in the test-only `tests/support/landlock.rs` | Needs no privilege, unlike namespaces, and no new crate. ABI 3 (Linux 6.2) is the first that covers truncation. Fixtures skip, or fail when required, on older kernels. |
 
 ## How future components consume the data
