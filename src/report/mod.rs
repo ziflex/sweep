@@ -895,7 +895,10 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
     });
     let matched = FilesMatched {
         count: rows.len(),
-        allocated_bytes: rows.iter().map(|r| r.allocated).sum(),
+        allocated_bytes: rows
+            .iter()
+            .map(|r| r.allocated)
+            .fold(0, u64::saturating_add),
     };
     if o.top > 0 && rows.len() > o.top {
         rows.truncate(o.top);

@@ -827,7 +827,7 @@ pub fn unclassified_locations(
         if let Some(p) = res.node(NodeId::from_index(i)).parent() {
             debug_assert!(p.index() < i);
             let v = sub[i];
-            sub[p.index()] += v;
+            sub[p.index()] = sub[p.index()].saturating_add(v);
         }
     }
     // Tree tops are the entries without a parent; their sums cover all.

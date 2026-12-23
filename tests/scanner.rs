@@ -971,6 +971,32 @@ fn byte_totals_saturate_instead_of_wrapping() {
 }
 
 #[test]
+fn large_hard_link_totals_saturate_in_reports_and_classification() {
+    use sweep::{classify, report};
+
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/a", 1 << 62, 1 << 62)
+            .link("/r/a", "/r/b")
+            .link("/r/a", "/r/c")
+            .link("/r/a", "/r/d");
+        let r = run(fs, &["/r"], workers);
+        assert_eq!(r.totals().allocated, u64::MAX);
+        assert_eq!(r.totals().unique, 1 << 62);
+
+        let meta = report::Meta::new("test", std::time::UNIX_EPOCH);
+        let files = report::build_files(&r, report::Options::default(), &meta);
+        assert_eq!(files.matched.count, 4);
+        assert_eq!(files.matched.allocated_bytes, u64::MAX);
+
+        let cls = classify::classify(&r, &Default::default(), 1, &|| false).unwrap();
+        let rows = classify::unclassified_locations(&r, &cls, 0, &|| false).unwrap();
+        assert_eq!(rows[0].node, r.trees()[0]);
+        assert_eq!(rows[0].unclassified_allocated, u64::MAX);
+    }
+}
+
+#[test]
 fn progress_reports_final_snapshot() {
     let engine = Engine::new(sample_fs(), 2);
     let mut last = Progress::default();
