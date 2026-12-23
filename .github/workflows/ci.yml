@@ -374,6 +374,7 @@ jobs:
           grep -q "test bare_sweep_on_a_terminal_opens_the_explorer ... ok" "$RUNNER_TEMP/bare.log" \
             || { echo "::error::bare sweep did not pass"; exit 1; }
       - name: Linux provider (mount fixtures, unprivileged native suite)
+        id: mount_cases
         if: *native
         # The fixtures need root; the suite runs as the runner user so the
         # permission cases execute. Any skipped case fails the step.
@@ -381,7 +382,14 @@ jobs:
         run: |
           mounts="$RUNNER_TEMP/mounts"
           log="$RUNNER_TEMP/linux.log"
+          # Neither setup nor cleanup owns files next to the epoch image.
+          for suffix in inodes debugfs; do
+            (set -C; printf 'preserve %s\n' "$suffix" >"$mounts.epoch.ext4.$suffix")
+          done
           sudo scripts/linux_mounts.sh setup "$mounts" "$(id -u):$(id -g)"
+          for suffix in inodes debugfs; do
+            grep -Fxq "preserve $suffix" "$mounts.epoch.ext4.$suffix"
+          done
           SWEEP_LINUX_MOUNTS="$mounts" cargo test --locked --test linux -- \
             --include-ignored --nocapture 2>&1 | tee "$log"
           for t in mounts_boundaries_are_skipped mounts_explicit_roots_are_scanned \
@@ -436,7 +444,15 @@ jobs:
           done
       - name: Remove mount fixtures
         if: always() && needs.formula.outputs.only != 'true'
-        run: sudo scripts/linux_mounts.sh teardown "$RUNNER_TEMP/mounts"
+        shell: bash
+        run: |
+          mounts="$RUNNER_TEMP/mounts"
+          sudo scripts/linux_mounts.sh teardown "$mounts"
+          if [[ "${{ steps.mount_cases.outcome }}" == skipped ]]; then exit 0; fi
+          sudo scripts/linux_mounts.sh teardown "$mounts"
+          for suffix in inodes debugfs; do
+            grep -Fxq "preserve $suffix" "$mounts.epoch.ext4.$suffix"
+          done
       - name: Build
         if: *native
         run: |

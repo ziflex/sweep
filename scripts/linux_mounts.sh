@@ -87,7 +87,6 @@ teardown() {
       rm -f -- "$i"
     fi
   done
-  rm -f -- "$epoch.inodes" "$epoch.debugfs"
   if [ -d "$dir" ]; then rmdir -- "$dir"; fi
 }
 
@@ -168,13 +167,14 @@ setup() {
   for ((k = 0; k < kits; k++)); do epoch_kit "$dir/epoch/kits/$k"; done
   chown -- "$owner" "$dir/epoch"
   chown -hR -- "$owner" "$dir/epoch/kits"
-  find "$dir/epoch" -xdev -printf '%i\n' | sort -un >"$epoch.inodes"
+  # The fixed kits fit in memory. Keep their inode list across unmount
+  # and stream the commands without touching any sibling of the image.
+  local inodes ino
+  inodes=$(find "$dir/epoch" -xdev -printf '%i\n' | sort -un)
   umount -- "$dir/epoch"
   while read -r ino; do
     printf 'set_inode_field <%s> crtime 0\nset_inode_field <%s> crtime_extra 0\n' "$ino" "$ino"
-  done <"$epoch.inodes" >"$epoch.debugfs"
-  debugfs -w -f "$epoch.debugfs" -- "$epoch" >/dev/null 2>&1
-  rm -f -- "$epoch.inodes" "$epoch.debugfs"
+  done <<<"$inodes" | debugfs -w -f /dev/stdin -- "$epoch" >/dev/null 2>&1
   mount -o loop,nosuid,nodev -- "$epoch" "$dir/epoch"
   for p in "$dir/epoch" "$dir/epoch/kits/0" "$dir/epoch/kits/0/file" "$dir/epoch/kits/0/link"; do
     if [ "$(birth "$p")" != '1970-01-01 00:00:00.000000000 +0000' ]; then
