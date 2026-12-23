@@ -36,7 +36,7 @@ fn ten_entries_recover_the_unfinished_marks() {
     let expected = ["/r/build/a", "/r/build/cache/locked/a"].map(|p| node(&t, p));
     let mut gate = refresh::blocked(&mut t, &fs);
     let report = t.render();
-    assert!(report.contains("1 confirmed removed") && report.contains("1 failed calls"));
+    assert!(report.contains("1 confirmed removed") && report.contains("1 failed call"));
     assert!(report.contains("0 uncertain") && report.contains("8 unattempted"));
     assert!(report.contains("/r/build/cache/locked/a"));
     assert_eq!(*log.attempts.lock().unwrap(), expected);
@@ -211,4 +211,319 @@ fn reduced_review_recovers_only_confirmed_sibling_marks() {
     accept(&mut t);
     finished(&mut t);
     check_marks(&t, &["/r/build/cache/ok", "/r/build/z", "/r/other"]);
+}
+
+const DENIED: engine::Attempt = engine::Attempt {
+    call: Err(libc::EACCES),
+    observed: engine::Observation::VerifiedRemains,
+    uncertainty: None,
+};
+
+#[test]
+fn verified_denial_keeps_one_branch_and_finishes_the_other_five_removals() {
+    let fs = workload();
+    let (mut t, log) = reviewed(&fs, Behavior::Calls(&[(1, DENIED)]));
+    t.resize(110, 32);
+    let generation = t.app().generation;
+    let paths = [
+        "/r/build/a",
+        "/r/build/cache/locked/a",
+        "/r/build/cache/locked/b",
+        "/r/build/cache/locked",
+        "/r/build/cache/ok",
+        "/r/build/cache",
+        "/r/build/z",
+        "/r/build",
+        "/r/other/log",
+        "/r/other",
+    ];
+    let order = paths.map(|p| node(&t, p));
+    let calls = [0, 1, 4, 6, 8, 9].map(|i| order[i]);
+    let mut gate = refresh::blocked(&mut t, &fs);
+    assert_eq!(*log.attempts.lock().unwrap(), calls);
+    let record = t.app().sweep.record.clone().unwrap();
+    assert_eq!(record.report.as_ref().unwrap().request.order(), order);
+    let data = t.app().data.as_ref().unwrap();
+    let prior = data.result.clone();
+    let projection = data.projection.clone();
+    let states = [
+        "removed", "failed", "skipped", "kept", "removed", "kept", "removed", "kept", "removed",
+        "removed",
+    ];
+
+    for (id, state) in order.into_iter().zip(states) {
+        assert_eq!(projection.status(id), Some(state));
+        assert_eq!(projection.hidden(id), state == "removed");
+    }
+
+    assert!(!projection.unknown(None));
+    assert_eq!(projection.totals(&prior).logical, 6);
+    check_marks(&t, &["/r/build"]);
+    assert_eq!(t.app().selection.totals.logical, 6);
+    let summary = record.summary();
+
+    for text in [
+        "Partially completed",
+        "5 confirmed removed",
+        "1 failed call",
+        "1 skipped",
+        "3 kept",
+        "0 uncertain",
+        "0 unattempted",
+        "Permission denied",
+        paths[1],
+    ] {
+        assert!(summary.contains(text), "{text}\n{summary}");
+    }
+
+    let screen = t.render();
+
+    for (path, state) in paths.iter().zip(states) {
+        assert!(screen.contains(&format!("{state}  {path}")), "{screen}");
+    }
+
+    gate.release();
+    finished(&mut t);
+    let fresh = t.app().result().unwrap();
+    assert_eq!(projection.totals(&prior), fresh.totals());
+
+    for (i, path) in paths.iter().enumerate() {
+        let live = fresh.entry_points().find(path.as_bytes());
+        assert_eq!(live.is_none(), projection.hidden(order[i]));
+        if let Some(id) = live {
+            let old = prior.node(order[i]);
+            assert_eq!(fresh.node(id).object_id(), old.object_id());
+            assert_eq!(fresh.node(id).stats(), projection.stats(&old));
+        }
+    }
+
+    check_marks(&t, &["/r/build"]);
+    capture("continued", &t.render());
+    t.resize(40, 10);
+    capture("continued-40x10", &t.render());
+    t.key(KeyCode::End);
+    assert!(t.render().contains("removed  /r/other"));
+    t.resize(110, 32);
+    t.render();
+    t.key(KeyCode::Esc);
+    assert!(t.render().contains("1 kept · 0 dropped"));
+    t.chars("V");
+    let replay = t.render();
+    assert_eq!(t.app().sweep.record.as_ref().unwrap().summary(), summary);
+    assert_eq!(
+        screen.lines().take(17).collect::<Vec<_>>(),
+        replay.lines().take(17).collect::<Vec<_>>()
+    );
+    assert_eq!(t.app().generation, generation + 1);
+    assert_eq!(*log.attempts.lock().unwrap(), calls);
+    assert_eq!(log.factories.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn repeated_denials_group_examples_without_entering_skipped_trees() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/build/left/a", 1, 2)
+        .file("/r/build/left/z/sub/leaf", 2, 4)
+        .file("/r/build/middle/a", 4, 8)
+        .file("/r/build/middle/b", 8, 16)
+        .file("/r/build/z", 16, 32)
+        .file("/r/other/log", 32, 64);
+    let (mut t, log) = reviewed(&fs, Behavior::Calls(&[(0, DENIED), (1, DENIED)]));
+    mark(&mut t, "/r/build/left/a");
+    mark(&mut t, "/r/build/middle/b");
+    mark(&mut t, "/r/build/z");
+    let mut gate = refresh::blocked(&mut t, &fs);
+    let calls = [
+        "/r/build/left/a",
+        "/r/build/middle/a",
+        "/r/build/z",
+        "/r/other/log",
+        "/r/other",
+    ]
+    .map(|p| node(&t, p));
+    assert_eq!(*log.attempts.lock().unwrap(), calls);
+
+    for path in [
+        "/r/build/left/z",
+        "/r/build/left/z/sub",
+        "/r/build/left/z/sub/leaf",
+        "/r/build/middle/b",
+    ] {
+        assert!(!log.checked.lock().unwrap().contains(&node(&t, path)));
+    }
+
+    let record = t.app().sweep.record.as_ref().unwrap();
+    assert_eq!(record.outcome, Outcome::Partial);
+    assert!(
+        record
+            .counts
+            .contains("2 failed calls · 4 skipped · 3 kept")
+    );
+    assert!(
+        record
+            .detail
+            .contains("2 × Permission denied (EACCES) · example /r/build/left/a")
+    );
+    assert!(!record.detail.contains("/r/build/middle/a"));
+    assert!((0..record.len()).any(|i| {
+        record
+            .entry(i)
+            .unwrap()
+            .contains("failed  /r/build/middle/a · Permission denied (EACCES)")
+    }));
+    let wanted = ["/r/build", "/r/build/left/a", "/r/build/middle/b"];
+    check_marks(&t, &wanted);
+    assert_eq!(t.app().selection.totals.logical, 15);
+    let d = t.app().data.as_ref().unwrap();
+    let estimate = *d.projection.totals(&d.result);
+    gate.release();
+    finished(&mut t);
+    check_marks(&t, &wanted);
+    assert_eq!(&estimate, t.app().result().unwrap().totals());
+    t.render();
+    t.key(KeyCode::Esc);
+    t.resize(40, 10);
+    prompt(&mut t);
+    assert!(t.render().contains("that branch and delete other entries."));
+    t.key(KeyCode::End);
+    assert!(t.render().contains("/r/build"));
+    t.key(KeyCode::Enter);
+    assert_eq!(log.factories.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn every_denied_root_stays_selected_and_snapshot_exclusions_stay_out() {
+    let (mut t, log) = two_blocked(Behavior::Calls(&[(0, DENIED), (1, DENIED), (2, DENIED)]));
+    prepare(&mut t, "W", Page::Blocked);
+    prepare(&mut t, "s", Page::Confirm);
+    let expected = ["/r/c", "/r/d", "/r/e"];
+    let roots = expected.map(|p| node(&t, p));
+    accept(&mut t);
+    finished(&mut t);
+    assert_eq!(*log.attempts.lock().unwrap(), roots);
+    check_marks(&t, &expected);
+    let record = t.app().sweep.record.as_ref().unwrap();
+    assert_eq!(record.outcome, Outcome::Failed);
+    assert!(record.counts.contains(
+        "0 confirmed removed · 3 failed calls · 0 uncertain · 0 unattempted · 2 excluded at review"
+    ));
+    assert!(record.detail.contains("3 × Permission denied"));
+    assert!(!t.render().contains("Removal complete"));
+
+    let fs = workload();
+    fs.set_mode("/r/build/cache/locked", 0o555);
+    let (mut t, log) = reviewed(&fs, Behavior::Calls(&[(1, DENIED)]));
+    prepare(&mut t, "W", Page::Blocked);
+    prepare(&mut t, "s", Page::Confirm);
+    let calls = [
+        "/r/build/a",
+        "/r/build/cache/ok",
+        "/r/build/z",
+        "/r/other/log",
+        "/r/other",
+    ]
+    .map(|p| node(&t, p));
+    accept(&mut t);
+    finished(&mut t);
+    assert_eq!(*log.attempts.lock().unwrap(), calls);
+    check_marks(&t, &["/r/build/cache/ok"]);
+    let r = t.app().sweep.record.as_ref().unwrap();
+    assert!(r.summary().contains("1 excluded at review"));
+    assert!(r.summary().contains("4 confirmed removed · 1 failed call"));
+}
+
+#[test]
+fn later_uncertainty_keeps_prior_outcomes_and_withholds_covering_marks() {
+    const LOST: engine::Attempt = engine::Attempt {
+        call: Err(libc::EPERM),
+        observed: engine::Observation::Unknown,
+        uncertainty: Some(engine::Error::MountChanged),
+    };
+    let fs = workload();
+    let (mut t, log) = reviewed(&fs, Behavior::Calls(&[(1, DENIED), (2, LOST)]));
+
+    for p in ["/r/build/cache/locked", "/r/build/cache/ok", "/r/build/z"] {
+        mark(&mut t, p);
+    }
+
+    let mut gate = refresh::blocked(&mut t, &fs);
+    let attempts =
+        ["/r/build/a", "/r/build/cache/locked/a", "/r/build/cache/ok"].map(|p| node(&t, p));
+    assert_eq!(*log.attempts.lock().unwrap(), attempts);
+    let record = t.app().sweep.record.as_ref().unwrap();
+    assert_eq!(record.outcome, Outcome::PartiallyUncertain);
+    let summary = record.summary();
+
+    for part in [
+        "1 confirmed removed · 2 failed calls · 1 skipped · 1 kept · 1 uncertain · 5 unattempted",
+        "Permission denied (EACCES)",
+        "Operation not permitted (EPERM)",
+        "mount changed",
+        "/r/build/cache/ok",
+        "effect unknown",
+    ] {
+        assert!(summary.contains(part), "{part}\n{summary}");
+    }
+
+    let projection = &t.app().data.as_ref().unwrap().projection;
+    assert!(projection.hidden(attempts[0]));
+    assert_eq!(projection.status(attempts[2]), Some("failed, uncertain"));
+    assert!(!projection.hidden(attempts[2]));
+
+    for p in ["/r/build", "/r/build/cache", "/r/build/cache/ok"] {
+        assert!(projection.unknown(Some(node(&t, p))));
+    }
+
+    let wanted = ["/r/build/cache/locked", "/r/build/z", "/r/other"];
+    check_marks(&t, &wanted);
+
+    for p in wanted {
+        assert!(!projection.unknown(Some(node(&t, p))));
+    }
+
+    gate.release();
+    finished(&mut t);
+    check_marks(&t, &wanted);
+    assert_eq!(log.factories.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn hard_link_names_survive_without_inheriting_marks_or_unique_estimates() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/build/a", 10, 32)
+        .link("/r/build/a", "/r/build/locked/name")
+        .link("/r/build/a", "/r/build/z")
+        .link("/r/build/a", "/r/outside")
+        .file("/r/other/log", 12, 64);
+    let (mut t, log) = reviewed(&fs, Behavior::Calls(&[(1, DENIED)]));
+    mark(&mut t, "/r/build/a");
+    mark(&mut t, "/r/build/locked/name");
+    let mut gate = refresh::blocked(&mut t, &fs);
+    let d = t.app().data.as_ref().unwrap();
+    let p = &d.projection;
+    let old = *p.totals(&d.result);
+    assert!(p.unique_pending());
+    assert_eq!((old.logical, old.allocated), (20, 64));
+
+    for path in ["/r/build/a", "/r/build/z"] {
+        assert!(p.hidden(node(&t, path)));
+    }
+
+    for path in ["/r/build/locked/name", "/r/outside"] {
+        assert!(!p.hidden(node(&t, path)));
+    }
+
+    let wanted = ["/r/build", "/r/build/locked/name"];
+    check_marks(&t, &wanted);
+    fs.set_nlink("/r/outside", 2);
+    gate.release();
+    finished(&mut t);
+    check_marks(&t, &wanted);
+    let fresh = t.app().result().unwrap().totals();
+    assert_eq!(
+        (old.logical, old.allocated),
+        (fresh.logical, fresh.allocated)
+    );
+    assert_eq!(fresh.unique, 32);
+    assert_eq!(log.attempts.lock().unwrap().len(), 5);
 }

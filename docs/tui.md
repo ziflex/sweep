@@ -111,7 +111,7 @@ groups. Press `?` when browsing for the full keyboard reference.
 The row immediately above shows status, such as the selection total or
 refresh state. A scroll position, when present, sits at the right. During
 manual confirmation the buttons stay on that row. At 40×10 this leaves
-two fixed warning rows and four scrolling preview rows. With the initial
+four fixed warning rows and two scrolling preview rows. With the initial
 focus, Enter cancels.
 
 ```text
@@ -122,9 +122,10 @@ focus, Enter cancels.
 Moving focus changes the brackets and keeps the position aligned.
 After Review remaining, the skipped group count follows the position.
 The Sweep report keeps one line of guidance above the status row.
-The preview counts wrapped rows. The report counts logical items, even
-when a path wraps across several pages. Very long positions use compact
-digits or move to the header so the controls remain visible.
+An ordinary preview counts wrapped rows. Reports and previews with
+skipped groups or current contents count logical items, even when a
+path wraps across several pages. Very long positions use compact digits
+or move to the header so the controls remain visible.
 
 ## Screens
 
@@ -430,7 +431,7 @@ unavailable and never starts preparation.
 | `I` | open the details panel if needed and focus it, so the movement keys scroll it (a modal is always focused) |
 | in details: ↑/k ↓/j · PgUp PgDn ^U ^D · Home/g End/G · Esc | scroll a line · a page · to the top / end · return focus to the list (panel) or close (modal) |
 | `W` outside Review | prepare a manual Sweep of ordinary marks |
-| `s` on a blocked Sweep, when offered | skip entire blocked groups and review the remainder |
+| `s` on a blocked Sweep, when offered | keep blocked groups or read-only branches and review the remaining marks |
 | `x` or Ctrl+C during manual Sweep preparation or execution | request cancellation. Press Ctrl+C while cancelling to quit |
 | `V` outside Review | reopen the latest Sweep report in this session |
 | `1` in any Sweep report | open Overview from any scroll position |
@@ -503,8 +504,8 @@ for your system before use.
    `build/cache/archive` is read-only, Sweep can keep the archive, `cache`
    and `build` while offering `build/cache/log` and `build/output` for
    review. A read-only file or empty directory can still be removed from a
-   writable parent. Permissions can change, and access rules can still
-   stop deletion after confirmation. Sweep never changes permissions.
+   writable parent. Access rules can still deny removal after confirmation.
+   Sweep never changes permissions.
    On macOS an ACL can allow a deletion that the mode bits rule out. Sweep
    still keeps such a folder. To include one, change its mode yourself and
    rescan.
@@ -528,7 +529,8 @@ for your system before use.
    shortens this to "Pause builds and file syncing first." A change between
    the last check and removal can cause Sweep to delete a different file.
    There is no Trash, backup or undo. A stop leaves earlier deletions
-   in place. Both warnings stay visible as you scroll. The
+   in place. An inaccessible branch may stay while other selected entries
+   are deleted. These warnings stay visible as you scroll. The
    prompt opens on **Cancel**. Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
    confirmation. Cancelling a reduced review before dispatch restores
    the original marks on the same scan. To permanently delete, use → or
@@ -537,8 +539,13 @@ for your system before use.
    resets the choice.
 4. **Follow progress.** After checking account and home protections, Sweep
    verifies each folder's immediate contents on entry and checks each name
-   before deleting it. The first mismatch, failure or uncertainty stops the
-   request. The current path and counts are sampled. Short operations may
+   before deleting it. If a removal is denied and Sweep can
+   [verify the original entry and its surroundings](execution.md#verified-permission-denials),
+   it leaves the remaining contents of that folder alone. It keeps the
+   necessary parents and continues with siblings outside the folder.
+   A denied mark with no selected ancestor affects only that root.
+   A failed check, other error or uncertain effect stops the request.
+   The current path and counts are sampled. Short operations may
    finish between frames. During review preparation or execution, `x`,
    Esc, `q`, `n` or Ctrl+C requests cancellation.
    While **Cancellation requested** is visible, press Ctrl+C to quit
@@ -549,11 +556,15 @@ for your system before use.
    can still finish. On early exit the terminal is restored before the
    [bounded wait for the report](#terminal-safety-and-signals).
 5. **Read the outcome.** The report lists entries in operation order and
-   distinguishes confirmed removals, failed calls, uncertain effects and
-   unattempted entries. Skipped groups appear above the operation list
-   in the report and its `V` replay. Scroll to **Details** at the bottom
-   for every path with a repeated reason. A failed
-   call may also have an uncertain effect.
+   distinguishes confirmed removals, failed calls, skipped descendants,
+   kept parents, uncertain effects and entries left unattempted by a stop.
+   **Partially completed** can include removals after a denied entry.
+   Repeated denials show a count and an example. Scroll through
+   **Operation order** for each path and reason. A failed call can also
+   have an uncertain effect. Both counts then refer to the same entry.
+   Groups excluded at review stay separate above the operation list in
+   the report and its `V` replay. Scroll to **Details** at the bottom
+   for repeated snapshot blockers.
    Even with zero confirmed removals, a successful call with an unclear
    result may have deleted an entry. A stop after any confirmed removal is
    partial. Use ↑/↓ or `j`/`k` to read each wrapped row of a long path.
@@ -572,9 +583,10 @@ for your system before use.
    removed, you return to the nearest surviving ancestor or Overview.
    Press `q` to quit. Keys queued before the report appeared cannot open
    another view.
-7. **Edit unfinished marks.** Failed and unattempted marks stay selected,
-   including folders with only some contents removed. After `s`, only
-   the marks you confirmed can return. Sweep withholds removed marks,
+7. **Edit unfinished marks.** Marks on failed, skipped, kept and
+   unattempted entries stay selected, including folders with only some
+   contents removed. After `s`, only the marks you confirmed can return.
+   Sweep withholds removed marks,
    marks on or above uncertain effects and all marks if the report was
    lost. Open a location with Enter, use Space to mark or unmark and
    `4` to see Selection. Use `-` to unmark an entry or `U` to clear all.
@@ -612,24 +624,38 @@ and Cargo Review stay unavailable during provisional browsing.
 
 ### Screenshots
 
-These monochrome captures render the text of tested 80×24 and 100×18
-`TestBackend` frames using synthetic paths. See the
-[40×10 confirmation](screens/sweep-narrow.png) for a narrow terminal.
+These monochrome captures use synthetic paths. See the tested frames for
+[ordinary confirmation](../tests/golden/tui-sweep-confirm.txt) and
+[reduced review](../tests/golden/tui-sweep-remaining.txt).
 The native filesystem checks use separate confined fixtures.
 
 ![Blocked Sweep with one failed group](screens/sweep-blocked.png)
 
-![Review remaining with the skipped group above the updated totals](screens/sweep-remaining.png)
+The [40×10 confirmation](../tests/golden/tui-sweep-narrow.txt) keeps
+both the warnings and the focused choice visible while you scroll.
 
-![Confirmation with Cancel focused](screens/sweep-confirm.png)
+```text
+ PERMANENT DELETION · NO UNDO
+ 3 entries · 1 root
+ Pause builds and file syncing first.
+ A stop won't undo earlier deletions.
+ If access is denied, Sweep may keep
+ that branch and delete other entries.
+ Snapshot · 4.1 KB logical · 12.3 KB
+ allocated per path
+ [ Cancel ]    Delete              1 / 5
+ ↑↓ scroll  ←→ choose  Enter  Esc cancel
+```
 
 ![Sampled progress as Sweep enters the marked folder](screens/sweep-progress.png)
 
 The [last page with Details](../tests/golden/tui-sweep-details.txt)
 shows the repeated paths after the final operation.
-The [partial report](../tests/golden/tui-sweep-partial.txt) and
-[successful report](../tests/golden/tui-sweep-report.txt) show the full
-operation summary. Here is the last page of a longer report at 40×10
+Compare a [verified denial](../tests/golden/tui-sweep-continued.txt)
+and [its 40×10 view](../tests/golden/tui-sweep-continued-40x10.txt) with
+a [cancellation](../tests/golden/tui-sweep-partial.txt) and
+[full success](../tests/golden/tui-sweep-report.txt).
+Here is the last page of a longer report at 40×10
 while the refresh runs and after it finishes.
 
 ```text

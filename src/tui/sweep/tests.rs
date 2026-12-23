@@ -239,17 +239,15 @@ fn first_call_uncertainty_is_not_no_effect() {
             &CancelToken::new(),
         )
         .unwrap();
-        let record = Record::new(engine::Report {
+        let record = Record::new(engine::Report::fixture(
             request,
-            attempts: vec![engine::Attempt {
+            engine::Attempt {
                 call: if failed { Err(5) } else { Ok(()) },
                 observed: engine::Observation::Unknown,
                 uncertainty: Some(engine::Error::Uncertain),
-            }],
-            removed: 0,
-            stopped: Some((Some(id), engine::Error::Uncertain.into())),
-            interrupted_step: None,
-        });
+            },
+            engine::Error::Uncertain,
+        ));
         let projection = Projection::build(&r, &record);
         assert!(projection.unknown(Some(id)) && projection.unknown(Some(dir)));
         assert!(projection.unknown(None));
@@ -265,7 +263,7 @@ fn first_call_uncertainty_is_not_no_effect() {
         assert!(lost.unknown(Some(id)) && !lost.hidden(id));
         assert_eq!(record.outcome, Outcome::Uncertain);
         assert!(record.counts.contains("1 uncertain · 0 unattempted"));
-        assert_eq!(record.counts.contains("1 failed calls"), failed);
+        assert_eq!(record.counts.contains("1 failed call"), failed);
         assert_eq!(
             record.detail.contains("deletion may have occurred"),
             !failed
@@ -279,6 +277,7 @@ enum Behavior {
     Reject,
     RejectEnclosing(usize, engine::Error),
     Fail(usize),
+    Calls(&'static [(usize, engine::Attempt)]),
     Unknown,
     Panic,
 }
@@ -293,10 +292,12 @@ impl engine::Backend for Fake {
     fn begin(&mut self, _: &engine::Request, _: &CancelToken) -> Result<(), engine::Error> {
         Ok(())
     }
-    fn enter_directory(
+
+    fn inspect_directory(
         &mut self,
         _: &ScanResult,
         _: crate::storage::Node<'_>,
+        _: engine::BindingCheck,
         _: &CancelToken,
     ) -> Result<(), engine::InspectionFailure> {
         if matches!(self.behavior, Behavior::Reject) {
@@ -326,7 +327,15 @@ impl engine::Backend for Fake {
             entered.send(()).unwrap();
             release.recv_timeout(WAIT).unwrap();
         }
-        let failed = matches!(self.behavior,Behavior::Fail(i) if i==index);
+
+        if let Behavior::Calls(calls) = self.behavior
+            && let Some((_, attempt)) = calls.iter().find(|(at, _)| *at == index)
+        {
+            return Ok(*attempt);
+        }
+
+        let failed = matches!(self.behavior, Behavior::Fail(i) if i == index);
+
         if !failed {
             self.fs.remove(step.entry().1.path().to_str().unwrap());
         }
@@ -335,7 +344,7 @@ impl engine::Backend for Fake {
         }
         let unknown = matches!(self.behavior, Behavior::Unknown);
         Ok(engine::Attempt {
-            call: if failed { Err(libc::EACCES) } else { Ok(()) },
+            call: if failed { Err(libc::EIO) } else { Ok(()) },
             observed: if failed {
                 engine::Observation::Remains
             } else if unknown {
@@ -468,6 +477,14 @@ fn confirmation_footer_owns_the_last_two_rows() {
                 rows[2].contains("Pause builds and file syncing first."),
                 "{frame}"
             );
+            assert!(
+                frame.contains("If access is denied, Sweep may keep"),
+                "{frame}"
+            );
+            assert!(
+                frame.contains("that branch and delete other entries."),
+                "{frame}"
+            );
             let end = if w < 75 { 3 } else { 2 };
             assert!(
                 rows[end].contains("A stop won't undo earlier deletions."),
@@ -494,7 +511,8 @@ fn preview_pages_and_large_counters_preserve_both_choices() {
     let last = t.render();
     assert!(last.contains("Pause builds and file syncing first."));
     assert!(last.contains("A stop won't undo earlier deletions."));
-    assert!(last.lines().nth(8).unwrap().ends_with("2 / 5"));
+    assert!(last.contains("that branch and delete other entries."));
+    assert!(last.lines().nth(8).unwrap().ends_with("4 / 5"));
     t.resize(80, 24);
     assert!(t.render().lines().nth(22).unwrap().ends_with("1 / 4"));
     t.resize(39, 9);
@@ -506,14 +524,14 @@ fn preview_pages_and_large_counters_preserve_both_choices() {
         t.rt.app.sweep.lines = (1..=len).map(|i| format!("line {i}")).collect();
         t.key(KeyCode::Home);
         t.key(KeyCode::PageDown);
-        assert_eq!(t.render().lines().nth(4), Some(" line 5"));
+        assert_eq!(t.render().lines().nth(6), Some(" line 3"));
         t.key(KeyCode::PageUp);
-        assert_eq!(t.render().lines().nth(4), Some(" line 1"));
+        assert_eq!(t.render().lines().nth(6), Some(" line 1"));
         t.key(KeyCode::End);
         t.key(KeyCode::Down);
         // Both buttons have the same width, so even five-digit counters
         // share their row in either focus state.
-        let counter = format!("{} / {len}", len - 3);
+        let counter = format!("{} / {len}", len - 1);
         for choice in [KeyCode::Right, KeyCode::Left] {
             t.key(choice);
             let screen = t.render();

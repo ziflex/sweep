@@ -1,0 +1,32 @@
+ Sweep report
+ Partially completed
+ 5 confirmed removed · 1 failed call · 1 skipped · 3 kept · 0 uncertain · 0 unattempted
+ Permission denied (EACCES) · /r/build/cache/locked/a · original entry remains
+ Operation order
+ removed  /r/build/a
+ failed  /r/build/cache/locked/a · Permission denied (EACCES)
+ skipped  /r/build/cache/locked/b · same branch as /r/build/cache/locked/a
+ kept  /r/build/cache/locked · contains /r/build/cache/locked/a
+ removed  /r/build/cache/ok
+ kept  /r/build/cache · contains /r/build/cache/locked
+ removed  /r/build/z
+ kept  /r/build · contains /r/build/cache
+ removed  /r/other/log
+ removed  /r/other
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Enter opens Overview · Space to mark
+ Measurements refreshed                                                                                 1 / 13
+ ↑↓ scroll · 1 Overview · Esc back · q quit

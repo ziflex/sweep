@@ -634,6 +634,11 @@ execute::tests::epoch_links_must_agree_even_when_only_one_is_marked
 execute::tests::epoch_directory_review_partitions_only_unverified_groups
 execute::tests::only_attested_epoch_files_and_directories_are_reviewable
 execute::tests::component_and_protection_boundaries
+execute::tests::continuation::cancellation_and_uncertainty_after_a_denial_prevent_further_dispatch
+execute::tests::continuation::independent_roots_and_denied_directory_calls_are_isolated
+execute::tests::continuation::inspection_and_later_drift_still_stop_the_batch
+execute::tests::continuation::only_verified_permission_denials_continue
+execute::tests::continuation::progress_panic_preserves_the_receipt
 execute::tests::distinguish_failure_and_uncertain_success
 execute::tests::every_root_is_checked_before_the_first_step
 execute::tests::exact_namespace_and_postorder
@@ -667,6 +672,7 @@ execute::linux_fixtures::changes_protection_and_interruption
 execute::linux_fixtures::direct_roots_verify_parent_before_first_effect
 execute::linux_fixtures::interactive_changed_ancestor
 execute::linux_fixtures::interactive_native_sweep
+execute::linux_fixtures::interactive_permission_denial
 execute::linux_fixtures::interactive_review_remaining
 execute::linux_fixtures::later_replacement_keeps_confirmed_prefix_and_unattempted_suffix
 execute::linux_fixtures::mount_identity_transition
@@ -674,6 +680,7 @@ execute::linux_fixtures::mount_lab_preserves_collisions
 execute::linux_fixtures::mounts_alias_protection
 execute::linux_fixtures::mounts_removal_boundaries
 execute::linux_fixtures::native_removal
+execute::linux_fixtures::permission_denial_boundaries
 execute::linux_fixtures::permission_and_unsupported_object
 execute::linux_fixtures::symlinked_home_protects_every_spelling
 execute::linux_fixtures::wide_tree_and_deterministic_order
@@ -725,12 +732,17 @@ tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
 tui::sweep::tests::remaining::direct_root_uses_its_recorded_parent_mode
 tui::sweep::tests::remaining::mixed_split_and_whole_blockers_explain_both
 tui::sweep::tests::remaining::split_marks_cannot_bypass_home_protection
+tui::sweep::tests::remaining::recovery::every_denied_root_stays_selected_and_snapshot_exclusions_stay_out
+tui::sweep::tests::remaining::recovery::hard_link_names_survive_without_inheriting_marks_or_unique_estimates
 tui::sweep::tests::remaining::recovery::late_receipt_cannot_replace_a_new_confirmed_request
+tui::sweep::tests::remaining::recovery::later_uncertainty_keeps_prior_outcomes_and_withholds_covering_marks
 tui::sweep::tests::remaining::recovery::partial_folder_requires_new_review_and_replaced_marks_are_explained
 tui::sweep::tests::remaining::recovery::reduced_review_recovers_only_confirmed_sibling_marks
+tui::sweep::tests::remaining::recovery::repeated_denials_group_examples_without_entering_skipped_trees
 tui::sweep::tests::remaining::recovery::ten_entries_recover_the_unfinished_marks
 tui::sweep::tests::remaining::recovery::uncertainty_withholds_only_covering_marks
 tui::sweep::tests::remaining::recovery::unmark_clear_and_new_marks_win_through_retry_and_replay
+tui::sweep::tests::remaining::recovery::verified_denial_keeps_one_branch_and_finishes_the_other_five_removals
 tui::sweep::tests::remaining::read_only_folders_keep_ancestors_and_review_only_siblings
 tui::sweep::tests::remaining::read_only_parents_block_direct_marks_and_cannot_hide_other_blockers
 tui::sweep::tests::remaining::epoch_directory_reviews_use_only_the_bound_scan

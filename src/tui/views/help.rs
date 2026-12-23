@@ -150,6 +150,7 @@ const NOTES: &[&str] = &[
     "Labels (Label column, details, artifacts view) say what an entry appears to be and why; ~ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything may be deleted.",
     "Only an explicitly confirmed manual Sweep permanently deletes entries.",
     "Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.",
+    "If a denied entry is verified to remain, Sweep keeps its branch and can still delete other confirmed entries.",
     "A stop won't undo earlier deletions. A call in progress can still finish.",
     "Unfinished marks stay only if verified at the same path. Check 4 then D for drops. Sweep never retries deletion automatically.",
     "Cargo Review stays read-only.",

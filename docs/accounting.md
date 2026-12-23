@@ -346,10 +346,14 @@ header identifies these figures as estimates. Nothing here measures a
 change in free space. A path can reappear and an unattempted name can
 already be gone.
 
-* Only the confirmed prefix of the postorder operation list disappears.
-  A removed directory already includes its children, so subtract its stored
-  subtree statistics once. For a partial operation, use the highest
-  confirmed subtrees whose parent remains visible. For example, removing
+* Hide only entries with a confirmed removal, including those after a
+  [verified denial](execution.md#verified-permission-denials). Failed,
+  skipped, kept, uncertain and unattempted names stay visible. A removed
+  directory already includes its children, so subtract its stored subtree
+  statistics once. Use the highest removed subtrees whose parent remains
+  visible. Collect the surviving ancestor chains up to their first shared
+  directory and combine changes children-first. Each affected directory
+  propagates its total change once. For example, removing
   the 3 MB file from a folder containing 3 MB and 7 MB files leaves an
   estimated 7 MB of file data plus the folder's own allocation.
 * Each materialized tree contributes once, independent of duplicate or

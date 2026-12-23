@@ -196,9 +196,13 @@ See [Linux operation](docs/execution.md#linux-operation).
 3. **Cancel** starts focused. Press `Esc` to cancel. To delete permanently,
    use → or `Tab` to focus **Delete**, wait for that focus to appear, then
    press `Enter`.
-4. Press `x` to request a stop. An operation in progress may finish. Stopping or
-   hitting an error leaves earlier deletions in place. An uncertain result
-   can mean an entry was deleted even if the report confirms zero removals.
+4. If a removal is denied and Sweep verifies that the original entry
+   remains, it keeps the affected branch and can still delete other
+   confirmed entries. Check **Partially completed** for the paths and
+   reasons. Other errors or uncertainty stop the batch.
+5. Press `x` to request a stop. An operation in progress may finish.
+   Earlier deletions are permanent. An uncertain result can mean an entry
+   was deleted even if the report confirms zero removals.
 
 Press `1` in the report to browse while Sweep refreshes. Sizes are
 estimates during refresh and hidden if it fails. You can edit unfinished

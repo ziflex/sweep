@@ -145,10 +145,11 @@ fn success(home: &Path, req: Request) {
         panic!(
             "stopped at {:?} {reason:?} after {} of {count} attempts",
             id.map(|i| r.request.scan.node(i).name().to_owned()),
-            r.attempts.len()
+            r.attempts().len()
         );
     }
-    assert_eq!(r.removed, count);
+
+    assert_eq!(r.counts().removed, count);
     assert!(r.unattempted().is_empty());
 }
 
@@ -431,7 +432,7 @@ fn epoch_directory_drift_stops_at_the_reviewed_prefix() {
                     let report = dispatch(home, req, &token, |progress| {
                         // After the file is gone, the epoch parent has an updated
                         // stamp only once the now-empty nested directory is removed.
-                        if progress.phase == Phase::Removing && progress.removed == 3 {
+                        if progress.phase == Phase::Removing && progress.counts.removed == 3 {
                             match case {
                                 "late" => {
                                     fs::write(&extra, b"new").unwrap();
@@ -459,8 +460,8 @@ fn epoch_directory_drift_stops_at_the_reviewed_prefix() {
                         Some((Some(id(target)), failure)),
                         "{reader:?} {case}"
                     );
-                    assert_eq!(report.removed, count);
-                    assert_eq!(report.attempts.len(), count);
+                    assert_eq!(report.counts().removed, count);
+                    assert_eq!(report.attempts().len(), count);
                     assert_eq!(report.unattempted(), &expected[count..]);
                     assert!(!first.try_exists().unwrap());
                     assert_eq!(fs::read(&last).unwrap(), b"original");
@@ -521,7 +522,8 @@ fn cached_parent_rechecks_higher_epoch_ancestors() {
                             if p.phase != Phase::Removing || p.current != Some(target) {
                                 return;
                             }
-                            assert_eq!(p.removed, prefix);
+
+                            assert_eq!(p.counts.removed, prefix);
                             changed = true;
                             let stamp = || {
                                 let m = fs::symlink_metadata(&parent).unwrap();
@@ -562,7 +564,10 @@ fn cached_parent_rechecks_higher_epoch_ancestors() {
                             Some((Some(target), failure)),
                             "{reader:?} {case} epoch_parent={epoch_parent}"
                         );
-                        assert_eq!((report.removed, report.attempts.len()), (prefix, prefix));
+                        assert_eq!(
+                            (report.counts().removed, report.attempts().len()),
+                            (prefix, prefix)
+                        );
                         assert_eq!(report.unattempted(), &order[prefix..]);
                         assert_eq!(a.try_exists().unwrap(), prefix == 0);
                         for p in [&b, &last] {
@@ -691,7 +696,7 @@ fn changes_protection_and_interruption() {
                     _ => {}
                 }
                 let report = dispatch(home, req, &token, |p| {
-                    if p.phase == Phase::Removing && p.removed == 1 {
+                    if p.phase == Phase::Removing && p.counts.removed == 1 {
                         match case {
                             "cancel" => token.cancel(),
                             "partial" => fs::write(dir.join("._new"), b"new").unwrap(),
@@ -738,7 +743,7 @@ fn changes_protection_and_interruption() {
                 );
                 assert_eq!(r.stopped.unwrap().0, None);
                 assert_eq!(r.stopped.unwrap().1.error, Error::Protected);
-                assert!(r.attempts.is_empty());
+                assert!(r.attempts().is_empty());
                 assert_eq!(fs::read(&earlier).unwrap(), b"first");
                 assert_eq!(fs::read(&keep).unwrap(), b"kept");
             }
@@ -788,17 +793,23 @@ fn permission_and_unsupported_object() {
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(r.partial());
             assert_eq!(
-                (r.removed, r.attempts.len(), r.unattempted().len()),
-                (1, 2, 1)
+                (
+                    r.counts().removed,
+                    r.attempts().len(),
+                    r.unattempted().len()
+                ),
+                (2, 3, 0)
             );
+            assert!(r.stopped.is_none());
             assert!(matches!(
-                r.stopped.unwrap().1.error,
-                Error::Io(libc::EPERM | libc::EACCES)
+                r.attempts()[1].call,
+                Err(libc::EPERM | libc::EACCES)
             ));
-            assert_eq!(r.attempts[1].observed, Observation::Remains);
+            assert_eq!(r.attempts()[1].observed, Observation::VerifiedRemains);
             assert!(!a.try_exists().unwrap());
-            assert!(b.try_exists().unwrap() && z.try_exists().unwrap());
+            assert!(b.try_exists().unwrap() && !z.try_exists().unwrap());
 
+            fs::write(&z, b"second").unwrap();
             let dir = locked.join("epoch");
             fs::create_dir(&dir).unwrap();
             epoch_dir(&dir, true);
@@ -807,16 +818,20 @@ fn permission_and_unsupported_object() {
             let r = dispatch(base, req, &CancelToken::new(), |_| {});
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(
-                (r.removed, r.attempts.len(), r.unattempted().len()),
-                (0, 1, 1)
+                (
+                    r.counts().removed,
+                    r.attempts().len(),
+                    r.unattempted().len()
+                ),
+                (1, 2, 0)
             );
             assert!(matches!(
-                r.attempts[0].call,
+                r.attempts()[0].call,
                 Err(libc::EPERM | libc::EACCES)
             ));
-            assert_eq!(r.attempts[0].observed, Observation::Remains);
-            assert_eq!(r.attempts[0].uncertainty, None);
-            assert!(dir.is_dir() && z.try_exists().unwrap());
+            assert_eq!(r.attempts()[0].observed, Observation::VerifiedRemains);
+            assert_eq!(r.attempts()[0].uncertainty, None);
+            assert!(dir.is_dir() && !z.try_exists().unwrap());
 
             // The parent of a directly scanned file has no arena node.
             // Both readers must still expose its recorded mode to review.
@@ -959,7 +974,7 @@ fn wide_tree_and_deterministic_order() {
                         |_| {},
                     );
                     assert_eq!(report.stopped, None);
-                    assert_eq!(report.removed, 4104);
+                    assert_eq!(report.counts().removed, 4104);
                     assert_eq!(native.visits.leaves, 4096);
                     assert_eq!(native.visits.membership, 8);
                     assert_eq!(native.visits.emptiness, 8);
@@ -1012,10 +1027,14 @@ fn measure_native() {
                     });
                     let start = Instant::now();
                     let r = dispatch(home, req, &token, |p| {
-                        if p.removed == 1 {
+                        if p.counts.removed == 1 {
                             first_confirmed.get_or_insert_with(|| start.elapsed());
                         }
-                        if p.phase == Phase::Removing && shape == "cancel" && p.removed == 1000 {
+
+                        if p.phase == Phase::Removing
+                            && shape == "cancel"
+                            && p.counts.removed == 1000
+                        {
                             cancelled = Some(start.elapsed());
                             token.cancel();
                         }
@@ -1027,20 +1046,20 @@ fn measure_native() {
                 let first_confirmed = first_confirmed.unwrap();
                 if shape == "cancel" {
                     assert_eq!(r.stopped.unwrap().1.error, Error::Cancelled);
-                    assert_eq!(r.removed, 1000);
+                    assert_eq!(r.counts().removed, 1000);
                     assert_eq!(fs::read_dir(tree.join("0")).unwrap().count(), 1000);
                 } else {
                     assert!(r.stopped.is_none());
-                    assert_eq!(r.removed, 1 + depth + dirs * (width + 1));
+                    assert_eq!(r.counts().removed, 1 + depth + dirs * (width + 1));
                     assert!(!tree.try_exists().unwrap());
                 }
                 assert_eq!(fs::read(&sibling).unwrap(), b"unchanged");
                 assert!(fds() <= initial);
                 println!(
                     "{shape} trial={trial} removed={} first_confirmed={first_confirmed:?} remaining={:?} elapsed={elapsed:?} rate={:.0}/s rss_bytes={} fds={initial}/{peak} cancel={:?}",
-                    r.removed,
+                    r.counts().removed,
                     elapsed - first_confirmed,
-                    r.removed as f64 / elapsed.as_secs_f64(),
+                    r.counts().removed as f64 / elapsed.as_secs_f64(),
                     crate::platform::darwin::removal::peak_rss(),
                     cancelled.map(|t| elapsed - t)
                 );
@@ -1073,7 +1092,7 @@ fn direct_roots_verify_parent_before_first_effect() {
             fs::hard_link(saved.join("item"), &leaf).unwrap();
             let r = dispatch(base, req, &CancelToken::new(), |_| {});
             assert_eq!(r.stopped.unwrap().1.error, Error::Changed);
-            assert!(r.attempts.is_empty());
+            assert!(r.attempts().is_empty());
             assert_eq!(fs::symlink_metadata(&leaf).unwrap().nlink(), 2);
             assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
             assert_eq!(fs::read(&other).unwrap(), b"unrelated");
@@ -1145,6 +1164,27 @@ fn confirm(t: &mut crate::tui::Harness) {
     t.key(KeyCode::Enter);
 }
 const UI_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[path = "../../tests/support/continuation.rs"]
+mod continuation;
+
+#[test]
+fn permission_denial_boundaries() {
+    supervise("execute::fixtures::permission_denial_boundaries", |base| {
+        for reader in [Reader::Bulk, Reader::Fstatat] {
+            continuation::boundaries(base, |home| scan(&[home], reader, 2));
+        }
+    });
+}
+
+#[test]
+fn interactive_permission_denial() {
+    supervise("execute::fixtures::interactive_permission_denial", |base| {
+        for reader in [Reader::Bulk, Reader::Fstatat] {
+            continuation::interactive(base, |home| explorer(home, reader));
+        }
+    });
+}
 
 #[test]
 fn interactive_changed_ancestor() {

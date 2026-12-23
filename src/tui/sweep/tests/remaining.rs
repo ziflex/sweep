@@ -39,14 +39,15 @@ impl engine::Backend for Script {
         Ok(())
     }
 
-    fn enter_directory(
+    fn inspect_directory(
         &mut self,
         scan: &ScanResult,
         n: crate::storage::Node<'_>,
+        purpose: engine::BindingCheck,
         cancel: &CancelToken,
     ) -> Result<(), engine::InspectionFailure> {
         self.log.checked.lock().unwrap().push(n.id());
-        self.fake.enter_directory(scan, n, cancel)
+        self.fake.inspect_directory(scan, n, purpose, cancel)
     }
     fn apply(
         &mut self,
@@ -629,7 +630,7 @@ fn exclusions_require_fresh_input_and_report_separately() {
             let screen = t.render();
             for text in [
                 "1 confirmed removed",
-                "1 failed calls",
+                "1 failed call",
                 "1 unattempted",
                 "Skipped groups · 2",
                 "unattempted  /r/e",
@@ -694,7 +695,14 @@ fn global_failures_and_all_blocked_cannot_reduce() {
         assert!(
             screen.contains("0 confirmed removed")
                 && screen.contains("3 unattempted")
-                && screen.contains("2 skipped")
+                && screen.contains("Skipped groups · 2 · outside this request")
+                && t.app()
+                    .sweep
+                    .record
+                    .as_ref()
+                    .unwrap()
+                    .counts
+                    .contains("2 excluded at review")
                 && !screen.contains("s Review"),
             "{screen}"
         );

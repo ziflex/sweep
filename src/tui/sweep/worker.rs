@@ -191,7 +191,22 @@ fn serve(job: Job) {
                     engine::Phase::Finished => "Finishing report",
                 };
                 send(phase, p.current, &|| {
-                    format!("{} / {} removed", p.removed, p.total)
+                    let c = p.counts;
+
+                    if c.failed == 0 && c.uncertain == 0 {
+                        return format!("{} / {} removed", c.removed, p.total);
+                    }
+
+                    format!(
+                        "{} / {} reviewed · {} removed · {} failed · {} skipped · {} kept · {} uncertain",
+                        p.total - c.unattempted,
+                        p.total,
+                        c.removed,
+                        c.failed,
+                        c.skipped,
+                        c.kept,
+                        c.uncertain
+                    )
                 });
             });
             let record = Arc::new(Record::new(report).with_skipped(skipped));

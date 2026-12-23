@@ -36,8 +36,8 @@ use super::reader::{FdSource, Reader};
 use super::{ADMIT, admit, is_autofs, live, mounts, open_admitted, open_path, stat_fd, statx};
 use crate::execute::mount_paths::MountPaths;
 use crate::execute::{
-    Attempt, Backend, CheckSource, Error, InspectionFailure, Observation, Protection, Request,
-    Step, check, component, parent_id,
+    Attempt, Backend, BindingCheck, CheckSource, Error, InspectionFailure, Observation, Protection,
+    Request, Step, check, component, parent_id, permission_denied, same_entry,
 };
 use crate::platform::mountinfo::Mount;
 use crate::platform::{ErrClass, FileId, FsError, Kind, Listing, Meta};
@@ -395,6 +395,21 @@ impl Native {
         writable_ext4(magic(&fs), Some(m))
     }
 
+    #[cfg(not(test))]
+    fn current_account(&self) -> Result<Self, Error> {
+        Self::new()
+    }
+
+    fn verify_account(&self) -> Result<(), Error> {
+        let current = self.current_account()?;
+
+        if current.home_id != self.home_id || current.home_paths != self.home_paths {
+            return Err(Error::Protected);
+        }
+
+        Ok(())
+    }
+
     fn open_parent(
         &mut self,
         path: &Path,
@@ -427,7 +442,7 @@ impl Native {
         &mut self,
         scan: &ScanResult,
         n: Node<'_>,
-        removing: bool,
+        purpose: BindingCheck,
         source: &mut CheckSource,
         cancel: &CancelToken,
     ) -> Result<Binding, Error> {
@@ -447,7 +462,12 @@ impl Native {
         let expected = parent_id(scan, n)?;
         let (fd, current) = self.open_parent(parent, expected, scan.parent_mount(n), cancel)?;
         let first_binding = !self.parents.contains_key(&expected);
-        if first_binding {
+
+        if first_binding && purpose == BindingCheck::Verify {
+            return Err(Error::Incomplete);
+        }
+
+        if first_binding || purpose == BindingCheck::Verify {
             self.verify_chain(scan, n, parent, source, cancel)?;
         }
         *source = CheckSource::Entry;
@@ -458,7 +478,8 @@ impl Native {
             // The listing may have seen another mount even when the
             // enclosing directory has stayed put. Check empty trees too.
             scanned_mount(scan.directory_mount(n.id()), m.mnt_id)?;
-            let expected_dir = if removing {
+
+            let expected_dir = if purpose != BindingCheck::Enter {
                 self.parents
                     .get(&object(m.meta))
                     .copied()
@@ -484,7 +505,17 @@ impl Native {
             // not. Check before both the initial and the final listing.
             check(cancel)?;
             self.qualify(&child, mnt_id, m.meta.dev)?;
-            members(scan, n, child, mnt_id, removing, expected_dir, cancel)?;
+            if purpose != BindingCheck::Verify {
+                members(
+                    scan,
+                    n,
+                    child,
+                    mnt_id,
+                    purpose == BindingCheck::Remove,
+                    expected_dir,
+                    cancel,
+                )?;
+            }
         } else {
             let removed = self
                 .decrements
@@ -521,25 +552,28 @@ impl Native {
             return Err(Error::Changed);
         }
         self.mount_paths()?;
+
         // A standalone file can be the first binding of its parent. Only
         // publish verified stamps, including for a newly entered directory.
-        self.parents.entry(expected).or_insert(current);
-        if n.is_dir() && !removing {
+        if first_binding {
+            self.parents.insert(expected, current);
+        }
+
+        if n.is_dir() && purpose == BindingCheck::Enter {
             self.parents.insert(object(m.meta), stamp(m));
         }
         Ok(Binding {
             fd,
             name,
             parent: parent.to_owned(),
-            meta: m.meta,
+            meta: last.meta,
             expected,
             mnt_id: current.mnt_id,
         })
     }
 
-    /// Verifies every directory between the entry and `/` by identity once,
-    /// when the entry's parent is first bound: the scanned ancestors, then
-    /// the recorded parents above the scan root.
+    /// Verify the scanned ancestors and the recorded parents above the
+    /// scan root on first binding and when corroborating a survivor.
     fn verify_chain(
         &self,
         scan: &ScanResult,
@@ -554,16 +588,90 @@ impl Native {
             *source = CheckSource::Enclosing(Some(id));
             tree = scan.node(id);
             let expected = tree.object_id().ok_or(Error::Incomplete)?;
-            verify_ancestor(paths.next(), expected, cancel)?;
+            verify_ancestor(
+                paths.next(),
+                expected,
+                self.parents.get(&expected).copied(),
+                cancel,
+            )?;
         }
         *source = CheckSource::Enclosing(None);
         let anchors = scan.root_parents(tree.id()).ok_or(Error::Incomplete)?;
         for &expected in anchors {
-            verify_ancestor(paths.next(), expected, cancel)?;
+            verify_ancestor(
+                paths.next(),
+                expected,
+                self.parents.get(&expected).copied(),
+                cancel,
+            )?;
         }
         if paths.next().is_some() {
             return Err(Error::Incomplete);
         }
+        Ok(())
+    }
+
+    fn postcheck(
+        &mut self,
+        scan: &ScanResult,
+        n: Node<'_>,
+        b: Binding,
+        attempt: &mut Attempt,
+    ) -> Result<(), Error> {
+        // Once dispatched, finish reconciliation even on cancellation.
+        verify_path(&b.fd, &b.parent)?;
+        let now = examine(&b.fd, c"")?;
+
+        if object(now.meta) != b.expected
+            || now.mnt_id != b.mnt_id
+            || self
+                .parents
+                .get(&b.expected)
+                .is_none_or(|old| old.mode != now.meta.mode)
+        {
+            return Err(Error::Changed);
+        }
+
+        self.mount_paths()?;
+
+        if attempt.call.is_ok() && attempt.observed == Observation::Absent {
+            self.parents.insert(b.expected, stamp(now));
+
+            if !n.is_dir() && n.nlink() > 1 {
+                *self.decrements.entry(object(b.meta)).or_default() += 1;
+            }
+
+            return Ok(());
+        }
+
+        if attempt.call.is_ok() || attempt.observed != Observation::Remains {
+            return Err(Error::Uncertain);
+        }
+
+        // A failed call cannot explain a parent stamp change.
+        if self.parents.get(&b.expected) != Some(&stamp(now)) {
+            return Err(Error::Changed);
+        }
+
+        if permission_denied(attempt.call) {
+            // Finish reconciliation even when cancellation raced the call.
+            drop(b.fd);
+            self.verify_account()?;
+            let fresh = self.bind(
+                scan,
+                n,
+                BindingCheck::Verify,
+                &mut CheckSource::Entry,
+                &CancelToken::new(),
+            )?;
+
+            if !same_entry(fresh.meta, b.meta) {
+                return Err(Error::Changed);
+            }
+
+            attempt.observed = Observation::VerifiedRemains;
+        }
+
         Ok(())
     }
 }
@@ -571,6 +679,7 @@ impl Native {
 fn verify_ancestor(
     path: Option<&Path>,
     expected: AllocId,
+    previous: Option<Stamp>,
     cancel: &CancelToken,
 ) -> Result<(), Error> {
     let path = path.ok_or(Error::Incomplete)?;
@@ -584,7 +693,8 @@ fn verify_ancestor(
     if e.meta.kind != Kind::Dir || object(e.meta) != expected {
         return Err(Error::Changed);
     }
-    Ok(())
+
+    parent_drift(previous, stamp(e))
 }
 
 /// Membership (every listed name is a reviewed child, each once, none a
@@ -653,7 +763,7 @@ fn observe(b: &Binding) -> Observation {
     match examine(&b.fd, &b.name) {
         Err(Error::Io(libc::ENOENT)) => Observation::Absent,
         Err(_) => Observation::Unknown,
-        Ok(e) if object(e.meta) != object(b.meta) || e.meta.kind != b.meta.kind => {
+        Ok(e) if !same_entry(e.meta, b.meta) || same_mount(b.mnt_id, &e).is_err() => {
             Observation::Changed
         }
         Ok(_) => Observation::Remains,
@@ -683,14 +793,15 @@ impl Backend for Native {
             .map_err(InspectionFailure::from)
     }
 
-    fn enter_directory(
+    fn inspect_directory(
         &mut self,
         scan: &ScanResult,
         n: Node<'_>,
+        purpose: BindingCheck,
         cancel: &CancelToken,
     ) -> Result<(), InspectionFailure> {
         let mut source = CheckSource::Entry;
-        self.bind(scan, n, false, &mut source, cancel)
+        self.bind(scan, n, purpose, &mut source, cancel)
             .map(drop)
             .map_err(|error| InspectionFailure { source, error })
     }
@@ -703,7 +814,7 @@ impl Backend for Native {
         let (scan, n) = step.entry();
         let mut source = CheckSource::Entry;
         let b = self
-            .bind(scan, n, true, &mut source, cancel)
+            .bind(scan, n, BindingCheck::Remove, &mut source, cancel)
             .map_err(|error| InspectionFailure { source, error })?;
         let flags = if n.is_dir() {
             AtFlags::REMOVEDIR
@@ -714,41 +825,50 @@ impl Backend for Native {
         #[allow(clippy::disallowed_methods)] // Sole dispatch, bound to the consumed Step.
         let call =
             rustix::fs::unlinkat(&b.fd, b.name.as_c_str(), flags).map_err(|e| e.raw_os_error());
-        let observed = observe(&b);
-        let uncertainty = (|| {
-            // Once dispatched, finish reconciliation even on cancellation.
-            verify_path(&b.fd, &b.parent)?;
-            let now = examine(&b.fd, c"")?;
-            if object(now.meta) != b.expected
-                || now.mnt_id != b.mnt_id
-                || self
-                    .parents
-                    .get(&b.expected)
-                    .is_none_or(|old| old.mode != now.meta.mode)
-            {
-                return Err(Error::Changed);
-            }
-            if call.is_ok() && observed == Observation::Absent {
-                self.parents.insert(b.expected, stamp(now));
-                if !n.is_dir() && n.nlink() > 1 {
-                    *self.decrements.entry(object(b.meta)).or_default() += 1;
-                }
-            } else if call.is_ok() || observed != Observation::Remains {
-                return Err(Error::Uncertain);
-            }
-            Ok(())
-        })()
-        .err();
-        Ok(Attempt {
+        let mut attempt = Attempt {
             call,
-            observed,
-            uncertainty,
-        })
+            observed: observe(&b),
+            uncertainty: None,
+        };
+        attempt.uncertainty = self.postcheck(scan, n, b, &mut attempt).err();
+        Ok(attempt)
     }
 }
 
 #[cfg(test)]
 impl Native {
+    /// Inject drift between a first name observation and the ordinary
+    /// postchecks. This exercises only reads in the native adapter.
+    pub(crate) fn fixture_denial(
+        &mut self,
+        scan: &ScanResult,
+        n: Node<'_>,
+        change: impl FnOnce(),
+    ) -> Attempt {
+        let b = self
+            .bind(
+                scan,
+                n,
+                BindingCheck::Remove,
+                &mut CheckSource::Entry,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let mut attempt = Attempt {
+            call: Err(libc::EACCES),
+            observed: observe(&b),
+            uncertainty: None,
+        };
+        assert_eq!(attempt.observed, Observation::Remains);
+        change();
+        attempt.uncertainty = self.postcheck(scan, n, b, &mut attempt).err();
+        attempt
+    }
+
+    fn current_account(&self) -> Result<Self, Error> {
+        Self::fixture(self.home_paths.first().ok_or(Error::Protected)?.clone())
+    }
+
     /// A backend whose protected home is `home` (a fixture directory). The
     /// account checks still apply.
     pub(crate) fn fixture(home: PathBuf) -> Result<Self, Error> {

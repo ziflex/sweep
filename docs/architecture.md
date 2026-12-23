@@ -753,6 +753,12 @@ fresh preparation after an explicit selection change. Each preparation
 has its own binding and completion channel. A temporary reduction keeps
 the original marks for guarded cancellation only. The report retains
 skipped groups as diagnostic node references outside operation accounting.
+The [executor](execution.md#verified-permission-denials) records outcomes
+in reviewed order. A stack isolates a verified local denial to the
+containing branch. A kept directory has a read-only verification step
+and cannot receive a removal capability. An unsuccessful verification
+ends execution. The worker derives progress and receipt counts from the
+same outcomes, including calls that both failed and have uncertain effects.
 Progress has one replaceable slot, sampled every 100 ms
 within a phase. A separate capacity-one channel carries the result.
 The report stores the last navigation position as a logical item and
@@ -769,7 +775,7 @@ reduction. A result must match the frozen scan, revision and exact set
 of confirmed marks. The result clears Cargo Review, prepared work,
 analysis, volumes and pending query IDs. After sending the
 retained receipt, the same worker builds a sparse `tui::sweep::Projection`
-from the confirmed prefix, other operation statuses and affected ancestor
+from individual confirmed removals, other outcomes and affected ancestor
 statistics. The UI shares it with list and selection queries over the
 same immutable arena. The projection filters the confirmed marks once,
 leaving only unfinished entries outside uncertain effects. The ordinary

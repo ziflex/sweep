@@ -60,9 +60,10 @@ None of these checks grants permission.
 4. The executor checks the captured selection again before creating a
    native backend. Account and home checks cover the request before
    the first effect. Then Sweep verifies and deletes in one traversal.
-   A stop leaves earlier deletions in place. The confirmation keeps this
-   warning visible while scrolling. Each consumed step permits at most
-   one descriptor-relative call.
+   A stop leaves earlier deletions in place. An inaccessible branch can
+   survive while other entries are deleted. Both warnings stay visible
+   while scrolling. Each consumed step permits at most one
+   descriptor-relative call.
 
 ### Guarding the native operation
 
@@ -143,11 +144,12 @@ Cancelling or leaving for Selection or Rescan restores the original
 marks with a new revision only if the same scan, revision and reduced
 membership still match. A newer edit wins.
 
-Live account, volume and drift failures arrive after confirmation. The executor
-stops at the first failure, uncertainty or cancellation. It cannot skip a
-group, extend the selection or retry.
-Skipped groups and their reasons are displayed separately from operation
-results, including in `V`. They never count as failed or unattempted.
+Live account, volume and drift failures stop the confirmed request.
+The only exception to stopping on an error is a
+[verified denial of a removal](#verified-permission-denials).
+The executor cannot repartition, extend the selection or retry.
+Groups excluded at review appear separately in the report and `V`.
+They have no operation slots and never count as live skips or failures.
 
 ## What a request means
 
@@ -292,7 +294,7 @@ Both are conservative usability costs. Selecting individual supported
 siblings remains possible outside protected trees. The snapshot
 cannot establish current identity, membership or effective permissions.
 Mode bits alone cannot resolve ownership, group membership or ACLs.
-An actual denial still stops execution, possibly after earlier removals.
+An access failure during inspection always stops execution.
 
 ## Operation and cost
 
@@ -329,8 +331,9 @@ The live driver consumes this order once.
 5. Dispatch one `rustix::fs::unlinkat` at the verified parent with one
    raw component. Use `REMOVEDIR` only for directories. Reconcile the name
    and parent after return and advance the parent stamp and any link
-   decrement only on verified success. Stop on failure or uncertainty.
-   No alternative spelling, rollback or automatic resume is available.
+   decrement only on verified success. Apply the
+   [denial checks](#verified-permission-denials) before continuing past a
+   failure. No alternative spelling, rollback or automatic resume is available.
 
 The worklist, stamps, link tracking and report are bounded by reviewed
 entries. Membership uses binary search in the sorted arena and a temporary
@@ -408,10 +411,67 @@ The Linux adapter follows the same order. Its differences are listed below.
   raw component, with `REMOVEDIR` only for directories. The observation
   and reconciliation steps match Darwin's.
 
+### Verified permission denials
+
+Only an `EACCES` or `EPERM` **returned by the removal call** can qualify.
+First observe the original name on the held parent. Verify the path,
+identity and filesystem of the parent and require its **unchanged** stamp.
+Recheck the ordinary account and protected home. Bind the same name
+again read-only, including the recorded ancestry, known ancestor stamps,
+stored spelling, no-follow identity, mode, size, times and link count.
+Ignore access time. Require fresh APFS epoch evidence where applicable.
+On Linux check the mount watch, mount IDs, aliases, ext4 and case folding.
+The new observation must agree with the one immediately before the call,
+even for a link whose ctime changed after an earlier confirmed unlink.
+Neither the failure nor its verification advances any stamp or link count.
+
+An errno or a matching inode alone is insufficient. Absence, replacement,
+unknown observation or a failed postcheck makes the failed call uncertain
+and ends execution. Any other errno, inspection error (including a permission
+denial), drift, protection failure, cancellation or lost return stops the
+request. Reconcile an in-flight return even if cancellation arrived meanwhile.
+
+The traversal stack follows only reviewed directories. On a verified
+denial, skip the remaining descendants of the immediate containing
+directory, consuming their slots without opening them. For a denied
+directory removal the directory's own frame has already ended, so the
+same rule applies. A direct root has no containing frame. Other roots
+remain independent even if they share an unselected parent.
+
+Verify each retained directory again at its postorder slot using the
+last accepted stamp. This check neither enumerates members again nor
+issues a removal step. Propagate the need to keep it one level up, while
+still verifying and visiting siblings there. The driver reads each enter
+event and operation slot once. Temporary traversal state is proportional
+to nesting depth. No denial triggers another tree walk.
+
+For example, mark `build` and `other` and let `build/cache/locked` have
+mode `0575`. The owner lacks write permission even though the group has it.
+With all postchecks satisfied, the [receipt](../tests/golden/tui-sweep-continued.txt)
+shows **Partially completed**.
+
+| Step | Reviewed name | Outcome |
+|---|---|---|
+| 1 | `build/a` | Removed |
+| 2 | `build/cache/locked/a` | One failed call, original verified present |
+| 3 | `build/cache/locked/b` | Skipped in the denied branch |
+| 4 | `build/cache/locked` | Kept |
+| 5 | `build/cache/ok` | Removed |
+| 6 | `build/cache` | Kept |
+| 7 | `build/z` | Removed |
+| 8 | `build` | Kept |
+| 9, 10 | `other/log`, `other` | Both removed |
+
+Six calls yield five removals and one failure. Four names are skipped
+or kept, none uncertain or left by a stop. Only the original `build`
+mark can survive a matching refresh. With `0555` instead, the scan can
+offer **Review remaining** before any confirmation.
+
 ## Cancellation and observations
 
-Snapshot progress samples visited entries. Live progress shows the
-phase, current node, confirmed count so far and total operations. The final observation follows report construction.
+Snapshot progress samples visited entries. Live progress samples the
+phase, current node and counts from the same ordered results as the
+report. A reviewed slot counts once even if both failed and uncertain.
 Cancellation is cooperative between checks, listing reads and dispatches.
 A running syscall can finish. The driver records its return and reconciles
 that attempt before it stops issuing work.
@@ -423,21 +483,22 @@ ordinary session exit path. Keyboard input leaves the operating-system
 signal handler's escalation state untouched. An outstanding preparation
 blocks another preview until it replies and has no execution receipt.
 
-The report retains the request and original order, one native result or
-errno per attempted operation, the subsequent observation (absent, still
-matching, changed or unknown), uncertainty and the first stop with its
-node when available. The untouched suffix is unattempted. No presence
-claim follows from that status. A failed global or first entry check
-leaves every operation unattempted. A failed or uncertain call can follow
-successful removals. Completion means all calls succeeded and the names
-were absent with consistent parent checks at those times.
+The receipt keeps one slot per reviewed entry and the first hard stop
+with its node when available. An attempted slot records its return,
+subsequent observation and any uncertainty. Skipped descendants and
+kept directories identify the reason they survived. Untouched slots
+are unattempted, with no claim about presence. A failed global or
+first entry check leaves every operation unattempted.
 
-The report distinguishes rejection before mutation, cancellation, a
-failed call, an uncertain effect, a confirmed prefix with a stop, and
-full completion. A failed call can have an uncertain effect as well.
+The report, exit summary, `V` replay, estimates and mark recovery use
+these same results. Denials group by errno with a count and an example.
+Each failed path has its own reason in operation order. A failed call
+can also be uncertain. Only verified successes throughout give full
+completion. Any confirmed removals alongside a denial or stop give a
+partial result. If all calls were denied the batch failed.
 A successful call followed by an inconclusive observation may have
 deleted the entry even when the confirmed count is zero. A panic inside
-a step preserves the prefix and marks that step uncertain. Loss of the
+a step preserves earlier results and marks that step uncertain. Loss of the
 entire report is itself uncertain. No automatic retry follows.
 
 The report scrolls one wrapped display row at a time. The position counts
@@ -454,9 +515,10 @@ still leaves the original marks available and starts no refresh.
 
 Only the explicit marks bound to that confirmation can carry forward.
 After `s` these are the reduced marks, including any offered siblings.
-Keep failed and unattempted marks and partially completed folders. Omit
-confirmed removals even if the path reappears. Withhold any mark on or
-above an uncertain effect. A lost receipt recovers no marks. Pending
+Keep failed, skipped, retained and unattempted marks, including partially
+completed folders. Omit confirmed removals even if the path reappears.
+Withhold any mark on or above an uncertain effect.
+A lost receipt recovers no marks. Pending
 marks are editable immediately. A clear, unmark or addition wins through
 retry, late replies and report replay.
 
@@ -565,6 +627,13 @@ same sandbox. A nested FIFO blocks one group in the snapshot. The test
 checks the removed sibling, skipped entries, sentinel, replay and refresh.
 `permission_and_unsupported_object` also uses both readers to keep a nested
 `0555` folder, remove its sibling and refuse a split account home.
+`interactive_permission_denial` runs the [ten-entry example](#verified-permission-denials)
+with both readers. The fixture checks the exact calls, on-disk identities
+and contents, refreshed selection and the entire replayed receipt.
+`permission_denial_boundaries` changes the entry, parent stamp or protected
+home between the first observation and the final checks of an injected
+denial. It also exercises real denied calls and hard links across branches.
+Both fixtures use the same confinement and sentinel checks.
 `verified_epoch_files_and_replaced_identity` exercises 48 normalized
 files per reader plus hard links, a direct file root and a replacement
 with matching creation and modification times.
@@ -649,7 +718,9 @@ Environment-based discovery uses a synthetic home. The real account home
 is never a scan root. No probes or fixture grants enter the executable.
 
 The bulk smoke case includes an epoch folder containing a hard link, a
-hidden file and a symlink. The `fstatat` case removes an explicitly
+hidden file and a symlink. A second confined session exercises the
+[ten-entry denial](#verified-permission-denials) with the production
+account checks, Selection and `V`. The `fstatat` case removes an explicitly
 requested epoch directory and checks the surviving scope.
 The supervisor reads the current terminal screen, checks the filesystem
 independently and verifies the sentinel and terminal restoration. A failed
@@ -693,11 +764,13 @@ cases use a synthetic account home with the real account checks.
 | `symlinked_home_protects_every_spelling` | The configured home has a symlinked parent and a final symlink. Marking either link, the destination or an enclosing folder stops the whole request. An ordinary file inside the home and an unrelated link remain eligible. |
 | `mount_lab_preserves_collisions` | A pre-existing grant directory or sentinel survives partial setup. The supervisor cleans up only the entries it created. |
 | `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. Splitting the account home is refused before the first effect. |
+| `interactive_permission_denial` | The ten reviewed entries, six calls, five confirmed removals, surviving identities and contents, one refreshed mark and an identical receipt on replay. |
+| `permission_denial_boundaries` | Entry, parent stamp and home changes during postchecks. Cancellation, a new child, an edit or replacement after denial. Cross-branch hard links, multiple denied branches, a denied directory removal and independently denied roots sharing a parent. |
 | `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |
 | `wide_tree_and_deterministic_order` | 1,032 operations across 1,024 leaves in deterministic order. |
 | `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix` | A later replacement stops the explorer's operation with the exact confirmed prefix. |
 | `interactive_changed_ancestor`, `interactive_review_remaining` | The real explorer with the Linux provider: an ancestor change after preview, and a FIFO-blocked group with **Review remaining**, skipped rows and `V` replay. |
-| `interactive_native_sweep` | Overlapping marks (folder, hidden child, file, symlink, hard link), a default Cancel, a change after preview rejected before mutation, deliberate confirmation, report, refresh and a cleared selection. Names, inodes, link counts and contents are checked on disk. |
+| `interactive_native_sweep` | Overlapping marks (folder, hidden child, file, symlink, hard link), a default Cancel and a change after preview rejected before mutation. All five marks survive refresh. A new confirmation removes the entries. Names, inodes, link counts and contents are checked on disk. |
 
 ### Linux mount fixtures
 
@@ -719,8 +792,9 @@ provider and stable mount tests before the
 [serial controller](../scripts/linux_mount_change.py). It verifies the
 private loop mount and one writable bind, stacks a second bind of the same
 source, and checks both IDs. The confined child signals readiness over a
-bounded local socket after one confirmed removal. Only the controller
-tears down the predetermined top layer and acknowledges the lower ID.
+bounded local socket after one confirmed removal and one verified denial.
+Only the controller tears down the predetermined top layer and
+acknowledges the lower ID.
 The test sends no path or command. Setup and teardown use noninteractive
 sudo. A timeout, unexpected layer, busy mount or skipped test fails the run.
 
@@ -734,9 +808,9 @@ reverse creation order.
 | Selection | Outcome |
 |---|---|
 | An item inside the separate loop ext4 | Removed |
-| Writable bind of a synthetic protected subtree | Zero attempts. The original and outside sentinels survive. With an eligible sibling in the same request, the protected alias still stops it before any attempt. The sibling alone succeeds through the same bind. |
+| Writable bind of a synthetic protected subtree | Zero attempts. The original and outside sentinels survive. A protected alias vetoes an eligible sibling even after a reduced review keeps the protected branch. The sibling alone succeeds through the same bind. |
 | Confined target with the whole-volume view withheld from the table | Unverifiable mapping, zero attempts |
-| Two binds of one directory, same device, inode, birth time and parent stamp across the switch | Both layers independently allow removal. A stale listed entry, direct file and direct tree each stop before the first attempt. Between siblings, only the first removal succeeds and the rest remain unattempted. A saved table also stops on the event for an unchanged path. |
+| Two binds of one directory, same device, inode, birth time and parent stamp across the switch | Both layers independently allow removal. A stale listed entry, direct file and direct tree each stop before the first attempt. After one removal and one denial, the switch stops both later siblings before dispatch. A saved table also stops on the event for an unchanged path. |
 | Bind, file bind and tmpfs roots inside a scan; the read-only bind, small-inode and casefold roots inside a scan of `DIR` | Blocked in preparation (boundary) |
 | A bind or file bind root that is itself a scan root | Refused live (boundary), nothing attempted |
 | An item on the tmpfs or the read-only bind mount | Refused live (boundary), nothing attempted |
@@ -769,7 +843,10 @@ and the refresh, opens the overview, replays the report with `V` and quits.
 The supervisor checks terminal restoration and exit status. It then checks
 on disk that only the hard-link partner remains, with its inode, a link
 count of 1 and its contents, and that the symlink target and the sentinel
-are unchanged.
+are unchanged. A second confined session exercises the
+[ten-entry denial](#verified-permission-denials) with the same production
+checks as on macOS. It verifies the report and replay, the surviving
+folder mark, the retained identities and the original controls on disk.
 
 ### Tested Linux hosts
 
