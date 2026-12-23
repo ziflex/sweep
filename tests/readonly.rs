@@ -8,6 +8,7 @@
 //! Comments and test-only code are ignored (see `EXEMPT`). Each list has a
 //! negative control that runs through the same matcher as the scan.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const FORBIDDEN: &[&str] = &[
@@ -1253,6 +1254,262 @@ fn classification_does_not_import_policy() {
             f.display()
         );
     }
+}
+
+/// What the library re-exports at its root: the name, and the component
+/// it comes from. `crate::Home` names `home`.
+const REEXPORTS: [(&str, &str); 1] = [("Home", "home")];
+
+/// The names between backticks in one table cell.
+fn ticked(cell: &str) -> Vec<String> {
+    cell.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The import table of docs/architecture.md: each row's component and the
+/// components it may name.
+fn documented_imports() -> BTreeMap<String, BTreeSet<String>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let doc = std::fs::read_to_string(root.join("docs/architecture.md")).unwrap();
+    let table = doc
+        .split("| Component | Imports |\n")
+        .nth(1)
+        .expect("docs/architecture.md has the import table");
+    let mut rows = BTreeMap::new();
+
+    for row in table.lines().skip(1).take_while(|l| l.starts_with('|')) {
+        let mut cells = row.trim_matches('|').split('|').map(ticked);
+        let component = cells.next().unwrap_or_default();
+        let imports = cells.next().unwrap_or_default();
+        assert_eq!(component.len(), 1, "one component per row: {row}");
+        let repeated = rows.insert(component[0].clone(), imports.into_iter().collect());
+        assert!(repeated.is_none(), "{row} is listed twice");
+    }
+
+    rows
+}
+
+/// The top-level components `code` names, however it writes the path:
+/// inline, imported, grouped, renamed, re-exported or by climbing out with
+/// `super`. `library` is how the file names the crate root (`crate`, or
+/// `sweep` in the binary) and `depth` how many modules deep the file is,
+/// so a `super` chain that long reaches the root. Text that only looks like
+/// a path is read as one, which can only make the guard stricter.
+fn components_named(
+    code: &str,
+    library: &str,
+    depth: usize,
+    components: &[String],
+) -> BTreeSet<String> {
+    let component = |name: &str| {
+        REEXPORTS
+            .iter()
+            .find(|(export, _)| *export == name)
+            .map(|(_, from)| (*from).to_owned())
+            .or_else(|| components.iter().find(|c| *c == name).cloned())
+    };
+
+    // The component a path names once it has reached the crate root.
+    let from_root = |path: &str| {
+        let name: String = path
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        component(&name)
+    };
+
+    // What follows the crate root in `path`, when `path` starts there.
+    let below_root = |path: &str| -> Option<String> {
+        if let Some(rest) = path.strip_prefix(&format!("{library}::")) {
+            return Some(rest.to_owned());
+        }
+
+        let mut rest = path;
+        let mut climbed = 0;
+
+        while let Some(next) = rest.strip_prefix("super::") {
+            rest = next;
+            climbed += 1;
+        }
+
+        (climbed > 0 && climbed >= depth).then(|| rest.to_owned())
+    };
+
+    let flat = code
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" ::", "::")
+        .replace(":: ", "::");
+    let mut named = BTreeSet::new();
+
+    for start in [library, "super"] {
+        for (i, _) in flat.match_indices(&format!("{start}::")) {
+            let word = flat[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == ':'));
+
+            if word {
+                named.extend(below_root(&flat[i..]).and_then(|rest| from_root(&rest)));
+            }
+        }
+    }
+
+    for path in imported_paths(code) {
+        named.extend(below_root(&path).and_then(|rest| from_root(&rest)));
+    }
+
+    named
+}
+
+/// The modules of a product source below the crate root: `src/a/b.rs` and
+/// `src/a/b/mod.rs` are both `["a", "b"]`.
+fn module_path(rel: &str) -> Vec<String> {
+    let path = rel.trim_start_matches("src/").trim_end_matches(".rs");
+    path.split('/')
+        .filter(|segment| *segment != "mod")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every import between components is one docs/architecture.md lists, and
+/// every listed one exists. The documented rules that follow from the
+/// table (nothing but `tui::sweep` and the native adapters names the
+/// executor, `classify` never names `policy`, `home` names nothing, no
+/// product source names the test kit) hold because the table does.
+#[test]
+fn components_import_only_what_the_architecture_lists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let documented = documented_imports();
+    let mut components: Vec<String> = std::fs::read_dir(root.join("src"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .map(|name| name.trim_end_matches(".rs").to_owned())
+        .filter(|name| name != "lib")
+        .collect();
+    components.sort();
+
+    // Every component has a row, except the test kit, which has none
+    // because nothing may name it.
+    for c in components.iter().filter(|c| *c != "testkit") {
+        assert!(documented.contains_key(c), "no row for `{c}`");
+    }
+
+    let exports = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let exports: Vec<_> = code_only(&exports)
+        .lines()
+        .filter(|l| l.trim_start().starts_with("pub use "))
+        .map(|l| l.trim().to_owned())
+        .collect();
+    assert_eq!(exports, ["pub use home::Home;"], "update REEXPORTS");
+
+    let mut actual: BTreeMap<String, BTreeSet<String>> = documented
+        .keys()
+        .map(|k| (k.clone(), BTreeSet::new()))
+        .collect();
+
+    for (rel, code) in product_sources() {
+        let modules = module_path(&rel);
+
+        // The crate root only declares the components, and a `tests`
+        // module is compiled for tests alone.
+        if rel == "src/lib.rs" || modules.iter().any(|m| m == "tests") {
+            continue;
+        }
+
+        // The row with the longest path this file lies under.
+        let row = (1..=modules.len())
+            .rev()
+            .map(|n| modules[..n].join("::"))
+            .find(|path| documented.contains_key(path))
+            .unwrap_or_else(|| panic!("{rel} belongs to no documented component"));
+
+        let library = if rel == "src/main.rs" {
+            "sweep"
+        } else {
+            "crate"
+        };
+
+        let mut named = components_named(&code, library, modules.len(), &components);
+        named.remove(&modules[0]);
+        actual.entry(row).or_default().extend(named);
+    }
+
+    for (component, listed) in &documented {
+        let found = &actual[component];
+        let unlisted: Vec<_> = found.difference(listed).collect();
+        let gone: Vec<_> = listed.difference(found).collect();
+        assert!(
+            unlisted.is_empty() && gone.is_empty(),
+            "`{component}` names {unlisted:?} without a row entry and no longer names {gone:?} \
+             (docs/architecture.md, Imports between components)"
+        );
+    }
+}
+
+#[test]
+fn import_guard_sees_every_way_to_name_a_component() {
+    let components: Vec<String> = ["cli", "execute", "home", "plan", "policy", "storage"]
+        .map(str::to_owned)
+        .to_vec();
+
+    let named = |code: &str, library: &str, depth: usize| -> Vec<String> {
+        components_named(code, library, depth, &components)
+            .into_iter()
+            .collect()
+    };
+
+    assert_eq!(
+        named("let r = crate::policy::Reason::Kept;", "crate", 1),
+        ["policy"]
+    );
+    assert_eq!(
+        named("use crate::{storage::State, policy as rules};", "crate", 1),
+        ["policy", "storage"]
+    );
+    assert_eq!(
+        named("use crate :: \n execute as engine;", "crate", 2),
+        ["execute"]
+    );
+    assert_eq!(named("fn f(home: &crate::Home) {}", "crate", 1), ["home"]);
+    assert_eq!(named("use sweep::cli::{self, Deps};", "sweep", 1), ["cli"]);
+
+    // A `super` chain as long as the file is deep reaches the root.
+    assert_eq!(
+        named("use super::super::execute::Request;", "crate", 2),
+        ["execute"]
+    );
+    assert_eq!(named("super::plan::build(scan)", "crate", 1), ["plan"]);
+    assert_eq!(
+        named("use super::{super::storage, plan};", "crate", 2),
+        ["storage"]
+    );
+
+    // A sibling module, another crate and a longer word are not components.
+    assert!(named("use super::plan::Report;", "crate", 2).is_empty());
+    assert!(
+        named(
+            "use serde::storage; let x = mycrate::policy::A;",
+            "crate",
+            1
+        )
+        .is_empty()
+    );
+    assert!(named("use crate::tui::policy;", "crate", 1).is_empty());
+
+    assert_eq!(
+        module_path("src/platform/linux/mod.rs"),
+        ["platform", "linux"]
+    );
+    assert_eq!(
+        module_path("src/tui/sweep/worker.rs"),
+        ["tui", "sweep", "worker"]
+    );
+    assert_eq!(module_path("src/home.rs"), ["home"]);
 }
 
 /// Paths that clippy.toml marks `allow-invalid`: Clippy accepts a name it

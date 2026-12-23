@@ -7,7 +7,8 @@ differences and their resolution in [project status](../README.md#status-and-con
 Analysis, discovery, classification, reports, ordinary marking, planning
 and Cargo Review (including live inspection) are read-only. Only a confirmed
 ordinary selection can reach the [private manual executor](execution.md).
-Its current adapter requires Apple silicon and writable local APFS.
+It has two native adapters: macOS on Apple silicon with writable local APFS,
+and Linux with writable local ext4 without case folding.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
 the Go prototype (ziflex/sweep#1, commit `2d31372`), whose design this document
@@ -29,7 +30,7 @@ src/storage/                arena builder, immutable ScanResult, aggregation, pa
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
 src/targets/                registry of well-known locations (one table per platform), passive resolution, configuration walk, opt-in probes
 src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
-src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code, library only)
+src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code); read by `sweep plan` and Cargo Review through `plan`
 src/plan/                   snapshot cleanup candidates, review selection and allocation estimates
 src/qualify/                plan-bound live evidence and scoped classifier/policy replay
 src/execute/                private scan-bound manual requests, serial execution and outcomes
@@ -44,14 +45,56 @@ src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
 ```
 
-Dependency direction: `cli → report → storage ← scanner → platform ← darwin/linux`,
-`cli → tui → report/storage/scanner/targets/classify`; `classify → storage/targets`
-(registered locations only: `targets` types, never the filesystem); `policy → classify/storage`
-(never the reverse: `classify` does not import `policy`); `cli/report → plan →
-policy/classify/storage`; `targets` depends only on
-`platform` types and `home`. `home` depends on no other component and supplies one
-validated value to `cli`, `tui`, `scanner`, `storage`, `classify`, `targets` and the
-live observers.
+### Imports between components
+
+A component names only the components listed for it. The table is the rule:
+`components_import_only_what_the_architecture_lists` in `tests/readonly.rs`
+reads it and compares it with the product sources in both directions, so an
+import that is not listed fails and a listed one that is gone fails too. Add
+an edge here, with its reason below, in the change that introduces it.
+
+| Component | Imports |
+|---|---|
+| `main` | `cli`, `home`, `platform`, `scanner`, `tui` |
+| `cli` | `capacity`, `classify`, `home`, `plan`, `platform`, `report`, `scanner`, `storage`, `targets`, `tui` |
+| `tui` | `capacity`, `classify`, `home`, `plan`, `platform`, `policy`, `qualify`, `report`, `scanner`, `storage`, `targets` |
+| `tui::sweep` | `classify`, `execute`, `platform`, `scanner`, `storage` |
+| `report` | `classify`, `plan`, `platform`, `policy`, `storage`, `targets` |
+| `capacity` | `platform`, `scanner` |
+| `scanner` | `home`, `platform`, `storage` |
+| `storage` | `home`, `platform` |
+| `targets` | `home`, `platform` |
+| `classify` | `platform`, `storage`, `targets` |
+| `policy` | `classify`, `platform`, `storage` |
+| `plan` | `classify`, `platform`, `policy`, `storage` |
+| `qualify` | `classify`, `plan`, `platform`, `policy`, `scanner`, `storage`, `targets` |
+| `execute` | `platform`, `scanner`, `storage`, `tui` |
+| `home` | none |
+| `platform` | none |
+| `platform::darwin` | `classify`, `execute`, `home`, `qualify`, `scanner`, `storage`, `targets` |
+| `platform::linux` | `classify`, `execute`, `home`, `qualify`, `scanner`, `storage`, `targets` |
+
+A row covers the sources under its path except those of a longer row, so
+`tui` is the explorer without `tui::sweep` and `platform` is the portable
+part: traits, value types and parsers. What follows from the table:
+
+* Nothing but `tui::sweep` and the two native adapters names `execute`.
+  `execute` names `tui` for one type, the confirmation token only
+  `tui::sweep` can create ([execution contract](execution.md)).
+* The native adapters sit below the portable `platform` types and above the
+  components whose native halves they implement: the scanner's provider,
+  the configuration reads of `targets`, the observers of `qualify` and the
+  removal adapters of `execute`. The portable part imports none of them.
+* `classify` reads `targets` types (registered locations), never the
+  filesystem, and never `policy`. `policy` reads `classify`, never the
+  reverse.
+* `plan` reads `policy` and `classify`. `sweep plan` and Cargo Review reach
+  policy through it. `qualify` replays both for the selected plan handles.
+* `scanner`, `storage`, `targets`, `classify`, `policy` and `plan` never name
+  `report`, `cli` or `tui`. `report` never names `scanner`.
+* `home` names no other component. It supplies one validated value.
+* `testkit` is test support. No product source names it.
+
 Test portable behavior against `testkit::MemFs` and drive the explorer
 through `tui::Harness` on ratatui's `TestBackend`. Keep native integration
 at the [platform boundaries](#platform-boundaries).
@@ -1321,9 +1364,10 @@ configuration or runtime dependencies.
   ordinary storage selection only.
 * **Classification** is a pure function over node metadata plus the `targets`
   registry; it produces labels and leaves storage unchanged.
-* **Cleanup policy (implemented, library only)** consumes the scan, the
-  classification and its own table, and produces assessments: what removal
-  would cost and what must be established first. It never authorizes.
+* **Cleanup policy** consumes the scan, the classification and its own
+  table, and produces assessments: what removal would cost and what must be
+  established first. `sweep plan` and Cargo Review read them through
+  `plan`. It never authorizes.
 * **Cleanup planning** binds one plan and its review selection to the
   immutable result. It reuses policy and location decisions and caches
   selection-local contributions for observed allocations.
