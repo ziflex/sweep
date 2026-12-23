@@ -3,6 +3,60 @@
 See [Miri qualification](miri.md) and its [CI.1 measurements](research/ci1-miri.md)
 for interpreter costs and runner time. The benchmarks below measure the product.
 
+## Regression monitor
+
+The [Performance workflow](../.github/workflows/performance.yml) measures
+Criterion time per operation. It runs independently of the CI smoke tests
+and the [Sweep and gdu comparison](#sweep-and-gdu).
+
+| Trigger | Measurement | Reference |
+|---|---|---|
+| Non-draft PR to main touching source, benchmarks, build inputs or the monitor | 15 cases on Linux x86-64 | PR base built and measured on the same runner before the proposed merge |
+| Nightly at 06:43 UTC | Full suite on Linux x86-64 and macOS arm64, including native Darwin scans on macOS | Median of up to five recent matching main runs |
+| Actions → Performance → Run workflow | Full suite on the selected branch | Same main history as nightly |
+
+Open the job summary for per-case times, changes and possible slowdowns.
+The first run establishes a baseline. Later reports show prior medians in
+chronological order. A separate job appends completed main
+observations to `Linux.jsonl` and `macOS.jsonl` on the `benchmark-history`
+branch and updates `Linux.md` and `macOS.md` there. Only scheduled runs and
+manual runs on main can write. The repository must allow the job's
+`GITHUB_TOKEN` to create and update that branch. Each raw artifact keeps
+the inventory, Cargo log and Criterion samples for 14 days. A missing
+measurement, invalid estimate or failed command fails that platform.
+A completed platform can still publish if the other fails.
+
+Compare only the same OS and runner image family, architecture, CPU model
+and count, Rust compiler, measurement settings and benchmark source file.
+Each report lists the reference commits. Changing a benchmark file starts
+fresh history for that target. Update the [monitor](../scripts/bench_monitor.py)
+target list, group mapping and PR selection when changing coverage. Bump
+`method` when changing measurement semantics outside those files.
+
+A warning requires a median at least **15% slower**, an increase greater
+than three median absolute deviations of the reference medians, and a
+lower 95% confidence bound above the median reference upper bound. With
+one reference the deviation is zero. Treat a warning as a reason to rerun
+and inspect the change. Shared machines vary, and these checks can miss
+small, gradual regressions. Timing alone never fails the job.
+
+For a local comparison, run the first command in the base checkout and
+the second in the candidate checkout, using fresh output paths on the
+same machine. For a full run, omit `--quick` on both sides.
+
+```sh
+results=$(mktemp -d)
+python3 -B scripts/bench_monitor.py --quick --out "$results/base"
+python3 -B scripts/bench_monitor.py --quick --out "$results/current" --base "$results/base/observation.json"
+```
+
+The monitor requests 250 ms warm-up, 1 s measurement, 10 samples and
+10,000 resamples per case. Criterion may extend measurements and individual
+groups can override the sample count. On an M2 Max at `a9299ed`, the
+optimized build took 58 s. With binaries built, the 175 macOS cases took
+about 4 min 21 s and each 15-case pass took about 29 s including discovery.
+These are local estimates. A PR job also builds both revisions.
+
 ## Setup
 
 Use `cargo test --locked --benches` for smoke coverage and `cargo bench`
