@@ -205,9 +205,8 @@ pub(crate) fn meta_of(r: &Record) -> Result<(Meta, u64), FsError> {
         atime: time(StatxFlags::ATIME, r.atime),
         ctime: time(StatxFlags::CTIME, r.ctime),
         btime: time(StatxFlags::BTIME, r.btime),
-        // Nothing on Linux consumes it; a genuine epoch birth stays weak,
-        // which is conservative.
-        epoch_birth: false,
+        // The mask is the evidence: a zero outside it stays unavailable.
+        epoch_birth: r.epoch_birth(),
         mount_point: false,
     };
     Ok((meta, r.mnt_id))
@@ -329,18 +328,31 @@ pub(crate) mod tests {
         );
     }
 
-    /// Never the change time, never an epoch claim.
+    /// Never the change time, never an epoch claim: only a reported zero
+    /// is the epoch, and the identity stays weak either way.
     #[test]
     fn missing_birth_time_is_the_weak_sentinel() {
         let (m, _) = meta_of(&without(record(Kind::File, 1), StatxFlags::BTIME)).unwrap();
         assert_eq!(m.btime, 0);
         assert_eq!(m.ctime, 4_000_000_040);
         assert!(!m.epoch_birth);
-        let mut r = record(Kind::Dir, 1);
-        r.btime = Time::default();
-        let (m, _) = meta_of(&r).unwrap();
-        assert_eq!(m.btime, 0);
-        assert!(!m.epoch_birth, "a reported epoch birth stays weak on Linux");
+
+        for kind in [Kind::Dir, Kind::File, Kind::Symlink] {
+            let mut r = record(kind, 1);
+            r.btime = Time::default();
+            let (m, _) = meta_of(&r).unwrap();
+            assert_eq!(m.btime, 0);
+            assert!(m.epoch_birth, "{kind:?}: the kernel reported the epoch");
+
+            let (m, _) = meta_of(&without(r, StatxFlags::BTIME)).unwrap();
+            assert!(m.btime == 0 && !m.epoch_birth, "{kind:?}");
+
+            let (m, _) = meta_of(&without(r, StatxFlags::CTIME)).unwrap();
+            assert!(
+                !m.epoch_birth,
+                "{kind:?}: an incomplete record is no evidence"
+            );
+        }
     }
 
     /// Only a record that reports the creation time, and the fields later

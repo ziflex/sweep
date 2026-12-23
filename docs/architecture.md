@@ -504,9 +504,16 @@ Directories stay outside that sort. No lookup or listing runs at preview.
 Only [manual removal](execution.md#epoch-creation-times) consumes the
 flag. Every binding requires fresh evidence for the entry and all epoch
 directories in its enclosing chain, even after an earlier operation
-verified the same parent. An ancestor above the materialized tree
-has only an allocation identity and cannot supply that evidence.
+verified the same parent. On macOS an ancestor above the materialized
+tree has only an allocation identity and cannot supply that evidence.
 The allocation key, `AllocId::weak()` and accounting stay unchanged.
+
+On Linux the flag comes from the `statx` record itself: `STATX_BTIME` in
+the returned mask with a creation time of `(0, 0)`, in a record that also
+returns the link count and the modification and change times. Files,
+symbolic links and directories carry it. The scan also records it for
+each directory above a root, beside that chain's allocation identities,
+so [removal on Linux](execution.md#linux) can identify those directories.
 
 **Backend fallback.** If `getattrlistbulk` reports that the filesystem cannot
 serve it (`ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, `ENOSYS`) or returns a malformed

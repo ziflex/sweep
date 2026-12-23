@@ -391,6 +391,9 @@ report::units::tests::rfc3339_matches_reference_over_the_range
 A listing-poll Decide when the scan coordinator polls for a listing: failed polls double the waits skipped up to a bound, a success resets them, and a listing that is already there changes nothing.
 scanner::coordinator::tests::failed_polls_back_off_until_one_succeeds
 
+native root-chain The real Engine reads the realtime clock, unavailable in isolation. The scan records which directories above a root reported the epoch; how that record is used runs under Miri in execute::tests::a_reported_epoch_above_a_tree_needs_the_scan_record. Keep native and ASan runs.
+scanner::coordinator::tests::roots_record_which_ancestors_reported_the_epoch
+
 A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.
 scanner::exclude::tests::bad_patterns
 scanner::exclude::tests::go_filepath_match_cases
@@ -640,7 +643,8 @@ execute::tests::branch_checks_interleave_with_removal_and_preserve_the_untouched
 execute::tests::preparation_cancellation_discards_any_partition
 execute::tests::epoch_links_must_agree_even_when_only_one_is_marked
 execute::tests::epoch_directory_review_partitions_only_unverified_groups
-execute::tests::only_attested_epoch_files_and_directories_are_reviewable
+execute::tests::only_attested_epoch_entries_are_reviewable
+execute::tests::a_reported_epoch_above_a_tree_needs_the_scan_record
 execute::tests::component_and_protection_boundaries
 execute::tests::continuation::cancellation_and_uncertainty_after_a_denial_prevent_further_dispatch
 execute::tests::continuation::independent_roots_and_denied_directory_calls_are_isolated
@@ -662,8 +666,9 @@ execute::tests::darwin_rules_never_judge_linux_paths
 execute::tests::linux_protection_matrix
 execute::tests::requests_carry_the_policy_that_prepared_them
 
-A linux-removal Decide Linux removal from synthetic records: writable ext4 qualification, mount-root and mount-ID boundaries, identity evidence, parent drift, ordinary accounts and errno causes, without native calls.
+A linux-removal Decide Linux removal from synthetic records: writable ext4 qualification, mount-root and mount-ID boundaries, identity evidence, the record, report and filesystem a zero creation time needs, parent drift, ordinary accounts and errno causes, without native calls.
 platform::linux::removal::tests::examinations_without_identity_evidence_are_incomplete
+platform::linux::removal::tests::an_epoch_identity_needs_the_record_the_report_and_ext4
 platform::linux::removal::tests::mount_roots_and_other_mounts_are_boundaries
 platform::linux::removal::tests::only_ordinary_accounts_may_remove
 platform::linux::removal::tests::only_writable_ext4_qualifies
@@ -686,6 +691,7 @@ execute::linux_fixtures::later_replacement_keeps_confirmed_prefix_and_unattempte
 execute::linux_fixtures::mount_identity_transition
 execute::linux_fixtures::mount_lab_preserves_collisions
 execute::linux_fixtures::mounts_alias_protection
+execute::linux_fixtures::mounts_epoch_creation_times
 execute::linux_fixtures::mounts_removal_boundaries
 execute::linux_fixtures::native_removal
 execute::linux_fixtures::permission_denial_boundaries

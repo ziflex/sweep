@@ -396,7 +396,10 @@ jobs:
             || { echo "::error::mounts_removal_boundaries did not pass"; exit 1; }
           grep -q "test execute::linux_fixtures::mounts_alias_protection ... ok" "$removal" \
             || { echo "::error::mounts_alias_protection did not pass"; exit 1; }
-          test "$(grep -c 'confined fixture completed' "$removal")" -eq 2
+          # Reported epoch creation times, on the image whose inodes all report one.
+          grep -q "test execute::linux_fixtures::mounts_epoch_creation_times ... ok" "$removal" \
+            || { echo "::error::mounts_epoch_creation_times did not pass"; exit 1; }
+          test "$(grep -c 'confined fixture completed' "$removal")" -eq 3
           if grep -qE "skipping:|no casefold fixture" "$removal"; then echo "::error::a removal case was skipped"; exit 1; fi
           # Change a real mount only after all stable observations have finished.
           change="$RUNNER_TEMP/mount-change.log"

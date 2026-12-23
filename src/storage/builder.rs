@@ -112,6 +112,9 @@ pub struct ScanBuilder {
     pub(crate) directory_mounts: Vec<(NodeId, u64)>,
     pub(crate) root_parent_mounts: HashMap<NodeId, u64>,
     pub(crate) root_parents: HashMap<NodeId, Box<[super::AllocId]>>,
+    /// Aligned with `root_parents`, present only when a provider reported
+    /// an epoch creation time for one of them.
+    pub(crate) root_parent_epochs: HashMap<NodeId, Box<[bool]>>,
     /// An entry with the mount flag or in state `other_filesystem` was
     /// added: `finish` must look for filesystem boundaries (so must it when
     /// more than one device was interned). Lets a scan without any skip
@@ -172,7 +175,9 @@ impl ScanBuilder {
             && m.dev != 0
             && m.ino != 0
             && match m.kind {
-                Kind::File => m.nlink != 0,
+                // macOS providers corroborate files and directories only.
+                // Linux reports the creation time of a link in its record.
+                Kind::File | Kind::Symlink => m.nlink != 0,
                 Kind::Dir => !m.mount_point,
                 _ => false,
             }

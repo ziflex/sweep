@@ -496,8 +496,10 @@ for your system before use.
    1970 can pass when macOS [explicitly reports the epoch](execution.md#epoch-creation-times).
    Modification time can differ. Sweep verifies the evidence again after
    confirmation, including for a scanned folder containing a marked child.
-   On Linux there is no epoch exception. A filesystem without creation
-   times, such as ext4 formatted with 128-byte inodes, cannot pass.
+   On Linux the same date passes when `statx` [reports it](execution.md#linux),
+   as on images built with zeroed inode times, for folders above the scan
+   too when they are on ext4. A filesystem without creation times, such
+   as ext4 formatted with 128-byte inodes, cannot pass.
 
    **Read-only folder** means the scan found no write bits on a folder
    that would need to lose a child. For example, if you mark `build` and

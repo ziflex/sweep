@@ -29,15 +29,23 @@
 //! `RESOLVE_NO_SYMLINKS`) and comparing device, inode and mount ID, when
 //! the parent is first bound, immediately before the dispatch and after it.
 //!
-//! Linux never reports an epoch birth, and preparation refuses weak
-//! identities, so this adapter has no epoch branch.
+//! **Epoch creation times.** A zero creation time identifies an object
+//! only as a reported epoch, as on images built with zeroed inode times.
+//! Three things must hold together: the scan recorded that the provider
+//! reported the zero for this exact object, which this adapter reads from
+//! the scan again and never takes from preparation; the examination here
+//! reports the zero in its own returned mask; and the object is on ext4,
+//! where the kernel stamps each newly allocated inode with the current
+//! time, so a replacement cannot report the epoch. A zero without a
+//! reported creation time (`examined`) stays incomplete on every path.
 
 use super::reader::{FdSource, Reader};
 use super::{ADMIT, admit, is_autofs, live, mounts, open_admitted, open_path, stat_fd, statx};
 use crate::execute::mount_paths::MountPaths;
 use crate::execute::{
     Attempt, Backend, BindingCheck, CheckSource, Error, InspectionFailure, Observation, Protection,
-    Request, Step, check, component, parent_id, permission_denied, same_entry,
+    Request, Step, check, component, parent_id, permission_denied, reviewed_epoch_entry,
+    same_entry,
 };
 use crate::platform::mountinfo::Mount;
 use crate::platform::{ErrClass, FileId, FsError, Kind, Listing, Meta};
@@ -167,6 +175,60 @@ fn file_id(id: AllocId) -> FileId {
     }
 }
 
+/// What the scan recorded about a zero creation time, read from the scan
+/// by this adapter for the exact object it is about to rely on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reviewed {
+    /// The provider reported the zero as the epoch.
+    Epoch,
+    /// No such record: the zero is an unavailable creation time.
+    Unreported,
+}
+
+impl Reviewed {
+    fn recorded(reported: bool) -> Self {
+        if reported {
+            Reviewed::Epoch
+        } else {
+            Reviewed::Unreported
+        }
+    }
+
+    /// A directory with a node: the evidence is its own flag.
+    fn directory(n: Node<'_>) -> Self {
+        Self::recorded(n.is_dir() && n.btime_ns() == 0 && n.epoch_birth())
+    }
+
+    /// The directory holding `n`: its node, or the scan's record for the
+    /// directory above a tree root.
+    fn parent(scan: &ScanResult, n: Node<'_>) -> Self {
+        match n.parent() {
+            Some(id) => Self::directory(scan.node(id)),
+            None => Self::recorded(scan.root_parent_epoch(n.id(), 0)),
+        }
+    }
+}
+
+/// A weak identity may be opened or compared only with the scan's record.
+fn reviewed_identity(expected: AllocId, reviewed: Reviewed) -> Result<(), Error> {
+    if expected.weak() && reviewed != Reviewed::Epoch {
+        return Err(Error::UnverifiedEpoch);
+    }
+
+    Ok(())
+}
+
+/// The live half: an examination that matched a weak identity must report
+/// the zero itself. `examined` already refuses a record without a creation
+/// time, so this cannot fail today; it keeps the rule local to each use.
+fn reported_epoch(expected: AllocId, e: &Examined) -> Result<(), Error> {
+    if expected.weak() && !(e.meta.epoch_birth && e.meta.btime == 0) {
+        return Err(Error::UnverifiedEpoch);
+    }
+
+    Ok(())
+}
+
 /// Binds a held directory descriptor to its reviewed absolute path: the
 /// path, resolved again without symbolic links, must lead to the same
 /// device, inode and mount.
@@ -205,6 +267,16 @@ fn writable_ext4(magic: u64, mount: Option<&Mount>) -> Result<(), Error> {
             Ok(())
         }
         _ => Err(Error::Boundary),
+    }
+}
+
+/// Whether a reported epoch creation time can identify a directory with
+/// `fstatfs` magic `magic` on `mount`: only on ext4, writable or not.
+fn epoch_filesystem(magic: u64, mount: &Mount) -> Result<(), Error> {
+    if magic == EXT4_MAGIC && mount.fs_type == b"ext4" {
+        Ok(())
+    } else {
+        Err(Error::UnverifiedEpoch)
     }
 }
 
@@ -296,6 +368,16 @@ fn checked_entry(
     if n.kind() != e.meta.kind || n.object_id() != Some(object(e.meta)) || n.mode() != e.meta.mode {
         return Err(Error::Changed);
     }
+
+    // The entry lies in a directory already qualified as ext4, on its mount.
+    let reviewed = if n.is_dir() {
+        Reviewed::directory(n)
+    } else {
+        Reviewed::recorded(reviewed_epoch_entry(n))
+    };
+
+    reviewed_identity(object(e.meta), reviewed)?;
+    reported_epoch(object(e.meta), &e)?;
     Ok(e)
 }
 
@@ -328,7 +410,11 @@ impl Native {
         let fd = open_path(CWD, &resolved).map_err(|_| Error::Protected)?;
         let e = examine(&fd, c"").map_err(|_| Error::Protected)?;
         let home_id = object(e.meta);
-        if e.meta.kind != Kind::Dir || home_id.weak() {
+
+        // The home is examined here and only ever protected, by device,
+        // inode and path. A reported epoch creation time identifies it as
+        // well as any other. An unreported one does not (`examine`).
+        if e.meta.kind != Kind::Dir || reported_epoch(home_id, &e).is_err() {
             return Err(Error::Protected);
         }
         let mut home_paths = vec![home, entry, resolved];
@@ -395,6 +481,23 @@ impl Native {
         writable_ext4(magic(&fs), Some(m))
     }
 
+    /// An ancestor identified by a reported epoch: on ext4 by `fstatfs`
+    /// and by the mount table record of its own mount and device. Nothing
+    /// is removed from it, so a read-only mount is acceptable.
+    fn on_ext4(&self, fd: &OwnedFd, mnt_id: u64, dev: u64) -> Result<(), Error> {
+        let fs = rustix::fs::fstatfs(fd).map_err(io)?;
+        let m = self
+            .mount_paths()?
+            .record(mnt_id)
+            .ok_or(Error::MountMapping)?;
+
+        if statx::device(m.major, m.minor) != dev {
+            return Err(Error::MountMapping);
+        }
+
+        epoch_filesystem(magic(&fs), m)
+    }
+
     #[cfg(not(test))]
     fn current_account(&self) -> Result<Self, Error> {
         Self::new()
@@ -414,12 +517,11 @@ impl Native {
         &mut self,
         path: &Path,
         expected: AllocId,
+        reviewed: Reviewed,
         parent_mount: Option<u64>,
         cancel: &CancelToken,
     ) -> Result<(OwnedFd, Stamp), Error> {
-        if expected.weak() {
-            return Err(Error::UnverifiedEpoch);
-        }
+        reviewed_identity(expected, reviewed)?;
         check(cancel)?;
         let (fd, mnt_id) = admitted(CWD, path, file_id(expected))?;
         scanned_mount(parent_mount, mnt_id)?;
@@ -428,6 +530,9 @@ impl Native {
         if e.meta.kind != Kind::Dir || object(e.meta) != expected || e.mnt_id != mnt_id {
             return Err(Error::Changed);
         }
+
+        // `qualify` below requires ext4 for every parent, epoch or not.
+        reported_epoch(expected, &e)?;
         check(cancel)?;
         verify_path(&fd, path)?;
         check(cancel)?;
@@ -460,7 +565,13 @@ impl Native {
         let name = CString::new(raw).map_err(|_| Error::Changed)?;
         *source = CheckSource::Enclosing(n.parent());
         let expected = parent_id(scan, n)?;
-        let (fd, current) = self.open_parent(parent, expected, scan.parent_mount(n), cancel)?;
+        let (fd, current) = self.open_parent(
+            parent,
+            expected,
+            Reviewed::parent(scan, n),
+            scan.parent_mount(n),
+            cancel,
+        )?;
         let first_binding = !self.parents.contains_key(&expected);
 
         if first_binding && purpose == BindingCheck::Verify {
@@ -588,27 +699,53 @@ impl Native {
             *source = CheckSource::Enclosing(Some(id));
             tree = scan.node(id);
             let expected = tree.object_id().ok_or(Error::Incomplete)?;
-            verify_ancestor(
-                paths.next(),
-                expected,
-                self.parents.get(&expected).copied(),
-                cancel,
-            )?;
+            self.verify_ancestor(paths.next(), expected, Reviewed::directory(tree), cancel)?;
         }
         *source = CheckSource::Enclosing(None);
         let anchors = scan.root_parents(tree.id()).ok_or(Error::Incomplete)?;
-        for &expected in anchors {
-            verify_ancestor(
-                paths.next(),
-                expected,
-                self.parents.get(&expected).copied(),
-                cancel,
-            )?;
+
+        for (depth, &expected) in anchors.iter().enumerate() {
+            let reviewed = Reviewed::recorded(scan.root_parent_epoch(tree.id(), depth));
+            self.verify_ancestor(paths.next(), expected, reviewed, cancel)?;
         }
         if paths.next().is_some() {
             return Err(Error::Incomplete);
         }
         Ok(())
+    }
+
+    /// One directory on the reviewed path, by identity. An ancestor may lie
+    /// on any filesystem, so one identified by a reported epoch must also
+    /// be on ext4: only there is the meaning of that zero known.
+    fn verify_ancestor(
+        &self,
+        path: Option<&Path>,
+        expected: AllocId,
+        reviewed: Reviewed,
+        cancel: &CancelToken,
+    ) -> Result<(), Error> {
+        let path = path.ok_or(Error::Incomplete)?;
+
+        if expected.weak() && reviewed != Reviewed::Epoch {
+            return Err(Error::Incomplete);
+        }
+
+        check(cancel)?;
+        let at = open_path(CWD, path).map_err(open_failure)?;
+        check(cancel)?;
+        let e = examine(&at, c"")?;
+
+        if e.meta.kind != Kind::Dir || object(e.meta) != expected {
+            return Err(Error::Changed);
+        }
+
+        if expected.weak() {
+            reported_epoch(expected, &e)?;
+            check(cancel)?;
+            self.on_ext4(&at, e.mnt_id, expected.dev)?;
+        }
+
+        parent_drift(self.parents.get(&expected).copied(), stamp(e))
     }
 
     /// Pair a returned call with what is at the name afterwards.
@@ -686,27 +823,6 @@ impl Native {
 
         Ok(())
     }
-}
-
-fn verify_ancestor(
-    path: Option<&Path>,
-    expected: AllocId,
-    previous: Option<Stamp>,
-    cancel: &CancelToken,
-) -> Result<(), Error> {
-    let path = path.ok_or(Error::Incomplete)?;
-    if expected.weak() {
-        return Err(Error::Incomplete);
-    }
-    check(cancel)?;
-    let at = open_path(CWD, path).map_err(open_failure)?;
-    check(cancel)?;
-    let e = examine(&at, c"")?;
-    if e.meta.kind != Kind::Dir || object(e.meta) != expected {
-        return Err(Error::Changed);
-    }
-
-    parent_drift(previous, stamp(e))
 }
 
 /// Membership (every listed name is a reviewed child, each once, none a
@@ -990,6 +1106,78 @@ mod tests {
         let e = examined(&record(42, 0)).unwrap();
         assert_eq!(object(e.meta).btime, 4_000_000_000);
         assert!(!object(e.meta).weak());
+    }
+
+    /// A zero creation time identifies an object only with the scan's
+    /// record, a report in the examination itself and, for a directory
+    /// that is not otherwise qualified, ext4.
+    #[test]
+    fn an_epoch_identity_needs_the_record_the_report_and_ext4() {
+        let mut zero = record(42, 0);
+        zero.btime = statx::Time::default();
+        let reported = examined(&zero).unwrap();
+        let weak = object(reported.meta);
+        let later = examined(&record(42, 0)).unwrap();
+        let strong = object(later.meta);
+        assert!(weak.weak() && reported.meta.epoch_birth);
+        assert!(!strong.weak() && !later.meta.epoch_birth);
+
+        // The scan's record: required for a weak identity only.
+        assert_eq!(Reviewed::recorded(true), Reviewed::Epoch);
+        assert_eq!(Reviewed::recorded(false), Reviewed::Unreported);
+        assert_eq!(reviewed_identity(weak, Reviewed::Epoch), Ok(()));
+        assert_eq!(
+            reviewed_identity(weak, Reviewed::Unreported),
+            Err(Error::UnverifiedEpoch)
+        );
+
+        for reviewed in [Reviewed::Epoch, Reviewed::Unreported] {
+            assert_eq!(reviewed_identity(strong, reviewed), Ok(()));
+        }
+
+        // The live report: the zero must come from this examination.
+        assert_eq!(reported_epoch(weak, &reported), Ok(()));
+        assert_eq!(reported_epoch(strong, &later), Ok(()));
+        assert_eq!(reported_epoch(weak, &later), Err(Error::UnverifiedEpoch));
+        let mut unreported = reported;
+        unreported.meta.epoch_birth = false;
+        assert_eq!(
+            reported_epoch(weak, &unreported),
+            Err(Error::UnverifiedEpoch)
+        );
+
+        // A record without a creation time never reaches either check.
+        zero.mask &= !StatxFlags::BTIME.bits();
+        assert_eq!(examined(&zero), Err(Error::Incomplete));
+
+        // ext4 only, writable or not: nothing is removed from an ancestor.
+        for options in [&b"rw"[..], b"ro"] {
+            let m = mount(b"ext4", options, options);
+            assert_eq!(epoch_filesystem(EXT4_MAGIC, &m), Ok(()));
+        }
+
+        for fs in [
+            &b"ext2"[..],
+            b"ext3",
+            b"tmpfs",
+            b"xfs",
+            b"btrfs",
+            b"overlay",
+            b"nfs4",
+            b"fuse.fuse2fs",
+        ] {
+            assert_eq!(
+                epoch_filesystem(EXT4_MAGIC, &mount(fs, b"rw", b"rw")),
+                Err(Error::UnverifiedEpoch),
+                "{}",
+                String::from_utf8_lossy(fs)
+            );
+        }
+
+        assert_eq!(
+            epoch_filesystem(0x0102_1994, &mount(b"ext4", b"rw", b"rw")),
+            Err(Error::UnverifiedEpoch)
+        );
     }
 
     #[test]

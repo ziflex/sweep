@@ -70,10 +70,9 @@ fn record(dir: impl AsFd, name: &OsStr) -> Result<Option<statx::Record>, Error> 
 /// stamp accepts a zero birth time only with this record's own evidence
 /// that the kernel reported it.
 fn meta(r: &statx::Record) -> Result<Meta, Error> {
-    let (mut meta, _) = statx::meta_of(r).map_err(|_| Error::Incomplete)?;
-    meta.epoch_birth = r.epoch_birth();
-
-    Ok(meta)
+    statx::meta_of(r)
+        .map(|(meta, _)| meta)
+        .map_err(|_| Error::Incomplete)
 }
 
 /// The metadata of `name` relative to `dir`, as [`record`].

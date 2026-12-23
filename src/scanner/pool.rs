@@ -75,13 +75,24 @@ pub(crate) struct Job {
     pub kind: JobKind,
 }
 
+/// One path component above a requested root, as resolution observed it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ancestor {
+    pub(crate) id: FileId,
+    /// Zero for a non-directory and for an unavailable creation time.
+    pub(crate) btime: i64,
+    /// The provider reported that zero as the epoch creation time of a
+    /// directory ([`crate::platform::Meta::epoch_birth`]).
+    pub(crate) epoch: bool,
+}
+
 /// Owned results sent back to the coordinator.
 #[derive(Debug)]
 pub(crate) enum Msg {
     Root {
         idx: usize,
         result: Result<Resolved, FsError>,
-        ancestors: Vec<(FileId, i64)>,
+        ancestors: Vec<Ancestor>,
         parent_mount: Option<u64>,
         parent_mode: Option<u16>,
     },
@@ -386,14 +397,13 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
                             parent_mount =
                                 mount.filter(|&id| id != 0 && Some(id) == resolved_mount);
                         }
-                        ancestors.push((
-                            m.id(),
-                            if m.kind == crate::platform::Kind::Dir {
-                                m.btime
-                            } else {
-                                0
-                            },
-                        ));
+
+                        let dir = m.kind == crate::platform::Kind::Dir;
+                        ancestors.push(Ancestor {
+                            id: m.id(),
+                            btime: if dir { m.btime } else { 0 },
+                            epoch: dir && m.epoch_birth && m.btime == 0,
+                        });
                     }
                     cur = a.parent();
                 }

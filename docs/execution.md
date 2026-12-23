@@ -238,10 +238,44 @@ matching epoch directory also requires fresh evidence.
 Sweep never sets times. `AllocId::weak()`, sharing, rescan reconciliation,
 Cargo planning and live qualification retain their conservative zero rule.
 
-This exception is Darwin-only. On Linux, `statx` either returns a creation
-time in its mask or leaves the identity weak, so Linux needs no epoch
-branch. A missing creation time blocks preparation. For example, ext4
-formatted with 128-byte inodes records none.
+### Linux
+
+The rules above describe macOS. On Linux one `statx` record carries the
+evidence: `STATX_BTIME` in the returned mask says that the filesystem
+reported a creation time. A reported `(0, 0)` is the epoch. Images built
+with zeroed inode times report it for `/`, `/home` and every other
+directory the build created. A mask without the bit reports no creation
+time. That zero identifies nothing and blocks preparation. For example,
+ext4 formatted with 128-byte inodes records none.
+
+Three conditions must hold together before a zero creation time
+identifies an object:
+
+| Condition | Where it is checked |
+|---|---|
+| The scan recorded the report | The provider sets the evidence only when the creation time, link count, modification time and change time are all in the returned mask. The scan keeps it on each file, symbolic link and directory, and for each directory above a scan root. The adapter reads that record from the scan for the exact object. It never takes it from preparation. |
+| The examination reports it again | Every examination by the adapter requires the creation time in its own returned mask. A record without one is incomplete on every path. |
+| The object is on ext4 | Each parent is already qualified as writable ext4. A directory above it may lie on any filesystem, so one identified by a reported epoch must be on ext4 as well, by `fstatfs` and by the mount table record of its own mount and device. Read-only ext4 is acceptable there because nothing is removed from it. |
+
+The third condition makes the zero as strong as any other creation time.
+ext4 stamps each inode it allocates with the current time and offers no
+call that changes it. A replacement can share the reviewed device, inode
+number and zero only if its inode was allocated while the clock read
+exactly the epoch. That coincidence would defeat any other reported value
+too. Another filesystem could report the bit with a constant zero, which
+would say nothing about the object.
+
+Unlike macOS, a symbolic link, the account home and the directories above
+the scanned tree can be identified this way. The home is only ever
+protected, by device, inode and path, so accepting its reported zero
+narrows no protection. Identity, mount, path, membership and stamp checks
+are the same as for any other object. The file rules in the table above
+apply unchanged: conflicting observations of one zero key withdraw the
+evidence.
+
+An epoch directory above the parent on a filesystem other than ext4 stops
+the request before its first effect. The [confined epoch case](#linux-mount-fixtures)
+covers removal and each refusal on a real image.
 
 ## Hard protections
 
@@ -800,6 +834,8 @@ following:
 - directory, file and stacked bind mounts;
 - a read-only bind mount;
 - an ext4 image with 128-byte inodes, which has no creation times;
+- an ext4 image on which every inode, the mount root included, reports an
+  epoch creation time, holding eight identical kits;
 - where the kernel supports it, a case-folding ext4 with a case-folded
   and a plain directory.
 
@@ -833,6 +869,29 @@ reverse creation order.
 | An item on the tmpfs or the read-only bind mount | Refused live (boundary), nothing attempted |
 | An item in a case-folded directory or an empty case-folded directory in a plain parent | Refused live (boundary), nothing attempted. A plain file and empty sibling directory on the same filesystem are removed. |
 | An item on the small-inode ext4 | Refused in preparation: the enclosing directory has no creation time |
+
+`mounts_epoch_creation_times` runs on the epoch image. The kernel offers
+no call that sets a creation time, so setup zeroes the stored times with
+`debugfs` while the image is unmounted, as image builders do. The
+supervisor claims one kit per run by renaming it into the lab, which keeps
+every inode. Eight runs fit between a setup and a teardown. The case first
+checks each fixture path with the standard library's own `statx`, then
+compares the scan's record for every directory up to `/` with it.
+
+| Selection on the epoch ext4 | Outcome |
+|---|---|
+| A file given as a root, then the emptied directory above it. Their parents and the directories above, the mount root among them, are known only by the scan's record. | Removed |
+| A file, both names of a hard link, a symbolic link, nested directories and a child of an unmarked parent, from one scan | Removed. The unmarked sibling and the home's contents keep identity and contents. |
+| The epoch home, or the directory that encloses it | Refused before the first effect (protected) |
+| A file replaced by a new inode at its name | Stops as changed at the entry, nothing attempted. The replacement does not report the epoch. |
+| Another epoch directory swapped in above the scan root, with the reviewed parent back at its spelling | Stops as changed above the tree, nothing attempted. Only the inode number differs. |
+| The same tree with the scan's record withheld, from the nodes or from the chain above the tree | Preparation refuses. Asked directly, the adapter refuses the entry as unverified or the chain as incomplete. |
+| An item on the small-inode ext4 under a record the filesystem never gave | Preparation trusts the scan. The adapter's own examination is incomplete, nothing attempted. A home there gets no backend. |
+
+Weakening the adapter's entry check, its ancestor check or its required
+mask makes this case fail. An epoch ancestor on another filesystem cannot
+be built without a filesystem that reports one, so the ext4 requirement
+has a [portable test](miri.md) only.
 
 ### Linux release on a pseudoterminal
 
@@ -873,6 +932,7 @@ tests above have run on these hosts:
 | Host | Ran | Not run here |
 |---|---|---|
 | x86_64 virtual machine, Linux 6.18, ext4 root, Landlock ABI 7, a disposable unprivileged account | Original confined fixtures, mount boundaries, provider suite and release smoke | New alias and transition cases, case folding (unsupported kernel) and automount (no systemd) |
+| x86_64 virtual machine, Linux 6.18.44, ext4 root on which `/` and `/home` report an epoch creation time, Landlock ABI 7, a disposable unprivileged account | Confined fixtures, where every removal passes two epoch ancestors, plus mount boundaries, writable aliases and the epoch image case | Serial mount transition, case folding (unsupported kernel), automount (no systemd) and release smoke |
 | aarch64 virtual machine, Linux 7.0.0-44-generic, ext4 root, Landlock ABI 8 | Confined fixtures, release smoke, provider including automount and case folding, writable aliases and the serial mount transition | Other kernels and storage configurations |
 
 CI runs these steps on its x86-64 and arm64 Ubuntu runners as the

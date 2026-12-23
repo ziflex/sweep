@@ -130,6 +130,9 @@ pub struct ScanResult {
     root_parent_mounts: HashMap<NodeId, u64>,
     /// Per materialized tree, nearest directory first.
     root_parents: HashMap<NodeId, Box<[AllocId]>>,
+    /// Aligned with `root_parents`: the provider reported that directory's
+    /// zero creation time as the epoch. Absent means no such report.
+    root_parent_epochs: HashMap<NodeId, Box<[bool]>>,
     /// Allocation identities that may be shared, sorted by key (see
     /// [`LinkGroup`]). Identities seen once with a link count of one are
     /// not listed: their only observed path owns them.
@@ -238,6 +241,7 @@ impl ScanResult {
             directory_mounts,
             root_parent_mounts,
             root_parents,
+            root_parent_epochs,
             boundary_hint,
             ..
         } = b;
@@ -467,6 +471,7 @@ impl ScanResult {
             directory_mounts,
             root_parent_mounts,
             root_parents,
+            root_parent_epochs,
             roots,
             links,
             weak_peers,
@@ -501,6 +506,53 @@ impl ScanResult {
     /// Complete scan-time evidence above a materialized tree, nearest first.
     pub(crate) fn root_parents(&self, id: NodeId) -> Option<&[AllocId]> {
         self.root_parents.get(&id).map(AsRef::as_ref)
+    }
+
+    /// Whether the scan recorded that the provider reported an epoch
+    /// creation time for the directory `depth` levels above the tree `id`
+    /// (0 is its parent). A zero in [`ScanResult::root_parents`] without
+    /// this record is an unavailable creation time, never the epoch.
+    pub(crate) fn root_parent_epoch(&self, id: NodeId, depth: usize) -> bool {
+        self.root_parents(id)
+            .and_then(|chain| chain.get(depth))
+            .is_some_and(AllocId::weak)
+            && self
+                .root_parent_epochs
+                .get(&id)
+                .and_then(|epochs| epochs.get(depth))
+                .is_some_and(|&reported| reported)
+    }
+
+    /// Fixture only: drop the epoch record of every node (`false`) or
+    /// claim one for every node with a zero creation time (`true`), so a
+    /// native case can show what the removal adapter does without the
+    /// scan's evidence, and with evidence the filesystem never gave.
+    #[cfg(test)]
+    pub(crate) fn fixture_node_epochs(mut self, claimed: bool) -> Self {
+        for r in &mut self.nodes {
+            if claimed && r.btime == 0 && r.flags & F_HAS_META != 0 {
+                r.flags |= F_EPOCH_BIRTH;
+            } else {
+                r.flags &= !F_EPOCH_BIRTH;
+            }
+        }
+
+        self
+    }
+
+    /// Fixture only: the same for the directories above each tree.
+    #[cfg(test)]
+    pub(crate) fn fixture_root_parent_epochs(mut self, claimed: bool) -> Self {
+        self.root_parent_epochs = if claimed {
+            self.root_parents
+                .iter()
+                .map(|(&tree, chain)| (tree, chain.iter().map(AllocId::weak).collect()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        self
     }
 
     /// The parent was either listed by this scan or recorded immediately
@@ -642,6 +694,12 @@ impl ScanResult {
                 + self.root_parents.capacity() * size_of::<(NodeId, Box<[AllocId]>)>()
                 + self
                     .root_parents
+                    .values()
+                    .map(|p| size_of_val(&**p))
+                    .sum::<usize>()
+                + self.root_parent_epochs.capacity() * size_of::<(NodeId, Box<[bool]>)>()
+                + self
+                    .root_parent_epochs
                     .values()
                     .map(|p| size_of_val(&**p))
                     .sum::<usize>(),

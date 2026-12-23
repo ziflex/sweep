@@ -92,7 +92,7 @@ struct RootState {
     answered: bool,
     resolved: Option<Resolved>,
     error: Option<FsError>,
-    ancestors: Vec<(FileId, i64)>,
+    ancestors: Vec<super::pool::Ancestor>,
     parent_mount: Option<u64>,
     parent_mode: Option<u16>,
     dup_of: Option<usize>,
@@ -476,7 +476,8 @@ impl<'a> Coordinator<'a> {
             let inside_other = r
                 .ancestors
                 .iter()
-                .any(|(a, _)| Some(*a) != own && primary_dirs.contains(a));
+                .any(|a| Some(a.id) != own && primary_dirs.contains(&a.id));
+
             if !inside_other {
                 self.add_root_tree(idx)?;
                 continue;
@@ -515,7 +516,7 @@ impl<'a> Coordinator<'a> {
         // chain from resolution, never fill gaps with a later observation.
         let parents = &self.roots[idx].ancestors;
         if parents.len() == res.path.ancestors().skip(1).count()
-            && parents.first().map(|(id, _)| *id) == res.parent
+            && parents.first().map(|a| a.id) == res.parent
         {
             if let Some(mount) = self.roots[idx].parent_mount {
                 self.b.root_parent_mounts.insert(id, mount);
@@ -529,13 +530,21 @@ impl<'a> Coordinator<'a> {
                 id,
                 parents
                     .iter()
-                    .map(|(file, btime)| crate::storage::AllocId {
-                        dev: file.dev,
-                        ino: file.ino,
-                        btime: *btime,
+                    .map(|a| crate::storage::AllocId {
+                        dev: a.id.dev,
+                        ino: a.id.ino,
+                        btime: a.btime,
                     })
                     .collect(),
             );
+
+            // Evidence for manual removal only: which of those zero
+            // creation times the provider reported as the epoch.
+            if parents.iter().any(|a| a.epoch) {
+                self.b
+                    .root_parent_epochs
+                    .insert(id, parents.iter().map(|a| a.epoch).collect());
+            }
         }
         if m.kind == Kind::Dir {
             self.visited.insert(m.id());
@@ -576,7 +585,7 @@ impl<'a> Coordinator<'a> {
             !self.roots[idx]
                 .ancestors
                 .iter()
-                .any(|(a, _)| Some(*a) != own && unbound.contains(a))
+                .any(|a| Some(a.id) != own && unbound.contains(&a.id))
         };
         let mut seeds: Vec<usize> = self
             .nested_dirs
@@ -981,5 +990,40 @@ mod tests {
             looks.get() == 2
         });
         assert_eq!((poll.skip, poll.penalty), (0, 0));
+    }
+
+    /// The chain above a root keeps, per directory, whether the provider
+    /// reported its zero creation time as the epoch. A zero it did not
+    /// report and a later creation time never carry that record.
+    #[test]
+    fn roots_record_which_ancestors_reported_the_epoch() {
+        use crate::scanner::{CancelToken, Engine, ScanOptions};
+        use crate::testkit::MemFs;
+        use std::sync::Arc;
+
+        let fs = Arc::new(MemFs::new());
+        fs.file("/a/b/c/f", 1, 1)
+            .reported_epoch("/a/b")
+            .set_btime("/a", 0);
+
+        for workers in [1, 4] {
+            let scan = Engine::new(fs.clone(), workers)
+                .scan(
+                    &ScanOptions::new(vec!["/a/b/c".into()]),
+                    &CancelToken::new(),
+                    None,
+                )
+                .unwrap();
+            let tree = scan.trees()[0];
+            let chain = scan.root_parents(tree).unwrap();
+            let weak: Vec<bool> = chain.iter().map(crate::storage::AllocId::weak).collect();
+            let recorded: Vec<bool> = (0..chain.len() + 1)
+                .map(|depth| scan.root_parent_epoch(tree, depth))
+                .collect();
+
+            // `/a/b` reported the epoch, `/a` reported nothing, `/` is later.
+            assert_eq!(weak, [true, true, false], "{workers} workers");
+            assert_eq!(recorded, [true, false, false, false], "{workers} workers");
+        }
     }
 }
