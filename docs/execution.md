@@ -52,9 +52,12 @@ None of these checks grants permission.
    authorize. The timestamp does not establish
    when a person typed bytes still buffered in a terminal. A party
    controlling terminal input can act as the user.
-3. The private session controller takes the pending request once. It
+3. The confirmation transition takes the prepared request once. It
    checks its scan identity, revision and exact set against the current
-   result and selection. Confirmation has no reusable representation.
+   result and selection, and only then creates the confirmation. A
+   request that no longer binds the marks is dropped and no confirmation
+   exists. The private session controller checks the same binding again
+   before it starts the job. Confirmation has no reusable representation.
    The UI blocks changes until completion. Neither preparing nor
    cancelling the preview issues an operation.
 4. The executor checks the captured selection again before creating a
@@ -86,6 +89,7 @@ The source tests also hold these lines:
 | No file but the executor and the adapters names the executor, an adapter or the grant | Paths, and every `use` statement with its groups expanded and aliases dropped. The one bridge import in `tui::sweep` is counted and set aside. |
 | The program starts no process | `Command`, `spawn()` without a closure, `exec` and the C calls, in paths and imports. The opt-in [probe](targets.md) keeps four reviewed lines, one of them its single spawn. The build script may run only `git rev-parse`, `git log` and `rustc --version`. |
 | One statement creates the confirmation token | Exactly the definition and one construction of `Affirmed`, both in `tui::sweep`, with no `Clone`, `Default` or other constructor. |
+| The explorer's runtime changes state only through `App::update` | Every use of the state in the runtime's files. It may call four entry points, ask eight `&self` questions and read two fields. A write, a mutable borrow, another method or interior mutability in the state fails. See [who changes the state](tui.md#who-changes-the-state). |
 | Lint entries that Clippy cannot resolve on every platform still name real functions | Each `allow-invalid` path of `clippy.toml` is imported on the platform that has it, and the two lists must be equal. |
 
 Each list has a negative control that runs through the same matcher as the
@@ -585,8 +589,8 @@ retry, late replies and report replay.
 
 The first rendered report enables navigation. A new `W` while browsing
 provisional data explains the current state and keeps any new marks. It
-cannot submit or queue work. The runtime separately checks eligibility
-before preparation, accepting a prepared request and dispatch. Retry
+cannot submit or queue work. Eligibility is checked again before
+preparation, when a prepared request is accepted and before dispatch. Retry
 requires a rendered control and starts only the same scan. On cancellation,
 failure or scanner loss, sizes stay hidden. Browsing and replay continue.
 

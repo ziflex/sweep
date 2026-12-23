@@ -23,6 +23,7 @@ pub use projection::Projection;
 mod rows;
 mod worker;
 pub(super) use worker::{Controller, Retained, SHUTDOWN_WAIT};
+use worker::{Reply, Snapshot};
 #[cfg(test)]
 mod tests;
 
@@ -31,12 +32,62 @@ mod tests;
 #[derive(Debug)]
 pub(crate) struct Affirmed(());
 
+/// What the controller must do next. The transition that asks for it
+/// captures everything the job reads, so the controller reads no state.
 #[derive(Debug)]
 enum Action {
-    Prepare,
+    Prepare(Box<Review>),
     Discard,
     Cancel,
-    Commit(Affirmed),
+    Commit(Affirmed, Box<Dispatch>),
+}
+
+/// The inputs of one review of the marked entries.
+#[derive(Debug)]
+struct Review {
+    scan: Arc<ScanResult>,
+    // The same allocation as the binding: a reply is matched by pointer.
+    selection: Arc<engine::Selection>,
+    analysis: Option<Arc<Analysis>>,
+    width: u16,
+    after_sweep: bool,
+}
+
+/// What a confirmed dispatch consumes: the prepared request, the marks as
+/// they are now and the diagnostics of what an earlier review left out.
+#[derive(Debug)]
+struct Dispatch {
+    request: engine::Request,
+    selection: engine::Selection,
+    skipped: Option<Arc<Diagnostics>>,
+}
+
+/// One event for the Sweep part of the state, from the worker, its
+/// controller or the frame loop. Only the explorer's runtime can build one.
+#[derive(Debug)]
+pub struct Event(pub(in crate::tui) Signal);
+
+impl Event {
+    /// Whether this reports a drawn frame rather than input or work.
+    pub(super) fn frame(&self) -> bool {
+        matches!(self.0, Signal::Drawn(_))
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::tui) enum Signal {
+    /// The session can remove, under this adapter's protection policy.
+    Bound(engine::Protection),
+    /// A frame of this size reached the terminal.
+    Drawn((u16, u16)),
+    Progress(Snapshot),
+    /// The job's completion, or `None` when its worker was lost. Boxed:
+    /// a completion is far larger than any other message.
+    Reply(Option<Box<Reply>>),
+    /// The controller could not carry out the requested action.
+    Refused(String),
+    /// The controller carried out an action while a request is running.
+    Dispatched,
 }
 
 #[derive(Debug, PartialEq, Eq, Default)]
@@ -725,6 +776,8 @@ pub(super) struct Sweep {
     pub resume_measure: Option<super::state::Measure>,
     pub revision: u64,
     binding: Option<Arc<engine::Selection>>,
+    // The request reviewed for the binding. Only a confirmation takes it.
+    prepared: Option<engine::Request>,
     drawn: bool,
     visible_since: Option<Instant>,
     action: Option<Action>,
@@ -941,6 +994,7 @@ impl App {
         let s = &mut self.sweep;
         s.page = Page::Closed;
         s.binding = None;
+        s.prepared = None;
         s.preview = None;
         s.blocked.clear();
         s.blocked_groups = None;
@@ -964,6 +1018,7 @@ impl App {
         s.page = Page::Blocked;
         s.scroll = 0;
         s.preview_anchor = None;
+        s.prepared = None;
         s.preview = None;
         s.remaining = None;
         s.blocked_groups = None;
@@ -1076,9 +1131,17 @@ impl App {
             return;
         };
         self.dismiss_details();
-        let selected = self.capture_selection(&scan);
+        let selected = Arc::new(self.capture_selection(&scan));
+        let review = Review {
+            analysis: self.data.as_ref().and_then(|d| d.analysis.ready().cloned()),
+            scan,
+            selection: selected.clone(),
+            width: self.size.0,
+            after_sweep: self.sweep.record.is_some(),
+        };
         let s = &mut self.sweep;
-        s.binding = Some(Arc::new(selected));
+        s.binding = Some(selected);
+        s.prepared = None;
         s.report_anchor = Default::default();
         s.report_top = Default::default();
         s.page = Page::Preparing;
@@ -1090,7 +1153,175 @@ impl App {
         s.progress = "Preparing selection".into();
         s.counts.clear();
         s.current.clear();
-        s.action = Some(Action::Prepare);
+        s.action = Some(Action::Prepare(Box::new(review)));
+    }
+
+    /// The prepared request with the marks as they are now, if it still
+    /// binds them. The preparation is consumed either way.
+    fn sweep_dispatch(&mut self) -> Option<Box<Dispatch>> {
+        let request = self.sweep.prepared.take()?;
+        let scan = self.result()?.clone();
+
+        if !self.sweep_binds(&request) {
+            return None;
+        }
+
+        Some(Box::new(Dispatch {
+            selection: self.capture_selection(&scan),
+            skipped: self.sweep.skipped.clone(),
+            request,
+        }))
+    }
+
+    /// The single accessor of the pending action. Taking it empties the slot.
+    fn take_sweep_action(&mut self) -> Option<Action> {
+        self.sweep.action.take()
+    }
+
+    /// Whether the state still reviews the marks it bound, on a scan that
+    /// can be swept.
+    fn sweep_current(&self) -> bool {
+        self.data.is_some() && self.sweep_matches() && self.sweep_eligible()
+    }
+
+    /// Whether `request` was prepared for the current scan, selection
+    /// revision and exact marks.
+    fn sweep_binds(&self, request: &engine::Request) -> bool {
+        self.sweep_current()
+            && self
+                .result()
+                .is_some_and(|r| request.matches(r, self.sweep.revision, &self.selection.set))
+    }
+
+    fn sweep_running(&self) -> bool {
+        self.sweep.page == Page::Running
+    }
+
+    pub(crate) fn sweep_reported(&self) -> bool {
+        self.sweep.page == Page::Report
+    }
+
+    pub(crate) fn confirming_sweep(&self) -> bool {
+        self.sweep.page == Page::Confirm
+    }
+
+    /// Whether `reply` answers the job this state waits for. `None` is a
+    /// lost worker, which always ends the wait. A completion of an older
+    /// job is dropped whole: it must not consume a newer one.
+    fn sweep_awaits(&self, reply: Option<&Reply>) -> bool {
+        match reply {
+            Some(Reply::Ready(key, ..) | Reply::Blocked(key, ..)) => {
+                self.sweep.page == Page::Preparing
+                    && self
+                        .sweep
+                        .binding
+                        .as_ref()
+                        .is_some_and(|b| Arc::ptr_eq(key, b))
+            }
+            // Only the request confirmed for this frozen selection can seed
+            // its refresh.
+            Some(Reply::Finished(record, _)) => {
+                self.sweep.page == Page::Running
+                    && !record
+                        .report
+                        .as_ref()
+                        .zip(self.result())
+                        .is_some_and(|(report, scan)| {
+                            !report
+                                .request
+                                .matches(scan, self.sweep.revision, &self.selection.set)
+                        })
+            }
+            None => true,
+        }
+    }
+
+    /// Every change the Sweep worker, its controller and the frame loop
+    /// can cause. Called by `update` alone, with the time the event arrived.
+    pub(super) fn sweep_event(&mut self, Event(signal): Event, at: Instant) {
+        match signal {
+            Signal::Bound(protection) => self.sweep.native = Some(protection),
+            Signal::Drawn(size) => self.sweep_drawn(size, at),
+            Signal::Progress(snapshot) => self.sweep_progress(snapshot),
+            Signal::Reply(reply) => self.sweep_reply(reply.map(|r| *r)),
+            Signal::Refused(message) => self.block_sweep(message, None),
+            Signal::Dispatched => {
+                if self.sweep.page == Page::Running {
+                    self.sweep.original = None;
+                    self.sweep.preview = None;
+                    self.sweep.lines.clear();
+                }
+            }
+        }
+    }
+
+    fn sweep_progress(&mut self, p: Snapshot) {
+        if !self.sweep_matches() {
+            return;
+        }
+
+        let current =
+            p.id.zip(self.result())
+                .map(|(id, r)| path(r, id))
+                .unwrap_or_default();
+        let s = &mut self.sweep;
+        s.progress = p.phase.into();
+        s.counts = p.counts;
+        s.current = current;
+    }
+
+    fn sweep_reply(&mut self, reply: Option<Reply>) {
+        if !self.sweep_awaits(reply.as_ref()) {
+            return;
+        }
+
+        if self.sweep.page == Page::Running {
+            let (record, projection) = match reply {
+                Some(Reply::Finished(record, projection)) => (record, projection),
+                _ => (
+                    Arc::new(Record::lost().with_skipped(self.sweep.skipped.clone())),
+                    Projection::default(),
+                ),
+            };
+
+            // A final native call may have outlasted the last progress
+            // message. The refresh clock starts with this outcome, which
+            // is the time this event arrived with.
+            self.swept(record, projection);
+        } else if self.sweep.page == Page::Preparing {
+            if self.sweep.cancelling {
+                self.discard_preview();
+                self.message = Some("Sweep cancelled · no deletion requested".into());
+                return;
+            }
+
+            if !self.sweep_matches() || !self.sweep_eligible() {
+                self.block_sweep(STALE.to_owned(), None);
+                return;
+            }
+
+            match reply {
+                Some(Reply::Ready(_, req, preview, width, lines)) if self.sweep_binds(&req) => {
+                    let s = &mut self.sweep;
+                    s.prepared = Some(req);
+                    s.preview = Some(preview);
+                    s.page = Page::Confirm;
+                    s.drawn = false;
+
+                    if self.size.0 == width {
+                        s.lines = lines;
+                        return;
+                    }
+                }
+                Some(Reply::Blocked(_, message, groups)) => {
+                    return self.block_sweep(message, groups);
+                }
+                Some(_) => return self.block_sweep(STALE.to_owned(), None),
+                None => return self.block_sweep("Preparation worker failed".into(), None),
+            }
+
+            self.sweep_resize();
+        }
     }
 
     pub(super) fn sweep_key(&mut self, k: KeyEvent) -> bool {
@@ -1181,13 +1412,20 @@ impl App {
                         Enter if !self.sweep.delete => self.discard_preview(),
                         Enter => {
                             self.invalidate_live();
+                            let dispatch = self.sweep_dispatch();
                             let s = &mut self.sweep;
                             s.page = Page::Running;
                             s.drawn = false;
                             s.progress = "Checking account and home".into();
                             s.counts.clear();
                             s.current.clear();
-                            s.action = Some(Action::Commit(Affirmed(())));
+
+                            match dispatch {
+                                Some(dispatch) => {
+                                    s.action = Some(Action::Commit(Affirmed(()), dispatch));
+                                }
+                                None => self.block_sweep(STALE.to_owned(), None),
+                            }
                         }
                         _ => self.scroll_sweep(&k),
                     }
@@ -1329,12 +1567,6 @@ impl App {
 impl App {
     pub(crate) fn sweep_blocked(&self) -> bool {
         self.sweep.page == Page::Blocked
-    }
-    pub(crate) fn confirming_sweep(&self) -> bool {
-        self.sweep.page == Page::Confirm
-    }
-    pub(crate) fn sweep_reported(&self) -> bool {
-        self.sweep.page == Page::Report
     }
 
     pub(crate) fn sweep_receipt(&self) -> &engine::Report {

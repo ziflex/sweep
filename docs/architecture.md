@@ -715,7 +715,10 @@ main thread: crossbeam select! over ──┬─ input thread (crossterm poll/re
                                       └─ process signal token (signal listener)
 ```
 
-`tui::app::App` is a pure state machine (messages in, effects out). Every
+`tui::app::App` is a pure state machine (messages in, effects out). Its
+`update` takes one message and the time, reads no clock and performs no
+I/O. The runtime owns every thread, channel and token and writes no state
+([who changes the state](tui.md#who-changes-the-state)). Every
 driver event carries a generation; events of replaced generations are
 ignored. The engine and its pool live for the whole session, so rescans reuse
 the same bounded workers. Rendering reads precomputed rows only. Details:
@@ -752,7 +755,10 @@ confines the executor import to `tui::sweep` and one mutation statement
 to each reviewed adapter.
 
 One lazy serial worker takes one job at a time on a capacity-one channel.
-It prepares the request from the snapshot, groups blockers, summarizes labels
+Its controller holds the channels and the cancellation token and nothing
+else. Progress and completions reach the state as Sweep events, and the
+state keeps the prepared request until a confirmation takes it.
+The worker prepares the request from the snapshot, groups blockers, summarizes labels
 and wraps preview paths off the UI thread. On confirmation it executes
 the reviewed order. An unsuccessful read-only preparation returns
 grouped checks or a request-wide failure. A complete partition can start a

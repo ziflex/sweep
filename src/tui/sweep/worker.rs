@@ -1,5 +1,10 @@
 //! One serial worker, one outstanding job. Progress may be overwritten.
 //! Completion has a separate channel and survives terminal teardown.
+//!
+//! The controller owns channels, tokens and the worker thread. It changes
+//! no explorer state: what the worker reports reaches the application as a
+//! `Msg::Sweep` event, and what the application wants arrives as one action
+//! that already holds everything the job reads.
 use super::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -88,9 +93,9 @@ pub(in crate::tui) enum Reply {
 }
 #[derive(Debug)]
 pub(in crate::tui) struct Snapshot {
-    phase: &'static str,
-    id: Option<NodeId>,
-    counts: String,
+    pub(super) phase: &'static str,
+    pub(super) id: Option<NodeId>,
+    pub(super) counts: String,
 }
 
 fn serve(job: Job) {
@@ -225,7 +230,6 @@ pub(in crate::tui) struct Controller {
     // The session's policy and backend constructor, bound at setup.
     native: Option<engine::Native>,
     jobs: Option<Sender<Job>>,
-    pending: Option<engine::Request>,
     cancel: Option<CancelToken>,
     pub done: Receiver<Reply>,
     pub progress: Receiver<Snapshot>,
@@ -247,7 +251,6 @@ impl Default for Controller {
             slot: None,
             native: None,
             jobs: None,
-            pending: None,
             cancel: None,
             done: never(),
             progress: never(),
@@ -313,7 +316,6 @@ impl Controller {
         }
         self.done = never();
         self.progress = never();
-        self.pending = None;
     }
     pub(in crate::tui) fn close(&mut self) {
         self.reset();
@@ -348,8 +350,24 @@ impl Runtime {
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     fn install_native(&mut self, native: engine::Native) {
-        self.app.sweep.native = Some(native.protection());
+        self.sweep_event(Signal::Bound(native.protection()));
         self.manual.native = Some(native);
+    }
+
+    /// The one way from the controller into the state: an event for `update`.
+    /// Ignored after shutdown, like every other late message.
+    fn sweep_event(&mut self, signal: Signal) {
+        if self.closed {
+            return;
+        }
+
+        self.app
+            .update(super::super::Msg::Sweep(Event(signal)), Instant::now());
+    }
+
+    /// Tells the application that a frame of `size` reached the terminal.
+    pub(in crate::tui) fn drawn(&mut self, size: (u16, u16)) {
+        self.sweep_event(Signal::Drawn(size));
     }
 
     #[cfg(test)]
@@ -361,22 +379,26 @@ impl Runtime {
         if self.closed {
             return;
         }
-        let Some(action) = self.app.sweep.action.take() else {
+
+        let Some(action) = self.app.take_sweep_action() else {
             return;
         };
-        if let Err(message) = self.try_sweep(action) {
-            self.manual.reset();
-            self.app.block_sweep(message, None);
-        } else if self.app.sweep.page == Page::Running {
-            self.app.sweep.original = None;
-            self.app.sweep.preview = None;
-            self.app.sweep.lines.clear();
+
+        match self.try_sweep(action) {
+            Err(message) => {
+                self.manual.reset();
+                self.sweep_event(Signal::Refused(message));
+            }
+            Ok(()) if self.app.sweep_running() => self.sweep_event(Signal::Dispatched),
+            Ok(()) => {}
         }
     }
 
+    /// Channel and token work only. The action holds what the job reads.
+    /// The state is asked once more whether it still stands behind it.
     fn try_sweep(&mut self, action: Action) -> Result<(), String> {
-        let a = &self.app;
         let m = &mut self.manual;
+
         match action {
             Action::Discard => m.reset(),
             Action::Cancel => {
@@ -384,69 +406,69 @@ impl Runtime {
                     c.cancel()
                 }
             }
-            action => {
-                let Some(d) = &a.data else {
-                    return Err(STALE.to_owned());
-                };
-                let r = &d.result;
-                if !a.sweep_matches() || !a.sweep_eligible() {
+            Action::Prepare(review) => {
+                if !self.app.sweep_current() {
                     return Err(STALE.to_owned());
                 }
-                let selected = a.sweep.binding.clone().ok_or_else(|| STALE.to_owned())?;
+
+                let protection = m
+                    .native
+                    .as_ref()
+                    .map(engine::Native::protection)
+                    .ok_or("Sweep unavailable")?;
+                let Review {
+                    scan,
+                    selection,
+                    analysis,
+                    width,
+                    after_sweep,
+                } = *review;
+                m.start(
+                    Work::Prepare(scan, selection, analysis, width, protection, after_sweep),
+                    CancelToken::new(),
+                )?;
+            }
+            Action::Commit(decision, dispatch) => {
+                if !self.app.sweep_current() {
+                    return Err(STALE.to_owned());
+                }
+
+                let native = m.native.clone().ok_or("Sweep unavailable")?;
+                let Dispatch {
+                    request,
+                    selection,
+                    skipped,
+                } = *dispatch;
+
+                if !self.app.sweep_binds(&request) {
+                    return Err(STALE.to_owned());
+                }
+
                 let cancel = CancelToken::new();
-                if let Action::Commit(decision) = action {
-                    let native = m.native.clone().ok_or("Sweep unavailable")?;
-                    let req = m
-                        .pending
-                        .take()
-                        .filter(|req| req.matches(r, a.sweep.revision, &a.selection.set))
-                        .ok_or_else(|| STALE.to_owned())?;
-                    let (tx, report) = bounded(1);
-                    if let Some(slot) = &m.slot
-                        && !slot.retain_sweep(Retained {
-                            cancel: cancel.clone(),
-                            report,
-                        })
-                    {
-                        return Err("Session is closing".into());
+                let (tx, report) = bounded(1);
+
+                if let Some(slot) = &m.slot
+                    && !slot.retain_sweep(Retained {
+                        cancel: cancel.clone(),
+                        report,
+                    })
+                {
+                    return Err("Session is closing".into());
+                }
+
+                if let Err(e) = m.start(
+                    Work::Commit(native, Box::new(request), selection, decision, tx, skipped),
+                    cancel,
+                ) {
+                    if let Some(slot) = &m.slot {
+                        slot.sweep_presented();
                     }
-                    if let Err(e) = m.start(
-                        Work::Commit(
-                            native,
-                            Box::new(req),
-                            a.capture_selection(r),
-                            decision,
-                            tx,
-                            a.sweep.skipped.clone(),
-                        ),
-                        cancel,
-                    ) {
-                        if let Some(slot) = &m.slot {
-                            slot.sweep_presented();
-                        }
-                        return Err(e);
-                    }
-                } else {
-                    m.pending = None;
-                    let protection = m
-                        .native
-                        .as_ref()
-                        .map(engine::Native::protection)
-                        .ok_or("Sweep unavailable")?;
-                    m.start(
-                        Work::Prepare(
-                            r.clone(),
-                            selected,
-                            d.analysis.ready().cloned(),
-                            a.size.0,
-                            protection,
-                            a.sweep.record.is_some(),
-                        ),
-                        cancel,
-                    )?;
+
+                    return Err(e);
                 }
             }
         }
+
         Ok(())
     }
 
@@ -454,102 +476,25 @@ impl Runtime {
         &mut self,
         update: Result<Snapshot, crossbeam_channel::RecvError>,
     ) {
-        let Ok(p) = update else {
-            self.manual.progress = never();
-            return;
-        };
-        if !self.app.sweep_matches() {
-            return;
+        match update {
+            Ok(snapshot) => self.sweep_event(Signal::Progress(snapshot)),
+            Err(_) => self.manual.progress = never(),
         }
-        let current =
-            p.id.zip(self.app.result())
-                .map(|(id, r)| path(r, id))
-                .unwrap_or_default();
-        let s = &mut self.app.sweep;
-        s.progress = p.phase.into();
-        s.counts = p.counts;
-        s.current = current;
     }
+
     pub(in crate::tui) fn sweep_reply(
         &mut self,
         reply: Result<Reply, crossbeam_channel::RecvError>,
     ) {
-        // Ignore an older completion before touching the active job.
-        if let Ok(Reply::Ready(key, ..) | Reply::Blocked(key, ..)) = &reply
-            && (self.app.sweep.page != Page::Preparing
-                || !self
-                    .app
-                    .sweep
-                    .binding
-                    .as_ref()
-                    .is_some_and(|b| Arc::ptr_eq(key, b)))
-        {
+        let reply = reply.ok();
+
+        // An older completion must not end the active job.
+        if !self.app.sweep_awaits(reply.as_ref()) {
             return;
         }
 
-        // Only the request confirmed for this frozen selection can seed
-        // its refresh. A late receipt must not consume a newer job.
-        if let Ok(Reply::Finished(record, _)) = &reply {
-            let a = &self.app;
-
-            if a.sweep.page != Page::Running {
-                return;
-            }
-
-            if let (Some(r), Some(scan)) = (&record.report, a.result())
-                && !r.request.matches(scan, a.sweep.revision, &a.selection.set)
-            {
-                return;
-            }
-        }
-
         self.manual.reset();
-        if self.app.sweep.page == Page::Running {
-            let (record, projection) = match reply {
-                Ok(Reply::Finished(record, projection)) => (record, projection),
-                _ => (
-                    Arc::new(Record::lost().with_skipped(self.app.sweep.skipped.clone())),
-                    Projection::default(),
-                ),
-            };
-            // A final native call may have outlasted the last progress
-            // message. The refresh clock starts with this outcome.
-            self.app.clock = Instant::now();
-            self.app.swept(record, projection);
-            self.apply_effects();
-        } else if self.app.sweep.page == Page::Preparing {
-            if self.app.sweep.cancelling {
-                self.app.discard_preview();
-                self.app.message = Some("Sweep cancelled · no deletion requested".into());
-                self.apply_effects();
-                return;
-            }
-            if !self.app.sweep_matches() || !self.app.sweep_eligible() {
-                self.app.block_sweep(STALE.to_owned(), None);
-                return;
-            }
-            let a = &mut self.app;
-            let s = &mut a.sweep;
-            match reply {
-                Ok(Reply::Ready(_, req, preview, width, lines))
-                    if a.data
-                        .as_ref()
-                        .is_some_and(|d| req.matches(&d.result, s.revision, &a.selection.set)) =>
-                {
-                    self.manual.pending = Some(req);
-                    s.preview = Some(preview);
-                    s.page = Page::Confirm;
-                    s.drawn = false;
-                    if a.size.0 == width {
-                        s.lines = lines;
-                        return;
-                    }
-                }
-                Ok(Reply::Blocked(_, message, groups)) => return a.block_sweep(message, groups),
-                Ok(_) => return a.block_sweep(STALE.to_owned(), None),
-                Err(_) => return a.block_sweep("Preparation worker failed".into(), None),
-            }
-            self.app.sweep_resize();
-        }
+        self.sweep_event(Signal::Reply(reply.map(Box::new)));
+        self.apply_effects();
     }
 }

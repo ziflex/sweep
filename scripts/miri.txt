@@ -705,6 +705,16 @@ tui::sweep::tests::early_focus_keys_disarm_delete
 tui::sweep::tests::queued_tab_cannot_arm_a_newly_drawn_prompt
 tui::sweep::tests::first_call_uncertainty_is_not_no_effect
 
+A sweep-events Every Sweep event changes state inside update, with built replies and chosen times: late, cancelled, rewrapped, lost and foreign completions, a stale confirmation and a frame that leaves the clock alone.
+tui::sweep::tests::events::a_changed_selection_cannot_dispatch_the_prepared_request
+tui::sweep::tests::events::a_drawn_frame_does_not_move_the_display_clock
+tui::sweep::tests::events::a_lost_worker_blocks_a_review_and_reports_a_dispatch_as_unknown
+tui::sweep::tests::events::a_preview_wrapped_for_another_width_is_wrapped_again
+tui::sweep::tests::events::a_receipt_for_another_request_does_not_end_the_running_one
+tui::sweep::tests::events::a_reply_after_cancelling_prepares_nothing
+tui::sweep::tests::events::a_reply_for_another_review_changes_nothing
+tui::sweep::tests::events::progress_of_a_superseded_review_is_dropped
+
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
 tui::sweep::tests::a_delivered_resize_allows_a_fresh_choice
 tui::sweep::tests::a_waiting_resize_resets_the_choice_before_a_key_confirms_it

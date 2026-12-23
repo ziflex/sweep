@@ -748,6 +748,44 @@ If Sweep could list a file but could not read its metadata, Explorer,
 Search and Selection show `!` and `unknown` with blank bar and percentage
 cells. A measured empty file shows `0 B`.
 
+### Who changes the state
+
+`App::update(message, time)` is the only place the explorer's state
+changes after `App::start` requests the first scan. It reads no clock and
+performs no I/O. The runtime owns the threads, channels, cancellation
+tokens and the terminal. It turns what they report into messages and
+carries out what the state asks for.
+
+| Into the state | From |
+|---|---|
+| Key, paste, resize | the input thread, stamped when read |
+| Tick, signal | timers and the signal listener |
+| Driver event, progress | the scan driver, with its generation |
+| Answer, live event | the query and inspection workers |
+| Sweep event | the Sweep worker's progress and completion, its controller, and each frame that reached the terminal |
+| Lost | a worker that disappeared |
+
+A drawn frame is an observation, not input. It records what the terminal
+shows and when, so a key typed before that frame cannot act on it. It does
+not move the display clock, so drawing never changes the next frame.
+
+Two things leave the state:
+
+- **Effects** are a list of cloneable requests: start or cancel a scan,
+  run a query, inspect, quit.
+- **The Sweep action** is one slot that the controller empties once. It
+  is not an effect because a confirmed action carries the confirmation
+  token, which has no `Clone` and must never exist twice. The action also
+  holds everything its job reads (the scan, the bound selection, the
+  prepared request), so the controller reads no state to build the job.
+
+Before it starts a job the controller asks the state whether it still
+stands behind the action, and before it ends one it asks whether the
+completion answers the job the state waits for. Both questions take a
+shared reference. The [source guard](../tests/readonly.rs) lists the four
+entry points, the questions and the two fields the runtime may read, and
+fails on any other use, write or mutable borrow.
+
 ## Scanner integration
 
 ```
@@ -1047,7 +1085,9 @@ Use `tui::Harness` with the real runtime, `Engine<MemFs>` and ratatui
 `Deps::interactive` there. It could put the developer's terminal in raw mode.
 Exercise shutdown with discovery, scans, follow-up work and queries blocked,
 stopped driver and query threads, and repeated runtimes. Keep pure Review
-cases in [Miri](miri.md) and runtime cases in the sanitizer gate.
+and Sweep event cases in [Miri](miri.md) and runtime cases in the sanitizer
+gate. A Sweep event case builds its replies and chooses its times, and
+needs no runtime, worker or wall clock.
 Regenerate screens deliberately with `UPDATE_GOLDEN=1 cargo test --locked --test tui`
 and review every changed frame.
 

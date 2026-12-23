@@ -546,8 +546,9 @@ where
             None => draw(),
         }
         .map_err(TuiError::Terminal)?;
-        rt.app.sweep_drawn(size, Instant::now());
-        if rt.app.sweep.page == sweep::Page::Report
+        rt.drawn(size);
+
+        if rt.app.sweep_reported()
             && size.0 >= views::MIN_WIDTH
             && size.1 >= views::MIN_HEIGHT
             && let Some(slot) = &rt.manual.slot
@@ -598,7 +599,7 @@ fn deliver<B: Backend>(
     match msg {
         // This event already resets the choice, even at the same size.
         Msg::Resize(..) => resized.store(false, Ordering::SeqCst),
-        Msg::Key(_) if rt.app.sweep.page == sweep::Page::Confirm => {
+        Msg::Key(_) if rt.app.confirming_sweep() => {
             let size = terminal.size()?;
 
             if resized.swap(false, Ordering::SeqCst) || (size.width, size.height) != rt.app.size {
@@ -737,9 +738,7 @@ impl Harness {
         let app = &self.rt.app;
         match self.terminal.draw(|f| views::render(f, app)) {
             Ok(frame) => {
-                self.rt
-                    .app
-                    .sweep_drawn((frame.area.width, frame.area.height), Instant::now());
+                self.rt.drawn((frame.area.width, frame.area.height));
                 frame.buffer
             }
             Err(e) => panic!("draw: {e}"),

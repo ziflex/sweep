@@ -913,14 +913,21 @@ fn provisional_arena_cannot_authorize_preparation_even_with_matching_marks() {
     // and revision checks. No prepared request or grant is constructed.
     let a = &mut t.rt.app;
     a.phase = Phase::Browsing;
-    a.sweep.binding = Some(Arc::new(engine::Selection::capture(
+    let binding = Arc::new(engine::Selection::capture(
         a.result().unwrap(),
         a.sweep.revision,
         &a.selection.set,
-    )));
+    ));
+    a.sweep.binding = Some(binding.clone());
     assert!(a.sweep_matches());
     assert!(!a.sweep_eligible());
-    a.sweep.action = Some(Action::Prepare);
+    a.sweep.action = Some(Action::Prepare(Box::new(Review {
+        scan: a.result().unwrap().clone(),
+        selection: binding,
+        analysis: None,
+        width: a.size.0,
+        after_sweep: false,
+    })));
     t.rt.apply_sweep();
     assert_eq!(t.app().sweep.page, Page::Blocked);
     assert!(t.app().sweep.remaining.is_none());

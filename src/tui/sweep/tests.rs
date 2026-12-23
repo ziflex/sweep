@@ -14,6 +14,7 @@ mod diagnostic_fixture;
 #[path = "../../../tests/support/theme_frames.rs"]
 mod themes;
 
+mod events;
 mod refresh;
 
 const WAIT: Duration = Duration::from_secs(10);

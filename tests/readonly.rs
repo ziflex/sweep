@@ -572,7 +572,7 @@ fn process_guard_sees_every_way_to_start_one() {
 #[test]
 fn the_confirmation_token_is_created_once() {
     const DEFINITION: &str = "#[derive(Debug)]\npub(crate) struct Affirmed(());";
-    const CREATION: &str = "Action::Commit(Affirmed(()))";
+    const CREATION: &str = "Action::Commit(Affirmed(()), dispatch)";
     let mut uses = Vec::new();
 
     for (rel, code) in product_sources() {
@@ -591,7 +591,7 @@ fn the_confirmation_token_is_created_once() {
         uses,
         [
             token("pub(crate) struct Affirmed(());"),
-            token("s.action = Some(Action::Commit(Affirmed(())));"),
+            token("s.action = Some(Action::Commit(Affirmed(()), dispatch));"),
         ]
     );
 }
@@ -945,6 +945,179 @@ const CLASSIFY_READS: &[&str] = &[
     "static ALL: LazyLock<Vec<Rule>> = LazyLock::new(|| {",
     "\"Cloud storage (File Provider)\"",
 ];
+
+/// The explorer's runtime: the code that owns threads, channels and the
+/// terminal. It holds the state and may not change it behind `update`.
+const RUNTIME: [&str; 7] = [
+    "src/tui/mod.rs",
+    "src/tui/driver.rs",
+    "src/tui/input.rs",
+    "src/tui/live.rs",
+    "src/tui/query.rs",
+    "src/tui/terminal.rs",
+    "src/tui/sweep/worker.rs",
+];
+
+/// The whole way into the explorer state: the first scan, one message at a
+/// time, and the two outputs that are taken once.
+const STATE_CHANGES: [&str; 4] = ["start", "update", "take_effects", "take_sweep_action"];
+
+/// Questions the runtime may ask. Each takes `&self`.
+const STATE_READS: [&str; 8] = [
+    "accept_sweep_input",
+    "confirming_sweep",
+    "needs_tick",
+    "sweep_awaits",
+    "sweep_binds",
+    "sweep_current",
+    "sweep_reported",
+    "sweep_running",
+];
+
+/// Fields the runtime may read, never write.
+const STATE_FIELDS: [&str; 2] = ["exit", "size"];
+
+/// Whether `rest` continues an expression by assigning to it.
+fn assigns(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    let compound = ["+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>="];
+
+    compound.iter().any(|op| rest.starts_with(op))
+        || (rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>"))
+}
+
+/// Every way `code` reaches the explorer state that the runtime may not
+/// use: a method or field outside the lists above, a write through the
+/// state, or a mutable borrow of it.
+fn state_reaches(code: &str) -> Vec<String> {
+    let name = |c: char| c.is_alphanumeric() || c == '_';
+    let mut hits = Vec::new();
+
+    for (at, _) in code.match_indices(".app") {
+        let rest = &code[at + ".app".len()..];
+
+        // A longer name such as `.apply_effects()` is not the state.
+        if rest.starts_with(name) {
+            continue;
+        }
+
+        let before = &code[..at];
+        let receiver = before.trim_end_matches(|c: char| name(c) || c == '.');
+        let line = before.lines().count().max(1);
+        let mut report = |what: &str| hits.push(format!("line {line}: {what}"));
+
+        if receiver.trim_end().ends_with("&mut") {
+            report("mutable borrow of the state");
+            continue;
+        }
+
+        // rustfmt may put the member on the next line.
+        let Some(member) = rest.trim_start().strip_prefix('.') else {
+            if assigns(rest) {
+                report("the state is replaced");
+            }
+
+            continue;
+        };
+        let member_name: String = member.chars().take_while(|&c| name(c)).collect();
+        let after = &member[member_name.len()..];
+
+        if after.starts_with('(') {
+            if !STATE_CHANGES.contains(&member_name.as_str())
+                && !STATE_READS.contains(&member_name.as_str())
+            {
+                report(&format!("method `{member_name}`"));
+            }
+        } else if !STATE_FIELDS.contains(&member_name.as_str()) {
+            report(&format!("field `{member_name}`"));
+        } else if assigns(after) || (after.starts_with('.') && !after.starts_with(".is_some()")) {
+            report(&format!("field `{member_name}` is not only read"));
+        }
+    }
+
+    hits
+}
+
+/// `App::update` is the only place the explorer state changes
+/// (docs/tui.md). The runtime starts it, sends it messages and takes its
+/// outputs. It asks questions through `&self` and writes nothing.
+#[test]
+fn the_runtime_changes_explorer_state_only_through_update() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+    let mut reached = 0;
+
+    for rel in RUNTIME {
+        let code = product_code(&read(rel));
+        reached += code.matches(".app.").count();
+        assert_eq!(state_reaches(&code), Vec::<String>::new(), "{rel}");
+    }
+
+    assert!(reached > 10, "the runtime's use of the state was not found");
+
+    // The lists are honest about which entry can change the state, and a
+    // shared reference cannot change it from inside.
+    let state = [
+        "src/tui/app.rs",
+        "src/tui/sweep.rs",
+        "src/tui/state.rs",
+        "src/tui/review.rs",
+        "src/tui/diagnostics.rs",
+    ]
+    .map(|rel| product_code(&read(rel)))
+    .concat();
+
+    for entry in STATE_CHANGES {
+        assert!(state.contains(&format!("fn {entry}(&mut self")), "{entry}");
+    }
+
+    for question in STATE_READS {
+        assert!(
+            state.contains(&format!("fn {question}(&self")),
+            "{question}"
+        );
+    }
+
+    for interior in ["Cell<", "Mutex<", "RwLock<", "Atomic", "OnceLock<"] {
+        assert!(!state.contains(interior), "interior mutability: {interior}");
+    }
+}
+
+#[test]
+fn state_guard_sees_every_way_past_update() {
+    for bypass in [
+        "self.app.sweep.page = Page::Closed;",
+        "self.app.clock = Instant::now();",
+        "self.app.block_sweep(message, None);",
+        "self.app\n            .swept(record, projection);",
+        "let a = &mut self.app;",
+        "helper(&mut rt.app);",
+        "rt.app.exit = Some(0);",
+        "rt.app.exit.take();",
+        "rt.app.size.0 += 1;",
+        "self.app = App::new(cfg, now);",
+        "if self.app.sweep.page == Page::Running {}",
+    ] {
+        assert!(!state_reaches(bypass).is_empty(), "missed: {bypass}");
+    }
+
+    for allowed in [
+        "self.app.update(msg, Instant::now());",
+        "self.app\n            .update(Msg::Sweep(Event(signal)), Instant::now());",
+        "for e in self.app.take_effects() {}",
+        "let Some(action) = self.app.take_sweep_action() else { return };",
+        "views::render(f, &rt.app)",
+        "while !cond(&self.rt.app) {}",
+        "if rt.app.exit.is_some() {}",
+        "if let Some(code) = rt.app.exit {}",
+        "if (size.width, size.height) != rt.app.size {}",
+        "if rt.app.size == (0, 0) {}",
+        "self.apply_effects();",
+        "let tick = if self.app.needs_tick() { after(TICK) } else { never() };",
+    ] {
+        assert_eq!(state_reaches(allowed), Vec::<String>::new(), "{allowed}");
+    }
+}
 
 /// Classification is pure as well (docs/classification.md): the same rules,
 /// apart from the reviewed data types above.

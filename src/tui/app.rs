@@ -1,8 +1,14 @@
-//! Application state and transitions. `App::update` is the only place state
-//! changes: it takes one message (a key, a scanner event, a query answer, a
-//! tick) and records the side effects it wants (start or cancel a scan, run
-//! a query, quit) for the runtime to carry out. It performs no I/O, so the
-//! whole interaction model is testable without a terminal.
+//! Application state and transitions. After `App::start` requests the first
+//! scan, `App::update` is the only place state changes: it takes one message
+//! (a key, a scanner event, a query answer, a Sweep event, a tick) and the
+//! time, and records the side effects it wants (start or cancel a scan, run
+//! a query, quit) for the runtime to carry out. It performs no I/O and reads
+//! no clock, so the whole interaction model is testable without a terminal.
+//!
+//! Two things leave the state. The runtime empties the list of cloneable
+//! [`Effect`]s with `take_effects`. It also takes the pending Sweep action
+//! from its slot, once. That action is not an effect because it can hold
+//! the confirmation token, which must never be copied.
 
 use super::Projection;
 use super::driver::{DriverEvent, ProgressEvent, ScanRequest, Scope};
@@ -122,7 +128,7 @@ pub struct Config {
 }
 
 /// Inputs to [`App::update`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Msg {
     Key(KeyEvent),
     Paste(String),
@@ -132,6 +138,9 @@ pub enum Msg {
     Progress(ProgressEvent),
     Answer(Answer),
     Live(super::live::Event),
+    /// A Sweep worker, controller or frame event. Not cloneable: a reply
+    /// carries the prepared request.
+    Sweep(super::sweep::Event),
     /// SIGINT/SIGTERM/SIGHUP delivered to the process.
     Signal,
     /// A required background component stopped (its channel disconnected).
@@ -766,7 +775,16 @@ impl App {
     // ------------------------------------------------------------ update
 
     pub fn update(&mut self, msg: Msg, now: Instant) {
+        let msg = match msg {
+            // A drawn frame reports what the terminal shows. It is not
+            // input, so it leaves the display clock and the details panel
+            // alone: drawing never changes what the next frame shows.
+            Msg::Sweep(e) if e.frame() => return self.sweep_event(e, now),
+            other => other,
+        };
+
         self.clock = now;
+
         match msg {
             Msg::Key(k) => {
                 if k.kind != KeyEventKind::Release && !self.sweep_key(k) {
@@ -792,6 +810,7 @@ impl App {
                 }
             }
             Msg::Live(e) => self.live_event(e),
+            Msg::Sweep(e) => self.sweep_event(e, now),
             Msg::Answer(a) => self.answer(a),
             Msg::Signal => {
                 self.effects.push(Effect::Cancel);
