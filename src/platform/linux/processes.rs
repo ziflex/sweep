@@ -666,12 +666,17 @@ mod tests {
         let proc = open_proc().unwrap();
         let me = decimal(rustix::process::getpid().as_raw_nonzero());
         let dir = open_path(&proc.fd, &me).unwrap();
-        let whole = read_file(&dir, Path::new("stat"), STAT_LIMIT).unwrap();
-        assert!(whole.ends_with(b"\n"));
-        assert_eq!(
-            read_file(&dir, Path::new("stat"), whole.len() - 1),
-            Err(Errno::FBIG)
-        );
+        let stat = read_file(&dir, Path::new("stat"), STAT_LIMIT).unwrap();
+        assert!(stat.ends_with(b"\n"));
+
+        // The kernel rewrites `stat` on every read, so its length can shrink
+        // between two of them. The process name stays the same.
+        let comm = Path::new("comm");
+        let name = read_file(&dir, comm, STAT_LIMIT).unwrap();
+        assert!(name.len() > 1 && name.ends_with(b"\n"));
+        assert_eq!(read_file(&dir, comm, name.len()), Ok(name.clone()));
+        assert_eq!(read_file(&dir, comm, name.len() - 1), Err(Errno::FBIG));
+
         // A link in the name is refused, never followed.
         assert_eq!(
             read_file(&proc.fd, Path::new("self/stat"), STAT_LIMIT),
