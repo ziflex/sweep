@@ -26,6 +26,9 @@ end.
 * The shape is pinned by golden tests (`tests/golden/*.golden.json`,
   regenerated only with `UPDATE_GOLDEN=1 cargo test --locked --test report`).
   Review the diff against the schema and the Go compatibility cases.
+  The two `go-*` documents are the prototype's own output. The test helper
+  never rewrites them: a difference there is a regression to fix in the
+  code.
 
 Conventions: sizes are integer **bytes**; times are RFC 3339 UTC with
 nanoseconds (Go `time.RFC3339Nano`); `omitempty` fields are absent when
@@ -43,7 +46,7 @@ newline.
 | `schema_version` | int | `1` |
 | `kind` | string | `scan`, `files`, `artifacts`, `plan` *(added)*, `targets` or `disk` |
 | `tool` | `{name, version}` | |
-| `generated_at` | time | |
+| `generated_at` | time | When the report was built. For a report of a scan this is after the scan ended, so it never precedes `scan.started_at`. |
 
 ## `kind: "scan"` (`sweep`, `sweep scan`)
 

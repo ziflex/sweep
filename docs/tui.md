@@ -990,7 +990,11 @@ to find a listed file even when its size is unknown.
   while unwinding and after a partially completed initialisation; the panic
   hook only for a panic **on the owner thread** (restore, then the previous
   hook prints the message on the normal screen); `TuiSlot::emergency_restore`
-  before a forced exit on a second termination signal.
+  before a forced exit on a second termination signal. That exit has no
+  session left to report for it, so `TuiSlot::on_signal` hands the signal
+  listener what the session recorded: the listener prints an unclaimed Sweep
+  summary, then each internal error as `sweep: recovered internal error: …`,
+  a terminal that could not be restored among them, and exits 130.
 * **Failure classes.**
 
   | Failure | Terminal | Report |

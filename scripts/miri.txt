@@ -349,7 +349,8 @@ A live-binding Keep weak plan references, candidate identity and cancellation sc
 qualify::tests::q01_to_03_28_32_34_35_bindings_and_expiry
 qualify::tests::q7a_14_15_25_candidates_and_cancellation_keep_their_own_evidence
 
-A live-replay Recheck injected namespace, mount, policy and process evidence without masking contradictions.
+A live-replay Recheck injected namespace, mount, policy and process evidence without masking contradictions, and satisfy a check only after its own source completed.
+qualify::tests::a_check_is_satisfied_only_after_its_source_completed
 qualify::tests::mount_evidence_and_policy_drift_only_contradict_their_own_checks
 qualify::tests::mount_table_changes_preserve_restrictive_evidence
 qualify::tests::q04_to_20_changes_coverage_and_context
@@ -535,6 +536,9 @@ cli::tests::report_only_options_select_the_report
 A explorer-theme Resolve injected OS strings, including invalid Unicode and conflicting no-colour settings.
 cli::tests::interactive_theme_precedence
 
+A forced-exit Write the summary and each recorded internal error a forced exit still owes, and nothing for a quiet session.
+cli::tests::a_forced_exit_reports_the_summary_and_recorded_errors
+
 native calendar The local date conversion requires localtime_r, unavailable in isolation. Retain native and ASan runs.
 platform::localtime::tests::formats_a_date
 
@@ -618,8 +622,9 @@ native input Failure messaging and search form syntax are ordinary UI assertions
 tui::app::tests::failure_without_a_result_is_a_failed_phase
 tui::app::tests::size_tokens_in_search_input
 
-native write-error The failed restoration write opens a real read-only device. Keep native and ASan coverage.
+native write-error The failed restoration write opens a real read-only device. Keep native and ASan coverage. What a forced exit prints from the record runs under Miri in forced-exit.
 tui::terminal::tests::a_failed_write_is_reported_once
+tui::terminal::tests::a_forced_exit_carries_what_the_session_recorded
 
 A registry-observation Check key selection, input ownership, parser boundaries, historical provenance and independent contradictions.
 targets::tests::registry_shadowing_and_derived_dependencies

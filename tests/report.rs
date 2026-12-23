@@ -509,16 +509,50 @@ fn root_symlink_is_reported_not_followed() {
     );
 }
 
+/// Whether `UPDATE_GOLDEN` may rewrite `name`. The `go-*` documents were
+/// produced by the Go prototype and are the compatibility reference
+/// (docs/json-output.md). A difference there is a regression in the code,
+/// never a file to regenerate.
+fn rewritable(name: &str) -> bool {
+    !name.starts_with("go-")
+}
+
 fn golden(name: &str, got: &str) {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
-    if std::env::var_os("UPDATE_GOLDEN").is_some() {
-        std::fs::write(&path, got).unwrap();
-    }
+
+    let hint = if rewritable(name) {
+        if std::env::var_os("UPDATE_GOLDEN").is_some() {
+            std::fs::write(&path, got).unwrap();
+        }
+
+        "UPDATE_GOLDEN=1 to rewrite"
+    } else {
+        "the Go compatibility reference is never rewritten: fix the output"
+    };
+
     let want = std::fs::read_to_string(&path).unwrap();
     assert!(
         got == want,
-        "{name} differs from golden (UPDATE_GOLDEN=1 to rewrite)\n--- got ---\n{got}"
+        "{name} differs from golden ({hint})\n--- got ---\n{got}"
     );
+}
+
+#[test]
+fn the_go_reference_goldens_are_never_rewritten() {
+    let dir = format!("{}/tests/golden", env!("CARGO_MANIFEST_DIR"));
+    let mut reference = Vec::new();
+
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+
+        if !rewritable(&name) {
+            reference.push(name);
+        }
+    }
+
+    reference.sort();
+    assert_eq!(reference, ["go-files.golden.json", "go-scan.golden.json"]);
+    assert!(rewritable("scan.golden.txt") && rewritable("disk.golden.json"));
 }
 
 /// The Go prototype's golden documents, unchanged: same fixture, same bytes.

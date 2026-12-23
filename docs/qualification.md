@@ -176,6 +176,11 @@ no exception. A transient mount can escape both samples.
 The qualifier collects observations before evaluating the plan's checks.
 For each check an applicable contradiction wins over any number of gaps or
 matches. Without a contradiction a gap leaves the check indeterminate.
+A check is satisfied only when its own source recorded that its
+observation ran to its end: the namespace walk and policy replay for
+namespace and policy checks, two readable nonempty mount tables for mount
+checks. A source that stopped early without recording a gap reads as
+indeterminate (`not examined`), never as a match.
 Unreached checks remain unevaluated. A report can retain positive findings
 when cancelled or superseded. The outcome still records the interruption.
 
@@ -334,6 +339,7 @@ residual concurrency risk an execution contract could accept.
 | Q21–Q27 | Controlled child with FD, cwd, closed-FD mappings and exit, synthetic PID reuse, denial, weak associations and quiet coverage. |
 | Q28–Q32, Q36 | Review harness records two different candidate outcomes, historical findings, successful/failed/cancelled rescans, rapid supersession and obsolete results. Four terminal golden files cover progress, results, history and cancellation. |
 | Q33, Q37–Q38 | Isolated descriptor census, blocked observer releasing obsolete plan ownership, single-worker supersession, native PTY restoration on exit, compiler and source read-only guards. |
+| Fail-closed default | `a_check_is_satisfied_only_after_its_source_completed`: no check of a source is satisfied before that source recorded a completed observation, one source completing does not satisfy another, and an undisturbed inspection still matches. |
 
 Native coverage combines the [original component tests](research/cleanup-qualification.md#task-7a-native-experiments) and [complete workflow](research/cleanup-qualification.md#task-7a1-complete-native-workflow). Privileged mounts and cross-user fixtures remain outside these experiments.
 

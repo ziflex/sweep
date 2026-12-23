@@ -54,15 +54,32 @@ pub fn install_signals(
         let action = slot.on_signal(repeated);
         repeated = true;
         cancel.cancel();
-        if let crate::tui::terminal::Signal::Exit(summary) = action {
-            if let Some(summary) = summary {
-                let mut err = std::io::stderr().lock();
-                let _ = writeln!(err, "{summary}");
-                let _ = err.flush();
-            }
+        if let crate::tui::terminal::Signal::Exit(forced) = action {
+            let mut err = std::io::stderr().lock();
+            write_forced_exit(&forced, &mut err);
+            let _ = err.flush();
+            drop(err);
             std::process::exit(EXIT_INTERRUPTED);
         }
     })
+}
+
+/// Writes what only a forced exit can still report: the Sweep summary no
+/// session will deliver, then the internal errors recorded while the
+/// session ran. A terminal that could not be restored is one of them.
+fn write_forced_exit(forced: &crate::tui::terminal::Forced, err: &mut dyn Write) {
+    if let Some(summary) = &forced.summary {
+        let _ = writeln!(err, "{summary}");
+    }
+
+    write_recovered(&forced.diagnostics, err);
+}
+
+/// One line per internal error a session recorded and survived.
+fn write_recovered(diagnostics: &[String], err: &mut dyn Write) {
+    for m in diagnostics {
+        let _ = writeln!(err, "sweep: recovered internal error: {m}");
+    }
 }
 
 /// Build description.
@@ -111,7 +128,10 @@ pub struct Deps<'a, P: Provider> {
     pub read_file: ReadFile,
     pub home: crate::Home,
     pub version: Version,
-    pub now: SystemTime,
+    /// The wall clock. Read when a report is built, so `generated_at`
+    /// never precedes the scan it describes, and once when the explorer
+    /// starts.
+    pub now: &'a dyn Fn() -> SystemTime,
     /// Tool queries, used only with `--probe`.
     pub probe: Probe,
     /// Draw the progress line (stderr is an interactive terminal).
@@ -656,7 +676,7 @@ impl<P: Provider> Deps<'_, P> {
     }
 
     fn meta(&self) -> Meta {
-        Meta::new(self.version_string(), self.now)
+        Meta::new(self.version_string(), (self.now)())
     }
 
     fn text_options(&self) -> TextOptions {
@@ -819,7 +839,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         measure,
         min_size,
         home: d.home.clone(),
-        now: d.now,
+        now: (d.now)(),
         theme: explorer_theme(&d.getenv, l.no_theme),
         platform: d.platform,
     };
@@ -851,9 +871,8 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         let _ = d.stderr.flush();
         d.tui.sweep_delivered();
     }
-    for m in &outcome.diagnostics {
-        let _ = writeln!(d.stderr, "sweep: recovered internal error: {m}");
-    }
+
+    write_recovered(&outcome.diagnostics, d.stderr);
     match outcome.result {
         Ok(code) => Ok(Outcome::status(code)),
         Err(e) => Err(Fail::Exit(EXIT_ERROR, e.to_string())),
@@ -1473,6 +1492,32 @@ fn run_version<P: Provider>(d: &mut Deps<'_, P>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forced_exit_reports_the_summary_and_recorded_errors() {
+        let mut out = Vec::new();
+        let forced = crate::tui::terminal::Forced {
+            summary: Some("Sweep: result unknown".into()),
+            diagnostics: vec![
+                "worker panicked".into(),
+                "the terminal may not be fully restored (write failed); run `reset` if it misbehaves"
+                    .into(),
+            ],
+        };
+        write_forced_exit(&forced, &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Sweep: result unknown\n\
+             sweep: recovered internal error: worker panicked\n\
+             sweep: recovered internal error: the terminal may not be fully restored \
+             (write failed); run `reset` if it misbehaves\n"
+        );
+
+        // A quiet session leaves nothing to print.
+        let mut out = Vec::new();
+        write_forced_exit(&Default::default(), &mut out);
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn interactive_theme_precedence() {

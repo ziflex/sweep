@@ -492,9 +492,20 @@ struct SlotState {
 pub enum Signal {
     /// Let the session end on its own (the cancellation is enough).
     Continue,
-    /// Terminal restoration was attempted (bounded): print the summary, if
-    /// any, and exit now.
-    Exit(Option<String>),
+    /// Terminal restoration was attempted (bounded): print what only this
+    /// exit can still report, and exit now.
+    Exit(Forced),
+}
+
+/// What a forced exit prints before the process ends. Nothing else will:
+/// the session that would have reported it is abandoned.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Forced {
+    /// The Sweep summary no session will deliver.
+    pub summary: Option<String>,
+    /// Internal errors recorded while the session ran, a terminal that
+    /// could not be restored among them ([`Session::take_diagnostics`]).
+    pub diagnostics: Vec<String>,
 }
 
 impl TuiSlot {
@@ -592,6 +603,10 @@ impl TuiSlot {
         if !repeated && !(pending && shutting_down) {
             return Signal::Continue;
         }
+
+        // A failed or late restoration is recorded on the session and
+        // leaves with its other diagnostics below.
+        let session = self.current();
         let _ = self.emergency_restore();
         let (receipt, printing) = {
             let mut state = self.state();
@@ -609,10 +624,14 @@ impl TuiSlot {
             // The session claimed the summary first: let it finish writing.
             let _ = self.delivered.recv_timeout(RESTORE_WAIT);
         }
-        Signal::Exit(receipt.map(|r| {
-            r.try_report()
-                .unwrap_or_else(super::sweep::unreported_summary)
-        }))
+
+        Signal::Exit(Forced {
+            summary: receipt.map(|r| {
+                r.try_report()
+                    .unwrap_or_else(super::sweep::unreported_summary)
+            }),
+            diagnostics: session.map(|s| s.take_diagnostics()).unwrap_or_default(),
+        })
     }
 
     /// Registers `s` before it changes the terminal; refused after an
@@ -906,6 +925,29 @@ mod tests {
         let inner = s.output(|| Ok(s.restore_within(LONG))).unwrap();
         assert_eq!(inner, Restoration::Restored);
         assert_eq!(written(s, r), ALL);
+    }
+
+    #[test]
+    fn a_forced_exit_carries_what_the_session_recorded() {
+        // The terminal cannot be written: restoration fails.
+        let ro = File::open("/dev/null").unwrap();
+        let s = Arc::new(Session::without_raw_mode(OwnedFd::from(ro)));
+        s.mark_for_test(true, false, false);
+        s.note("worker panicked");
+        let slot = TuiSlot::new();
+        slot.register(s).unwrap();
+        // The first signal only cancels. Nothing is taken from the session.
+        assert_eq!(slot.on_signal(false), Signal::Continue);
+        let Signal::Exit(forced) = slot.on_signal(true) else {
+            panic!("a repeated signal forces the exit");
+        };
+        assert_eq!(forced.summary, None);
+        let d = &forced.diagnostics;
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d[0], "worker panicked");
+        assert!(d[1].contains("may not be fully restored"), "{d:?}");
+        // Each message leaves once.
+        assert_eq!(slot.on_signal(true), Signal::Exit(Forced::default()));
     }
 
     #[test]

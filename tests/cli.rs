@@ -49,6 +49,8 @@ struct Calls {
     probes: std::sync::atomic::AtomicUsize,
     volumes: std::sync::atomic::AtomicUsize,
     terminal: std::sync::atomic::AtomicUsize,
+    /// Directories opened so far, at each read of the clock.
+    clock: std::sync::Mutex<Vec<usize>>,
 }
 
 fn fixture() -> MemFs {
@@ -171,6 +173,15 @@ impl Env {
             bytes: Vec::new(),
             cancel_on_clear: self.cancel_after_scan.then(|| cancel.clone()),
         };
+        // Each read of the clock records how many directories the run had
+        // opened by then.
+        let (clock_fs, stamps) = (self.fs.clone(), self.calls.clone());
+
+        let now = move || {
+            stamps.clock.lock().unwrap().push(clock_fs.opened().len());
+            UNIX_EPOCH + Duration::from_secs(1_767_323_045)
+        };
+
         let code = {
             let mut d = Deps {
                 platform: self.platform,
@@ -185,7 +196,7 @@ impl Env {
                     commit: "abcdef1234567890".into(),
                     ..Version::default()
                 },
-                now: UNIX_EPOCH + Duration::from_secs(1_767_323_045),
+                now: &now,
                 probe,
                 progress: self.cancel_after_scan,
                 cancel,
@@ -2720,6 +2731,25 @@ fn time_is_injectable() {
     assert_eq!(e.run(&["targets", "--json"]), 0);
     assert_eq!(e.json()["generated_at"], "2026-01-02T03:04:05Z");
     let _ = SystemTime::now();
+}
+
+/// `generated_at` is when the report was built. The clock is read once,
+/// after the scan it describes, so the stamp cannot precede
+/// `scan.started_at`.
+#[test]
+fn the_report_is_stamped_after_its_scan() {
+    for cmd in REPORTS {
+        let mut e = Env::new();
+        assert_eq!(e.run(&[cmd, "~/proj", "--json"]), 0, "{cmd}: {}", e.err);
+        let opened = e.fs.opened().len();
+        assert!(opened > 0, "{cmd} scanned nothing");
+        assert_eq!(*e.calls.clock.lock().unwrap(), [opened], "{cmd}");
+    }
+
+    // Without a scan the stamp is simply the time of the report.
+    let mut e = Env::new();
+    assert_eq!(e.run(&["targets", "--json"]), 0);
+    assert_eq!(*e.calls.clock.lock().unwrap(), [0]);
 }
 
 // ---------------------------------------------------------------- artifacts

@@ -883,7 +883,9 @@ or failed refresh suspends estimates through any retry. See the
   bounded wait). `TuiSlot::on_signal` decides the handler's next step:
   the first signal cancels; a repeated one, or any signal while shutdown
   waits for a Sweep report, restores (bounded) and forces exit 130 with
-  the summary nobody else has claimed. The handler closes admission and
+  the summary nobody else has claimed and the internal errors the session
+  recorded, a failed or late restoration among them. Each is taken from
+  the session once. The handler closes admission and
   requests cancellation under the same slot lock used to register the
   result receiver before dispatch. The listener checks the slot before
   waking the UI so the first signal cannot force a wait it just started.

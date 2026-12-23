@@ -546,6 +546,91 @@ fn check(unit: &Unit, requirement: Requirement) -> &Check {
         .unwrap()
 }
 
+/// A source that never finished its observation and recorded no gap is
+/// not a match. Each check is satisfied only once its own source reports
+/// that it looked.
+#[test]
+fn a_check_is_satisfied_only_after_its_source_completed() {
+    let f = Fixture::new();
+    let p = f.plan(&Default::default());
+    let r = request(&p);
+
+    let observed = |sources: &[Source]| {
+        let mut unit = r
+            .initial_report(
+                SystemTime::UNIX_EPOCH,
+                Outcome::Insufficient,
+                Reason::NotExamined,
+            )
+            .units
+            .remove(0);
+        let mut evidence = evidence::Evidence::default();
+
+        for &source in sources {
+            evidence.completed(source);
+        }
+
+        evidence.publish(&mut unit, SystemTime::UNIX_EPOCH, Duration::ZERO);
+        unit
+    };
+
+    // Checks a live observer exists for. The others stay indeterminate
+    // whatever was observed, and process checks are decided elsewhere.
+    let live = |c: &&Check| match c.source {
+        Source::ProcessInventory => false,
+        Source::Namespace => matches!(
+            c.requirement,
+            Requirement::Policy(
+                Precondition::ObservationComplete | Precondition::IdentityRevalidated
+            )
+        ),
+        Source::PolicyContext | Source::MountStatus => true,
+    };
+
+    let silent = observed(&[]);
+    let checks: Vec<_> = silent.checks.iter().filter(live).collect();
+    assert!(checks.iter().any(|c| c.source == Source::Namespace));
+    assert!(checks.iter().any(|c| c.source == Source::MountStatus));
+    assert!(silent.findings.is_empty());
+
+    for c in checks {
+        assert_eq!(c.state, Q::Indeterminate, "{:?}", c.requirement);
+        assert_eq!(c.reason, Reason::NotExamined, "{:?}", c.requirement);
+    }
+
+    // One source completing says nothing about another.
+    let partial = observed(&[Source::MountStatus]);
+
+    for c in partial.checks.iter().filter(live) {
+        let expected = if c.source == Source::MountStatus {
+            (Q::Satisfied, Reason::Matched)
+        } else {
+            (Q::Indeterminate, Reason::NotExamined)
+        };
+
+        assert_eq!((c.state, c.reason.clone()), expected, "{:?}", c.requirement);
+    }
+
+    let complete = observed(&[
+        Source::Namespace,
+        Source::PolicyContext,
+        Source::MountStatus,
+    ]);
+
+    for c in complete.checks.iter().filter(live) {
+        assert_eq!(c.state, Q::Satisfied, "{:?}", c.requirement);
+        assert_eq!(c.reason, Reason::Matched, "{:?}", c.requirement);
+    }
+
+    // The real observers set those marks: an undisturbed inspection matches.
+    let u = run(&r, &f, &Inventory::default());
+    assert!(u.findings.is_empty(), "{:?}", u.findings);
+
+    for c in u.checks.iter().filter(live) {
+        assert_eq!(c.state, Q::Satisfied, "{:?}", c.requirement);
+    }
+}
+
 #[test]
 fn q7a_01_02_mount_before_early_failure() {
     let mut f = Fixture::new();
