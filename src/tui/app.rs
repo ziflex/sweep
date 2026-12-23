@@ -2757,8 +2757,8 @@ impl App {
             let entry = res.node(*id);
             let st = d.projection.stats(&entry);
             t.unknown |= d.projection.unknown(Some(*id)) || entry.state().skipped();
-            t.logical += st.logical;
-            t.allocated += st.allocated;
+            t.logical = t.logical.saturating_add(st.logical);
+            t.allocated = t.allocated.saturating_add(st.allocated);
             t.lower_bound |= !st.complete();
         }
         self.selection.totals = t;

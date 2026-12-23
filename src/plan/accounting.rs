@@ -55,7 +55,8 @@ impl Shares {
         } else if g.nlink_max > g.paths {
             totals.inferred_unobserved_allocations += 1;
         } else if self.paths == g.paths {
-            totals.eligible_observed_bytes += self.bytes;
+            totals.eligible_observed_bytes =
+                totals.eligible_observed_bytes.saturating_add(self.bytes);
         }
     }
 }
@@ -111,7 +112,7 @@ impl UnitAccounting {
             };
             groups.entry(id).and_modify(|g| g.merge(one)).or_insert(one);
         } else if node.nlink() == 1 && !node.has_weak_allocation_peer() {
-            self.unshared_bytes += node.allocated();
+            self.unshared_bytes = self.unshared_bytes.saturating_add(node.allocated());
         } else {
             self.indeterminate_entries += 1;
         }
@@ -134,7 +135,9 @@ pub(super) fn aggregate<'a>(
         check(stop)?;
         count += 1;
         measured.add(&stats);
-        estimate.eligible_observed_bytes += unit.unshared_bytes;
+        estimate.eligible_observed_bytes = estimate
+            .eligible_observed_bytes
+            .saturating_add(unit.unshared_bytes);
         estimate.indeterminate_entries += unit.indeterminate_entries;
         for &(key, group) in &unit.groups {
             check(stop)?;

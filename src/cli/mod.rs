@@ -143,7 +143,7 @@ impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
 }
 
 const WORKER_HELP: &str =
-    "Maximum concurrent directory reads (0 = automatic, available CPUs clamped to 1–8)";
+    "Maximum concurrent directory reads, up to 256 (0 = automatic, available CPUs clamped to 1–8)";
 
 const NO_THEME_HELP: &str = "Use your terminal’s colors instead of Sweep’s theme.";
 
@@ -784,9 +784,9 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
             "--follow-symlinks is not available in this release: symbolic links are never followed",
         ));
     }
-    if l.workers < 0 {
-        return Err(usage("--workers must not be negative"));
-    }
+
+    let workers = worker_count(l.workers)?;
+
     let measure = match l.sort.parse::<SortKey>().map_err(Fail::Usage)? {
         SortKey::Allocated => crate::tui::state::Measure::Allocated,
         SortKey::Logical => crate::tui::state::Measure::Logical,
@@ -802,11 +802,6 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, paths: &[PathBu
         return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
     }
     let provider = (d.provider)(l.metadata_backend).map_err(Fail::from)?;
-    let workers = if l.workers == 0 {
-        scanner::default_workers()
-    } else {
-        l.workers as usize
-    };
     let engine = Engine::new(provider, workers);
     let scope = if paths.is_empty() {
         crate::tui::Scope::Defaults
@@ -873,26 +868,37 @@ struct Plan {
     exclude: Exclude,
 }
 
+/// The pool size `--workers` asks for. Zero selects the default. A value
+/// the engine would not honour is refused here instead of being clamped
+/// silently.
+fn worker_count(requested: i64) -> Result<usize, Fail> {
+    match usize::try_from(requested) {
+        Err(_) if requested < 0 => Err(usage("--workers must not be negative")),
+        Ok(0) => Ok(scanner::default_workers()),
+        Ok(n) if n <= scanner::MAX_WORKERS => Ok(n),
+        _ => Err(usage(format!(
+            "--workers must not exceed {}",
+            scanner::MAX_WORKERS
+        ))),
+    }
+}
+
 fn validate(t: &ScanInput, sort: &str, top: i64) -> Result<Plan, Fail> {
     if t.follow_symlinks {
         return Err(usage(
             "--follow-symlinks is not available in this release: symbolic links are never followed",
         ));
     }
-    if t.workers < 0 {
-        return Err(usage("--workers must not be negative"));
-    }
+
+    let workers = worker_count(t.workers)?;
+
     if top < 0 {
         return Err(usage("--top must not be negative"));
     }
     let sort: SortKey = sort.parse().map_err(Fail::Usage)?;
     Ok(Plan {
         sort,
-        workers: if t.workers == 0 {
-            scanner::default_workers()
-        } else {
-            t.workers as usize
-        },
+        workers,
         exclude_raw: t.exclude.clone(),
         exclude: Exclude::default(),
     })

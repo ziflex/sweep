@@ -45,6 +45,17 @@ pub fn default_workers() -> usize {
     cpus.clamp(1, 8)
 }
 
+/// The most threads one engine starts. `--workers` above it is a usage
+/// error and [`Engine::new`] clamps to it.
+///
+/// Every worker is a thread that lives as long as the engine and may hold
+/// one open directory. An unbounded count asks the system for stacks and
+/// descriptors it cannot give, and the process aborts instead of reporting
+/// an error. 256 is far above the measured optimum (8) and above what
+/// helps on slow mounts, and it stays inside ordinary thread and
+/// descriptor limits.
+pub const MAX_WORKERS: usize = 256;
+
 /// Entries read between cancellation checks inside one directory.
 pub const BATCH: usize = 256;
 
@@ -150,11 +161,15 @@ impl CancelToken {
     }
 }
 
-/// A directory read that has been pending for a long time. On macOS this
-/// typically means a privacy prompt or a slow network / cloud mount.
+/// A read that has been pending for a long time. On macOS this typically
+/// means a privacy prompt or a slow network / cloud mount.
 ///
 /// "Pending" counts from dispatch, so a job queued behind a blocked worker can
 /// also appear; the longest-waiting entry (listed first) is the blocked read.
+/// A requested root the pool accepted and has not resolved is pending as
+/// well. So is the next job while the pool refuses it, counted from the
+/// first refusal: every thread and queue slot is then taken, possibly by
+/// reads of a cancelled scan that the kernel still holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stall {
     pub path: PathBuf,

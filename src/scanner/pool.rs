@@ -118,9 +118,9 @@ pub struct Engine<P: Provider> {
 }
 
 impl<P: Provider> Engine<P> {
-    /// Starts `workers` threads (at least 1).
+    /// Starts `workers` threads: at least 1, at most [`super::MAX_WORKERS`].
     pub fn new(provider: P, workers: usize) -> Engine<P> {
-        let workers = workers.max(1);
+        let workers = workers.clamp(1, super::MAX_WORKERS);
         let provider = Arc::new(provider);
         let (tx, rx) = bounded::<Job>(workers);
         let live = Arc::new(AtomicUsize::new(0));

@@ -65,9 +65,9 @@ pub struct Acc {
 
 impl Acc {
     fn add(&mut self, o: &Acc) {
-        self.logical += o.logical;
-        self.allocated += o.allocated;
-        self.unique += o.unique;
+        self.logical = self.logical.saturating_add(o.logical);
+        self.allocated = self.allocated.saturating_add(o.allocated);
+        self.unique = self.unique.saturating_add(o.unique);
         self.entries += o.entries;
         self.incomplete += o.incomplete;
         self.skipped += o.skipped;
@@ -751,7 +751,7 @@ impl Summary {
             let g = m[k.slot()].get_or_insert_with(|| new_group(k, r.rule));
             g.artifacts += 1;
             if !covered {
-                g.inclusive_allocated += r.inclusive;
+                g.inclusive_allocated = g.inclusive_allocated.saturating_add(r.inclusive);
             }
         }
         let mut v: Vec<Group> = m.into_iter().flatten().collect();
@@ -831,7 +831,7 @@ pub fn unclassified_locations(
     let total: u64 = (0..res.len())
         .filter(|&i| res.node(NodeId::from_index(i)).parent().is_none())
         .map(|i| sub[i])
-        .sum();
+        .fold(0, u64::saturating_add);
     let min_size = min_size.max(total / 4096);
     let mut rows = Vec::new();
     for i in 0..res.len() {

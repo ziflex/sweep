@@ -587,6 +587,8 @@ fn explore_validates_options_first() {
     assert!(e.err.contains("never followed"), "{}", e.err);
     assert_eq!(e.run(&["explore", "--workers", "-1"]), 2);
     assert_eq!(e.run(&["explore", "--no-theme", "--workers", "-1"]), 2);
+    assert_eq!(e.run(&["explore", "--workers", "257"]), 2);
+    assert!(e.err.contains("--workers must not exceed 256"), "{}", e.err);
     assert_eq!(e.run(&["explore", "--sort", "bogus"]), 2);
     assert_eq!(e.run(&["explore", "--min-size", "lots"]), 2);
     assert_eq!(e.run(&["explore", "--exclude", "["]), 2);
@@ -799,7 +801,12 @@ fn worker_help_and_effective_settings() {
     let auto = sweep::scanner::default_workers();
     assert!((1..=8).contains(&auto));
     for cmd in REPORTS {
-        for (value, expected) in [(None, auto), (Some("0"), auto), (Some("11"), 11)] {
+        for (value, expected) in [
+            (None, auto),
+            (Some("0"), auto),
+            (Some("11"), 11),
+            (Some("256"), 256),
+        ] {
             let mut args = vec![cmd, "~/proj", "--json"];
             if let Some(n) = value {
                 args.extend(["--workers", n]);
@@ -822,6 +829,9 @@ fn usage_errors() {
         &["bogus"],
         &["scan", "--top", "-1"],
         &["scan", "--workers", "-1"],
+        &["scan", "--workers", "257"],
+        &["files", "--workers", "100000"],
+        &["plan", "--workers", "9223372036854775807"],
         &["scan", "--exclude", "["],
         &["version", "extra"],
         &["targets", "--bogus"],

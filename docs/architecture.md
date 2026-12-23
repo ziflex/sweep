@@ -188,7 +188,11 @@ because workers mutated nodes). Guarantees, precisely:
   descriptor and one listing; the output is discarded.
 * While such calls are pending, a subsequent scan on the same engine has
   `workers − blocked` threads available; stalls are reported through
-  `Progress::stalled` (reads pending ≥ 3 s).
+  `Progress::stalled` (reads pending ≥ 3 s). A scan that cannot get a
+  thread reports the roots the pool accepted and has not answered, and the
+  next job the full pool refused, so it never waits behind a blocked pool
+  without saying for what. The pool has at most `scanner::MAX_WORKERS`
+  (256) threads.
 * A second Ctrl+C can terminate report output early.
 
 ### Three identities
@@ -238,7 +242,13 @@ the requested name.
    allocation identity keeps `unique_bytes` from counting a renamed file
    twice.
 5. A directory seen twice during traversal (concurrent rename, HFS+ directory
-   hard links) becomes `already_visited` with a `changed` warning.
+   hard links) becomes `already_visited` with a `changed` warning. The skip
+   stands only if the path that claimed the identity was read. A directory
+   renamed before its read is missing at the old path and skipped at the new
+   one, so its contents were counted nowhere. When traversal ends, such a
+   second sighting takes the state of the failed claim: `unreadable` with
+   a `changed` error, or `not_scanned` after cancellation. Both parents then
+   show lower bounds.
 
 ### Nested roots and attachments
 
@@ -1070,7 +1080,7 @@ pointer nodes):
 | `not_scanned` | not reached before cancellation | **yes** |
 | `excluded` | matched `--exclude` | no (policy) |
 | `other_filesystem` | boundary not entered (a mounted directory, or a mounted non-directory the provider flags) | no (policy) |
-| `already_visited` | a directory identity seen before (rename, alias) | no (policy) |
+| `already_visited` | a directory identity seen before (rename, alias) and read at its first path | no (policy) |
 
 Policy-skipped nodes keep their metadata for display but contribute **no
 size**; they count only in `skipped`. A subtree is complete iff it contains no
@@ -1345,7 +1355,7 @@ configuration or runtime dependencies.
 | 4 | Final-symlink roots silently scanned their target | final component never followed; `symlink_not_followed` warning | `root_symlink_is_not_followed`, `symlinks_are_never_followed`, `symlinks_never_followed_and_root_symlink_recorded` |
 | 5 | Nested-root fallback matched names (exact, then `EqualFold`) — NFC/NFD or firmlink spellings scanned twice | identity-only binding during traversal | `overlapping_roots_unicode_normalisation_alias`, `overlapping_roots_firmlink_alias`, `nested_file_root_is_covered_not_double_counted`, `case_insensitive_overlap` |
 | 6 | Hard-link dedupe keyed on `nlink > 1` at observation: a link created mid-scan double counted | identity-based attribution for every non-directory | `hard_link_created_during_scan_counted_once`, storage `inode_reuse…` |
-| 7 | Concurrent rename could visit a directory twice | directory identity dedupe (`already_visited` + `changed` warning) | `directory_renamed_during_scan_not_double_counted` |
+| 7 | Concurrent rename could visit a directory twice | directory identity dedupe (`already_visited` + `changed` warning); a second sighting whose first path was not read is `unreadable` or `not_scanned` | `directory_renamed_during_scan_not_double_counted`, `directory_renamed_then_cancelled_is_not_scanned_at_its_new_path`, `an_alias_of_a_read_directory_stays_a_policy_skip` |
 | 8 | Tool probes ran by default (`go env` may download a toolchain; npm/brew write state) | passive by default; `--probe` opt-in, hardened | `binary_runs_no_tools_without_probe`, `exec_probe_hardening` |
 | 9 | Registry lacked `~/.pnpm-store`, `~/.yarn`, `~/Library/Developer` | added (`pkg.pnpm.legacy`, `pkg.yarn.legacy`, `apple.developer`) | `registry_invariants`, `defaults` |
 | 10 | Progress line abbreviated `$HOME` without a `/` boundary | boundary-aware abbreviation (also in reports) | `line_is_sanitized_truncated_and_abbreviated`, `home_abbreviation_respects_path_boundaries` |

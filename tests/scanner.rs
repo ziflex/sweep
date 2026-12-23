@@ -694,11 +694,80 @@ fn directory_renamed_during_scan_not_double_counted() {
     let r = t.join().unwrap();
     assert!(r.totals().allocated <= 200_000, "{}", dump(&r));
     let moved = r.node(find(&r, "/r/a/sub"));
-    assert_eq!(moved.state(), State::AlreadyVisited);
+    // Skipped as already claimed, then the claim could not be read. The
+    // contents were counted nowhere, so the new location says so as well.
+    assert_eq!(moved.state(), State::Unreadable, "{}", dump(&r));
     assert!(moved.issues()[0].warning);
+    assert!(moved.issues().iter().any(|i| !i.warning));
     // The old location vanished before it was read: explicit, not silent.
     assert_eq!(r.node(find(&r, "/r/b/sub")).state(), State::Unreadable);
     assert!(!r.complete());
+    // Neither parent presents its total as exact.
+    assert!(!stats(&r, "/r/a").complete());
+    assert!(!stats(&r, "/r/b").complete());
+}
+
+/// The same race ended by cancellation: the claim is never read, so the
+/// directory found at its new path is unread work, not a policy skip.
+#[test]
+fn directory_renamed_then_cancelled_is_not_scanned_at_its_new_path() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/b/sub/f1", 1, 100_000);
+    fs.file("/r/a/later/f", 1, 4096);
+    let mut gate_a = fs.gate("/r/a");
+    let gate_sub = fs.gate("/r/b/sub");
+    // Entered only after the listing of /r/a was committed.
+    let gate_later = fs.gate("/r/a/later");
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let handle = engine.spawn_scan(opts(&["/r"]));
+    gate_a.entered.recv().unwrap();
+    gate_sub.entered.recv().unwrap();
+    fs.rename("/r/b/sub", "/r/a/sub");
+    gate_a.release();
+    gate_later.entered.recv().unwrap();
+    handle.cancel();
+    let r = handle.join().unwrap();
+    assert!(r.info().interrupted);
+    assert_eq!(
+        r.node(find(&r, "/r/a/sub")).state(),
+        State::NotScanned,
+        "{}",
+        dump(&r)
+    );
+    assert_eq!(r.node(find(&r, "/r/b/sub")).state(), State::NotScanned);
+    assert!(!stats(&r, "/r/a").complete());
+    drop((gate_sub, gate_later));
+}
+
+/// Control for the two tests above: when the path that claimed a directory
+/// was read, the second path stays a policy skip and every total is exact.
+/// Which of two paths reads a shared directory follows the order their
+/// parents were listed in. The totals do not.
+#[test]
+fn an_alias_of_a_read_directory_stays_a_policy_skip() {
+    for workers in [1, 2, 8] {
+        let fs = MemFs::new();
+        fs.file("/r/x/d/f", 1, 4096);
+        fs.mkdir_all("/r/y");
+        fs.link("/r/x/d", "/r/y/d");
+        let r = run(fs, &["/r"], workers);
+        let states = [
+            r.node(find(&r, "/r/x/d")).state(),
+            r.node(find(&r, "/r/y/d")).state(),
+        ];
+        assert!(
+            states == [State::Scanned, State::AlreadyVisited]
+                || states == [State::AlreadyVisited, State::Scanned],
+            "{}",
+            dump(&r)
+        );
+        assert!(r.complete());
+        assert_eq!(r.totals().files, 1);
+        assert_eq!(r.totals().allocated, 4096);
+        assert_eq!(r.totals().skipped, 1);
+        assert_eq!(r.totals().warnings, 1);
+        assert_eq!(r.totals().errors, 0);
+    }
 }
 
 /// Regression (Go defect 3): a directory replaced by a symbolic link between
@@ -836,6 +905,46 @@ fn bounded_concurrency() {
         assert!(st.open_max.load(std::sync::atomic::Ordering::SeqCst) <= workers);
         assert_eq!(r.totals().files, 500);
     }
+}
+
+/// `--workers` is refused above the limit before an engine exists. A caller
+/// of the library that asks for more gets the limit, never an abort.
+#[test]
+fn the_pool_never_exceeds_its_limit() {
+    use sweep::scanner::MAX_WORKERS;
+
+    let fs = MemFs::new();
+    fs.file("/r/d/f", 1, 4096);
+    let engine = Engine::new(fs, usize::MAX);
+    assert_eq!(engine.workers(), MAX_WORKERS);
+    assert_eq!(engine.live_threads(), MAX_WORKERS);
+    let r = run_with(&engine, &opts(&["/r"]));
+    assert!(r.complete());
+    assert_eq!(r.info().workers, MAX_WORKERS);
+    assert_eq!(Engine::new(MemFs::new(), 0).workers(), 1);
+}
+
+/// Two sparse files can each report a logical size close to the largest
+/// value. Their sum stays at that value instead of wrapping to a small one.
+#[test]
+fn byte_totals_saturate_instead_of_wrapping() {
+    let mut dumps = Vec::new();
+
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/a/sparse", u64::MAX - 10, 4096);
+        fs.file("/r/b/sparse", u64::MAX - 10, 8192);
+        let r = run(fs, &["/r"], workers);
+        assert!(r.complete());
+        assert_eq!(stats(&r, "/r/a").logical, u64::MAX - 10);
+        assert_eq!(stats(&r, "/r").logical, u64::MAX);
+        assert_eq!(r.totals().logical, u64::MAX);
+        // Figures that fit are still exact.
+        assert_eq!(r.totals().allocated, 12_288);
+        dumps.push(dump(&r));
+    }
+
+    assert_eq!(dumps[0], dumps[1]);
 }
 
 #[test]
@@ -1037,6 +1146,62 @@ fn stalled_reads_are_reported() {
     let r = engine.scan(&o, &CancelToken::new(), Some(&mut cb)).unwrap();
     assert_eq!(seen, Some(PathBuf::from("/r/slow")));
     assert!(r.complete());
+}
+
+/// A scan that cannot get a thread says what it waits for. Every thread is
+/// held by a read of a cancelled scan, as a privacy prompt or a hung mount
+/// holds it. The next scan gets its first roots into the queue and has the
+/// next one refused, and reports all of them instead of an empty list.
+#[test]
+fn a_scan_behind_a_blocked_pool_reports_what_it_waits_for() {
+    for workers in [1, 2, 4] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/held/f", 1, 4096);
+        let roots: Vec<String> = (0..=workers).map(|i| format!("/r{i}")).collect();
+
+        for root in &roots {
+            fs.file(&format!("{root}/f"), 1, 4096);
+        }
+
+        let mut gate = fs.gate("/held");
+        let engine = Arc::new(Engine::new(fs.clone(), workers));
+
+        for _ in 0..workers {
+            let abandoned = engine.spawn_scan(opts(&["/held"]));
+            gate.entered.recv().unwrap();
+            abandoned.cancel();
+            assert!(abandoned.join().unwrap().info().interrupted);
+        }
+
+        assert_eq!(engine.busy_threads(), workers);
+        let names: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let mut o = opts(&names);
+        o.progress_interval = Duration::from_millis(1);
+        o.stall_threshold = Duration::ZERO;
+        let expected: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+        let mut seen = None;
+
+        let mut cb = |p: &Progress| {
+            if seen.is_some() {
+                return;
+            }
+
+            let mut waiting: Vec<PathBuf> = p.stalled.iter().map(|s| s.path.clone()).collect();
+            waiting.sort();
+
+            // Give up rather than hang when the report never comes.
+            if waiting == expected || p.elapsed > Duration::from_secs(20) {
+                assert_eq!(p.phase, Phase::Resolving);
+                seen = Some(waiting);
+                gate.release();
+            }
+        };
+
+        let r = engine.scan(&o, &CancelToken::new(), Some(&mut cb)).unwrap();
+        assert_eq!(seen, Some(expected), "{workers} workers");
+        assert!(r.complete(), "{}", dump(&r));
+        assert_eq!(r.totals().files, workers as u64 + 1);
+    }
 }
 
 #[test]

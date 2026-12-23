@@ -775,7 +775,7 @@ impl<'a> Ctx<'a> {
             let cs = self.res.node(c).stats();
             if self.o.min_size > 0 && cs.allocated < self.o.min_size && cs.complete() {
                 e.children_omitted += 1;
-                e.omitted_allocated_bytes += cs.allocated;
+                e.omitted_allocated_bytes = e.omitted_allocated_bytes.saturating_add(cs.allocated);
                 continue;
             }
             shown.push((c, self.key(c)));
@@ -786,7 +786,9 @@ impl<'a> Ctx<'a> {
         if self.o.top > 0 && shown.len() > self.o.top {
             for (c, _) in &shown[self.o.top..] {
                 e.children_omitted += 1;
-                e.omitted_allocated_bytes += self.res.node(*c).stats().allocated;
+                e.omitted_allocated_bytes = e
+                    .omitted_allocated_bytes
+                    .saturating_add(self.res.node(*c).stats().allocated);
             }
             shown.truncate(self.o.top);
         }

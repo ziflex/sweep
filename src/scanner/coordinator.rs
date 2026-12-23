@@ -8,6 +8,7 @@ use crate::storage::{
     State,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, after, never, select, tick, unbounded};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -159,14 +160,22 @@ pub(crate) struct Coordinator<'a> {
     /// Unbound nested non-directory roots: parent directory identity →
     /// (stored name, root index). Looked up once per committed directory.
     nested_files: HashMap<FileId, NestedFiles>,
-    /// Identities of every directory admitted for reading.
-    visited: HashSet<FileId>,
+    /// Every directory admitted for reading, by identity, with the node
+    /// that reads it. A requested root replaces an earlier claim.
+    visited: HashMap<FileId, NodeId>,
+    /// Directories skipped because their identity was already claimed.
+    /// Settled in [`Coordinator::settle_aliases`].
+    aliases: Vec<(NodeId, FileId)>,
     frontier: Vec<Pending>,
     /// Jobs built but not yet accepted by the (bounded) pool queue.
     outbox: VecDeque<(Job, u64)>,
     inflight: HashMap<NodeId, (Instant, u64)>,
+    /// Root resolutions the pool accepted, by root index, since when.
+    resolving: HashMap<usize, Instant>,
     outstanding: usize,
     starved: bool,
+    /// Since when the pool has refused the job at the front of the outbox.
+    refused: Option<Instant>,
     /// Absent when the provider does not ask for polling.
     poll: Option<ListingPoll>,
     last_dispatched: Option<NodeId>,
@@ -233,12 +242,15 @@ impl<'a> Coordinator<'a> {
             roots,
             nested_dirs: HashMap::new(),
             nested_files: HashMap::new(),
-            visited: HashSet::new(),
+            visited: HashMap::new(),
+            aliases: Vec::new(),
             frontier: Vec::new(),
             outbox,
             inflight: HashMap::new(),
+            resolving: HashMap::new(),
             outstanding: 0,
             starved: false,
+            refused: None,
             poll: poll_listings.then(ListingPoll::default),
             last_dispatched: None,
             entries: 0,
@@ -377,16 +389,24 @@ impl<'a> Coordinator<'a> {
             } else {
                 break;
             };
-            let dir_node = match &job.kind {
-                JobKind::Dir { node, .. } => Some(*node),
-                JobKind::Root { .. } | JobKind::Task(_) => None,
+
+            let (dir_node, root) = match &job.kind {
+                JobKind::Dir { node, .. } => (Some(*node), None),
+                JobKind::Root { idx, .. } => (None, Some(*idx)),
+                JobKind::Task(_) => (None, None),
             };
             match self.jobs.try_send(job) {
                 Ok(()) => {
                     self.outstanding += 1;
+                    self.refused = None;
+
                     if let Some(n) = dir_node {
                         self.inflight.insert(n, (Instant::now(), root_dev));
                         self.last_dispatched = Some(n);
+                    }
+
+                    if let Some(idx) = root {
+                        self.resolving.insert(idx, Instant::now());
                     }
                 }
                 Err(TrySendError::Full(job)) => {
@@ -394,6 +414,7 @@ impl<'a> Coordinator<'a> {
                     // scan still blocked in the kernel): retry shortly.
                     self.outbox.push_front((job, root_dev));
                     self.starved = true;
+                    self.refused.get_or_insert_with(Instant::now);
                     break;
                 }
                 Err(TrySendError::Disconnected(_)) => return Err(ScanError::PoolClosed),
@@ -412,6 +433,7 @@ impl<'a> Coordinator<'a> {
                 parent_mount,
                 parent_mode,
             } => {
+                self.resolving.remove(&idx);
                 let r = &mut self.roots[idx];
                 if r.answered {
                     return Ok(());
@@ -547,7 +569,7 @@ impl<'a> Coordinator<'a> {
             }
         }
         if m.kind == Kind::Dir {
-            self.visited.insert(m.id());
+            self.visited.insert(m.id(), id);
             self.frontier.push(Pending {
                 node: id,
                 root_dev: m.dev,
@@ -717,7 +739,12 @@ impl<'a> Coordinator<'a> {
             } else if m.kind == Kind::Dir {
                 if !cross && (m.mount_point || m.dev != root_dev) {
                     State::OtherFs
-                } else if !self.visited.insert(m.id()) {
+                } else if let Entry::Vacant(claim) = self.visited.entry(m.id()) {
+                    // The entry has no node yet. The claim names this
+                    // directory until the node exists, a few lines below.
+                    claim.insert(node);
+                    State::NotScanned // pending until its own listing is committed
+                } else {
                     issue = Some(Issue {
                         op: IssueOp::Readdir,
                         err: FsError {
@@ -728,8 +755,6 @@ impl<'a> Coordinator<'a> {
                         warning: true,
                     });
                     State::AlreadyVisited
-                } else {
-                    State::NotScanned // pending until its own listing is committed
                 }
             } else if !cross && m.mount_point {
                 // A mounted non-directory (a bind-mounted file, a device
@@ -771,9 +796,15 @@ impl<'a> Coordinator<'a> {
                 self.b.add_issue(id, issue);
             }
             if e.error.is_none() {
-                self.allocated += e.meta.allocated;
-                if d.state == State::NotScanned {
-                    self.frontier.push(Pending { node: id, root_dev });
+                self.allocated = self.allocated.saturating_add(e.meta.allocated);
+
+                match d.state {
+                    State::NotScanned => {
+                        self.visited.insert(e.meta.id(), id);
+                        self.frontier.push(Pending { node: id, root_dev });
+                    }
+                    State::AlreadyVisited => self.aliases.push((id, e.meta.id())),
+                    _ => {}
                 }
                 if !d.state.skipped() {
                     let bound = if e.meta.kind == Kind::Dir {
@@ -824,17 +855,36 @@ impl<'a> Coordinator<'a> {
 
     fn snapshot(&self) -> Progress {
         let now = Instant::now();
-        let mut stalled: Vec<Stall> = self
+
+        let stall = |since: Instant, path: &dyn Fn() -> PathBuf| {
+            let waiting = now.duration_since(since);
+            (waiting >= self.opts.stall_threshold).then(|| Stall {
+                path: path(),
+                waiting,
+            })
+        };
+
+        let reads = self
             .inflight
             .iter()
-            .filter_map(|(n, (since, _))| {
-                let waiting = now.duration_since(*since);
-                (waiting >= self.opts.stall_threshold).then(|| Stall {
-                    path: self.b.path(*n),
-                    waiting,
+            .filter_map(|(n, (since, _))| stall(*since, &|| self.b.path(*n)));
+        // A root the pool accepted and has not answered waits like a read.
+        let roots = self
+            .resolving
+            .iter()
+            .filter_map(|(idx, since)| stall(*since, &|| self.roots[*idx].requested.clone()));
+        // So does the next job while every thread and queue slot is taken,
+        // for example by reads of a cancelled scan that the kernel holds.
+        let refused = self
+            .refused
+            .zip(self.outbox.front())
+            .and_then(|(since, (job, _))| {
+                stall(since, &|| match &job.kind {
+                    JobKind::Root { path, .. } | JobKind::Dir { path, .. } => path.clone(),
+                    JobKind::Task(_) => PathBuf::new(),
                 })
-            })
-            .collect();
+            });
+        let mut stalled: Vec<Stall> = reads.chain(roots).chain(refused).collect();
         stalled.sort_by(|a, b| b.waiting.cmp(&a.waiting).then_with(|| a.path.cmp(&b.path)));
         Progress {
             phase: if self.roots_pending > 0 {
@@ -855,7 +905,47 @@ impl<'a> Coordinator<'a> {
         }
     }
 
-    fn finish(self, interrupted: bool) -> ScanResult {
+    /// Decides what a directory skipped as already visited means, once
+    /// every read has ended.
+    ///
+    /// The skip is a policy decision only while the path that claimed the
+    /// identity was read: then the contents are counted there. A directory
+    /// renamed between discovery and its read is found at its new path,
+    /// skipped, and then missing at the old one. Its contents were counted
+    /// nowhere, so the new path takes the state of the failed claim and
+    /// every total above it becomes a lower bound.
+    fn settle_aliases(&mut self) {
+        for (alias, identity) in std::mem::take(&mut self.aliases) {
+            let claim = self.visited.get(&identity).map(|&node| self.b.state(node));
+
+            let state = match claim {
+                Some(State::Scanned) => continue,
+                Some(State::Unreadable) => State::Unreadable,
+                // Cancelled before the claim was read, or never claimed.
+                _ => State::NotScanned,
+            };
+
+            self.b.set_state(alias, state);
+
+            if state == State::Unreadable {
+                self.b.add_issue(
+                    alias,
+                    Issue {
+                        op: IssueOp::Readdir,
+                        err: FsError {
+                            sys: SysOp::Identity,
+                            class: ErrClass::Changed,
+                            errno: 0,
+                        },
+                        warning: false,
+                    },
+                );
+            }
+        }
+    }
+
+    fn finish(mut self, interrupted: bool) -> ScanResult {
+        self.settle_aliases();
         let Coordinator {
             roots,
             b,
