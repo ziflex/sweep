@@ -54,15 +54,52 @@ pub fn install_signals(
         let action = slot.on_signal(repeated);
         repeated = true;
         cancel.cancel();
-        if let crate::tui::terminal::Signal::Exit(summary) = action {
-            if let Some(summary) = summary {
-                let mut err = std::io::stderr().lock();
-                let _ = writeln!(err, "{summary}");
-                let _ = err.flush();
-            }
+        if let crate::tui::terminal::Signal::Exit(forced) = action {
+            report_before_exit(forced);
             std::process::exit(EXIT_INTERRUPTED);
         }
     })
+}
+
+/// The interrupted thread may own stderr, or its reader may have stopped.
+/// Only a forced exit starts this one writer. Never join it on the way out.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn report_before_exit(forced: crate::tui::terminal::Forced) {
+    if forced.summary.is_none() && forced.diagnostics.is_empty() {
+        return;
+    }
+
+    let (done, finished) = crossbeam_channel::bounded::<()>(0);
+    let writer = std::thread::Builder::new()
+        .name("sweep-exit-report".into())
+        .spawn(move || {
+            let mut err = std::io::stderr().lock();
+            write_forced_exit(&forced, &mut err);
+            let _ = err.flush();
+            drop(done);
+        });
+
+    if writer.is_ok() {
+        let _ = finished.recv_timeout(crate::tui::terminal::RESTORE_WAIT);
+    }
+}
+
+/// Writes what only a forced exit can still report: the Sweep summary no
+/// session will deliver, then the internal errors recorded while the
+/// session ran. A terminal that could not be restored is one of them.
+fn write_forced_exit(forced: &crate::tui::terminal::Forced, err: &mut dyn Write) {
+    if let Some(summary) = &forced.summary {
+        let _ = writeln!(err, "{summary}");
+    }
+
+    write_recovered(&forced.diagnostics, err);
+}
+
+/// One line per internal error a session recorded and survived.
+fn write_recovered(diagnostics: &[String], err: &mut dyn Write) {
+    for m in diagnostics {
+        let _ = writeln!(err, "sweep: recovered internal error: {m}");
+    }
 }
 
 /// Build description.
@@ -111,7 +148,10 @@ pub struct Deps<'a, P: Provider> {
     pub read_file: ReadFile,
     pub home: crate::Home,
     pub version: Version,
-    pub now: SystemTime,
+    /// The wall clock. Read when a report is built, so `generated_at`
+    /// never precedes the scan it describes, and once when the explorer
+    /// starts.
+    pub now: &'a dyn Fn() -> SystemTime,
     /// Tool queries, used only with `--probe`.
     pub probe: Probe,
     /// Draw the progress line (stderr is an interactive terminal).
@@ -143,7 +183,7 @@ impl<P: Provider> std::fmt::Debug for Deps<'_, P> {
 }
 
 const WORKER_HELP: &str =
-    "Maximum concurrent directory reads (0 = automatic, available CPUs clamped to 1–8)";
+    "Maximum concurrent directory reads, up to 256 (0 = automatic, available CPUs clamped to 1–8)";
 
 const NO_THEME_HELP: &str = "Use your terminal’s colors instead of Sweep’s theme.";
 
@@ -694,7 +734,7 @@ impl<P: Provider> Deps<'_, P> {
     }
 
     fn meta(&self) -> Meta {
-        Meta::new(self.version_string(), self.now)
+        Meta::new(self.version_string(), (self.now)())
     }
 
     fn text_options(&self) -> TextOptions {
@@ -735,6 +775,42 @@ impl<P: Provider> Deps<'_, P> {
                 ),
                 e => Fail::Exit(EXIT_ERROR, e.to_string()),
             })
+    }
+
+    /// One diagnostic naming the targets whose settings discovery could not
+    /// read. Their paths are fallbacks, so the command still succeeds, but
+    /// it must not look as if those settings had been honoured.
+    fn note_discovery_gaps(&mut self, resolved: &targets::Resolution) {
+        self.write_fallbacks(&resolved.evidence.fallbacks);
+    }
+
+    fn write_fallbacks(&mut self, gaps: &[targets::TargetGap]) {
+        const LISTED: usize = 5;
+        let ids: Vec<String> = gaps
+            .iter()
+            .map(|gap| format!("{}: {}", gap.id, gap.reason.as_str()))
+            .collect();
+
+        if ids.is_empty() {
+            return;
+        }
+
+        let mut names = ids[..ids.len().min(LISTED)].join(", ");
+
+        if ids.len() > LISTED {
+            names.push_str(&format!(" and {} more", ids.len() - LISTED));
+        }
+
+        // A failed diagnostic write cannot change what the command found.
+        let _ = writeln!(
+            self.stderr,
+            "sweep: could not read the settings of {} ({names}): their paths are fallbacks.",
+            if ids.len() == 1 {
+                "1 target".to_owned()
+            } else {
+                format!("{} targets", ids.len())
+            },
+        );
     }
 
     fn emit<T: serde::Serialize>(
@@ -788,9 +864,9 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
             "--follow-symlinks is not available in this release: symbolic links are never followed",
         ));
     }
-    if l.workers < 0 {
-        return Err(usage("--workers must not be negative"));
-    }
+
+    let workers = worker_count(l.workers)?;
+
     let measure = match l.sort.parse::<SortKey>().map_err(Fail::Usage)? {
         SortKey::Allocated => crate::tui::state::Measure::Allocated,
         SortKey::Logical => crate::tui::state::Measure::Logical,
@@ -806,11 +882,6 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
         return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
     }
     let provider = (d.provider)(l.metadata_backend).map_err(Fail::from)?;
-    let workers = if l.workers == 0 {
-        scanner::default_workers()
-    } else {
-        l.workers as usize
-    };
     let engine = Engine::new(provider, workers);
 
     let scope = if selection.is_default() {
@@ -829,7 +900,7 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
         measure,
         min_size,
         home: d.home.clone(),
-        now: d.now,
+        now: (d.now)(),
         theme: explorer_theme(&d.getenv, l.no_theme),
         platform: d.platform,
     };
@@ -861,9 +932,9 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
         let _ = d.stderr.flush();
         d.tui.sweep_delivered();
     }
-    for m in &outcome.diagnostics {
-        let _ = writeln!(d.stderr, "sweep: recovered internal error: {m}");
-    }
+
+    d.write_fallbacks(&outcome.fallbacks);
+    write_recovered(&outcome.diagnostics, d.stderr);
     match outcome.result {
         Ok(code) => Ok(Outcome::status(code)),
         Err(e) => Err(Fail::Exit(EXIT_ERROR, e.to_string())),
@@ -878,26 +949,37 @@ struct Plan {
     exclude: Exclude,
 }
 
+/// The pool size `--workers` asks for. Zero selects the default. A value
+/// the engine would not honour is refused here instead of being clamped
+/// silently.
+fn worker_count(requested: i64) -> Result<usize, Fail> {
+    match usize::try_from(requested) {
+        Err(_) if requested < 0 => Err(usage("--workers must not be negative")),
+        Ok(0) => Ok(scanner::default_workers()),
+        Ok(n) if n <= scanner::MAX_WORKERS => Ok(n),
+        _ => Err(usage(format!(
+            "--workers must not exceed {}",
+            scanner::MAX_WORKERS
+        ))),
+    }
+}
+
 fn validate(t: &ScanInput, sort: &str, top: i64) -> Result<Plan, Fail> {
     if t.follow_symlinks {
         return Err(usage(
             "--follow-symlinks is not available in this release: symbolic links are never followed",
         ));
     }
-    if t.workers < 0 {
-        return Err(usage("--workers must not be negative"));
-    }
+
+    let workers = worker_count(t.workers)?;
+
     if top < 0 {
         return Err(usage("--top must not be negative"));
     }
     let sort: SortKey = sort.parse().map_err(Fail::Usage)?;
     Ok(Plan {
         sort,
-        workers: if t.workers == 0 {
-            scanner::default_workers()
-        } else {
-            t.workers as usize
-        },
+        workers,
         exclude_raw: t.exclude.clone(),
         exclude: Exclude::default(),
     })
@@ -928,10 +1010,10 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, selection: Selection
         // Every default target is a root: whether it exists is decided by
         // root resolution inside the (cancellable) scan, not by a separate
         // synchronous check. Missing ones are reported as not present.
-        for t in d
-            .resolve_targets(&engine, a.common.probe.enabled())?
-            .targets
-        {
+        let resolved = d.resolve_targets(&engine, a.common.probe.enabled())?;
+        d.note_discovery_gaps(&resolved);
+
+        for t in resolved.targets {
             roots.push(t.path.clone());
             labels.push(RootLabel {
                 id: t.id.into(),
@@ -1223,6 +1305,7 @@ fn run_artifacts<P: Provider>(
     // explicit paths: they decide which scanned directories are recognized
     // as a tool's home.
     let targets = d.resolve_targets(&engine, t.probe.enabled())?;
+    d.note_discovery_gaps(&targets);
     let res = scan(d, &engine, roots, &plan, &t.input)?;
     let locs = Arc::new(RegistryContext::from(&targets));
     let cancel = d.cancel.clone();
@@ -1293,6 +1376,7 @@ fn run_plan<P: Provider>(
     roots.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
     let engine = Engine::new(provider, traversal.workers);
     let resolved = d.resolve_targets(&engine, false)?;
+    d.note_discovery_gaps(&resolved);
     let res = scan(d, &engine, roots, &traversal, input)?;
     if res.info().interrupted {
         return Err(Fail::Exit(
@@ -1328,7 +1412,10 @@ fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) 
     d.home.require()?;
     let provider = (d.provider)(None).map_err(Fail::from)?;
     let engine = Engine::new(provider, scanner::default_workers());
-    let ts = d.resolve_targets(&engine, probe.enabled())?.targets;
+    let discovered = d.resolve_targets(&engine, probe.enabled())?;
+    d.note_discovery_gaps(&discovered);
+    let gaps = discovered.target_gaps();
+    let ts = discovered.targets;
     // Presence is root resolution without traversal, on the pool, so a
     // hung mount cannot block cancellation.
     let paths: Vec<PathBuf> = ts.iter().map(|t| t.path.clone()).collect();
@@ -1344,7 +1431,7 @@ fn run_targets<P: Provider>(d: &mut Deps<'_, P>, json: bool, probe: &ProbeArgs) 
             Err(_) => Presence::Inaccessible,
         })
         .collect();
-    let rep = report::build_targets(&ts, &status, &d.meta(), d.platform);
+    let rep = report::build_targets(&ts, &status, &d.meta(), d.platform).with_discovery_gaps(&gaps);
     let write = d.emit(&rep, json, |r, w, o| report::write_targets_text(r, w, o));
     Ok(Outcome::output(write))
 }
@@ -1469,6 +1556,32 @@ fn run_version<P: Provider>(d: &mut Deps<'_, P>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forced_exit_reports_the_summary_and_recorded_errors() {
+        let mut out = Vec::new();
+        let forced = crate::tui::terminal::Forced {
+            summary: Some("Sweep: result unknown".into()),
+            diagnostics: vec![
+                "worker panicked".into(),
+                "the terminal may not be fully restored (write failed); run `reset` if it misbehaves"
+                    .into(),
+            ],
+        };
+        write_forced_exit(&forced, &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Sweep: result unknown\n\
+             sweep: recovered internal error: worker panicked\n\
+             sweep: recovered internal error: the terminal may not be fully restored \
+             (write failed); run `reset` if it misbehaves\n"
+        );
+
+        // A quiet session leaves nothing to print.
+        let mut out = Vec::new();
+        write_forced_exit(&Default::default(), &mut out);
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn interactive_theme_precedence() {

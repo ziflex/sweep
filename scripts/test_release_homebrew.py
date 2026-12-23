@@ -207,6 +207,12 @@ class Workflows(unittest.TestCase):
         propose = text.index("\n  propose:\n")
         self.assertNotIn(": write", text[:propose])
         self.assertEqual(text.count("GH_TOKEN:"), 3)
+        # The verifier reads build provenance with the job's own token.
+        validate = text[text.index("\n  validate:\n"):propose]
+        self.assertIn("    permissions:\n      attestations: read\n      contents: read\n", validate)
+        self.assertEqual(brew.SIGNER, f"{brew.REPO}/.github/workflows/release.yml")
+        self.assertIn("uses: actions/attest-build-provenance@",
+                      (WORKFLOWS / "release.yml").read_text())
 
 
 class Assets(unittest.TestCase):
@@ -271,16 +277,34 @@ class Assets(unittest.TestCase):
                            GITHUB_REPOSITORY=brew.REPO, GITHUB_REF=brew.MAIN, **env):
             brew.main()
 
+    def tools(self, fetched, verified, *, unattested=()):
+        """Stand-ins for curl and for `gh attestation verify`, by exact arguments."""
+        def run(args, **options):
+            if args[0] == "curl":
+                self.assertEqual(options, dict(check=True))
+                dest = Path(args[-2])
+                fetched.append(dest.name)
+                self.assertEqual(args[-1], brew.url(VERSION, dest.name))
+                shutil.copyfile(self.packages / dest.name, dest)
+                return subprocess.CompletedProcess(args, 0)
+            file = Path(args[3])
+            self.assertEqual(args, [
+                "gh", "attestation", "verify", file, "--repo", "ziflex/sweep",
+                "--signer-workflow", "ziflex/sweep/.github/workflows/release.yml",
+                "--source-ref", f"refs/tags/{TAG}", "--source-digest", REVISION,
+                "--deny-self-hosted-runners"])
+            self.assertEqual(options, dict(check=False, stdout=subprocess.DEVNULL))
+            # Provenance is asked only for bytes that already match GitHub's digests.
+            self.assertEqual(sha256(file.read_bytes()),
+                             self.asset(self.packages / file.name)["digest"].removeprefix("sha256:"))
+            self.assertFalse((file.parent / FORMULA).exists())
+            verified.append(file.name)
+            return subprocess.CompletedProcess(args, 1 if file.name in unattested else 0)
+        return run
+
     def test_every_platform_prepares_the_same_formula_from_its_own_package(self):
-        fetched = []
-
-        def download(args, check):
-            self.assertEqual(args[0], "curl")
-            dest = Path(args[-2])
-            fetched.append(dest.name)
-            self.assertEqual(args[-1], brew.url(VERSION, dest.name))
-            shutil.copyfile(self.packages / dest.name, dest)
-
+        fetched, verified = [], []
+        download = self.tools(fetched, verified)
         release = brew.published(TAG)
         self.assertEqual(release.ruby, brew.formula(VERSION, {
             self.path(target).name: sha256(self.path(target).read_bytes()) for target in TARGETS}))
@@ -297,7 +321,38 @@ class Assets(unittest.TestCase):
                 self.assertEqual((dest / FORMULA).read_bytes(), release.ruby)
                 # Homebrew installs one archive, so nothing downloads the others.
                 self.assertEqual(fetched, [self.path(target).name, SUMS])
+                self.assertEqual(verified, fetched)
                 fetched.clear()
+                verified.clear()
+
+    def test_a_file_without_build_provenance_prepares_no_formula(self):
+        proof = brew.published(TAG).proof(SOURCE)
+        for target in TARGETS:
+            for name in (self.path(target).name, SUMS):
+                dest = self.dest / f"unattested-{target.triple}-{name}"
+                with self.subTest(target=target.triple, name=name), \
+                        patch("subprocess.run", side_effect=self.tools([], [], unattested={name})), \
+                        self.assertRaisesRegex(Failure, f"^no valid build provenance for {re.escape(name)}$"):
+                    self.run_main("--prepare", dest, "--target", target.triple, RESOLVED_PROOF=proof)
+                self.assertFalse((dest / FORMULA).exists())
+
+    def test_provenance_is_never_asked_for_bytes_github_does_not_list(self):
+        proof = brew.published(TAG).proof(SOURCE)
+        verified = []
+        tools = self.tools([], verified)
+
+        def corrupted(args, **options):
+            done = tools(args, **options)
+            if args[0] == "curl":
+                with open(args[-2], "ab") as file:
+                    file.write(b"x")
+            return done
+
+        with patch("subprocess.run", side_effect=corrupted), \
+                self.assertRaisesRegex(Failure, "GitHub asset mismatch"):
+            self.run_main("--prepare", self.dest / "corrupted", "--target", MACOS.triple,
+                          RESOLVED_PROOF=proof)
+        self.assertEqual(verified, [])
 
     def test_prepare_stops_if_the_release_changed_since_it_was_resolved(self):
         proof = brew.published(TAG).proof(SOURCE)

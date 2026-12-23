@@ -178,6 +178,7 @@ platform::tests::messages_match_go_wording
 
 A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow, refuse automounts and other objects before a directory is opened or a configuration prefix is bound through, and decide the capability probe from returned errors and masks.
 platform::linux::config::tests::automount_prefixes_are_never_bound_through
+platform::linux::config::tests::a_reported_epoch_birth_time_is_a_birth_time
 platform::linux::statx::tests::allocation_overflow_is_rejected
 platform::linux::statx::tests::automount_attribute_marks_the_record
 platform::linux::statx::tests::complete_records_convert_by_kind
@@ -185,6 +186,7 @@ platform::linux::statx::tests::devices_keep_all_bits_and_share_one_encoding
 platform::linux::statx::tests::every_required_field_is_required
 platform::linux::statx::tests::missing_birth_time_is_the_weak_sentinel
 platform::linux::statx::tests::optional_fields_outside_the_mask_are_not_observations
+platform::linux::statx::tests::reported_epoch_needs_the_whole_mask
 platform::linux::tests::admit_refuses_automounts_and_other_objects
 platform::linux::tests::capabilities_are_required
 
@@ -238,6 +240,9 @@ platform::mountinfo::tests::stacked_and_bind_mounts_are_separate_records
 
 C linux-wording The capability message is a static text search. Its errno wording is covered by platform::tests::errno_text_is_stable_and_clean under Miri.
 platform::linux::tests::capability_errors_explain_the_requirement
+
+C gap-names The discovery gap names are a static mapping checked against literal strings. The typed gaps they name stay under Miri in targets::tests::observation_gaps_are_typed_and_local.
+targets::tests::gap_names_are_stable
 
 A policy-model Check byte formats, bit positions, enum ordering and version representation.
 policy::model::tests::member_name_formats_match_bytes_exactly
@@ -344,7 +349,8 @@ A live-binding Keep weak plan references, candidate identity and cancellation sc
 qualify::tests::q01_to_03_28_32_34_35_bindings_and_expiry
 qualify::tests::q7a_14_15_25_candidates_and_cancellation_keep_their_own_evidence
 
-A live-replay Recheck injected namespace, mount, policy and process evidence without masking contradictions.
+A live-replay Recheck injected namespace, mount, policy and process evidence without masking contradictions, and satisfy a check only after its own source completed.
+qualify::tests::a_check_is_satisfied_only_after_its_source_completed
 qualify::tests::mount_evidence_and_policy_drift_only_contradict_their_own_checks
 qualify::tests::mount_table_changes_preserve_restrictive_evidence
 qualify::tests::q04_to_20_changes_coverage_and_context
@@ -385,6 +391,9 @@ report::units::tests::rfc3339_matches_reference_over_the_range
 
 A listing-poll Decide when the scan coordinator polls for a listing: failed polls double the waits skipped up to a bound, a success resets them, and a listing that is already there changes nothing.
 scanner::coordinator::tests::failed_polls_back_off_until_one_succeeds
+
+native root-chain The real Engine reads the realtime clock, unavailable in isolation. The scan records which directories above a root reported the epoch; how that record is used runs under Miri in execute::tests::a_reported_epoch_above_a_tree_needs_the_scan_record. Keep native and ASan runs.
+scanner::coordinator::tests::roots_record_which_ancestors_reported_the_epoch
 
 A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.
 scanner::exclude::tests::bad_patterns
@@ -500,6 +509,7 @@ targets::tests::user_dirs_syntax
 A config-walk Bind configuration paths component by component over an in-memory namespace: step and link bounds, link destinations, absence, rejected kinds, changes between steps, cancellation and error meaning.
 targets::walk::tests::a_missing_birth_time_makes_the_observation_incomplete
 targets::walk::tests::a_missing_destination_is_not_absence
+targets::walk::tests::a_reported_epoch_birth_time_binds
 targets::walk::tests::cancellation_is_observed_at_every_step
 targets::walk::tests::changes_between_steps_are_detected
 targets::walk::tests::errors_map_by_meaning
@@ -525,6 +535,9 @@ cli::tests::report_only_options_select_the_report
 
 A explorer-theme Resolve injected OS strings, including invalid Unicode and conflicting no-colour settings.
 cli::tests::interactive_theme_precedence
+
+A forced-exit Write the summary and each recorded internal error a forced exit still owes, and nothing for a quiet session.
+cli::tests::a_forced_exit_reports_the_summary_and_recorded_errors
 
 native calendar The local date conversion requires localtime_r, unavailable in isolation. Retain native and ASan runs.
 platform::localtime::tests::formats_a_date
@@ -609,12 +622,14 @@ native input Failure messaging and search form syntax are ordinary UI assertions
 tui::app::tests::failure_without_a_result_is_a_failed_phase
 tui::app::tests::size_tokens_in_search_input
 
-native write-error The failed restoration write opens a real read-only device. Keep native and ASan coverage.
+native write-error The failed restoration write opens a real read-only device. Keep native and ASan coverage. What a forced exit prints from the record runs under Miri in forced-exit.
 tui::terminal::tests::a_failed_write_is_reported_once
+tui::terminal::tests::a_forced_exit_carries_what_the_session_recorded
 
 A registry-observation Check key selection, input ownership, parser boundaries, historical provenance and independent contradictions.
 targets::tests::registry_shadowing_and_derived_dependencies
 targets::tests::observation_gaps_are_typed_and_local
+targets::tests::a_used_answer_is_not_a_disclosed_gap
 targets::tests::unavailable_home_does_not_supply_configuration_or_targets
 targets::tests::native_home_bytes_survive_configuration_and_probe_selection
 qualify::tests::independent_home_observations_preserve_gaps_and_confirmed_changes
@@ -633,7 +648,8 @@ execute::tests::branch_checks_interleave_with_removal_and_preserve_the_untouched
 execute::tests::preparation_cancellation_discards_any_partition
 execute::tests::epoch_links_must_agree_even_when_only_one_is_marked
 execute::tests::epoch_directory_review_partitions_only_unverified_groups
-execute::tests::only_attested_epoch_files_and_directories_are_reviewable
+execute::tests::only_attested_epoch_entries_are_reviewable
+execute::tests::a_reported_epoch_above_a_tree_needs_the_scan_record
 execute::tests::component_and_protection_boundaries
 execute::tests::continuation::cancellation_and_uncertainty_after_a_denial_prevent_further_dispatch
 execute::tests::continuation::independent_roots_and_denied_directory_calls_are_isolated
@@ -655,8 +671,9 @@ execute::tests::darwin_rules_never_judge_linux_paths
 execute::tests::linux_protection_matrix
 execute::tests::requests_carry_the_policy_that_prepared_them
 
-A linux-removal Decide Linux removal from synthetic records: writable ext4 qualification, mount-root and mount-ID boundaries, identity evidence, parent drift, ordinary accounts and errno causes, without native calls.
+A linux-removal Decide Linux removal from synthetic records: writable ext4 qualification, mount-root and mount-ID boundaries, identity evidence, the record, report and filesystem a zero creation time needs, parent drift, ordinary accounts and errno causes, without native calls.
 platform::linux::removal::tests::examinations_without_identity_evidence_are_incomplete
+platform::linux::removal::tests::an_epoch_identity_needs_the_record_the_report_and_ext4
 platform::linux::removal::tests::mount_roots_and_other_mounts_are_boundaries
 platform::linux::removal::tests::only_ordinary_accounts_may_remove
 platform::linux::removal::tests::only_writable_ext4_qualifies
@@ -679,6 +696,7 @@ execute::linux_fixtures::later_replacement_keeps_confirmed_prefix_and_unattempte
 execute::linux_fixtures::mount_identity_transition
 execute::linux_fixtures::mount_lab_preserves_collisions
 execute::linux_fixtures::mounts_alias_protection
+execute::linux_fixtures::mounts_epoch_creation_times
 execute::linux_fixtures::mounts_removal_boundaries
 execute::linux_fixtures::native_removal
 execute::linux_fixtures::permission_denial_boundaries
@@ -691,6 +709,16 @@ tui::sweep::tests::confirmation_needs_two_rendered_states
 tui::sweep::tests::early_focus_keys_disarm_delete
 tui::sweep::tests::queued_tab_cannot_arm_a_newly_drawn_prompt
 tui::sweep::tests::first_call_uncertainty_is_not_no_effect
+
+A sweep-events Every Sweep event changes state inside update, with built replies and chosen times: late, cancelled, rewrapped, lost and foreign completions, a stale confirmation and a frame that leaves the clock alone.
+tui::sweep::tests::events::a_changed_selection_cannot_dispatch_the_prepared_request
+tui::sweep::tests::events::a_drawn_frame_does_not_move_the_display_clock
+tui::sweep::tests::events::a_lost_worker_blocks_a_review_and_reports_a_dispatch_as_unknown
+tui::sweep::tests::events::a_preview_wrapped_for_another_width_is_wrapped_again
+tui::sweep::tests::events::a_receipt_for_another_request_does_not_end_the_running_one
+tui::sweep::tests::events::a_reply_after_cancelling_prepares_nothing
+tui::sweep::tests::events::a_reply_for_another_review_changes_nothing
+tui::sweep::tests::events::progress_of_a_superseded_review_is_dropped
 
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
 tui::sweep::tests::a_delivered_resize_allows_a_fresh_choice

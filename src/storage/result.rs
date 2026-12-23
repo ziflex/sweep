@@ -130,6 +130,9 @@ pub struct ScanResult {
     root_parent_mounts: HashMap<NodeId, u64>,
     /// Per materialized tree, nearest directory first.
     root_parents: HashMap<NodeId, Box<[AllocId]>>,
+    /// Aligned with `root_parents`: the provider reported that directory's
+    /// zero creation time as the epoch. Absent means no such report.
+    root_parent_epochs: HashMap<NodeId, Box<[bool]>>,
     /// Allocation identities that may be shared, sorted by key (see
     /// [`LinkGroup`]). Identities seen once with a link count of one are
     /// not listed: their only observed path owns them.
@@ -238,6 +241,7 @@ impl ScanResult {
             directory_mounts,
             root_parent_mounts,
             root_parents,
+            root_parent_epochs,
             boundary_hint,
             ..
         } = b;
@@ -279,7 +283,8 @@ impl ScanResult {
         for (pos, &n) in order.iter().enumerate() {
             let r = &mut nodes[n as usize];
             r.flags &= !F_COUNTED;
-            if r.state().skipped() {
+
+            if !r.contributes() {
                 continue;
             }
             match alloc_key(r) {
@@ -423,7 +428,8 @@ impl ScanResult {
                         *slot = slot.saturating_add(b);
                     }
                 }
-                if !cr.state().skipped() {
+
+                if cr.contributes() {
                     match cr.kind() {
                         Kind::File => s.files += 1,
                         Kind::Dir => s.dirs += 1,
@@ -467,6 +473,7 @@ impl ScanResult {
             directory_mounts,
             root_parent_mounts,
             root_parents,
+            root_parent_epochs,
             roots,
             links,
             weak_peers,
@@ -501,6 +508,53 @@ impl ScanResult {
     /// Complete scan-time evidence above a materialized tree, nearest first.
     pub(crate) fn root_parents(&self, id: NodeId) -> Option<&[AllocId]> {
         self.root_parents.get(&id).map(AsRef::as_ref)
+    }
+
+    /// Whether the scan recorded that the provider reported an epoch
+    /// creation time for the directory `depth` levels above the tree `id`
+    /// (0 is its parent). A zero in [`ScanResult::root_parents`] without
+    /// this record is an unavailable creation time, never the epoch.
+    pub(crate) fn root_parent_epoch(&self, id: NodeId, depth: usize) -> bool {
+        self.root_parents(id)
+            .and_then(|chain| chain.get(depth))
+            .is_some_and(AllocId::weak)
+            && self
+                .root_parent_epochs
+                .get(&id)
+                .and_then(|epochs| epochs.get(depth))
+                .is_some_and(|&reported| reported)
+    }
+
+    /// Fixture only: drop the epoch record of every node (`false`) or
+    /// claim one for every node with a zero creation time (`true`), so a
+    /// native case can show what the removal adapter does without the
+    /// scan's evidence, and with evidence the filesystem never gave.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn fixture_node_epochs(mut self, claimed: bool) -> Self {
+        for r in &mut self.nodes {
+            if claimed && r.btime == 0 && r.flags & F_HAS_META != 0 {
+                r.flags |= F_EPOCH_BIRTH;
+            } else {
+                r.flags &= !F_EPOCH_BIRTH;
+            }
+        }
+
+        self
+    }
+
+    /// Fixture only: the same for the directories above each tree.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn fixture_root_parent_epochs(mut self, claimed: bool) -> Self {
+        self.root_parent_epochs = if claimed {
+            self.root_parents
+                .iter()
+                .map(|(&tree, chain)| (tree, chain.iter().map(AllocId::weak).collect()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        self
     }
 
     /// The parent was either listed by this scan or recorded immediately
@@ -644,6 +698,12 @@ impl ScanResult {
                     .root_parents
                     .values()
                     .map(|p| size_of_val(&**p))
+                    .sum::<usize>()
+                + self.root_parent_epochs.capacity() * size_of::<(NodeId, Box<[bool]>)>()
+                + self
+                    .root_parent_epochs
+                    .values()
+                    .map(|p| size_of_val(&**p))
                     .sum::<usize>(),
         }
     }
@@ -692,7 +752,7 @@ fn self_stats(r: &NodeRecord, (warnings, errors): (u64, u64)) -> Stats {
     };
     if st.skipped() {
         s.skipped = 1;
-    } else {
+    } else if r.contributes() {
         s.logical = r.logical;
         s.allocated = r.allocated;
         if r.flags & F_COUNTED != 0 {
@@ -752,6 +812,12 @@ impl<'a> Node<'a> {
 
     pub fn is_dir(&self) -> bool {
         self.kind() == Kind::Dir
+    }
+
+    /// Include this entry in content totals. A directory alias can carry
+    /// incomplete coverage without owning a second copy of the directory.
+    pub(crate) fn contributes(&self) -> bool {
+        self.rec().contributes()
     }
 
     pub fn logical(&self) -> u64 {

@@ -1,10 +1,14 @@
 //! Backstop for the read-only guarantee (the primary guard is clippy's
-//! `disallowed-methods`, see clippy.toml): only one reviewed statement can use
-//! the Darwin removal primitive. Catches what a method lint cannot: raw `libc`
-//! calls, open flags, and `use` renames.
+//! `disallowed-methods`, see clippy.toml): in each of the two native removal
+//! adapters, Darwin and Linux, only one reviewed statement can use the
+//! removal primitive. Catches what a method lint cannot: raw `libc` calls,
+//! open flags, `use` renames and grouped imports, a spawned process, a
+//! second way to the executor and a second confirmation token.
 //!
-//! Comments and test-only code are ignored (see `EXEMPT`).
+//! Comments and test-only code are ignored (see `EXEMPT`). Each list has a
+//! negative control that runs through the same matcher as the scan.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const FORBIDDEN: &[&str] = &[
@@ -200,25 +204,18 @@ fn product_sources_use_no_mutating_filesystem_api() {
             Some(i) => &code[..i],
             None => &code[..],
         };
+
         // Exactly one private bridge may import the executor. No TUI
         // module can name the native adapter or the grant.
-        let code = if rel == "src/tui/sweep.rs" {
-            let bridge = "use crate::execute as engine;";
-            assert_eq!(code.matches(bridge).count(), 1);
-            code.replacen(bridge, "", 1)
+        let code = if rel == BRIDGE_FILE {
+            assert_eq!(code.matches(BRIDGE).count(), 1);
+            code.replacen(BRIDGE, "", 1)
         } else {
             code.to_owned()
         };
         if !rel.starts_with("src/execute/") && !ADAPTERS.contains(&rel.as_str()) {
-            for forbidden in [
-                "execute::",
-                "crate::execute",
-                "removal::",
-                "::removal",
-                "AuthorizedRequest",
-            ] {
-                assert!(!code.contains(forbidden), "{rel} reaches {forbidden}");
-            }
+            let reached = executor_reach(&code);
+            assert!(reached.is_empty(), "{rel} reaches {reached:?}");
         }
         let code = reviewed(&rel, &code);
         for (n, line) in code.lines().enumerate() {
@@ -234,6 +231,410 @@ fn product_sources_use_no_mutating_filesystem_api() {
         "mutating filesystem API in product code:\n{}",
         hits.join("\n")
     );
+}
+
+/// The one import of the executor outside `src/execute` and the adapters.
+const BRIDGE_FILE: &str = "src/tui/sweep.rs";
+const BRIDGE: &str = "use crate::execute as engine;";
+
+/// Every path the `use` statements of `code` import, with groups expanded
+/// and aliases dropped: `use a::{b, c::{self, d as e}};` gives `a::b`,
+/// `a::c` and `a::c::d`. Text that only looks like an import is read as
+/// one, which can only make a guard stricter.
+fn imported_paths(code: &str) -> Vec<String> {
+    fn expand(tree: &str, prefix: &str, out: &mut Vec<String>) {
+        let tree = tree.trim();
+        let Some(open) = tree.find('{') else {
+            let leaf = tree.split(" as ").next().unwrap_or(tree).trim();
+
+            match leaf {
+                "" => {}
+                // Prose after the word `use`, not a path.
+                _ if leaf.contains(' ') => {}
+                "self" => out.push(prefix.trim_end_matches("::").to_owned()),
+                _ => out.push(format!("{prefix}{leaf}")),
+            }
+
+            return;
+        };
+        let prefix = format!("{prefix}{}", tree[..open].trim());
+        let close = tree.rfind('}').filter(|&close| close > open);
+        let group = &tree[open + 1..close.unwrap_or(tree.len())];
+        let (mut depth, mut start) = (0usize, 0);
+
+        for (i, c) in group.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    expand(&group[start..i], &prefix, out);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+
+        expand(&group[start..], &prefix, out);
+    }
+
+    let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = Vec::new();
+
+    for (i, _) in flat.match_indices("use ") {
+        let keyword = flat[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if keyword {
+            let statement = flat[i + 4..].split(';').next().unwrap_or("");
+            expand(statement, "", &mut out);
+        }
+    }
+
+    out
+}
+
+/// How `code` names the executor, a removal adapter or the grant: in a
+/// path, or through an import, however it is grouped or renamed.
+fn executor_reach(code: &str) -> Vec<String> {
+    let mut found: Vec<String> = [
+        "execute::",
+        "crate::execute",
+        "removal::",
+        "::removal",
+        "AuthorizedRequest",
+    ]
+    .iter()
+    .filter(|pattern| code.contains(**pattern))
+    .map(|pattern| (*pattern).to_owned())
+    .collect();
+
+    for path in imported_paths(code) {
+        let segments: Vec<&str> = path.split("::").collect();
+        // The module itself: `crate::execute`, `super::execute`, a child of either.
+        let module = segments
+            .iter()
+            .position(|s| *s == "execute")
+            .is_some_and(|at| {
+                segments[..at]
+                    .iter()
+                    .all(|s| matches!(*s, "crate" | "super" | "self"))
+            });
+        if module || segments.contains(&"removal") || segments.contains(&"AuthorizedRequest") {
+            found.push(path);
+        }
+    }
+
+    found
+}
+
+#[test]
+fn executor_guard_sees_grouped_and_renamed_imports() {
+    for reaching in [
+        "use crate::execute;",
+        "use crate::execute as e;",
+        "use crate::{scanner, execute};",
+        "use crate::{scanner, execute as e, storage};",
+        "use crate::{\n    scanner,\n    execute::{self, Request},\n};",
+        "use super::execute;",
+        "use super::{app, execute as e};",
+        "use super::super::execute::Request;",
+        "pub(crate) use crate::execute::*;",
+        "fn f() { use crate::execute as e; }",
+        "let x = crate::execute::authorize();",
+        "use crate::platform::linux::{live, removal};",
+        "use crate::platform::{darwin::{removal as r}};",
+        "use super::removal;",
+        "use crate::execute::native::{AuthorizedRequest as A};",
+        "type T = AuthorizedRequest;",
+    ] {
+        assert!(!executor_reach(reaching).is_empty(), "missed: {reaching}");
+    }
+
+    // Other things named `execute` are not the executor.
+    for unrelated in [
+        "use ratatui::crossterm::execute;",
+        "use super::query::execute;",
+        "use crate::tui::{query::execute, review};",
+        "fn execute(q: &Query) {}\nlet a = execute(q);\nlet b = super::review::execute(q);",
+        "execute!(t.backend_mut(), Hide)",
+        "pub(crate) mod removal;",
+        "let causes = 3;",
+    ] {
+        assert_eq!(
+            executor_reach(unrelated),
+            Vec::<String>::new(),
+            "{unrelated}"
+        );
+    }
+
+    assert_eq!(
+        imported_paths("pub use a::{b, c::{self, d as e}, f::*};\nuse g as h;"),
+        ["a::b", "a::c", "a::c::d", "a::f::*", "g"]
+    );
+    assert_eq!(executor_reach(BRIDGE), ["crate::execute", "crate::execute"]);
+}
+
+/// Product code of one source file: no comments, no inline test module.
+fn product_code(src: &str) -> String {
+    let code = code_only(src);
+    match code.find("#[cfg(test)]\nmod tests {") {
+        Some(i) => code[..i].to_owned(),
+        None => code,
+    }
+}
+
+/// Every product source under `src`: what the program is built from. Files
+/// that hold only tests or fixtures are left out.
+fn product_sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    files.sort();
+    let sources: Vec<_> = files
+        .iter()
+        .map(|f| f.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+        .filter(|rel| !EXEMPT.contains(&rel.as_str()) && !rel.ends_with("tests.rs"))
+        .map(|rel| {
+            let code = product_code(&std::fs::read_to_string(root.join(&rel)).unwrap());
+            (rel, code)
+        })
+        .collect();
+    assert!(sources.len() > 60, "source tree not found");
+    sources
+}
+
+/// The only file that may start a process: the supervised, opt-in probe
+/// (docs/targets.md). Its import lines and its one spawn are reviewed here.
+const PROBE: &str = "src/targets/probe.rs";
+const PROBE_REVIEWED: &[&str] = &[
+    "use std::os::unix::process::CommandExt;",
+    "use std::process::{Child, Command, Stdio};",
+    "Command::new(name)",
+    ".spawn()",
+];
+
+/// How `code` could start or replace a process.
+fn process_starts(code: &str) -> Vec<String> {
+    let mut found: Vec<String> = [
+        "Command::new",
+        "process::Command",
+        "CommandExt",
+        ".spawn()",
+        ".exec(",
+        "posix_spawn",
+        "execv",
+        "execl",
+        "fexecve",
+        "fork(",
+        "libc::system",
+        "popen(",
+    ]
+    .iter()
+    .filter(|pattern| code.contains(**pattern))
+    .map(|pattern| (*pattern).to_owned())
+    .collect();
+
+    for path in imported_paths(code) {
+        let segments: Vec<&str> = path.split("::").collect();
+        let started = segments
+            .iter()
+            .any(|s| matches!(*s, "Command" | "CommandExt" | "Child"));
+        // `std::process` as a module, or everything in it.
+        let module = matches!(
+            segments.as_slice(),
+            ["std", "process"] | ["std", "process", "*"]
+        );
+        if (segments.contains(&"process") && started) || module {
+            found.push(path);
+        }
+    }
+
+    found
+}
+
+/// Sweep never delegates work to another program (AGENTS.md). The one
+/// exception is the probe, where exactly one statement spawns.
+#[test]
+fn only_the_probe_starts_a_process() {
+    let mut probe = None;
+
+    for (rel, code) in product_sources() {
+        if rel == PROBE {
+            let mut rest = code;
+
+            for reviewed in PROBE_REVIEWED {
+                assert_eq!(rest.matches(reviewed).count(), 1, "{rel}: {reviewed}");
+                rest = rest.replacen(reviewed, "", 1);
+            }
+
+            probe = Some(rest);
+            continue;
+        }
+
+        let starts = process_starts(&code);
+        assert!(starts.is_empty(), "{rel} can start a process: {starts:?}");
+    }
+
+    // Nothing beyond the reviewed lines, so a second spawn is visible.
+    let rest = probe.expect("probe not scanned");
+    assert_eq!(process_starts(&rest), Vec::<String>::new(), "{PROBE}");
+}
+
+/// The build script is no part of the program. It runs while Cargo builds,
+/// through one helper, and only to read the commit and the compiler version.
+#[test]
+fn the_build_script_only_reads_build_metadata() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let build = product_code(&std::fs::read_to_string(root.join("build.rs")).unwrap());
+    assert_eq!(
+        build
+            .matches("Command::new(cmd).args(args).output()")
+            .count(),
+        1
+    );
+    assert_eq!(
+        build.matches("Command").count(),
+        2,
+        "the import and one use"
+    );
+    assert_eq!(
+        build.matches(".spawn(").count() + build.matches(".status(").count(),
+        0
+    );
+    let calls: Vec<&str> = call_args(&build, "output(")
+        .into_iter()
+        .filter(|args| !args.is_empty() && !args.starts_with("cmd:"))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            r#""git", &["rev-parse", "--git-dir"]"#,
+            r#""git", &["rev-parse", "HEAD"]"#,
+            r#""git", &["log", "-1", "--format=%cs"]"#,
+            r#"&rustc, &["--version"]"#,
+        ]
+    );
+}
+
+#[test]
+fn process_guard_sees_every_way_to_start_one() {
+    for starting in [
+        "std::process::Command::new(\"rm\")",
+        "use std::process::Command;",
+        "use std::process::{Command as C, Stdio};",
+        "use std::{fs, process::{self, Command}};",
+        "use std::process::Child;",
+        "use std::process;",
+        "use std::process::*;",
+        "use std::os::unix::process::CommandExt as _;",
+        "let child = tool.spawn();",
+        "let child = probe::command(name)\n    .spawn()?;",
+        "command.exec();",
+        "libc::posix_spawnp(a, b, c, d, e, f)",
+        "libc::execve(path, argv, envp)",
+        "libc::execl(path, arg)",
+        "rustix::runtime::fexecve(fd, argv, envp)",
+        "unsafe { libc::fork() }",
+        "libc::system(command.as_ptr())",
+        "libc::popen(command, mode)",
+    ] {
+        assert!(!process_starts(starting).is_empty(), "missed: {starting}");
+    }
+
+    // Threads, accessors and this process's own identity start nothing.
+    for unrelated in [
+        "std::thread::Builder::new().spawn(move || run())",
+        "s.spawn(move || resolve(target));",
+        "std::process::exit(EXIT_INTERRUPTED);",
+        "use std::process::ExitCode;",
+        "use rustix::process::{getegid, geteuid, getgid, getuid};",
+        "use crate::qualify::process::{Start, Use, inventory_with, note};",
+        "fn command(platform: Platform) -> clap::Command {",
+        "if result.status() == engine::Status::Denied {}",
+        "catch_unwind(AssertUnwindSafe(|| exec(&q, &cancelled)))",
+        "Command => \"command\",",
+    ] {
+        assert_eq!(
+            process_starts(unrelated),
+            Vec::<String>::new(),
+            "{unrelated}"
+        );
+    }
+
+    // Each reviewed line of the probe is one the guard would otherwise report.
+    for reviewed in PROBE_REVIEWED {
+        assert!(!process_starts(reviewed).is_empty(), "{reviewed}");
+    }
+}
+
+/// The confirmation token is created by one statement, in the private
+/// confirmation transition, and cannot be copied or defaulted into being.
+#[test]
+fn the_confirmation_token_is_created_once() {
+    const DEFINITION: &str = "#[derive(Debug)]\npub(crate) struct Affirmed(());";
+    const CREATION: &str = "Action::Commit(Affirmed(()), dispatch)";
+    let mut uses = Vec::new();
+
+    for (rel, code) in product_sources() {
+        for built in token_constructions(&code) {
+            uses.push((rel.clone(), built));
+        }
+
+        if rel == BRIDGE_FILE {
+            assert_eq!(code.matches(DEFINITION).count(), 1, "token definition");
+            assert_eq!(code.matches(CREATION).count(), 1, "token creation");
+        }
+    }
+
+    let token = |line: &str| (BRIDGE_FILE.to_owned(), line.to_owned());
+    assert_eq!(
+        uses,
+        [
+            token("pub(crate) struct Affirmed(());"),
+            token("s.action = Some(Action::Commit(Affirmed(()), dispatch));"),
+        ]
+    );
+}
+
+/// Every line where `code` builds the token or gives it another way into
+/// being.
+fn token_constructions(code: &str) -> Vec<String> {
+    code.lines()
+        .filter(|line| {
+            ["Affirmed(", "Affirmed {", "for Affirmed", "Affirmed::"]
+                .iter()
+                .any(|pattern| line.contains(pattern))
+        })
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+#[test]
+fn token_guard_sees_other_constructions() {
+    for forged in [
+        "let t = Affirmed(());",
+        "let t = super::Affirmed(());",
+        "Affirmed { 0: () }",
+        "impl Clone for Affirmed {}",
+        "impl Default for Affirmed {}",
+        "let t = Affirmed::default();",
+    ] {
+        assert!(!token_constructions(forged).is_empty(), "missed: {forged}");
+    }
+
+    // Naming the type moves a token that exists. It creates none.
+    for naming in [
+        "Commit(Affirmed),",
+        "pub(crate) use sweep::Affirmed;",
+        "fn interactive(request: Request, _decision: crate::tui::Affirmed) -> Self {",
+    ] {
+        assert_eq!(
+            token_constructions(naming),
+            Vec::<String>::new(),
+            "{naming}"
+        );
+    }
 }
 
 #[test]
@@ -521,15 +922,253 @@ fn mutation_scan_covers_the_linux_provider() {
 /// to the scanner, the target registry or the platform layer.
 #[test]
 fn policy_layer_is_pure() {
-    assert_pure_layer("policy");
+    assert_pure_layer("policy", &[]);
 }
 
 #[test]
 fn planning_layer_is_pure() {
-    assert_pure_layer("plan");
+    assert_pure_layer("plan", &[]);
 }
 
-fn assert_pure_layer(module: &str) {
+/// What classification reads from outside the pure layers: the resolved
+/// registry as plain data and the registry's static identifiers, never the
+/// resolver; the byte view of a name; and its one table, built once from
+/// constants and never changed. The last entry is a label, not a type.
+const CLASSIFY_READS: &[&str] = &[
+    "use crate::targets::{Source, Target};",
+    "crate::targets::Evidence",
+    "crate::targets::Resolution",
+    "crate::targets::Source",
+    "crate::targets::registry_ids(",
+    "crate::targets::context_ids(",
+    "use std::os::unix::ffi::OsStrExt;",
+    "use std::sync::LazyLock;",
+    "static ALL: LazyLock<Vec<Rule>> = LazyLock::new(|| {",
+    "\"Cloud storage (File Provider)\"",
+];
+
+/// The explorer's runtime: the code that owns threads, channels and the
+/// terminal. It holds the state and may not change it behind `update`.
+const RUNTIME: [&str; 7] = [
+    "src/tui/mod.rs",
+    "src/tui/driver.rs",
+    "src/tui/input.rs",
+    "src/tui/live.rs",
+    "src/tui/query.rs",
+    "src/tui/terminal.rs",
+    "src/tui/sweep/worker.rs",
+];
+
+/// The whole way into the explorer state: the first scan, one message at a
+/// time, and the two outputs that are taken once.
+const STATE_CHANGES: [&str; 4] = ["start", "update", "take_effects", "take_sweep_action"];
+
+/// Questions the runtime may ask. Each takes `&self`.
+const STATE_READS: [&str; 9] = [
+    "accept_sweep_input",
+    "confirming_sweep",
+    "fallbacks",
+    "needs_tick",
+    "sweep_awaits",
+    "sweep_binds",
+    "sweep_current",
+    "sweep_reported",
+    "sweep_running",
+];
+
+/// Fields the runtime may read, never write.
+const STATE_FIELDS: [&str; 2] = ["exit", "size"];
+
+/// Whether `rest` continues an expression by assigning to it.
+fn assigns(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    let compound = ["+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>="];
+
+    compound.iter().any(|op| rest.starts_with(op))
+        || (rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>"))
+}
+
+/// Every way `code` reaches the explorer state that the runtime may not
+/// use: a method or field outside the lists above, a write through the
+/// state, or a mutable borrow of it.
+fn state_reaches(code: &str) -> Vec<String> {
+    let name = |c: char| c.is_alphanumeric() || c == '_';
+    let mut hits = Vec::new();
+
+    for (at, _) in code.match_indices(".app") {
+        let rest = &code[at + ".app".len()..];
+
+        // A longer name such as `.apply_effects()` is not the state.
+        if rest.starts_with(name) {
+            continue;
+        }
+
+        let before = &code[..at];
+        let receiver = before.trim_end_matches(|c: char| name(c) || c == '.');
+        let line = before.lines().count().max(1);
+        let mut report = |what: &str| hits.push(format!("line {line}: {what}"));
+
+        if receiver.trim_end().ends_with("&mut") {
+            report("mutable borrow of the state");
+            continue;
+        }
+
+        // rustfmt may put the member on the next line.
+        let Some(member) = rest.trim_start().strip_prefix('.') else {
+            if assigns(rest) {
+                report("the state is replaced");
+            }
+
+            continue;
+        };
+        let member_name: String = member.chars().take_while(|&c| name(c)).collect();
+        let after = &member[member_name.len()..];
+
+        if after.starts_with('(') {
+            if !STATE_CHANGES.contains(&member_name.as_str())
+                && !STATE_READS.contains(&member_name.as_str())
+            {
+                report(&format!("method `{member_name}`"));
+            }
+        } else if !STATE_FIELDS.contains(&member_name.as_str()) {
+            report(&format!("field `{member_name}`"));
+        } else if assigns(after) || (after.starts_with('.') && !after.starts_with(".is_some()")) {
+            report(&format!("field `{member_name}` is not only read"));
+        }
+    }
+
+    hits
+}
+
+/// `App::update` is the only place the explorer state changes
+/// (docs/tui.md). The runtime starts it, sends it messages and takes its
+/// outputs. It asks questions through `&self` and writes nothing.
+#[test]
+fn the_runtime_changes_explorer_state_only_through_update() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).unwrap();
+    let mut reached = 0;
+
+    for rel in RUNTIME {
+        let code = product_code(&read(rel));
+        reached += code.matches(".app.").count();
+        assert_eq!(state_reaches(&code), Vec::<String>::new(), "{rel}");
+    }
+
+    assert!(reached > 10, "the runtime's use of the state was not found");
+
+    // The lists are honest about which entry can change the state, and a
+    // shared reference cannot change it from inside.
+    let state = [
+        "src/tui/app.rs",
+        "src/tui/sweep.rs",
+        "src/tui/state.rs",
+        "src/tui/review.rs",
+        "src/tui/diagnostics.rs",
+    ]
+    .map(|rel| product_code(&read(rel)))
+    .concat();
+
+    for entry in STATE_CHANGES {
+        assert!(state.contains(&format!("fn {entry}(&mut self")), "{entry}");
+    }
+
+    for question in STATE_READS {
+        assert!(
+            state.contains(&format!("fn {question}(&self")),
+            "{question}"
+        );
+    }
+
+    for interior in ["Cell<", "Mutex<", "RwLock<", "Atomic", "OnceLock<"] {
+        assert!(!state.contains(interior), "interior mutability: {interior}");
+    }
+}
+
+#[test]
+fn state_guard_sees_every_way_past_update() {
+    for bypass in [
+        "self.app.sweep.page = Page::Closed;",
+        "self.app.clock = Instant::now();",
+        "self.app.block_sweep(message, None);",
+        "self.app\n            .swept(record, projection);",
+        "let a = &mut self.app;",
+        "helper(&mut rt.app);",
+        "rt.app.exit = Some(0);",
+        "rt.app.exit.take();",
+        "rt.app.size.0 += 1;",
+        "self.app = App::new(cfg, now);",
+        "if self.app.sweep.page == Page::Running {}",
+    ] {
+        assert!(!state_reaches(bypass).is_empty(), "missed: {bypass}");
+    }
+
+    for allowed in [
+        "self.app.update(msg, Instant::now());",
+        "self.app\n            .update(Msg::Sweep(Event(signal)), Instant::now());",
+        "for e in self.app.take_effects() {}",
+        "let Some(action) = self.app.take_sweep_action() else { return };",
+        "views::render(f, &rt.app)",
+        "while !cond(&self.rt.app) {}",
+        "if rt.app.exit.is_some() {}",
+        "if let Some(code) = rt.app.exit {}",
+        "if (size.width, size.height) != rt.app.size {}",
+        "if rt.app.size == (0, 0) {}",
+        "self.apply_effects();",
+        "let tick = if self.app.needs_tick() { after(TICK) } else { never() };",
+    ] {
+        assert_eq!(state_reaches(allowed), Vec::<String>::new(), "{allowed}");
+    }
+}
+
+/// Classification is pure as well (docs/classification.md): the same rules,
+/// apart from the reviewed data types above.
+#[test]
+fn classification_layer_is_pure() {
+    assert_pure_layer("classify", CLASSIFY_READS);
+}
+
+#[test]
+fn purity_guard_reports_what_a_pure_layer_cannot_do() {
+    for impure in [
+        "let text = std::fs::read_to_string(path)?;",
+        "std::process::exit(1)",
+        "std::thread::spawn(run);",
+        "let home = std::env::var(\"HOME\");",
+        "static CACHE: Mutex<Vec<u8>> = Mutex::new(Vec::new());",
+        "static SEEN: OnceLock<bool> = OnceLock::new();",
+        "use crate::scanner::Engine;",
+        "use crate::targets::resolve_targets;",
+        "let found = crate::targets::probe::run_probes(&names);",
+        "use crate::platform::linux::Native;",
+        "fn read<P: Provider>(p: &P) {}",
+        "unsafe { libc::getpid() }",
+        "use std::os::unix::fs::MetadataExt;",
+        "let out = tool.output()?;",
+        "std::fs::remove_file(path)",
+    ] {
+        assert!(!impurities(impure, &[]).is_empty(), "missed: {impure}");
+        // The reviewed reads of classification excuse none of it.
+        assert!(
+            !impurities(impure, CLASSIFY_READS).is_empty(),
+            "excused: {impure}"
+        );
+    }
+
+    for reviewed in CLASSIFY_READS {
+        assert!(!impurities(reviewed, &[]).is_empty(), "{reviewed}");
+        assert_eq!(impurities(reviewed, CLASSIFY_READS), Vec::<&str>::new());
+    }
+
+    assert_eq!(
+        impurities("#![forbid(unsafe_code)]", &[]),
+        Vec::<&str>::new()
+    );
+}
+
+/// The impure things one line of a pure layer names, once the `reviewed`
+/// texts are set aside.
+fn impurities(line: &str, reviewed: &[&str]) -> Vec<&'static str> {
     const IMPURE: &[&str] = &[
         "std::fs",
         "std::process",
@@ -564,6 +1203,20 @@ fn assert_pure_layer(module: &str) {
         "remove_file",
         "remove_dir",
     ];
+    let mut line = line.replace("forbid(unsafe_code)", "");
+
+    for text in reviewed {
+        line = line.replace(text, "");
+    }
+
+    IMPURE
+        .iter()
+        .copied()
+        .filter(|pattern| line.contains(pattern))
+        .collect()
+}
+
+fn assert_pure_layer(module: &str, reviewed: &[&str]) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_files(&root.join("src").join(module), &mut files);
@@ -576,10 +1229,8 @@ fn assert_pure_layer(module: &str) {
         }
         let code = code_only(&std::fs::read_to_string(f).unwrap());
         for (n, line) in code.lines().enumerate() {
-            for pat in IMPURE {
-                if line.contains(pat) && !line.contains("forbid(unsafe_code)") {
-                    hits.push(format!("{rel}:{}: `{pat}`: {}", n + 1, line.trim()));
-                }
+            for pat in impurities(line, reviewed) {
+                hits.push(format!("{rel}:{}: `{pat}`: {}", n + 1, line.trim()));
             }
         }
     }
@@ -604,6 +1255,345 @@ fn classification_does_not_import_policy() {
             f.display()
         );
     }
+}
+
+/// What the library re-exports at its root: the name, and the component
+/// it comes from. `crate::Home` names `home`.
+const REEXPORTS: [(&str, &str); 1] = [("Home", "home")];
+
+/// The names between backticks in one table cell.
+fn ticked(cell: &str) -> Vec<String> {
+    cell.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The import table of docs/architecture.md: each row's component and the
+/// components it may name.
+fn documented_imports() -> BTreeMap<String, BTreeSet<String>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let doc = std::fs::read_to_string(root.join("docs/architecture.md")).unwrap();
+    let table = doc
+        .split("| Component | Imports |\n")
+        .nth(1)
+        .expect("docs/architecture.md has the import table");
+    let mut rows = BTreeMap::new();
+
+    for row in table.lines().skip(1).take_while(|l| l.starts_with('|')) {
+        let mut cells = row.trim_matches('|').split('|').map(ticked);
+        let component = cells.next().unwrap_or_default();
+        let imports = cells.next().unwrap_or_default();
+        assert_eq!(component.len(), 1, "one component per row: {row}");
+        let repeated = rows.insert(component[0].clone(), imports.into_iter().collect());
+        assert!(repeated.is_none(), "{row} is listed twice");
+    }
+
+    rows
+}
+
+/// The top-level components `code` names, however it writes the path:
+/// inline, imported, grouped, renamed, re-exported or by climbing out with
+/// `super`. `library` is how the file names the crate root (`crate`, or
+/// `sweep` in the binary) and `depth` how many modules deep the file is,
+/// so a `super` chain that long reaches the root. Text that only looks like
+/// a path is read as one, which can only make the guard stricter.
+fn components_named(
+    code: &str,
+    library: &str,
+    depth: usize,
+    components: &[String],
+) -> BTreeSet<String> {
+    let component = |name: &str| {
+        REEXPORTS
+            .iter()
+            .find(|(export, _)| *export == name)
+            .map(|(_, from)| (*from).to_owned())
+            .or_else(|| components.iter().find(|c| *c == name).cloned())
+    };
+
+    // The component a path names once it has reached the crate root.
+    let from_root = |path: &str| {
+        let name: String = path
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        component(&name)
+    };
+
+    // What follows the crate root in `path`, when `path` starts there.
+    let below_root = |path: &str| -> Option<String> {
+        if let Some(rest) = path.strip_prefix(&format!("{library}::")) {
+            return Some(rest.to_owned());
+        }
+
+        let mut rest = path;
+        let mut climbed = 0;
+
+        while let Some(next) = rest.strip_prefix("super::") {
+            rest = next;
+            climbed += 1;
+        }
+
+        (climbed > 0 && climbed >= depth).then(|| rest.to_owned())
+    };
+
+    let flat = code
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(" ::", "::")
+        .replace(":: ", "::");
+    let mut named = BTreeSet::new();
+
+    for start in [library, "super"] {
+        for (i, _) in flat.match_indices(&format!("{start}::")) {
+            let word = flat[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == ':'));
+
+            if word {
+                named.extend(below_root(&flat[i..]).and_then(|rest| from_root(&rest)));
+            }
+        }
+    }
+
+    for path in imported_paths(code) {
+        named.extend(below_root(&path).and_then(|rest| from_root(&rest)));
+    }
+
+    named
+}
+
+/// The modules of a product source below the crate root: `src/a/b.rs` and
+/// `src/a/b/mod.rs` are both `["a", "b"]`.
+fn module_path(rel: &str) -> Vec<String> {
+    let path = rel.trim_start_matches("src/").trim_end_matches(".rs");
+    path.split('/')
+        .filter(|segment| *segment != "mod")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every import between components is one docs/architecture.md lists, and
+/// every listed one exists. The documented rules that follow from the
+/// table (nothing but `tui::sweep` and the native adapters names the
+/// executor, `classify` never names `policy`, `home` names nothing, no
+/// product source names the test kit) hold because the table does.
+#[test]
+fn components_import_only_what_the_architecture_lists() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let documented = documented_imports();
+    let mut components: Vec<String> = std::fs::read_dir(root.join("src"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .map(|name| name.trim_end_matches(".rs").to_owned())
+        .filter(|name| name != "lib")
+        .collect();
+    components.sort();
+
+    // Every component has a row, except the test kit, which has none
+    // because nothing may name it.
+    for c in components.iter().filter(|c| *c != "testkit") {
+        assert!(documented.contains_key(c), "no row for `{c}`");
+    }
+
+    let exports = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let exports: Vec<_> = code_only(&exports)
+        .lines()
+        .filter(|l| l.trim_start().starts_with("pub use "))
+        .map(|l| l.trim().to_owned())
+        .collect();
+    assert_eq!(exports, ["pub use home::Home;"], "update REEXPORTS");
+
+    let mut actual: BTreeMap<String, BTreeSet<String>> = documented
+        .keys()
+        .map(|k| (k.clone(), BTreeSet::new()))
+        .collect();
+
+    for (rel, code) in product_sources() {
+        let modules = module_path(&rel);
+
+        // The crate root only declares the components, and a `tests`
+        // module is compiled for tests alone.
+        if rel == "src/lib.rs" || modules.iter().any(|m| m == "tests") {
+            continue;
+        }
+
+        // The row with the longest path this file lies under.
+        let row = (1..=modules.len())
+            .rev()
+            .map(|n| modules[..n].join("::"))
+            .find(|path| documented.contains_key(path))
+            .unwrap_or_else(|| panic!("{rel} belongs to no documented component"));
+
+        let library = if rel == "src/main.rs" {
+            "sweep"
+        } else {
+            "crate"
+        };
+
+        let mut named = components_named(&code, library, modules.len(), &components);
+        named.remove(&modules[0]);
+        actual.entry(row).or_default().extend(named);
+    }
+
+    for (component, listed) in &documented {
+        let found = &actual[component];
+        let unlisted: Vec<_> = found.difference(listed).collect();
+        let gone: Vec<_> = listed.difference(found).collect();
+        assert!(
+            unlisted.is_empty() && gone.is_empty(),
+            "`{component}` names {unlisted:?} without a row entry and no longer names {gone:?} \
+             (docs/architecture.md, Imports between components)"
+        );
+    }
+}
+
+#[test]
+fn import_guard_sees_every_way_to_name_a_component() {
+    let components: Vec<String> = ["cli", "execute", "home", "plan", "policy", "storage"]
+        .map(str::to_owned)
+        .to_vec();
+
+    let named = |code: &str, library: &str, depth: usize| -> Vec<String> {
+        components_named(code, library, depth, &components)
+            .into_iter()
+            .collect()
+    };
+
+    assert_eq!(
+        named("let r = crate::policy::Reason::Kept;", "crate", 1),
+        ["policy"]
+    );
+    assert_eq!(
+        named("use crate::{storage::State, policy as rules};", "crate", 1),
+        ["policy", "storage"]
+    );
+    assert_eq!(
+        named("use crate :: \n execute as engine;", "crate", 2),
+        ["execute"]
+    );
+    assert_eq!(named("fn f(home: &crate::Home) {}", "crate", 1), ["home"]);
+    assert_eq!(named("use sweep::cli::{self, Deps};", "sweep", 1), ["cli"]);
+
+    // A `super` chain as long as the file is deep reaches the root.
+    assert_eq!(
+        named("use super::super::execute::Request;", "crate", 2),
+        ["execute"]
+    );
+    assert_eq!(named("super::plan::build(scan)", "crate", 1), ["plan"]);
+    assert_eq!(
+        named("use super::{super::storage, plan};", "crate", 2),
+        ["storage"]
+    );
+
+    // A sibling module, another crate and a longer word are not components.
+    assert!(named("use super::plan::Report;", "crate", 2).is_empty());
+    assert!(
+        named(
+            "use serde::storage; let x = mycrate::policy::A;",
+            "crate",
+            1
+        )
+        .is_empty()
+    );
+    assert!(named("use crate::tui::policy;", "crate", 1).is_empty());
+
+    assert_eq!(
+        module_path("src/platform/linux/mod.rs"),
+        ["platform", "linux"]
+    );
+    assert_eq!(
+        module_path("src/tui/sweep/worker.rs"),
+        ["tui", "sweep", "worker"]
+    );
+    assert_eq!(module_path("src/home.rs"), ["home"]);
+}
+
+/// Paths that clippy.toml marks `allow-invalid`: Clippy accepts a name it
+/// cannot resolve there, so a misspelled or renamed entry would silently
+/// guard nothing. Each is imported here on the platform that has it, which
+/// fails the build when the name is wrong.
+macro_rules! platform_only {
+    ($(#[$cfg:meta] $module:ident: [$($($segment:ident)::+),+ $(,)?])+) => {
+        $(
+            #[$cfg]
+            #[allow(unused_imports)]
+            mod $module {
+                $(use $($segment)::+;)+
+            }
+        )+
+
+        /// The same paths as text, for every platform.
+        const PLATFORM_ONLY: &[&str] = &[$($(stringify!($($segment)::+)),+),+];
+    };
+}
+
+platform_only! {
+    #[cfg(target_os = "macos")]
+    macos_only: [libc::setattrlist]
+    #[cfg(target_os = "linux")]
+    linux_only: [
+        rustix::fs::ioctl_setflags,
+        rustix::fs::setxattr,
+        rustix::fs::lsetxattr,
+        rustix::fs::fsetxattr,
+        rustix::fs::removexattr,
+        rustix::fs::lremovexattr,
+        rustix::fs::fremovexattr,
+        rustix::fs::fallocate,
+        rustix::fs::copy_file_range,
+    ]
+}
+
+/// The `path` of every `disallowed-methods` entry in `clippy`, and whether
+/// the entry is marked `allow-invalid`.
+fn disallowed(clippy: &str) -> Vec<(String, bool)> {
+    clippy
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("{ path = \""))
+        .map(|line| {
+            let path = line["{ path = \"".len()..].split('"').next().unwrap();
+            (path.to_owned(), line.contains("allow-invalid = true"))
+        })
+        .collect()
+}
+
+#[test]
+fn unresolved_lint_paths_are_pinned_where_they_exist() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let entries = disallowed(&std::fs::read_to_string(root.join("clippy.toml")).unwrap());
+    assert!(entries.len() > 50, "clippy.toml not read");
+    let mut unresolved: Vec<&str> = entries
+        .iter()
+        .filter(|(_, allowed)| *allowed)
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let mut pinned: Vec<String> = PLATFORM_ONLY
+        .iter()
+        .map(|path| path.replace(' ', ""))
+        .collect();
+    unresolved.sort_unstable();
+    pinned.sort();
+    assert_eq!(unresolved, pinned);
+    // No entry twice, and every line of the list was understood.
+    let mut paths: Vec<&str> = entries.iter().map(|(path, _)| path.as_str()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    assert_eq!(paths.len(), entries.len());
+    let clippy = std::fs::read_to_string(root.join("clippy.toml")).unwrap();
+    assert_eq!(clippy.matches("path = ").count(), entries.len());
+    // Controls: the reader tells the two kinds apart.
+    assert_eq!(
+        disallowed(
+            "  { path = \"a::b\", reason = \"r\" },\n{ path = \"c::d\", reason = \"r\", allow-invalid = true },\n# { path = \"e\" }"
+        ),
+        [("a::b".to_owned(), false), ("c::d".to_owned(), true)]
+    );
 }
 
 /// A18: tool lifecycle is research evidence only. `Lifecycle` has no

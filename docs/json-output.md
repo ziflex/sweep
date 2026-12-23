@@ -26,6 +26,9 @@ end.
 * The shape is pinned by golden tests (`tests/golden/*.golden.json`,
   regenerated only with `UPDATE_GOLDEN=1 cargo test --locked --test report`).
   Review the diff against the schema and the Go compatibility cases.
+  The two `go-*` documents are the prototype's own output. The test helper
+  never rewrites them: a difference there is a regression to fix in the
+  code.
 
 Conventions: sizes are integer **bytes**; times are RFC 3339 UTC with
 nanoseconds (Go `time.RFC3339Nano`); `omitempty` fields are absent when
@@ -43,7 +46,7 @@ newline.
 | `schema_version` | int | `1` |
 | `kind` | string | `scan`, `files`, `artifacts`, `plan` *(added)*, `targets` or `disk` |
 | `tool` | `{name, version}` | |
-| `generated_at` | time | |
+| `generated_at` | time | When the report was built. For a report of a scan this is after the scan ended, so it never precedes `scan.started_at`. |
 
 ## `kind: "scan"` (`sweep`, `sweep scan`)
 
@@ -277,10 +280,15 @@ planning exits 130 with no planning document.
 
 ## `kind: "targets"` (`sweep targets`)
 
-`targets: [{id, name, category, path, source, status, notes?}]` where `source` ∈
-`env|config|tool|default` (`config` *(added)*: read from a tool's configuration
-file, see targets.md) and `status` ∈ `present|missing|inaccessible`
-(inaccessible = the OS refused to answer; the location may exist).
+`targets: [{id, name, category, path, source, status, notes?, discovery_gap?}]`
+where `source` ∈ `env|config|tool|default` (`config` *(added)*: read from a
+tool's configuration file, see targets.md) and `status` ∈
+`present|missing|inaccessible` (inaccessible = the OS refused to answer; the
+location may exist). `discovery_gap` *(added)* is present only when a
+configuration file of that target supplied no answer, so `path` and `source`
+are a [fallback](targets.md#configuration-read-contract). Its value names
+the reason: `not_regular`, `too_large`, `changed`, `invalid_utf8`, `binding`,
+`dangling`, `incomplete`, `inaccessible`, `unsupported` or `io`.
 The entries are the running platform's table ([targets.md](targets.md);
 26 on Linux, with ids such as `unix.config` and `tmp.tmp`); the document
 shape and the category values are the same on every platform.

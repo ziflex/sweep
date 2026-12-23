@@ -19,6 +19,9 @@ a separate name so it cannot satisfy that requirement.
 
 Use Python 3 and rustup with the pinned stable toolchain and a nightly that
 supplies Miri and rust-src. The command targets Linux even from macOS.
+CI uses one [dated nightly](release-build.md#pinned-actions-and-toolchains).
+To reproduce its result exactly, install that toolchain and set
+`SWEEP_NIGHTLY` to its name. The script then uses it instead of `nightly`.
 
 ```sh
 rustup toolchain install nightly --profile minimal --component miri,rust-src

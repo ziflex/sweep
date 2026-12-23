@@ -585,13 +585,23 @@ fn unverified_ancestor<'a>(
             }));
         }
     }
-    Ok(scan
-        .root_parents(node.id())
-        .is_none_or(|chain| chain.iter().any(AllocId::weak))
-        .then_some(InspectionFailure {
-            source: CheckSource::Enclosing(None),
-            error: Error::Incomplete,
-        }))
+
+    Ok((!anchored(scan, node.id())).then_some(InspectionFailure {
+        source: CheckSource::Enclosing(None),
+        error: Error::Incomplete,
+    }))
+}
+
+/// The chain above a tree root is complete, and each zero creation time
+/// in it is one the provider reported as the epoch. A zero without that
+/// record is an unavailable creation time and identifies nothing.
+fn anchored(scan: &ScanResult, tree: NodeId) -> bool {
+    scan.root_parents(tree).is_some_and(|chain| {
+        chain
+            .iter()
+            .enumerate()
+            .all(|(depth, id)| !id.weak() || scan.root_parent_epoch(tree, depth))
+    })
 }
 
 fn validate(n: Node<'_>) -> Result<(), Error> {
@@ -611,9 +621,7 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
     }
     if n.is_dir() {
         reviewed_directory(n)?;
-    } else if n.btime_ns() == 0
-        && (n.kind() != Kind::File || !n.epoch_birth() || n.has_weak_allocation_peer())
-    {
+    } else if n.btime_ns() == 0 && !reviewed_epoch_entry(n) {
         return Err(Error::UnverifiedEpoch);
     }
     if n.parent().is_some() && !component(n.name_bytes()) {
@@ -622,8 +630,19 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-// Only a materialized directory can carry the provider's epoch proof.
-// An AllocId on its own (in particular above a tree root) is insufficient.
+/// A file or link whose zero creation time the provider reported as the
+/// epoch, with no other sighting that contradicts it. macOS providers
+/// corroborate files only, so a link never carries the evidence there.
+pub(crate) fn reviewed_epoch_entry(n: Node<'_>) -> bool {
+    matches!(n.kind(), Kind::File | Kind::Symlink)
+        && n.btime_ns() == 0
+        && n.epoch_birth()
+        && !n.has_weak_allocation_peer()
+}
+
+// A materialized directory carries the provider's epoch proof in its node.
+// Above a tree root an AllocId on its own is insufficient: only the scan's
+// record that the provider reported that zero counts (`anchored`).
 fn reviewed_directory(n: Node<'_>) -> Result<AllocId, Error> {
     let id = n
         .object_id()
@@ -656,7 +675,7 @@ pub(crate) fn parent_id(scan: &ScanResult, n: Node<'_>) -> Result<AllocId, Error
         None => scan
             .root_parents(n.id())
             .and_then(|ids| ids.first().copied())
-            .filter(|id| !id.weak())
+            .filter(|id| !id.weak() || scan.root_parent_epoch(n.id(), 0))
             .ok_or(Error::Incomplete),
     }
 }

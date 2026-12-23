@@ -650,6 +650,89 @@ fn observation_gaps_are_typed_and_local() {
             .path,
         Path::new("/system")
     );
+
+    // What the commands disclose: only a file that supplied no answer. A
+    // gap in the environment, or in how a file was selected, is not a
+    // failed read. A lower priority answer does not hide one.
+    let disclosed = r.target_gaps();
+    let unread = |id| disclosed[r.targets.iter().position(|t| t.id == id).unwrap()];
+    assert_eq!(disclosed.len(), r.targets.len());
+
+    for id in ["go.gopath", "go.buildcache", "go.modcache", "rust.cargo"] {
+        assert_eq!(unread(id), None, "{id}");
+    }
+
+    assert_eq!(unread("pkg.npm"), Some(ConfigError::Inaccessible));
+    assert_eq!(
+        unread("pkg.homebrew.cache"),
+        Some(ConfigError::Inaccessible)
+    );
+}
+
+/// A relative selector weakens the evidence but its file is still read and
+/// used: nothing was abandoned, so nothing is disclosed as a fallback.
+#[test]
+fn a_used_answer_is_not_a_disclosed_gap() {
+    let r = resolve_observed(
+        crate::platform::Platform::Darwin,
+        "/h".into(),
+        &|k| (k == "NPM_CONFIG_USERCONFIG").then(|| "relative".into()),
+        &|p, _| {
+            if p == Path::new("relative") {
+                Ok(ConfigRead::present("cache=/selected".into()))
+            } else {
+                Ok(ConfigRead::absent())
+            }
+        },
+        None,
+        &|| false,
+    );
+    let at = r.targets.iter().position(|t| t.id == "pkg.npm").unwrap();
+    assert_eq!(r.targets[at].path, Path::new("/selected"));
+    assert_eq!(
+        r.evidence.traces[at].gaps().next(),
+        Some(ConfigError::Binding)
+    );
+    assert!(r.target_gaps().iter().all(Option::is_none));
+}
+
+/// The names are part of the `sweep targets` document.
+#[test]
+fn gap_names_are_stable() {
+    let names: Vec<_> = [
+        ConfigError::NotRegular,
+        ConfigError::TooLarge,
+        ConfigError::Changed,
+        ConfigError::InvalidUtf8,
+        ConfigError::Binding,
+        ConfigError::Dangling,
+        ConfigError::Incomplete,
+        ConfigError::Inaccessible,
+        ConfigError::Unsupported,
+        ConfigError::Environment,
+        ConfigError::Cancelled,
+        ConfigError::Io(5),
+    ]
+    .iter()
+    .map(ConfigError::as_str)
+    .collect();
+    assert_eq!(
+        names,
+        [
+            "not_regular",
+            "too_large",
+            "changed",
+            "invalid_utf8",
+            "binding",
+            "dangling",
+            "incomplete",
+            "inaccessible",
+            "unsupported",
+            "environment",
+            "cancelled",
+            "io",
+        ]
+    );
 }
 
 // ------------------------------------------------------------------ Linux

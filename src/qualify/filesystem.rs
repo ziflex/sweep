@@ -151,6 +151,8 @@ pub(super) fn inspect(
     let time = Instant::now();
     let mut policy_time = Duration::ZERO;
     let mut replayed = false;
+    // The namespace walk reached its end with every directory compared.
+    let mut walked = false;
     let result = (|| -> Result<(), Failure> {
         let subject = unit.path.clone();
         let expired = || (Reason::Superseded, subject.clone());
@@ -447,6 +449,8 @@ pub(super) fn inspect(
             policy_time = t.elapsed();
             return Ok(());
         };
+        walked = !incomplete;
+
         if scoped.entry_points().find(subject.as_os_str().as_bytes()) != Some(live_root) {
             observed.record(Origin::RootContext, Reason::CompetingObservation, &subject);
         }
@@ -576,9 +580,22 @@ pub(super) fn inspect(
         policy_time = t.elapsed();
         Ok(())
     })();
+
     if let Err((reason, path)) = result {
         directory_error(observed, Origin::Listing, reason, &path);
     }
+
+    // Finding nothing counts only for an observation that ran to its end.
+    // A walk cut short or a replay never reached leaves its checks open
+    // even when no gap was recorded on the way.
+    if walked {
+        observed.completed(Source::Namespace);
+    }
+
+    if replayed {
+        observed.completed(Source::PolicyContext);
+    }
+
     if observed.has(Source::Namespace) {
         observed.record(Origin::MountComparison, Reason::MountCoverage, &unit.path);
     }

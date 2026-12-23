@@ -112,6 +112,13 @@ pub struct Target {
     pub notes: &'static str,
 }
 
+/// A target whose location is a fallback after an abandoned settings read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetGap {
+    pub id: &'static str,
+    pub reason: ConfigError,
+}
+
 /// Runs one read-only tool query and returns its standard output, or `None`
 /// on any failure. Implementations must bound their own runtime.
 pub type ProbeFn<'a> = dyn Fn(&str, &[&str]) -> Option<String> + Send + Sync + 'a;

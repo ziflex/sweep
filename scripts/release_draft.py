@@ -186,6 +186,18 @@ def assemble(artifacts, output, repo, version, revision, qualified):
     return Assembly(output, version, revision, packages, assets, notes)
 
 
+def check_attested(directory, assembly):
+    """The files attested by the step before are the files this draft uploads."""
+    require(directory.is_dir() and sorted(os.listdir(directory)) == sorted(assembly.assets),
+            "attested files differ from the release files")
+    for name, pin in assembly.assets.items():
+        file = directory / name
+        require(file.is_file() and not file.is_symlink(),
+                "attested files differ from the release files")
+        data = file.read_bytes()
+        require((len(data), sha256(data)) == pin, "attested files differ from the release files")
+
+
 def provenance(assembly):
     """Markdown for the run summary: what each file is and what qualified it."""
     rows = [f"### Sweep {assembly.version} from {assembly.revision}", "",
@@ -359,6 +371,13 @@ def main():
                         help="directory with one downloaded artifact per package job")
     parser.add_argument("--output", type=Path, required=True,
                         help="new directory for the four release files")
+    step = parser.add_mutually_exclusive_group(required=True)
+    step.add_argument("--assemble", action="store_true",
+                      help="check the packages and write the four files to attest, "
+                           "without any GitHub call")
+    step.add_argument("--attested", type=Path,
+                      help="the directory that --assemble wrote and the workflow attested: "
+                           "create the draft from the same bytes")
     args = parser.parse_args()
     try:
         version, revision = checkout_identity()
@@ -367,6 +386,11 @@ def main():
                 f"expected tag v{version} from Cargo.toml")
         assembly = assemble(args.artifacts, args.output, repo, version, revision,
                             json.loads(os.environ["QUALIFIED"]))
+        if args.assemble:
+            report(f"Checked the packages and wrote {len(assembly.assets)} files for {tag} "
+                   "to attest. No GitHub call was made.")
+            return 0
+        check_attested(args.attested, assembly)
         report(provenance(assembly))
         release = draft(GitHub(repo), assembly)
         report(f"Draft {release['id']} for {tag} holds exactly these "

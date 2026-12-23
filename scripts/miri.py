@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,8 +11,10 @@ import time
 
 
 INVENTORY = Path(__file__).with_name("miri.txt")
+# CI names one dated nightly. Elsewhere the installed nightly is used.
+TOOLCHAIN = os.environ.get("SWEEP_NIGHTLY") or "nightly"
 MIRI = [
-    "cargo", "+nightly", "miri", "test", "--locked", "--lib",
+    "cargo", f"+{TOOLCHAIN}", "miri", "test", "--locked", "--lib",
     "--target", "x86_64-unknown-linux-gnu", "--",
     "-Z", "unstable-options", "--format=json",
 ]

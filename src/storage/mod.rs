@@ -185,14 +185,18 @@ impl Stats {
         self.unreadable == 0 && self.not_scanned == 0
     }
 
+    /// Adds `o`. Byte totals saturate instead of wrapping: two sparse
+    /// files can each report a logical size near the largest value, and a
+    /// wrapped sum would show a small exact number (docs/accounting.md).
+    /// The counts cannot overflow: an arena holds fewer than 2³² entries.
     pub fn add(&mut self, o: &Stats) {
         self.files += o.files;
         self.dirs += o.dirs;
         self.symlinks += o.symlinks;
         self.others += o.others;
-        self.logical += o.logical;
-        self.allocated += o.allocated;
-        self.unique += o.unique;
+        self.logical = self.logical.saturating_add(o.logical);
+        self.allocated = self.allocated.saturating_add(o.allocated);
+        self.unique = self.unique.saturating_add(o.unique);
         self.unreadable += o.unreadable;
         self.not_scanned += o.not_scanned;
         self.skipped += o.skipped;

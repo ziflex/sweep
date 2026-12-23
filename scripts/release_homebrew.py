@@ -18,6 +18,8 @@ import release_draft
 REPO = "ziflex/sweep"
 FORMULA = "Formula/sweep.rb"
 MAIN = "refs/heads/main"
+# The workflow whose draft job attests the release files.
+SIGNER = f"{REPO}/.github/workflows/release.yml"
 NUMBER = r"(?:0|[1-9][0-9]*)"
 VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}")
 DIGEST = re.compile("[0-9a-f]{64}")
@@ -187,6 +189,23 @@ def verify(directory, release, target):
     require(revision == release.revision, "package revision mismatch")
 
 
+def check_provenance(directory, release, target):
+    """Signed build provenance of each downloaded file.
+
+    GitHub's digests say what the release holds now. This says where the
+    bytes came from: the release workflow of this repository, on a hosted
+    runner, at this tag and commit. A file that was replaced after the
+    draft, or uploaded by hand, has none.
+    """
+    for name in downloads(release, target):
+        found = subprocess.run(
+            ["gh", "attestation", "verify", directory / name, "--repo", REPO,
+             "--signer-workflow", SIGNER, "--source-ref", f"refs/tags/v{release.version}",
+             "--source-digest", release.revision, "--deny-self-hosted-runners"],
+            check=False, stdout=subprocess.DEVNULL)
+        require(found.returncode == 0, f"no valid build provenance for {name}")
+
+
 def resolve(release, source):
     """Fix what every platform of this run must test."""
     print(f"Sweep v{release.version} at {release.revision}, release {release.release_id}")
@@ -205,6 +224,7 @@ def prepare(directory, release, source, target, proof):
                         "--proto", "=https", "--max-filesize", str(size), "--retry", "3",
                         "--output", directory / name, url(release.version, name)], check=True)
     verify(directory, release, target)
+    check_provenance(directory, release, target)
     (directory / FORMULA).parent.mkdir()
     (directory / FORMULA).write_bytes(release.ruby)
     name, _ = downloads(release, target)

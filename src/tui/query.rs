@@ -145,7 +145,7 @@ pub struct Shared {
 impl Shared {
     fn add(&mut self, bytes: u64) {
         self.identities += 1;
-        self.bytes += bytes;
+        self.bytes = self.bytes.saturating_add(bytes);
     }
 }
 
@@ -473,7 +473,7 @@ fn finish_rows(
     let value = keyed
         .iter()
         .map(|(_, id)| m.of(&projection.stats(&res.node(*id))))
-        .sum();
+        .fold(0, u64::saturating_add);
     sort_keyed(&mut keyed, sort, |id| {
         m.of(&projection.stats(&res.node(id)))
     });
@@ -577,7 +577,7 @@ fn selection_projected(
     // Only identities that may be shared: (paths in the selection, bytes, group).
     let mut seen: HashMap<AllocId, (u32, u64, LinkGroup)> = HashMap::new();
     let done = walk_paths(res, &s.roots, false, cancelled, |n, _| {
-        if n.state().skipped() || projection.hidden(n.id()) {
+        if !n.contributes() || projection.hidden(n.id()) {
             return false;
         }
         acc.entries += 1;
@@ -588,11 +588,11 @@ fn selection_projected(
             (Some(id), Some(g)) => {
                 let e = seen.entry(id).or_insert((0, n.allocated(), g));
                 if e.0 == 0 {
-                    acc.unique += n.allocated();
+                    acc.unique = acc.unique.saturating_add(n.allocated());
                 }
                 e.0 += 1;
             }
-            _ => acc.unique += n.allocated(),
+            _ => acc.unique = acc.unique.saturating_add(n.allocated()),
         }
         true
     });

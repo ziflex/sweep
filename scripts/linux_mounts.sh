@@ -21,6 +21,14 @@
 #   DIR/ro/            DIR/src bind-mounted read-only (per-mount option ro)
 #   DIR/small/         a 16 MiB ext4 image (DIR.small.ext4) formatted with
 #                      128-byte inodes, which record no creation time
+#   DIR/epoch/         a 16 MiB ext4 image (DIR.epoch.ext4) on which every
+#                      inode, the mount root included, reports a creation
+#                      time of exactly the epoch: debugfs zeroes the stored
+#                      time while the image is unmounted, as image builders
+#                      do. kits/0 to kits/7 each hold one identical tree
+#                      (see epoch_kit below). A removal case claims one kit
+#                      by renaming it into its lab, so eight runs fit
+#                      between a setup and a teardown
 #   DIR/auto/point     only when systemd is running: an untriggered systemd
 #                      automount (autofs) of a tmpfs, which no test may mount
 #   DIR/fold/          only when the kernel supports ext4 case-folding: a
@@ -35,9 +43,10 @@
 # and:  SWEEP_LINUX_MOUNTS=DIR cargo test --locked --lib \
 #         execute::linux_fixtures::mounts -- --nocapture
 #
-# Nothing outside DIR, DIR.ext4, DIR.fold.ext4 and DIR.small.ext4 is created, mounted or removed, apart from
-# the transient systemd units of the automount. teardown stops those units,
-# unmounts in reverse order, detaches the loop device and removes both; it
+# Nothing outside DIR, DIR.ext4, DIR.fold.ext4, DIR.small.ext4 and
+# DIR.epoch.ext4 is created, mounted or removed, apart from the transient
+# systemd units of the automount. teardown stops those units, unmounts in
+# reverse order, detaches the loop devices and removes the images; it
 # succeeds on a partial setup and can be repeated.
 set -euo pipefail
 
@@ -53,6 +62,8 @@ dir=$(realpath -m -- "$2")
 img="$dir.ext4"
 fold="$dir.fold.ext4"
 small="$dir.small.ext4"
+epoch="$dir.epoch.ext4"
+kits=8
 
 mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
 systemd_running() { [ -d /run/systemd/system ] && command -v systemd-mount >/dev/null; }
@@ -63,12 +74,12 @@ teardown() {
   if systemd_running && mounted "$dir/auto/point"; then
     systemd-mount --umount -- "$dir/auto/point" || true
   fi
-  for m in "$dir/small" "$dir/ro" "$dir/fold" "$dir/auto/point" "$dir/anon" "$dir/stack" \
-    "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
+  for m in "$dir/epoch" "$dir/small" "$dir/ro" "$dir/fold" "$dir/auto/point" "$dir/anon" \
+    "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
     while mounted "$m"; do umount -- "$m"; done
   done
   # `mount -o loop` sets autoclear; detach explicitly in case it did not.
-  for i in "$small" "$fold" "$img"; do
+  for i in "$epoch" "$small" "$fold" "$img"; do
     if [ -e "$i" ]; then
       losetup -j "$i" -O NAME -n | while read -r loop; do
         losetup -d "$loop"
@@ -79,10 +90,32 @@ teardown() {
   if [ -d "$dir" ]; then rmdir -- "$dir"; fi
 }
 
+# One tree for the epoch removal case. Every name is one that case uses.
+epoch_kit() {
+  local k=$1
+  mkdir -p -- "$k/tree/inner" "$k/keep" "$k/deep/root" "$k/home" "$k/swap/under" "$k/spare"
+  printf 'file\n' >"$k/file"
+  printf 'pair\n' >"$k/pair-a"
+  ln -- "$k/pair-a" "$k/pair-b"
+  ln -s -- file "$k/link"
+  printf 'a\n' >"$k/tree/a"
+  printf 'leaf\n' >"$k/tree/inner/leaf"
+  printf 'child\n' >"$k/keep/child"
+  printf 'stay\n' >"$k/keep/stay"
+  printf 'x\n' >"$k/deep/root/x"
+  printf 'data\n' >"$k/home/data"
+  printf 'victim\n' >"$k/swap/under/victim"
+  printf 'replaced\n' >"$k/replaced"
+}
+
+# The creation time of `path` as the kernel reports it, in UTC; `-` when
+# the filesystem reports none.
+birth() { TZ=UTC stat -c %w -- "$1"; }
+
 setup() {
   local owner=$1
   case $owner in *:*) ;; *) echo "$0: OWNER must be uid:gid" >&2; exit 2 ;; esac
-  if [ -e "$img" ] || [ -e "$fold" ] || [ -e "$small" ] \
+  if [ -e "$img" ] || [ -e "$fold" ] || [ -e "$small" ] || [ -e "$epoch" ] \
     || { [ -e "$dir" ] && [ -n "$(ls -A -- "$dir")" ]; }; then
     echo "$0: $dir or $img already exists; run teardown first" >&2
     exit 1
@@ -98,7 +131,7 @@ setup() {
   mount --make-private -- "$dir"
 
   mkdir -p -- "$dir/tree/plain" "$dir/tree/tmp" "$dir/tree/bind" "$dir/src" "$dir/stack" \
-    "$dir/anon" "$dir/auto" "$dir/ro" "$dir/small"
+    "$dir/anon" "$dir/auto" "$dir/ro" "$dir/small" "$dir/epoch"
   printf 'plain\n' >"$dir/tree/plain/f"
   printf 'source\n' >"$dir/src/g"
   : >"$dir/tree/leaf"
@@ -123,6 +156,32 @@ setup() {
   mkfs.ext4 -q -F -I 128 -- "$small" 2>/dev/null
   mount -o loop,nosuid,nodev -- "$small" "$dir/small"
   chown -- "$owner" "$dir/small"
+
+  # ext4 whose inodes all report an epoch creation time. The kernel stamps
+  # every inode it allocates with the current time and offers no call to
+  # change it, so the stored time is zeroed on the unmounted image.
+  truncate -s 16M -- "$epoch"
+  mkfs.ext4 -q -F -- "$epoch"
+  mount -o loop,nosuid,nodev -- "$epoch" "$dir/epoch"
+  mkdir -- "$dir/epoch/kits"
+  for ((k = 0; k < kits; k++)); do epoch_kit "$dir/epoch/kits/$k"; done
+  chown -- "$owner" "$dir/epoch"
+  chown -hR -- "$owner" "$dir/epoch/kits"
+  # The fixed kits fit in memory. Keep their inode list across unmount
+  # and stream the commands without touching any sibling of the image.
+  local inodes ino
+  inodes=$(find "$dir/epoch" -xdev -printf '%i\n' | sort -un)
+  umount -- "$dir/epoch"
+  while read -r ino; do
+    printf 'set_inode_field <%s> crtime 0\nset_inode_field <%s> crtime_extra 0\n' "$ino" "$ino"
+  done <<<"$inodes" | debugfs -w -f /dev/stdin -- "$epoch" >/dev/null 2>&1
+  mount -o loop,nosuid,nodev -- "$epoch" "$dir/epoch"
+  for p in "$dir/epoch" "$dir/epoch/kits/0" "$dir/epoch/kits/0/file" "$dir/epoch/kits/0/link"; do
+    if [ "$(birth "$p")" != '1970-01-01 00:00:00.000000000 +0000' ]; then
+      echo "$0: $p reports the creation time '$(birth "$p")', not the epoch" >&2
+      false
+    fi
+  done
 
   # An automount point nothing has accessed: autofs is mounted at the point,
   # the tmpfs only when something opens it.

@@ -50,6 +50,27 @@ pub enum ConfigError {
     Io(i32),
 }
 
+impl ConfigError {
+    /// A stable name for reports (`discovery_gap` in `sweep targets`). The
+    /// errno of an I/O failure is not part of it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConfigError::NotRegular => "not_regular",
+            ConfigError::TooLarge => "too_large",
+            ConfigError::Changed => "changed",
+            ConfigError::InvalidUtf8 => "invalid_utf8",
+            ConfigError::Binding => "binding",
+            ConfigError::Dangling => "dangling",
+            ConfigError::Incomplete => "incomplete",
+            ConfigError::Inaccessible => "inaccessible",
+            ConfigError::Unsupported => "unsupported",
+            ConfigError::Environment => "environment",
+            ConfigError::Cancelled => "cancelled",
+            ConfigError::Io(_) => "io",
+        }
+    }
+}
+
 /// Points at which tests can interfere with a read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {

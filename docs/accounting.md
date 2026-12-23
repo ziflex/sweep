@@ -421,6 +421,9 @@ A scan is not a snapshot. **(Rust)** guarantees while the tree changes:
   (`changed`).
 * A directory renamed to a place the scan reaches again is read once; the
   second sighting is `already_visited` with a `changed` warning.
+* A directory renamed before the scan read it is found at its new path and
+  missing at the old one. It was read nowhere. Both paths are `unreadable`
+  (`not_scanned` after cancellation) and both parents show lower bounds.
 * Entries that vanish between listing and examination are warnings.
 * A file renamed while the scan runs may be listed under both its old and new
   name (in different directories' listings). `logical_bytes` and
@@ -440,6 +443,13 @@ A scan is not a snapshot. **(Rust)** guarantees while the tree changes:
 reports `st_size = 104857600`, `st_blocks = 32` (16 KiB); `du` agrees. `sweep`
 shows 16 KiB allocated and 100 MiB logical (`sparse_file` test; the sparse
 benchmark fixture: 200 × 64 MiB files, `du -sk` and `unique_bytes` agree).
+
+A sparse file can report a logical size close to the largest 64-bit value,
+and two of them add up to more than the type holds. **(Rust)** byte totals
+saturate at 2⁶⁴ − 1 instead of wrapping to a small number
+(`byte_totals_saturate_instead_of_wrapping`). **Limitation:** a saturated
+total is a lower bound that is not marked as one. No real volume stores
+that much, so only logical totals of sparse or synthetic files can reach it.
 
 ## APFS behaviour that a file walk cannot see
 

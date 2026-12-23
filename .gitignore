@@ -5,3 +5,5 @@
 # benchmark output written by scripts/bench.sh when run with -o
 /bench-out
 .idea/
+# Python bytecode written when the script tests run without -B
+__pycache__/

@@ -14,6 +14,7 @@ mod diagnostic_fixture;
 #[path = "../../../tests/support/theme_frames.rs"]
 mod themes;
 
+mod events;
 mod refresh;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -1468,29 +1469,37 @@ fn shutdown_wait_times_out_as_unknown() {
 
 #[test]
 fn repeated_interrupt_forces_exit_once() {
-    use crate::tui::terminal::Signal;
+    use crate::tui::terminal::{Forced, Signal};
     let held = held_after_shutdown(Duration::from_secs(3600));
     // The first signal only cancels: the session ends on its own.
     assert_eq!(held.slot.on_signal(false), Signal::Continue);
-    let Signal::Exit(Some(summary)) = held.slot.on_signal(true) else {
+    let Signal::Exit(Forced {
+        summary: Some(summary),
+        ..
+    }) = held.slot.on_signal(true)
+    else {
         panic!("a repeated signal must force exit with the summary")
     };
     assert_unknown(&summary);
     // Nobody prints it a second time.
     assert!(held.slot.finish_sweep().is_none());
-    assert_eq!(held.slot.on_signal(true), Signal::Exit(None));
+    assert_eq!(held.slot.on_signal(true), Signal::Exit(Forced::default()));
     held.release();
 }
 
 #[test]
 fn signal_during_shutdown_wait_forces_exit() {
-    use crate::tui::terminal::Signal;
+    use crate::tui::terminal::{Forced, Signal};
     let held = held_after_shutdown(Duration::from_secs(3600));
     let receipt = held.slot.begin_shutdown().unwrap();
     let (tx, waited) = bounded(1);
     let slot = held.slot.clone();
     std::thread::spawn(move || tx.send(slot.await_sweep(&receipt)));
-    let Signal::Exit(Some(summary)) = held.slot.on_signal(false) else {
+    let Signal::Exit(Forced {
+        summary: Some(summary),
+        ..
+    }) = held.slot.on_signal(false)
+    else {
         panic!("a signal during the shutdown wait must force exit")
     };
     assert_unknown(&summary);
@@ -1501,7 +1510,7 @@ fn signal_during_shutdown_wait_forces_exit() {
 
 #[test]
 fn forced_exit_prefers_an_arrived_report() {
-    use crate::tui::terminal::Signal;
+    use crate::tui::terminal::{Forced, Signal};
     let Case {
         mut t,
         entered,
@@ -1515,7 +1524,11 @@ fn forced_exit_prefers_an_arrived_report() {
     entered.recv_timeout(WAIT).unwrap();
     release.send(()).unwrap();
     finished(&mut t);
-    let Signal::Exit(Some(summary)) = slot.on_signal(true) else {
+    let Signal::Exit(Forced {
+        summary: Some(summary),
+        ..
+    }) = slot.on_signal(true)
+    else {
         panic!("the arrived report must be printed")
     };
     assert!(

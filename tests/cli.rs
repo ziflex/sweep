@@ -49,6 +49,8 @@ struct Calls {
     probes: std::sync::atomic::AtomicUsize,
     volumes: std::sync::atomic::AtomicUsize,
     terminal: std::sync::atomic::AtomicUsize,
+    /// Directories opened so far, at each read of the clock.
+    clock: std::sync::Mutex<Vec<usize>>,
 }
 
 fn fixture() -> MemFs {
@@ -171,6 +173,15 @@ impl Env {
             bytes: Vec::new(),
             cancel_on_clear: self.cancel_after_scan.then(|| cancel.clone()),
         };
+        // Each read of the clock records how many directories the run had
+        // opened by then.
+        let (clock_fs, stamps) = (self.fs.clone(), self.calls.clone());
+
+        let now = move || {
+            stamps.clock.lock().unwrap().push(clock_fs.opened().len());
+            UNIX_EPOCH + Duration::from_secs(1_767_323_045)
+        };
+
         let code = {
             let mut d = Deps {
                 platform: self.platform,
@@ -185,7 +196,7 @@ impl Env {
                     commit: "abcdef1234567890".into(),
                     ..Version::default()
                 },
-                now: UNIX_EPOCH + Duration::from_secs(1_767_323_045),
+                now: &now,
                 probe,
                 progress: self.cancel_after_scan,
                 cancel,
@@ -587,6 +598,8 @@ fn explore_validates_options_first() {
     assert!(e.err.contains("never followed"), "{}", e.err);
     assert_eq!(e.run(&["explore", "--workers", "-1"]), 2);
     assert_eq!(e.run(&["explore", "--no-theme", "--workers", "-1"]), 2);
+    assert_eq!(e.run(&["explore", "--workers", "257"]), 2);
+    assert!(e.err.contains("--workers must not exceed 256"), "{}", e.err);
     assert_eq!(e.run(&["explore", "--sort", "bogus"]), 2);
     assert_eq!(e.run(&["explore", "--min-size", "lots"]), 2);
     assert_eq!(e.run(&["explore", "--exclude", "["]), 2);
@@ -799,7 +812,12 @@ fn worker_help_and_effective_settings() {
     let auto = sweep::scanner::default_workers();
     assert!((1..=8).contains(&auto));
     for cmd in REPORTS {
-        for (value, expected) in [(None, auto), (Some("0"), auto), (Some("11"), 11)] {
+        for (value, expected) in [
+            (None, auto),
+            (Some("0"), auto),
+            (Some("11"), 11),
+            (Some("256"), 256),
+        ] {
             let mut args = vec![cmd, "~/proj", "--json"];
             if let Some(n) = value {
                 args.extend(["--workers", n]);
@@ -822,6 +840,9 @@ fn usage_errors() {
         &["bogus"],
         &["scan", "--top", "-1"],
         &["scan", "--workers", "-1"],
+        &["scan", "--workers", "257"],
+        &["files", "--workers", "100000"],
+        &["plan", "--workers", "9223372036854775807"],
         &["scan", "--exclude", "["],
         &["version", "extra"],
         &["targets", "--bogus"],
@@ -2199,7 +2220,6 @@ fn binary_linux_targets_read_configuration() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(out.stderr.is_empty());
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         let targets = v["targets"].as_array().unwrap().clone();
         assert_eq!(targets.len(), 26);
@@ -2207,9 +2227,11 @@ fn binary_linux_targets_read_configuration() {
             .into_iter()
             .map(|t| (t["id"].as_str().unwrap().to_owned(), t))
             .collect();
-        by_id
+        (by_id, String::from_utf8(out.stderr).unwrap())
     };
-    let t = run();
+
+    let (t, diagnostics) = run();
+
     if !birth {
         eprintln!("skipped: the temporary directory reports no birth time");
         return;
@@ -2222,6 +2244,9 @@ fn binary_linux_targets_read_configuration() {
     assert_eq!(t["pkg.npm"]["source"], "config");
     assert_eq!(t["pkg.npm"]["path"], path(&home.join("npmc")));
     assert_eq!(t["unix.config"]["source"], "env");
+    // Every file was read: no gap is reported, on either stream.
+    assert_eq!(diagnostics, "");
+    assert!(t.values().all(|row| row.get("discovery_gap").is_none()));
 
     // A FIFO in place of the linked file: rejected before it is opened.
     std::fs::remove_file(home.join("dots/npmrc")).unwrap();
@@ -2233,10 +2258,45 @@ fn binary_linux_targets_read_configuration() {
         0,
     )
     .unwrap();
-    let t = run();
+    let (t, diagnostics) = run();
     assert_eq!(t["pkg.npm"]["source"], "default");
     assert_eq!(t["pkg.npm"]["path"], path(&home.join(".npm")));
     assert_eq!(t["go.gopath"]["source"], "config");
+    // The fallback is disclosed: the abandoned read is named for each
+    // target that depends on it, and for no other.
+    assert_eq!(
+        diagnostics,
+        "sweep: could not read the settings of 2 targets \
+         (pkg.npm: not_regular, pkg.pnpm: not_regular): their paths are fallbacks.\n"
+    );
+
+    for (id, row) in &t {
+        let gap = matches!(id.as_str(), "pkg.npm" | "pkg.pnpm").then_some("not_regular");
+        assert_eq!(
+            row.get("discovery_gap").and_then(Value::as_str),
+            gap,
+            "{id}"
+        );
+    }
+
+    let text = bin()
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &cfg)
+        .env("PATH", &root)
+        .env("TERM", "dumb")
+        .current_dir(&root)
+        .arg("targets")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    let marked: Vec<&str> = text
+        .lines()
+        .filter(|l| l.ends_with("[not read: not_regular]"))
+        .map(|l| l.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(marked, ["pkg.npm", "pkg.pnpm"], "{text}");
+    assert!(text.ends_with("the path shown is a fallback.\n"), "{text}");
 }
 
 /// `files` on ext4 fixtures: only measured regular files are ranked, the
@@ -2671,6 +2731,25 @@ fn time_is_injectable() {
     assert_eq!(e.run(&["targets", "--json"]), 0);
     assert_eq!(e.json()["generated_at"], "2026-01-02T03:04:05Z");
     let _ = SystemTime::now();
+}
+
+/// `generated_at` is when the report was built. The clock is read once,
+/// after the scan it describes, so the stamp cannot precede
+/// `scan.started_at`.
+#[test]
+fn the_report_is_stamped_after_its_scan() {
+    for cmd in REPORTS {
+        let mut e = Env::new();
+        assert_eq!(e.run(&[cmd, "~/proj", "--json"]), 0, "{cmd}: {}", e.err);
+        let opened = e.fs.opened().len();
+        assert!(opened > 0, "{cmd} scanned nothing");
+        assert_eq!(*e.calls.clock.lock().unwrap(), [opened], "{cmd}");
+    }
+
+    // Without a scan the stamp is simply the time of the report.
+    let mut e = Env::new();
+    assert_eq!(e.run(&["targets", "--json"]), 0);
+    assert_eq!(*e.calls.clock.lock().unwrap(), [0]);
 }
 
 // ---------------------------------------------------------------- artifacts
@@ -3709,7 +3788,11 @@ fn explicit_artifacts_only_uses_working_directory_config_when_selected() {
 
         let out = cmd.args(["artifacts", "--json", "scope"]).output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        assert!(out.stderr.is_empty());
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(doc["scan"]["complete"], true);
         let rows = doc["artifacts"].as_array().unwrap();
