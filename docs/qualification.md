@@ -248,6 +248,10 @@ automount; an automount point on the path is `MountCoverage` and is never
 entered. Entries are examined with `statx(AT_SYMLINK_NOFOLLOW |
 AT_NO_AUTOMOUNT)` relative to the open directory. A filesystem that does not
 report a birth time gives weak identities (`WeakIdentity`), as on Darwin.
+So does a birth time reported as zero: live inspection keeps the
+conservative rule, unlike [deletion](execution.md#linux), and a selection
+below such a directory stays indeterminate
+([project status](../README.md#status-and-contributing)).
 
 Linux has no descriptor path spelling query. A stored name is confirmed
 when the parent directory cannot fold names:
