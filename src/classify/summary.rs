@@ -65,9 +65,9 @@ pub struct Acc {
 
 impl Acc {
     fn add(&mut self, o: &Acc) {
-        self.logical += o.logical;
-        self.allocated += o.allocated;
-        self.unique += o.unique;
+        self.logical = self.logical.saturating_add(o.logical);
+        self.allocated = self.allocated.saturating_add(o.allocated);
+        self.unique = self.unique.saturating_add(o.unique);
         self.entries += o.entries;
         self.incomplete += o.incomplete;
         self.skipped += o.skipped;
@@ -507,9 +507,11 @@ struct ArtAcc {
 
 fn node_acc(n: crate::storage::Node<'_>) -> Acc {
     let st = n.state();
-    if st.skipped() {
+
+    if !n.contributes() {
         return Acc {
-            skipped: 1,
+            skipped: u64::from(st.skipped()),
+            incomplete: u64::from(st.incomplete()),
             entries: 1,
             ..Acc::default()
         };
@@ -751,7 +753,7 @@ impl Summary {
             let g = m[k.slot()].get_or_insert_with(|| new_group(k, r.rule));
             g.artifacts += 1;
             if !covered {
-                g.inclusive_allocated += r.inclusive;
+                g.inclusive_allocated = g.inclusive_allocated.saturating_add(r.inclusive);
             }
         }
         let mut v: Vec<Group> = m.into_iter().flatten().collect();
@@ -814,7 +816,8 @@ pub fn unclassified_locations(
     let mut sub: Vec<u64> = vec![0; res.len()];
     walk(res, cls, cancelled, |v, _| {
         let n = res.node(v.node);
-        if v.primary.is_none() && !n.state().skipped() {
+
+        if v.primary.is_none() && n.contributes() {
             sub[v.node.index()] = n.allocated();
         }
         true
@@ -824,14 +827,14 @@ pub fn unclassified_locations(
         if let Some(p) = res.node(NodeId::from_index(i)).parent() {
             debug_assert!(p.index() < i);
             let v = sub[i];
-            sub[p.index()] += v;
+            sub[p.index()] = sub[p.index()].saturating_add(v);
         }
     }
     // Tree tops are the entries without a parent; their sums cover all.
     let total: u64 = (0..res.len())
         .filter(|&i| res.node(NodeId::from_index(i)).parent().is_none())
         .map(|i| sub[i])
-        .sum();
+        .fold(0, u64::saturating_add);
     let min_size = min_size.max(total / 4096);
     let mut rows = Vec::new();
     for i in 0..res.len() {

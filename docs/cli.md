@@ -249,7 +249,7 @@ Unreadable locations can leave an incomplete report even on exit 0.
 | `--json` | scan, files, artifacts, plan, targets, disk | Emit [schema v1](json-output.md) on stdout. Bare `sweep --json` uses scan. |
 | `--exclude GLOB` | scan, explore, files, artifacts, plan | Skip matching entries during traversal. Repeat for more patterns. |
 | `--cross-devices` | Same five on macOS | Enter other filesystems. Review still checks boundaries. |
-| `--workers N` | scan, explore, files, artifacts, plan | Concurrent directory reads. Omitted or `0` uses the available CPU count clamped to 1–8. |
+| `--workers N` | scan, explore, files, artifacts, plan | Concurrent directory reads, at most 256. Omitted or `0` uses the available CPU count clamped to 1–8. A negative or larger value is a usage error (exit 2). |
 | `--no-progress` | scan, files, artifacts, plan | Suppress progress on terminal stderr. Progress is already off for `TERM=dumb` and redirected stderr. |
 | `--sort allocated` or `--sort logical` | scan, files, artifacts, explore | Order by size or set the explorer's initial measure. Default is allocated. |
 | `--min-size SIZE` | scan, files, artifacts, plan, explore | Filter displayed entries. Files starts at 100 MB, other commands at zero. |

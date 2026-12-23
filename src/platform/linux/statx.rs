@@ -47,6 +47,14 @@ pub(crate) const REQUIRED: StatxFlags = StatxFlags::TYPE
     .union(StatxFlags::SIZE)
     .union(StatxFlags::BLOCKS);
 
+/// Fields one record must report before its zero creation time counts as
+/// the epoch: the creation time itself and the fields every later check
+/// compares with it.
+const EPOCH_EVIDENCE: StatxFlags = StatxFlags::BTIME
+    .union(StatxFlags::NLINK)
+    .union(StatxFlags::MTIME)
+    .union(StatxFlags::CTIME);
+
 /// A `statx` timestamp.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Time {
@@ -115,6 +123,17 @@ impl Record {
     /// provider recognizes autofs by its filesystem type instead.
     pub(crate) fn automount_trigger(&self) -> bool {
         StatxAttributes::from_bits_retain(self.attributes).contains(StatxAttributes::AUTOMOUNT)
+    }
+
+    /// The kernel reported a creation time of exactly the epoch, in the same
+    /// record as the link count and the modification and change times.
+    ///
+    /// The returned mask is the evidence. A record without `STATX_BTIME`
+    /// reports no creation time at all, so its zero is never this evidence
+    /// (docs/execution.md, *Epoch creation times*).
+    pub(crate) fn epoch_birth(&self) -> bool {
+        StatxFlags::from_bits_retain(self.mask).contains(EPOCH_EVIDENCE)
+            && self.btime == Time::default()
     }
 }
 
@@ -186,9 +205,8 @@ pub(crate) fn meta_of(r: &Record) -> Result<(Meta, u64), FsError> {
         atime: time(StatxFlags::ATIME, r.atime),
         ctime: time(StatxFlags::CTIME, r.ctime),
         btime: time(StatxFlags::BTIME, r.btime),
-        // Nothing on Linux consumes it; a genuine epoch birth stays weak,
-        // which is conservative.
-        epoch_birth: false,
+        // The mask is the evidence: a zero outside it stays unavailable.
+        epoch_birth: r.epoch_birth(),
         mount_point: false,
     };
     Ok((meta, r.mnt_id))
@@ -310,18 +328,61 @@ pub(crate) mod tests {
         );
     }
 
-    /// Never the change time, never an epoch claim.
+    /// Never the change time, never an epoch claim: only a reported zero
+    /// is the epoch, and the identity stays weak either way.
     #[test]
     fn missing_birth_time_is_the_weak_sentinel() {
         let (m, _) = meta_of(&without(record(Kind::File, 1), StatxFlags::BTIME)).unwrap();
         assert_eq!(m.btime, 0);
         assert_eq!(m.ctime, 4_000_000_040);
         assert!(!m.epoch_birth);
-        let mut r = record(Kind::Dir, 1);
-        r.btime = Time::default();
-        let (m, _) = meta_of(&r).unwrap();
-        assert_eq!(m.btime, 0);
-        assert!(!m.epoch_birth, "a reported epoch birth stays weak on Linux");
+
+        for kind in [Kind::Dir, Kind::File, Kind::Symlink] {
+            let mut r = record(kind, 1);
+            r.btime = Time::default();
+            let (m, _) = meta_of(&r).unwrap();
+            assert_eq!(m.btime, 0);
+            assert!(m.epoch_birth, "{kind:?}: the kernel reported the epoch");
+
+            let (m, _) = meta_of(&without(r, StatxFlags::BTIME)).unwrap();
+            assert!(m.btime == 0 && !m.epoch_birth, "{kind:?}");
+
+            let (m, _) = meta_of(&without(r, StatxFlags::CTIME)).unwrap();
+            assert!(
+                !m.epoch_birth,
+                "{kind:?}: an incomplete record is no evidence"
+            );
+        }
+    }
+
+    /// Only a record that reports the creation time, and the fields later
+    /// checks compare with it, can turn a zero into the epoch.
+    #[test]
+    fn reported_epoch_needs_the_whole_mask() {
+        let epoch = || {
+            let mut r = record(Kind::Dir, 1);
+            r.btime = Time::default();
+            r
+        };
+
+        assert!(
+            !record(Kind::Dir, 1).epoch_birth(),
+            "a later creation time is not the epoch"
+        );
+        assert!(epoch().epoch_birth());
+
+        for bit in [
+            StatxFlags::BTIME,
+            StatxFlags::NLINK,
+            StatxFlags::MTIME,
+            StatxFlags::CTIME,
+        ] {
+            assert!(!without(epoch(), bit).epoch_birth(), "{bit:?}");
+        }
+
+        let mut later = epoch();
+        later.btime = Time { sec: 0, nsec: 1 };
+        assert!(!later.epoch_birth(), "one nanosecond is not the epoch");
     }
 
     /// The automount attribute is not an observation of size, so it never

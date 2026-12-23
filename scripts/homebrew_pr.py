@@ -15,6 +15,13 @@ from release_homebrew import (FORMULA, MAIN, REPO, VERSION, api, formula, git, p
 
 PREFIX = "automation/homebrew/v"
 BOT = "github-actions[bot]"
+# Everything Homebrew loads from this repository once it is tapped: formulae
+# (in the first of these directories that exists, else the root), casks,
+# external commands, aliases and the tap's own tables. Pathspecs.
+TAP = ("Formula", "HomebrewFormula", "Casks", "cmd", "Aliases", "audit_exceptions",
+       "style_exceptions", "formula_renames.json", "cask_renames.json", "tap_migrations.json",
+       "pypi_formula_mappings.json", "synced_versions_formulae.json",
+       "disabled_new_usr_local_relocation_formulae.json", ":(glob)*.rb")
 WEB = f"https://github.com/{REPO}"
 # The validation job of each platform and its test step, as named in homebrew.yml.
 JOB = "validate"
@@ -95,6 +102,10 @@ def needs_update(current, release):
 def only_formula(repo, base, head):
     changed = git(repo, "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, head)
     return changed == FORMULA.encode() + b"\0"
+
+
+def tap_changes(repo, old, new):
+    return git(repo, "diff", "--no-renames", "--name-only", old, new, "--", *TAP)
 
 
 def check_diff(repo, base, head, release):
@@ -385,9 +396,11 @@ def check_pr(repo):
     require(len(bases) == 1, "ambiguous PR base")
     if not only_formula(repo, bases[0], head):
         print("Running full CI")
-        if git(repo, "diff", "--name-only", bases[0], head, "--", FORMULA):
-            require(api(f"pulls/{pr_number}")["user"]["login"] != BOT,
-                    "automated formula proposal contains other changes")
+        # Full CI never inspects tap files, so they may change only alone, as
+        # the formula reviewed below. This holds for every author. A branch
+        # that carries the bytes main already has changes nothing.
+        require(not tap_changes(repo, bases[0], head) or not tap_changes(repo, tip, head),
+                "tap files changed together with other changes, or beyond the formula")
         return
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print("only=true", file=output)

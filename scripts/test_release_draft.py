@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline controls for the release draft. Synthetic packages, simulated GitHub."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import io
 import json
@@ -554,22 +554,80 @@ class Draft(Release):
 
 
 class Command(Release):
-    def main(self, github=None, **env):
-        github = github or self.github
+    def step(self, github, *step, **env):
+        """One run of the command. Returns its status, output and output directory."""
         summary = self.temp / "summary"
         summary.write_text("")
         env = {"GITHUB_REPOSITORY": REPO, "GITHUB_REF_NAME": TAG, "GITHUB_REF": f"refs/tags/{TAG}",
                "QUALIFIED": json.dumps(self.qualified), "GITHUB_STEP_SUMMARY": str(summary), **env}
         self.outputs += 1
-        args = ["release_draft", "--artifacts", str(self.artifacts), "--output",
-                str(self.temp / f"command-{self.outputs}")]
+        output = self.temp / f"command-{self.outputs}"
+        args = ["release_draft", "--artifacts", str(self.artifacts), "--output", str(output),
+                *map(str, step)]
         with (patch.dict(os.environ, env), patch("sys.argv", args),
               patch.object(release_draft, "run_gh", github),
               redirect_stdout(io.StringIO()) as out):
             status = release_draft.main()
         self.assertEqual(out.getvalue(), summary.read_text())
         self.assertNotIn(str(self.temp), out.getvalue())
-        return status, out.getvalue()
+        return status, out.getvalue(), output
+
+    def main(self, github=None, **env):
+        """Both steps of the release job: assemble for attestation, then draft."""
+        github = github or self.github
+        calls = len(github.calls)
+        status, out, attested = self.step(github, "--assemble", **env)
+        self.assertEqual(len(github.calls), calls)
+        if status:
+            return status, out
+        self.assertIn("No GitHub call was made", out)
+        status, out, _ = self.step(github, "--attested", attested, **env)
+        return status, out
+
+    def test_the_draft_holds_the_attested_bytes(self):
+        _, _, attested = self.step(self.github, "--assemble")
+        names = sorted(archive.asset_names(VERSION))
+        self.assertEqual(sorted(os.listdir(attested)), names)
+        original = (attested / SUMS).read_bytes()
+
+        def changed(data):
+            (attested / SUMS).write_bytes(data)
+
+        def extra():
+            (attested / "extra").write_bytes(b"")
+
+        def missing():
+            (attested / SUMS).unlink()
+
+        def linked():
+            (attested / SUMS).unlink()
+            (attested / SUMS).symlink_to(self.temp / "sums")
+
+        (self.temp / "sums").write_bytes(original)
+        for change in (lambda: changed(original + b"\n"), lambda: changed(original[:-1] + b"x"),
+                       extra, missing, linked):
+            with self.subTest(change=change):
+                change()
+                status, out, _ = self.step(self.github, "--attested", attested)
+                self.assertEqual(status, 1)
+                self.assertIn("FAIL · attested files differ from the release files. "
+                              "This job did not attempt", out)
+                for name in os.listdir(attested):
+                    if name not in names:
+                        (attested / name).unlink()
+                (attested / SUMS).unlink(missing_ok=True)
+                changed(original)
+        self.assertEqual(self.github.calls, [])
+        status, out, _ = self.step(self.github, "--attested", attested)
+        self.assertEqual((status, len(self.github.writes)), (0, 1))
+
+    def test_one_step_must_be_named(self):
+        for step in ((), ("--assemble", "--attested", self.temp)):
+            with self.subTest(step=step), redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as stopped:
+                self.step(self.github, *step)
+            self.assertEqual(stopped.exception.code, 2)
+        self.assertEqual(self.github.calls, [])
 
     def test_draft_is_reported_for_manual_publication(self):
         status, out = self.main()
@@ -729,6 +787,10 @@ class Workflows(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read\n", header)
         writer = jobs[jobs.index("\n  draft:\n"):]
         self.assertIn("contents: write", writer)
+        # Every write scope of the workflow belongs to that job.
+        self.assertEqual(re.findall(r"\S+: write", release),
+                         ["attestations: write", "contents: write", "id-token: write"])
+        self.assertNotIn(": write", jobs[:jobs.index("\n  draft:\n")])
         self.assertIn("needs: package", writer)
         self.assertNotIn("if:", writer.split("steps:")[0])
         self.assertNotIn(": write", package)
@@ -775,6 +837,21 @@ class Workflows(unittest.TestCase):
                 header = self.texts[workflow].split("\n  draft:\n")[1].split("    steps:\n")[0]
                 self.assertIn(f"    environment:\n      name: {name}\n      deployment: false\n",
                               header)
+
+    def test_files_are_attested_before_the_draft_exists(self):
+        writer = self.texts["release.yml"].split("\n  draft:\n")[1]
+        assemble, attest, draft = (writer.index(text) for text in (
+            "scripts/release_draft.py --assemble",
+            "uses: actions/attest-build-provenance@",
+            '--attested "$RUNNER_TEMP/attested"'))
+        self.assertLess(assemble, attest)
+        self.assertLess(attest, draft)
+        self.assertIn("subject-path: ${{ runner.temp }}/attested/*\n", writer)
+        self.assertIn('--output "$RUNNER_TEMP/attested"', writer[assemble:attest])
+        # Only the step that calls GitHub holds the token.
+        self.assertEqual(writer.count("GH_TOKEN"), 1)
+        self.assertGreater(writer.index("GH_TOKEN"), attest)
+        self.assertEqual(writer.count("scripts/release_draft.py"), 2)
 
     def test_tag_commit_is_what_gets_packaged(self):
         release = self.texts["release.yml"]

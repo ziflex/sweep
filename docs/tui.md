@@ -326,8 +326,11 @@ count cannot tell you how many bytes are missing.
 ![The pending read and the completed Diagnostics summary at 40×10 in Mono](screens/diagnostics-40x10.png)
 
 After the scan, press **e** in any ordinary browsing view. Overview shows
-the shortcut when there are issues or incomplete results. A clean scan
-has an empty summary. Cargo Review keeps its own **D** diagnostics.
+the shortcut for issues, incomplete results or target fallbacks. When Sweep
+could not read a target setting, **d** on the summary lists every affected
+target and reason for this scan. This includes explicit paths because
+classification also uses the registry. Fallbacks do not change scan coverage.
+Cargo Review keeps its own **D** diagnostics.
 
 1. Choose **All issues** or one cause and press Enter. To narrow the list
    first, press **f** on the summary, choose a requested root and press
@@ -416,7 +419,7 @@ unavailable and never starts preparation.
 | ← h Backspace | parent directory (from a top-level location: overview) |
 | `[` `]` | previous / next requested location |
 | `e` while browsing | open [scan Diagnostics](#scan-diagnostics) |
-| In Diagnostics | `f` choose a root · Enter list or reveal · `i` full record · Esc back |
+| In Diagnostics | `d` target fallbacks · `f` choose a root · Enter list or reveal · `i` full record · Esc back |
 | Tab Shift+Tab · `1`–`7` | views: overview, explorer, largest files, selection, search, artifacts, review |
 | `m` | measure: allocated → logical → unique |
 | `s` / `S` | sort key (size, name, modified, entries, type) / reverse |
@@ -496,8 +499,10 @@ for your system before use.
    1970 can pass when macOS [explicitly reports the epoch](execution.md#epoch-creation-times).
    Modification time can differ. Sweep verifies the evidence again after
    confirmation, including for a scanned folder containing a marked child.
-   On Linux there is no epoch exception. A filesystem without creation
-   times, such as ext4 formatted with 128-byte inodes, cannot pass.
+   On Linux the same date passes when `statx` [reports it](execution.md#linux),
+   as on images built with zeroed inode times, for folders above the scan
+   too when they are on ext4. A filesystem without creation times, such
+   as ext4 formatted with 128-byte inodes, cannot pass.
 
    **Read-only folder** means the scan found no write bits on a folder
    that would need to lose a child. For example, if you mark `build` and
@@ -746,6 +751,44 @@ If Sweep could list a file but could not read its metadata, Explorer,
 Search and Selection show `!` and `unknown` with blank bar and percentage
 cells. A measured empty file shows `0 B`.
 
+### Who changes the state
+
+`App::update(message, time)` is the only place the explorer's state
+changes after `App::start` requests the first scan. It reads no clock and
+performs no I/O. The runtime owns the threads, channels, cancellation
+tokens and the terminal. It turns what they report into messages and
+carries out what the state asks for.
+
+| Into the state | From |
+|---|---|
+| Key, paste, resize | the input thread, stamped when read |
+| Tick, signal | timers and the signal listener |
+| Driver event, progress | the scan driver, with its generation |
+| Answer, live event | the query and inspection workers |
+| Sweep event | the Sweep worker's progress and completion, its controller, and each frame that reached the terminal |
+| Lost | a worker that disappeared |
+
+A drawn frame is an observation, not input. It records what the terminal
+shows and when, so a key typed before that frame cannot act on it. It does
+not move the display clock, so drawing never changes the next frame.
+
+Two things leave the state:
+
+- **Effects** are a list of cloneable requests: start or cancel a scan,
+  run a query, inspect, quit.
+- **The Sweep action** is one slot that the controller empties once. It
+  is not an effect because a confirmed action carries the confirmation
+  token, which has no `Clone` and must never exist twice. The action also
+  holds everything its job reads (the scan, the bound selection, the
+  prepared request), so the controller reads no state to build the job.
+
+Before it starts a job the controller asks the state whether it still
+stands behind the action, and before it ends one it asks whether the
+completion answers the job the state waits for. Both questions take a
+shared reference. The [source guard](../tests/readonly.rs) lists the four
+entry points, the questions and the two fields the runtime may read, and
+fails on any other use, write or mutable borrow.
+
 ## Scanner integration
 
 ```
@@ -950,7 +993,14 @@ to find a listed file even when its size is unknown.
   while unwinding and after a partially completed initialisation; the panic
   hook only for a panic **on the owner thread** (restore, then the previous
   hook prints the message on the normal screen); `TuiSlot::emergency_restore`
-  before a forced exit on a second termination signal.
+  before a forced exit on a second termination signal. That exit has no
+  session left to report for it, so `TuiSlot::on_signal` hands the signal
+  listener what the session recorded: the listener prints an unclaimed Sweep
+  summary, then each internal error as `sweep: recovered internal error: …`,
+  a terminal that could not be restored among them, and exits 130.
+  With nothing pending it never touches stderr. Otherwise it gives one
+  writer up to one second to deliver the messages. If stderr is blocked,
+  the report can be partial or missing and the process still exits 130.
 * **Failure classes.**
 
   | Failure | Terminal | Report |
@@ -1045,7 +1095,9 @@ Use `tui::Harness` with the real runtime, `Engine<MemFs>` and ratatui
 `Deps::interactive` there. It could put the developer's terminal in raw mode.
 Exercise shutdown with discovery, scans, follow-up work and queries blocked,
 stopped driver and query threads, and repeated runtimes. Keep pure Review
-cases in [Miri](miri.md) and runtime cases in the sanitizer gate.
+and Sweep event cases in [Miri](miri.md) and runtime cases in the sanitizer
+gate. A Sweep event case builds its replies and chooses its times, and
+needs no runtime, worker or wall clock.
 Regenerate screens deliberately with `UPDATE_GOLDEN=1 cargo test --locked --test tui`
 and review every changed frame.
 

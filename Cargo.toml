@@ -14,6 +14,8 @@ publish = ["crates-io"]
 include = [
     "/src/", "/build.rs", "/LICENSE", "/README-crates.md", "/Cargo.lock",
     "/tests/", "/benches/", "/examples/",
+    # The read-only guards load these files from the unpacked crate.
+    "/docs/architecture.md", "/clippy.toml",
     # Tests compile these references into the library test harness.
     "/docs/classification.md", "/docs/policy.md", "/docs/research/sources.md",
 ]

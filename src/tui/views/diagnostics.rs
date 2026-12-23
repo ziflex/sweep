@@ -73,10 +73,22 @@ pub(in crate::tui) fn details(app: &App) -> Vec<String> {
     let Some(data) = app.data.as_ref() else {
         return Vec::new();
     };
+    let width = usize::from(app.size.0.saturating_sub(2));
+
+    if app.diagnostics.page == Page::Fallbacks {
+        let mut lines = Vec::new();
+
+        for gap in data.fallbacks() {
+            let row = format!("{} · {}", gap.id, gap.reason.as_str());
+            lines.extend(super::details::wrap(&row, width));
+        }
+
+        return lines;
+    }
+
     let Some(r) = app.diagnostics.selected(data) else {
         return Vec::new();
     };
-    let width = usize::from(app.size.0.saturating_sub(2));
     let mut lines = Vec::new();
     let mut add = |s: &str| lines.extend(super::details::wrap(s, width));
     add(impact(r));
@@ -396,11 +408,18 @@ fn content(app: &App, t: Theme, w: usize) -> (Vec<Line<'static>>, String, String
             }
             (state.issues, rows.len())
         }
-        Page::Details => {
-            let Some(r) = state.selected(data) else {
-                return (lines, root, String::new());
+        Page::Fallbacks | Page::Details => {
+            let scope = if state.page == Page::Fallbacks {
+                lines.push(context("Target fallbacks · settings not read"));
+                "All discovered targets".to_owned()
+            } else {
+                let Some(r) = state.selected(data) else {
+                    return (lines, root, String::new());
+                };
+                lines.push(context(r.cause().label()));
+                format!("Issue {} / {}", state.issues.index + 1, rows.len())
             };
-            lines.push(context(r.cause().label()));
+
             let parts = details(app);
             let last = (state.scroll + height).min(parts.len());
             let position = format!("{}–{} / {}", state.scroll + 1, last, parts.len());
@@ -411,11 +430,7 @@ fn content(app: &App, t: Theme, w: usize) -> (Vec<Line<'static>>, String, String
                     .take(height)
                     .map(|s| Line::from(format!(" {s}"))),
             );
-            return (
-                lines,
-                format!("Issue {} / {}", state.issues.index + 1, rows.len()),
-                position,
-            );
+            return (lines, scope, position);
         }
     };
     let end = (cursor.offset + height).min(len);
@@ -448,7 +463,7 @@ fn content(app: &App, t: Theme, w: usize) -> (Vec<Line<'static>>, String, String
                 style.finish(Line::from(format!("{prefix}{path}")), w)
             }
             Page::Issues => issue_line(&index.records[rows[i]], w, focused, t),
-            Page::Details => break,
+            Page::Details | Page::Fallbacks => break,
         };
         lines.push(line);
     }
@@ -479,7 +494,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect) -> Line
     let room = w.saturating_sub(text::width(&position) + 2);
     let status = if let Phase::Failed(reason) = &app.phase
         && app.diagnostics.root.is_some()
-        && app.diagnostics.page != Page::Details
+        && !app.diagnostics.page.scrollable()
     {
         // The header already reports an incomplete refresh. Keep the
         // filter visible even when its path needs the entire status row.
@@ -508,7 +523,7 @@ pub(super) fn hints(app: &App) -> Vec<Hint> {
         let can_move = state.page != Page::Causes || !groups.all.is_empty();
         if can_move {
             keys.push(
-                if state.page == Page::Details {
+                if state.page.scrollable() {
                     hint("↑↓ scroll")
                 } else {
                     hint("↑↓ move")
@@ -518,6 +533,10 @@ pub(super) fn hints(app: &App) -> Vec<Hint> {
         }
         match state.page {
             Page::Causes => {
+                if !data.fallbacks().is_empty() {
+                    keys.push(hint("d target fallbacks").compact("d targets").essential());
+                }
+
                 if !groups.all.is_empty() {
                     keys.push(hint("Enter list").essential());
                 }
@@ -526,6 +545,7 @@ pub(super) fn hints(app: &App) -> Vec<Hint> {
                 }
             }
             Page::Roots => keys.push(hint("Enter choose").essential()),
+            Page::Fallbacks => {}
             Page::Issues | Page::Details => {
                 if let Some(r) = state.selected(data)
                     && matches!(r.source, Source::Node(_))

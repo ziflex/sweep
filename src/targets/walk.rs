@@ -87,8 +87,14 @@ pub(crate) fn check(stop: &dyn Fn() -> bool) -> Result<(), Error> {
 /// The comparable part of an entry's metadata. An entry without a birth
 /// time, inode number, change or modification time cannot be bound
 /// strongly: the observation is incomplete, never weaker.
+///
+/// A zero birth time is missing unless the platform observed the epoch
+/// explicitly ([`Meta::epoch_birth`]: Linux `statx` with `STATX_BTIME` in
+/// the returned mask). The flag takes part in every comparison of stamps.
 pub(crate) fn stamp(mut m: Meta) -> Result<Meta, Error> {
-    if m.btime == 0 || m.ino == 0 || m.ctime == 0 || m.mtime == 0 {
+    let birth_missing = m.btime == 0 && !m.epoch_birth;
+
+    if birth_missing || m.ino == 0 || m.ctime == 0 || m.mtime == 0 {
         return Err(Error::Incomplete);
     }
     m.atime = 0;

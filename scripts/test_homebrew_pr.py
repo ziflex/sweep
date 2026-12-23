@@ -791,22 +791,75 @@ class Review(Remote):
                 self.check()
             git(self.repo, "checkout", "-q", "--detach", self.pulls[1]["head"]["sha"])
 
+    def pull(self, number, files, *, start=None):
+        """A maintainer's pull request from `start` (default: current main)."""
+        git(self.repo, "checkout", "-q", "--detach", start or pr.fetch(self.repo, MAIN))
+        for path, data in files.items():
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            git(self.repo, "add", path)
+        git(self.repo, "-c", "user.name=Maintainer", "-c", "user.email=m@example.invalid",
+            "commit", "-qm", "Implementation")
+        # The lab's own remote: a later variant replaces the earlier head.
+        git(self.repo, "push", "-q", "origin", f"+HEAD:refs/pull/{number}/head")
+
     def test_implementation_and_mixed_diffs_require_full_ci(self):
         self.propose()
         self.assertEqual(self.check(), "only=true\n")
         self.edit({"extra\nfile": b"change"})
-        with self.assertRaisesRegex(Failure, "other changes"):
-            self.check()
-        self.assertEqual(self.output.read_text(), "")
-        self.pulls[1]["user"]["login"] = "maintainer"
-        self.assertEqual(self.check(), "")
+        # A formula beside another change skips formula review, so it fails
+        # whoever opened the pull request.
+        for author in (self.pulls[1]["user"]["login"], "maintainer"):
+            self.pulls[1]["user"]["login"] = author
+            with self.assertRaisesRegex(Failure, "other changes"):
+                self.check()
+            self.assertEqual(self.output.read_text(), "")
         # An ordinary implementation PR from the same base.
-        (self.repo / "checker.py").write_text("updated")
-        git(self.repo, "add", "checker.py")
-        git(self.repo, "-c", "user.name=Maintainer", "-c", "user.email=m@example.invalid",
-            "commit", "-qm", "Implementation")
-        git(self.repo, "push", "-q", "origin", "HEAD:refs/pull/2/head")
+        self.pull(2, {"checker.py": b"updated"})
         self.assertEqual(self.check(2), "")
+
+    def test_tap_files_change_only_in_a_formula_proposal(self):
+        other = release("0.9.0").ruby
+        tap = ("Formula/other.rb", "HomebrewFormula/sweep.rb", "Casks/sweep.rb",
+               "cmd/brew-sweep.rb", "Aliases/sw", "audit_exceptions/list.json",
+               "style_exceptions/list.json", "formula_renames.json", "cask_renames.json",
+               "tap_migrations.json", "pypi_formula_mappings.json",
+               "synced_versions_formulae.json",
+               "disabled_new_usr_local_relocation_formulae.json", "sweep.rb")
+        self.assertEqual({path.split("/")[0] for path in tap} - {"sweep.rb"},
+                         set(pr.TAP) - {":(glob)*.rb"})
+        for number, path in enumerate(tap, start=2):
+            for files in ({path: other}, {path: other, "checker.py": b"updated"}):
+                with self.subTest(path=path, files=len(files)):
+                    self.pull(number, files)
+                    with self.assertRaisesRegex(Failure, "tap files"):
+                        self.check(number)
+                    self.assertEqual(self.output.read_text(), "")
+        # The same names elsewhere are not tap files.
+        self.pull(99, {"docs/Formula/sweep.rb": other, "scripts/cmd/brew-sweep.rb": other,
+                       "tests/sweep.rb": other, "Formulas.md": b"notes"})
+        self.assertEqual(self.check(99), "")
+
+    def test_a_branch_that_carries_the_formula_of_main_passes(self):
+        self.checkout()
+        before = rev(self.repo, "HEAD")
+        current = release("0.8.0").ruby
+        self.advance(FORMULA, current)
+        # Not merged from main: the same bytes, committed beside other work.
+        self.pull(2, {FORMULA: current, "checker.py": b"updated"}, start=before)
+        self.assertEqual(self.check(2), "")
+        # One changed byte is a change to the tap, as is removing the formula.
+        self.pull(3, {FORMULA: current + b"\n", "checker.py": b"updated"}, start=before)
+        with self.assertRaisesRegex(Failure, "tap files"):
+            self.check(3)
+        self.pull(4, {"checker.py": b"updated"})
+        git(self.repo, "rm", "-q", FORMULA)
+        git(self.repo, "-c", "user.name=Maintainer", "-c", "user.email=m@example.invalid",
+            "commit", "-qm", "Remove")
+        git(self.repo, "push", "-q", "origin", "HEAD:refs/pull/4/head")
+        with self.assertRaisesRegex(Failure, "tap files"):
+            self.check(4)
 
 
 if __name__ == "__main__":

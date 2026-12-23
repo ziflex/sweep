@@ -1200,6 +1200,111 @@ fn unverifiable_ancestry_blocks_only_its_group() {
     }
 }
 
+/// A zero creation time above a tree identifies a directory only with
+/// the scan's own record that the provider reported it. The record is
+/// positional: it never covers another entry of the chain.
+#[test]
+fn a_reported_epoch_above_a_tree_needs_the_scan_record() {
+    let dir = Meta {
+        dev: 1,
+        ino: 1,
+        btime: 1,
+        kind: Kind::Dir,
+        mode: 0o755,
+        ..Meta::default()
+    };
+    let file = Meta {
+        ino: 2,
+        kind: Kind::File,
+        nlink: 1,
+        ..dir
+    };
+    let weak = AllocId {
+        dev: 1,
+        ino: 98,
+        btime: 0,
+    };
+
+    let review = |chain: &[AllocId], epochs: Option<&[bool]>| {
+        let mut b = ScanBuilder::new();
+        let root = b.add_tree(b"/fixture", &dir, State::Scanned).unwrap();
+        b.root_parents.insert(root, chain.into());
+
+        if let Some(epochs) = epochs {
+            b.root_parent_epochs.insert(root, epochs.into());
+        }
+
+        let f = b
+            .add_children(
+                root,
+                [ChildSpec {
+                    name: b"f",
+                    kind: Kind::File,
+                    meta: Some(&file),
+                    state: State::Scanned,
+                }],
+            )
+            .unwrap();
+        let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+        let recorded: Vec<bool> = (0..chain.len() + 1)
+            .map(|depth| scan.root_parent_epoch(root, depth))
+            .collect();
+        let marks = Selection::capture(&scan, 1, &[f].into());
+        let prepared = Request::prepare_with(
+            scan.clone(),
+            marks,
+            Protection::Linux,
+            &CancelToken::new(),
+            |_| {},
+        );
+        let parent = parent_id(&scan, scan.node(root));
+
+        (prepared, parent, recorded)
+    };
+
+    let above = |prepared: Result<Preparation, InspectionFailure>| {
+        let Ok(Preparation::Blocked(blocked)) = prepared else {
+            panic!("an unrecorded epoch above the tree was approved")
+        };
+        let finding = &blocked.groups[0].findings[0];
+
+        assert_eq!(
+            (finding.error, finding.source),
+            (Error::Incomplete, CheckSource::Enclosing(None))
+        );
+    };
+
+    // The second directory up reported the epoch.
+    let (prepared, parent, recorded) = review(&[TOP, weak], Some(&[false, true]));
+    assert!(matches!(prepared, Ok(Preparation::Ready(_))));
+    assert_eq!(parent, Ok(TOP));
+    assert_eq!(recorded, [false, true, false]);
+
+    // No record, a record for another position, and a record cut short.
+    for epochs in [None, Some(&[true, false][..]), Some(&[false][..])] {
+        let (prepared, parent, recorded) = review(&[TOP, weak], epochs);
+        above(prepared);
+        assert_eq!(parent, Ok(TOP), "the strong parent still names the tree");
+        assert_eq!(recorded, [false; 3], "{epochs:?}");
+    }
+
+    // A record never turns a strong identity into an epoch claim.
+    let (prepared, _, recorded) = review(&[TOP, TOP], Some(&[true, true]));
+    assert!(matches!(prepared, Ok(Preparation::Ready(_))));
+    assert_eq!(recorded, [false; 3]);
+
+    // The immediate parent: with the record it names the tree, without it
+    // the tree has no namespace key.
+    let (prepared, parent, recorded) = review(&[weak, TOP], Some(&[true, false]));
+    assert!(matches!(prepared, Ok(Preparation::Ready(_))));
+    assert_eq!(parent, Ok(weak));
+    assert_eq!(recorded, [true, false, false]);
+
+    let (prepared, parent, _) = review(&[weak, TOP], None);
+    assert_eq!(parent, Err(Error::Incomplete));
+    above(prepared);
+}
+
 #[test]
 fn home_protection_matches_identity_or_enclosing_path() {
     let dir = Meta {
@@ -1404,8 +1509,10 @@ fn epoch_directory_review_partitions_only_unverified_groups() {
     }
 }
 
+// A link carries the evidence only from a provider that reports its
+// creation time in the same record (Linux). macOS providers never do.
 #[test]
-fn only_attested_epoch_files_and_directories_are_reviewable() {
+fn only_attested_epoch_entries_are_reviewable() {
     let dir = Meta {
         dev: 1,
         ino: 1,
@@ -1435,8 +1542,9 @@ fn only_attested_epoch_files_and_directories_are_reviewable() {
             let result =
                 Request::prepare_with(scan, marks, Protection::Darwin, &CancelToken::new(), |_| {})
                     .unwrap();
-            if epoch_birth && matches!(kind, Kind::File | Kind::Dir) {
-                assert!(matches!(result, Preparation::Ready(_)));
+
+            if epoch_birth && matches!(kind, Kind::File | Kind::Dir | Kind::Symlink) {
+                assert!(matches!(result, Preparation::Ready(_)), "{kind:?}");
                 continue;
             }
             let Preparation::Blocked(blocked) = result else {

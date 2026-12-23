@@ -451,6 +451,78 @@ fn a_missing_birth_time_makes_the_observation_incomplete() {
     );
 }
 
+/// A zero birth time binds only with the platform's explicit observation
+/// of the epoch. The flag is part of the stamp, so losing it is a change.
+#[test]
+fn a_reported_epoch_birth_time_binds() {
+    let epoch = |m: &mut Meta| {
+        m.btime = 0;
+        m.epoch_birth = true;
+    };
+
+    for (path, at) in [
+        ("/home/u/.config/app.env", "/home/u/.config/app.env"),
+        ("/home/u/.config/app.env", "/home"),
+        ("/home/u/.config/app.env", "/"),
+        ("/home/u/.config/absent", "/home/u/.config"),
+    ] {
+        let f = tree();
+        f.set(at, epoch);
+        let got = read(&f, path).unwrap();
+        assert_eq!(got.text.is_some(), !path.ends_with("absent"), "{at}");
+    }
+
+    // Every component at once, as on an image built with zeroed times.
+    let f = tree();
+
+    for at in ["/", "/home", "/home/u", "/home/u/.config"] {
+        f.set(at, epoch);
+    }
+
+    f.set("/home/u/.config/app.env", epoch);
+    assert_eq!(
+        text(read(&f, "/home/u/.config/app.env")).unwrap(),
+        "KEY=/value"
+    );
+
+    // The evidence disappears at each call of the observation in turn: the
+    // read is refused, never bound through a zero without its evidence.
+    let leaf = "/home/u/.config/app.env";
+    let total = {
+        let probe = tree();
+        probe.set(leaf, epoch);
+        read(&probe, leaf).unwrap();
+        probe.calls.get()
+    };
+    let mut refused = 0;
+
+    for call in 1..=total {
+        let f = tree();
+        f.set(leaf, epoch);
+        f.at(call, move |f| f.set(leaf, |m| m.epoch_birth = false));
+
+        match read(&f, leaf) {
+            Err(Error::Changed | Error::Incomplete) => refused += 1,
+            // Only after the last examination of the file.
+            Ok(got) => assert_eq!(got.text.as_deref(), Some("KEY=/value"), "{call}"),
+            Err(e) => panic!("call {call}: {e:?}"),
+        }
+    }
+
+    assert!(refused > 0);
+
+    // The flag never rescues another missing field.
+    let f = tree();
+    f.set("/home/u/.config/app.env", |m| {
+        epoch(m);
+        m.ino = 0;
+    });
+    assert_eq!(
+        read(&f, "/home/u/.config/app.env").unwrap_err(),
+        Error::Incomplete
+    );
+}
+
 /// Applies `change` at every call of a successful walk in turn: the
 /// observation reports the state before or after the change, consistently,
 /// or the change itself.

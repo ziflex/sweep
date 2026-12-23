@@ -146,6 +146,9 @@ Discovery reads configuration files through one portable walk,
    unrelated directory bookkeeping changes. A filesystem that does not
    report a birth time (Linux `statx` without `STATX_BTIME`) cannot bind:
    the read is incomplete and discovery falls back with an evidence gap.
+   A reported birth time of exactly the epoch is a birth time. On Linux
+   the returned mask tells the two apart, as on images built with zeroed
+   inode times. macOS `stat` cannot, so a zero there stays missing.
 3. Reject files above **1 MiB** and read in chunks of at most 64 KiB with
    one extra byte of capacity to detect growth. Reject length mismatches
    and invalid UTF-8. Repeat the path observation including links and
@@ -170,6 +173,20 @@ check could still cause an open side effect before descriptor rejection.
 Do not assume safety against a hostile namespace. Failed checks leave
 [qualification](qualification.md#registry-comparison) incomplete even if
 discovery can display a fallback.
+
+A fallback is disclosed. When a file that was found or selected supplies
+no answer (the read was abandoned or its setting is unsupported), every
+command that resolves targets prints one line on stderr naming the
+affected targets and the reason. The [explorer](tui.md#scan-diagnostics)
+shows the list under Diagnostics and prints the current scan's warning
+after restoring the terminal. A cancelled rescan retains the previous
+scan's warning. `sweep targets` also marks each row with
+`[not read: REASON]` and adds [`discovery_gap`](json-output.md#kind-targets-sweep-targets)
+to its JSON. The exit status does not change. A lower priority answer does
+not hide the gap, because the unread file could have overridden it. A
+missing home or an unusable environment value is an
+[omission](#discovery-without-a-home), not a failed read, and is not
+reported this way.
 
 ### Tool queries — opt-in (`--probe`)
 

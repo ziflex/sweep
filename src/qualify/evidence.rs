@@ -93,9 +93,25 @@ impl Finding {
     }
 }
 
+/// Findings, the mount samples each alias still needs, and the sources
+/// whose observation ran to its end.
 #[derive(Default)]
-pub(super) struct Evidence(Vec<Finding>, BTreeMap<(PathBuf, NodeId), [bool; 2]>);
+pub(super) struct Evidence(
+    Vec<Finding>,
+    BTreeMap<(PathBuf, NodeId), [bool; 2]>,
+    Vec<Source>,
+);
+
 impl Evidence {
+    /// Records that the observation behind `source` ran to its end. A check
+    /// of a source without this mark is never satisfied: finding nothing
+    /// only counts when something looked.
+    pub(super) fn completed(&mut self, source: Source) {
+        if !self.2.contains(&source) {
+            self.2.push(source);
+        }
+    }
+
     pub(super) fn record(&mut self, origin: Origin, reason: Reason, path: &Path) {
         // Errno values are details, not additional buckets. Keep the same
         // representative regardless of enumeration or worker order.
@@ -174,6 +190,14 @@ impl Evidence {
         }
         self.sample(root, after, Origin::FinalMounts);
         self.compare_enclosing_mounts(root, before, after);
+
+        // Both tables were read. What they lacked is a finding above.
+        if [before, after]
+            .iter()
+            .all(|table| table.is_some_and(|t| !t.is_empty()))
+        {
+            self.completed(Source::MountStatus);
+        }
     }
 
     fn compare_enclosing_mounts(
@@ -219,9 +243,12 @@ impl Evidence {
             let mut applicable = self.0.iter().filter(|f| f.origin.source() == c.source);
             let contradiction = applicable.clone().find(|f| f.contradicts(c.requirement));
             let first = applicable.next();
+            // An observation that did not finish and recorded no gap must
+            // not read as a match.
+            let observed = self.2.contains(&c.source);
             c.state = if contradiction.is_some() {
                 Q::Unsatisfied
-            } else if first.is_some() {
+            } else if first.is_some() || !observed {
                 Q::Indeterminate
             } else {
                 Q::Satisfied
@@ -229,8 +256,10 @@ impl Evidence {
             if let Some(f) = contradiction.or(first) {
                 c.reason = f.reason.clone();
                 c.path = Some(f.path.clone());
-            } else {
+            } else if observed {
                 c.reason = Reason::Matched;
+            } else {
+                c.reason = Reason::NotExamined;
             }
         }
         unit.findings = self.0;

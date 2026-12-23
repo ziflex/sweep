@@ -37,7 +37,10 @@ Each layer consumes the previous one and never reaches back:
 
 * `classify` never imports `policy` (checked by `tests/readonly.rs`).
   Classification labels say what an entry *is*; a `cache` kind is not a
-  cleanup claim.
+  cleanup claim. The same test holds `src/classify` to the purity rules
+  below. Its reviewed exceptions are the resolved registry as plain data,
+  the registry's static identifiers, the byte view of a name and one
+  constant rule table that is built once.
 * `policy` reads the immutable `ScanResult`, the `Classification` index and
   its own static table. It performs no filesystem access, starts no process
   or thread, reads no file contents and mutates nothing. `#![forbid(unsafe_code)]`,

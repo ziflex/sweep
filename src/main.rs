@@ -137,7 +137,7 @@ fn serve<P: sweep::platform::Provider>(
         read_file: n.read_file,
         home,
         version: version(),
-        now: std::time::SystemTime::now(),
+        now: &std::time::SystemTime::now,
         probe: probes.runner(),
         progress,
         cancel,

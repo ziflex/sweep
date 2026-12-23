@@ -104,6 +104,15 @@ pub(super) fn read_all(
                     }
                 }
             };
+
+            // What the file itself answered, before the selection that led
+            // to it is judged: a relative selector can still supply a value.
+            let unread = match state {
+                InputState::Error(ConfigError::Environment | ConfigError::Cancelled) => None,
+                InputState::Error(e) => Some(e),
+                _ => None,
+            };
+
             let state = if file.invalid {
                 InputState::Error(ConfigError::Environment)
             } else if !disabled && file.path.as_deref().is_some_and(|p| !p.is_absolute()) {
@@ -120,6 +129,7 @@ pub(super) fn read_all(
                     path: file.path.clone(),
                     links,
                     state,
+                    unread,
                 }));
         }
     };

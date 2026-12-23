@@ -7,7 +7,8 @@ differences and their resolution in [project status](../README.md#status-and-con
 Analysis, discovery, classification, reports, ordinary marking, planning
 and Cargo Review (including live inspection) are read-only. Only a confirmed
 ordinary selection can reach the [private manual executor](execution.md).
-Its current adapter requires Apple silicon and writable local APFS.
+It has two native adapters: macOS on Apple silicon with writable local APFS,
+and Linux with writable local ext4 without case folding.
 
 This is the Rust implementation. It keeps the behaviour, CLI and JSON schema of
 the Go prototype (ziflex/sweep#1, commit `2d31372`), whose design this document
@@ -29,7 +30,7 @@ src/storage/                arena builder, immutable ScanResult, aggregation, pa
 src/scanner/                engine (worker pool), coordinator, roots, exclusions, progress
 src/targets/                registry of well-known locations (one table per platform), passive resolution, configuration walk, opt-in probes
 src/classify/               artifact classification: rules, engine, per-scan index, grouped accounting (no OS code)
-src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code, library only)
+src/policy/                 cleanup policy: static policy table, validated registry, pure assessment (no OS code); read by `sweep plan` and Cargo Review through `plan`
 src/plan/                   snapshot cleanup candidates, review selection and allocation estimates
 src/qualify/                plan-bound live evidence and scoped classifier/policy replay
 src/execute/                private scan-bound manual requests, serial execution and outcomes
@@ -44,14 +45,56 @@ src/platform/localtime.rs   localtime_r for the `files` date column
 src/testkit.rs              in-memory Provider with fault injection and gates (tests, benches)
 ```
 
-Dependency direction: `cli → report → storage ← scanner → platform ← darwin/linux`,
-`cli → tui → report/storage/scanner/targets/classify`; `classify → storage/targets`
-(registered locations only: `targets` types, never the filesystem); `policy → classify/storage`
-(never the reverse: `classify` does not import `policy`); `cli/report → plan →
-policy/classify/storage`; `targets` depends only on
-`platform` types and `home`. `home` depends on no other component and supplies one
-validated value to `cli`, `tui`, `scanner`, `storage`, `classify`, `targets` and the
-live observers.
+### Imports between components
+
+A component names only the components listed for it. The table is the rule:
+`components_import_only_what_the_architecture_lists` in `tests/readonly.rs`
+reads it and compares it with the product sources in both directions, so an
+import that is not listed fails and a listed one that is gone fails too. Add
+an edge here, with its reason below, in the change that introduces it.
+
+| Component | Imports |
+|---|---|
+| `main` | `cli`, `home`, `platform`, `scanner`, `tui` |
+| `cli` | `capacity`, `classify`, `home`, `plan`, `platform`, `report`, `scanner`, `storage`, `targets`, `tui` |
+| `tui` | `capacity`, `classify`, `home`, `plan`, `platform`, `policy`, `qualify`, `report`, `scanner`, `storage`, `targets` |
+| `tui::sweep` | `classify`, `execute`, `platform`, `scanner`, `storage` |
+| `report` | `classify`, `plan`, `platform`, `policy`, `storage`, `targets` |
+| `capacity` | `platform`, `scanner` |
+| `scanner` | `home`, `platform`, `storage` |
+| `storage` | `home`, `platform` |
+| `targets` | `home`, `platform` |
+| `classify` | `platform`, `storage`, `targets` |
+| `policy` | `classify`, `platform`, `storage` |
+| `plan` | `classify`, `platform`, `policy`, `storage` |
+| `qualify` | `classify`, `plan`, `platform`, `policy`, `scanner`, `storage`, `targets` |
+| `execute` | `platform`, `scanner`, `storage`, `tui` |
+| `home` | none |
+| `platform` | none |
+| `platform::darwin` | `classify`, `execute`, `home`, `qualify`, `scanner`, `storage`, `targets` |
+| `platform::linux` | `classify`, `execute`, `home`, `qualify`, `scanner`, `storage`, `targets` |
+
+A row covers the sources under its path except those of a longer row, so
+`tui` is the explorer without `tui::sweep` and `platform` is the portable
+part: traits, value types and parsers. What follows from the table:
+
+* Nothing but `tui::sweep` and the two native adapters names `execute`.
+  `execute` names `tui` for one type, the confirmation token only
+  `tui::sweep` can create ([execution contract](execution.md)).
+* The native adapters sit below the portable `platform` types and above the
+  components whose native halves they implement: the scanner's provider,
+  the configuration reads of `targets`, the observers of `qualify` and the
+  removal adapters of `execute`. The portable part imports none of them.
+* `classify` reads `targets` types (registered locations), never the
+  filesystem, and never `policy`. `policy` reads `classify`, never the
+  reverse.
+* `plan` reads `policy` and `classify`. `sweep plan` and Cargo Review reach
+  policy through it. `qualify` replays both for the selected plan handles.
+* `scanner`, `storage`, `targets`, `classify`, `policy` and `plan` never name
+  `report`, `cli` or `tui`. `report` never names `scanner`.
+* `home` names no other component. It supplies one validated value.
+* `testkit` is test support. No product source names it.
+
 Test portable behavior against `testkit::MemFs` and drive the explorer
 through `tui::Harness` on ratatui's `TestBackend`. Keep native integration
 at the [platform boundaries](#platform-boundaries).
@@ -188,7 +231,11 @@ because workers mutated nodes). Guarantees, precisely:
   descriptor and one listing; the output is discarded.
 * While such calls are pending, a subsequent scan on the same engine has
   `workers − blocked` threads available; stalls are reported through
-  `Progress::stalled` (reads pending ≥ 3 s).
+  `Progress::stalled` (reads pending ≥ 3 s). A scan that cannot get a
+  thread reports the roots the pool accepted and has not answered, and the
+  next job the full pool refused, so it never waits behind a blocked pool
+  without saying for what. The pool has at most `scanner::MAX_WORKERS`
+  (256) threads.
 * A second Ctrl+C can terminate report output early.
 
 ### Three identities
@@ -238,7 +285,14 @@ the requested name.
    allocation identity keeps `unique_bytes` from counting a renamed file
    twice.
 5. A directory seen twice during traversal (concurrent rename, HFS+ directory
-   hard links) becomes `already_visited` with a `changed` warning.
+   hard links) becomes `already_visited` with a `changed` warning. The skip
+   stands only if the path that claimed the identity was read. A directory
+   renamed before its read is missing at the old path and skipped at the new
+   one, so its contents were counted nowhere. When traversal ends, such a
+   second sighting takes the state of the failed claim: `unreadable` with
+   a `changed` error, or `not_scanned` after cancellation. Both parents then
+   show lower bounds. The second sighting keeps its metadata for display,
+   but only the first contributes directory counts and bytes.
 
 ### Nested roots and attachments
 
@@ -504,9 +558,16 @@ Directories stay outside that sort. No lookup or listing runs at preview.
 Only [manual removal](execution.md#epoch-creation-times) consumes the
 flag. Every binding requires fresh evidence for the entry and all epoch
 directories in its enclosing chain, even after an earlier operation
-verified the same parent. An ancestor above the materialized tree
-has only an allocation identity and cannot supply that evidence.
+verified the same parent. On macOS an ancestor above the materialized
+tree has only an allocation identity and cannot supply that evidence.
 The allocation key, `AllocId::weak()` and accounting stay unchanged.
+
+On Linux the flag comes from the `statx` record itself: `STATX_BTIME` in
+the returned mask with a creation time of `(0, 0)`, in a record that also
+returns the link count and the modification and change times. Files,
+symbolic links and directories carry it. The scan also records it for
+each directory above a root, beside that chain's allocation identities,
+so [removal on Linux](execution.md#linux) can identify those directories.
 
 **Backend fallback.** If `getattrlistbulk` reports that the filesystem cannot
 serve it (`ENOTSUP`, `EOPNOTSUPP`, `EINVAL`, `ENOSYS`) or returns a malformed
@@ -708,7 +769,10 @@ main thread: crossbeam select! over ──┬─ input thread (crossterm poll/re
                                       └─ process signal token (signal listener)
 ```
 
-`tui::app::App` is a pure state machine (messages in, effects out). Every
+`tui::app::App` is a pure state machine (messages in, effects out). Its
+`update` takes one message and the time, reads no clock and performs no
+I/O. The runtime owns every thread, channel and token and writes no state
+([who changes the state](tui.md#who-changes-the-state)). Every
 driver event carries a generation; events of replaced generations are
 ignored. The engine and its pool live for the whole session, so rescans reuse
 the same bounded workers. Rendering reads precomputed rows only. Details:
@@ -745,7 +809,10 @@ confines the executor import to `tui::sweep` and one mutation statement
 to each reviewed adapter.
 
 One lazy serial worker takes one job at a time on a capacity-one channel.
-It prepares the request from the snapshot, groups blockers, summarizes labels
+Its controller holds the channels and the cancellation token and nothing
+else. Progress and completions reach the state as Sweep events, and the
+state keeps the prepared request until a confirmation takes it.
+The worker prepares the request from the snapshot, groups blockers, summarizes labels
 and wraps preview paths off the UI thread. On confirmation it executes
 the reviewed order. An unsuccessful read-only preparation returns
 grouped checks or a request-wide failure. A complete partition can start a
@@ -860,7 +927,9 @@ or failed refresh suspends estimates through any retry. See the
   bounded wait). `TuiSlot::on_signal` decides the handler's next step:
   the first signal cancels; a repeated one, or any signal while shutdown
   waits for a Sweep report, restores (bounded) and forces exit 130 with
-  the summary nobody else has claimed. The handler closes admission and
+  the summary nobody else has claimed and the internal errors the session
+  recorded, a failed or late restoration among them. Each is taken from
+  the session once. The handler closes admission and
   requests cancellation under the same slot lock used to register the
   result receiver before dispatch. The listener checks the slot before
   waking the UI so the first signal cannot force a wait it just started.
@@ -1057,7 +1126,7 @@ pointer nodes):
 | `not_scanned` | not reached before cancellation | **yes** |
 | `excluded` | matched `--exclude` | no (policy) |
 | `other_filesystem` | boundary not entered (a mounted directory, or a mounted non-directory the provider flags) | no (policy) |
-| `already_visited` | a directory identity seen before (rename, alias) | no (policy) |
+| `already_visited` | a directory identity seen before (rename, alias) and read at its first path | no (policy) |
 
 Policy-skipped nodes keep their metadata for display but contribute **no
 size**; they count only in `skipped`. A subtree is complete iff it contains no
@@ -1283,7 +1352,7 @@ configuration or runtime dependencies.
 | Errors | `thiserror` | |
 | In-house, tested | glob matcher (Go `filepath.Match` semantics), base64, RFC 3339, Go `Duration` formatting, `strconv.Quote` | small; avoids `globset`/`chrono`/`base64` |
 | Not adopted | `tracing` (the explorer reports through its own state; no log consumer), `loom` (the shared protocols are channels plus atomic flags; scan state transitions happen on the coordinator thread and explorer state on the UI thread — nothing custom to model) | |
-| Read-only guard | Clippy denies the [listed calls](../clippy.toml) with one product exception in each private adapter (Darwin and Linux) and narrow fixture allowances. [Source tests](../tests/readonly.rs) check the exceptions and access to the executor. | replaces Go's `internal/guard` |
+| Read-only guard | Clippy denies the [listed calls](../clippy.toml) with one product exception in each private adapter (Darwin and Linux) and narrow fixture allowances. [Source tests](../tests/readonly.rs) check the exceptions, access to the executor through any import, process starts, the single confirmation token and the lint paths that exist on one platform only. | replaces Go's `internal/guard` |
 | Linux removal confinement (tests) | Landlock through `libc::syscall` in the test-only `tests/support/landlock.rs` | Needs no privilege, unlike namespaces, and no new crate. ABI 3 (Linux 6.2) is the first that covers truncation. Fixtures skip, or fail when required, on older kernels. |
 
 ## How future components consume the data
@@ -1296,9 +1365,10 @@ configuration or runtime dependencies.
   ordinary storage selection only.
 * **Classification** is a pure function over node metadata plus the `targets`
   registry; it produces labels and leaves storage unchanged.
-* **Cleanup policy (implemented, library only)** consumes the scan, the
-  classification and its own table, and produces assessments: what removal
-  would cost and what must be established first. It never authorizes.
+* **Cleanup policy** consumes the scan, the classification and its own
+  table, and produces assessments: what removal would cost and what must be
+  established first. `sweep plan` and Cargo Review read them through
+  `plan`. It never authorizes.
 * **Cleanup planning** binds one plan and its review selection to the
   immutable result. It reuses policy and location decisions and caches
   selection-local contributions for observed allocations.
@@ -1332,7 +1402,7 @@ configuration or runtime dependencies.
 | 4 | Final-symlink roots silently scanned their target | final component never followed; `symlink_not_followed` warning | `root_symlink_is_not_followed`, `symlinks_are_never_followed`, `symlinks_never_followed_and_root_symlink_recorded` |
 | 5 | Nested-root fallback matched names (exact, then `EqualFold`) — NFC/NFD or firmlink spellings scanned twice | identity-only binding during traversal | `overlapping_roots_unicode_normalisation_alias`, `overlapping_roots_firmlink_alias`, `nested_file_root_is_covered_not_double_counted`, `case_insensitive_overlap` |
 | 6 | Hard-link dedupe keyed on `nlink > 1` at observation: a link created mid-scan double counted | identity-based attribution for every non-directory | `hard_link_created_during_scan_counted_once`, storage `inode_reuse…` |
-| 7 | Concurrent rename could visit a directory twice | directory identity dedupe (`already_visited` + `changed` warning) | `directory_renamed_during_scan_not_double_counted` |
+| 7 | Concurrent rename could visit a directory twice | directory identity dedupe (`already_visited` + `changed` warning); a second sighting whose first path was not read is `unreadable` or `not_scanned` | `directory_renamed_during_scan_not_double_counted`, `directory_renamed_then_cancelled_is_not_scanned_at_its_new_path`, `an_alias_of_a_read_directory_stays_a_policy_skip` |
 | 8 | Tool probes ran by default (`go env` may download a toolchain; npm/brew write state) | passive by default; `--probe` opt-in, hardened | `binary_runs_no_tools_without_probe`, `exec_probe_hardening` |
 | 9 | Registry lacked `~/.pnpm-store`, `~/.yarn`, `~/Library/Developer` | added (`pkg.pnpm.legacy`, `pkg.yarn.legacy`, `apple.developer`) | `registry_invariants`, `defaults` |
 | 10 | Progress line abbreviated `$HOME` without a `/` boundary | boundary-aware abbreviation (also in reports) | `line_is_sanitized_truncated_and_abbreviated`, `home_abbreviation_respects_path_boundaries` |

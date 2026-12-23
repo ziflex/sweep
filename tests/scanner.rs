@@ -674,6 +674,7 @@ fn directory_renamed_during_scan_not_double_counted() {
     let fs = Arc::new(MemFs::new());
     fs.file("/r/b/sub/f1", 1, 100_000);
     fs.file("/r/b/sub/f2", 1, 100_000);
+    fs.modify("/r/b/sub", 4096);
     fs.mkdir_all("/r/a");
     // One worker holds /r/a before listing it; the other lists /r/b (sub is
     // admitted) and holds /r/b/sub. Independent of dispatch order.
@@ -692,13 +693,136 @@ fn directory_renamed_during_scan_not_double_counted() {
     gate_a.release();
     gate_sub.release();
     let r = t.join().unwrap();
-    assert!(r.totals().allocated <= 200_000, "{}", dump(&r));
+    assert_eq!(r.totals().allocated, 4096, "{}", dump(&r));
+    assert_eq!(r.totals().unique, 4096);
+    assert_eq!(r.totals().logical, 4096);
+    assert_eq!(r.totals().dirs, 3);
     let moved = r.node(find(&r, "/r/a/sub"));
-    assert_eq!(moved.state(), State::AlreadyVisited);
+    // Skipped as already claimed, then the claim could not be read. The
+    // contents were counted nowhere, so the new location says so as well.
+    assert_eq!(moved.state(), State::Unreadable, "{}", dump(&r));
+    assert_eq!(moved.allocated(), 4096); // still available for display
+    assert!(!moved.counted());
+    assert_eq!(moved.stats().allocated, 0);
     assert!(moved.issues()[0].warning);
+    assert!(moved.issues().iter().any(|i| !i.warning));
     // The old location vanished before it was read: explicit, not silent.
     assert_eq!(r.node(find(&r, "/r/b/sub")).state(), State::Unreadable);
     assert!(!r.complete());
+    // Neither parent presents its total as exact.
+    assert!(!stats(&r, "/r/a").complete());
+    assert!(!stats(&r, "/r/b").complete());
+
+    // Consumers walking individual nodes must agree with the scan.
+    let cls = sweep::classify::classify(&r, &Default::default(), 1, &|| false).unwrap();
+    let summary = sweep::classify::Summary::compute(&r, &cls, &|| false).unwrap();
+    assert_eq!(summary.unclassified().allocated, 4096);
+    assert_eq!(summary.unclassified().incomplete, 2);
+
+    let selection = sweep::tui::query::SelectionSpec {
+        roots: r.trees().to_vec(),
+    };
+    let selected = sweep::tui::query::selection(&r, &selection, &|| false).unwrap();
+    assert_eq!(selected.unique, 4096);
+}
+
+/// The same race ended by cancellation: the claim is never read, so the
+/// directory found at its new path is unread work, not a policy skip.
+#[test]
+fn directory_renamed_then_cancelled_is_not_scanned_at_its_new_path() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/b/sub/f1", 1, 100_000);
+    fs.file("/r/a/later/f", 1, 4096);
+    fs.modify("/r/b/sub", 4096);
+    let mut gate_a = fs.gate("/r/a");
+    let gate_sub = fs.gate("/r/b/sub");
+    // Entered only after the listing of /r/a was committed.
+    let gate_later = fs.gate("/r/a/later");
+    let engine = Arc::new(Engine::new(fs.clone(), 2));
+    let handle = engine.spawn_scan(opts(&["/r"]));
+    gate_a.entered.recv().unwrap();
+    gate_sub.entered.recv().unwrap();
+    fs.rename("/r/b/sub", "/r/a/sub");
+    gate_a.release();
+    gate_later.entered.recv().unwrap();
+    handle.cancel();
+    let r = handle.join().unwrap();
+    assert!(r.info().interrupted);
+    assert_eq!(
+        r.node(find(&r, "/r/a/sub")).state(),
+        State::NotScanned,
+        "{}",
+        dump(&r)
+    );
+    assert_eq!(r.node(find(&r, "/r/b/sub")).state(), State::NotScanned);
+    assert_eq!(r.totals().allocated, 4096);
+    assert_eq!(r.totals().unique, 4096);
+    assert_eq!(r.totals().not_scanned, 3);
+    assert!(!stats(&r, "/r/a").complete());
+    drop((gate_sub, gate_later));
+}
+
+/// All three names occur in one sorted listing. Only the first owns the
+/// directory and its partial contents, but all three lack full coverage.
+#[test]
+fn every_alias_inherits_a_partial_directory_read() {
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/a/one", 1, 4096)
+            .file("/r/a/two", 1, 4096)
+            .link("/r/a", "/r/b")
+            .link("/r/a", "/r/c")
+            .fail_listing_after("/r/a", 1, libc::EIO);
+        fs.modify("/r/a", 512);
+
+        let r = run(fs, &["/r"], workers);
+        let owner = r.node(find(&r, "/r/a"));
+        assert_eq!(owner.state(), State::Unreadable);
+        assert_eq!(owner.child_count(), 1);
+
+        for path in ["/r/b", "/r/c"] {
+            let alias = r.node(find(&r, path));
+            assert_eq!(alias.state(), State::Unreadable);
+            assert_eq!(alias.stats().allocated, 0);
+            assert!(!alias.counted());
+        }
+
+        let totals = r.totals();
+        assert_eq!((totals.dirs, totals.files, totals.unreadable), (1, 1, 3));
+        assert_eq!((totals.allocated, totals.unique), (4608, 4608));
+        assert!(!r.complete());
+    }
+}
+
+/// Control for the tests above: when the path that claimed a directory
+/// was read, the second path stays a policy skip and every total is exact.
+/// Which of two paths reads a shared directory follows the order their
+/// parents were listed in. The totals do not.
+#[test]
+fn an_alias_of_a_read_directory_stays_a_policy_skip() {
+    for workers in [1, 2, 8] {
+        let fs = MemFs::new();
+        fs.file("/r/x/d/f", 1, 4096);
+        fs.mkdir_all("/r/y");
+        fs.link("/r/x/d", "/r/y/d");
+        let r = run(fs, &["/r"], workers);
+        let states = [
+            r.node(find(&r, "/r/x/d")).state(),
+            r.node(find(&r, "/r/y/d")).state(),
+        ];
+        assert!(
+            states == [State::Scanned, State::AlreadyVisited]
+                || states == [State::AlreadyVisited, State::Scanned],
+            "{}",
+            dump(&r)
+        );
+        assert!(r.complete());
+        assert_eq!(r.totals().files, 1);
+        assert_eq!(r.totals().allocated, 4096);
+        assert_eq!(r.totals().skipped, 1);
+        assert_eq!(r.totals().warnings, 1);
+        assert_eq!(r.totals().errors, 0);
+    }
 }
 
 /// Regression (Go defect 3): a directory replaced by a symbolic link between
@@ -835,6 +959,72 @@ fn bounded_concurrency() {
         let r = run(fs, &["/r"], workers);
         assert!(st.open_max.load(std::sync::atomic::Ordering::SeqCst) <= workers);
         assert_eq!(r.totals().files, 500);
+    }
+}
+
+/// `--workers` is refused above the limit before an engine exists. A caller
+/// of the library that asks for more gets the limit, never an abort.
+#[test]
+fn the_pool_never_exceeds_its_limit() {
+    use sweep::scanner::MAX_WORKERS;
+
+    let fs = MemFs::new();
+    fs.file("/r/d/f", 1, 4096);
+    let engine = Engine::new(fs, usize::MAX);
+    assert_eq!(engine.workers(), MAX_WORKERS);
+    assert_eq!(engine.live_threads(), MAX_WORKERS);
+    let r = run_with(&engine, &opts(&["/r"]));
+    assert!(r.complete());
+    assert_eq!(r.info().workers, MAX_WORKERS);
+    assert_eq!(Engine::new(MemFs::new(), 0).workers(), 1);
+}
+
+/// Two sparse files can each report a logical size close to the largest
+/// value. Their sum stays at that value instead of wrapping to a small one.
+#[test]
+fn byte_totals_saturate_instead_of_wrapping() {
+    let mut dumps = Vec::new();
+
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/a/sparse", u64::MAX - 10, 4096);
+        fs.file("/r/b/sparse", u64::MAX - 10, 8192);
+        let r = run(fs, &["/r"], workers);
+        assert!(r.complete());
+        assert_eq!(stats(&r, "/r/a").logical, u64::MAX - 10);
+        assert_eq!(stats(&r, "/r").logical, u64::MAX);
+        assert_eq!(r.totals().logical, u64::MAX);
+        // Figures that fit are still exact.
+        assert_eq!(r.totals().allocated, 12_288);
+        dumps.push(dump(&r));
+    }
+
+    assert_eq!(dumps[0], dumps[1]);
+}
+
+#[test]
+fn large_hard_link_totals_saturate_in_reports_and_classification() {
+    use sweep::{classify, report};
+
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.file("/r/a", 1 << 62, 1 << 62)
+            .link("/r/a", "/r/b")
+            .link("/r/a", "/r/c")
+            .link("/r/a", "/r/d");
+        let r = run(fs, &["/r"], workers);
+        assert_eq!(r.totals().allocated, u64::MAX);
+        assert_eq!(r.totals().unique, 1 << 62);
+
+        let meta = report::Meta::new("test", std::time::UNIX_EPOCH);
+        let files = report::build_files(&r, report::Options::default(), &meta);
+        assert_eq!(files.matched.count, 4);
+        assert_eq!(files.matched.allocated_bytes, u64::MAX);
+
+        let cls = classify::classify(&r, &Default::default(), 1, &|| false).unwrap();
+        let rows = classify::unclassified_locations(&r, &cls, 0, &|| false).unwrap();
+        assert_eq!(rows[0].node, r.trees()[0]);
+        assert_eq!(rows[0].unclassified_allocated, u64::MAX);
     }
 }
 
@@ -1037,6 +1227,62 @@ fn stalled_reads_are_reported() {
     let r = engine.scan(&o, &CancelToken::new(), Some(&mut cb)).unwrap();
     assert_eq!(seen, Some(PathBuf::from("/r/slow")));
     assert!(r.complete());
+}
+
+/// A scan that cannot get a thread says what it waits for. Every thread is
+/// held by a read of a cancelled scan, as a privacy prompt or a hung mount
+/// holds it. The next scan gets its first roots into the queue and has the
+/// next one refused, and reports all of them instead of an empty list.
+#[test]
+fn a_scan_behind_a_blocked_pool_reports_what_it_waits_for() {
+    for workers in [1, 2, 4] {
+        let fs = Arc::new(MemFs::new());
+        fs.file("/held/f", 1, 4096);
+        let roots: Vec<String> = (0..=workers).map(|i| format!("/r{i}")).collect();
+
+        for root in &roots {
+            fs.file(&format!("{root}/f"), 1, 4096);
+        }
+
+        let mut gate = fs.gate("/held");
+        let engine = Arc::new(Engine::new(fs.clone(), workers));
+
+        for _ in 0..workers {
+            let abandoned = engine.spawn_scan(opts(&["/held"]));
+            gate.entered.recv().unwrap();
+            abandoned.cancel();
+            assert!(abandoned.join().unwrap().info().interrupted);
+        }
+
+        assert_eq!(engine.busy_threads(), workers);
+        let names: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let mut o = opts(&names);
+        o.progress_interval = Duration::from_millis(1);
+        o.stall_threshold = Duration::ZERO;
+        let expected: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+        let mut seen = None;
+
+        let mut cb = |p: &Progress| {
+            if seen.is_some() {
+                return;
+            }
+
+            let mut waiting: Vec<PathBuf> = p.stalled.iter().map(|s| s.path.clone()).collect();
+            waiting.sort();
+
+            // Give up rather than hang when the report never comes.
+            if waiting == expected || p.elapsed > Duration::from_secs(20) {
+                assert_eq!(p.phase, Phase::Resolving);
+                seen = Some(waiting);
+                gate.release();
+            }
+        };
+
+        let r = engine.scan(&o, &CancelToken::new(), Some(&mut cb)).unwrap();
+        assert_eq!(seen, Some(expected), "{workers} workers");
+        assert!(r.complete(), "{}", dump(&r));
+        assert_eq!(r.totals().files, workers as u64 + 1);
+    }
 }
 
 #[test]

@@ -170,12 +170,22 @@ fn supervise(name: &str, body: fn(&Path)) {
 }
 
 fn scan(paths: &[&Path], workers: usize) -> Arc<ScanResult> {
+    scan_as(paths, workers, |result| result)
+}
+
+/// A scan whose recorded evidence `alter` changed before it was published
+/// (`ScanResult::fixture_node_epochs`, `fixture_root_parent_epochs`).
+fn scan_as(
+    paths: &[&Path],
+    workers: usize,
+    alter: impl FnOnce(ScanResult) -> ScanResult,
+) -> Arc<ScanResult> {
     let roots = paths.iter().map(|p| p.to_path_buf()).collect();
-    Arc::new(
-        Engine::new(Linux::new().unwrap(), workers)
-            .scan(&ScanOptions::new(roots), &CancelToken::new(), None)
-            .unwrap(),
-    )
+    let result = Engine::new(Linux::new().unwrap(), workers)
+        .scan(&ScanOptions::new(roots), &CancelToken::new(), None)
+        .unwrap();
+
+    Arc::new(alter(result))
 }
 
 fn marks(scan: &Arc<ScanResult>, paths: &[&Path]) -> Selection {
@@ -1081,14 +1091,23 @@ impl MountLab {
     fn fold(&self) -> Option<PathBuf> {
         Some(self.dir.join("fold")).filter(|p| p.join("ci").is_dir())
     }
+
+    /// The lab on the ext4 image whose inodes report an epoch creation
+    /// time. An epoch case finds its claimed kit at `kit` inside it.
+    fn epoch(&self) -> PathBuf {
+        self.dir.join("epoch").join(&self.lab)
+    }
+
     /// The loop ext4 root, the tmpfs, the source of the read-only bind
-    /// mount, the small-inode ext4 and both casefold directories.
+    /// mount, the small-inode ext4, the epoch ext4 and both casefold
+    /// directories.
     fn grants(&self) -> Vec<PathBuf> {
         let mut out = vec![
             self.dir.join(&self.lab),
             self.dir.join("tree/tmp").join(&self.lab),
             self.dir.join("src").join(&self.lab),
             self.dir.join("small").join(&self.lab),
+            self.epoch(),
         ];
         if let Some(fold) = self.fold() {
             out.push(fold.join("ci").join(&self.lab));
@@ -1172,6 +1191,18 @@ fn mount_lab_preserves_collisions() {
 }
 
 fn supervise_mounts(name: &str, body: fn(&MountLab)) {
+    supervise_fixtures(name, false, body);
+}
+
+/// Like [`supervise_mounts`], with one unused kit of the epoch image moved
+/// into the lab first. Only the supervisor can claim it: the confined
+/// child may not write outside its grants. A rename keeps each inode, and
+/// with it the creation time the fixture script zeroed.
+fn supervise_epoch(name: &str, body: fn(&MountLab)) {
+    supervise_fixtures(name, true, body);
+}
+
+fn supervise_fixtures(name: &str, kit: bool, body: fn(&MountLab)) {
     if std::env::var_os(CHILD).is_some() {
         let m = MountLab {
             dir: PathBuf::from(std::env::var_os(MOUNTS).unwrap()),
@@ -1218,6 +1249,19 @@ fn supervise_mounts(name: &str, body: fn(&MountLab)) {
         cleanup.create_pair(grant, &sentinel).unwrap();
         sentinels.push((sentinel.clone(), snapshot(&sentinel)));
     }
+
+    let kits = m.dir.join("epoch/kits");
+    let mut unclaimed = names(&kits);
+
+    if kit {
+        assert!(
+            !unclaimed.is_empty(),
+            "no unused kit under {}: run the fixture script's teardown and setup again",
+            kits.display()
+        );
+        fs::rename(unclaimed.remove(0), m.epoch().join("kit")).unwrap();
+    }
+
     let lab = m.dir.join(&m.lab);
     let mut env = vec![(MOUNTS, m.dir.as_os_str()), (LAB, OsStr::new(&m.lab))];
     let control = std::env::var_os(CHANGE);
@@ -1230,6 +1274,7 @@ fn supervise_mounts(name: &str, body: fn(&MountLab)) {
     }
     let after: Vec<_> = fixtures.iter().map(|p| snapshot(p)).collect();
     assert_eq!(after, before);
+    assert_eq!(names(&kits), unclaimed, "another kit was touched");
     drop(cleanup);
     for p in m.grants().into_iter().chain(m.sentinels()) {
         assert!(fs::symlink_metadata(&p).is_err(), "{}", p.display());
@@ -1368,6 +1413,299 @@ fn mounts_removal_boundaries() {
         assert_eq!(failure.error, Error::UnverifiedEpoch);
         assert!(small.is_file());
     });
+}
+
+/// The standard library's own `statx`: the filesystem reports a creation
+/// time for `p`, and it is exactly the epoch.
+fn reports_epoch(p: &Path) -> bool {
+    fs::symlink_metadata(p).unwrap().created().ok() == Some(std::time::UNIX_EPOCH)
+}
+
+/// What the adapter itself answers for `path`, without preparation and
+/// without any effect: the binding checks of one entry on a fresh backend.
+fn inspect(home: &Path, s: &Arc<ScanResult>, path: &Path) -> Result<(), (CheckSource, Error)> {
+    let id = s.entry_points().find(path.as_os_str().as_bytes()).unwrap();
+
+    Native::fixture(home.to_owned())
+        .unwrap()
+        .inspect_directory(s, s.node(id), BindingCheck::Enter, &CancelToken::new())
+        .map_err(|failure| (failure.source, failure.error))
+}
+
+/// Why preparation refuses the marks, whether it refuses the whole
+/// request or blocks their group.
+fn unprepared(s: &Arc<ScanResult>, paths: &[&Path]) -> (CheckSource, Error) {
+    let prepared = Request::prepare_with(
+        s.clone(),
+        marks(s, paths),
+        Protection::Linux,
+        &CancelToken::new(),
+        |_| {},
+    );
+
+    match prepared {
+        Err(failure) => (failure.source, failure.error),
+        Ok(Preparation::Blocked(b)) => {
+            let finding = &b.groups[0].findings[0];
+            (finding.source, finding.error)
+        }
+        Ok(Preparation::Ready(_)) => panic!("approved"),
+    }
+}
+
+/// A dispatch that stopped before its first effect, and where.
+fn stopped_at(home: &Path, req: Request) -> (CheckSource, Error) {
+    let count = req.order.len();
+    let r = dispatch(home, req, &CancelToken::new(), |_| {});
+
+    assert!(r.attempts().is_empty());
+    assert_eq!(r.unattempted().len(), count);
+
+    let failure = r.stopped.expect("the request ran to completion").1;
+    (failure.source, failure.error)
+}
+
+/// Reported epoch creation times on Linux, on an ext4 image whose inodes
+/// all report one (`DIR/epoch`): entries, their parents and the directories
+/// above a scan root are removed under the same checks as any other, a
+/// replacement is recognized although it shares the zero, and the scan's
+/// record of the report cannot be omitted or invented.
+#[test]
+fn mounts_epoch_creation_times() {
+    supervise_epoch(
+        "execute::linux_fixtures::mounts_epoch_creation_times",
+        |m| {
+            let lab = m.epoch();
+            let kit = lab.join("kit");
+            let home = kit.join("home");
+            let at = |rel: &str| kit.join(rel);
+            let ino = |p: &Path| fs::symlink_metadata(p).unwrap().ino();
+
+            // The fixture, by an observation that owes nothing to sweep.
+            for rel in [
+                "",
+                "file",
+                "pair-a",
+                "pair-b",
+                "link",
+                "tree",
+                "tree/a",
+                "tree/inner",
+                "tree/inner/leaf",
+                "keep",
+                "keep/child",
+                "keep/stay",
+                "deep",
+                "deep/root",
+                "deep/root/x",
+                "home",
+                "home/data",
+                "swap",
+                "swap/under",
+                "swap/under/victim",
+                "spare",
+                "replaced",
+            ] {
+                assert!(reports_epoch(&at(rel)), "{rel}");
+            }
+
+            assert!(reports_epoch(&m.dir.join("epoch")), "the mount root");
+            assert!(!reports_epoch(&lab), "the lab was created by this run");
+            assert_eq!(fs::symlink_metadata(at("pair-a")).unwrap().nlink(), 2);
+            assert_eq!(ino(&at("pair-a")), ino(&at("pair-b")));
+
+            // The immediate parent of the kit has a regular birth time.
+            // Only an ancestor higher up needs the epoch filesystem check.
+            let s = scan(&[&kit], 1);
+            let mut native = Native::fixture(m.dir.join(&m.lab)).unwrap();
+            native.fixture_unverified_filesystem(observed_mount(&s, &kit));
+            let failure = native
+                .check_root(&s, s.node(s.trees()[0]), &CancelToken::new())
+                .unwrap_err();
+            assert_eq!(failure.source, CheckSource::Enclosing(None));
+            assert_eq!(failure.error, Error::UnverifiedEpoch);
+
+            // The scan records the report for exactly the directories above
+            // a root that have one, up to the filesystem root.
+            let x = at("deep/root/x");
+            let direct = scan(&[&x], 1);
+            let tree = direct
+                .entry_points()
+                .find(x.as_os_str().as_bytes())
+                .unwrap();
+            let chain = direct.root_parents(tree).unwrap();
+            assert_eq!(chain.len(), x.ancestors().skip(1).count());
+
+            for (depth, dir) in x.ancestors().skip(1).enumerate() {
+                assert_eq!(
+                    direct.root_parent_epoch(tree, depth),
+                    reports_epoch(dir),
+                    "{}",
+                    dir.display()
+                );
+                assert_eq!(chain[depth].weak(), reports_epoch(dir), "{}", dir.display());
+            }
+
+            assert!(direct.node(tree).epoch_birth());
+
+            // A file given as a root: its parent and the directories above
+            // it, the mount root among them, are known only by that record.
+            success(&home, request(&direct, &[&x]).unwrap());
+            gone(&x);
+
+            // The directory it was in, now empty, as a root of its own.
+            let root = at("deep/root");
+            success(&home, request(&scan(&[&root], 1), &[&root]).unwrap());
+            gone(&root);
+            assert!(at("deep").is_dir());
+
+            // Listed entries: a file, both names of a hard link, a symbolic
+            // link, nested directories and a child of an unmarked parent.
+            let listed = scan(&[&kit], 2);
+            let marked = ["file", "pair-a", "pair-b", "link", "tree", "keep/child"].map(at);
+            let refs: Vec<&Path> = marked.iter().map(PathBuf::as_path).collect();
+            let stay = snapshot(&at("keep/stay"));
+            let data = snapshot(&at("home/data"));
+            success(&home, request(&listed, &refs).unwrap());
+
+            for p in &marked {
+                gone(p);
+            }
+
+            assert_eq!(snapshot(&at("keep/stay")), stay);
+            assert_eq!(snapshot(&at("home/data")), data);
+
+            // The home reports the epoch too and stays protected, by itself
+            // and through a directory that encloses it.
+            let s = scan(&[&lab], 1);
+
+            for protected in [&home, &kit] {
+                refused(&home, request(&s, &[protected]).unwrap(), Error::Protected);
+            }
+
+            assert_eq!(snapshot(&at("home/data")), data);
+
+            // A new inode at a reviewed name. The kernel stamps it with the
+            // current time, so it differs even when the number is reused.
+            let replaced = at("replaced");
+            let s = scan(&[&kit], 1);
+            let req = request(&s, &[&replaced]).unwrap();
+            let old = ino(&replaced);
+            fs::remove_file(&replaced).unwrap();
+            fs::write(&replaced, b"replaced\n").unwrap();
+            assert!(!reports_epoch(&replaced));
+            println!(
+                "the replacement reused the inode number: {}",
+                ino(&replaced) == old
+            );
+            let replacement = snapshot(&replaced);
+            assert_eq!(stopped_at(&home, req), (CheckSource::Entry, Error::Changed));
+            assert_eq!(snapshot(&replaced), replacement);
+
+            // Another directory above the scan root. It reports the epoch
+            // as well, and the reviewed parent is back under the reviewed
+            // spelling: only the inode number tells the two apart.
+            let under = at("swap/under");
+            let victim = under.join("victim");
+            // A valid file sorts first. A veto above the second root must
+            // leave even that first name unattempted.
+            let first = at("keep/stay");
+            let s = scan(&[&first, &under], 1);
+            let req = request(&s, &[&first, &victim]).unwrap();
+            assert_eq!(req.order.len(), 2);
+            assert_eq!(s.node(req.order[0]).path(), first);
+            assert_eq!(inspect(&home, &s, &victim), Ok(()));
+            let (parent, original) = (ino(&under), ino(&at("swap")));
+            let untouched = snapshot(&victim);
+            fs::rename(&under, at("held")).unwrap();
+            fs::rename(at("swap"), at("swap-old")).unwrap();
+            fs::rename(at("spare"), at("swap")).unwrap();
+            fs::rename(at("held"), &under).unwrap();
+            assert!(reports_epoch(&at("swap")) && ino(&at("swap")) != original);
+            assert_eq!(ino(&under), parent);
+            assert_eq!(
+                stopped_at(&home, req),
+                (CheckSource::Enclosing(None), Error::Changed)
+            );
+            assert_eq!(snapshot(&victim), untouched);
+            assert_eq!(snapshot(&first), stay);
+
+            // The same tree with the scan's record withheld. Preparation
+            // refuses it, and so does the adapter when asked directly. The
+            // kit encloses the epoch home, so these checks use another.
+            let home = m.dir.join(&m.lab);
+            let stay = at("keep/stay");
+            let keep = at("keep");
+            let recorded = scan(&[&lab], 1);
+            let node =
+                |s: &ScanResult, p: &Path| s.entry_points().find(p.as_os_str().as_bytes()).unwrap();
+
+            for p in [&kit, &keep, &stay] {
+                assert_eq!(inspect(&home, &recorded, p), Ok(()), "{}", p.display());
+            }
+
+            let bare = scan_as(&[&lab], 1, |s| s.fixture_node_epochs(false));
+            assert!(!bare.node(node(&bare, &kit)).epoch_birth());
+            assert_eq!(
+                inspect(&home, &bare, &kit),
+                Err((CheckSource::Entry, Error::UnverifiedEpoch))
+            );
+            assert_eq!(
+                inspect(&home, &bare, &stay),
+                Err((
+                    CheckSource::Enclosing(Some(node(&bare, &keep))),
+                    Error::UnverifiedEpoch
+                ))
+            );
+            assert_eq!(
+                unprepared(&bare, &[&stay]),
+                (
+                    CheckSource::Enclosing(Some(node(&bare, &keep))),
+                    Error::UnverifiedEpoch
+                )
+            );
+
+            let unanchored = scan_as(&[&lab], 1, |s| s.fixture_root_parent_epochs(false));
+            assert!(unanchored.node(node(&unanchored, &keep)).epoch_birth());
+
+            for p in [&kit, &stay] {
+                assert_eq!(
+                    inspect(&home, &unanchored, p),
+                    Err((CheckSource::Enclosing(None), Error::Incomplete)),
+                    "{}",
+                    p.display()
+                );
+            }
+
+            assert_eq!(
+                unprepared(&unanchored, &[&stay]),
+                (CheckSource::Enclosing(None), Error::Incomplete)
+            );
+
+            // The opposite: a record the filesystem never gave. 128-byte
+            // inodes report no creation time. Preparation trusts the scan,
+            // the adapter's own examination does not, and a home there is
+            // not accepted either.
+            let small = m.dir.join("small").join(&m.lab);
+            let item = small.join("item");
+            fs::write(&item, b"x").unwrap();
+            fs::create_dir(small.join("home")).unwrap();
+            assert!(fs::symlink_metadata(&item).unwrap().created().is_err());
+            let claimed = scan_as(&[&small], 1, |s| {
+                s.fixture_node_epochs(true).fixture_root_parent_epochs(true)
+            });
+            let parent = node(&claimed, &small);
+            assert_eq!(
+                stopped_at(&home, request(&claimed, &[&item]).unwrap()),
+                (CheckSource::Enclosing(Some(parent)), Error::Incomplete)
+            );
+            assert!(item.is_file());
+            assert_eq!(
+                Native::fixture(small.join("home")).err(),
+                Some(Error::Protected)
+            );
+        },
+    );
 }
 
 fn observed_mount(s: &ScanResult, path: &Path) -> u64 {
