@@ -611,6 +611,23 @@ impl Native {
         Ok(())
     }
 
+    /// Pair a returned call with what is at the name afterwards.
+    fn returned(
+        &mut self,
+        scan: &ScanResult,
+        n: Node<'_>,
+        b: Binding,
+        call: Result<(), i32>,
+    ) -> Attempt {
+        let mut attempt = Attempt {
+            call,
+            observed: observe(&b),
+            uncertainty: None,
+        };
+        attempt.uncertainty = self.postcheck(scan, n, b, &mut attempt).err();
+        attempt
+    }
+
     fn postcheck(
         &mut self,
         scan: &ScanResult,
@@ -632,8 +649,6 @@ impl Native {
             return Err(Error::Changed);
         }
 
-        self.mount_paths()?;
-
         if attempt.call.is_ok() && attempt.observed == Observation::Absent {
             self.parents.insert(b.expected, stamp(now));
 
@@ -648,13 +663,10 @@ impl Native {
             return Err(Error::Uncertain);
         }
 
-        // A failed call cannot explain a parent stamp change.
-        if self.parents.get(&b.expected) != Some(&stamp(now)) {
-            return Err(Error::Changed);
-        }
-
+        // Only a denial can continue. Bind the name again, which repeats the
+        // parent stamp, ancestry, mount and entry checks. Finish them even
+        // when cancellation raced the call.
         if permission_denied(attempt.call) {
-            // Finish reconciliation even when cancellation raced the call.
             drop(b.fd);
             self.verify_account()?;
             let fresh = self.bind(
@@ -763,7 +775,7 @@ fn observe(b: &Binding) -> Observation {
     match examine(&b.fd, &b.name) {
         Err(Error::Io(libc::ENOENT)) => Observation::Absent,
         Err(_) => Observation::Unknown,
-        Ok(e) if !same_entry(e.meta, b.meta) || same_mount(b.mnt_id, &e).is_err() => {
+        Ok(e) if object(e.meta) != object(b.meta) || e.meta.kind != b.meta.kind => {
             Observation::Changed
         }
         Ok(_) => Observation::Remains,
@@ -825,24 +837,19 @@ impl Backend for Native {
         #[allow(clippy::disallowed_methods)] // Sole dispatch, bound to the consumed Step.
         let call =
             rustix::fs::unlinkat(&b.fd, b.name.as_c_str(), flags).map_err(|e| e.raw_os_error());
-        let mut attempt = Attempt {
-            call,
-            observed: observe(&b),
-            uncertainty: None,
-        };
-        attempt.uncertainty = self.postcheck(scan, n, b, &mut attempt).err();
-        Ok(attempt)
+        Ok(self.returned(scan, n, b, call))
     }
 }
 
 #[cfg(test)]
 impl Native {
-    /// Inject drift between a first name observation and the ordinary
-    /// postchecks. This exercises only reads in the native adapter.
-    pub(crate) fn fixture_denial(
+    /// Bind `n` as for a removal, but run `change` and report `call` in
+    /// place of the dispatch. The adapter itself only reads.
+    pub(crate) fn fixture_return(
         &mut self,
         scan: &ScanResult,
         n: Node<'_>,
+        call: Result<(), i32>,
         change: impl FnOnce(),
     ) -> Attempt {
         let b = self
@@ -854,15 +861,8 @@ impl Native {
                 &CancelToken::new(),
             )
             .unwrap();
-        let mut attempt = Attempt {
-            call: Err(libc::EACCES),
-            observed: observe(&b),
-            uncertainty: None,
-        };
-        assert_eq!(attempt.observed, Observation::Remains);
         change();
-        attempt.uncertainty = self.postcheck(scan, n, b, &mut attempt).err();
-        attempt
+        self.returned(scan, n, b, call)
     }
 
     fn current_account(&self) -> Result<Self, Error> {

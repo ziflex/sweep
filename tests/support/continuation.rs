@@ -144,20 +144,21 @@ fn postchecks(base: &Path, load: &impl Fn(&Path) -> Arc<ScanResult>) {
         let req = request(&scan, &[&file]).unwrap();
         let mut native = Native::fixture(account.clone()).unwrap();
 
-        // Simulate the first observation following EACCES, then invalidate
-        // one fact before the adapter can corroborate the denial.
-        let attempt = native.fixture_denial(&scan, scan.node(req.order[0]), || match fault {
-            "entry" => fs::write(&file, b"changed").unwrap(),
-            "parent stamp" => fs::File::open(&parent)
-                .unwrap()
-                .set_modified(std::time::UNIX_EPOCH)
-                .unwrap(),
-            "home" => {
-                fs::rename(&account, root.join("original")).unwrap();
-                fs::create_dir(&account).unwrap();
-            }
-            _ => unreachable!(),
-        });
+        // Invalidate one fact before the adapter can corroborate a denial.
+        let denied = Err(libc::EACCES);
+        let attempt =
+            native.fixture_return(&scan, scan.node(req.order[0]), denied, || match fault {
+                "entry" => fs::write(&file, b"changed").unwrap(),
+                "parent stamp" => fs::File::open(&parent)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH)
+                    .unwrap(),
+                "home" => {
+                    fs::rename(&account, root.join("original")).unwrap();
+                    fs::create_dir(&account).unwrap();
+                }
+                _ => unreachable!(),
+            });
         assert_eq!(attempt.uncertainty, Some(reason), "{fault}");
         assert_eq!(
             Outcome::Attempted(attempt).status(),
@@ -167,10 +168,50 @@ fn postchecks(base: &Path, load: &impl Fn(&Path) -> Arc<ScanResult>) {
     }
 }
 
+// Another process can fill a folder after its last emptiness check. The
+// call then fails and the reviewed folder is still there: a known outcome.
+// Only a different object at the name leaves the effect unknown.
+fn refused_folders(base: &Path, load: &impl Fn(&Path) -> Arc<ScanResult>) {
+    for (fault, observed, status) in [
+        ("late child", Observation::Remains, Status::Failed),
+        ("replaced", Observation::Changed, Status::FailedUncertain),
+    ] {
+        let tmp = tempfile::tempdir_in(base).unwrap();
+        let root = tmp.path();
+        let folder = root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let scan = load(root);
+        let req = request(&scan, &[&folder]).unwrap();
+        let mut native = Native::fixture(root.to_owned()).unwrap();
+        native
+            .inspect_directory(
+                &scan,
+                scan.node(req.order[0]),
+                BindingCheck::Enter,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let refused = Err(libc::ENOTEMPTY);
+        let attempt = native.fixture_return(&scan, scan.node(req.order[0]), refused, || {
+            if fault == "replaced" {
+                fs::rename(&folder, root.join("original")).unwrap();
+                fs::create_dir(&folder).unwrap();
+            }
+
+            fs::write(folder.join("late"), b"late").unwrap();
+        });
+        assert_eq!(attempt.observed, observed, "{fault}");
+        assert_eq!(attempt.uncertainty.is_none(), status == Status::Failed);
+        assert_eq!(Outcome::Attempted(attempt).status(), status);
+        assert_eq!(fs::read(folder.join("late")).unwrap(), b"late");
+    }
+}
+
 // Install real changes at deterministic boundaries, outside the adapter.
 // A denial must not bypass the ordinary cancellation and drift checks.
 pub(super) fn boundaries(base: &Path, load: impl Fn(&Path) -> Arc<ScanResult>) {
     postchecks(base, &load);
+    refused_folders(base, &load);
 
     for fault in ["cancel", "new child", "changed entry", "replacement"] {
         let tmp = tempfile::tempdir_in(base).unwrap();

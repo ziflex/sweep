@@ -470,6 +470,23 @@ impl Native {
         Ok(())
     }
 
+    /// Pair a returned call with what is at the name afterwards.
+    fn returned(
+        &mut self,
+        scan: &ScanResult,
+        n: Node<'_>,
+        b: Binding,
+        call: Result<(), i32>,
+    ) -> Attempt {
+        let mut attempt = Attempt {
+            call,
+            observed: observe(&b, n),
+            uncertainty: None,
+        };
+        attempt.uncertainty = self.postcheck(scan, n, b, &mut attempt).err();
+        attempt
+    }
+
     fn postcheck(
         &mut self,
         scan: &ScanResult,
@@ -512,13 +529,10 @@ impl Native {
             return Err(Error::Uncertain);
         }
 
-        // A failed call cannot explain a parent stamp change.
-        if self.parents.get(&b.parent_key) != Some(&stamp(now, b.volume)) {
-            return Err(Error::Changed);
-        }
-
+        // Only a denial can continue. Bind the name again, which repeats the
+        // parent stamp, ancestry and entry checks. Finish them even when
+        // cancellation raced the call.
         if permission_denied(attempt.call) {
-            // Finish reconciliation even when cancellation raced the call.
             drop(b.fd);
             self.verify_account()?;
             let fresh = self.bind(
@@ -652,7 +666,7 @@ fn observe(b: &Binding, n: Node<'_>) -> Observation {
         Ok(m) => m,
     };
 
-    if !same_entry(m, b.meta) {
+    if object(m) != object(b.meta) || m.kind != b.meta.kind {
         return Observation::Changed;
     }
     // A failed rmdir can leave an epoch directory in place. Stat alone
@@ -714,24 +728,19 @@ impl Backend for Native {
         #[allow(clippy::disallowed_methods)] // Sole dispatch, bound to the consumed Step.
         let call =
             rustix::fs::unlinkat(&b.fd, b.name.as_c_str(), flags).map_err(|e| e.raw_os_error());
-        let mut attempt = Attempt {
-            call,
-            observed: observe(&b, n),
-            uncertainty: None,
-        };
-        attempt.uncertainty = self.postcheck(scan, n, b, &mut attempt).err();
-        Ok(attempt)
+        Ok(self.returned(scan, n, b, call))
     }
 }
 
 #[cfg(test)]
 impl Native {
-    /// Inject drift between a first name observation and the ordinary
-    /// postchecks. This exercises only reads in the native adapter.
-    pub(crate) fn fixture_denial(
+    /// Bind `n` as for a removal, but run `change` and report `call` in
+    /// place of the dispatch. The adapter itself only reads.
+    pub(crate) fn fixture_return(
         &mut self,
         scan: &ScanResult,
         n: Node<'_>,
+        call: Result<(), i32>,
         change: impl FnOnce(),
     ) -> Attempt {
         let b = self
@@ -743,15 +752,8 @@ impl Native {
                 &CancelToken::new(),
             )
             .unwrap();
-        let mut attempt = Attempt {
-            call: Err(libc::EACCES),
-            observed: observe(&b, n),
-            uncertainty: None,
-        };
-        assert_eq!(attempt.observed, Observation::Remains);
         change();
-        attempt.uncertainty = self.postcheck(scan, n, b, &mut attempt).err();
-        attempt
+        self.returned(scan, n, b, call)
     }
 }
 

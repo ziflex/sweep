@@ -317,6 +317,8 @@ The live driver consumes this order once.
    `O_DIRECTORY | O_NOFOLLOW_ANY`. Verify identity, descriptor path
    and writable local APFS. At the first binding of an enclosing parent
    verify each recorded ancestor, including those above the scan root.
+   An ancestor bound earlier must also still have its last accepted stamp.
+   A change in it can therefore stop later marks in its subfolders.
    On subsequent bindings, repeat the live checks for every epoch ancestor
    even when the immediate parent has a cached stamp.
    Require the stored spelling via no-follow attributes. Record parent
@@ -338,7 +340,8 @@ The live driver consumes this order once.
 5. Dispatch one `rustix::fs::unlinkat` at the verified parent with one
    raw component. Use `REMOVEDIR` only for directories. Reconcile the name
    and parent after return and advance the parent stamp and any link
-   decrement only on verified success. Apply the
+   decrement only on verified success. A mount event during the call leaves
+   its result known and stops the next binding on Linux. Apply the
    [denial checks](#verified-permission-denials) before continuing past a
    failure. No alternative spelling, rollback or automatic resume is available.
 
@@ -432,11 +435,15 @@ The new observation must agree with the one immediately before the call,
 even for a link whose ctime changed after an earlier confirmed unlink.
 Neither the failure nor its verification advances any stamp or link count.
 
-An errno or a matching inode alone is insufficient. Absence, replacement,
-unknown observation or a failed postcheck makes the failed call uncertain
-and ends execution. Any other errno, inspection error (including a permission
-denial), drift, protection failure, cancellation or lost return stops the
-request. Reconcile an in-flight return even if cancellation arrived meanwhile.
+An errno or a matching inode alone is insufficient to continue. Absence,
+replacement, unknown observation or a failed postcheck makes the failed call
+**uncertain** and ends execution. Any other errno also ends it. That call
+counts as **failed**, without uncertainty, if the parent still checks out and
+the same object is at the name. A folder that gained a child after its last
+emptiness check is the usual case. Its enclosing marks stay available.
+An inspection error (including a permission denial), drift, protection
+failure, cancellation or lost return stops the request too. Reconcile an
+in-flight return even if cancellation arrived meanwhile.
 
 The traversal stack follows only reviewed directories. On a verified
 denial, skip the remaining descendants of the immediate containing
@@ -640,8 +647,9 @@ and after the refresh.
 with both readers. The fixture checks the exact calls, on-disk identities
 and contents, refreshed selection and the entire replayed receipt.
 `permission_denial_boundaries` changes the entry, parent stamp or protected
-home between the first observation and the final checks of an injected
-denial. It also exercises real denied calls and hard links across branches.
+home before the final checks of an injected denial. It injects a refused
+directory removal with a late child or a replaced folder. It also exercises
+real denied calls and hard links across branches.
 Both fixtures use the same confinement and sentinel checks.
 `verified_epoch_files_and_replaced_identity` exercises 48 normalized
 files per reader plus hard links, a direct file root and a replacement
@@ -774,7 +782,7 @@ cases use a synthetic account home with the real account checks.
 | `mount_lab_preserves_collisions` | A pre-existing grant directory or sentinel survives partial setup. The supervisor cleans up only the entries it created. |
 | `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. Splitting the account home is refused before the first effect, and so is a second review of the marks that survive the refresh. |
 | `interactive_permission_denial` | The ten reviewed entries, six calls, five confirmed removals, surviving identities and contents, one refreshed mark and an identical receipt on replay. |
-| `permission_denial_boundaries` | Entry, parent stamp and home changes during postchecks. Cancellation, a new child, an edit or replacement after denial. Cross-branch hard links, multiple denied branches, a denied directory removal and independently denied roots sharing a parent. |
+| `permission_denial_boundaries` | Entry, parent stamp and home changes during postchecks. A refused folder with a late child counts as failed, a replaced one as uncertain. Cancellation, a new child, an edit or replacement after denial. Cross-branch hard links, multiple denied branches, a denied directory removal and independently denied roots sharing a parent. |
 | `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |
 | `wide_tree_and_deterministic_order` | 1,032 operations across 1,024 leaves in deterministic order. |
 | `later_replacement_keeps_confirmed_prefix_and_unattempted_suffix` | A later replacement stops the explorer's operation with the exact confirmed prefix. |
@@ -819,7 +827,7 @@ reverse creation order.
 | An item inside the separate loop ext4 | Removed |
 | Writable bind of a synthetic protected subtree | Zero attempts. The original and outside sentinels survive. A protected alias vetoes an eligible sibling even after a reduced review keeps the protected branch. The sibling alone succeeds through the same bind. |
 | Confined target with the whole-volume view withheld from the table | Unverifiable mapping, zero attempts |
-| Two binds of one directory, same device, inode, birth time and parent stamp across the switch | Both layers independently allow removal. A stale listed entry, direct file and direct tree each stop before the first attempt. After one removal and one denial, the switch stops both later siblings before dispatch. A saved table also stops on the event for an unchanged path. |
+| Two binds of one directory, same device, inode, birth time and parent stamp across the switch | Both layers independently allow removal. A stale listed entry, direct file and direct tree each stop before the first attempt. After one removal and one denial, the switch stops both later siblings before dispatch. A removal that completes during the switch counts as removed. The same adapter then stops on the event before its next step, even for an unchanged path. |
 | Bind, file bind and tmpfs roots inside a scan; the read-only bind, small-inode and casefold roots inside a scan of `DIR` | Blocked in preparation (boundary) |
 | A bind or file bind root that is itself a scan root | Refused live (boundary), nothing attempted |
 | An item on the tmpfs or the read-only bind mount | Refused live (boundary), nothing attempted |

@@ -1531,6 +1531,7 @@ fn mount_identity_transition() {
             "first/tree/child",
             "upper",
             "lower",
+            "during",
         ] {
             fs::write(src.join(name), name).unwrap();
         }
@@ -1556,20 +1557,34 @@ fn mount_identity_transition() {
         // Independently check invalidation of the old table. This path
         // stays on the original volume when the upper bind disappears.
         let stable = src.join("lower");
-        let unchanged = request(&scan(&[&stable], 1), &[&stable]).unwrap();
+        let during = src.join("during");
+        let original = scan(&[&stable, &during], 1);
+        let unchanged = request(&original, &[&stable]).unwrap();
         let mut watching = Native::fixture(home.clone()).unwrap();
         watching.fixture_alias(home.clone(), None);
 
         let paths = ["a", "aa/held", "b", "c"].map(|p| alias.join(p));
         let req = request(&s, &paths.each_ref().map(PathBuf::as_path)).unwrap();
         let expected = req.order.clone();
-        let report = dispatch(&home, req, &CancelToken::new(), |p| {
-            if p.phase == Phase::Removing && p.counts.failed == 1 {
-                assert_eq!(p.counts.removed, 1);
-                assert_eq!(p.current, Some(expected[2]));
-                change_mount(&alias);
-            }
+        let mut report = None;
+
+        // The other volume's mount changes while this removal is in flight.
+        // Its own result is still known.
+        let completed = original.entry_points().find(during.as_os_str().as_bytes());
+        let completed = original.node(completed.unwrap());
+        let attempt = watching.fixture_return(&original, completed, Ok(()), || {
+            fs::remove_file(&during).unwrap();
+            report = Some(dispatch(&home, req, &CancelToken::new(), |p| {
+                if p.phase == Phase::Removing && p.counts.failed == 1 {
+                    assert_eq!(p.counts.removed, 1);
+                    assert_eq!(p.current, Some(expected[2]));
+                    change_mount(&alias);
+                }
+            }));
         });
+        let report = report.unwrap();
+        assert_eq!(attempt.uncertainty, None);
+        assert_eq!(Outcome::Attempted(attempt).status(), Status::Removed);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(report.stopped.unwrap().1.error, Error::MountChanged);
         assert!(report.partial());
