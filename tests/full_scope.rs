@@ -17,18 +17,24 @@ use sweep::testkit::MemFs;
 use scope::{Disk, Facts, Look, Plan, Reason};
 
 // The prototype's own sources.
+#[path = "../examples/full_scan/evidence.rs"]
+mod evidence;
 #[path = "../examples/full_scan/home.rs"]
 mod home;
 #[path = "../examples/full_scan/native.rs"]
 mod native;
+#[path = "../examples/full_scan/pass.rs"]
+mod pass;
 // No single target uses all of it.
 #[allow(dead_code)]
 #[path = "../examples/full_scan/scope.rs"]
 mod scope;
 
-// Tests of the walk to the home directory.
+// Tests of the walk to the home directory and of the checked passes.
 #[path = "full_scope/home.rs"]
 mod home_walk;
+#[path = "full_scope/passes.rs"]
+mod passes;
 
 /// Disks by device path. Anything not listed is internal. A mount point is
 /// examined only when its disk may hold a root.

@@ -6,8 +6,9 @@
 //! reason. Nothing is guessed: what cannot be identified is skipped and
 //! listed.
 //!
-//! The scanner keeps its own boundaries. A plan only names explicit roots,
-//! and never asks a scan to cross into another filesystem.
+//! A plan describes one moment. It names explicit roots and never asks a
+//! scan to cross into another filesystem, but it cannot hold a mount in
+//! place: [`crate::pass`] checks what the paths meant when they were read.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -181,7 +182,8 @@ pub struct Root {
     /// The Linux mount ID, which tells a remount from the mount planned.
     /// Zero on macOS.
     pub mount: u64,
-    /// The directory found at `path`.
+    /// The directory found at `path`. The scanner reports the same three
+    /// numbers for what it read, so the two can be compared.
     pub id: AllocId,
 }
 

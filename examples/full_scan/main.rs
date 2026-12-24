@@ -6,16 +6,25 @@
 //! nothing, starts no program and needs no elevated access.
 //!
 //! ```text
-//! cargo run --release --example full_scan -- [--scan | --rescan | --print0] [--workers N]
+//! cargo run --release --example full_scan -- [--scan | --rescan | --print0] [--evidence] [--workers N]
 //!   --scan      scan the planned roots and report each one
 //!   --rescan    then scan again while the first result is still held
 //!   --print0    print only the planned roots, each followed by a NUL byte
+//!   --evidence  print exact figures as JSON for this study's measurements
 //! ```
+//!
+//! Exit codes: 0 when every pass read the planned roots, 1 when a root
+//! changed, could not be confirmed or anything else failed, 2 for a usage
+//! error and 130 when either pass was interrupted.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod evidence;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod home;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod pass;
 // Both systems' rules, so that tests can check either on any host. A build
 // for one system leaves the other's unused.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -35,7 +44,9 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod prototype {
+    use crate::evidence;
     use crate::native::{self, Planned};
+    use crate::pass::{self, Outcome, Pass};
     use crate::scope::{Plan, Reason};
     use std::io::{self, Write};
     use std::os::unix::ffi::OsStrExt;
@@ -43,7 +54,7 @@ mod prototype {
     use std::process::ExitCode;
     use sweep::platform::Provider;
     use sweep::report::{format_bytes, format_ucount, safe};
-    use sweep::scanner::{self, CancelToken, Engine, ScanOptions};
+    use sweep::scanner::{self, CancelToken, Engine, ScanError};
     use sweep::storage::{RootStatus, ScanResult};
 
     #[cfg(target_os = "macos")]
@@ -61,6 +72,12 @@ mod prototype {
         Scan { again: bool },
     }
 
+    struct Options {
+        mode: Mode,
+        evidence: bool,
+        workers: usize,
+    }
+
     enum Failure {
         Usage,
         Failed(String),
@@ -72,11 +89,19 @@ mod prototype {
         }
     }
 
+    impl From<ScanError> for Failure {
+        fn from(e: ScanError) -> Self {
+            Failure::Failed(e.to_string())
+        }
+    }
+
     pub fn main() -> ExitCode {
         match run() {
             Ok(code) => code,
             Err(Failure::Usage) => {
-                eprintln!("usage: full_scan [--scan | --rescan | --print0] [--workers N]");
+                eprintln!(
+                    "usage: full_scan [--scan | --rescan | --print0] [--evidence] [--workers N]"
+                );
                 ExitCode::from(2)
             }
             Err(Failure::Failed(message)) => {
@@ -87,13 +112,13 @@ mod prototype {
     }
 
     fn run() -> Result<ExitCode, Failure> {
-        let (mode, workers) = arguments()?;
+        let options = arguments()?;
         let home = std::env::var_os("HOME");
         let planned = native::plan(home.as_deref()).map_err(Failure::Failed)?;
         let plan = &planned.plan;
         let mut out = io::stdout().lock();
 
-        if mode == Mode::Print0 {
+        if options.mode == Mode::Print0 {
             // Only paths go to standard output.
             warnings(&mut io::stderr().lock(), &planned)?;
 
@@ -105,10 +130,16 @@ mod prototype {
             return Ok(ExitCode::SUCCESS);
         }
 
-        preview(&mut out, &planned)?;
-        out.flush()?;
+        if !options.evidence {
+            preview(&mut out, &planned)?;
+            out.flush()?;
+        }
 
-        let Mode::Scan { again } = mode else {
+        let Mode::Scan { again } = options.mode else {
+            if options.evidence {
+                writeln!(out, "{}", evidence::document(&planned, &[]))?;
+            }
+
             return Ok(ExitCode::SUCCESS);
         };
 
@@ -118,38 +149,49 @@ mod prototype {
 
         let cancel = CancelToken::new();
         let _signals = sweep::cli::install_signals(cancel.clone(), sweep::tui::TuiSlot::new())?;
-        let engine = Engine::new(provider()?, workers);
-        let first = scan(&engine, plan, &cancel)?;
-        results(&mut out, plan, &first)?;
+        let engine = Engine::new(provider()?, options.workers);
 
-        if again && !first.info().interrupted {
-            let second = scan(&engine, plan, &cancel)?;
-            writeln!(out, "\nRescan with the first result still held")?;
-            timing(&mut out, &second)?;
+        // Mounts that cannot be read again confirm no root.
+        let replan = || {
+            native::plan(home.as_deref())
+                .map(|p| p.plan)
+                .unwrap_or_default()
+        };
+
+        let mut shown = 0;
+        let passes = pass::run(&engine, plan, replan, &cancel, again, |pass| {
+            shown += 1;
+
+            if options.evidence {
+                Ok(())
+            } else {
+                results(&mut out, plan, pass, shown).map_err(Failure::from)
+            }
+        })?;
+
+        if options.evidence {
+            writeln!(out, "{}", evidence::document(&planned, &passes))?;
         }
 
-        // The plan describes the mounts at its start. Compare them once more:
-        // the path of an unmounted volume names the directory below it.
-        let later = native::plan(home.as_deref()).map_err(Failure::Failed)?.plan;
+        let outcome = Outcome::of(&passes);
 
-        for root in plan.lost_in(&later) {
-            writeln!(
-                out,
-                "  changed during the scan, do not rely on its figures: {}",
-                shown(&root.path)
-            )?;
+        match outcome {
+            Outcome::AsPlanned => {}
+            Outcome::Changed => eprintln!("full_scan: a planned filesystem changed. No total."),
+            Outcome::Interrupted => {
+                eprintln!("full_scan: interrupted in pass {}", passes.len());
+            }
         }
 
-        Ok(if first.info().interrupted {
-            ExitCode::from(130)
-        } else {
-            ExitCode::SUCCESS
-        })
+        Ok(ExitCode::from(outcome.exit_code()))
     }
 
-    fn arguments() -> Result<(Mode, usize), Failure> {
-        let mut mode = Mode::Preview;
-        let mut workers = scanner::default_workers();
+    fn arguments() -> Result<Options, Failure> {
+        let mut options = Options {
+            mode: Mode::Preview,
+            evidence: false,
+            workers: scanner::default_workers(),
+        };
         let mut args = std::env::args().skip(1);
 
         while let Some(arg) = args.next() {
@@ -157,8 +199,12 @@ mod prototype {
                 "--scan" => Mode::Scan { again: false },
                 "--rescan" => Mode::Scan { again: true },
                 "--print0" => Mode::Print0,
+                "--evidence" => {
+                    options.evidence = true;
+                    continue;
+                }
                 "--workers" => {
-                    workers = args
+                    options.workers = args
                         .next()
                         .and_then(|n| n.parse().ok())
                         .filter(|n| (1..=scanner::MAX_WORKERS).contains(n))
@@ -168,14 +214,18 @@ mod prototype {
                 _ => return Err(Failure::Usage),
             };
 
-            if mode != Mode::Preview {
+            if options.mode != Mode::Preview {
                 return Err(Failure::Usage);
             }
 
-            mode = chosen;
+            options.mode = chosen;
         }
 
-        Ok((mode, workers))
+        if options.evidence && options.mode == Mode::Print0 {
+            return Err(Failure::Usage);
+        }
+
+        Ok(options)
     }
 
     #[cfg(target_os = "macos")]
@@ -186,16 +236,6 @@ mod prototype {
     #[cfg(target_os = "linux")]
     fn provider() -> Result<impl Provider, Failure> {
         sweep::platform::linux::Linux::new().map_err(|e| Failure::Failed(e.to_string()))
-    }
-
-    fn scan<P: Provider>(
-        engine: &Engine<P>,
-        plan: &Plan,
-        cancel: &CancelToken,
-    ) -> Result<ScanResult, Failure> {
-        engine
-            .scan(&ScanOptions::new(plan.paths()), cancel, None)
-            .map_err(|e| Failure::Failed(e.to_string()))
     }
 
     fn preview(out: &mut impl Write, planned: &Planned) -> io::Result<()> {
@@ -277,12 +317,36 @@ mod prototype {
         }
     }
 
-    fn results(out: &mut impl Write, plan: &Plan, result: &ScanResult) -> io::Result<()> {
-        writeln!(out, "\nFound")?;
+    fn results(out: &mut impl Write, plan: &Plan, pass: &Pass, number: usize) -> io::Result<()> {
+        if number == 1 {
+            writeln!(out, "\nFound")?;
+        } else {
+            writeln!(out, "\nFound again, with the first result still held")?;
+        }
 
-        for (root, record) in plan.roots.iter().zip(result.roots()) {
+        for root in &pass.withheld {
+            writeln!(
+                out,
+                "  {}  not scanned, its filesystem changed or could not be confirmed",
+                shown(&root.path)
+            )?;
+        }
+
+        let Some(result) = &pass.result else {
+            return writeln!(out, "  No filesystem was scanned");
+        };
+
+        for (root, record) in pass.scanned(plan) {
+            if pass.changed.contains(root) {
+                writeln!(
+                    out,
+                    "  {}  no figures, its filesystem changed during the scan",
+                    shown(&root.path)
+                )?;
+                continue;
+            }
+
             let Some(node) = record.node.filter(|_| record.status == RootStatus::Scanned) else {
-                // Not its own tree: gone, unreadable, or no longer a mount.
                 writeln!(out, "  {}  {}", shown(&root.path), record.status.as_str())?;
                 continue;
             };
@@ -304,7 +368,7 @@ mod prototype {
         for path in missed.iter().take(SHOWN) {
             writeln!(
                 out,
-                "  {}  not measured, a separate filesystem without a mount of its own",
+                "  {}  not measured, another filesystem that no mount explains",
                 shown(path)
             )?;
         }
@@ -313,21 +377,37 @@ mod prototype {
             writeln!(out, "  and {} more like it", missed.len() - SHOWN)?;
         }
 
+        if pass.withheld.is_empty() && pass.changed.is_empty() {
+            let gaps = !result.complete() || !missed.is_empty() || plan.unseen() > 0;
+            total(out, result, gaps)?;
+        } else {
+            let s = pass.unaffected(plan);
+            writeln!(
+                out,
+                "  No total. The other roots hold at least {}, {} entries",
+                format_bytes(s.unique),
+                format_ucount(s.entries())
+            )?;
+        }
+
+        timing(out, result)
+    }
+
+    fn total(out: &mut impl Write, result: &ScanResult, gaps: bool) -> io::Result<()> {
         let t = result.totals();
+
+        let quality = match (result.info().interrupted, gaps) {
+            (true, _) => "interrupted",
+            (false, true) => "with gaps",
+            (false, false) => "complete for these roots",
+        };
+
         writeln!(
             out,
-            "  Total unique {}, {} entries, {}",
+            "  Total unique {}, {} entries, {quality}",
             format_bytes(t.unique),
-            format_ucount(t.entries()),
-            if result.info().interrupted {
-                "interrupted"
-            } else if result.complete() && missed.is_empty() && plan.unseen() == 0 {
-                "complete for these roots"
-            } else {
-                "with gaps"
-            }
-        )?;
-        timing(out, result)
+            format_ucount(t.entries())
+        )
     }
 
     fn timing(out: &mut impl Write, result: &ScanResult) -> io::Result<()> {
