@@ -6,6 +6,7 @@ The workflow and this file come from the tagged commit, so who may create
 a version tag remains a repository setting.
 """
 
+from datetime import datetime
 import os
 from pathlib import Path
 import subprocess
@@ -44,6 +45,16 @@ def on_main(repo, revision):
                           cwd=repo, check=False).returncode == 0
 
 
+def started_this_attempt(job, run):
+    # GitHub copies earlier successes into a failed-jobs-only rerun under
+    # its NEW attempt number. The original job start time survives.
+    try:
+        return (datetime.strptime(job["started_at"], "%Y-%m-%dT%H:%M:%SZ")
+                >= datetime.strptime(run["run_started_at"], "%Y-%m-%dT%H:%M:%SZ"))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def complete(run):
     """Every suite of this run attempt passed. A run also succeeds when a
     job is skipped, so each job is read."""
@@ -62,7 +73,8 @@ def complete(run):
         if name in skipped:
             if job["conclusion"] != "skipped":
                 return False
-        elif name not in required or job["conclusion"] != "success":
+        elif (name not in required or job["conclusion"] != "success"
+              or not started_this_attempt(job, run)):
             return False
         seen.add(name)
     return required <= seen
@@ -82,7 +94,7 @@ def tested(revision):
                 and run["status"] == "completed" and run["conclusion"] == "success"
                 and complete(run)):
             return run
-    raise Failure(f"no successful CI run of {revision} on main, wait for it or re-run it")
+    raise Failure(f"no successful CI run of {revision} on main, wait for it or re-run all jobs")
 
 
 def main():

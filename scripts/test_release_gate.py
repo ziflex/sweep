@@ -50,7 +50,8 @@ class Gate(unittest.TestCase):
         """Record a CI run of `revision` as GitHub reports a successful push to main."""
         number = len(self.runs) + 1
         self.runs[number] = dict(
-            id=number, run_attempt=2, head_sha=revision, head_branch="main", event="push",
+            id=number, run_attempt=2, run_started_at="2026-01-02T02:00:00Z",
+            head_sha=revision, head_branch="main", event="push",
             path=".github/workflows/ci.yml", repository=dict(full_name=REPO),
             head_repository=dict(full_name=REPO),
             status="completed", conclusion="success") | changes
@@ -60,6 +61,7 @@ class Gate(unittest.TestCase):
         skipped = [gate.FORMULA] if manual else [gate.FORMULA, "Qualification"]
         self.jobs[number] = [
             dict(name=name, run_id=number, run_attempt=run["run_attempt"], head_sha=revision,
+                 started_at=None if name in skipped else "2026-01-02T02:00:01Z",
                  status="completed", conclusion="skipped" if name in skipped else "success")
             for name in skipped + sorted(names)]
         return number
@@ -156,6 +158,22 @@ class Gate(unittest.TestCase):
                         self.jobs[1] = jobs[:i] + replacement + jobs[i + 1:]
                         with self.assertRaisesRegex(Failure, "no successful CI run"):
                             gate.tested(self.tagged)
+
+    def test_a_partial_rerun_relabels_old_successes_with_the_new_attempt_number(self):
+        for event in ("push", "workflow_dispatch"):
+            self.runs.clear()
+            self.ran(self.tagged, event=event)
+            leg, = [job for job in self.jobs[1] if job["name"].startswith("Linux arm64")]
+            for start in (None, "invalid", "2026-01-02T01:59:59Z"):
+                with self.subTest(event=event, start=start):
+                    leg["started_at"] = start
+                    with self.assertRaisesRegex(Failure, "no successful CI run"):
+                        gate.tested(self.tagged)
+            leg["started_at"] = self.runs[1]["run_started_at"]
+            self.assertEqual(gate.tested(self.tagged)["id"], 1)
+            del self.runs[1]["run_started_at"]
+            with self.assertRaisesRegex(Failure, "no successful CI run"):
+                gate.tested(self.tagged)
 
     def test_never_union_partial_runs_but_accept_a_complete_rerun(self):
         self.ran(self.tagged)

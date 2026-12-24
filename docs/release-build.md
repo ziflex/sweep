@@ -714,14 +714,15 @@ If **draft** is skipped, start with **tag**, then open **qualify**. Inspect
 macOS ASan, all three Homebrew and package legs, and the simulation. Check
 for cancelled jobs, empty outputs, expired artifacts and pending environment
 approvals. A green summary alone cannot authorize a draft. Re-run **all**
-jobs for incomplete CI evidence or missing outputs. A partial listing from
-another attempt cannot fill the gap. Never download a nightly artifact to
+jobs for incomplete CI evidence or missing outputs. GitHub copies earlier
+successes into partial retries under the new attempt number. The gate
+rejects any required job that started before the current CI attempt. Never download a nightly artifact to
 repair a tag run.
 
 | Result | What to do |
 | --- | --- |
 | `is not on main` | Nothing was built. The tag points at a commit that `main` does not contain. Merge the change through review, then tag the merged commit under a new version, or move nothing and delete the mistaken tag. |
-| `no successful CI run` | Nothing was built. Open **Actions → CI** for that commit on `main`. Wait for a run in progress, or re-run a failed or cancelled one, then re-run the release's failed job. A commit whose suites fail needs a fix and a new tag. |
+| `no successful CI run` | Nothing was built. Open **Actions → CI** for that commit on `main`. Wait for a run in progress or select **Re-run all jobs** on CI. Then retry the release's failed job. A commit whose suites fail needs a fix and a new tag. |
 | Missing certificate or failed transfer | Check the certificate and matching private key, then re-run all jobs. If the draft job reports a missing key, the `package-transfer` environment does not hold it. Tags always require encrypted packages. No release was created by this run. |
 | The draft job is not allowed to deploy | The environment's rules reject this branch or tag. Allow `main` and `v*`, then use **Re-run failed jobs** within one day. After that, re-run all jobs. |
 | The attestation step failed | No draft was created. Check that the repository allows attestations and that the job has its three write scopes, then **Re-run failed jobs**. An outage of the signing service only needs the retry. |
