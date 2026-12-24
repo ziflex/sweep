@@ -30,6 +30,8 @@ mod pass;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(dead_code)]
 mod scope;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod text;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> std::process::ExitCode {
@@ -45,25 +47,13 @@ fn main() -> std::process::ExitCode {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod prototype {
     use crate::evidence;
-    use crate::native::{self, Planned};
-    use crate::pass::{self, Outcome, Pass};
-    use crate::scope::{Plan, Reason};
+    use crate::native;
+    use crate::pass::{self, Outcome};
+    use crate::text;
     use std::io::{self, Write};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
     use std::process::ExitCode;
     use sweep::platform::Provider;
-    use sweep::report::{format_bytes, format_ucount, safe};
     use sweep::scanner::{self, CancelToken, Engine, ScanError};
-    use sweep::storage::{RootStatus, ScanResult};
-
-    #[cfg(target_os = "macos")]
-    const ACCESS: &str = "macOS may ask for access to protected folders and other apps' data.";
-    #[cfg(target_os = "linux")]
-    const ACCESS: &str = "Linux shows no access prompts.";
-
-    /// Unexplained boundaries to list by path. Snapshots can be numerous.
-    const SHOWN: usize = 10;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
@@ -119,19 +109,12 @@ mod prototype {
         let mut out = io::stdout().lock();
 
         if options.mode == Mode::Print0 {
-            // Only paths go to standard output.
-            warnings(&mut io::stderr().lock(), &planned)?;
-
-            for path in plan.paths() {
-                out.write_all(path.as_os_str().as_bytes())?;
-                out.write_all(b"\0")?;
-            }
-
+            text::print0(&mut out, &mut io::stderr().lock(), &planned)?;
             return Ok(ExitCode::SUCCESS);
         }
 
         if !options.evidence {
-            preview(&mut out, &planned)?;
+            text::preview(&mut out, &planned)?;
             out.flush()?;
         }
 
@@ -165,7 +148,7 @@ mod prototype {
             if options.evidence {
                 Ok(())
             } else {
-                results(&mut out, plan, pass, shown).map_err(Failure::from)
+                text::results(&mut out, plan, pass, shown).map_err(Failure::from)
             }
         })?;
 
@@ -236,205 +219,5 @@ mod prototype {
     #[cfg(target_os = "linux")]
     fn provider() -> Result<impl Provider, Failure> {
         sweep::platform::linux::Linux::new().map_err(|e| Failure::Failed(e.to_string()))
-    }
-
-    fn preview(out: &mut impl Write, planned: &Planned) -> io::Result<()> {
-        let plan = &planned.plan;
-        writeln!(out, "Full local scan (prototype, read-only)\n\nScans")?;
-
-        for r in &plan.roots {
-            writeln!(
-                out,
-                "  {}  {}, {}",
-                shown(&r.path),
-                r.fs_type,
-                safe(r.device.as_bytes())
-            )?;
-        }
-
-        warnings(out, planned)?;
-        writeln!(out, "\nLeaves out")?;
-        let mut idle = 0;
-
-        for s in &plan.skipped {
-            if s.reason == Reason::Virtual {
-                idle += 1;
-                continue;
-            }
-
-            let hint = if s.reason.can_be_named() {
-                ". Name its path to scan it"
-            } else {
-                ""
-            };
-
-            writeln!(
-                out,
-                "  {}  {}, {}{hint}",
-                shown(&s.path),
-                s.fs_type,
-                s.reason
-            )?;
-        }
-
-        writeln!(out, "  {idle} mounts that hold no disk storage")?;
-        writeln!(
-            out,
-            "\n{ACCESS} Folders your account cannot read count as gaps."
-        )
-    }
-
-    /// What keeps this plan from standing for the whole machine.
-    fn warnings(out: &mut impl Write, planned: &Planned) -> io::Result<()> {
-        let plan = &planned.plan;
-
-        if !plan.covers_root() {
-            writeln!(
-                out,
-                "  The root filesystem is NOT included. This is not a full scan."
-            )?;
-        }
-
-        if let Err(why) = &planned.home {
-            writeln!(
-                out,
-                "  The home filesystem is not known: {why}. It gets no exception from the rules."
-            )?;
-        } else if let Some(home) = plan.home.as_deref().filter(|_| plan.leaves_out_home()) {
-            writeln!(
-                out,
-                "  The home filesystem at {} is NOT included.",
-                shown(home)
-            )?;
-        }
-
-        match plan.unseen() {
-            0 => Ok(()),
-            n => writeln!(
-                out,
-                "  Mounts that could not be examined: {n}. What they hold is not known."
-            ),
-        }
-    }
-
-    fn results(out: &mut impl Write, plan: &Plan, pass: &Pass, number: usize) -> io::Result<()> {
-        if number == 1 {
-            writeln!(out, "\nFound")?;
-        } else {
-            writeln!(out, "\nFound again, with the first result still held")?;
-        }
-
-        for root in &pass.withheld {
-            writeln!(
-                out,
-                "  {}  not scanned, its filesystem changed or could not be confirmed",
-                shown(&root.path)
-            )?;
-        }
-
-        let Some(result) = &pass.result else {
-            return writeln!(out, "  No filesystem was scanned");
-        };
-
-        for (root, record) in pass.scanned(plan) {
-            if pass.changed.contains(root) {
-                writeln!(
-                    out,
-                    "  {}  no figures, its filesystem changed during the scan",
-                    shown(&root.path)
-                )?;
-                continue;
-            }
-
-            let Some(node) = record.node.filter(|_| record.status == RootStatus::Scanned) else {
-                writeln!(out, "  {}  {}", shown(&root.path), record.status.as_str())?;
-                continue;
-            };
-            let s = result.node(node).stats();
-            let bound = if s.complete() { "" } else { "at least " };
-            writeln!(
-                out,
-                "  {}  {bound}{}, {} entries, {} unreadable, {} skipped",
-                shown(&root.path),
-                format_bytes(s.unique),
-                format_ucount(s.entries()),
-                format_ucount(s.unreadable),
-                format_ucount(s.skipped)
-            )?;
-        }
-
-        let missed = plan.unexplained(result);
-
-        for path in missed.iter().take(SHOWN) {
-            writeln!(
-                out,
-                "  {}  not measured, another filesystem that no mount explains",
-                shown(path)
-            )?;
-        }
-
-        if missed.len() > SHOWN {
-            writeln!(out, "  and {} more like it", missed.len() - SHOWN)?;
-        }
-
-        if pass.withheld.is_empty() && pass.changed.is_empty() {
-            let gaps = !result.complete() || !missed.is_empty() || plan.unseen() > 0;
-            total(out, result, gaps)?;
-        } else {
-            let s = pass.unaffected(plan);
-            writeln!(
-                out,
-                "  No total. The other roots hold at least {}, {} entries",
-                format_bytes(s.unique),
-                format_ucount(s.entries())
-            )?;
-        }
-
-        timing(out, result)
-    }
-
-    fn total(out: &mut impl Write, result: &ScanResult, gaps: bool) -> io::Result<()> {
-        let t = result.totals();
-
-        let quality = match (result.info().interrupted, gaps) {
-            (true, _) => "interrupted",
-            (false, true) => "with gaps",
-            (false, false) => "complete for these roots",
-        };
-
-        writeln!(
-            out,
-            "  Total unique {}, {} entries, {quality}",
-            format_bytes(t.unique),
-            format_ucount(t.entries())
-        )
-    }
-
-    fn timing(out: &mut impl Write, result: &ScanResult) -> io::Result<()> {
-        write!(
-            out,
-            "  {:.3} s with {} workers, result {}",
-            result.info().duration.as_secs_f64(),
-            result.info().workers,
-            format_bytes(result.memory_usage().total() as u64)
-        )?;
-
-        match peak_memory() {
-            Some(bytes) => writeln!(out, ", peak memory {}", format_bytes(bytes)),
-            None => writeln!(out),
-        }
-    }
-
-    /// The process's largest resident size so far. macOS has no equivalent
-    /// file: measure the process from outside with `/usr/bin/time -l`.
-    fn peak_memory() -> Option<u64> {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
-        let kib: u64 = line.trim().strip_suffix(" kB")?.parse().ok()?;
-        kib.checked_mul(1024)
-    }
-
-    fn shown(path: &Path) -> String {
-        safe(path.as_os_str().as_bytes())
     }
 }

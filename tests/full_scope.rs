@@ -29,10 +29,14 @@ mod pass;
 #[allow(dead_code)]
 #[path = "../examples/full_scan/scope.rs"]
 mod scope;
+#[path = "../examples/full_scan/text.rs"]
+mod text;
 
-// Tests of the walk to the home directory and of the checked passes.
+// Tests of the walk to the home directory, the checked passes and the text.
 #[path = "full_scope/home.rs"]
 mod home_walk;
+#[path = "full_scope/output.rs"]
+mod output;
 #[path = "full_scope/passes.rs"]
 mod passes;
 

@@ -48,11 +48,11 @@ impl Facts for Points<'_> {
     }
 }
 
-fn plan(fs: &MemFs) -> Plan {
+pub fn plan(fs: &MemFs) -> Plan {
     scope::linux(&table(MOUNTS), &Points(fs), None)
 }
 
-fn fixture() -> Arc<MemFs> {
+pub fn fixture() -> Arc<MemFs> {
     let fs = Arc::new(MemFs::new());
     fs.file("/etc/hosts", 1, STABLE);
     fs.mount("/data", 2);
@@ -67,7 +67,7 @@ fn replace(fs: &MemFs) {
     fs.file("/data/excluded", 1, EXCLUDED);
 }
 
-fn run(
+pub fn run(
     fs: &Arc<MemFs>,
     replan: impl Fn() -> Plan,
     again: bool,
