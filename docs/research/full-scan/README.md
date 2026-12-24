@@ -44,7 +44,8 @@ guessed.
 
 **The disk decides first.** Holding home or the running system excuses a disk
 from one rule only, that external disks are left out. It never admits a
-network disk, an image or a disk that could not be identified.
+network disk, an image or a disk that could not be identified. The search for
+home obeys the same decision, so it does not enter such a disk either.
 
 **Internal disks differ between the systems.** Linux describes the hardware
 behind a mount in sysfs. On macOS the prototype sees only device names and
@@ -70,7 +71,10 @@ tables that run on both systems.
 | Linux with a bind mount of a directory that `/home` hides | `/`, `/home` and the bind mount, which is the only way to reach those files | bind mounts of visible directories |
 | Linux container | `/workspace`, bind-mounted from the host's disk | `/` (overlay, not qualified), single mounted files. Says it is not a full scan |
 | Linux with home on NFS | `/` | home (network), with a warning |
+| Linux with a directory of `/` bind-mounted at `/home` | `/` and `/home`. The bytes count once, at the path that was read first | |
+| Linux with `HOME` on a network block device, a disk image or a disk it cannot identify | `/` | that disk. Nothing on it is looked up, and the plan says that home is not known |
 | Linux with `HOME` below an untriggered automount | `/` | the automount, still untriggered. Says that home is not known |
+| Mac with `HOME` at `/volumes/remote/u` and a share at `/Volumes/Remote` | `/` and its siblings | the share. Nothing on it is looked up if the volume ignores case |
 | Mac: added volume in the startup container, backup drive, SMB share, simulator runtime | `/`, `/System/Volumes/Data` and its siblings, the added volume | share (network), backup drive, runtime and `xarts` (another disk or image) |
 
 ## How roots are chosen
@@ -104,14 +108,49 @@ qualifies. Only a mount that passes both is examined, to tell a directory
 from a mounted file and to record which directory it is. If that examination
 fails, the plan names the error and the other roots proceed.
 
+**One answer about each disk.** On Linux the
+[plan](../../../examples/full_scan/plan.rs) reads the mount table once and
+asks about each disk once. The search for home and the choice of roots share
+that answer. The next plan starts afresh, because the disk behind a mount can
+change. Any gap in the evidence, such as one member of an array that cannot be
+read, makes the whole disk unknown.
+
 **Home is found without triggering anything.** Resolving `HOME` the usual way
 mounts an automount on its path. The prototype reads the mounts first, then
 follows [`home.rs`](../../../examples/full_scan/home.rs) one component and one
-link at a time. It stops before an automount point, a server or a filesystem
-it cannot identify. Home then gets no exception, and the plan says where the
-search stopped. On Linux it steps between open `O_PATH` descriptors, which
-never trigger a mount. On macOS it checks the volume list before each lookup,
-so a mount that appears in between is not noticed.
+link at a time. Before each lookup, `/` included, it asks whether the plan
+could go there. If not, the search stops, home gets no exception, and the plan
+says where and why.
+
+| Next on the way to home | Linux | macOS |
+|---|---|---|
+| Automount or server | stops | stops, under any of its names |
+| Network block device, disk image, unknown disk or unqualified type | stops | the volume list does not say. A local volume is looked up, and the plan then leaves it out |
+| Verified external disk | passes, because home may be on it | cannot be verified, so as above |
+| Memory, such as `/run`, where drives are mounted | passes | passes |
+| `/` of an unqualified type, as in a container | passes. Every process already uses it | passes |
+
+On Linux the search steps between open `O_PATH` descriptors, which never
+trigger a mount. The kernel also refuses to cross into a mount that the table
+did not list at that point.
+
+**A Mac path has more than one spelling.** Most volumes find `/Volumes/Remote`
+as `/volumes/remote`, and a firmlinked directory also exists below
+`/System/Volumes/Data`. [`names.rs`](../../../examples/full_scan/names.rs)
+compares each component by the rule of the directory that holds it, for both
+firmlink spellings:
+
+- Names that differ only in ASCII case are the same where the volume ignores
+  case, and different where it does not.
+- If the volume does not state its rule, the search stops with "may be another
+  name for". It also stops if one of the names is not plain ASCII and their
+  plain letters do not tell them apart. A home next to a share with a similar
+  accented name can therefore stay unknown.
+- `/.vol` reaches a file by number, whatever volume it is on. The search never
+  enters it.
+
+These lookups go by path and hold nothing in place. A mount that appears
+between the volume list and a lookup is not noticed on macOS.
 
 ## Gaps a full scan must show
 
@@ -131,7 +170,9 @@ Known limits of the disk check on Linux:
 - iSCSI, NBD, RBD and DRBD are treated as network disks. Network storage with
   a local driver, as in most cloud machines, looks internal. So does a disk on
   Thunderbolt or eSATA that does not call itself removable.
-- Only the first device of a multi-device Btrfs filesystem is examined.
+- Only the first device of a multi-device Btrfs filesystem is examined. That
+  device is looked up below `/dev` only. A name that leads elsewhere, or none,
+  leaves the disk unknown.
 - A local disk mounted below a network share needs a lookup through that
   share, which can block if the server is gone.
 - A local partition behind an untriggered systemd automount, sometimes used
@@ -150,14 +191,27 @@ time and mount of each planned root and checks them for every pass:
 - **Any difference** discards that root's figures. The program prints no
   total, reports the other roots as "at least", and exits with 1.
 
+**An alias is not a change.** Two planned mounts can show one directory. The
+scanner reads it once and calls the other root *covered* or *duplicate*. That
+word alone is not accepted. The mount and the directory must be the planned
+ones before and after the pass, and the same result must hold that directory
+as read. The root then has no figures of its own. The report and the evidence
+name the path where its bytes are counted. A root that the scanner did read
+separately keeps its figures.
+
+If the directory was not read, for example because it is unreadable, the root
+is *uncertain*. Nothing says that it changed, but there is no total and the
+exit code is 1. The sum over the other roots counts each directory once,
+whatever the order of the roots.
+
 **This is detection, not protection.** Between the check and the scanner's own
 lookup a replacement still gets in, and its content is read. A
 [test](../../../tests/full_scope/passes.rs) holds that window open: the
 scanner alone reports 65,536 foreign bytes in a result it calls complete, and
-the prototype rejects them afterwards. After the lookup the scanner verifies
-the device and inode of each directory it opens. The comparison cannot see a
-replacement that repeats every recorded number. Filesystems without birth
-times, such as FAT, make that more likely.
+the prototype rejects them afterwards. The same window exists for an alias.
+After the lookup the scanner verifies the device and inode of each directory it
+opens. The comparison cannot see a replacement that repeats every recorded
+number. Filesystems without birth times, such as FAT, make that more likely.
 
 **Observed on the Linux host.** A volume of 224,694 entries was detached
 (`umount -l`) or covered by another volume during 20 cold scans, at 5% to 94%
@@ -204,6 +258,8 @@ the scan is correct:
   name exactly the three filesystems of the machine.
 - Every scan, and both passes of every refresh, had to match an independent
   `lstat` walk in root outcomes, entries, unique bytes and unreadable folders.
+  For the refreshes of this run the harness had a
+  [gap](#refreshes-measured-again).
 - Every root had to remain the same directory of the same mount around each
   run, and the walk was repeated at the end.
 
@@ -244,11 +300,39 @@ Medians, with the range in parentheses. Five warm and three cold runs.
 - **A refresh costs a full scan.** After a deletion, the mandatory refresh
   repeats the whole scope, not only the changed folder.
 - **Cancellation slows down with the result,** because the partial result is
-  still built and reported. The longest wait was 0.34 s.
+  still built and reported. The longest wait was 0.34 s here, and 0.48 s in the
+  second run below.
 
 These rows replace the ones published with `b8b17ca`. That harness took its
 expected roots from Sweep's own first scan and never checked a refresh, so its
 figures are withdrawn. They remain in the history as old data.
+
+### Refreshes measured again
+
+The harness of `1598770` sorted the records of a refresh by path without
+checking that each path appears once. A wrong record followed by a correct one
+would have passed. **No wrong figure was found.** But only the rows above were
+kept, not the evidence behind them, so for their two refresh lines they cannot
+show that each root was reported once. Entries, bytes and unreadable folders of
+both passes did match the walk.
+
+The harness now rejects a repeated path in the plan, the first pass and the
+second pass, each on its own. The warm runs were repeated with it, on another
+virtual machine of the same kind, with the build and harness of `25ca3ff` on
+2026-12-24. Scans ran as an ordinary user, and the cache was not dropped, so
+there are no new cold runs. Both cases passed at the first attempt.
+[`trials-refresh.tsv`](trials-refresh.tsv) holds every run.
+
+| Medians of five warm runs, range in parentheses | small | large |
+|---|---:|---:|
+| Entries in the full scope | 442,703 | 2,240,261 |
+| One full scan | 0.55 s (0.53–0.56) | 3.90 s (3.74–3.97) |
+| Two scans in a row, the first result still held | 1.11 s (1.00–1.15) | 7.56 s (7.36–7.77) |
+| Peak memory of that refresh | 125 MiB | 532 MiB |
+
+This machine was slower, so compare its refresh with its own scan. Both runs
+support the same statements: a refresh takes about twice the time of a scan,
+and about twice its memory while the first result is held.
 
 Not measured: a Mac, a spinning or network-backed disk, more than 2.2 million
 entries, and the explorer itself, which also labels entries and prepares rows.
@@ -262,12 +346,15 @@ entries, and the explorer itself, which also labels entries and prepares rows.
 | Linux and macOS selection rules, in either order of the mount table | [`full_scope.rs`](../../../tests/full_scope.rs) |
 | A network disk, an image or an unknown disk is left out, even if it holds `/` or home | `linux_disk_decides_before_the_home_and_startup_exception` |
 | The search for home looks at nothing below an automount or a server, on either system | [`home.rs`](../../../tests/full_scope/home.rs) |
+| On Linux it looks at nothing on a disk that the plan refuses, in a preview and around both passes. Verified external homes are still found | [`guard.rs`](../../../tests/full_scope/guard.rs) |
+| On macOS it stops at every spelling of a protected mount, and still reaches a local home next to one | [`spelling.rs`](../../../tests/full_scope/spelling.rs) |
 | A replaced, lost or unconfirmed root is noticed, before, during and between passes | [`passes.rs`](../../../tests/full_scope/passes.rs) |
 | An interruption in either pass is visible and exits with 130 | the same file |
 | A measured alias is no gap, a sibling subvolume is, at 1, 2 and 8 workers | the same file |
+| A verified alias counts once, in one scan and in both passes, at 1, 2 and 8 workers. A replaced, lost, swapped or unread one is rejected | [`alias.rs`](../../../tests/full_scope/alias.rs) |
 | Firmlinks and bind mounts count once | `MemFs` cases in `full_scope.rs` |
-| sysfs rules for USB, SD, iSCSI, NBD, loop, encrypted and RAID disks | a synthetic sysfs tree |
-| The harness rejects an incorrect run | [`test_measure.py`](test_measure.py), with stand-in programs, on Linux only |
+| sysfs rules for USB, SD, iSCSI, NBD, loop, encrypted and RAID disks. An unreadable or unresolved member makes the disk unknown | a synthetic sysfs tree |
+| The harness rejects an incorrect run, and a path listed twice in any part of a refresh | [`test_measure.py`](test_measure.py), with stand-in programs, on Linux only |
 
 **Hosted native checks** run in CI on real systems:
 
@@ -275,6 +362,8 @@ entries, and the explorer itself, which also labels entries and prepares rows.
 |---|---|
 | Linux selection on real ext4, bind, stacked, tmpfs and file mounts. Totals equal an independent walk | experimentally-observed on x86-64 and arm64: `mounts_full_scope_counts_each_filesystem_once` |
 | The preview and `--print0` leave a systemd automount inactive with `HOME` at it, below it or linked into it | experimentally-observed on x86-64 and arm64: `linux_previews_leave_an_automount_inactive`. The mount table is the same before and after. The lookup that the first prototype made then mounts the point |
+| With `HOME` at, below or linked into a mounted disk image, the preview and `--print0` name the image as the place where the search stopped | first run pending: `linux_previews_do_not_enter_a_disk_image`, on x86-64 and arm64 |
+| The real volume list and name rules of a Mac stop the search at every spelling of a listed automount or server. Lookups are simulated | first run pending: `macos_native_names_and_volumes_stop_the_walk` |
 | macOS plan on a real system: it starts at `/`, includes `/System/Volumes/Data`, and no two roots are the same directory | experimentally-observed on macOS 26.7.3 (25G342), arm64: `native_plan_is_local_and_distinct`. This is a hosted virtual Mac and the test scans nothing |
 
 **Observed once** on the Linux host above, a virtual machine:
@@ -283,12 +372,16 @@ entries, and the explorer itself, which also labels entries and prepares rows.
 |---|---|
 | Times, memory and cancellation | experimentally-observed, see [Measurements](#measurements) |
 | A real mount that is detached or covered is noticed | experimentally-observed, see [Replaced and lost volumes](#replaced-and-lost-volumes) |
+| A real bind mount at `/home` of a directory below `/` counts once, in one scan and in both passes, and exits with 0. The build of the last review withheld the total and exited with 1 | experimentally-observed as an ordinary user in a private mount namespace, on the second virtual machine |
+| The search for home makes no system call for a path at or below a mounted disk image. The build of the last review made two | experimentally-observed in a system call trace, on the second virtual machine |
 | Btrfs: mounted subvolumes add up without double counting, unmounted ones are missed | experimentally-observed once with the first prototype (`b8b17ca`), on a loop image with a nested subvolume and a snapshot. Bytes equal an independent walk. No automated test uses real Btrfs |
 
 **Pending.** Nothing here was checked on physical hardware:
 
 - a full scan of a real Mac: time, memory, gaps and prompts
-- automounts on macOS. Only the synthetic tests cover the search for home there
+- automounts and servers on macOS. The hosted Mac lists its real volumes and
+  states its real name rules, but the lookups in that test are simulated. How a
+  live automount behaves was not observed
 - Linux with real USB, SD, network and multi-device disks
 
 ## Decision
@@ -329,7 +422,7 @@ into the scan:
 - Numbers can be reused after an unmount. The design must hold the planned
   mount open from the plan to the scan, or say which reuse it cannot detect.
 - A test replaces the root inside the window and proves that not one foreign
-  entry is read.
+  entry is read. It covers an alias as well as a root of its own.
 
 The interface, the macOS equivalent of a mount ID and the implementation are a
 separate task. This study changes nothing in `src/`.
@@ -365,9 +458,13 @@ cargo test --locked --test full_scope --example full_scan
 python3 docs/research/full-scan/test_measure.py
 ```
 
-`home_walk::linux_previews_leave_an_automount_inactive` is ignored by default.
-It needs systemd and the [mount fixtures](../../architecture.md#native-verification),
-and CI runs it on both Linux architectures.
+Two cases in `home_walk` are ignored by default, because they run the built
+program on the [mount fixtures](../../architecture.md#native-verification).
+`linux_previews_do_not_enter_a_disk_image` needs loop devices.
+`linux_previews_leave_an_automount_inactive` needs systemd too. Its automount is
+at `DIR.auto/home`, beside the fixture's disk image, because the search does not
+enter that image. CI runs both on both Linux architectures and fails if either
+is skipped.
 
 Repeat the measurements only on a disposable Linux machine, because
 `measure.py` needs root to drop the cache.
@@ -377,6 +474,9 @@ cargo build --locked --release --bins --examples
 sudo python3 docs/research/full-scan/measure.py --bin DIR --home DIR --uid N --case NAME \
   --root / --root PATH
 ```
+
+`--warm-only` skips the cold runs and leaves the cache alone. The script still
+needs root to run the scans as the account `N`.
 
 Give one `--root` for every filesystem that the full scope should cover on
 that machine. Take them from what you mounted, not from the preview. If the
