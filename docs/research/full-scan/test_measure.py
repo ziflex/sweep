@@ -109,10 +109,12 @@ class Machine:
         full = self.walks["full"]
         entries, unique, unreadable = full["counts"]
         one = dict(
-            interrupted=False, as_planned=True, withheld=[], changed=[],
+            interrupted=False, as_planned=True, withheld=[], changed=[], uncertain=[],
             figures=dict(entries=entries, unique_bytes=unique, unreadable=unreadable),
-            roots=[dict(path=p, status="scanned", state="scanned", device=r["identity"][0],
-                        inode=r["identity"][1]) for p, r in full["roots"].items()])
+            roots=[dict(path=p, status=r["status"], state="scanned", device=r["identity"][0],
+                        inode=r["identity"][1],
+                        figures={} if r["status"] == "scanned" else None)
+                   for p, r in full["roots"].items()])
         evidence = dict(
             plan=dict(roots=[dict(path=p, device=r["identity"][0], inode=r["identity"][1],
                                   mount=r["identity"][2]) for p, r in full["roots"].items()]),
@@ -123,6 +125,36 @@ class Machine:
     def measure(self):
         return measure.measure("case", self, HOME, ROOTS, forget=lambda: None,
                                identify=self.identify)
+
+
+SECTIONS = ("plan", "pass 1", "pass 2")
+
+
+def section(evidence, name):
+    """The records of the plan or of one pass."""
+    if name == "plan":
+        return evidence["plan"]["roots"]
+
+    return evidence["passes"][int(name.split()[1]) - 1]["roots"]
+
+
+def repeated():
+    """A refresh with one record too many, in each section and in each way.
+    The figures of the passes stay correct."""
+    def identical(records):
+        records.append(copy.deepcopy(records[1]))
+
+    def conflicting(records):
+        records.append(dict(records[1], inode=99))
+
+    def conflicting_first(records):
+        records.insert(1, dict(records[1], inode=99))
+
+    for name in SECTIONS:
+        for edit in (identical, conflicting, conflicting_first):
+            machine = Machine()
+            machine.edit_refresh = lambda e, name=name, edit=edit: edit(section(e, name))
+            yield name, edit.__name__, machine
 
 
 class Accepted(unittest.TestCase):
@@ -138,6 +170,33 @@ class Accepted(unittest.TestCase):
         roots[f"{HOME}/.yarn"] = dict(status="duplicate", identity=[1, 10, 20])
         roots[f"{HOME}/.cache/pip"] = dict(status="covered", identity=[1, 50, 20], readable=True)
         self.assertEqual(len(machine.measure()), EVERY_ROW)
+
+    def test_two_paths_of_one_directory_are_two_records(self):
+        machine = Machine()
+        roots = machine.walks["full"]["roots"]
+        roots["/again"] = dict(status="duplicate", identity=[1, 11, 22])
+        roots["/part"] = dict(status="covered", identity=[1, 12, 23], readable=True)
+        _, evidence = machine.refresh()
+        self.assertEqual([len(section(evidence, name)) for name in SECTIONS], [4, 4, 4])
+        measure.check_refresh(evidence, machine.walks["full"])
+
+    def test_a_path_outside_utf_8(self):
+        machine = Machine()
+        roots = machine.walks["full"]["roots"]
+        roots[os.fsdecode(b"/\xff")] = dict(status="scanned", identity=[1, 12, 22])
+        _, evidence = machine.refresh()
+
+        for name in SECTIONS:
+            section(evidence, name)[-1]["path"] = list(b"/\xff")
+
+        measure.check_refresh(evidence, machine.walks["full"])
+
+        for name in SECTIONS:
+            again = copy.deepcopy(evidence)
+            section(again, name).append(section(again, name)[-1])
+
+            with self.assertRaisesRegex(measure.Rejected, f"^refresh, {name}: .* is listed twice"):
+                measure.check_refresh(again, machine.walks["full"])
 
 
 class Rejections(unittest.TestCase):
@@ -267,6 +326,9 @@ class Rejections(unittest.TestCase):
         def withheld(one):
             one.update(as_planned=False, withheld=["/data"])
 
+        def uncertain(one):
+            one.update(as_planned=False, uncertain=["/data"])
+
         def dropped(one):
             one["roots"].pop()
 
@@ -276,13 +338,47 @@ class Rejections(unittest.TestCase):
         def unread(one):
             one["roots"][1]["state"] = "unreadable"
 
+        def covered(one):
+            one["roots"][1].update(status="covered", figures=None)
+
+        def duplicate(one):
+            one["roots"][1].update(status="duplicate", figures=None)
+
         for number in (1, 2):
-            for edit in (entries, size, unreadable, interrupted, withheld, dropped, other, unread):
+            for edit in (entries, size, unreadable, interrupted, withheld, uncertain, dropped,
+                         other, unread, covered, duplicate):
                 with self.subTest(number=number, edit=edit.__name__):
                     machine = Machine()
                     machine.edit_refresh = (
                         lambda e, edit=edit, number=number: edit(e["passes"][number - 1]))
                     self.rejects(machine, f"^refresh, pass {number}")
+
+    def test_an_alias_the_walk_does_not_know(self):
+        # The walk found an alias of one kind. Another kind, a tree of its own
+        # and figures for a shared directory are all wrong.
+        def scanned(one):
+            one["roots"][2].update(status="scanned", figures={})
+
+        def other_kind(one):
+            one["roots"][2]["status"] = "covered"
+
+        def counted_again(one):
+            one["roots"][2]["figures"] = {}
+
+        def unread(one):
+            one["roots"][2]["state"] = "unreadable"
+
+        for number in (1, 2):
+            for edit in (scanned, other_kind, counted_again, unread):
+                with self.subTest(number=number, edit=edit.__name__):
+                    machine = Machine()
+                    machine.walks["full"]["roots"]["/again"] = dict(
+                        status="duplicate", identity=[1, 11, 22])
+                    _, evidence = machine.refresh()
+                    edit(evidence["passes"][number - 1])
+
+                    with self.assertRaisesRegex(measure.Rejected, f"^refresh, pass {number}: read"):
+                        measure.check_refresh(evidence, machine.walks["full"])
 
     def test_a_refresh_of_another_plan_or_with_one_pass(self):
         def moved(evidence):
@@ -351,6 +447,19 @@ class Published(unittest.TestCase):
 
             self.assertIn("rejected, nothing written", stop.exception.code)
             self.assertEqual(file.read_text(), before)
+
+    def test_a_repeated_record_is_never_published(self):
+        for name, edit, machine in repeated():
+            with self.subTest(section=name, edit=edit), tempfile.TemporaryDirectory() as d:
+                file = Path(d) / "trials.tsv"
+
+                with self.assertRaises(SystemExit) as stop:
+                    self.run_main(machine, file)
+
+                self.assertEqual(
+                    stop.exception.code,
+                    f"rejected, nothing written: refresh, {name}: '/data' is listed twice")
+                self.assertFalse(file.exists())
 
 
 class Processes(unittest.TestCase):

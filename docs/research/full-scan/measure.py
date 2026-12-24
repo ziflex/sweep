@@ -19,7 +19,9 @@ nothing with Sweep. A run counts only if
 - it finished uninterrupted and read exactly those roots, each of them still
   the same directory of the same mount afterwards,
 - its entries, unique bytes and unreadable directories equal the walk's. For a
-  refresh that holds for the first and the second pass.
+  refresh that holds for the first and the second pass,
+- no path appears twice in what it reports: in a scan, and in the plan, the
+  first and the second pass of a refresh, each on its own.
 
 Anything else ends the script and writes no rows at all, so nothing else may
 write to the scanned filesystems meanwhile. The walk is repeated at the end.
@@ -295,13 +297,41 @@ def check_scan(scope, report, code, walk):
     check_figures(scope, figures, walk)
 
 
+def by_path(section, records):
+    """The records of one section by path. A repeated path rejects the run even
+    if its records agree: a dictionary would keep the last one, and nothing
+    would check the others."""
+    found = {}
+
+    for record in records:
+        path = record["path"]
+
+        # A name that is not UTF-8 arrives as its bytes.
+        if not isinstance(path, str):
+            path = os.fsdecode(bytes(path))
+
+        if path in found:
+            raise Rejected(f"{section}: {path!r} is listed twice")
+
+        found[path] = record
+
+    return found
+
+
 def check_refresh(evidence, walk):
     """Both passes of a refresh, each on its own."""
-    planned = {r["path"]: [r["device"], r["inode"], r["mount"]] for r in evidence["plan"]["roots"]}
-    check_unchanged("refresh", walk, planned)
+    planned = by_path("refresh, plan", evidence["plan"]["roots"])
+    check_unchanged("refresh", walk,
+                    {p: [r["device"], r["inode"], r["mount"]] for p, r in planned.items()})
 
     if len(evidence["passes"]) != 2:
         raise Rejected(f"refresh: {len(evidence['passes'])} passes, not two")
+
+    # Two paths may share a directory, and stay two records. Which of them is
+    # an alias, and of what kind, is the walk's decision. Only a root that was
+    # scanned itself has figures.
+    expected = {p: (r["status"], "scanned", r["identity"][:2], r["status"] == "scanned")
+                for p, r in walk["roots"].items()}
 
     for number, one in enumerate(evidence["passes"], 1):
         what = f"refresh, pass {number}"
@@ -310,11 +340,11 @@ def check_refresh(evidence, walk):
             raise Rejected(f"{what} was interrupted")
 
         if not one["as_planned"]:
-            raise Rejected(f"{what}: withheld {one['withheld']}, changed {one['changed']}")
+            raise Rejected(f"{what}: withheld {one['withheld']}, changed {one['changed']}, "
+                           f"uncertain {one['uncertain']}")
 
-        read = {r["path"]: (r["status"], r["state"], [r["device"], r["inode"]])
-                for r in one["roots"]}
-        expected = {p: ("scanned", "scanned", r["identity"][:2]) for p, r in walk["roots"].items()}
+        read = {p: (r["status"], r["state"], [r["device"], r["inode"]], r["figures"] is not None)
+                for p, r in by_path(what, one["roots"]).items()}
 
         if read != expected:
             raise Rejected(f"{what}: read {read}, not {expected}")
