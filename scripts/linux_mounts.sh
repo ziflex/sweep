@@ -31,6 +31,9 @@
 #                      between a setup and a teardown
 #   DIR/auto/point     only when systemd is running: an untriggered systemd
 #                      automount (autofs) of a tmpfs, which no test may mount
+#   DIR/auto/home      a second one, for the full scan study's previews in
+#                      tests/full_scope.rs. That case ends by mounting it, to
+#                      show that the point was live, so it runs last
 #   DIR/fold/          only when the kernel supports ext4 case-folding: a
 #                      second 16 MiB ext4 image (DIR.fold.ext4) formatted
 #                      with casefold, holding ci/ (FS_CASEFOLD_FL set) with
@@ -42,6 +45,9 @@
 # Then: SWEEP_LINUX_MOUNTS=DIR cargo test --locked --test linux -- --ignored
 # and:  SWEEP_LINUX_MOUNTS=DIR cargo test --locked --lib \
 #         execute::linux_fixtures::mounts -- --nocapture
+# and last, with the built example:
+#       SWEEP_LINUX_MOUNTS=DIR SWEEP_FULL_SCAN=PROGRAM cargo test --locked \
+#         --test full_scope -- --ignored
 #
 # Nothing outside DIR, DIR.ext4, DIR.fold.ext4, DIR.small.ext4 and
 # DIR.epoch.ext4 is created, mounted or removed, apart from the transient
@@ -71,11 +77,13 @@ systemd_running() { [ -d /run/systemd/system ] && command -v systemd-mount >/dev
 teardown() {
   local m
   # Stops the automount and mount units; the loop below catches the rest.
-  if systemd_running && mounted "$dir/auto/point"; then
-    systemd-mount --umount -- "$dir/auto/point" || true
-  fi
-  for m in "$dir/epoch" "$dir/small" "$dir/ro" "$dir/fold" "$dir/auto/point" "$dir/anon" \
-    "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
+  for m in "$dir/auto/point" "$dir/auto/home"; do
+    if systemd_running && mounted "$m"; then
+      systemd-mount --umount -- "$m" || true
+    fi
+  done
+  for m in "$dir/epoch" "$dir/small" "$dir/ro" "$dir/fold" "$dir/auto/point" "$dir/auto/home" \
+    "$dir/anon" "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
     while mounted "$m"; do umount -- "$m"; done
   done
   # `mount -o loop` sets autoclear; detach explicitly in case it did not.
@@ -183,12 +191,15 @@ setup() {
     fi
   done
 
-  # An automount point nothing has accessed: autofs is mounted at the point,
+  # Automount points nothing has accessed: autofs is mounted at the point,
   # the tmpfs only when something opens it.
   if systemd_running; then
-    mkdir -- "$dir/auto/point"
-    systemd-mount --automount=yes --type=tmpfs --options=size=1m,mode=0755 \
-      -- tmpfs "$dir/auto/point"
+    local point
+    for point in "$dir/auto/point" "$dir/auto/home"; do
+      mkdir -- "$point"
+      systemd-mount --automount=yes --type=tmpfs --options=size=1m,mode=0755 \
+        -- tmpfs "$point"
+    done
   else
     echo "$0: systemd is not running; no automount fixture" >&2
   fi
@@ -208,7 +219,7 @@ setup() {
   fi
 
   # The fixtures the suite expects, and nothing hidden by propagation. Never
-  # look inside DIR/auto/point: that would trigger the automount.
+  # look inside DIR/auto/point or DIR/auto/home: that would mount them.
   if [ ! -f "$dir/src/g" ] || [ ! -f "$dir/tree/bind/g" ] || [ -e "$dir/stack/g" ] \
     || [ ! -f "$dir/ro/g" ]; then
     echo "$0: unexpected mount topology under $dir (mount propagation?)" >&2

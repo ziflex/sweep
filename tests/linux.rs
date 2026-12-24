@@ -34,6 +34,9 @@ use sweep::targets::ConfigError;
 #[path = "support/driver.rs"]
 mod driver;
 // The selection rules of the full scan study, which no library code uses.
+#[allow(dead_code)]
+#[path = "../examples/full_scan/home.rs"]
+mod home;
 #[allow(dead_code, unused_imports)]
 #[path = "../examples/full_scan/native.rs"]
 mod native;
@@ -1178,6 +1181,7 @@ fn mounts_full_scope_counts_each_filesystem_once() {
     let source = || SameStorage(m.join("src"));
     let mut skipped = vec![
         ("anon", Virtual),
+        ("auto/home", Automount),
         ("auto/point", Automount),
         ("ro", source()),
         ("stack", Hidden),

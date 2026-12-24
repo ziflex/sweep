@@ -429,6 +429,18 @@ jobs:
           grep -q "first listed, first direct and later mount checks passed" "$change"
           grep -q "confined fixture completed" "$change"
           if grep -q 'skipping:' "$change"; then echo "::error::mount transition skipped"; exit 1; fi
+          # The full scan study's own program with a home below an automount.
+          # The case ends by mounting that point, so it runs after the others.
+          preview="$RUNNER_TEMP/full-scan-preview.log"
+          program=$(cargo build --locked --example full_scan --message-format=json \
+            | jq -r 'select(.target.name == "full_scan" and .executable != null) | .executable')
+          SWEEP_LINUX_MOUNTS="$mounts" SWEEP_FULL_SCAN="$program" cargo test --locked --test full_scope -- \
+            --ignored --nocapture 2>&1 | tee "$preview"
+          grep -q "test home_walk::linux_previews_leave_an_automount_inactive ... ok" "$preview" \
+            || { echo "::error::linux_previews_leave_an_automount_inactive did not pass"; exit 1; }
+          test "$(grep -c ' left inactive$' "$preview")" -eq 3
+          grep -q "canonicalize mounted the same point" "$preview"
+          if grep -q "skipping:" "$preview"; then echo "::error::the preview case was skipped"; exit 1; fi
       - name: Restricted procfs (PID namespace and hidepid, partial coverage)
         if: *native
         # Root only to create the namespace and the procfs instance; the

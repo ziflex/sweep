@@ -17,12 +17,18 @@ use sweep::testkit::MemFs;
 use scope::{Disk, Facts, Look, Plan, Reason};
 
 // The prototype's own sources.
+#[path = "../examples/full_scan/home.rs"]
+mod home;
 #[path = "../examples/full_scan/native.rs"]
 mod native;
 // No single target uses all of it.
 #[allow(dead_code)]
 #[path = "../examples/full_scan/scope.rs"]
 mod scope;
+
+// Tests of the walk to the home directory.
+#[path = "full_scope/home.rs"]
+mod home_walk;
 
 /// Disks by device path. Anything not listed is internal. A mount point is
 /// examined only when its disk may hold a root.
@@ -785,10 +791,11 @@ fn linux_unmounted_subvolumes_are_disclosed() {
 fn native_plan_is_local_and_distinct() {
     use std::os::unix::fs::MetadataExt;
 
-    let home = native::home();
-    let plan = native::plan(home.as_deref()).unwrap();
+    let home = std::env::var_os("HOME");
+    let planned = native::plan(home.as_deref()).unwrap();
+    let plan = &planned.plan;
     let mut seen = BTreeSet::new();
-    println!("{plan:#?}");
+    println!("{planned:#?}");
 
     for root in &plan.roots {
         let m = std::fs::symlink_metadata(&root.path).unwrap();
@@ -798,13 +805,13 @@ fn native_plan_is_local_and_distinct() {
         assert!(seen.insert((m.dev(), m.ino())), "{root:?} repeats a root");
     }
 
-    assert_eq!(native::plan(home.as_deref()).unwrap(), plan);
+    assert_eq!(native::plan(home.as_deref()).unwrap(), planned);
 
     // Every supported Mac starts from a volume group: the sealed system at
     // `/` and the Data volume behind its firmlinks.
     #[cfg(target_os = "macos")]
     {
-        let paths = roots(&plan);
+        let paths = roots(plan);
         assert_eq!(paths[0], "/");
         assert!(paths.contains(&"/System/Volumes/Data".to_owned()));
     }

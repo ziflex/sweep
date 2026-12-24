@@ -2,8 +2,8 @@
 //! command has no such option. See docs/research/full-scan/README.md.
 //!
 //! Without options it prints which filesystems it would scan and why it
-//! leaves the others out, and reads no directory. It is read-only, starts
-//! no program and needs no elevated access.
+//! leaves the others out, and reads no directory. It is read-only, mounts
+//! nothing, starts no program and needs no elevated access.
 //!
 //! ```text
 //! cargo run --release --example full_scan -- [--scan | --rescan | --print0] [--workers N]
@@ -12,6 +12,8 @@
 //!   --print0    print only the planned roots, each followed by a NUL byte
 //! ```
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod home;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native;
 // Both systems' rules, so that tests can check either on any host. A build
@@ -33,7 +35,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod prototype {
-    use crate::native;
+    use crate::native::{self, Planned};
     use crate::scope::{Plan, Reason};
     use std::io::{self, Write};
     use std::os::unix::ffi::OsStrExt;
@@ -86,11 +88,15 @@ mod prototype {
 
     fn run() -> Result<ExitCode, Failure> {
         let (mode, workers) = arguments()?;
-        let home = native::home();
-        let plan = native::plan(home.as_deref()).map_err(Failure::Failed)?;
+        let home = std::env::var_os("HOME");
+        let planned = native::plan(home.as_deref()).map_err(Failure::Failed)?;
+        let plan = &planned.plan;
         let mut out = io::stdout().lock();
 
         if mode == Mode::Print0 {
+            // Only paths go to standard output.
+            warnings(&mut io::stderr().lock(), &planned)?;
+
             for path in plan.paths() {
                 out.write_all(path.as_os_str().as_bytes())?;
                 out.write_all(b"\0")?;
@@ -99,7 +105,7 @@ mod prototype {
             return Ok(ExitCode::SUCCESS);
         }
 
-        preview(&mut out, &plan)?;
+        preview(&mut out, &planned)?;
         out.flush()?;
 
         let Mode::Scan { again } = mode else {
@@ -113,18 +119,18 @@ mod prototype {
         let cancel = CancelToken::new();
         let _signals = sweep::cli::install_signals(cancel.clone(), sweep::tui::TuiSlot::new())?;
         let engine = Engine::new(provider()?, workers);
-        let first = scan(&engine, &plan, &cancel)?;
-        results(&mut out, &plan, &first)?;
+        let first = scan(&engine, plan, &cancel)?;
+        results(&mut out, plan, &first)?;
 
         if again && !first.info().interrupted {
-            let second = scan(&engine, &plan, &cancel)?;
+            let second = scan(&engine, plan, &cancel)?;
             writeln!(out, "\nRescan with the first result still held")?;
             timing(&mut out, &second)?;
         }
 
         // The plan describes the mounts at its start. Compare them once more:
         // the path of an unmounted volume names the directory below it.
-        let later = native::plan(home.as_deref()).map_err(Failure::Failed)?;
+        let later = native::plan(home.as_deref()).map_err(Failure::Failed)?.plan;
 
         for root in plan.lost_in(&later) {
             writeln!(
@@ -192,7 +198,8 @@ mod prototype {
             .map_err(|e| Failure::Failed(e.to_string()))
     }
 
-    fn preview(out: &mut impl Write, plan: &Plan) -> io::Result<()> {
+    fn preview(out: &mut impl Write, planned: &Planned) -> io::Result<()> {
+        let plan = &planned.plan;
         writeln!(out, "Full local scan (prototype, read-only)\n\nScans")?;
 
         for r in &plan.roots {
@@ -205,29 +212,7 @@ mod prototype {
             )?;
         }
 
-        if !plan.covers_root() {
-            writeln!(
-                out,
-                "  The root filesystem is NOT included. This is not a full scan."
-            )?;
-        }
-
-        if let Some(home) = plan.home.as_deref().filter(|_| plan.leaves_out_home()) {
-            writeln!(
-                out,
-                "  The home filesystem at {} is NOT included.",
-                shown(home)
-            )?;
-        }
-
-        if plan.unseen() > 0 {
-            writeln!(
-                out,
-                "  Mounts that could not be examined: {}. What they hold is not known.",
-                plan.unseen()
-            )?;
-        }
-
+        warnings(out, planned)?;
         writeln!(out, "\nLeaves out")?;
         let mut idle = 0;
 
@@ -257,6 +242,39 @@ mod prototype {
             out,
             "\n{ACCESS} Folders your account cannot read count as gaps."
         )
+    }
+
+    /// What keeps this plan from standing for the whole machine.
+    fn warnings(out: &mut impl Write, planned: &Planned) -> io::Result<()> {
+        let plan = &planned.plan;
+
+        if !plan.covers_root() {
+            writeln!(
+                out,
+                "  The root filesystem is NOT included. This is not a full scan."
+            )?;
+        }
+
+        if let Err(why) = &planned.home {
+            writeln!(
+                out,
+                "  The home filesystem is not known: {why}. It gets no exception from the rules."
+            )?;
+        } else if let Some(home) = plan.home.as_deref().filter(|_| plan.leaves_out_home()) {
+            writeln!(
+                out,
+                "  The home filesystem at {} is NOT included.",
+                shown(home)
+            )?;
+        }
+
+        match plan.unseen() {
+            0 => Ok(()),
+            n => writeln!(
+                out,
+                "  Mounts that could not be examined: {n}. What they hold is not known."
+            ),
+        }
     }
 
     fn results(out: &mut impl Write, plan: &Plan, result: &ScanResult) -> io::Result<()> {

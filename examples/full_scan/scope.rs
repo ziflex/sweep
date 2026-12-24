@@ -78,6 +78,9 @@ const DARWIN_DISK_TYPES: &[&str] = &["apfs", "hfs"];
 
 const DARWIN_VIRTUAL_TYPES: &[&str] = &["devfs", "nullfs", "bindfs"];
 
+/// The Data volume. Firmlinks give its directories a second path below `/`.
+const DARWIN_DATA: &str = "/System/Volumes/Data";
+
 /// The filesystems to scan, and everything left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
@@ -408,6 +411,60 @@ pub fn darwin(volumes: &[Volume], look: impl Fn(&Volume) -> Look, home: Option<&
     }
 
     plan.finish()
+}
+
+/// Why nothing below `target` may be looked up on Linux, from the mount
+/// table alone. An automount could be triggered, a server could block, and
+/// an unknown type could do either.
+pub fn linux_barrier(table: &[Mount], target: &Path) -> Option<Reason> {
+    let Some(m) = mount_at(table, target) else {
+        return Some(Reason::Unqualified);
+    };
+
+    if m.fs_type == b"autofs" {
+        return Some(Reason::Automount);
+    }
+
+    if one_of(m, LINUX_REMOTE_TYPES) {
+        return Some(Reason::Remote);
+    }
+
+    // Every process already reaches its files through the root filesystem.
+    let local = [LINUX_DISK_TYPES, LINUX_IMAGE_TYPES, LINUX_VIRTUAL_TYPES]
+        .iter()
+        .any(|types| one_of(m, types));
+    (!local && m.mount_point != b"/").then_some(Reason::Unqualified)
+}
+
+/// The same for macOS, from the volume list. A firmlinked directory has two
+/// paths, and the list names a mount below it by either one.
+pub fn darwin_barrier(volumes: &[Volume], target: &Path) -> Option<Reason> {
+    let data = Path::new(DARWIN_DATA);
+    let below = |base: &Path| target.strip_prefix(base).ok();
+    let spellings = [
+        Some(target.to_path_buf()),
+        below(Path::new("/")).map(|rest| data.join(rest)),
+        below(data).map(|rest| Path::new("/").join(rest)),
+    ];
+
+    spellings.into_iter().flatten().find_map(|p| {
+        let holds = |v: &&Volume| p.starts_with(&v.mount_point);
+        let depth = |v: &Volume| v.mount_point.components().count();
+        let nearest = volumes.iter().filter(holds).map(depth).max()?;
+
+        // Volumes stacked on one mount point are not told apart.
+        volumes
+            .iter()
+            .filter(holds)
+            .filter(|v| depth(v) == nearest)
+            .find_map(|v| {
+                if v.fs_type == "autofs" {
+                    Some(Reason::Automount)
+                } else {
+                    (!v.local).then_some(Reason::Remote)
+                }
+            })
+    })
 }
 
 /// The mount a path resolves to, from the table alone. Walks down from the
