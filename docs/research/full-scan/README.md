@@ -362,8 +362,8 @@ entries, and the explorer itself, which also labels entries and prepares rows.
 |---|---|
 | Linux selection on real ext4, bind, stacked, tmpfs and file mounts. Totals equal an independent walk | experimentally-observed on x86-64 and arm64: `mounts_full_scope_counts_each_filesystem_once` |
 | The preview and `--print0` leave a systemd automount inactive with `HOME` at it, below it or linked into it | experimentally-observed on x86-64 and arm64: `linux_previews_leave_an_automount_inactive`. The mount table is the same before and after. The lookup that the first prototype made then mounts the point |
-| With `HOME` at, below or linked into a mounted disk image, the preview and `--print0` name the image as the place where the search stopped | first run pending: `linux_previews_do_not_enter_a_disk_image`, on x86-64 and arm64 |
-| The real volume list and name rules of a Mac stop the search at every spelling of a listed automount or server. Lookups are simulated | first run pending: `macos_native_names_and_volumes_stop_the_walk` |
+| With `HOME` at, below or linked into a mounted disk image, the preview and `--print0` name the image as the place where the search stopped | experimentally-observed on x86-64 and arm64: `linux_previews_do_not_enter_a_disk_image` |
+| The real volume list and name rules of a Mac stop the search at an automount under four spellings: both firmlink paths, each in small and in capital letters. Lookups are simulated | experimentally-observed on macOS 26.7.3 (25G342), arm64: `macos_native_names_and_volumes_stop_the_walk`. The runner lists one automount, at `/System/Volumes/Data/home`, no server, and a volume that ignores case |
 | macOS plan on a real system: it starts at `/`, includes `/System/Volumes/Data`, and no two roots are the same directory | experimentally-observed on macOS 26.7.3 (25G342), arm64: `native_plan_is_local_and_distinct`. This is a hosted virtual Mac and the test scans nothing |
 
 **Observed once** on the Linux host above, a virtual machine:
