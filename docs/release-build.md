@@ -524,6 +524,44 @@ removed in its own way. First use is read-only. Permanent deletion is
 optional, needs an explicit confirmation in the explorer, and has no Trash,
 backup or undo.
 
+## CI and release qualification
+
+[CI](../.github/workflows/ci.yml) checks the source. Full runs also call
+[Qualification](../.github/workflows/qualify.yml), the same read-only
+workflow that [Release](../.github/workflows/release.yml) requires on the
+tagged commit. Counts are macOS jobs for one successful first attempt.
+
+| Event | Before → now | Work |
+| --- | --- | --- |
+| Ordinary PR | 2 → 1 | Native Apple silicon and both Linux architectures, Linux ASan, cargo-deny and release controls. Drafts check Miri discovery. Ready PRs run Miri, including when marked ready without a push. |
+| Verified formula-only PR | 0 → 0 | [Trusted review](#what-automation-checks) and both Linux check names. An uncertain diff takes the ordinary path. |
+| Push to `main` | 4 → 1 | Ordinary jobs with full Miri and source-crate checks on all three platforms. Each commit keeps its own run. |
+| Nightly on `main` | none → 4 | At 04:23 UTC, full CI and qualification with simulated draft. GitHub may delay scheduled runs. |
+| Manual CI | 4 → 4 | Full non-publishing rehearsal on the selected revision. |
+| Pushed `v*` tag | 1 → 3 | Gate, then fresh qualification including simulation, then attestation and draft. |
+
+A newer PR run supersedes its predecessor. CI runs Linux → macOS → cargo-deny
+alongside Linux ASan → Miri. Full runs join those chains before qualification.
+Qualification pairs macOS ASan with one Homebrew platform at a time, then
+runs at most two package jobs together. The limit is per run, including
+called workflows.
+
+The tradeoff is later detection. macOS ASan or distribution regressions
+may surface after merge. Nightly and tag jobs cost runner time too. Compare
+completed jobs on like events and attempts, summing start-to-finish times
+per runner type. Record waiting time separately. Job counts alone cannot
+predict minutes or billing.
+
+Before rollout, check branch protection and rulesets for the old macOS
+ASan, Homebrew, package or draft contexts. They no longer run on PRs.
+Keep the native checks, formula review and [full Miri](miri.md) requirements.
+To restore the old frequency, add the shared macOS ASan job back to ordinary
+PRs with the same formula exclusion, and call full qualification on pushes
+to `main` too. Allow encrypted main pushes in the transfer selector, require
+the rehearsal jobs for push evidence in the gate and update the graph tests.
+Remove the nightly trigger only after verifying the replacements. Keep
+fresh tag qualification and the writer dependencies throughout.
+
 ## Unsigned GitHub release
 
 Before tagging, confirm distribution approval, including the
@@ -538,21 +576,29 @@ Before tagging, confirm distribution approval, including the
    and runs the [tag gate](../scripts/release_gate.py). The gate fetches
    `main`, requires the tagged commit in its history, and asks GitHub for
    a completed, successful CI run of that exact commit on `main` in which
-   every job but the PR-only formula review succeeded. A push never
-   cancels the CI run of an earlier `main` commit, so each commit gets a
-   result. The workflow then runs the
-   [package workflow](../.github/workflows/package.yml). It
+   both Linux legs, macOS, Linux ASan, cargo-deny and full Miri passed
+   in one attempt. A manual CI run on `main` must also have its complete
+   rehearsal. A nightly run cannot satisfy the gate. The PR-only formula
+   review and the push's unused qualification call may be skipped.
+   The certificate must be present and readable before builds start.
+3. On that SHA, even if `main` advances, require macOS ASan and the
+   two-version Homebrew rehearsal on each platform. The
+   [package workflow](../.github/workflows/package.yml) runs separately. It
    builds the tag's commit once per target with the same `--package` command
    as the [local rehearsal](#local-package-rehearsal), at most two jobs at a
    time. These jobs can only read. Each uploads its qualification record
    and an [encrypted archive](#package-transfer).
-3. If all three packages pass, one job decrypts them and repeats the checks.
+4. Only after all suites pass, a read-only job decrypts those packages,
+   simulates draft creation and validates the simulated stable release
+   for Homebrew. Only successful simulation passes the record digests to
+   the Ubuntu draft job. It decrypts the same run's artifacts again and
+   repeats the checks without rebuilding or importing earlier rehearsals.
    It writes the three archives and `SHA256SUMS`, then records signed
    [build provenance](#build-provenance) for those four files. Only then
    does it repeat the checks and create a GitHub **draft** with the notes
    and the same bytes. It is the only job that can write. GitHub adds
    separate source archives. Reports and symbols stay on the runners.
-4. Review the draft notes and all four assets in GitHub. When ready, click
+5. Review the draft notes and all four assets in GitHub. When ready, click
    **Publish release**. Only a maintainer publishes.
 
 Before the draft job calls GitHub, `scripts/release_draft.py`:
@@ -607,7 +653,8 @@ gh attestation verify sweep-0.1.0-aarch64-apple-darwin.zip \
 Every workflow names a third-party action by commit, with its release in
 a trailing comment. A tag can be moved, and a commit cannot. The nightly
 toolchain for [Miri](miri.md) and the sanitizers is named by date in
-[CI](../.github/workflows/ci.yml). `python3 -B scripts/test_workflows.py`
+[CI](../.github/workflows/ci.yml) and
+[Qualification](../.github/workflows/qualify.yml). `python3 -B scripts/test_workflows.py`
 fails on a tag, a branch, an abbreviated commit or an undated nightly.
 
 To update an action, resolve the new release to its commit, read the
@@ -619,8 +666,8 @@ git ls-remote https://github.com/actions/checkout 'refs/tags/v6.1.0' 'refs/tags/
 ```
 
 Use the second line when the command prints two: it is the commit behind
-an annotated tag. To move the nightly, change `SWEEP_NIGHTLY` in a PR and
-require the Miri and sanitizer jobs of that PR.
+an annotated tag. To move the nightly, change `SWEEP_NIGHTLY` in both files in one PR and
+verify full Miri and both sanitizers with a manual branch run.
 
 ### Package transfer
 
@@ -644,8 +691,8 @@ openssl req -x509 -newkey rsa:3072 -noenc -days 365 \
    `package-transfer`. Store the contents of `key.pem` as its **secret**
    `SWEEP_PACKAGE_KEY`.
 2. Limit the environment's deployments to the branch `main` and, as a
-   separate tag rule, `v*`. Required reviewers pause every run on `main`
-   and every release. Custom protection rules fail the job.
+   separate tag rule, `v*`. Required reviewers can pause encrypted rehearsals
+   and both decryption jobs on a release. Custom protection rules fail the job.
 3. Under **Settings → Secrets and variables → Actions**, store the contents
    of `certificate.pem` as the repository **variable** `SWEEP_PACKAGE_CERT`.
 
@@ -654,14 +701,22 @@ expires, after any pending retries finish.
 
 The read-only package jobs use only the public certificate. They run
 OpenSSL CMS with AES-256-GCM and RSA-OAEP, using Homebrew's `openssl@3`
-on macOS. Only the draft job names the environment, without
+on macOS. Only the simulation and draft jobs name the environment, without
 [recording a deployment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/control-deployments),
-and only its decryption step receives the secret. A rehearsal that uploads
+and only their decryption steps receive the secret. A rehearsal that uploads
 only records names no environment and cannot read the key.
 The draft checks the independent digests after decryption. The transfer
 key grants no signing identity or distribution approval.
 
 ### Recovering from a failure
+
+If **draft** is skipped, start with **tag**, then open **qualify**. Inspect
+macOS ASan, all three Homebrew and package legs, and the simulation. Check
+for cancelled jobs, empty outputs, expired artifacts and pending environment
+approvals. A green summary alone cannot authorize a draft. Re-run **all**
+jobs for incomplete CI evidence or missing outputs. A partial listing from
+another attempt cannot fill the gap. Never download a nightly artifact to
+repair a tag run.
 
 | Result | What to do |
 | --- | --- |
@@ -684,8 +739,12 @@ The three archives and `SHA256SUMS` remain the only uploaded native assets.
 
 ### Rehearsing a draft
 
-Pushes to `main` and manual **CI** runs build and qualify all three packages
-one after another. With [package transfer](#package-transfer) configured,
+Select **Actions → CI → Run workflow**, choose `main` or a development
+branch and verify the run's SHA. Equivalently, run
+`gh workflow run ci.yml --repo ziflex/sweep --ref main` with the desired
+branch in place of `main`. Check full Miri, both sanitizer results, all
+Homebrew and package targets and **Release draft rehearsal**. The same
+rehearsal runs nightly. With [package transfer](#package-transfer) configured,
 a run on `main` decrypts and assembles the actual archives. A missing or
 mismatched key stops this run.
 
@@ -699,14 +758,16 @@ In either mode `scripts/draft_smoke.py` uses the same
 assembly and draft code with a simulated GitHub and no token, prints the
 calls that a real release would make, and passes the simulated release to the
 [Homebrew validation](#what-automation-checks) of every platform. It creates no tag, release or
-PR. To test a branch, select **Actions → CI → Run workflow** and choose it.
+PR. For prereleases the simulation stops before stable-only Homebrew validation.
 
 Run `python3 -B scripts/test_release_draft.py` for the offline controls:
 missing, swapped, corrupted and mismatched packages, a failed package job, a
 moved tag, an existing draft and interrupted uploads.
 `python3 -B scripts/test_release_gate.py` covers the tag gate: a commit
 outside `main`, a failed, cancelled, running or foreign CI run, a skipped
-suite and a truncated answer.
+suite and a truncated answer. Run `/usr/bin/python3 -B scripts/test_qualification.py`
+with Ubuntu's `python3-yaml`, Bash, jq and OpenSSL to check workflow routing,
+job names, transfer modes and release dependencies.
 
 The gate guards against a mistaken tag. The workflow and the gate come
 from the tagged commit itself, so restricting who can create `v*` tags
@@ -902,8 +963,8 @@ Run `python3 -B scripts/test_release_homebrew.py` for offline release,
 checksum and fixture controls, and `python3 -B scripts/test_homebrew_pr.py`
 for bare Git remotes, simulated GitHub responses and PR checks.
 
-The Homebrew rehearsal runs only on pushes to `main` and manual **CI** runs,
-on one platform at a time so that CI never needs more than two runners.
+The Homebrew rehearsal runs during nightly and manual **CI** runs and
+on gated release tags, one platform at a time.
 To test a branch before merging, select
 **Actions → CI → Run workflow** and choose the branch.
 

@@ -7,7 +7,7 @@ jobs still check the inventory against passing native tests.
 
 Marking a PR **Ready for review** starts fresh CI even without a new commit.
 **Miri (pure modules)** runs the full suite then and whenever a ready PR
-opens, reopens or receives a push. Pushes to `main` and manual CI runs also
+opens, reopens or receives a push. Pushes to `main`, nightly and manual CI runs also
 use the full suite. The [formula-only exception](release-build.md#what-automation-checks)
 still applies to PRs.
 

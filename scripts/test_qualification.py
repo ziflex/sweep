@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Offline contracts for the CI and Release graphs. Use Ubuntu's python3-yaml."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+import release_gate as gate
+from release_archive import TARGETS
+
+ROOT = Path(__file__).resolve().parents[1]
+MAIN = "refs/heads/main"
+TAG = "refs/tags/v1.2.3"
+TRIPLES = {target.triple for target in TARGETS}
+
+
+def workflow(name):
+    # Keep "on", booleans and expressions as written, resolving YAML aliases.
+    return yaml.load((ROOT / ".github/workflows" / name).read_text(), Loader=yaml.BaseLoader)
+
+
+CI = workflow("ci.yml")
+RELEASE = workflow("release.yml")
+QUALIFY = workflow("qualify.yml")
+PACKAGE = workflow("package.yml")
+ci, release, qualify = (flow["jobs"] for flow in (CI, RELEASE, QUALIFY))
+package = PACKAGE["jobs"]["package"]
+
+
+def shell(step, directory, **env):
+    """Run a workflow fragment with the runner's bash flags and no credentials."""
+    return subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=directory,
+                          env={"PATH": os.environ["PATH"], **env}, capture_output=True)
+
+
+class Routing(unittest.TestCase):
+    def test_pr_push_schedule_and_dispatch(self):
+        self.assertEqual(CI["on"], {
+            "pull_request": {"types": ["opened", "synchronize", "reopened", "ready_for_review"]},
+            "push": {"branches": ["main"]}, "workflow_dispatch": "",
+            "schedule": [{"cron": "23 4 * * *"}],
+        })
+        self.assertEqual(ci["qualify"]["if"],
+                         "!cancelled() && (github.event_name == 'workflow_dispatch' || "
+                         "(github.event_name == 'schedule' && github.ref == 'refs/heads/main'))")
+        self.assertEqual(RELEASE["on"], {"push": {"tags": ["v*"]}})
+        for caller in (ci, release):
+            self.assertEqual(caller["qualify"]["uses"], "./.github/workflows/qualify.yml")
+        self.assertEqual(set(QUALIFY["on"]), {"workflow_call"})
+        self.assertEqual(set(PACKAGE["on"]), {"workflow_call"})
+        self.assertEqual(qualify["package"]["uses"], "./.github/workflows/package.yml")
+        self.assertNotIn("artifact@", json.dumps(ci))
+        self.assertEqual([job for job in ci if ci[job].get("runs-on") == "macos-latest"], ["macos"])
+        self.assertEqual(ci["macos"]["steps"][-1]["if"], "github.event_name != 'pull_request'")
+        self.assertIn("matrix.arch == 'x86-64' || github.event_name != 'pull_request'",
+                      ci["linux"]["steps"][-1]["if"])
+
+    def test_trusted_formula_diff_or_native_fallback_and_draft_to_ready(self):
+        formula = ci["formula"]
+        self.assertEqual(formula["if"], "github.event_name == 'pull_request' && "
+                         "github.repository == 'ziflex/sweep' && github.base_ref == 'main'")
+        checkout, check = formula["steps"]
+        self.assertEqual(checkout["with"]["ref"], MAIN)
+        self.assertIn("scripts/homebrew_pr.py --check-pr", check["run"])
+        self.assertEqual(formula["outputs"]["only"], "${{ steps.check.outputs.only }}")
+        for key in ("macos", "asan-linux", "deny", "miri"):
+            self.assertEqual(ci[key]["if"], "${{ !cancelled() && needs.formula.outputs.only != 'true' }}")
+        self.assertEqual(ci["linux"]["if"], "${{ !cancelled() }}")
+        for step in ci["linux"]["steps"][1:]:
+            self.assertIn("needs.formula.outputs.only != 'true'", step["if"])
+        self.assertEqual(ci["miri"]["name"], "${{ github.event.pull_request.draft && "
+                         "'Miri (discovery only)' || 'Miri (pure modules)' }}")
+        discovery, full = ci["miri"]["steps"][-2:]
+        self.assertEqual((discovery["if"], discovery["run"]),
+                         ("github.event.pull_request.draft", "python3 scripts/miri.py --check"))
+        self.assertEqual((full["if"], full["run"]),
+                         ("${{ !github.event.pull_request.draft }}", "python3 scripts/miri.py"))
+
+    def test_two_runners_including_nested_calls_and_no_wait_for_rehearsal(self):
+        # Exact edges: two serial chains join before the only call. No
+        # ordinary job has an edge back from qualification, even indirectly.
+        def edges(jobs):
+            return {key: job.get("needs") for key, job in jobs.items()}
+
+        self.assertEqual(edges(ci), {
+            "formula": None, "linux": "formula", "macos": ["formula", "linux"],
+            "deny": ["formula", "macos"], "asan-linux": "formula",
+            "miri": ["formula", "asan-linux"], "qualify": ["deny", "miri"],
+        })
+        self.assertEqual(edges(release), {"tag": None, "qualify": "tag", "draft": ["tag", "qualify"]})
+        self.assertEqual(edges(qualify), {
+            "transfer": None, "asan": "transfer", "homebrew": "transfer",
+            "package": ["transfer", "asan", "homebrew"],
+            "draft": ["transfer", "asan", "homebrew", "package"],
+        })
+        self.assertEqual(edges(PACKAGE["jobs"]), {"package": None})
+        for jobs, matrix in ((ci, ["linux"]), (release, []), (qualify, ["homebrew"]),
+                             (PACKAGE["jobs"], ["package"])):
+            self.assertEqual([key for key in jobs if "strategy" in jobs[key]], matrix)
+        for job in (ci["linux"], qualify["homebrew"], package):
+            self.assertEqual(job["strategy"]["fail-fast"], "false")
+            self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
+        for job in (ci["linux"], qualify["homebrew"]):
+            self.assertEqual(job["strategy"]["max-parallel"], "1")
+        self.assertEqual(package["strategy"]["max-parallel"], "${{ inputs.max-parallel }}")
+        self.assertEqual(qualify["package"]["with"]["max-parallel"], "2")
+
+    def test_gate_matches_the_expanded_main_checks(self):
+        ordinary = [ci[key]["name"] for key in ("macos", "asan-linux", "deny")]
+        ordinary.append(ci["miri"]["name"].split("'")[-2])
+        ordinary.extend(ci["linux"]["name"].replace("${{ matrix.arch }}", leg["arch"])
+                        for leg in ci["linux"]["strategy"]["matrix"]["include"])
+        self.assertCountEqual(ordinary, gate.ORDINARY)
+        rehearsal = [qualify[key]["name"].replace("${{ github.ref }}", MAIN)
+                     for key in ("transfer", "asan", "draft")]
+        for job, prefix in ((qualify["homebrew"], ""), (package, qualify["package"]["name"] + " / ")):
+            rehearsal.extend(prefix + job["name"].replace("${{ matrix.target }}", leg["target"])
+                             for leg in job["strategy"]["matrix"]["include"])
+        self.assertCountEqual([ci["qualify"]["name"] + " / " + name for name in rehearsal],
+                              gate.REHEARSAL)
+
+    def test_no_bypass_to_the_writer(self):
+        self.assertEqual(release["tag"]["if"], "${{ !github.event.deleted }}")
+        self.assertNotIn("if", release["qualify"])
+        self.assertEqual(release["draft"]["if"], "success() && needs.qualify.outputs.qualified != ''")
+        self.assertEqual(release["draft"]["runs-on"], "ubuntu-latest")
+        self.assertEqual(QUALIFY["on"]["workflow_call"]["outputs"]["qualified"]["value"],
+                         "${{ jobs.draft.outputs.qualified }}")
+        self.assertEqual(qualify["draft"]["outputs"]["qualified"], "${{ steps.simulate.outputs.qualified }}")
+        for flow in (CI, QUALIFY, PACKAGE, RELEASE):
+            self.assertNotIn("continue-on-error", json.dumps(flow))
+        for flow in (CI, QUALIFY, PACKAGE):
+            self.assertNotIn(': "write"', json.dumps(flow))
+            self.assertEqual(flow["permissions"], {"contents": "read"})
+        # Default success() on the rehearsal requires all direct needs,
+        # even though package deliberately collects independent failures.
+        for job in (qualify["draft"], qualify["asan"], qualify["homebrew"], package):
+            self.assertNotIn("if", job)
+        for job in (qualify["asan"], qualify["homebrew"], qualify["draft"], package,
+                    release["tag"], release["draft"]):
+            self.assertEqual(job["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        asan = qualify["asan"]["steps"][-1]
+        for job in (qualify["asan"], qualify["homebrew"], package, release["draft"]):
+            self.assertFalse(any("if" in step for step in job["steps"]))
+        self.assertEqual(asan["env"]["RUSTFLAGS"], "-Zsanitizer=address")
+        self.assertIn("--lib --test darwin --test scanner --test cli --test tui --test qualification",
+                      asan["run"])
+
+
+class Fragments(unittest.TestCase):
+    def setUp(self):
+        self.lab = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.output = self.lab / "output"
+
+    def test_bad_version_or_missing_or_malformed_certificate_stops_tag(self):
+        (self.lab / "Cargo.toml").write_text('[package]\nversion = "1.2.3"\n')
+        step = release["tag"]["steps"][-1]
+        for ref, cert in ((TAG, ""), (TAG, "invalid"), ("refs/tags/v9", "invalid")):
+            with self.subTest(ref=ref, cert=cert):
+                result = shell(step, self.lab, GITHUB_REF=ref, GITHUB_REF_NAME=ref.split("/")[-1],
+                               SWEEP_PACKAGE_CERT=cert)
+                self.assertNotEqual(result.returncode, 0)
+                if ref != TAG:
+                    self.assertIn(b"Expected tag", result.stdout)
+
+    def test_transfer_selection_never_downgrades_tags_or_lends_the_key_to_branches(self):
+        step, = qualify["transfer"]["steps"]
+        self.assertEqual(qualify["package"]["with"]["records-only"],
+                         "${{ fromJSON(needs.transfer.outputs.records-only) }}")
+        for event, ref, cert, expected in (
+                ("push", MAIN, "cert", None), ("pull_request", MAIN, "cert", None),
+                ("schedule", "refs/heads/dev", "cert", None), ("schedule", MAIN, "cert", "false"),
+                ("workflow_dispatch", MAIN, "cert", "false"), ("workflow_dispatch", MAIN, "", "true"),
+                ("workflow_dispatch", "refs/heads/dev", "cert", "true"),
+                ("workflow_dispatch", "refs/heads/Main", "cert", "true"),
+                ("workflow_dispatch", TAG, "cert", "true"), ("push", TAG, "", "false")):
+            with self.subTest(event=event, ref=ref, cert=cert):
+                self.output.write_text("")
+                result = shell(step, self.lab, GITHUB_EVENT_NAME=event, GITHUB_REF=ref,
+                               SWEEP_PACKAGE_CERT=cert, GITHUB_OUTPUT=str(self.output))
+                self.assertEqual(result.returncode == 0, expected is not None)
+                self.assertEqual(self.output.read_text(), f"records-only={expected}\n" if expected else "")
+
+    def test_each_homebrew_leg_must_report_success(self):
+        brew = qualify["homebrew"]
+        self.assertEqual(set(brew["outputs"]), TRIPLES)
+        self.assertIn('homebrew_smoke.py --rehearse --target "$TARGET"', brew["steps"][-1]["run"])
+        check = qualify["draft"]["steps"][1]
+        self.assertEqual(check["env"]["HOMEBREW"], "${{ toJSON(needs.homebrew.outputs) }}")
+        for target in TRIPLES:
+            for result in ("failure", "skipped", "cancelled", None, "success"):
+                with self.subTest(target=target, result=result):
+                    outputs = dict.fromkeys(TRIPLES, "success")
+                    if result is None:
+                        del outputs[target]
+                    else:
+                        outputs[target] = result
+                    status = shell(check, self.lab, HOMEBREW=json.dumps(outputs))
+                    self.assertEqual(status.returncode == 0, result == "success")
+
+    def test_only_successful_simulation_forwards_the_digest_map(self):
+        step = qualify["draft"]["steps"][-1]
+        self.assertEqual((step["id"], step["shell"]), ("simulate", "bash"))
+        self.assertEqual(step["env"]["RECORDS_ONLY"], "${{ needs.transfer.outputs.records-only }}")
+        scripts = self.lab / "scripts"
+        scripts.mkdir()
+        digests = dict.fromkeys(TRIPLES, "a" * 64)
+        for result in (1, 0):
+            (scripts / "draft_smoke.py").write_text(
+                f"import sys\nassert sys.argv[1] == '--artifacts'\nsys.exit({result})\n")
+            status = shell(step, self.lab, RUNNER_TEMP=str(self.lab), GITHUB_OUTPUT=str(self.output),
+                           RECORDS_ONLY="false", QUALIFIED=json.dumps(digests, indent=2))
+            self.assertEqual(status.returncode, result)
+            self.assertEqual(self.output.exists(), result == 0)
+        self.assertEqual(json.loads(self.output.read_text().removeprefix("qualified=")), digests)
+
+
+if __name__ == "__main__":
+    unittest.main()

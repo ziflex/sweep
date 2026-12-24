@@ -10,12 +10,29 @@ import os
 from pathlib import Path
 import subprocess
 
-from release_archive import Failure, require
+from release_archive import TARGETS, Failure, require
 from release_homebrew import MAIN, REPO, api, git
 
 CI = ".github/workflows/ci.yml"
-# A push to main runs every CI job but this one, which reviews pull requests.
-SKIPPED = "Homebrew formula review"
+FORMULA = "Homebrew formula review"
+ORDINARY = {
+    "macOS arm64 (fmt, clippy, tests, release, smoke)",
+    "Linux x86-64 (portable and native tests, clippy, release, smoke)",
+    "Linux arm64 (portable and native tests, clippy, release, smoke)",
+    "cargo-deny (advisories, licenses, bans, sources)",
+    "AddressSanitizer (Linux provider + scanner)",
+    "Miri (pure modules)",
+}
+# Dispatch also runs the rehearsal. Even a complete rehearsal never
+# supplies the artifacts or replaces the qualification of the tag.
+REHEARSAL = {
+    f"Qualification / Package transfer for {MAIN}",
+    "Qualification / AddressSanitizer (macOS, platform + scanner)",
+    "Qualification / Release draft rehearsal (simulated GitHub)",
+    *(f"Qualification / Release packages / {target.triple}" for target in TARGETS),
+    *(f"Qualification / Homebrew {target.triple} (two private packages, install, test, upgrade, uninstall)"
+      for target in TARGETS),
+}
 WEB = f"https://github.com/{REPO}"
 
 
@@ -33,8 +50,22 @@ def complete(run):
     listing = api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
     jobs = listing["jobs"]
     require(listing["total_count"] == len(jobs), "incomplete job list")
-    suites = [job for job in jobs if job["name"] != SKIPPED]
-    return bool(suites) and all(job["conclusion"] == "success" for job in suites)
+    manual = run["event"] == "workflow_dispatch"
+    required = ORDINARY | REHEARSAL if manual else ORDINARY
+    skipped = {FORMULA} if manual else {FORMULA, "Qualification"}
+    seen = set()
+    for job in jobs:
+        name = job["name"]
+        if (name in seen or job["run_id"] != run["id"] or job["run_attempt"] != run["run_attempt"]
+                or job["head_sha"] != run["head_sha"] or job["status"] != "completed"):
+            return False
+        if name in skipped:
+            if job["conclusion"] != "skipped":
+                return False
+        elif name not in required or job["conclusion"] != "success":
+            return False
+        seen.add(name)
+    return required <= seen
 
 
 def tested(revision):
@@ -45,7 +76,8 @@ def tested(revision):
     for run in runs:
         if (run["head_sha"] == revision and run["head_branch"] == "main"
                 and run["event"] in ("push", "workflow_dispatch")
-                and run["path"].partition("@")[0] == CI
+                and run["path"] in (CI, f"{CI}@{MAIN}")
+                and run["repository"]["full_name"] == REPO
                 and run["head_repository"]["full_name"] == REPO
                 and run["status"] == "completed" and run["conclusion"] == "success"
                 and complete(run)):

@@ -1267,7 +1267,9 @@ time conversion and the shared account lookup are listed separately above.
 ### Native verification
 
 Use disposable fixtures. Run permission tests as an ordinary user. Keep
-both native CI jobs, both sanitizer jobs, Miri and cargo-deny. The Linux job
+both native CI jobs, both sanitizer jobs, Miri and cargo-deny. The
+[qualification workflow](../.github/workflows/qualify.yml) runs macOS ASan
+nightly, on manual CI runs and on gated release tags. The Linux job
 runs natively on x86-64 and arm64 runners with the same steps. The
 [CI workflow](../.github/workflows/ci.yml) owns exact selectors, skip checks
 and release-binary CLI smoke commands. The smoke checks use the checkout

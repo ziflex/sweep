@@ -1,7 +1,7 @@
 name: Package
 
 # Builds and qualifies the archive of every released platform from one commit.
-# It can only read. release.yml calls it for a tag and ci.yml rehearses it.
+# It can only read. qualify.yml calls it for tags and rehearsals.
 on:
   workflow_call:
     inputs:

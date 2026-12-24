@@ -28,7 +28,7 @@ JOB = "validate"
 STEP = "Test formula "
 # A change to any of these invalidates earlier validation runs.
 TOOLING = (".github/workflows/homebrew.yml", ".github/workflows/ci.yml",
-           ".github/workflows/release.yml", ".github/workflows/package.yml",
+           ".github/workflows/release.yml", ".github/workflows/qualify.yml", ".github/workflows/package.yml",
            "scripts/release_candidate.py", "scripts/release_draft.py", "scripts/release_transfer.py",
            "scripts/homebrew_smoke.py", "scripts/homebrew_pr.py",
            "scripts/release_homebrew.py", "scripts/release_archive.py",

@@ -63,7 +63,10 @@ class Pins(unittest.TestCase):
         ci = self.texts["ci.yml"]
         dated, = re.findall(r"^  SWEEP_NIGHTLY: (\S+)$", ci, re.M)
         self.assertRegex(dated, r"^nightly-\d{4}-\d{2}-\d{2}$")
-        self.assertEqual(ci.count("SWEEP_NIGHTLY"), 8)
+        qualify = self.texts["qualify.yml"]
+        self.assertIn(f"SWEEP_NIGHTLY: {dated}\n", qualify)
+        self.assertEqual(ci.count("SWEEP_NIGHTLY"), 6)
+        self.assertEqual(qualify.count("SWEEP_NIGHTLY"), 3)
         for name, text in self.texts.items():
             with self.subTest(workflow=name):
                 self.assertNotRegex(text, r"\+nightly\b|toolchain install nightly\b")
