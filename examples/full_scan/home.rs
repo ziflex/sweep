@@ -16,14 +16,10 @@ use sweep::report::safe;
 /// Linux's own limit for one lookup.
 const MAX_LINKS: usize = 40;
 
-/// Lookups of single components, each preceded by the inventory.
+/// Lookups of single components.
 pub trait Walk {
     /// A directory reached so far.
     type Dir;
-
-    /// Why nothing at or below `path` may be looked up, from the mount
-    /// inventory alone.
-    fn barrier(&self, path: &Path) -> Option<Reason>;
 
     fn root(&self) -> Result<Self::Dir, FsError>;
 
@@ -70,8 +66,14 @@ impl std::fmt::Display for Unknown {
     }
 }
 
-/// The absolute home directory with its links resolved.
-pub fn resolve<W: Walk>(walk: &W, home: Option<&OsStr>) -> Result<PathBuf, Unknown> {
+/// The absolute home directory with its links resolved. `barrier` says why
+/// nothing at or below a path may be looked up. It is asked before every
+/// lookup and answers without one below that path.
+pub fn resolve<W: Walk>(
+    walk: &W,
+    barrier: impl Fn(&Path) -> Option<Reason>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, Unknown> {
     let home = home
         .filter(|h| !h.is_empty())
         .map(Path::new)
@@ -86,7 +88,13 @@ pub fn resolve<W: Walk>(walk: &W, home: Option<&OsStr>) -> Result<PathBuf, Unkno
         move |e| Unknown::Failed(at, e)
     };
 
+    let allowed = |at: &Path| match barrier(at) {
+        Some(why) => Err(Unknown::Stopped(at.to_path_buf(), why)),
+        None => Ok(()),
+    };
+
     let top = Path::new("/");
+    allowed(top)?;
     let root = walk.root().map_err(failed(top))?;
 
     // Components still to look up, the next one last.
@@ -102,10 +110,7 @@ pub fn resolve<W: Walk>(walk: &W, home: Option<&OsStr>) -> Result<PathBuf, Unkno
 
         let (here, dir) = done.last().map_or((top, &root), |(p, d)| (p, d));
         let at = here.join(&part);
-
-        if let Some(why) = walk.barrier(&at) {
-            return Err(Unknown::Stopped(at, why));
-        }
+        allowed(&at)?;
 
         match walk.step(dir, &at).map_err(failed(&at))? {
             Step::Dir(dir) => done.push((at, dir)),

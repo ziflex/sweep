@@ -25,6 +25,9 @@ mod home;
 mod native;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod pass;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(dead_code)]
+mod plan;
 // Both systems' rules, so that tests can check either on any host. A build
 // for one system leaves the other's unused.
 #[cfg(any(target_os = "macos", target_os = "linux"))]

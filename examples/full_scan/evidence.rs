@@ -2,8 +2,8 @@
 //! product format: only docs/research/full-scan/measure.py reads it, and
 //! `sweep`'s JSON does not change.
 
-use crate::native::Planned;
 use crate::pass::{Outcome, Pass};
+use crate::plan::Planned;
 use crate::scope::{Plan, Root};
 use serde_json::{Value, json};
 use std::path::Path;

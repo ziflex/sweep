@@ -2,9 +2,7 @@
 //! read-only facts about the disks behind it. Nothing here opens a device,
 //! starts a program, mounts a filesystem or needs elevated access.
 
-use crate::home::Unknown;
-use crate::scope::{Look, Plan};
-use std::path::PathBuf;
+use crate::scope::Look;
 use sweep::platform::{FsError, Kind, Meta};
 use sweep::storage::AllocId;
 
@@ -12,14 +10,6 @@ use sweep::storage::AllocId;
 pub use linux::plan;
 #[cfg(target_os = "macos")]
 pub use macos::plan;
-
-/// The plan for this host at one moment, from a single read of its mounts.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Planned {
-    pub plan: Plan,
-    /// The resolved home directory, or why its filesystem is not known.
-    pub home: Result<PathBuf, Unknown>,
-}
 
 /// What the scanner's own view of a mount point says about it.
 fn look(meta: &Meta) -> Look {
@@ -36,17 +26,18 @@ fn look(meta: &Meta) -> Look {
 }
 
 #[cfg(target_os = "macos")]
-mod macos {
-    use super::{Planned, look};
+pub mod macos {
+    use super::look;
     use crate::home::{self, Step, Walk};
-    use crate::scope::{self, Look, Reason};
+    use crate::plan::Planned;
+    use crate::scope::{self, Look};
     use std::ffi::OsStr;
     use std::path::Path;
     use sweep::platform::{FsError, Kind, SysOp, Volume, darwin};
 
     pub fn plan(home: Option<&OsStr>) -> Result<Planned, String> {
         let volumes = darwin::volumes().map_err(|e| format!("mounted volumes: {}", e.reason()))?;
-        let home = home::resolve(&Paths(&volumes), home);
+        let home = home::resolve(&Paths, |at| scope::darwin_barrier(&volumes, at), home);
 
         // `statfs` finds the volume behind a firmlink. The path was just
         // resolved, so asking about it reaches no automount or server.
@@ -68,14 +59,10 @@ mod macos {
 
     /// Lookups by path. Every component above has passed the volume list,
     /// but nothing holds it in place until the next lookup.
-    struct Paths<'a>(&'a [Volume]);
+    pub struct Paths;
 
-    impl Walk for Paths<'_> {
+    impl Walk for Paths {
         type Dir = ();
-
-        fn barrier(&self, path: &Path) -> Option<Reason> {
-            scope::darwin_barrier(self.0, path)
-        }
 
         fn root(&self) -> Result<(), FsError> {
             Ok(())
@@ -95,9 +82,10 @@ mod macos {
 
 #[cfg(target_os = "linux")]
 pub mod linux {
-    use super::{Planned, look};
-    use crate::home::{self, Step, Walk};
-    use crate::scope::{self, Disk, Facts, Look, Reason};
+    use super::look;
+    use crate::home::{Step, Walk};
+    use crate::plan::{self, Planned};
+    use crate::scope::{self, Disk, Facts, Look};
     use rustix::fd::OwnedFd;
     use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, StatxFlags};
     use std::ffi::{OsStr, OsString};
@@ -118,13 +106,9 @@ pub mod linux {
 
     pub fn plan(home: Option<&OsStr>) -> Result<Planned, String> {
         let table = table()?;
-        let home = home::resolve(&Descriptors(&table), home);
         let system = System(Linux::new().map_err(|e| e.to_string())?);
 
-        Ok(Planned {
-            plan: scope::linux(&table, &system, home.as_deref().ok()),
-            home,
-        })
+        Ok(plan::linux(&table, &system, &Descriptors(&table), home))
     }
 
     struct System(Linux);
@@ -158,36 +142,50 @@ pub mod linux {
     /// Lookups relative to a held `O_PATH` descriptor, as in the library's
     /// configuration reads. The descriptor keeps its mount in place, so a
     /// lookup never passes through a component again.
-    struct Descriptors<'a>(&'a [Mount]);
+    pub struct Descriptors<'a>(pub &'a [Mount]);
 
     impl Descriptors<'_> {
         /// Such an open does not trigger the automount it may end at, and a
         /// link is opened itself.
-        fn open(from: impl rustix::fd::AsFd, name: &OsStr) -> Result<OwnedFd, FsError> {
+        fn open(
+            from: impl rustix::fd::AsFd,
+            name: &OsStr,
+            limits: ResolveFlags,
+        ) -> Result<OwnedFd, FsError> {
             rustix::fs::openat2(
                 from,
                 name,
                 OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
-                ResolveFlags::NO_MAGICLINKS,
+                limits | ResolveFlags::NO_MAGICLINKS,
             )
-            .map_err(|e| os(SysOp::Open, e))
+            .map_err(|e| match e {
+                rustix::io::Errno::XDEV => FsError::identity_changed(),
+                e => os(SysOp::Open, e),
+            })
         }
     }
 
     impl Walk for Descriptors<'_> {
         type Dir = OwnedFd;
 
-        fn barrier(&self, path: &Path) -> Option<Reason> {
-            scope::linux_barrier(self.0, path)
-        }
-
         fn root(&self) -> Result<OwnedFd, FsError> {
-            Self::open(CWD, OsStr::new("/"))
+            Self::open(CWD, OsStr::new("/"), ResolveFlags::empty())
         }
 
         fn step(&self, from: &OwnedFd, path: &Path) -> Result<Step<OwnedFd>, FsError> {
-            let fd = Self::open(from, path.file_name().unwrap_or(OsStr::new("")))?;
+            // The kernel refuses to enter a mount the table does not show
+            // here, so one that appeared since is not even opened.
+            let point = path.as_os_str().as_bytes();
+            let known = self.0.iter().any(|m| m.mount_point == point);
+
+            let limits = if known {
+                ResolveFlags::empty()
+            } else {
+                ResolveFlags::NO_XDEV
+            };
+
+            let fd = Self::open(from, path.file_name().unwrap_or(OsStr::new("")), limits)?;
             let seen = rustix::fs::statx(
                 &fd,
                 c"",
@@ -196,8 +194,8 @@ pub mod linux {
             )
             .map_err(|e| os(SysOp::Fstat, e))?;
 
-            // The barrier spoke for the mount the table shows here. A
-            // different one appeared since, and nothing is known about it.
+            // The barrier spoke for the mount the table shows here. Nothing
+            // is known about a different one.
             let listed = scope::mount_at(self.0, path).map(|m| m.id);
 
             if listed != Some(seen.stx_mnt_id) {
@@ -255,7 +253,7 @@ pub mod linux {
         let name = Path::new(OsStr::from_bytes(&mount.source))
             .strip_prefix("/dev")
             .ok()?;
-        let dev = Descriptors::open(CWD, OsStr::new("/dev")).ok()?;
+        let dev = Descriptors::open(CWD, OsStr::new("/dev"), ResolveFlags::empty()).ok()?;
 
         // The search cannot leave the filesystem at `/dev`, so neither a
         // link nor `..` leads it into the mount in question.

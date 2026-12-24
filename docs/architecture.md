@@ -1293,8 +1293,9 @@ architecture must share.
   casefold. Run the Linux procedures there as on any disposable host.
 - **Linux mounts** — Use a disposable host with loop devices, ext4 tools
   and tmpfs. Full coverage needs systemd automounts and ext4 casefold.
-  Reserve a fresh absolute `DIR` and its sibling image paths `DIR.ext4`,
-  `DIR.fold.ext4` and `DIR.small.ext4` for the [fixture script](../scripts/linux_mounts.sh).
+  Reserve a fresh absolute `DIR` and its siblings `DIR.auto`, `DIR.ext4`,
+  `DIR.fold.ext4`, `DIR.small.ext4` and `DIR.epoch.ext4` for the
+  [fixture script](../scripts/linux_mounts.sh).
   Never trigger the automount. As in CI, use root only for fixture setup
   and teardown. Run the suite unprivileged and always tear down even after
   a partial setup or failed test.

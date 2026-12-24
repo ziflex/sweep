@@ -284,8 +284,9 @@ pub enum Look {
 
 /// Facts the mount table does not hold.
 pub trait Facts {
-    /// Asked only about visible mounts of a disk filesystem type. The answer
-    /// must not come from inside the mount.
+    /// Asked only about visible mounts of a disk filesystem type, by the
+    /// search for home as well as by the choice of roots. The answer must
+    /// not come from inside the mount.
     fn disk(&self, mount: &Mount) -> Disk;
 
     /// Asked only once the disk is accepted, so no network, image or
@@ -417,27 +418,30 @@ pub fn darwin(volumes: &[Volume], look: impl Fn(&Volume) -> Look, home: Option<&
     plan.finish()
 }
 
-/// Why nothing below `target` may be looked up on Linux, from the mount
-/// table alone. An automount could be triggered, a server could block, and
-/// an unknown type could do either.
-pub fn linux_barrier(table: &[Mount], target: &Path) -> Option<Reason> {
+/// Why nothing at or below `target` may be looked up on Linux. A mount that
+/// no plan can include is not entered to find home either, by the same rules
+/// for its type and disk. The search may pass through two kinds of mount
+/// that ordinary storage could not be planned on: memory, because drives are
+/// mounted below `/run`, and an external disk, because home may be on it.
+/// Only the mount that home turns out to be on is excused from the rules.
+pub fn linux_barrier(table: &[Mount], facts: &impl Facts, target: &Path) -> Option<Reason> {
     let Some(m) = mount_at(table, target) else {
         return Some(Reason::Unqualified);
     };
 
-    if m.fs_type == b"autofs" {
-        return Some(Reason::Automount);
+    match by_type(m) {
+        Some(Reason::Virtual) => return None,
+        Some(reason) => return Some(reason),
+        None => {}
     }
 
-    if one_of(m, LINUX_REMOTE_TYPES) {
-        return Some(Reason::Remote);
+    match by_disk(m, facts) {
+        Ok(_) => None,
+        // Every process already reaches its files through the root
+        // filesystem, and a container's is of no disk type.
+        Err(Reason::Unqualified) if m.mount_point == b"/" => None,
+        Err(reason) => Some(reason),
     }
-
-    // Every process already reaches its files through the root filesystem.
-    let local = [LINUX_DISK_TYPES, LINUX_IMAGE_TYPES, LINUX_VIRTUAL_TYPES]
-        .iter()
-        .any(|types| one_of(m, types));
-    (!local && m.mount_point != b"/").then_some(Reason::Unqualified)
 }
 
 /// The same for macOS, from the volume list. A firmlinked directory has two
@@ -503,22 +507,48 @@ pub fn mount_at<'a>(table: &'a [Mount], target: &Path) -> Option<&'a Mount> {
 /// overlaps are considered, or why it cannot. The order matters: the type
 /// decides first, then the disk, and only then is the mount point examined.
 fn admit(table: &[Mount], m: &Mount, facts: &impl Facts, pinned: bool) -> Result<AllocId, Reason> {
-    if m.fs_type == b"autofs" {
-        return Err(Reason::Automount);
-    }
-
-    if one_of(m, LINUX_VIRTUAL_TYPES) {
-        return Err(Reason::Virtual);
-    }
-
-    if one_of(m, LINUX_REMOTE_TYPES) {
-        return Err(Reason::Remote);
+    if let Some(reason) = by_type(m) {
+        return Err(reason);
     }
 
     if mount_at(table, path(&m.mount_point)).map(|v| v.id) != Some(m.id) {
         return Err(Reason::Hidden);
     }
 
+    // The machine runs from the root filesystem and the user works in the
+    // home filesystem, so either may be on a verified external disk.
+    // Nothing else about the disk is excused.
+    if by_disk(m, facts)? == Local::External && !pinned {
+        return Err(Reason::External);
+    }
+
+    directory(facts.look(m))
+}
+
+/// Why the type of a Linux mount alone rules it out.
+fn by_type(m: &Mount) -> Option<Reason> {
+    if m.fs_type == b"autofs" {
+        Some(Reason::Automount)
+    } else if one_of(m, LINUX_VIRTUAL_TYPES) {
+        Some(Reason::Virtual)
+    } else if one_of(m, LINUX_REMOTE_TYPES) {
+        Some(Reason::Remote)
+    } else {
+        None
+    }
+}
+
+/// A verified disk of this machine.
+#[derive(PartialEq, Eq)]
+enum Local {
+    Internal,
+    External,
+}
+
+/// What the disk behind a Linux mount decides, once its type does not. The
+/// search for home and the choice of roots both ask here, so neither can
+/// accept what the other refuses.
+fn by_disk(m: &Mount, facts: &impl Facts) -> Result<Local, Reason> {
     if one_of(m, LINUX_IMAGE_TYPES) {
         return Err(Reason::Image);
     }
@@ -527,19 +557,13 @@ fn admit(table: &[Mount], m: &Mount, facts: &impl Facts, pinned: bool) -> Result
         return Err(Reason::Unqualified);
     }
 
-    // The machine runs from the root filesystem and the user works in the
-    // home filesystem, so either may be on a verified external disk.
-    // Nothing else about the disk is excused.
     match facts.disk(m) {
-        Disk::Internal => {}
-        Disk::External if pinned => {}
-        Disk::External => return Err(Reason::External),
-        Disk::Network => return Err(Reason::Remote),
-        Disk::Image => return Err(Reason::Image),
-        Disk::Unknown => return Err(Reason::UnknownDisk),
+        Disk::Internal => Ok(Local::Internal),
+        Disk::External => Ok(Local::External),
+        Disk::Network => Err(Reason::Remote),
+        Disk::Image => Err(Reason::Image),
+        Disk::Unknown => Err(Reason::UnknownDisk),
     }
-
-    directory(facts.look(m))
 }
 
 fn directory(look: Look) -> Result<AllocId, Reason> {

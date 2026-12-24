@@ -3,8 +3,8 @@
 
 use super::{Disk, Facts, Look, Mount, Plan, Reason, table};
 use crate::evidence;
-use crate::native::Planned;
 use crate::pass::{self, Outcome, Pass};
+use crate::plan::Planned;
 use crate::scope;
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -25,7 +25,7 @@ const MINE: u64 = 1 << 13;
 const EXCLUDED: u64 = 65_536;
 
 /// Mount points as the scanned filesystem has them.
-struct Points<'a>(&'a MemFs);
+pub struct Points<'a>(pub &'a MemFs);
 
 impl Facts for Points<'_> {
     fn disk(&self, _: &Mount) -> Disk {
@@ -73,21 +73,24 @@ pub fn run(
     again: bool,
     each: impl FnMut(&Pass),
 ) -> (Plan, Vec<Pass>) {
-    let mut each = each;
     let plan = plan(fs);
-    let passes = pass::run(
-        &Engine::new(fs.clone(), 2),
-        &plan,
-        replan,
-        &CancelToken::new(),
-        again,
-        |pass| {
-            each(pass);
-            Ok::<(), ScanError>(())
-        },
-    )
-    .unwrap();
+    let passes = run_plan(&Engine::new(fs.clone(), 2), &plan, replan, again, each);
     (plan, passes)
+}
+
+/// Runs the passes of `plan` as the prototype does.
+pub fn run_plan<P: Provider>(
+    engine: &Engine<P>,
+    plan: &Plan,
+    replan: impl Fn() -> Plan,
+    again: bool,
+    mut each: impl FnMut(&Pass),
+) -> Vec<Pass> {
+    pass::run(engine, plan, replan, &CancelToken::new(), again, |pass| {
+        each(pass);
+        Ok::<(), ScanError>(())
+    })
+    .unwrap()
 }
 
 fn result(pass: &Pass) -> &ScanResult {

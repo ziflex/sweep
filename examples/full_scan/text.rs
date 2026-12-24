@@ -1,8 +1,8 @@
 //! What the prototype tells a person (study SCOPE.2). Everything is written
 //! to the caller's streams, so that tests can check the exact text.
 
-use crate::native::Planned;
 use crate::pass::Pass;
+use crate::plan::Planned;
 use crate::scope::{Plan, Reason};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;

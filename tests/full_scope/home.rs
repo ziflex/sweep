@@ -13,24 +13,22 @@ use std::path::{Path, PathBuf};
 use sweep::platform::{FsError, SysOp, Volume};
 
 #[derive(Clone)]
-enum Entry {
+pub enum Entry {
     Link(&'static str),
     File,
     Fails(i32),
 }
 
-/// A namespace that records every lookup. A path without an entry is a
-/// directory.
-struct Names<B> {
-    barrier: B,
+/// A namespace that records every lookup, `/` included. A path without an
+/// entry is a directory.
+pub struct Names {
     entries: HashMap<PathBuf, Entry>,
     looked: RefCell<Vec<PathBuf>>,
 }
 
-impl<B: Fn(&Path) -> Option<Reason>> Names<B> {
-    fn new(barrier: B, entries: &[(&str, Entry)]) -> Names<B> {
+impl Names {
+    pub fn new(entries: &[(&str, Entry)]) -> Names {
         Names {
-            barrier,
             entries: entries
                 .iter()
                 .map(|(path, e)| (path.into(), e.clone()))
@@ -39,23 +37,29 @@ impl<B: Fn(&Path) -> Option<Reason>> Names<B> {
         }
     }
 
+    /// Every lookup since the last call.
+    pub fn looked(&self) -> Vec<PathBuf> {
+        self.looked.take()
+    }
+
     /// Resolves `home` and returns what was looked up on the way.
-    fn resolve(&self, home: &str) -> (Result<PathBuf, Unknown>, Vec<PathBuf>) {
-        self.looked.borrow_mut().clear();
-        let found = home::resolve(self, Some(OsStr::new(home)));
-        (found, self.looked.borrow().clone())
+    fn resolve(
+        &self,
+        barrier: impl Fn(&Path) -> Option<Reason>,
+        home: &str,
+    ) -> (Result<PathBuf, Unknown>, Vec<PathBuf>) {
+        self.looked();
+        let found = home::resolve(self, barrier, Some(OsStr::new(home)));
+        (found, self.looked())
     }
 }
 
-impl<B: Fn(&Path) -> Option<Reason>> Walk for Names<B> {
+impl Walk for Names {
     /// The directory's own path: a step must start from its real parent.
     type Dir = PathBuf;
 
-    fn barrier(&self, path: &Path) -> Option<Reason> {
-        (self.barrier)(path)
-    }
-
     fn root(&self) -> Result<PathBuf, FsError> {
+        self.looked.borrow_mut().push("/".into());
         Ok("/".into())
     }
 
@@ -90,15 +94,13 @@ const MOUNTS: &str = "\
 #[test]
 fn linux_walk_stops_before_automounts_and_servers() {
     let mounts = table(MOUNTS);
-    let names = Names::new(
-        |p: &Path| scope::linux_barrier(&mounts, p),
-        &[
-            ("/link", Entry::Link("auto/point/u")),
-            ("/absolute", Entry::Link("/auto/point/u")),
-            ("/home/u/up", Entry::Link("../../srv/nfs/u")),
-            ("/home/u/work", Entry::Link("/run/media/work/u")),
-        ],
-    );
+    let barrier = |p: &Path| scope::linux_barrier(&mounts, &super::INTERNAL, p);
+    let names = Names::new(&[
+        ("/link", Entry::Link("auto/point/u")),
+        ("/absolute", Entry::Link("/auto/point/u")),
+        ("/home/u/up", Entry::Link("../../srv/nfs/u")),
+        ("/home/u/work", Entry::Link("/run/media/work/u")),
+    ]);
     let automount = || stopped("/auto/point", Reason::Automount);
 
     for (home, found) in [
@@ -112,7 +114,7 @@ fn linux_walk_stops_before_automounts_and_servers() {
         ("/home/u/up", stopped("/srv/nfs", Reason::Remote)),
         ("/odd/u", stopped("/odd", Reason::Unqualified)),
     ] {
-        let (result, looked) = names.resolve(home);
+        let (result, looked) = names.resolve(barrier, home);
         assert_eq!(result, found, "{home}");
 
         for barred in ["/auto/point", "/srv/nfs", "/odd"] {
@@ -133,23 +135,20 @@ fn linux_walk_stops_before_automounts_and_servers() {
         ("/ready/u", "/ready/u"),
         ("/", "/"),
     ] {
-        assert_eq!(names.resolve(home).0, Ok(found.into()), "{home}");
+        assert_eq!(names.resolve(barrier, home).0, Ok(found.into()), "{home}");
     }
 }
 
 #[test]
 fn a_home_that_cannot_be_resolved_says_why() {
-    let names = Names::new(
-        |_: &Path| None,
-        &[
-            ("/loop", Entry::Link("loop")),
-            ("/ping", Entry::Link("/pong")),
-            ("/pong", Entry::Link("/ping")),
-            ("/file", Entry::File),
-            ("/private", Entry::Fails(libc::EACCES)),
-            ("/gone", Entry::Fails(libc::ENOENT)),
-        ],
-    );
+    let names = Names::new(&[
+        ("/loop", Entry::Link("loop")),
+        ("/ping", Entry::Link("/pong")),
+        ("/pong", Entry::Link("/ping")),
+        ("/file", Entry::File),
+        ("/private", Entry::Fails(libc::EACCES)),
+        ("/gone", Entry::Fails(libc::ENOENT)),
+    ]);
 
     for (home, text) in [
         ("/loop/u", "too many levels of symbolic links"),
@@ -160,10 +159,13 @@ fn a_home_that_cannot_be_resolved_says_why() {
         ("", "HOME is not set"),
         ("home/u", "HOME is not an absolute path"),
     ] {
-        assert_eq!(names.resolve(home).0.unwrap_err().to_string(), text);
+        assert_eq!(
+            names.resolve(|_| None, home).0.unwrap_err().to_string(),
+            text
+        );
     }
 
-    assert_eq!(home::resolve(&names, None), Err(Unknown::Unset));
+    assert_eq!(home::resolve(&names, |_| None, None), Err(Unknown::Unset));
     assert_eq!(
         Unknown::Stopped("/net".into(), Reason::Automount).to_string(),
         "not looked up below /net (automount point, not triggered)"
@@ -191,13 +193,11 @@ fn macos_walk_stops_before_automounts_and_servers() {
         ..Volume::default()
     })
     .collect();
-    let names = Names::new(
-        |p: &Path| scope::darwin_barrier(&volumes, p),
-        &[
-            ("/home", Entry::Link("/System/Volumes/Data/home")),
-            ("/Users/u/far", Entry::Link("/System/Volumes/Data/home/u")),
-        ],
-    );
+    let barrier = |p: &Path| scope::darwin_barrier(&volumes, p);
+    let names = Names::new(&[
+        ("/home", Entry::Link("/System/Volumes/Data/home")),
+        ("/Users/u/far", Entry::Link("/System/Volumes/Data/home/u")),
+    ]);
 
     for (home, at, why) in [
         ("/home/u", "/home", Reason::Automount),
@@ -213,7 +213,7 @@ fn macos_walk_stops_before_automounts_and_servers() {
             Reason::Remote,
         ),
     ] {
-        let (result, looked) = names.resolve(home);
+        let (result, looked) = names.resolve(barrier, home);
         assert_eq!(result, stopped(at, why), "{home}");
         assert!(looked.iter().all(|p| !p.starts_with(at)), "{looked:?}");
     }
@@ -223,7 +223,7 @@ fn macos_walk_stops_before_automounts_and_servers() {
         "/Volumes/Work/u",
         "/System/Volumes/Data/Users/u",
     ] {
-        assert_eq!(names.resolve(home).0, Ok(home.into()));
+        assert_eq!(names.resolve(barrier, home).0, Ok(home.into()));
     }
 }
 
@@ -252,7 +252,14 @@ fn native_home_is_resolved_like_the_system_does() {
     symlink(base.join("users/u"), base.join("absolute")).unwrap();
     symlink("loop", base.join("loop")).unwrap();
 
-    let resolve = |home: &Path| native::plan(Some(home.as_os_str())).unwrap().home;
+    #[cfg(target_os = "linux")]
+    let table = native::linux::table().unwrap();
+    #[cfg(target_os = "linux")]
+    let walk = native::linux::Descriptors(&table);
+    #[cfg(target_os = "macos")]
+    let walk = native::macos::Paths;
+
+    let resolve = |home: &Path| home::resolve(&walk, |_| None, Some(home.as_os_str()));
 
     for home in [
         "users/u",
@@ -274,103 +281,183 @@ fn native_home_is_resolved_like_the_system_does() {
     }
 }
 
-/// The built prototype in its own processes, with a home at, below and
-/// linked into an automount point that nothing has used yet. Neither the
-/// preview nor `--print0` may mount it, and the paths on standard output
-/// stay the same as for an ordinary home. The last step resolves the same
-/// home with `canonicalize`, as the prototype once did. That must mount the
-/// point, or the cases before it would prove nothing.
+/// The barrier can only speak for the mounts in the table. The kernel keeps
+/// the walk out of one that is not listed, such as one that appeared since.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "needs systemd, privileged mount fixtures and the built example (scripts/linux_mounts.sh)"]
-fn linux_previews_leave_an_automount_inactive() {
-    use std::collections::BTreeSet;
-    use std::process::Command;
-
-    let (Some(mounts), Some(program)) = (
-        std::env::var_os("SWEEP_LINUX_MOUNTS"),
-        std::env::var_os("SWEEP_FULL_SCAN"),
-    ) else {
-        eprintln!("skipping: SWEEP_LINUX_MOUNTS or SWEEP_FULL_SCAN is not set");
-        return;
+fn linux_walk_enters_no_mount_that_the_table_does_not_show() {
+    let resolve = |table: &[super::Mount]| {
+        let walk = native::linux::Descriptors(table);
+        home::resolve(&walk, |_| None, Some(OsStr::new("/proc/sys")))
     };
-    let point = std::fs::canonicalize(mounts).unwrap().join("auto/home");
 
-    // Every mount as (ID, mount point, type). Reading the table looks
-    // nothing up.
-    let now = || -> BTreeSet<(u64, Vec<u8>, Vec<u8>)> {
+    let mut table = native::linux::table().unwrap();
+    assert_eq!(resolve(&table), Ok("/proc/sys".into()));
+
+    table.retain(|m| !m.mount_point.starts_with(b"/proc"));
+    assert_eq!(
+        resolve(&table),
+        Err(Unknown::Failed("/proc".into(), FsError::identity_changed()))
+    );
+}
+
+/// The built prototype in its own processes, on the mount fixtures.
+#[cfg(target_os = "linux")]
+struct Program {
+    path: std::ffi::OsString,
+    /// A directory on this host's own storage.
+    local: tempfile::TempDir,
+    before: Table,
+    /// What the list of paths holds for a home that needs no warning.
+    paths: Vec<u8>,
+}
+
+/// Every mount as (ID, mount point, type).
+#[cfg(target_os = "linux")]
+type Table = std::collections::BTreeSet<(u64, PathBuf, String)>;
+
+#[cfg(target_os = "linux")]
+impl Program {
+    /// The program and the fixtures' directory, and a first run with an
+    /// ordinary home.
+    fn on_fixtures() -> Option<(Program, PathBuf)> {
+        let (Some(mounts), Some(path)) = (
+            std::env::var_os("SWEEP_LINUX_MOUNTS"),
+            std::env::var_os("SWEEP_FULL_SCAN"),
+        ) else {
+            eprintln!("skipping: SWEEP_LINUX_MOUNTS or SWEEP_FULL_SCAN is not set");
+            return None;
+        };
+
+        let mut program = Program {
+            path,
+            local: tempfile::tempdir().unwrap(),
+            before: Self::table(),
+            paths: Vec::new(),
+        };
+        let home = program.local.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+
+        let (paths, warnings) = program.run(&home, &["--print0"]);
+        assert!(!warnings.contains("home filesystem"), "{warnings}");
+        assert_eq!(paths.last(), Some(&0), "every path ends with a NUL byte");
+        assert!(
+            paths[..paths.len() - 1]
+                .split(|&b| b == 0)
+                .all(|p| p.first() == Some(&b'/'))
+        );
+        let (preview, _) = program.run(&home, &[]);
+        assert!(!String::from_utf8_lossy(&preview).contains("not looked up"));
+
+        program.paths = paths;
+        Some((program, std::fs::canonicalize(mounts).unwrap()))
+    }
+
+    /// Reading the table looks nothing up.
+    fn table() -> Table {
+        use std::os::unix::ffi::OsStringExt;
+
         native::linux::table()
             .unwrap()
             .into_iter()
-            .map(|m| (m.id, m.mount_point, m.fs_type))
+            .map(|m| {
+                let at = std::ffi::OsString::from_vec(m.mount_point).into();
+                (m.id, at, String::from_utf8_lossy(&m.fs_type).into_owned())
+            })
             .collect()
-    };
-
-    let types = |seen: &BTreeSet<(u64, Vec<u8>, Vec<u8>)>| -> BTreeSet<String> {
-        seen.iter()
-            .filter(|(_, at, _)| at == point.as_os_str().as_encoded_bytes())
-            .map(|(_, _, fs)| String::from_utf8_lossy(fs).into_owned())
-            .collect()
-    };
-
-    let inactive = BTreeSet::from(["autofs".to_owned()]);
-    let mounted = BTreeSet::from(["autofs".to_owned(), "tmpfs".to_owned()]);
-    let before = now();
-
-    if types(&before).is_empty() {
-        eprintln!("skipping: no automount fixture (needs systemd when the fixtures are prepared)");
-        return;
     }
 
-    assert_eq!(types(&before), inactive, "the point is already mounted");
-
-    let dir = tempfile::tempdir().unwrap();
-    let local = dir.path().join("home");
-    let below = point.join("u");
-    std::fs::create_dir(&local).unwrap();
-    symlink(&below, dir.path().join("link")).unwrap();
-
-    let run = |home: &Path, arguments: &[&str]| {
-        let out = Command::new(&program)
+    /// Standard output and the text on standard error.
+    fn run(&self, home: &Path, arguments: &[&str]) -> (Vec<u8>, String) {
+        let out = std::process::Command::new(&self.path)
             .args(arguments)
             .env("HOME", home)
             .output()
             .unwrap();
         assert!(out.status.success(), "{home:?} {arguments:?}: {out:?}");
-        assert_eq!(now(), before, "{home:?} {arguments:?} changed the mounts");
+        assert_eq!(Self::table(), self.before, "{home:?} changed the mounts");
         (out.stdout, String::from_utf8(out.stderr).unwrap())
-    };
+    }
 
-    let (paths, warnings) = run(&local, &["--print0"]);
-    assert!(!warnings.contains("home filesystem"), "{warnings}");
-    assert_eq!(paths.last(), Some(&0), "every path ends with a NUL byte");
-    assert!(
-        paths[..paths.len() - 1]
-            .split(|&b| b == 0)
-            .all(|p| p.first() == Some(&b'/'))
-    );
-    let (preview, _) = run(&local, &[]);
-    assert!(!String::from_utf8_lossy(&preview).contains("not looked up"));
-
-    let reason = format!(
-        "not looked up below {} (automount point, not triggered)",
-        point.display()
-    );
-
-    for home in [point.clone(), below.clone(), dir.path().join("link")] {
-        let (out, warnings) = run(&home, &["--print0"]);
-        assert_eq!(out, paths, "{home:?}");
+    /// `home` is not looked up below `at`. Both the preview and the list of
+    /// paths say so, and the list itself is that of any other home.
+    fn leaves_alone(&self, home: &Path, at: &Path, why: &Reason) {
+        let reason = format!("not looked up below {} ({why})", at.display());
+        let (out, warnings) = self.run(home, &["--print0"]);
+        assert_eq!(out, self.paths, "{home:?}");
         assert!(warnings.contains(&reason), "{home:?}: {warnings}");
 
-        let (out, _) = run(&home, &[]);
+        let (out, _) = self.run(home, &[]);
         assert!(
             String::from_utf8(out).unwrap().contains(&reason),
             "{home:?}"
         );
+    }
+}
+
+/// A home at, below and linked into a loop-mounted disk image.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs privileged mount fixtures and the built example (scripts/linux_mounts.sh)"]
+fn linux_previews_do_not_enter_a_disk_image() {
+    let Some((program, image)) = Program::on_fixtures() else {
+        return;
+    };
+    let below = image.join("src");
+    let link = program.local.path().join("link");
+    symlink(&below, &link).unwrap();
+
+    for home in [image.clone(), below, link] {
+        program.leaves_alone(&home, &image, &Reason::Image);
+        println!("{} not entered", home.display());
+    }
+}
+
+/// A home at, below and linked into an automount point that nothing has used
+/// yet. Neither the preview nor `--print0` may mount it. The last step
+/// resolves the same home with `canonicalize`, as the prototype once did.
+/// That must mount the point, or the cases before it would prove nothing.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs systemd, privileged mount fixtures and the built example (scripts/linux_mounts.sh)"]
+fn linux_previews_leave_an_automount_inactive() {
+    let Some((program, mounts)) = Program::on_fixtures() else {
+        return;
+    };
+    let mut point = mounts.into_os_string();
+    point.push(".auto/home");
+    let point = PathBuf::from(point);
+
+    let types = |seen: Table| -> Vec<String> {
+        seen.into_iter()
+            .filter(|(_, at, _)| *at == point)
+            .map(|(_, _, fs)| fs)
+            .collect()
+    };
+
+    if types(program.before.clone()).is_empty() {
+        eprintln!("skipping: no automount fixture (needs systemd when the fixtures are prepared)");
+        return;
+    }
+
+    assert_eq!(
+        types(program.before.clone()),
+        ["autofs"],
+        "the point is already mounted"
+    );
+
+    let below = point.join("u");
+    let link = program.local.path().join("link");
+    symlink(&below, &link).unwrap();
+
+    for home in [point.clone(), below.clone(), link] {
+        program.leaves_alone(&home, &point, &Reason::Automount);
         println!("{} left inactive", home.display());
     }
 
     let _ = std::fs::canonicalize(&below);
-    assert_eq!(types(&now()), mounted, "the point was not live");
+    let mut live = types(Program::table());
+    live.sort();
+    assert_eq!(live, ["autofs", "tmpfs"], "the point was not live");
     println!("canonicalize mounted the same point");
 }

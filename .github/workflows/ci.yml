@@ -431,15 +431,20 @@ jobs:
           grep -q "first listed, first direct and later mount checks passed" "$change"
           grep -q "confined fixture completed" "$change"
           if grep -q 'skipping:' "$change"; then echo "::error::mount transition skipped"; exit 1; fi
-          # The full scan study's own program with a home below an automount.
-          # The case ends by mounting that point, so it runs after the others.
+          # The full scan study's own program with a home on a disk image and
+          # below an automount. The last case ends by mounting that point, so
+          # these run after the others.
           preview="$RUNNER_TEMP/full-scan-preview.log"
           program=$(cargo build --locked --example full_scan --message-format=json \
             | jq -r 'select(.target.name == "full_scan" and .executable != null) | .executable')
           SWEEP_LINUX_MOUNTS="$mounts" SWEEP_FULL_SCAN="$program" cargo test --locked --test full_scope -- \
-            --ignored --nocapture 2>&1 | tee "$preview"
-          grep -q "test home_walk::linux_previews_leave_an_automount_inactive ... ok" "$preview" \
-            || { echo "::error::linux_previews_leave_an_automount_inactive did not pass"; exit 1; }
+            --ignored --nocapture --test-threads=1 2>&1 | tee "$preview"
+          for case in linux_previews_do_not_enter_a_disk_image linux_previews_leave_an_automount_inactive; do
+            grep -q "^test home_walk::$case " "$preview" \
+              || { echo "::error::$case did not run"; exit 1; }
+          done
+          grep -q "^test result: ok. 2 passed; 0 failed; 0 ignored" "$preview"
+          test "$(grep -c ' not entered$' "$preview")" -eq 3
           test "$(grep -c ' left inactive$' "$preview")" -eq 3
           grep -q "canonicalize mounted the same point" "$preview"
           if grep -q "skipping:" "$preview"; then echo "::error::the preview case was skipped"; exit 1; fi

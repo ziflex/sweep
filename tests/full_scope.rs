@@ -25,6 +25,9 @@ mod home;
 mod native;
 #[path = "../examples/full_scan/pass.rs"]
 mod pass;
+#[allow(dead_code)]
+#[path = "../examples/full_scan/plan.rs"]
+mod plan;
 // No single target uses all of it.
 #[allow(dead_code)]
 #[path = "../examples/full_scan/scope.rs"]
@@ -32,7 +35,10 @@ mod scope;
 #[path = "../examples/full_scan/text.rs"]
 mod text;
 
-// Tests of the walk to the home directory, the checked passes and the text.
+// Tests of the walk to the home directory, what it shares with the choice of
+// roots, the text and the checked passes.
+#[path = "full_scope/guard.rs"]
+mod guard;
 #[path = "full_scope/home.rs"]
 mod home_walk;
 #[path = "full_scope/output.rs"]

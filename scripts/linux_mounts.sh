@@ -31,13 +31,18 @@
 #                      between a setup and a teardown
 #   DIR/auto/point     only when systemd is running: an untriggered systemd
 #                      automount (autofs) of a tmpfs, which no test may mount
-#   DIR/auto/home      a second one, for the full scan study's previews in
-#                      tests/full_scope.rs. That case ends by mounting it, to
-#                      show that the point was live, so it runs last
 #   DIR/fold/          only when the kernel supports ext4 case-folding: a
 #                      second 16 MiB ext4 image (DIR.fold.ext4) formatted
 #                      with casefold, holding ci/ (FS_CASEFOLD_FL set) with
 #                      ci/sub/, and plain/ (case-sensitive)
+#
+# and beside DIR, only when systemd is running:
+#
+#   DIR.auto/home      a second untriggered automount, for the full scan
+#                      study's previews in tests/full_scope.rs. The study
+#                      looks nothing up on a disk image, so a point below DIR
+#                      would be out of its reach. That case ends by mounting
+#                      it, to show that the point was live, so it runs last
 #
 # DIR's mount is made private first, so none of these mounts propagates to
 # another path (on systemd hosts and CI runners `/` is a shared mount).
@@ -47,11 +52,11 @@
 #         execute::linux_fixtures::mounts -- --nocapture
 # and last, with the built example:
 #       SWEEP_LINUX_MOUNTS=DIR SWEEP_FULL_SCAN=PROGRAM cargo test --locked \
-#         --test full_scope -- --ignored
+#         --test full_scope -- --ignored --test-threads=1
 #
-# Nothing outside DIR, DIR.ext4, DIR.fold.ext4, DIR.small.ext4 and
+# Nothing outside DIR, DIR.auto, DIR.ext4, DIR.fold.ext4, DIR.small.ext4 and
 # DIR.epoch.ext4 is created, mounted or removed, apart from the transient
-# systemd units of the automount. teardown stops those units, unmounts in
+# systemd units of the automounts. teardown stops those units, unmounts in
 # reverse order, detaches the loop devices and removes the images; it
 # succeeds on a partial setup and can be repeated.
 set -euo pipefail
@@ -69,6 +74,7 @@ img="$dir.ext4"
 fold="$dir.fold.ext4"
 small="$dir.small.ext4"
 epoch="$dir.epoch.ext4"
+auto="$dir.auto"
 kits=8
 
 mounted() { findmnt -rn --mountpoint "$1" >/dev/null 2>&1; }
@@ -77,12 +83,12 @@ systemd_running() { [ -d /run/systemd/system ] && command -v systemd-mount >/dev
 teardown() {
   local m
   # Stops the automount and mount units; the loop below catches the rest.
-  for m in "$dir/auto/point" "$dir/auto/home"; do
+  for m in "$dir/auto/point" "$auto/home"; do
     if systemd_running && mounted "$m"; then
       systemd-mount --umount -- "$m" || true
     fi
   done
-  for m in "$dir/epoch" "$dir/small" "$dir/ro" "$dir/fold" "$dir/auto/point" "$dir/auto/home" \
+  for m in "$dir/epoch" "$dir/small" "$dir/ro" "$dir/fold" "$dir/auto/point" "$auto/home" \
     "$dir/anon" "$dir/stack" "$dir/tree/leaf" "$dir/tree/bind" "$dir/tree/tmp" "$dir"; do
     while mounted "$m"; do umount -- "$m"; done
   done
@@ -95,7 +101,9 @@ teardown() {
       rm -f -- "$i"
     fi
   done
-  if [ -d "$dir" ]; then rmdir -- "$dir"; fi
+  for m in "$auto/home" "$auto" "$dir"; do
+    if [ -d "$m" ]; then rmdir -- "$m"; fi
+  done
 }
 
 # One tree for the epoch removal case. Every name is one that case uses.
@@ -123,7 +131,7 @@ birth() { TZ=UTC stat -c %w -- "$1"; }
 setup() {
   local owner=$1
   case $owner in *:*) ;; *) echo "$0: OWNER must be uid:gid" >&2; exit 2 ;; esac
-  if [ -e "$img" ] || [ -e "$fold" ] || [ -e "$small" ] || [ -e "$epoch" ] \
+  if [ -e "$img" ] || [ -e "$fold" ] || [ -e "$small" ] || [ -e "$epoch" ] || [ -e "$auto" ] \
     || { [ -e "$dir" ] && [ -n "$(ls -A -- "$dir")" ]; }; then
     echo "$0: $dir or $img already exists; run teardown first" >&2
     exit 1
@@ -195,8 +203,8 @@ setup() {
   # the tmpfs only when something opens it.
   if systemd_running; then
     local point
-    for point in "$dir/auto/point" "$dir/auto/home"; do
-      mkdir -- "$point"
+    for point in "$dir/auto/point" "$auto/home"; do
+      mkdir -p -- "$point"
       systemd-mount --automount=yes --type=tmpfs --options=size=1m,mode=0755 \
         -- tmpfs "$point"
     done
@@ -219,7 +227,7 @@ setup() {
   fi
 
   # The fixtures the suite expects, and nothing hidden by propagation. Never
-  # look inside DIR/auto/point or DIR/auto/home: that would mount them.
+  # look inside DIR/auto/point or DIR.auto/home: that would mount them.
   if [ ! -f "$dir/src/g" ] || [ ! -f "$dir/tree/bind/g" ] || [ -e "$dir/stack/g" ] \
     || [ ! -f "$dir/ro/g" ]; then
     echo "$0: unexpected mount topology under $dir (mount propagation?)" >&2

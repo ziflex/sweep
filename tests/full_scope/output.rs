@@ -2,8 +2,8 @@
 
 use super::{Disk, Disks, passes, scope, table};
 use crate::home::Unknown;
-use crate::native::Planned;
 use crate::pass::Pass;
+use crate::plan::Planned;
 use crate::text;
 use std::path::PathBuf;
 
@@ -24,7 +24,7 @@ fn planned(home: Result<PathBuf, Unknown>) -> Planned {
     }
 }
 
-fn written(write: impl FnOnce(&mut Vec<u8>) -> std::io::Result<()>) -> String {
+pub fn written(write: impl FnOnce(&mut Vec<u8>) -> std::io::Result<()>) -> String {
     let mut out = Vec::new();
     write(&mut out).unwrap();
     String::from_utf8(out).unwrap()
