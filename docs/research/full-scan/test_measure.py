@@ -414,9 +414,9 @@ class Rejections(unittest.TestCase):
 class Published(unittest.TestCase):
     """The script as it is started, up to the file it writes."""
 
-    def run_main(self, machine, file):
+    def run_main(self, machine, file, *more, forget=lambda: None):
         arguments = ["measure.py", "--bin", "/bin", "--home", HOME, "--uid", "1000", "--case", "c",
-                     "--append", str(file)]
+                     "--append", str(file), *more]
 
         for root in ROOTS:
             arguments += ["--root", root]
@@ -424,7 +424,7 @@ class Published(unittest.TestCase):
         with patch.object(sys, "argv", arguments), \
                 patch.object(measure.os, "geteuid", lambda: 0), \
                 patch.object(measure, "Runner", lambda *_: machine), \
-                patch.object(measure.measure, "__defaults__", (lambda: None, machine.identify)), \
+                patch.object(measure.measure, "__defaults__", (forget, machine.identify)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             measure.main()
 
@@ -447,6 +447,17 @@ class Published(unittest.TestCase):
 
             self.assertIn("rejected, nothing written", stop.exception.code)
             self.assertEqual(file.read_text(), before)
+
+    def test_warm_runs_alone_leave_the_cache_alone(self):
+        forgotten = []
+
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d) / "trials.tsv"
+            self.run_main(Machine(), file, "--warm-only", forget=lambda: forgotten.append(1))
+            caches = [line.split("\t")[1] for line in file.read_text().splitlines()[1:]]
+            self.assertEqual((caches, forgotten), (["warm"] * (EVERY_ROW - 9), []))
+            self.run_main(Machine(), file, forget=lambda: forgotten.append(1))
+            self.assertEqual(len(forgotten), 9)
 
     def test_a_repeated_record_is_never_published(self):
         for name, edit, machine in repeated():

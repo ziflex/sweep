@@ -5,12 +5,13 @@ drops the filesystem cache between cold runs, and every scan runs as the
 ordinary account given by --uid, without privileges.
 
 usage: sudo measure.py --bin DIR --home DIR --uid N --case NAME
-                       --root PATH [--root PATH ...] [--append FILE]
+                       --root PATH [--root PATH ...] [--append FILE] [--warm-only]
 
 DIR of --bin holds release builds of `sweep` and of the `full_scan` example.
 Every --root is a filesystem the full scope must cover on this machine: name
 them from what you mounted, not from what the prototype plans. Rows go to FILE
-as TSV, and a summary to stdout. They hold no paths.
+as TSV, and a summary to stdout. They hold no paths. --warm-only leaves the
+cache alone and skips the cold runs.
 
 What each scope must cover is fixed before Sweep first runs: the roots given,
 the home and the default targets listed below, looked up by a walk that shares
@@ -402,7 +403,8 @@ def cancelled(runner, scope_roots, after):
 
 
 def measure(case, runner, home, intended, forget=drop_caches, identify=mounted_at):
-    """Every row of one case, or Rejected."""
+    """Every row of one case, or Rejected. Without a way to `forget` what is
+    cached there are no cold runs."""
     roots = {
         "default": [p.replace("~", home, 1) for p in DEFAULTS.values()],
         "home": [home],
@@ -475,7 +477,7 @@ def measure(case, runner, home, intended, forget=drop_caches, identify=mounted_a
         check_refresh(evidence, walks["full"])
         record("warm", "full", "scan twice", sample, walks["full"]["counts"])
 
-    for _ in range(COLD_RUNS):
+    for _ in range(COLD_RUNS if forget else 0):
         for scope in SCOPES:
             forget()
             record("cold", scope, "scan", timed(scope), walks[scope]["counts"])
@@ -525,14 +527,17 @@ def main():
     parser.add_argument("--case", required=True)
     parser.add_argument("--root", action="append", required=True)
     parser.add_argument("--append")
+    parser.add_argument("--warm-only", action="store_true")
     options = parser.parse_args()
 
     if os.geteuid() != 0 or options.uid == 0:
-        sys.exit("needs root to drop caches, and an ordinary --uid to scan as")
+        sys.exit("needs root to drop caches and to change accounts, and an ordinary --uid to scan as")
+
+    cache = dict(forget=None) if options.warm_only else {}
 
     try:
         rows = measure(options.case, Runner(options.bin, options.home, options.uid), options.home,
-                       options.root)
+                       options.root, **cache)
     except Rejected as e:
         sys.exit(f"rejected, nothing written: {e}")
 
