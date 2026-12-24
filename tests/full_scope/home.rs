@@ -3,6 +3,7 @@
 
 use super::{linux as plan_linux, table};
 use crate::home::{self, Step, Unknown, Walk};
+use crate::names::Names as Spelled;
 use crate::native;
 use crate::scope::{self, Reason};
 use std::cell::RefCell;
@@ -76,7 +77,7 @@ impl Walk for Names {
     }
 }
 
-fn stopped(at: &str, why: Reason) -> Result<PathBuf, Unknown> {
+pub fn stopped(at: &str, why: Reason) -> Result<PathBuf, Unknown> {
     Err(Unknown::Stopped(at.into(), why))
 }
 
@@ -193,7 +194,7 @@ fn macos_walk_stops_before_automounts_and_servers() {
         ..Volume::default()
     })
     .collect();
-    let barrier = |p: &Path| scope::darwin_barrier(&volumes, p);
+    let barrier = |p: &Path| scope::darwin_barrier(&volumes, |_| Spelled::Folded, p);
     let names = Names::new(&[
         ("/home", Entry::Link("/System/Volumes/Data/home")),
         ("/Users/u/far", Entry::Link("/System/Volumes/Data/home/u")),

@@ -37,6 +37,9 @@ mod driver;
 #[allow(dead_code)]
 #[path = "../examples/full_scan/home.rs"]
 mod home;
+#[allow(dead_code)]
+#[path = "../examples/full_scan/names.rs"]
+mod names;
 #[allow(dead_code, unused_imports)]
 #[path = "../examples/full_scan/native.rs"]
 mod native;

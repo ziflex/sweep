@@ -1255,6 +1255,7 @@ and multiple unsafe operations per block.
 | `platform/darwin/removal.rs` (fixture only) | `mkfifo`, `getrusage`, `assume_init` | Fresh sandbox name and full writable record, initialized only after success. |
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
 | `tests/support/landlock.rs` (Linux removal fixtures and release smoke only, 6) | `landlock_create_ruleset` (version query and ruleset), `landlock_add_rule`, `OwnedFd::from_raw_fd`, `prctl(PR_SET_NO_NEW_PRIVS)`, `landlock_restrict_self` through `libc::syscall` | Live attribute records of the size passed, with descriptors that stay open for the call. Take ownership only of a new ruleset descriptor. Integer-only `prctl` arguments. The library includes the file only under `cfg(test)`. |
+| `examples/full_scan/native.rs` (macOS, study prototype only) | `pathconf(_PC_CASE_SENSITIVE)` | Live terminated path that the call only reads. It returns a number. Every value other than 0 and 1 counts as unknown. |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 The Linux module, including live observers and the removal adapter, uses

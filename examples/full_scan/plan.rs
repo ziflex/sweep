@@ -3,11 +3,13 @@
 //! drive the same steps with recorded ones.
 
 use crate::home::{self, Unknown, Walk};
+use crate::names::Names;
 use crate::scope::{self, Disk, Facts, Look, Plan};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use sweep::platform::Volume;
 use sweep::platform::mountinfo::Mount;
 
 /// The plan for this host at one moment, from a single read of its mounts.
@@ -31,6 +33,31 @@ pub fn linux(
 
     Planned {
         plan: scope::linux(table, &facts, home.as_deref().ok()),
+        home,
+    }
+}
+
+/// Everything else a macOS plan looks up. No method is asked about a path at
+/// or below an automount or a server.
+pub trait Lookups: Walk {
+    /// How the directory `dir`, which the search has passed, compares names.
+    fn names(&self, dir: &Path) -> Names;
+
+    /// The mount point of the volume that holds the resolved home directory.
+    fn volume_of(&self, home: &Path) -> Option<PathBuf>;
+
+    /// Asked only about volumes that qualify otherwise.
+    fn look(&self, volume: &Volume) -> Look;
+}
+
+/// Plans a macOS scan.
+pub fn darwin(volumes: &[Volume], system: &impl Lookups, home: Option<&OsStr>) -> Planned {
+    let names = |dir: &Path| system.names(dir);
+    let home = home::resolve(system, |at| scope::darwin_barrier(volumes, names, at), home);
+    let volume = home.as_ref().ok().and_then(|h| system.volume_of(h));
+
+    Planned {
+        plan: scope::darwin(volumes, |v| system.look(v), volume.as_deref()),
         home,
     }
 }

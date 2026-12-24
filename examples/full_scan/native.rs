@@ -28,38 +28,51 @@ fn look(meta: &Meta) -> Look {
 #[cfg(target_os = "macos")]
 pub mod macos {
     use super::look;
-    use crate::home::{self, Step, Walk};
-    use crate::plan::Planned;
-    use crate::scope::{self, Look};
-    use std::ffi::OsStr;
-    use std::path::Path;
+    use crate::home::{Step, Walk};
+    use crate::names::Names;
+    use crate::plan::{self, Lookups, Planned};
+    use crate::scope::Look;
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use sweep::platform::{FsError, Kind, SysOp, Volume, darwin};
 
     pub fn plan(home: Option<&OsStr>) -> Result<Planned, String> {
         let volumes = darwin::volumes().map_err(|e| format!("mounted volumes: {}", e.reason()))?;
-        let home = home::resolve(&Paths, |at| scope::darwin_barrier(&volumes, at), home);
-
-        // `statfs` finds the volume behind a firmlink. The path was just
-        // resolved, so asking about it reaches no automount or server.
-        let volume = home
-            .as_ref()
-            .ok()
-            .and_then(|h| darwin::volume_of(h).ok())
-            .map(|v| v.mount_point);
-        let seen = |v: &Volume| match darwin::lstat(&v.mount_point) {
-            Ok(meta) => look(&meta),
-            Err(e) => Look::Failed(e),
-        };
-
-        Ok(Planned {
-            plan: scope::darwin(&volumes, seen, volume.as_deref()),
-            home,
-        })
+        Ok(plan::darwin(&volumes, &Paths, home))
     }
 
     /// Lookups by path. Every component above has passed the volume list,
     /// but nothing holds it in place until the next lookup.
     pub struct Paths;
+
+    impl Lookups for Paths {
+        fn names(&self, dir: &Path) -> Names {
+            let Ok(dir) = CString::new(dir.as_os_str().as_bytes()) else {
+                return Names::Unknown;
+            };
+
+            // SAFETY: `dir` is a NUL-terminated string that outlives the
+            // call. `pathconf` only reads it and returns a number.
+            match unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_CASE_SENSITIVE) } {
+                0 => Names::Folded,
+                1 => Names::Exact,
+                _ => Names::Unknown,
+            }
+        }
+
+        /// `statfs` finds the volume behind a firmlink.
+        fn volume_of(&self, home: &Path) -> Option<PathBuf> {
+            darwin::volume_of(home).ok().map(|v| v.mount_point)
+        }
+
+        fn look(&self, volume: &Volume) -> Look {
+            match darwin::lstat(&volume.mount_point) {
+                Ok(meta) => look(&meta),
+                Err(e) => Look::Failed(e),
+            }
+        }
+    }
 
     impl Walk for Paths {
         type Dir = ();

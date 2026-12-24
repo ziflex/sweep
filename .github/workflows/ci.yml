@@ -88,6 +88,15 @@ jobs:
         run: python3 scripts/style.py
       - name: Tests
         run: cargo test --locked --lib --bins --tests --examples
+      - name: Full scan study (this Mac's volume list and name rules)
+        # Lookups are simulated, so no automount or server is reached. This
+        # shows what the runner lists, not how a live automount behaves.
+        run: |
+          cargo test --locked --test full_scope spelling::macos_native -- --nocapture 2>&1 \
+            | tee "$RUNNER_TEMP/full-scan-names.log"
+          grep -q "test spelling::macos_native_names_and_volumes_stop_the_walk ... ok" \
+            "$RUNNER_TEMP/full-scan-names.log"
+        shell: bash
       - name: Darwin qualification tests (metadata of /usr and /Library/Apple only)
         run: cargo test --locked --test darwin -- --ignored
       - name: Explorer (TestBackend goldens, runtime, pseudoterminal incl. bare sweep)

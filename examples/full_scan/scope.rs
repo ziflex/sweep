@@ -10,6 +10,8 @@
 //! scan to cross into another filesystem, but it cannot hold a mount in
 //! place: [`crate::pass`] checks what the paths meant when they were read.
 
+use crate::names::{self, Names, Same};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -81,6 +83,9 @@ const DARWIN_VIRTUAL_TYPES: &[&str] = &["devfs", "nullfs", "bindfs"];
 
 /// The Data volume. Firmlinks give its directories a second path below `/`.
 const DARWIN_DATA: &str = "/System/Volumes/Data";
+
+/// `/.vol/DEVICE/INODE` reaches a file without naming its volume.
+const DARWIN_BY_NUMBER: &str = ".vol";
 
 /// The filesystems to scan, and everything left out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -220,6 +225,11 @@ pub enum Reason {
     Unqualified,
     /// The disk behind it could not be identified.
     UnknownDisk,
+    /// Could lead to this automount or server under another spelling
+    /// (macOS, search for home only).
+    MayBe(PathBuf),
+    /// Names a file on any volume by number (macOS, search for home only).
+    ByNumber,
 }
 
 impl Reason {
@@ -234,6 +244,8 @@ impl Reason {
 
 impl std::fmt::Display for Reason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = |at: &Path| sweep::report::safe(at.as_os_str().as_bytes());
+
         f.write_str(match self {
             Reason::Virtual => "holds no disk storage",
             Reason::Remote => "network or host-shared",
@@ -241,13 +253,7 @@ impl std::fmt::Display for Reason {
             Reason::External => "external or removable",
             Reason::Image => "disk image (packed, or stored as a file elsewhere)",
             Reason::OtherDisk => "another disk or a mounted disk image",
-            Reason::SameStorage(at) => {
-                return write!(
-                    f,
-                    "same storage as {}",
-                    sweep::report::safe(at.as_os_str().as_bytes())
-                );
-            }
+            Reason::SameStorage(at) => return write!(f, "same storage as {}", shown(at)),
             Reason::Hidden => "hidden under another mount",
             Reason::File => "a single mounted file",
             Reason::Unseen(e) => match e.class {
@@ -257,6 +263,8 @@ impl std::fmt::Display for Reason {
             },
             Reason::Unqualified => "filesystem type not qualified",
             Reason::UnknownDisk => "its disk could not be identified",
+            Reason::MayBe(at) => return write!(f, "may be another name for {}", shown(at)),
+            Reason::ByNumber => "names a file on any volume by number",
         })
     }
 }
@@ -444,35 +452,73 @@ pub fn linux_barrier(table: &[Mount], facts: &impl Facts, target: &Path) -> Opti
     }
 }
 
-/// The same for macOS, from the volume list. A firmlinked directory has two
-/// paths, and the list names a mount below it by either one.
-pub fn darwin_barrier(volumes: &[Volume], target: &Path) -> Option<Reason> {
+/// Why nothing at or below `target` may be looked up on macOS: an automount
+/// or server is there, or could be under another spelling of its path.
+/// `names` tells how a directory compares names. It is asked only about
+/// directories above `target`, which the search has already passed.
+///
+/// A home on another local disk is looked up. The plan leaves it out by its
+/// own rules and says so.
+pub fn darwin_barrier(
+    volumes: &[Volume],
+    names: impl Fn(&Path) -> Names,
+    target: &Path,
+) -> Option<Reason> {
+    let first = target.components().nth(1);
+
+    if first.is_some_and(|c| c.as_os_str().eq_ignore_ascii_case(DARWIN_BY_NUMBER)) {
+        return Some(Reason::ByNumber);
+    }
+
+    let automount = |v: &Volume| v.fs_type == "autofs";
+
+    // One answer whatever the order of the list: what is certain before what
+    // is not, and an automount before the server mounted over it.
+    let (same, v) = volumes
+        .iter()
+        .filter(|v| automount(v) || !v.local)
+        .map(|v| {
+            let same = spellings(&v.mount_point)
+                .iter()
+                .map(|at| names::leads_into(target, at, &names))
+                .fold(Same::No, Ord::max);
+            (same, v)
+        })
+        .max_by_key(|(same, v)| (*same, automount(v), Reverse(&v.mount_point)))?;
+
+    match same {
+        Same::No => None,
+        Same::Perhaps => Some(Reason::MayBe(v.mount_point.clone())),
+        Same::Yes if automount(v) => Some(Reason::Automount),
+        Same::Yes => Some(Reason::Remote),
+    }
+}
+
+/// The paths a mount point may have. A firmlinked directory is found below
+/// `/` and below the Data volume, and the list names a mount in it by either
+/// one. Which directories are firmlinked is not known here, so each path
+/// stands for both.
+fn spellings(point: &Path) -> Vec<PathBuf> {
     let data = Path::new(DARWIN_DATA);
-    let below = |base: &Path| target.strip_prefix(base).ok();
-    let spellings = [
-        Some(target.to_path_buf()),
-        below(Path::new("/")).map(|rest| data.join(rest)),
-        below(data).map(|rest| Path::new("/").join(rest)),
-    ];
+    let mut all = vec![point.to_path_buf()];
+    let mut below = point.components();
 
-    spellings.into_iter().flatten().find_map(|p| {
-        let holds = |v: &&Volume| p.starts_with(&v.mount_point);
-        let depth = |v: &Volume| v.mount_point.components().count();
-        let nearest = volumes.iter().filter(holds).map(depth).max()?;
+    if names::leads_into(point, data, |_| Names::Folded) == Same::Yes {
+        below
+            .by_ref()
+            .take(data.components().count())
+            .for_each(drop);
 
-        // Volumes stacked on one mount point are not told apart.
-        volumes
-            .iter()
-            .filter(holds)
-            .filter(|v| depth(v) == nearest)
-            .find_map(|v| {
-                if v.fs_type == "autofs" {
-                    Some(Reason::Automount)
-                } else {
-                    (!v.local).then_some(Reason::Remote)
-                }
-            })
-    })
+        // Not the Data volume itself, which is not at `/`.
+        if below.clone().next().is_some() {
+            all.push(Path::new("/").join(below));
+        }
+    } else {
+        below.next();
+        all.push(data.join(below));
+    }
+
+    all
 }
 
 /// The mount a path resolves to, from the table alone. Walks down from the
