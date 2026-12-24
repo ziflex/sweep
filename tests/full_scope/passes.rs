@@ -1,6 +1,7 @@
-//! What a pass reports when the planned roots do not stay in place.
+//! What a pass reports when the planned roots do not stay in place, and
+//! which boundaries it can explain.
 
-use super::{Disk, Facts, Look, Mount, Plan, table};
+use super::{Disk, Facts, Look, Mount, Plan, Reason, table};
 use crate::evidence;
 use crate::native::Planned;
 use crate::pass::{self, Outcome, Pass};
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use sweep::platform::{Kind, Provider};
 use sweep::scanner::{CancelToken, Engine, ScanError};
-use sweep::storage::{AllocId, RootStatus, ScanResult};
+use sweep::storage::{AllocId, RootStatus, ScanResult, State};
 use sweep::testkit::MemFs;
 
 const MOUNTS: &str = "\
@@ -393,4 +394,94 @@ fn evidence_names_every_root_and_pass() {
     assert_eq!(second["as_planned"], false);
     assert_eq!(second["withheld"][0], "/data");
     assert_eq!(second["roots"].as_array().unwrap().len(), 1);
+}
+
+// -------------------------------------------------- Unexplained boundaries
+
+/// Btrfs `@home` mounted at `/home`, reached again through the top level at
+/// `/mnt/pool`, next to a subvolume that nothing mounts. The alias holds
+/// nothing new. The sibling does, and must stay on the list. Once `/home`
+/// cannot be read, its alias is no longer explained either.
+#[test]
+fn a_measured_alias_is_no_gap_and_an_unmeasured_sibling_is() {
+    const HOME: &str = "/mnt/pool/@home";
+    const SIBLING: &str = "/mnt/pool/@snapshot";
+
+    let mounts = table(
+        "\
+22 1 0:30 /@ / rw - btrfs /dev/sda1 rw
+23 22 0:30 /@home /home rw - btrfs /dev/sda1 rw
+24 22 0:30 / /mnt/pool rw - btrfs /dev/sda1 rw
+",
+    );
+
+    let build = || {
+        let fs = MemFs::new();
+        fs.mount("/home", 2);
+        fs.file("/home/notes", 1, 4096);
+        fs.mount("/mnt/pool", 3);
+        fs.link("/home", HOME);
+        fs.mount(SIBLING, 4);
+        fs.file("/mnt/pool/@snapshot/old", 1, 1 << 20);
+        fs
+    };
+
+    for workers in [1, 2, 8] {
+        let fs = build();
+        assert_eq!(fs.id("/home"), fs.id(HOME));
+        let plan = scope::linux(&mounts, &Points(&fs), Some(Path::new("/home")));
+        assert_eq!(super::roots(&plan), ["/", "/home", "/mnt/pool"]);
+
+        let r = super::scan(fs, &plan, workers);
+        assert_eq!(r.totals().unique, 4096, "{workers} workers");
+        assert_eq!(super::at(&r, HOME).0, State::OtherFs);
+        assert!(r.complete());
+        assert_eq!(plan.unexplained(&r), [Path::new(SIBLING)]);
+
+        let unread: [fn(&MemFs); 2] = [
+            |fs| {
+                fs.fail_open("/home", libc::EACCES);
+            },
+            |fs| {
+                fs.fail_listing_after("/home", 0, libc::EIO);
+            },
+        ];
+
+        for fail in unread {
+            let fs = build();
+            fail(&fs);
+            let r = super::scan(fs, &plan, workers);
+            assert_eq!(super::at(&r, "/home").0, State::Unreadable);
+            assert!(!r.complete());
+            assert_eq!(
+                plan.unexplained(&r),
+                [Path::new(HOME), Path::new(SIBLING)],
+                "{workers} workers"
+            );
+        }
+    }
+}
+
+/// Neither a shared device, nor a placeholder without metadata, nor two
+/// placeholders for one unread directory stand for a measurement.
+#[test]
+fn only_a_directory_that_was_read_explains_a_boundary() {
+    let fs = MemFs::new();
+    let plan = scope::linux(
+        &table("22 1 0:30 /@ / rw - btrfs /dev/sda1 rw\n"),
+        &Points(&fs),
+        None,
+    );
+    fs.mount("/a", 4);
+    fs.file("/a/inside", 1, 1 << 20);
+    fs.link("/a", "/b");
+    fs.mount("/same-device", 4);
+    fs.mount_same_device("/bound");
+    let r = super::scan(fs, &plan, 2);
+
+    assert_eq!(
+        plan.unexplained(&r),
+        ["/a", "/b", "/bound", "/same-device"].map(Path::new)
+    );
+    assert!(!plan.skipped.iter().any(|s| s.reason == Reason::File));
 }

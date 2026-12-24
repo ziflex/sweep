@@ -15,8 +15,8 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use sweep::platform::mountinfo::Mount;
-use sweep::platform::{ErrClass, FsError, Volume};
-use sweep::storage::{AllocId, ScanResult};
+use sweep::platform::{ErrClass, FileId, FsError, Volume};
+use sweep::storage::{AllocId, ScanResult, State};
 
 /// Linux filesystem types that keep files on a block device and can be
 /// written. Anything else needs its own evidence first.
@@ -130,10 +130,10 @@ impl Plan {
             .collect()
     }
 
-    /// Filesystem boundaries the scan stopped at that are neither planned
-    /// nor listed as left out, such as a Btrfs subvolume or snapshot inside
-    /// another subvolume. No mount table names them, so without this they
-    /// would be missing from the result unnoticed.
+    /// Filesystem boundaries the scan stopped at that nothing explains: not
+    /// planned, not listed as left out and not measured at another path. A
+    /// Btrfs subvolume or snapshot inside another subvolume is one. No mount
+    /// table names it, so it would be missing from the result unnoticed.
     pub fn unexplained(&self, result: &ScanResult) -> Vec<PathBuf> {
         let known: HashSet<&Path> = self
             .roots
@@ -146,14 +146,16 @@ impl Plan {
         for &tree in result.trees() {
             result.walk(tree, |n| {
                 if n.is_fs_boundary() && !known.contains(n.path().as_path()) {
-                    found.push(n.path());
+                    found.push((n.path(), n.has_meta().then(|| n.file_id())));
                 }
 
                 n.fs_boundaries_below() > 0
             });
         }
 
-        found
+        let measured = measured(result, found.iter().filter_map(|(_, id)| *id).collect());
+        found.retain(|(_, id)| id.is_none_or(|id| !measured.contains(&id)));
+        found.into_iter().map(|(path, _)| path).collect()
     }
 
     fn skip(&mut self, m: &Mount, reason: Reason) {
@@ -550,6 +552,32 @@ fn directory(look: Look) -> Result<AllocId, Reason> {
 
 fn one_of(m: &Mount, types: &[&str]) -> bool {
     types.iter().any(|t| t.as_bytes() == m.fs_type)
+}
+
+/// Which of `wanted` the scan read as directories. A placeholder, an
+/// unreadable directory or a second path is no evidence of that.
+fn measured(result: &ScanResult, wanted: HashSet<FileId>) -> HashSet<FileId> {
+    let mut found = HashSet::new();
+
+    if wanted.is_empty() {
+        return found;
+    }
+
+    for &tree in result.trees() {
+        result.walk(tree, |n| {
+            if n.is_dir()
+                && n.state() == State::Scanned
+                && n.has_meta()
+                && wanted.contains(&n.file_id())
+            {
+                found.insert(n.file_id());
+            }
+
+            true
+        });
+    }
+
+    found
 }
 
 /// Where `whole` shows all of `part`, if it does. Both must be mounts of one
