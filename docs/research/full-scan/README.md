@@ -201,7 +201,7 @@ entries, and the explorer itself, which also labels entries and prepares rows.
 | Btrfs: mounted subvolumes add up without double counting, unmounted ones are missed | experimentally-observed once, on a loop image with a nested subvolume and a snapshot. Bytes equal an independent walk. No automated test uses real Btrfs |
 | sysfs rules for USB, SD, iSCSI, encrypted and RAID disks | tested on a synthetic sysfs tree. Only a virtual disk was available as hardware |
 | macOS selection rules and firmlink counting | tested on synthetic volumes and `MemFs` |
-| macOS plan on a real system | pending: `native_plan_is_local_and_distinct` in the macOS CI job |
+| macOS plan on a real system: it starts at `/`, includes `/System/Volumes/Data`, and no two roots are the same directory | experimentally-observed on macOS 26.7.3 (25G342), arm64: `native_plan_is_local_and_distinct` in the macOS CI job. This is a hosted virtual Mac and the test scans nothing. External drives, second disks and added volumes have only synthetic tests |
 | macOS scan time, memory, gaps and prompts | not measured |
 
 ## Decision
