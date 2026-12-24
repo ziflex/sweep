@@ -4,15 +4,26 @@ Linux. Every scan is read-only. Run it as root on a disposable machine: root
 drops the filesystem cache between cold runs, and every scan runs as the
 ordinary account given by --uid, without privileges.
 
-usage: sudo measure.py --bin DIR --home DIR --uid N --case NAME [--append FILE]
+usage: sudo measure.py --bin DIR --home DIR --uid N --case NAME
+                       --root PATH [--root PATH ...] [--append FILE]
 
 DIR of --bin holds release builds of `sweep` and of the `full_scan` example.
-Rows go to FILE as TSV, and a summary to stdout. They hold no paths.
+Every --root is a filesystem the full scope must cover on this machine: name
+them from what you mounted, not from what the prototype plans. Rows go to FILE
+as TSV, and a summary to stdout. They hold no paths.
 
-A scan counts only if its entries and unique bytes equal those of an
-independent lstat walk of the same roots, taken before and after all runs.
-The script stops at the first difference, so nothing else may write to the
-scanned filesystems meanwhile."""
+What each scope must cover is fixed before Sweep first runs: the roots given,
+the home and the default targets listed below, looked up by a walk that shares
+nothing with Sweep. A run counts only if
+
+- it finished uninterrupted and read exactly those roots, each of them still
+  the same directory of the same mount afterwards,
+- its entries, unique bytes and unreadable directories equal the walk's. For a
+  refresh that holds for the first and the second pass.
+
+Anything else ends the script and writes no rows at all, so nothing else may
+write to the scanned filesystems meanwhile. The walk is repeated at the end.
+Interrupted runs are measured on their own and are never samples of a scan."""
 import argparse
 import json
 import os
@@ -33,14 +44,47 @@ COLD_RUNS = 3
 CANCEL_AT = (0.1, 0.5, 0.75)
 CANCEL_RUNS = 3
 CANCEL_ATTEMPTS = 12
+INTERRUPTED = 130
 SCOPES = ("default", "home", "full")
 COLUMNS = ("case", "cache", "scope", "measure", "wall_s", "user_s", "sys_s", "rss_bytes",
            "entries", "unique_bytes", "unreadable")
 
+# Sweep's default targets on Linux with an empty environment (docs/targets.md),
+# written down here so that a target Sweep drops or adds is noticed.
+DEFAULTS = {
+    "unix.config": "~/.config",
+    "unix.data": "~/.local/share",
+    "unix.state": "~/.local/state",
+    "unix.cache": "~/.cache",
+    "pkg.npm": "~/.npm",
+    "pkg.pnpm": "~/.local/share/pnpm/store",
+    "pkg.pnpm.legacy": "~/.pnpm-store",
+    "pkg.yarn": "~/.cache/yarn",
+    "pkg.yarn.berry": "~/.yarn/berry",
+    "pkg.yarn.legacy": "~/.yarn",
+    "pkg.pip": "~/.cache/pip",
+    "pkg.bun": "~/.bun/install/cache",
+    "pkg.homebrew.cache": "~/.cache/Homebrew",
+    "pkg.homebrew.prefix": "/home/linuxbrew/.linuxbrew",
+    "jvm.gradle": "~/.gradle",
+    "jvm.maven": "~/.m2",
+    "rust.cargo": "~/.cargo",
+    "rust.rustup": "~/.rustup",
+    "go.gopath": "~/go",
+    "go.modcache": "~/go/pkg/mod",
+    "go.buildcache": "~/.cache/go-build",
+    "ai.codex.home": "~/.codex",
+    "ai.claude.home": "~/.claude",
+    "ai.claude.cli-cache": "~/.cache/claude-cli-nodejs",
+    "tmp.tmp": "/tmp",
+    "linux.var-tmp": "/var/tmp",
+}
+
 # Runs in its own process as the unprivileged account. It shares nothing with
 # Sweep: names from scandir, metadata from lstat, mount points from the kernel.
+# Prints the outcome of every root and the counts of all of them together.
 WALK = r"""
-import os, sys
+import json, os, stat, sys
 points = set()
 with open("/proc/self/mountinfo", "rb") as f:
     for line in f:
@@ -48,10 +92,44 @@ with open("/proc/self/mountinfo", "rb") as f:
         for code, byte in ((b"\\040", b" "), (b"\\011", b"\t"), (b"\\012", b"\n"), (b"\\134", b"\\")):
             point = point.replace(code, byte)
         points.add(point)
-roots = [os.fsencode(p) for p in sys.argv[1:]]
-seen, entries, unique, unreadable = set(), -len(roots), 0, 0
-done = set()
-for root in roots:
+
+def identity(path):
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        s = os.fstat(fd)
+        with open(f"/proc/self/fdinfo/{fd}") as f:
+            mount = next(int(l.split()[1]) for l in f if l.startswith("mnt_id:"))
+        return [s.st_dev, s.st_ino, mount]
+    finally:
+        os.close(fd)
+
+outcomes, first, own = {}, {}, []
+for name in sys.argv[1:]:
+    parent, last = os.path.split(os.fsencode(name))
+    path = os.path.join(os.path.realpath(parent), last)
+    try:
+        here = identity(path)
+    except (FileNotFoundError, NotADirectoryError):
+        outcomes[name] = dict(status="missing")
+        continue
+    except OSError:
+        outcomes[name] = dict(status="inaccessible")
+        continue
+    alias = tuple(here[:2]) in first
+    outcomes[name] = dict(status="duplicate" if alias else "scanned", identity=here)
+    if not alias:
+        first[tuple(here[:2])] = name
+        own.append((path, name))
+
+seen, done, unlisted = set(), set(), set()
+entries = unique = unreadable = 0
+# A root comes after every root above it, which reaches it unless a mount
+# point lies between them.
+for root, name in sorted(own, key=lambda r: len(r[0])):
+    if root in done:
+        outcomes[name]["status"] = "covered"
+        continue
+    entries -= 1
     stack = [root]
     while stack:
         path = stack.pop()
@@ -63,10 +141,13 @@ for root in roots:
         if (here.st_dev, here.st_ino) not in seen:
             seen.add((here.st_dev, here.st_ino))
             unique += here.st_blocks * 512
+        if not stat.S_ISDIR(here.st_mode):
+            continue
         try:
             listing = list(os.scandir(path))
         except PermissionError:
             unreadable += 1
+            unlisted.add(path)
             continue
         for e in listing:
             if e.path in points:
@@ -81,26 +162,32 @@ for root in roots:
                     continue
                 seen.add((s.st_dev, s.st_ino))
             unique += s.st_blocks * 512
-print(entries, unique, unreadable)
+for path, name in own:
+    outcomes[name]["readable"] = path not in unlisted
+print(json.dumps(dict(roots=outcomes, counts=[entries, unique, unreadable])))
 """
 
 
-class Runner:
-    def __init__(self, options):
-        self.bin = options.bin
-        self.uid = options.uid
-        self.env = {"PATH": "/usr/bin:/bin", "HOME": options.home, "LANG": "C.UTF-8"}
+class Rejected(Exception):
+    """A run that must not become a sample."""
 
-    def start(self, command, stdout):
-        return subprocess.Popen(command, stdout=stdout, stderr=subprocess.DEVNULL, env=self.env,
-                                user=self.uid, group=self.uid, extra_groups=[], cwd="/")
+
+class Runner:
+    def __init__(self, programs, home, uid):
+        self.sweep = f"{programs}/sweep"
+        self.prototype = f"{programs}/full_scan"
+        self.uid = uid
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": home, "LANG": "C.UTF-8"}
 
     def run(self, command, expect=(0,), interrupt_after=None):
-        """One supervised child: ((wall, user, sys, rss), stdout), or the time
-        from the interrupt to the exit in place of the wall time."""
+        """One supervised child: ((wall, user, sys, rss), stdout, exit code).
+        The wall time runs from the interrupt, when there is one."""
+        account = {} if self.uid is None else dict(user=self.uid, group=self.uid, extra_groups=[])
+
         with tempfile.TemporaryFile() as out:
             t = time.perf_counter()
-            child = self.start(command, out)
+            child = subprocess.Popen(command, stdout=out, stderr=subprocess.DEVNULL, env=self.env,
+                                     cwd="/", **account)
 
             if interrupt_after is not None:
                 time.sleep(interrupt_after)
@@ -112,30 +199,130 @@ class Runner:
             child.returncode = os.waitstatus_to_exitcode(status)
 
             if child.returncode not in expect:
-                sys.exit(f"{command[0]} exited with {child.returncode}")
+                how = "was interrupted" if child.returncode == INTERRUPTED else "failed"
+                name = os.path.basename(command[0])
+                raise Rejected(f"{name} {how} (exit code {child.returncode})")
 
             out.seek(0)
-            return (wall, usage.ru_utime, usage.ru_stime, usage.ru_maxrss * 1024), out.read()
+            sample = (wall, usage.ru_utime, usage.ru_stime, usage.ru_maxrss * 1024)
+            return sample, out.read(), child.returncode
 
     def planned(self):
-        _, out = self.run([f"{self.bin}/full_scan", "--print0"])
+        """The paths of the plan, through the output other programs would read."""
+        _, out, _ = self.run([self.prototype, "--print0"])
         return [os.fsdecode(p) for p in out.split(b"\0") if p]
 
+    def preview(self):
+        return self.run([self.prototype])[0]
+
     def scan(self, arguments, **options):
-        command = [f"{self.bin}/sweep", "scan", *arguments, "--json", "--depth", "0", "--no-progress"]
-        sample, out = self.run(command, **options)
+        command = [self.sweep, "scan", *arguments, "--json", "--depth", "0", "--no-progress"]
+        sample, out, code = self.run(command, **options)
+        return sample, json.loads(out), code
+
+    def refresh(self):
+        """Two passes in one process, which holds the first result until the
+        second one is done."""
+        sample, out, _ = self.run([self.prototype, "--rescan", "--evidence"])
         return sample, json.loads(out)
 
     def reference(self, roots):
-        _, out = self.run([sys.executable, "-I", "-c", WALK, *roots])
-        return tuple(int(n) for n in out.split())
+        _, out, _ = self.run([sys.executable, "-I", "-c", WALK, *roots])
+        return json.loads(out)
 
 
-def found(report):
-    """What the reference counts. Sweep counts the entries below a root, not
-    the root. Unreadable directories are among them, skipped ones are not."""
-    t = report["totals"]
-    return report["scan"]["entries"], t["unique_bytes"], t["unreadable"]
+def check_plan(planned, intended):
+    """`sweep scan` without paths would scan its default targets instead."""
+    if not planned:
+        raise Rejected("the plan is empty")
+
+    if sorted(planned) != sorted(intended):
+        dropped = sorted(set(intended) - set(planned))
+        extra = sorted(set(planned) - set(intended))
+        raise Rejected(f"the plan is not the intended scope: dropped {dropped}, extra {extra}")
+
+
+def check_reference(scope, walk):
+    """The intended roots themselves, before any scan is trusted to them."""
+    for path, root in walk["roots"].items():
+        if root["status"] == "inaccessible" or not root.get("readable", True):
+            raise Rejected(f"{scope}: {path} is not readable")
+
+        # Only a default target may be absent, or repeat another one.
+        if scope != "default" and root["status"] != "scanned":
+            raise Rejected(f"{scope}: {path} is {root['status']}")
+
+    if all(root["status"] == "missing" for root in walk["roots"].values()):
+        raise Rejected(f"{scope}: no root exists")
+
+
+def check_figures(what, found, walk):
+    expected = dict(zip(("entries", "unique_bytes", "unreadable"), walk["counts"]))
+
+    if found != expected:
+        raise Rejected(f"{what}: scanned {found}, walked {expected}")
+
+
+def check_unchanged(scope, walk, now):
+    if {p: r.get("identity") for p, r in walk["roots"].items()} != now:
+        raise Rejected(f"{scope}: a root was replaced")
+
+
+def check_scan(scope, report, code, walk):
+    if report["scan"]["interrupted"] or code == INTERRUPTED:
+        raise Rejected(f"{scope}: the scan was interrupted")
+
+    if scope == "default":
+        absent = sorted(t for t, p in DEFAULTS.items() if walk["roots"][p]["status"] == "missing")
+
+        if sorted(report.get("targets_not_present", [])) != absent:
+            raise Rejected("default: other targets are absent than the walk found")
+
+    # Paths in full, so that no root stands in for another.
+    expected = {p: r["status"] for p, r in walk["roots"].items() if r["status"] != "missing"}
+    found = {r["requested"]: r["status"] for r in report["roots"]}
+
+    if found != expected or len(found) != len(report["roots"]):
+        raise Rejected(f"{scope}: read {found}, not {expected}")
+
+    for root in report["roots"]:
+        if root["status"] == "scanned" and root["entry"]["state"] != "scanned":
+            raise Rejected(f"{scope}: {root['requested']} is {root['entry']['state']}")
+
+    totals = report["totals"]
+    figures = dict(entries=report["scan"]["entries"], unique_bytes=totals["unique_bytes"],
+                   unreadable=totals["unreadable"])
+    check_figures(scope, figures, walk)
+
+
+def check_refresh(evidence, walk):
+    """Both passes of a refresh, each on its own."""
+    planned = {r["path"]: [r["device"], r["inode"], r["mount"]] for r in evidence["plan"]["roots"]}
+    check_unchanged("refresh", walk, planned)
+
+    if len(evidence["passes"]) != 2:
+        raise Rejected(f"refresh: {len(evidence['passes'])} passes, not two")
+
+    for number, one in enumerate(evidence["passes"], 1):
+        what = f"refresh, pass {number}"
+
+        if one["interrupted"]:
+            raise Rejected(f"{what} was interrupted")
+
+        if not one["as_planned"]:
+            raise Rejected(f"{what}: withheld {one['withheld']}, changed {one['changed']}")
+
+        read = {r["path"]: (r["status"], r["state"], [r["device"], r["inode"]])
+                for r in one["roots"]}
+        expected = {p: ("scanned", "scanned", r["identity"][:2]) for p, r in walk["roots"].items()}
+
+        if read != expected:
+            raise Rejected(f"{what}: read {read}, not {expected}")
+
+        check_figures(what, one["figures"], walk)
+
+    if evidence["exit_code"] != 0:
+        raise Rejected(f"refresh: exit code {evidence['exit_code']}")
 
 
 def drop_caches():
@@ -145,94 +332,147 @@ def drop_caches():
         f.write("3")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--bin", required=True)
-    parser.add_argument("--home", required=True)
-    parser.add_argument("--uid", type=int, required=True)
-    parser.add_argument("--case", required=True)
-    parser.add_argument("--append")
-    options = parser.parse_args()
+def mounted_at(path):
+    """The device, inode and mount ID behind `path`, or None."""
+    try:
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    except OSError:
+        return None
 
-    if os.geteuid() != 0 or options.uid == 0:
-        sys.exit("needs root to drop caches, and an ordinary --uid to scan as")
+    try:
+        s = os.fstat(fd)
 
-    runner = Runner(options)
-    roots = runner.planned()
-    arguments = {"default": [], "home": ["--home"], "full": roots}
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as f:
+            mount = next(int(line.split()[1]) for line in f if line.startswith("mnt_id:"))
+
+        return [s.st_dev, s.st_ino, mount]
+    finally:
+        os.close(fd)
+
+
+def cancelled(runner, scope_roots, after):
+    """Samples of scans interrupted after `after` seconds."""
+    samples = []
+
+    for _ in range(CANCEL_ATTEMPTS):
+        sample, report, code = runner.scan(scope_roots, expect=(0, INTERRUPTED),
+                                           interrupt_after=after)
+
+        if report["scan"]["interrupted"] != (code == INTERRUPTED):
+            raise Rejected(f"cancel: exit code {code} contradicts the report")
+
+        # A scan can finish before a late interrupt reaches it.
+        if code == INTERRUPTED:
+            samples.append(sample)
+
+        if len(samples) == CANCEL_RUNS:
+            return samples
+
+    raise Rejected(f"too few scans were still running after {after:.3f} s")
+
+
+def measure(case, runner, home, intended, forget=drop_caches, identify=mounted_at):
+    """Every row of one case, or Rejected."""
+    roots = {
+        "default": [p.replace("~", home, 1) for p in DEFAULTS.values()],
+        "home": [home],
+        "full": intended,
+    }
     rows = []
 
-    def record(cache, scope, measure, sample, counts=("-", "-", "-")):
-        rows.append((options.case, cache, scope, measure, *sample, *counts))
+    def record(cache, scope, measured, sample, counts=("-", "-", "-")):
+        rows.append((case, cache, scope, measured, *sample, *counts))
 
-    # The first scan of each scope warms the cache and is not timed.
-    expected = {}
+    planned = runner.planned()
+    check_plan(planned, intended)
+    walks = {}
 
     for scope in SCOPES:
-        _, report = runner.scan(arguments[scope])
-        scanned = [r["path"] for r in report["roots"] if r["status"] == "scanned"]
-        expected[scope] = (scanned, runner.reference(scanned))
+        walks[scope] = runner.reference(roots[scope])
+        check_reference(scope, walks[scope])
 
-    def timed(cache, scope):
-        sample, report = runner.scan(arguments[scope])
+    # Rows of the default scope are compared by target.
+    walks["default"]["roots"] = {
+        template: walks["default"]["roots"][path]
+        for template, path in zip(DEFAULTS.values(), roots["default"])
+    }
+    arguments = {"default": [], "home": ["--home"], "full": planned}
 
-        if found(report) != expected[scope][1]:
-            sys.exit(f"{scope}: scan {found(report)}, walk {expected[scope][1]}")
+    def verify(scope):
+        walk = walks[scope]
+        names = dict(zip(walk["roots"], roots[scope]))
+        check_unchanged(scope, walk, {p: identify(names[p]) for p in walk["roots"]})
 
-        record(cache, scope, "scan", sample, found(report))
+    def timed(scope):
+        verify(scope)
+        sample, report, code = runner.scan(arguments[scope])
+        verify(scope)
+
+        if scope == "default":
+            back = dict(zip(roots["default"], DEFAULTS.values()))
+
+            for root in report["roots"]:
+                root["requested"] = back.get(root["requested"], root["requested"])
+
+        check_scan(scope, report, code, walks[scope])
+        return sample
+
+    # The first scan of each scope warms the cache and is not timed.
+    for scope in SCOPES:
+        timed(scope)
 
     # Rotated, so that no scope always follows the same one.
     for i in range(WARM_RUNS):
         for k in range(len(SCOPES)):
-            timed("warm", SCOPES[(i + k) % len(SCOPES)])
+            scope = SCOPES[(i + k) % len(SCOPES)]
+            record("warm", scope, "scan", timed(scope), walks[scope]["counts"])
 
     for _ in range(WARM_RUNS):
-        record("warm", "full", "plan", runner.run([f"{options.bin}/full_scan"])[0])
+        record("warm", "full", "plan", runner.preview())
 
     total = statistics.median(r[4] for r in rows if r[1:4] == ("warm", "full", "scan"))
 
     for share in CANCEL_AT:
-        samples = []
-
-        for _ in range(CANCEL_ATTEMPTS):
-            sample, report = runner.scan(roots, expect=(0, 130), interrupt_after=share * total)
-
-            # A scan can finish before a late interrupt reaches it.
-            if report["scan"]["interrupted"]:
-                samples.append(sample)
-
-            if len(samples) == CANCEL_RUNS:
-                break
-        else:
-            sys.exit(f"too few scans were still running at {share:.0%}")
-
-        for sample in samples:
+        for sample in cancelled(runner, planned, share * total):
             record("warm", "full", f"cancel at {share:.0%}", sample)
 
-    # Peak memory of a second scan while the first result is still held.
+    # Time and peak memory of a scan and a second one, while the first result
+    # is still held.
     for _ in range(WARM_RUNS):
-        record("warm", "full", "scan twice", runner.run([f"{options.bin}/full_scan", "--rescan"])[0])
+        verify("full")
+        sample, evidence = runner.refresh()
+        verify("full")
+        check_refresh(evidence, walks["full"])
+        record("warm", "full", "scan twice", sample, walks["full"]["counts"])
 
     for _ in range(COLD_RUNS):
         for scope in SCOPES:
-            drop_caches()
-            timed("cold", scope)
+            forget()
+            record("cold", scope, "scan", timed(scope), walks[scope]["counts"])
 
-    for scope, (scanned, before) in expected.items():
-        if runner.reference(scanned) != before:
-            sys.exit(f"{scope}: the filesystem changed between the first and the last walk")
+    for scope in SCOPES:
+        now = runner.reference(roots[scope])
 
-    if options.append:
-        new = not os.path.exists(options.append)
+        if (list(now["roots"].values()), now["counts"]) != (
+                list(walks[scope]["roots"].values()), walks[scope]["counts"]):
+            raise Rejected(f"{scope}: the filesystem changed between the first and the last walk")
 
-        with open(options.append, "a", encoding="utf-8") as f:
-            if new:
-                print(*COLUMNS, sep="\t", file=f)
+    return rows
 
-            for r in rows:
-                cells = [f"{c:.4f}" if isinstance(c, float) else c for c in r]
-                print(*cells, sep="\t", file=f)
 
+def save(rows, path):
+    new = not os.path.exists(path)
+
+    with open(path, "a", encoding="utf-8") as f:
+        if new:
+            print(*COLUMNS, sep="\t", file=f)
+
+        for r in rows:
+            cells = [f"{c:.4f}" if isinstance(c, float) else c for c in r]
+            print(*cells, sep="\t", file=f)
+
+
+def show(rows):
     cases = {}
 
     for r in rows:
@@ -241,10 +481,35 @@ def main():
     print("| cache | scope | measure | wall median (s) | min–max | CPU (s) | peak RSS (MiB) | entries |")
     print("|---|---|---|---:|---:|---:|---:|---:|")
 
-    for (cache, scope, measure), group in cases.items():
+    for (cache, scope, measured), group in cases.items():
         s = summarise([r[4:8] for r in group])
-        print(f"| {cache} | {scope} | {measure} | {s['median']:.3f} | {s['min']:.3f}–{s['max']:.3f} "
+        print(f"| {cache} | {scope} | {measured} | {s['median']:.3f} | {s['min']:.3f}–{s['max']:.3f} "
               f"| {s['cpu']:.2f} | {s['rss'] / 1048576:.0f} | {group[0][8]} |")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--bin", required=True)
+    parser.add_argument("--home", required=True)
+    parser.add_argument("--uid", type=int, required=True)
+    parser.add_argument("--case", required=True)
+    parser.add_argument("--root", action="append", required=True)
+    parser.add_argument("--append")
+    options = parser.parse_args()
+
+    if os.geteuid() != 0 or options.uid == 0:
+        sys.exit("needs root to drop caches, and an ordinary --uid to scan as")
+
+    try:
+        rows = measure(options.case, Runner(options.bin, options.home, options.uid), options.home,
+                       options.root)
+    except Rejected as e:
+        sys.exit(f"rejected, nothing written: {e}")
+
+    if options.append:
+        save(rows, options.append)
+
+    show(rows)
 
 
 if __name__ == "__main__":
