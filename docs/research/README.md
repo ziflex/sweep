@@ -12,7 +12,8 @@ native suite, mount suite, Miri and ASan results.
 [Sweep and gdu](gdu/README.md) holds the raw measurements behind the
 [published comparison](../performance.md#sweep-and-gdu).
 [SCOPE.2](full-scan/README.md) proposes which volumes an opt-in full local
-scan would cover, with a prototype, Linux measurements and a decision.
+scan would cover, with a prototype, Linux measurements and the conditions that
+still block shipping it.
 
 [Task 7a.D.1 — Practical native execution contract](execution-safety/README.md) evaluates whole-unit purpose, bounded concurrency, internal links and the decisions then pending. Its proposals are historical.
 [Tasks 7b.R1–R3](../execution.md) document the private engine and
