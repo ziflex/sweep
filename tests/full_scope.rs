@@ -37,7 +37,9 @@ mod scope;
 mod text;
 
 // Tests of the walk to the home directory, what it shares with the choice of
-// roots, the text and the checked passes.
+// roots, the text, the checked passes and roots that share a directory.
+#[path = "full_scope/alias.rs"]
+mod alias;
 #[path = "full_scope/guard.rs"]
 mod guard;
 #[path = "full_scope/home.rs"]

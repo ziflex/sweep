@@ -166,7 +166,11 @@ mod prototype {
 
         match outcome {
             Outcome::AsPlanned => {}
-            Outcome::Changed => eprintln!("full_scan: a planned filesystem changed. No total."),
+            Outcome::Changed => {
+                eprintln!(
+                    "full_scan: a planned filesystem changed or could not be confirmed. No total."
+                );
+            }
             Outcome::Interrupted => {
                 eprintln!("full_scan: interrupted in pass {}", passes.len());
             }

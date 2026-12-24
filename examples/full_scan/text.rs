@@ -141,11 +141,31 @@ pub fn results(out: &mut impl Write, plan: &Plan, pass: &Pass, number: usize) ->
             continue;
         }
 
-        let Some(node) = record.node.filter(|_| record.status == RootStatus::Scanned) else {
+        if pass.uncertain.contains(root) {
+            writeln!(
+                out,
+                "  {}  no figures, nothing shows that its directory was read",
+                shown(&root.path)
+            )?;
+            continue;
+        }
+
+        let Some(node) = record.node.map(|id| result.node(id)) else {
             writeln!(out, "  {}  {}", shown(&root.path), record.status.as_str())?;
             continue;
         };
-        let s = result.node(node).stats();
+
+        if record.status != RootStatus::Scanned {
+            writeln!(
+                out,
+                "  {}  the same directory as {}, counted there",
+                shown(&root.path),
+                shown(&node.path())
+            )?;
+            continue;
+        }
+
+        let s = node.stats();
         let bound = if s.complete() { "" } else { "at least " };
         writeln!(
             out,
@@ -172,7 +192,7 @@ pub fn results(out: &mut impl Write, plan: &Plan, pass: &Pass, number: usize) ->
         writeln!(out, "  and {} more like it", missed.len() - SHOWN)?;
     }
 
-    if pass.withheld.is_empty() && pass.changed.is_empty() {
+    if pass.confirmed() {
         let gaps = !result.complete() || !missed.is_empty() || plan.unseen() > 0;
         total(out, result, gaps)?;
     } else {

@@ -7,7 +7,7 @@ use crate::plan::Planned;
 use crate::scope::{Plan, Root};
 use serde_json::{Value, json};
 use std::path::Path;
-use sweep::storage::Stats;
+use sweep::storage::{RootStatus, Stats};
 
 /// The plan and every pass, with exact counts. A pass that scanned nothing
 /// has no roots or figures.
@@ -43,6 +43,7 @@ fn pass(plan: &Plan, p: &Pass) -> Value {
         "as_planned": p.as_planned(),
         "withheld": paths(&p.withheld),
         "changed": paths(&p.changed),
+        "uncertain": paths(&p.uncertain),
     });
     let Some(result) = &p.result else {
         return seen;
@@ -51,6 +52,10 @@ fn pass(plan: &Plan, p: &Pass) -> Value {
         .scanned(plan)
         .map(|(root, record)| {
             let node = record.node.map(|id| result.node(id));
+            let own = record.status == RootStatus::Scanned;
+            // A root without a tree of its own names the directory that was
+            // read for it. Its figures are part of that one's.
+            let at = node.filter(|_| !own && p.holds(root));
 
             json!({
                 "path": path(&root.path),
@@ -58,7 +63,8 @@ fn pass(plan: &Plan, p: &Pass) -> Value {
                 "state": node.map(|n| n.state().as_str()),
                 "device": node.map(|n| n.file_id().dev),
                 "inode": node.map(|n| n.file_id().ino),
-                "figures": node.map(|n| figures(&n.stats())),
+                "measured_at": at.map(|n| path(&n.path())),
+                "figures": node.filter(|_| own).map(|n| figures(&n.stats())),
             })
         })
         .collect();

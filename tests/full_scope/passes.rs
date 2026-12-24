@@ -93,11 +93,11 @@ pub fn run_plan<P: Provider>(
     .unwrap()
 }
 
-fn result(pass: &Pass) -> &ScanResult {
+pub fn result(pass: &Pass) -> &ScanResult {
     pass.result.as_ref().expect("a root was scanned")
 }
 
-fn paths(roots: &[scope::Root]) -> Vec<&Path> {
+pub fn paths(roots: &[scope::Root]) -> Vec<&Path> {
     roots.iter().map(|r| r.path.as_path()).collect()
 }
 
