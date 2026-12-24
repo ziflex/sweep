@@ -101,8 +101,8 @@ pub mod linux {
     use rustix::fd::OwnedFd;
     use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, StatxFlags};
     use std::ffi::{OsStr, OsString};
+    use std::io;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::{Path, PathBuf};
     use sweep::platform::linux::Linux;
     use sweep::platform::mountinfo::{self, Mount};
@@ -236,101 +236,118 @@ pub mod linux {
     }
 
     /// The kind of disk behind block device `major:minor`, from the sysfs
-    /// mounted at `sys`.
+    /// mounted at `sys`. Evidence that cannot be read in full is no evidence:
+    /// the disks that did answer never stand for the ones that did not.
     pub fn disk(sys: &Path, major: u32, minor: u32) -> Disk {
-        let link = sys.join(format!("dev/block/{major}:{minor}"));
-
-        match std::fs::canonicalize(link) {
-            Ok(node) => classify(&node, 0),
-            Err(_) => Disk::Unknown,
-        }
+        std::fs::canonicalize(sys.join(format!("dev/block/{major}:{minor}")))
+            .and_then(|node| classify(&node, 0))
+            .unwrap_or(Disk::Unknown)
     }
 
     /// The device numbers in sysfs. Btrfs and other filesystems that span
     /// devices report an anonymous number (major 0). The device node they
     /// were mounted from names one of their disks.
-    fn device(mount: &Mount) -> Option<(u32, u32)> {
+    pub fn device(mount: &Mount) -> Option<(u32, u32)> {
         if mount.major != 0 {
             return Some((mount.major, mount.minor));
         }
 
-        let source = Path::new(OsStr::from_bytes(&mount.source));
-        let node = std::fs::metadata(source).ok()?;
+        let name = Path::new(OsStr::from_bytes(&mount.source))
+            .strip_prefix("/dev")
+            .ok()?;
+        let dev = Descriptors::open(CWD, OsStr::new("/dev")).ok()?;
 
-        if !node.file_type().is_block_device() {
-            return None;
-        }
+        // The search cannot leave the filesystem at `/dev`, so neither a
+        // link nor `..` leads it into the mount in question.
+        let node = rustix::fs::openat2(
+            &dev,
+            name,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_MAGICLINKS,
+        )
+        .ok()?;
+        let seen = rustix::fs::fstat(&node).ok()?;
 
-        let rdev = node.rdev();
-        Some((rustix::fs::major(rdev), rustix::fs::minor(rdev)))
+        (FileType::from_raw_mode(seen.st_mode) == FileType::BlockDevice).then(|| {
+            (
+                rustix::fs::major(seen.st_rdev),
+                rustix::fs::minor(seen.st_rdev),
+            )
+        })
     }
 
-    /// `node` is the resolved sysfs directory of a disk or partition.
-    fn classify(node: &Path, depth: usize) -> Disk {
-        let part = node.join("partition").exists();
+    /// `node` is the resolved sysfs directory of a disk or partition. Fails
+    /// if any part of the answer cannot be read, at any depth of a stack.
+    fn classify(node: &Path, depth: usize) -> io::Result<Disk> {
+        let part = node.join("partition").try_exists()?;
         let whole = if part { node.parent() } else { Some(node) };
         let Some((whole, name)) = whole.and_then(|w| Some((w, w.file_name()?.to_str()?))) else {
-            return Disk::Unknown;
+            return Ok(Disk::Unknown);
         };
 
         if name.starts_with("loop") {
-            return Disk::Image;
+            return Ok(Disk::Image);
         }
 
         if ["nbd", "rbd", "drbd"].iter().any(|p| name.starts_with(p)) {
-            return Disk::Network;
+            return Ok(Disk::Network);
         }
 
-        let below = backing(whole);
+        let below = backing(whole)?;
 
         if !below.is_empty() {
-            return combine(below.iter().map(|b| {
-                if depth < MAX_STACK {
-                    classify(b, depth + 1)
-                } else {
-                    Disk::Unknown
-                }
-            }));
+            if depth == MAX_STACK {
+                return Ok(Disk::Unknown);
+            }
+
+            let disks: Vec<Disk> = below
+                .iter()
+                .map(|b| classify(b, depth + 1))
+                .collect::<io::Result<_>>()?;
+            return Ok(combine(disks));
         }
 
         let bus: Vec<&str> = whole.iter().filter_map(|c| c.to_str()).collect();
         let on = |prefix: &str| bus.iter().any(|c| c.starts_with(prefix));
 
         if on("session") {
-            return Disk::Network; // iSCSI
+            return Ok(Disk::Network); // iSCSI
         }
 
         // A virtual device without backing disks: zram, a ramdisk.
         if bus.contains(&"virtual") {
-            return Disk::Unknown;
+            return Ok(Disk::Unknown);
         }
 
-        let reads = |file: &str, value: &str| {
-            std::fs::read_to_string(whole.join(file)).is_ok_and(|s| s.trim() == value)
-        };
-
-        // An SD card slot does not call its card removable.
-        if on("usb") || reads("removable", "1") || reads("device/type", "SD") {
-            return Disk::External;
+        if on("usb") || std::fs::read_to_string(whole.join("removable"))?.trim() == "1" {
+            return Ok(Disk::External);
         }
 
-        Disk::Internal
+        // An SD card slot does not call its card removable. Most other disks
+        // state no such type at all.
+        match std::fs::read_to_string(whole.join("device/type")) {
+            Ok(kind) if kind.trim() == "SD" => Ok(Disk::External),
+            Ok(_) => Ok(Disk::Internal),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Disk::Internal),
+            Err(e) => Err(e),
+        }
     }
 
-    /// The disks an encrypted, logical or RAID volume is built from.
-    fn backing(whole: &Path) -> Vec<PathBuf> {
-        let Ok(entries) = std::fs::read_dir(whole.join("slaves")) else {
-            return Vec::new();
-        };
-
-        entries
-            .filter_map(|e| std::fs::canonicalize(e.ok()?.path()).ok())
+    /// The disks an encrypted, logical or RAID volume is built from. The
+    /// kernel keeps this directory for every disk and leaves it empty for one
+    /// that is built from no other. A missing directory or a member that
+    /// leads nowhere is therefore a failure, not an empty answer.
+    fn backing(whole: &Path) -> io::Result<Vec<PathBuf>> {
+        std::fs::read_dir(whole.join("slaves"))?
+            .map(|entry| std::fs::canonicalize(entry?.path()))
             .collect()
     }
 
     /// A volume over several disks is internal only if all of them are.
-    fn combine(disks: impl Iterator<Item = Disk>) -> Disk {
+    fn combine(disks: Vec<Disk>) -> Disk {
         disks
+            .into_iter()
             .reduce(|a, b| match (a, b) {
                 (Disk::Internal, other) | (other, Disk::Internal) => other,
                 (a, b) if a == b => a,

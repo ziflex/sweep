@@ -891,74 +891,94 @@ fn linux_mount_points_are_examined_without_a_guess() {
     assert_eq!(failure(denied), ErrClass::Permission);
 }
 
-/// Disks are told apart by where sysfs places them. The tree below stands
-/// in for `/sys`.
+/// A synthetic `/sys`. The kernel gives every whole disk a `removable` file
+/// and a `slaves` directory, which is empty unless other disks are below it.
+#[cfg(target_os = "linux")]
+struct Sysfs {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Sysfs {
+    fn new() -> Sysfs {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("dev/block")).unwrap();
+        Sysfs { _dir: dir, root }
+    }
+
+    fn node(&self, node: &str) -> PathBuf {
+        self.root.join("devices").join(node)
+    }
+
+    fn write(&self, file: &str, value: &str) {
+        let file = self.node(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, format!("{value}\n")).unwrap();
+    }
+
+    fn number(&self, number: &str, node: &str) {
+        let link = self.root.join("dev/block").join(number);
+        std::os::unix::fs::symlink(self.node(node), link).unwrap();
+    }
+
+    /// A whole disk, built from the disks `below` it.
+    fn disk(&self, number: &str, node: &str, below: &[&str]) {
+        self.write(&format!("{node}/removable"), "0");
+        std::fs::create_dir(self.node(node).join("slaves")).unwrap();
+
+        for b in below {
+            self.member(node, b);
+        }
+
+        self.number(number, node);
+    }
+
+    fn member(&self, node: &str, below: &str) {
+        let name = Path::new(below).file_name().unwrap();
+        let link = self.node(node).join("slaves").join(name);
+        std::os::unix::fs::symlink(self.node(below), link).unwrap();
+    }
+
+    fn partition(&self, number: &str, node: &str) {
+        self.write(&format!("{node}/partition"), "1");
+        self.number(number, node);
+    }
+
+    fn classify(&self, major: u32, minor: u32) -> Disk {
+        native::linux::disk(&self.root, major, minor)
+    }
+}
+
+#[cfg(target_os = "linux")]
+const NVME: &str = "pci0000:00/0000:00:1d.0/nvme/nvme0/nvme0n1";
+
+/// Disks are told apart by where sysfs places them.
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_disks_are_classified_from_sysfs() {
-    use native::linux::disk;
-    use std::fs;
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::tempdir().unwrap();
-    let sys = fs::canonicalize(dir.path()).unwrap();
-    fs::create_dir_all(sys.join("dev/block")).unwrap();
-
-    let add = |number: &str, node: &str, files: &[(&str, &str)]| {
-        let node = sys.join("devices").join(node);
-        fs::create_dir_all(&node).unwrap();
-
-        for (name, value) in files {
-            let file = node.join(name);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, format!("{value}\n")).unwrap();
-        }
-
-        symlink(&node, sys.join("dev/block").join(number)).unwrap();
-    };
-
-    let stack = |volume: &str, below: &[&str]| {
-        let slaves = sys.join("devices").join(volume).join("slaves");
-        fs::create_dir_all(&slaves).unwrap();
-
-        for b in below {
-            let node = sys.join("devices").join(b);
-            symlink(&node, slaves.join(node.file_name().unwrap())).unwrap();
-        }
-    };
-
-    let nvme = "pci0000:00/0000:00:1d.0/nvme/nvme0/nvme0n1";
     let usb = "pci0000:00/0000:00:14.0/usb2/2-1/host1/target1:0:0/block/sdb";
-    add("259:0", nvme, &[("removable", "0")]);
-    add("259:2", &format!("{nvme}/nvme0n1p2"), &[("partition", "2")]);
-    add("8:16", usb, &[("removable", "0")]);
-    add("8:17", &format!("{usb}/sdb1"), &[("partition", "1")]);
-    add("8:32", "pci0/ata3/block/sdc", &[("removable", "1")]);
-    add(
-        "179:0",
-        "platform/mmc_host/mmc0/block/mmcblk0",
-        &[("removable", "0"), ("device/type", "SD")],
-    );
-    add(
-        "179:8",
-        "platform/mmc_host/mmc1/block/mmcblk1",
-        &[("removable", "0"), ("device/type", "MMC")],
-    );
-    add("8:48", "platform/host3/session1/target3:0:0/block/sdd", &[]);
-    add("43:0", "virtual/block/nbd0", &[]);
-    add("7:0", "virtual/block/loop0", &[]);
-    add("251:0", "virtual/block/zram0", &[]);
-
-    for (number, node, below) in [
-        ("253:0", "virtual/block/dm-0", &[nvme][..]),
-        ("253:1", "virtual/block/dm-1", &["virtual/block/dm-0"]),
-        ("253:2", "virtual/block/dm-2", &[nvme, usb]),
-        ("253:3", "virtual/block/dm-3", &["virtual/block/loop0"]),
-        ("9:0", "virtual/block/md0", &[usb, "virtual/block/loop0"]),
-    ] {
-        add(number, node, &[]);
-        stack(node, below);
-    }
+    let sys = Sysfs::new();
+    sys.disk("259:0", NVME, &[]);
+    sys.partition("259:2", &format!("{NVME}/nvme0n1p2"));
+    sys.disk("8:16", usb, &[]);
+    sys.partition("8:17", &format!("{usb}/sdb1"));
+    sys.disk("8:32", "pci0/ata3/block/sdc", &[]);
+    sys.write("pci0/ata3/block/sdc/removable", "1");
+    sys.disk("179:0", "platform/mmc_host/mmc0/block/mmcblk0", &[]);
+    sys.write("platform/mmc_host/mmc0/block/mmcblk0/device/type", "SD");
+    sys.disk("179:8", "platform/mmc_host/mmc1/block/mmcblk1", &[]);
+    sys.write("platform/mmc_host/mmc1/block/mmcblk1/device/type", "MMC");
+    sys.disk("8:48", "platform/host3/session1/target3:0:0/block/sdd", &[]);
+    sys.disk("43:0", "virtual/block/nbd0", &[]);
+    sys.disk("7:0", "virtual/block/loop0", &[]);
+    sys.disk("251:0", "virtual/block/zram0", &[]);
+    sys.disk("253:0", "virtual/block/dm-0", &[NVME]);
+    sys.disk("253:1", "virtual/block/dm-1", &["virtual/block/dm-0"]);
+    sys.disk("253:2", "virtual/block/dm-2", &[NVME, usb]);
+    sys.disk("253:3", "virtual/block/dm-3", &["virtual/block/loop0"]);
+    sys.disk("9:0", "virtual/block/md0", &[usb, "virtual/block/loop0"]);
 
     for ((major, minor), kind) in [
         ((259, 0), Disk::Internal),
@@ -979,6 +999,151 @@ fn linux_disks_are_classified_from_sysfs() {
         ((9, 0), Disk::Unknown),
         ((1, 1), Disk::Unknown),
     ] {
-        assert_eq!(disk(&sys, major, minor), kind, "{major}:{minor}");
+        assert_eq!(sys.classify(major, minor), kind, "{major}:{minor}");
+    }
+}
+
+/// `dm-0` over an NVMe disk and a network disk, and `dm-1` on top of it.
+/// Every way to lose sight of a disk leaves both unidentified, whatever the
+/// remaining disks say.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_incomplete_disk_evidence_is_unknown() {
+    use std::fs;
+
+    const NBD: &str = "virtual/block/nbd0";
+    const VOLUME: &str = "virtual/block/dm-0";
+
+    type Break = fn(&Sysfs);
+
+    let build = |below: &[&str]| {
+        let sys = Sysfs::new();
+        sys.disk("259:0", NVME, &[]);
+        sys.disk("43:0", NBD, &[]);
+        sys.disk("253:0", VOLUME, below);
+        sys.disk("253:1", "virtual/block/dm-1", &[VOLUME]);
+        sys
+    };
+
+    for (below, kind) in [
+        (&[NVME, NBD][..], Disk::Network),
+        (&[NBD, NVME], Disk::Network),
+        (&[NVME], Disk::Internal),
+    ] {
+        let sys = build(below);
+        assert_eq!(sys.classify(253, 0), kind, "{below:?}");
+        assert_eq!(sys.classify(253, 1), kind, "{below:?}, nested");
+    }
+
+    let breaks: [(&str, &[&str], Break); 7] = [
+        ("the second member leads nowhere", &[NVME, NBD], |sys| {
+            fs::remove_dir_all(sys.node(NBD)).unwrap();
+        }),
+        ("the first member leads nowhere", &[NBD, NVME], |sys| {
+            fs::remove_dir_all(sys.node(NBD)).unwrap();
+        }),
+        ("a member is a link to itself", &[NVME], |sys| {
+            let link = sys.node(VOLUME).join("slaves/odd");
+            std::os::unix::fs::symlink("odd", link).unwrap();
+        }),
+        ("no list of members", &[NVME], |sys| {
+            fs::remove_dir_all(sys.node(VOLUME).join("slaves")).unwrap();
+        }),
+        ("the list cannot be read", &[NVME], |sys| {
+            let list = sys.node(VOLUME).join("slaves");
+            fs::remove_dir_all(&list).unwrap();
+            fs::write(list, "").unwrap();
+        }),
+        ("no list below a member", &[NVME], |sys| {
+            fs::remove_dir(sys.node(NVME).join("slaves")).unwrap();
+        }),
+        ("a member does not say if it is removable", &[NVME], |sys| {
+            fs::remove_file(sys.node(NVME).join("removable")).unwrap();
+        }),
+    ];
+
+    for (case, below, fail) in breaks {
+        let sys = build(below);
+        fail(&sys);
+        assert_eq!(sys.classify(253, 0), Disk::Unknown, "{case}");
+        assert_eq!(sys.classify(253, 1), Disk::Unknown, "{case}, nested");
+        unidentified_in_every_role(&sys, case);
+    }
+}
+
+/// Plans `253:0` as ordinary storage, as the home filesystem and as the
+/// startup filesystem. Its mount point is never examined.
+#[cfg(target_os = "linux")]
+fn unidentified_in_every_role(sys: &Sysfs, case: &str) {
+    struct Native<'a>(&'a Sysfs);
+
+    impl Facts for Native<'_> {
+        fn disk(&self, mount: &Mount) -> Disk {
+            self.0.classify(mount.major, mount.minor)
+        }
+
+        fn look(&self, mount: &Mount) -> Look {
+            assert_ne!(mount.major, 253, "looked at an unidentified disk");
+            Look::Dir(object(mount.id))
+        }
+    }
+
+    sys.disk("259:9", "pci0/nvme/nvme9/nvme9n1", &[]);
+
+    for (role, startup, other, home) in [
+        ("ordinary", "259:9", "253:0", "/root"),
+        ("home", "259:9", "253:0", "/data/u"),
+        ("startup", "253:0", "259:9", "/data/u"),
+    ] {
+        let mounts = table(&format!(
+            "22 1 {startup} / / rw - ext4 /dev/a rw\n23 22 {other} / /data rw - ext4 /dev/b rw\n"
+        ));
+        let plan = scope::linux(&mounts, &Native(sys), Some(Path::new(home)));
+
+        let (kept, left_out) = match role {
+            "startup" => ("/data", "/"),
+            _ => ("/", "/data"),
+        };
+
+        assert_eq!(roots(&plan), [kept], "{case}, {role}");
+        assert_eq!(*why(&plan, left_out), Reason::UnknownDisk, "{case}, {role}");
+        assert_eq!(plan.covers_root(), role != "startup", "{case}, {role}");
+        assert_eq!(plan.leaves_out_home(), role == "home", "{case}, {role}");
+    }
+}
+
+/// A Btrfs mount names its disk only by a device node. The search for that
+/// node stays inside `/dev`, wherever its name leads.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_device_nodes_are_found_only_below_dev() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let source = |path: &Path| {
+        let mut mount = table("22 1 0:30 / / rw - btrfs /dev/x rw\n").remove(0);
+        mount.source = path.as_os_str().as_bytes().to_vec();
+        native::linux::device(&mount)
+    };
+
+    assert_eq!(source(&Path::new("/dev/..").join(dir.path())), None);
+    assert_eq!(source(dir.path()), None);
+    assert_eq!(source(Path::new("/dev/null")), None, "not a disk");
+
+    let numbers = |name: &std::ffi::OsStr| {
+        let text = std::fs::read_to_string(Path::new("/sys/block").join(name).join("dev")).ok()?;
+        let (major, minor) = text.trim().split_once(':')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    };
+
+    for entry in std::fs::read_dir("/sys/block").into_iter().flatten() {
+        let name = entry.unwrap().file_name();
+        let node = Path::new("/dev").join(&name);
+
+        // A container can see a disk in sysfs without having its node.
+        if node.exists() {
+            assert_eq!(source(&node), numbers(&name), "{name:?}");
+        }
     }
 }
