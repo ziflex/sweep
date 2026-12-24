@@ -212,6 +212,22 @@ mod prototype {
             )?;
         }
 
+        if let Some(home) = plan.home.as_deref().filter(|_| plan.leaves_out_home()) {
+            writeln!(
+                out,
+                "  The home filesystem at {} is NOT included.",
+                shown(home)
+            )?;
+        }
+
+        if plan.unseen() > 0 {
+            writeln!(
+                out,
+                "  Mounts that could not be examined: {}. What they hold is not known.",
+                plan.unseen()
+            )?;
+        }
+
         writeln!(out, "\nLeaves out")?;
         let mut idle = 0;
 
@@ -287,7 +303,7 @@ mod prototype {
             format_ucount(t.entries()),
             if result.info().interrupted {
                 "interrupted"
-            } else if result.complete() && missed.is_empty() {
+            } else if result.complete() && missed.is_empty() && plan.unseen() == 0 {
                 "complete for these roots"
             } else {
                 "with gaps"

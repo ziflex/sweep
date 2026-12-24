@@ -1,20 +1,20 @@
 //! The scope rules of the full local scan study (SCOPE.2, issue #59), from
 //! synthetic mount tables of both systems, and what a scan of the planned
-//! roots then counts. The native case reads this host's mount table and
-//! scans nothing. Rules and evidence: docs/research/full-scan/README.md.
+//! roots then counts. The native cases read this host's mount table and
+//! scan nothing. Rules and evidence: docs/research/full-scan/README.md.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 // Tests must create fixtures; the read-only guard applies to library code.
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use sweep::platform::Volume;
 use sweep::platform::mountinfo::{self, Mount};
+use sweep::platform::{FsError, SysOp, Volume};
 use sweep::scanner::{CancelToken, Engine, ScanOptions};
-use sweep::storage::{RootStatus, ScanResult, State};
+use sweep::storage::{AllocId, RootStatus, ScanResult, State};
 use sweep::testkit::MemFs;
 
-use scope::{Disk, Facts, Plan, Reason};
+use scope::{Disk, Facts, Look, Plan, Reason};
 
 // The prototype's own sources.
 #[path = "../examples/full_scan/native.rs"]
@@ -24,8 +24,8 @@ mod native;
 #[path = "../examples/full_scan/scope.rs"]
 mod scope;
 
-/// Disks by device path. Anything not listed is internal. A mount whose
-/// source is `/dev/forbidden` must be decided without asking about it.
+/// Disks by device path. Anything not listed is internal. A mount point is
+/// examined only when its disk may hold a root.
 struct Disks(&'static [(&'static str, Disk)]);
 
 impl Facts for Disks {
@@ -37,9 +37,26 @@ impl Facts for Disks {
             .map_or(Disk::Internal, |(_, disk)| *disk)
     }
 
-    fn is_dir(&self, mount: &Mount) -> bool {
-        assert_known(mount);
-        !mount.mount_point.ends_with(b".conf")
+    fn look(&self, mount: &Mount) -> Look {
+        let disk = self.disk(mount);
+        assert!(
+            matches!(disk, Disk::Internal | Disk::External),
+            "looked at a mount on a disk that is {disk:?}"
+        );
+
+        if mount.mount_point.ends_with(b".conf") {
+            Look::File
+        } else {
+            Look::Dir(object(mount.id))
+        }
+    }
+}
+
+fn object(ino: u64) -> AllocId {
+    AllocId {
+        dev: 1,
+        ino,
+        btime: 1,
     }
 }
 
@@ -80,11 +97,17 @@ fn darwin(volumes: &[(&str, &str, &str, bool)], home: &str) -> Plan {
             ..Volume::default()
         })
         .collect();
-    let plan = scope::darwin(&volumes, Some(Path::new(home)));
+
+    let look = |v: &Volume| {
+        assert!(v.local && v.fs_type == "apfs", "looked at {v:?}");
+        Look::Dir(object(v.mount_point.as_os_str().len() as u64))
+    };
+
+    let plan = scope::darwin(&volumes, look, Some(Path::new(home)));
     assert_eq!(plan.roots.len() + plan.skipped.len(), volumes.len());
 
     volumes.reverse();
-    assert_eq!(scope::darwin(&volumes, Some(Path::new(home))), plan);
+    assert_eq!(scope::darwin(&volumes, look, Some(Path::new(home))), plan);
     plan
 }
 
@@ -191,25 +214,173 @@ fn linux_covers_internal_disks_and_a_separate_home() {
     assert!(!why(&plan, "/mnt/server").can_be_named());
 }
 
-/// The home filesystem counts wherever it is stored, unless another machine
-/// serves it. So does the root filesystem.
+/// One ext4 mount as ordinary storage, as the home filesystem and as the
+/// startup filesystem. Home and startup excuse an external disk and nothing
+/// else. An unidentified disk is left out in every role, with its reason.
+/// `linux` repeats each case with the table reversed, and `Disks` fails on a
+/// lookup inside a mount that the disk already rules out.
 #[test]
-fn linux_home_and_root_outrank_the_kind_of_disk() {
+fn linux_disk_decides_before_the_home_and_startup_exception() {
+    const STARTUP: &str = "\
+22 1 8:1 / / rw - ext4 /dev/case rw
+23 22 8:2 / /home rw - ext4 /dev/sda2 rw
+";
+    const ELSEWHERE: &str = "\
+22 1 8:2 / / rw - ext4 /dev/sda2 rw
+23 22 8:1 / /data rw - ext4 /dev/case rw
+";
+    let cases: [(Disks, Option<Reason>, Option<Reason>); 5] = [
+        (Disks(&[("/dev/case", Disk::Internal)]), None, None),
+        (
+            Disks(&[("/dev/case", Disk::External)]),
+            Some(Reason::External),
+            None,
+        ),
+        // NBD, or a disk behind iSCSI.
+        (
+            Disks(&[("/dev/case", Disk::Network)]),
+            Some(Reason::Remote),
+            Some(Reason::Remote),
+        ),
+        // A loop device.
+        (
+            Disks(&[("/dev/case", Disk::Image)]),
+            Some(Reason::Image),
+            Some(Reason::Image),
+        ),
+        (
+            Disks(&[("/dev/case", Disk::Unknown)]),
+            Some(Reason::UnknownDisk),
+            Some(Reason::UnknownDisk),
+        ),
+    ];
+
+    for (disks, ordinary, pinned) in cases {
+        for (role, text, home, at, reason) in [
+            ("storage", ELSEWHERE, "/root", "/data", &ordinary),
+            ("home", ELSEWHERE, "/data/u", "/data", &pinned),
+            ("startup", STARTUP, "/home/u", "/", &pinned),
+        ] {
+            let plan = linux(text, &disks, home);
+            let skipped: Vec<(&Path, &Reason)> = plan
+                .skipped
+                .iter()
+                .map(|s| (s.path.as_path(), &s.reason))
+                .collect();
+            let expected: Vec<(&Path, &Reason)> =
+                reason.iter().map(|r| (Path::new(at), r)).collect();
+            let case = format!("{:?} as {role}", disks.0);
+            assert_eq!(skipped, expected, "{case}");
+
+            let included = reason.is_none();
+            assert_eq!(roots(&plan).contains(&at.to_owned()), included, "{case}");
+            assert_eq!(plan.roots.len(), 1 + usize::from(included), "{case}");
+
+            // An omitted startup or home filesystem is announced.
+            assert_eq!(plan.covers_root(), role != "startup" || included, "{case}");
+            assert_eq!(
+                plan.leaves_out_home(),
+                role == "home" && !included,
+                "{case}"
+            );
+        }
+    }
+}
+
+/// The type of a network mount decides alone, whatever lives there.
+/// `Disks` fails if it is asked anything about one.
+#[test]
+fn linux_home_on_a_server_is_left_out_and_announced() {
     let text = "\
 22 1 8:1 / / rw - ext4 /dev/sda1 rw
-23 22 8:17 / /media/u/work rw - ext4 /dev/sdb1 rw
 24 22 0:40 / /mnt/nfs rw - nfs4 server:/home rw
 ";
-    let disks = Disks(&[("/dev/sda1", Disk::Unknown), ("/dev/sdb1", Disk::External)]);
-    assert_eq!(
-        roots(&linux(text, &disks, "/media/u/work/home/u")),
-        ["/", "/media/u/work"]
-    );
-
-    let plan = linux(text, &disks, "/mnt/nfs/u");
+    let plan = linux(text, &INTERNAL, "/mnt/nfs/u");
     assert_eq!(roots(&plan), ["/"]);
     assert_eq!(*why(&plan, "/mnt/nfs"), Reason::Remote);
-    assert_eq!(*why(&plan, "/media/u/work"), Reason::External);
+    assert!(plan.covers_root() && plan.leaves_out_home());
+}
+
+/// A mount point that could not be examined is not a mounted file. Its
+/// reason says what failed, the plan is uncertain, and the readable
+/// directory next to it is still planned.
+#[test]
+fn a_failed_observation_is_neither_a_file_nor_a_directory() {
+    struct Failing(FsError);
+
+    impl Facts for Failing {
+        fn disk(&self, _: &Mount) -> Disk {
+            Disk::Internal
+        }
+
+        fn look(&self, mount: &Mount) -> Look {
+            match mount.mount_point.as_slice() {
+                b"/file" => Look::File,
+                b"/failed" => Look::Failed(self.0),
+                _ => Look::Dir(object(mount.id)),
+            }
+        }
+    }
+
+    let mounts = table(
+        "\
+22 1 8:1 / / rw - ext4 /dev/sda1 rw
+23 22 8:1 /etc/app.conf /file rw - ext4 /dev/sda1 rw
+24 22 8:2 / /failed rw - ext4 /dev/sda2 rw
+25 22 8:3 / /readable rw - ext4 /dev/sda3 rw
+",
+    );
+    let volume = |at: &str, slice: &str| Volume {
+        mount_point: at.into(),
+        device: format!("/dev/disk3s{slice}"),
+        fs_type: "apfs".into(),
+        local: true,
+        ..Volume::default()
+    };
+    let volumes = [
+        volume("/", "1s1"),
+        volume("/failed", "2"),
+        volume("/readable", "3"),
+    ];
+
+    for (error, text) in [
+        (
+            FsError::os(SysOp::Lstat, libc::EACCES),
+            "could not be examined: permission denied",
+        ),
+        (
+            FsError::os(SysOp::Lstat, libc::EPERM),
+            "could not be examined: operation not permitted",
+        ),
+        (
+            FsError::os(SysOp::Lstat, libc::ENOENT),
+            "disappeared while it was examined",
+        ),
+        (
+            FsError::identity_changed(),
+            "replaced while it was examined",
+        ),
+        (
+            FsError::os(SysOp::Lstat, libc::EIO),
+            "could not be examined: input/output error",
+        ),
+    ] {
+        let linux = scope::linux(&mounts, &Failing(error), None);
+        assert_eq!(*why(&linux, "/file"), Reason::File);
+
+        let look = |v: &Volume| match v.mount_point.to_str() {
+            Some("/failed") => Look::Failed(error),
+            _ => Look::Dir(object(1)),
+        };
+        let darwin = scope::darwin(&volumes, look, None);
+
+        for plan in [linux, darwin] {
+            assert_eq!(roots(&plan), ["/", "/readable"], "{text}");
+            assert_eq!(*why(&plan, "/failed"), Reason::Unseen(error));
+            assert_eq!(why(&plan, "/failed").to_string(), text);
+            assert_eq!(plan.unseen(), 1);
+        }
+    }
 }
 
 /// A second mount of storage a root already shows is left out. A bind mount
@@ -423,10 +594,10 @@ fn macos_covers_the_startup_disk() {
         ),
         ("/System/Volumes/xarts", Reason::OtherDisk),
         ("/System/Volumes/Data/home", Reason::Automount),
-        ("/Volumes/Backup", Reason::External),
-        ("/Volumes/CARD", Reason::External),
+        ("/Volumes/Backup", Reason::OtherDisk),
+        ("/Volumes/CARD", Reason::OtherDisk),
         ("/Volumes/share", Reason::Remote),
-        ("/Volumes/snapshot", Reason::External),
+        ("/Volumes/snapshot", Reason::OtherDisk),
         (
             "/Library/Developer/CoreSimulator/Volumes/iOS_23A",
             Reason::OtherDisk,
@@ -436,17 +607,29 @@ fn macos_covers_the_startup_disk() {
     }
 }
 
+/// The volume list does not tell an external drive from a mounted disk
+/// image, and an image must never be included. A home on either is left out
+/// and announced.
 #[test]
-fn macos_home_on_another_volume_is_covered_unless_remote() {
-    let plan = darwin(MAC, "/Volumes/Backup");
-    assert!(roots(&plan).contains(&"/Volumes/Backup".to_owned()));
+fn macos_home_on_another_disk_is_left_out_and_announced() {
+    assert!(!darwin(MAC, "/System/Volumes/Data").leaves_out_home());
+    assert!(!darwin(MAC, "/Volumes/Work").leaves_out_home());
 
-    let plan = darwin(MAC, "/Volumes/share");
-    assert_eq!(*why(&plan, "/Volumes/share"), Reason::Remote);
+    for (home, reason) in [
+        ("/Volumes/Backup", Reason::OtherDisk),
+        (
+            "/Library/Developer/CoreSimulator/Volumes/iOS_23A",
+            Reason::OtherDisk,
+        ),
+        ("/Volumes/share", Reason::Remote),
+    ] {
+        let plan = darwin(MAC, home);
+        assert_eq!(*why(&plan, home), reason, "{home}");
+        assert!(plan.leaves_out_home() && plan.covers_root(), "{home}");
+    }
 }
 
-/// Without a readable startup disk nothing but the pinned volumes can be
-/// tied to it.
+/// Without a readable startup disk no volume can be tied to it.
 #[test]
 fn macos_unknown_startup_disk_covers_nothing_else() {
     let plan = darwin(
@@ -635,6 +818,64 @@ fn native_plan_is_local_and_distinct() {
         assert_eq!(kernel.fs_type, root.fs_type);
         assert!(kernel.local);
     }
+}
+
+/// The native observation of a mount point keeps its failures apart. The
+/// mounted file is `DIR/tree/leaf` of the mount fixtures (`tests/linux.rs`).
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_mount_points_are_examined_without_a_guess() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use sweep::platform::linux::Linux;
+    use sweep::platform::{ErrClass, Provider};
+
+    let files = Linux::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let id = files.lstat_with_mount(base).unwrap().1.unwrap();
+
+    let examine = |point: &Path, id: u64| {
+        let mut mount = table("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n").remove(0);
+        mount.mount_point = point.as_os_str().as_bytes().to_vec();
+        mount.id = id;
+        native::linux::examine(&files, &mount)
+    };
+
+    let failure = |look: Look| match look {
+        Look::Failed(e) => e.class,
+        other => panic!("{other:?}"),
+    };
+
+    let meta = files.lstat(base).unwrap();
+    assert_eq!(
+        examine(base, id),
+        Look::Dir(AllocId {
+            dev: meta.dev,
+            ino: meta.ino,
+            btime: meta.btime
+        })
+    );
+    assert_eq!(failure(examine(base, id + 1)), ErrClass::Changed);
+    assert_eq!(
+        failure(examine(&base.join("missing"), id)),
+        ErrClass::Vanished
+    );
+
+    std::os::unix::fs::symlink("/", base.join("link")).unwrap();
+    assert_eq!(failure(examine(&base.join("link"), id)), ErrClass::Changed);
+
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipping: running as root, which bypasses permission checks");
+        return;
+    }
+
+    let closed = base.join("closed");
+    std::fs::create_dir_all(closed.join("point")).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = examine(&closed.join("point"), id);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(failure(denied), ErrClass::Permission);
 }
 
 /// Disks are told apart by where sysfs places them. The tree below stands

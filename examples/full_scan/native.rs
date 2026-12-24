@@ -2,8 +2,13 @@
 //! read-only facts about the disks behind it. Nothing here opens a device,
 //! starts a program or needs elevated access.
 
-use crate::scope::Plan;
+use crate::scope::{Look, Plan};
 use std::path::{Path, PathBuf};
+use sweep::platform::{FsError, Kind, Meta};
+use sweep::storage::AllocId;
+
+#[cfg(target_os = "linux")]
+pub use linux::plan;
 
 /// The absolute home directory with its links resolved. A home that cannot
 /// be resolved pins no filesystem.
@@ -14,27 +19,46 @@ pub fn home() -> Option<PathBuf> {
         .flatten()
 }
 
-#[cfg(target_os = "linux")]
-pub use linux::plan;
-
 #[cfg(target_os = "macos")]
 pub fn plan(home: Option<&Path>) -> Result<Plan, String> {
-    use sweep::platform::darwin;
+    use sweep::platform::{Volume, darwin};
 
     let volumes = darwin::volumes().map_err(|e| format!("mounted volumes: {}", e.reason()))?;
     let home = home
         .and_then(|h| darwin::volume_of(h).ok())
         .map(|v| v.mount_point);
-    Ok(crate::scope::darwin(&volumes, home.as_deref()))
+    let seen = |v: &Volume| match darwin::lstat(&v.mount_point) {
+        Ok(meta) => look(&meta),
+        Err(e) => Look::Failed(e),
+    };
+
+    Ok(crate::scope::darwin(&volumes, seen, home.as_deref()))
+}
+
+/// What the scanner's own view of a mount point says about it.
+fn look(meta: &Meta) -> Look {
+    match meta.kind {
+        Kind::Dir => Look::Dir(AllocId {
+            dev: meta.dev,
+            ino: meta.ino,
+            btime: meta.btime,
+        }),
+        // Nothing can be mounted over a link. The mount is gone.
+        Kind::Symlink | Kind::Unknown => Look::Failed(FsError::identity_changed()),
+        Kind::File | Kind::Other => Look::File,
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub mod linux {
-    use super::{Path, PathBuf, Plan};
-    use crate::scope::{self, Disk, Facts};
+    use super::{Path, PathBuf, Plan, look};
+    use crate::scope::{self, Disk, Facts, Look};
+    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use sweep::platform::linux::Linux;
     use sweep::platform::mountinfo::{self, Mount};
+    use sweep::platform::{FsError, Provider};
 
     const MOUNTINFO: &str = "/proc/self/mountinfo";
 
@@ -44,7 +68,12 @@ pub mod linux {
     /// Device-mapper and RAID devices can be stacked, but not without end.
     const MAX_STACK: usize = 8;
 
-    struct System;
+    pub fn plan(home: Option<&Path>) -> Result<Plan, String> {
+        let system = System(Linux::new().map_err(|e| e.to_string())?);
+        Ok(scope::linux(&table()?, &system, home))
+    }
+
+    struct System(Linux);
 
     impl Facts for System {
         fn disk(&self, mount: &Mount) -> Disk {
@@ -55,14 +84,21 @@ pub mod linux {
             disk(Path::new("/sys"), major, minor)
         }
 
-        fn is_dir(&self, mount: &Mount) -> bool {
-            let point = Path::new(std::ffi::OsStr::from_bytes(&mount.mount_point));
-            std::fs::symlink_metadata(point).is_ok_and(|m| m.is_dir())
+        fn look(&self, mount: &Mount) -> Look {
+            examine(&self.0, mount)
         }
     }
 
-    pub fn plan(home: Option<&Path>) -> Result<Plan, String> {
-        Ok(scope::linux(&table()?, &System, home))
+    /// The mount point of `mount`, without following a link or triggering an
+    /// automount. Another mount there means the table is out of date.
+    pub fn examine(files: &Linux, mount: &Mount) -> Look {
+        let point = Path::new(OsStr::from_bytes(&mount.mount_point));
+
+        match files.lstat_with_mount(point) {
+            Ok((_, Some(id))) if id != mount.id => Look::Failed(FsError::identity_changed()),
+            Ok((meta, _)) => look(&meta),
+            Err(e) => Look::Failed(e),
+        }
     }
 
     pub fn table() -> Result<Vec<Mount>, String> {
@@ -99,7 +135,7 @@ pub mod linux {
             return Some((mount.major, mount.minor));
         }
 
-        let source = Path::new(std::ffi::OsStr::from_bytes(&mount.source));
+        let source = Path::new(OsStr::from_bytes(&mount.source));
         let node = std::fs::metadata(source).ok()?;
 
         if !node.file_type().is_block_device() {

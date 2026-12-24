@@ -34,6 +34,9 @@ use sweep::targets::ConfigError;
 #[path = "support/driver.rs"]
 mod driver;
 // The selection rules of the full scan study, which no library code uses.
+#[allow(dead_code, unused_imports)]
+#[path = "../examples/full_scan/native.rs"]
+mod native;
 #[allow(dead_code)]
 #[path = "../examples/full_scan/scope.rs"]
 mod scope;
@@ -1138,8 +1141,8 @@ fn mounts_stacked_mount_resolves_to_the_visible_one() {
 fn mounts_full_scope_counts_each_filesystem_once() {
     use scope::Reason::{Automount, File, Hidden, SameStorage, Virtual};
 
-    /// Loop images stand in for internal disks. Nothing outside the
-    /// fixtures is examined.
+    /// Loop images stand in for internal disks. The prototype examines the
+    /// fixtures' mount points itself, and nothing outside them.
     struct Images(PathBuf);
 
     impl scope::Facts for Images {
@@ -1147,9 +1150,12 @@ fn mounts_full_scope_counts_each_filesystem_once() {
             scope::Disk::Internal
         }
 
-        fn is_dir(&self, mount: &Mount) -> bool {
-            let point = Path::new(OsStr::from_bytes(&mount.mount_point));
-            !point.starts_with(&self.0) || fs::symlink_metadata(point).unwrap().is_dir()
+        fn look(&self, mount: &Mount) -> scope::Look {
+            if Path::new(OsStr::from_bytes(&mount.mount_point)).starts_with(&self.0) {
+                native::linux::examine(&linux(), mount)
+            } else {
+                scope::Look::File
+            }
         }
     }
 

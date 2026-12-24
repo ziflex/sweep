@@ -13,9 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use sweep::platform::Volume;
 use sweep::platform::mountinfo::Mount;
-use sweep::storage::ScanResult;
+use sweep::platform::{ErrClass, FsError, Volume};
+use sweep::storage::{AllocId, ScanResult};
 
 /// Linux filesystem types that keep files on a block device and can be
 /// written. Anything else needs its own evidence first.
@@ -84,6 +84,9 @@ pub struct Plan {
     /// Explicit scan roots: `/` first when it qualifies, then path order.
     pub roots: Vec<Root>,
     pub skipped: Vec<Skip>,
+    /// Mount point of the filesystem that holds the home directory, when
+    /// the caller could resolve it.
+    pub home: Option<PathBuf>,
 }
 
 impl Plan {
@@ -97,9 +100,25 @@ impl Plan {
         self.roots.iter().any(|r| r.path == Path::new("/"))
     }
 
-    /// Roots of this plan that `later`, taken after the scan, no longer
-    /// describes: the filesystem went away or another one replaced it.
-    /// The path then names a different directory than the one planned.
+    /// Whether the home filesystem is known and the plan leaves it out.
+    pub fn leaves_out_home(&self) -> bool {
+        self.home
+            .as_ref()
+            .is_some_and(|home| !self.roots.iter().any(|r| r.path == *home))
+    }
+
+    /// Filesystems whose mount point could not be examined. What they hold
+    /// is unknown, which is not the same as nothing.
+    pub fn unseen(&self) -> usize {
+        self.skipped
+            .iter()
+            .filter(|s| matches!(s.reason, Reason::Unseen(_)))
+            .count()
+    }
+
+    /// Roots of this plan that `later` no longer describes: the filesystem
+    /// went away, another one replaced it or it could not be examined. The
+    /// path may then name another directory than the one planned.
     pub fn lost_in<'a>(&'a self, later: &Plan) -> Vec<&'a Root> {
         self.roots
             .iter()
@@ -159,6 +178,8 @@ pub struct Root {
     /// The Linux mount ID, which tells a remount from the mount planned.
     /// Zero on macOS.
     pub mount: u64,
+    /// The directory found at `path`.
+    pub id: AllocId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,8 +205,10 @@ pub enum Reason {
     SameStorage(PathBuf),
     /// Another mount covers the mount point, so no path reaches it.
     Hidden,
-    /// A single file mounted over a name.
+    /// A single file mounted over a name. Only an observed file says so.
     File,
+    /// The mount point could not be examined, so what it holds is unknown.
+    Unseen(FsError),
     /// The rules have no evidence for this filesystem type.
     Unqualified,
     /// The disk behind it could not be identified.
@@ -220,6 +243,11 @@ impl std::fmt::Display for Reason {
             }
             Reason::Hidden => "hidden under another mount",
             Reason::File => "a single mounted file",
+            Reason::Unseen(e) => match e.class {
+                ErrClass::Vanished => "disappeared while it was examined",
+                ErrClass::Changed => "replaced while it was examined",
+                _ => return write!(f, "could not be examined: {}", e.reason()),
+            },
             Reason::Unqualified => "filesystem type not qualified",
             Reason::UnknownDisk => "its disk could not be identified",
         })
@@ -238,34 +266,50 @@ pub enum Disk {
     Unknown,
 }
 
-/// Facts the mount table does not hold. Asked only about visible mounts of
-/// a disk filesystem type, so no network or automount point is touched.
+/// What is at a mount point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Dir(AllocId),
+    /// Anything else that was examined successfully.
+    File,
+    Failed(FsError),
+}
+
+/// Facts the mount table does not hold.
 pub trait Facts {
+    /// Asked only about visible mounts of a disk filesystem type. The answer
+    /// must not come from inside the mount.
     fn disk(&self, mount: &Mount) -> Disk;
-    fn is_dir(&self, mount: &Mount) -> bool;
+
+    /// Asked only once the disk is accepted, so no network, image or
+    /// automount point is touched.
+    fn look(&self, mount: &Mount) -> Look;
 }
 
 /// Plans a Linux scan from a whole mount table. `home` is the resolved home
 /// directory.
 pub fn linux(table: &[Mount], facts: &impl Facts, home: Option<&Path>) -> Plan {
     let root = mount_at(table, Path::new("/")).map(|m| m.id);
-    let home = home.and_then(|h| mount_at(table, h)).map(|m| m.id);
-    let pinned = |m: &Mount| Some(m.id) == root || Some(m.id) == home;
+    let home = home.and_then(|h| mount_at(table, h));
+    let pinned = |m: &Mount| Some(m.id) == root || Some(m.id) == home.map(|h| h.id);
 
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        home: home.map(|h| path(&h.mount_point).to_path_buf()),
+        ..Plan::default()
+    };
     let mut eligible = Vec::new();
 
     for m in table {
-        match refuse(table, m, facts, pinned(m)) {
-            None => eligible.push(m),
-            Some(reason) => plan.skip(m, reason),
+        match admit(table, m, facts, pinned(m)) {
+            Ok(id) => eligible.push((m, id)),
+            Err(reason) => plan.skip(m, reason),
         }
     }
 
     // The root and home filesystems keep their own paths. After them, a
     // mount of a larger part of a filesystem comes before one of a smaller
     // part, so that the smaller one can be recognized inside it.
-    eligible.sort_by_key(|m| {
+    eligible.sort_by_key(|(m, _)| {
         (
             Some(m.id) != root,
             !pinned(m),
@@ -274,27 +318,34 @@ pub fn linux(table: &[Mount], facts: &impl Facts, home: Option<&Path>) -> Plan {
             m.mount_point.clone(),
         )
     });
-    let mut kept: Vec<&Mount> = Vec::new();
+    let mut kept: Vec<(&Mount, AllocId)> = Vec::new();
 
-    for m in eligible {
-        let seen = kept.iter().find_map(|k| shows(table, k, m));
+    for (m, id) in eligible {
+        let seen = kept.iter().find_map(|(k, _)| shows(table, k, m));
 
         match seen {
             Some(at) if !pinned(m) => plan.skip(m, Reason::SameStorage(at)),
-            _ => kept.push(m),
+            _ => kept.push((m, id)),
         }
     }
 
-    plan.roots = kept.into_iter().map(planned).collect();
+    plan.roots = kept.into_iter().map(|(m, id)| planned(m, id)).collect();
     plan.finish()
 }
 
 /// Plans a macOS scan from every mounted volume. `home` is the mount point
-/// of the volume that holds the home directory.
-pub fn darwin(volumes: &[Volume], home: Option<&Path>) -> Plan {
+/// of the volume that holds the home directory. `look` is asked only about
+/// volumes that qualify otherwise.
+///
+/// Home gets no exception here. The volume list does not tell an external
+/// drive from a mounted disk image, and an image must never be included.
+pub fn darwin(volumes: &[Volume], look: impl Fn(&Volume) -> Look, home: Option<&Path>) -> Plan {
     let boot = volumes.iter().find(|v| v.mount_point == Path::new("/"));
     let boot_disk = boot.and_then(|v| apfs_disk(&v.device));
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        home: home.map(Path::to_path_buf),
+        ..Plan::default()
+    };
     let mut seen: HashMap<&str, &Path> = HashMap::new();
 
     // `/` first: user data then keeps its firmlinked spelling (`/Users`),
@@ -304,51 +355,56 @@ pub fn darwin(volumes: &[Volume], home: Option<&Path>) -> Plan {
 
     for v in ordered {
         let at = v.mount_point.as_path();
-        let pinned = at == Path::new("/") || Some(at) == home;
         let disk = apfs_disk(&v.device);
         let same_disk = disk.is_some() && disk == boot_disk;
         let volume = apfs_volume(&v.device);
         let twin = volume.and_then(|id| seen.get(id));
 
-        let reason = if v.fs_type == "autofs" {
+        let refused = if v.fs_type == "autofs" {
             Some(Reason::Automount)
         } else if DARWIN_VIRTUAL_TYPES.contains(&v.fs_type.as_str()) {
             Some(Reason::Virtual)
         } else if !v.local {
             Some(Reason::Remote)
-        } else if !pinned && !same_disk && at.starts_with("/Volumes") {
-            Some(Reason::External)
+        } else if !same_disk && at.starts_with("/Volumes") {
+            Some(Reason::OtherDisk)
         } else if !DARWIN_DISK_TYPES.contains(&v.fs_type.as_str()) {
             Some(Reason::Unqualified)
         } else if disk.is_none() {
             Some(Reason::UnknownDisk)
         } else if let Some(at) = twin {
             Some(Reason::SameStorage(at.to_path_buf()))
-        } else if !pinned && !same_disk {
+        } else if !same_disk {
             Some(Reason::OtherDisk)
         } else {
             None
         };
 
-        if let Some(reason) = reason {
-            plan.skipped.push(Skip {
+        let admitted = match refused {
+            Some(reason) => Err(reason),
+            None => directory(look(v)),
+        };
+
+        match admitted {
+            Err(reason) => plan.skipped.push(Skip {
                 path: v.mount_point.clone(),
                 fs_type: v.fs_type.clone(),
                 reason,
-            });
-            continue;
-        }
+            }),
+            Ok(id) => {
+                if let Some(volume) = volume {
+                    seen.insert(volume, at);
+                }
 
-        if let Some(id) = volume {
-            seen.insert(id, at);
+                plan.roots.push(Root {
+                    path: v.mount_point.clone(),
+                    fs_type: v.fs_type.clone(),
+                    device: v.device.clone(),
+                    mount: 0,
+                    id,
+                });
+            }
         }
-
-        plan.roots.push(Root {
-            path: v.mount_point.clone(),
-            fs_type: v.fs_type.clone(),
-            device: v.device.clone(),
-            mount: 0,
-        });
     }
 
     plan.finish()
@@ -382,53 +438,59 @@ pub fn mount_at<'a>(table: &'a [Mount], target: &Path) -> Option<&'a Mount> {
     None
 }
 
-/// Why a Linux mount cannot be a root of its own, before overlaps are
-/// considered. The order matters: the type decides before any fact about
-/// the mount is requested.
-fn refuse(table: &[Mount], m: &Mount, facts: &impl Facts, pinned: bool) -> Option<Reason> {
-    let is = |types: &[&str]| types.iter().any(|t| t.as_bytes() == m.fs_type);
-
+/// The directory of a Linux mount that can be a root of its own, before
+/// overlaps are considered, or why it cannot. The order matters: the type
+/// decides first, then the disk, and only then is the mount point examined.
+fn admit(table: &[Mount], m: &Mount, facts: &impl Facts, pinned: bool) -> Result<AllocId, Reason> {
     if m.fs_type == b"autofs" {
-        return Some(Reason::Automount);
+        return Err(Reason::Automount);
     }
 
-    if is(LINUX_VIRTUAL_TYPES) {
-        return Some(Reason::Virtual);
+    if one_of(m, LINUX_VIRTUAL_TYPES) {
+        return Err(Reason::Virtual);
     }
 
-    if is(LINUX_REMOTE_TYPES) {
-        return Some(Reason::Remote);
+    if one_of(m, LINUX_REMOTE_TYPES) {
+        return Err(Reason::Remote);
     }
 
     if mount_at(table, path(&m.mount_point)).map(|v| v.id) != Some(m.id) {
-        return Some(Reason::Hidden);
+        return Err(Reason::Hidden);
     }
 
-    if is(LINUX_IMAGE_TYPES) {
-        return Some(Reason::Image);
+    if one_of(m, LINUX_IMAGE_TYPES) {
+        return Err(Reason::Image);
     }
 
-    if !is(LINUX_DISK_TYPES) || !m.source.starts_with(b"/dev/") {
-        return Some(Reason::Unqualified);
-    }
-
-    if !facts.is_dir(m) {
-        return Some(Reason::File);
+    if !one_of(m, LINUX_DISK_TYPES) || !m.source.starts_with(b"/dev/") {
+        return Err(Reason::Unqualified);
     }
 
     // The machine runs from the root filesystem and the user works in the
-    // home filesystem, so the kind of disk does not decide for them.
-    if pinned {
-        return None;
+    // home filesystem, so either may be on a verified external disk.
+    // Nothing else about the disk is excused.
+    match facts.disk(m) {
+        Disk::Internal => {}
+        Disk::External if pinned => {}
+        Disk::External => return Err(Reason::External),
+        Disk::Network => return Err(Reason::Remote),
+        Disk::Image => return Err(Reason::Image),
+        Disk::Unknown => return Err(Reason::UnknownDisk),
     }
 
-    match facts.disk(m) {
-        Disk::Internal => None,
-        Disk::External => Some(Reason::External),
-        Disk::Network => Some(Reason::Remote),
-        Disk::Image => Some(Reason::Image),
-        Disk::Unknown => Some(Reason::UnknownDisk),
+    directory(facts.look(m))
+}
+
+fn directory(look: Look) -> Result<AllocId, Reason> {
+    match look {
+        Look::Dir(id) => Ok(id),
+        Look::File => Err(Reason::File),
+        Look::Failed(e) => Err(Reason::Unseen(e)),
     }
+}
+
+fn one_of(m: &Mount, types: &[&str]) -> bool {
+    types.iter().any(|t| t.as_bytes() == m.fs_type)
 }
 
 /// Where `whole` shows all of `part`, if it does. Both must be mounts of one
@@ -456,12 +518,13 @@ fn shows(table: &[Mount], whole: &Mount, part: &Mount) -> Option<PathBuf> {
     (mount_at(table, &at)?.id == whole.id).then_some(at)
 }
 
-fn planned(m: &Mount) -> Root {
+fn planned(m: &Mount, id: AllocId) -> Root {
     Root {
         path: path(&m.mount_point).to_path_buf(),
         fs_type: text(&m.fs_type),
         device: text(&m.source),
         mount: m.id,
+        id,
     }
 }
 
