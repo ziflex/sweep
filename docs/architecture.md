@@ -1255,6 +1255,7 @@ and multiple unsafe operations per block.
 | `platform/darwin/removal.rs` (fixture only) | `mkfifo`, `getrusage`, `assume_init` | Fresh sandbox name and full writable record, initialized only after success. |
 | `platform/localtime.rs` (2) | `mem::zeroed::<tm>`; `localtime_r` | `tm` is plain data (null `tm_zone` valid); both pointers valid for the call |
 | `tests/support/landlock.rs` (Linux removal fixtures and release smoke only, 6) | `landlock_create_ruleset` (version query and ruleset), `landlock_add_rule`, `OwnedFd::from_raw_fd`, `prctl(PR_SET_NO_NEW_PRIVS)`, `landlock_restrict_self` through `libc::syscall` | Live attribute records of the size passed, with descriptors that stay open for the call. Take ownership only of a new ruleset descriptor. Integer-only `prctl` arguments. The library includes the file only under `cfg(test)`. |
+| `examples/full_scan/native.rs` (macOS, study prototype only) | `pathconf(_PC_CASE_SENSITIVE)` | Live terminated path that the call only reads. It returns a number. Every value other than 0 and 1 counts as unknown. |
 
 The bulk buffer parser has no `unsafe` (byte slices and `from_ne_bytes`).
 The Linux module, including live observers and the removal adapter, uses
@@ -1295,8 +1296,9 @@ architecture must share.
   casefold. Run the Linux procedures there as on any disposable host.
 - **Linux mounts** — Use a disposable host with loop devices, ext4 tools
   and tmpfs. Full coverage needs systemd automounts and ext4 casefold.
-  Reserve a fresh absolute `DIR` and its sibling image paths `DIR.ext4`,
-  `DIR.fold.ext4` and `DIR.small.ext4` for the [fixture script](../scripts/linux_mounts.sh).
+  Reserve a fresh absolute `DIR` and its siblings `DIR.auto`, `DIR.ext4`,
+  `DIR.fold.ext4`, `DIR.small.ext4` and `DIR.epoch.ext4` for the
+  [fixture script](../scripts/linux_mounts.sh).
   Never trigger the automount. As in CI, use root only for fixture setup
   and teardown. Run the suite unprivileged and always tear down even after
   a partial setup or failed test.

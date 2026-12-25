@@ -90,6 +90,15 @@ jobs:
         run: python3 scripts/style.py
       - name: Tests
         run: cargo test --locked --lib --bins --tests --examples
+      - name: Full scan study (this Mac's volume list and name rules)
+        # Lookups are simulated, so no automount or server is reached. This
+        # shows what the runner lists, not how a live automount behaves.
+        run: |
+          cargo test --locked --test full_scope spelling::macos_native -- --nocapture 2>&1 \
+            | tee "$RUNNER_TEMP/full-scan-names.log"
+          grep -q "test spelling::macos_native_names_and_volumes_stop_the_walk ... ok" \
+            "$RUNNER_TEMP/full-scan-names.log"
+        shell: bash
       - name: Darwin qualification tests (metadata of /usr and /Library/Apple only)
         run: cargo test --locked --test darwin -- --ignored
       - name: Explorer (TestBackend goldens, runtime, pseudoterminal incl. bare sweep)
@@ -213,7 +222,9 @@ jobs:
           python3 -B scripts/test_release_crate.py
       - name: Benchmark harness controls (stand-in tools, no gdu, no timing thresholds)
         if: needs.formula.outputs.only != 'true' && matrix.arch == 'x86-64'
-        run: python3 -B scripts/test_bench_gdu.py
+        run: |
+          python3 -B scripts/test_bench_gdu.py
+          python3 -B docs/research/full-scan/test_measure.py
       - name: Toolchain (pinned by rust-toolchain.toml)
         if: *native
         run: rustup show active-toolchain || rustup toolchain install
@@ -329,6 +340,7 @@ jobs:
           for t in mounts_boundaries_are_skipped mounts_explicit_roots_are_scanned \
             mounts_cross_devices_measures_mounted_entries \
             mounts_capacity_of_the_loop_image mounts_stacked_mount_resolves_to_the_visible_one \
+            mounts_full_scope_counts_each_filesystem_once \
             automount_points_are_never_triggered \
             mode_zero_directory_is_permission_denied \
             unsearchable_directory_lists_unreadable_entries \
@@ -357,6 +369,23 @@ jobs:
           grep -q "first listed, first direct and later mount checks passed" "$change"
           grep -q "confined fixture completed" "$change"
           if grep -q 'skipping:' "$change"; then echo "::error::mount transition skipped"; exit 1; fi
+          # The full scan study's own program with a home on a disk image and
+          # below an automount. The last case ends by mounting that point, so
+          # these run after the others.
+          preview="$RUNNER_TEMP/full-scan-preview.log"
+          program=$(cargo build --locked --example full_scan --message-format=json \
+            | jq -r 'select(.target.name == "full_scan" and .executable != null) | .executable')
+          SWEEP_LINUX_MOUNTS="$mounts" SWEEP_FULL_SCAN="$program" cargo test --locked --test full_scope -- \
+            --ignored --nocapture --test-threads=1 2>&1 | tee "$preview"
+          for case in linux_previews_do_not_enter_a_disk_image linux_previews_leave_an_automount_inactive; do
+            grep -q "^test home_walk::$case " "$preview" \
+              || { echo "::error::$case did not run"; exit 1; }
+          done
+          grep -q "^test result: ok. 2 passed; 0 failed; 0 ignored" "$preview"
+          test "$(grep -c ' not entered$' "$preview")" -eq 3
+          test "$(grep -c ' left inactive$' "$preview")" -eq 3
+          grep -q "canonicalize mounted the same point" "$preview"
+          if grep -q "skipping:" "$preview"; then echo "::error::the preview case was skipped"; exit 1; fi
       - name: Restricted procfs (PID namespace and hidepid, partial coverage)
         if: *native
         # Root only to create the namespace and the procfs instance; the
