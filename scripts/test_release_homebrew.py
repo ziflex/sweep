@@ -192,7 +192,7 @@ class Workflows(unittest.TestCase):
         pair = re.compile(r"- target: (\S+)\n +runner: (\S+)\n")
         qualified = pair.findall((WORKFLOWS / "package.yml").read_text())
         self.assertEqual({triple for triple, _ in qualified}, {target.triple for target in TARGETS})
-        for name in ("homebrew.yml", "ci.yml"):
+        for name in ("homebrew.yml", "qualify.yml"):
             with self.subTest(workflow=name):
                 self.assertEqual(pair.findall((WORKFLOWS / name).read_text()), qualified)
 

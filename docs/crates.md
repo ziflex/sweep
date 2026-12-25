@@ -41,7 +41,7 @@ Native release exports supply both explicitly.
 
 Require passing checks on Apple silicon macOS and glibc Linux x86-64 and
 arm64 for the exact commit. Compare the reported SHA-256 and size on all
-three. Pushes to `main` and manual **CI** runs rehearse all three and add
+three. Pushes to `main`, nightly and manual **CI** runs rehearse all three and add
 the publishing dry run on Linux x86-64. A PR rehearses only its head archive
 on Linux x86-64, so requalify a different merge or release revision. If the
 release commit has no such run, start one from its tag with

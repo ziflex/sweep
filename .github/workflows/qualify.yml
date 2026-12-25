@@ -1,0 +1,154 @@
+name: Qualification
+
+on:
+  workflow_call:
+    outputs:
+      qualified:
+        description: Native package record digests checked by the draft rehearsal
+        value: ${{ jobs.draft.outputs.qualified }}
+
+permissions:
+  contents: read
+
+jobs:
+  # Decide once, before any package build. Shell ref comparisons are
+  # case-sensitive, unlike Actions expressions. Never downgrade a tag.
+  transfer:
+    name: Package transfer for ${{ github.ref }}
+    runs-on: ubuntu-latest
+    outputs:
+      records-only: ${{ steps.mode.outputs.records-only }}
+    steps:
+      - id: mode
+        shell: bash
+        env:
+          SWEEP_PACKAGE_CERT: ${{ vars.SWEEP_PACKAGE_CERT }}
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            push:refs/tags/v*) records=false ;;
+            workflow_dispatch:refs/heads/main|schedule:refs/heads/main)
+              if [[ -n "$SWEEP_PACKAGE_CERT" ]]; then records=false; else records=true; fi ;;
+            workflow_dispatch:*) records=true ;;
+            *) exit 1 ;;
+          esac
+          echo "records-only=$records" >> "$GITHUB_OUTPUT"
+
+  asan:
+    needs: transfer
+    name: AddressSanitizer (macOS, platform + scanner)
+    runs-on: macos-latest
+    env:
+      SWEEP_NIGHTLY: nightly-2026-12-23
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Nightly
+        run: rustup toolchain install "$SWEEP_NIGHTLY" --profile minimal --component rust-src
+      - name: Tests under ASan
+        # Exercises the unsafe getattrlistbulk/getfsstat/localtime_r calls on
+        # real APFS fixtures and the threaded engine.
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          RUSTDOCFLAGS: -Zsanitizer=address
+        run: >
+          cargo "+$SWEEP_NIGHTLY" test --target aarch64-apple-darwin
+          --lib --test darwin --test scanner --test cli --test tui --test qualification
+
+  homebrew:
+    needs: transfer
+    name: Homebrew ${{ matrix.target }} (two private packages, install, test, upgrade, uninstall)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-26.04-arm
+    # A missing leg must block the draft even if the matrix reports success.
+    outputs:
+      aarch64-apple-darwin: ${{ steps.passed.outputs.aarch64-apple-darwin }}
+      x86_64-unknown-linux-gnu: ${{ steps.passed.outputs.x86_64-unknown-linux-gnu }}
+      aarch64-unknown-linux-gnu: ${{ steps.passed.outputs.aarch64-unknown-linux-gnu }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        id: source
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: Rehearse in a disposable local tap at ${{ steps.source.outputs.commit }}
+        env:
+          TARGET: ${{ matrix.target }}
+          # Linux builds and rehearses below this directory, which must be on ext4.
+          TMPDIR: ${{ runner.temp }}
+        id: passed
+        shell: bash
+        run: |
+          python3 -B scripts/homebrew_smoke.py --rehearse --target "$TARGET"
+          echo "$TARGET=success" >> "$GITHUB_OUTPUT"
+
+  # Finish both runners before allowing two concurrent package builds.
+  # Collect independent failures, but require every result for the draft.
+  package:
+    name: Release packages
+    needs: [transfer, asan, homebrew]
+    if: ${{ !cancelled() && needs.transfer.result == 'success' }}
+    uses: ./.github/workflows/package.yml
+    with:
+      max-parallel: 2
+      records-only: ${{ fromJSON(needs.transfer.outputs.records-only) }}
+
+  draft:
+    needs: [transfer, asan, homebrew, package]
+    outputs:
+      qualified: ${{ steps.simulate.outputs.qualified }}
+    name: Release draft rehearsal (simulated GitHub)
+    runs-on: ubuntu-latest
+    # The key is a secret of this environment. A records-only run names none,
+    # so it cannot read the key and the environment's rules cannot stop it.
+    environment:
+      name: ${{ needs.transfer.outputs.records-only == 'false' && 'package-transfer' || '' }}
+      deployment: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require all three Homebrew rehearsals
+        env:
+          HOMEBREW: ${{ toJSON(needs.homebrew.outputs) }}
+        run: |
+          jq -e '.["aarch64-apple-darwin"] == "success" and
+                 .["x86_64-unknown-linux-gnu"] == "success" and
+                 .["aarch64-unknown-linux-gnu"] == "success"' <<<"$HOMEBREW"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: ${{ runner.temp }}/transfer
+      - name: Decrypt real packages on configured main or a pushed tag
+        if: ${{ needs.transfer.outputs.records-only == 'false' }}
+        env:
+          SWEEP_PACKAGE_KEY: ${{ secrets.SWEEP_PACKAGE_KEY }}
+        run: python3 -B scripts/release_transfer.py --unseal "$RUNNER_TEMP/transfer" "$RUNNER_TEMP/artifacts"
+      - name: Assemble the four files without a token or a release
+        id: simulate
+        shell: bash
+        env:
+          QUALIFIED: ${{ toJSON(needs.package.outputs) }}
+          RECORDS_ONLY: ${{ needs.transfer.outputs.records-only }}
+        run: |
+          if [[ "$RECORDS_ONLY" == true ]]; then
+            python3 -B scripts/draft_smoke.py --records "$RUNNER_TEMP/transfer" --output "$RUNNER_TEMP/release"
+          else
+            python3 -B scripts/draft_smoke.py --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"
+          fi
+          # Pass the independent record digests on only after simulation.
+          jq -cr '"qualified=" + tojson' <<<"$QUALIFIED" >> "$GITHUB_OUTPUT"

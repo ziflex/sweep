@@ -223,7 +223,15 @@ class Assembly(Release):
         for value in ("", None, "A" * 64, "0" * 63):
             self.reject(f"not qualified ({arm})", lambda value=value: self.qualified.update(
                 {arm: value}))
-        self.reject(f"not qualified ({arm})", lambda: self.qualified.pop(arm))
+        for target in TARGETS:
+            triple = target.triple
+            for result in ("failure", "skipped", "cancelled", None):
+                with self.subTest(target=triple, result=result):
+                    if result is None:
+                        self.qualified.pop(triple)
+                    else:
+                        self.qualified[triple] = result
+                    self.reject(f"not qualified ({triple})")
         self.qualified["sparc"] = "0" * 64
         self.reject("unexpected package job")
         del self.qualified["sparc"]
@@ -584,6 +592,23 @@ class Command(Release):
         status, out, _ = self.step(github, "--attested", attested, **env)
         return status, out
 
+    def test_same_four_digests_from_rehearsal_through_attestation_and_draft(self):
+        rehearsal = self.temp / "simulation"
+        with redirect_stdout(io.StringIO()):
+            draft_smoke.rehearse(self.artifacts, rehearsal, self.qualified)
+        status, _, attested = self.step(self.github, "--assemble")
+        self.assertEqual(status, 0)
+        expected = {file.name: sha256(file.read_bytes()) for file in rehearsal.iterdir()}
+        self.assertEqual(set(expected), set(archive.asset_names(VERSION)))
+        for target in TARGETS:
+            self.assertEqual(expected[self.path(target).name], sha256(self.path(target).read_bytes()))
+        self.assertEqual({file.name: sha256(file.read_bytes()) for file in attested.iterdir()}, expected)
+        status, _, _ = self.step(self.github, "--attested", attested)
+        self.assertEqual(status, 0)
+        draft, = self.github.releases
+        self.assertEqual({asset["name"]: asset["digest"].removeprefix("sha256:")
+                          for asset in draft["assets"]}, expected)
+
     def test_the_draft_holds_the_attested_bytes(self):
         _, _, attested = self.step(self.github, "--assemble")
         names = sorted(archive.asset_names(VERSION))
@@ -791,8 +816,8 @@ class Workflows(unittest.TestCase):
         self.assertEqual(re.findall(r"\S+: write", release),
                          ["attestations: write", "contents: write", "id-token: write"])
         self.assertNotIn(": write", jobs[:jobs.index("\n  draft:\n")])
-        self.assertIn("needs: package", writer)
-        self.assertNotIn("if:", writer.split("steps:")[0])
+        self.assertIn("needs: [tag, qualify]", writer)
+        self.assertIn("if: success() && needs.qualify.outputs.qualified != ''", writer.split("steps:")[0])
         self.assertNotIn(": write", package)
         self.assertIn("permissions:\n  contents: read\n", package)
         self.assertNotIn("secrets", package)
@@ -814,11 +839,10 @@ class Workflows(unittest.TestCase):
         self.assertNotIn("records-only", release)
         self.assertIn('[[ -z "$SWEEP_PACKAGE_CERT" ]]', release)
         self.assertLess(release.index("--unseal"), release.index("scripts/release_draft.py"))
-        ci = self.texts["ci.yml"]
-        self.assertIn("github.ref != 'refs/heads/main' || vars.SWEEP_PACKAGE_CERT == ''", ci)
-        self.assertIn("draft_smoke.py --records", ci)
-        self.assertIn("if: github.ref == 'refs/heads/main' && vars.SWEEP_PACKAGE_CERT != ''", ci)
-        for text in (ci, release):
+        qualify = self.texts["qualify.yml"]
+        self.assertIn("draft_smoke.py --records", qualify)
+        self.assertIn("if: ${{ needs.transfer.outputs.records-only == 'false' }}", qualify)
+        for text in (qualify, release):
             before, draft = text.split("\n  draft:\n")
             self.assertNotIn("secrets.SWEEP_PACKAGE_KEY", before)
             self.assertEqual(draft.count("secrets.SWEEP_PACKAGE_KEY"), 1)
@@ -826,9 +850,9 @@ class Workflows(unittest.TestCase):
 
     def test_only_the_draft_jobs_name_the_environment_of_the_key(self):
         """GitHub passes an empty environment secret to a job that names no environment."""
-        real = "github.ref == 'refs/heads/main' && vars.SWEEP_PACKAGE_CERT != ''"
+        real = "needs.transfer.outputs.records-only == 'false'"
         names = {"release.yml": "package-transfer",
-                 "ci.yml": "${{ " + real + " && 'package-transfer' || '' }}"}
+                 "qualify.yml": "${{ " + real + " && 'package-transfer' || '' }}"}
         for workflow, text in self.texts.items():
             with self.subTest(workflow=workflow):
                 self.assertEqual(text.count("package-transfer"), int(workflow in names))
@@ -857,10 +881,13 @@ class Workflows(unittest.TestCase):
         release = self.texts["release.yml"]
         self.assertIn("tags: ['v*']", release)
         self.assertIn("!github.event.deleted", release)
-        self.assertIn("uses: ./.github/workflows/package.yml", release)
+        self.assertIn("uses: ./.github/workflows/qualify.yml", release)
+        qualify = self.texts["qualify.yml"]
+        self.assertIn("uses: ./.github/workflows/package.yml", qualify)
         self.assertEqual(re.findall(r"\bref: (.*)", self.texts["package.yml"]),
                          ["${{ github.sha }}"])
-        self.assertIn("QUALIFIED: ${{ toJSON(needs.package.outputs) }}", release)
+        self.assertIn("QUALIFIED: ${{ toJSON(needs.package.outputs) }}", qualify)
+        self.assertEqual(release.count("QUALIFIED: ${{ needs.qualify.outputs.qualified }}"), 2)
 
     def test_matrix_and_outputs_name_every_target(self):
         package = self.texts["package.yml"]

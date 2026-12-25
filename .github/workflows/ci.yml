@@ -6,6 +6,8 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * *'
 
 permissions:
   contents: read
@@ -13,12 +15,12 @@ permissions:
 # A newer push replaces the run of a pull request. Every commit of main
 # finishes: the release gate requires a successful run of the tagged commit.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The nightly for Miri and the sanitizers, by date. scripts/miri.py reads it.
-  # Move the date on purpose, in a change that shows both jobs passing.
+  # Update qualify.yml in the same change and rehearse both sanitizers.
   SWEEP_NIGHTLY: nightly-2026-12-23
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -151,81 +153,6 @@ jobs:
             python3 -B scripts/crate_smoke.py
           fi
 
-  homebrew:
-    # PRs use the read-only formula review. Reserve the six builds for main and
-    # manual CI, one platform at a time in this chain.
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    name: Homebrew ${{ matrix.target }} (two private packages, install, test, upgrade, uninstall)
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-26.04-arm
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        id: source
-        with:
-          persist-credentials: false
-      - name: Toolchain (pinned by rust-toolchain.toml)
-        run: rustup toolchain install
-      - name: Rehearse in a disposable local tap at ${{ steps.source.outputs.commit }}
-        env:
-          TARGET: ${{ matrix.target }}
-          # Linux builds and rehearses below this directory, which must be on ext4.
-          TMPDIR: ${{ runner.temp }}
-        run: python3 -B scripts/homebrew_smoke.py --rehearse --target "$TARGET"
-
-  package:
-    # The release's own package jobs, one at a time. Also reserved for main and
-    # manual CI, but independent of the Homebrew result.
-    needs: homebrew
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
-    name: Release packages
-    uses: ./.github/workflows/package.yml
-    with:
-      max-parallel: 1
-      records-only: ${{ github.ref != 'refs/heads/main' || vars.SWEEP_PACKAGE_CERT == '' }}
-
-  draft:
-    needs: package
-    name: Release draft rehearsal (simulated GitHub)
-    runs-on: ubuntu-latest
-    # The key is a secret of this environment. A records-only run names none,
-    # so it cannot read the key and the environment's rules cannot stop it.
-    environment:
-      name: ${{ github.ref == 'refs/heads/main' && vars.SWEEP_PACKAGE_CERT != '' && 'package-transfer' || '' }}
-      deployment: false
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: package-*
-          path: ${{ runner.temp }}/transfer
-      - name: Decrypt real packages on configured main
-        if: github.ref == 'refs/heads/main' && vars.SWEEP_PACKAGE_CERT != ''
-        env:
-          SWEEP_PACKAGE_KEY: ${{ secrets.SWEEP_PACKAGE_KEY }}
-        run: python3 -B scripts/release_transfer.py --unseal "$RUNNER_TEMP/transfer" "$RUNNER_TEMP/artifacts"
-      - name: Assemble the four files without a token or a release
-        env:
-          QUALIFIED: ${{ toJSON(needs.package.outputs) }}
-          RECORDS_ONLY: ${{ github.ref != 'refs/heads/main' || vars.SWEEP_PACKAGE_CERT == '' }}
-        run: |
-          if [[ "$RECORDS_ONLY" == true ]]; then
-            python3 -B scripts/draft_smoke.py --records "$RUNNER_TEMP/transfer" --output "$RUNNER_TEMP/release"
-          else
-            python3 -B scripts/draft_smoke.py --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"
-          fi
-
   linux:
     # Expand both check names even on a formula PR. A job-level skip
     # happens before GitHub expands the matrix.
@@ -278,6 +205,8 @@ jobs:
           python3 -B scripts/test_release_draft.py
           python3 -B scripts/test_release_gate.py
           python3 -B scripts/test_workflows.py
+          # Use Ubuntu's system Python with python3-yaml.
+          /usr/bin/python3 -B scripts/test_qualification.py
           python3 -B scripts/test_release_download.py
           python3 -B scripts/test_release_homebrew.py
           python3 -B scripts/test_homebrew_pr.py
@@ -578,7 +507,7 @@ jobs:
           command: check advisories licenses bans sources
 
   miri:
-    # Keep the longest job last and independent of a Homebrew retry.
+    # Run alongside the native suites.
     needs: [formula, asan-linux]
     if: *full
     # A draft's discovery check must never satisfy the full check on the same SHA.
@@ -600,27 +529,8 @@ jobs:
         if: ${{ !github.event.pull_request.draft }}
         run: python3 scripts/miri.py
 
-  asan:
-    needs: [formula, draft]
-    if: *full
-    name: AddressSanitizer (macOS, platform + scanner)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Nightly
-        run: rustup toolchain install "$SWEEP_NIGHTLY" --profile minimal --component rust-src
-      - name: Tests under ASan
-        # Exercises the unsafe getattrlistbulk/getfsstat/localtime_r calls on
-        # real APFS fixtures and the threaded engine.
-        env:
-          RUSTFLAGS: -Zsanitizer=address
-          RUSTDOCFLAGS: -Zsanitizer=address
-        run: >
-          cargo "+$SWEEP_NIGHTLY" test --target aarch64-apple-darwin
-          --lib --test darwin --test scanner --test cli --test tui --test qualification
-
   asan-linux:
-    needs: [formula, deny]
+    needs: formula
     if: *full
     name: AddressSanitizer (Linux provider + scanner)
     runs-on: ubuntu-latest
@@ -639,3 +549,13 @@ jobs:
         run: >
           cargo "+$SWEEP_NIGHTLY" test --locked --target x86_64-unknown-linux-gnu
           --lib --test linux --test scanner --test cli
+
+  # Join both chains before starting another two runners. Rehearse even
+  # after an ordinary failure, but never on a PR or a push.
+  qualify:
+    name: Qualification
+    needs: [deny, miri]
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && github.ref == 'refs/heads/main'))
+    uses: ./.github/workflows/qualify.yml

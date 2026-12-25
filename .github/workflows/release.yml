@@ -34,7 +34,7 @@ jobs:
           SWEEP_PACKAGE_CERT: ${{ vars.SWEEP_PACKAGE_CERT }}
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+          if [[ "$GITHUB_REF_NAME" != "v$version" || "$GITHUB_REF" != "refs/tags/v$version" ]]; then
             echo "::error::Expected tag v$version from Cargo.toml"
             exit 1
           fi
@@ -42,19 +42,20 @@ jobs:
             echo "::error::Configure package transfer as described in docs/release-build.md"
             exit 1
           fi
+          openssl x509 -noout <<<"$SWEEP_PACKAGE_CERT"
 
-  package:
+  qualify:
     needs: tag
-    uses: ./.github/workflows/package.yml
-    with:
-      max-parallel: 2
+    uses: ./.github/workflows/qualify.yml
 
-  # The only job that can write. It runs only if all three packages passed,
+  # The only job that can write. It runs only after full qualification,
   # attests the four files, creates one draft and never replaces, deletes or
   # publishes a release. Attestation comes first: if it fails, no draft exists
   # and the job can simply run again.
   draft:
-    needs: package
+    needs: [tag, qualify]
+    # A skipped job inside a reusable workflow can leave a green summary.
+    if: success() && needs.qualify.outputs.qualified != ''
     runs-on: ubuntu-latest
     # The key is a secret of this environment. Its rules must allow v* tags.
     environment:
@@ -79,7 +80,7 @@ jobs:
         run: python3 -B scripts/release_transfer.py --unseal "$RUNNER_TEMP/transfer" "$RUNNER_TEMP/artifacts"
       - name: Verify the three packages and write the four release files
         env:
-          QUALIFIED: ${{ toJSON(needs.package.outputs) }}
+          QUALIFIED: ${{ needs.qualify.outputs.qualified }}
         run: >
           python3 -B scripts/release_draft.py --assemble
           --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/attested"
@@ -92,7 +93,7 @@ jobs:
       - name: Verify the three packages again and create one draft of the attested bytes
         env:
           GH_TOKEN: ${{ github.token }}
-          QUALIFIED: ${{ toJSON(needs.package.outputs) }}
+          QUALIFIED: ${{ needs.qualify.outputs.qualified }}
         run: >
           python3 -B scripts/release_draft.py
           --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"
