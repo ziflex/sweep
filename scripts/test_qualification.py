@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Offline contracts for the CI and Release graphs. Use Ubuntu's python3-yaml."""
+"""Offline contracts for the CI, Release and Performance graphs. Use Ubuntu's python3-yaml."""
 
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -28,7 +29,8 @@ CI = workflow("ci.yml")
 RELEASE = workflow("release.yml")
 QUALIFY = workflow("qualify.yml")
 PACKAGE = workflow("package.yml")
-ci, release, qualify = (flow["jobs"] for flow in (CI, RELEASE, QUALIFY))
+PERFORMANCE = workflow("performance.yml")
+ci, release, qualify, performance = (flow["jobs"] for flow in (CI, RELEASE, QUALIFY, PERFORMANCE))
 package = PACKAGE["jobs"]["package"]
 
 
@@ -218,6 +220,104 @@ class Fragments(unittest.TestCase):
             self.assertEqual(status.returncode, result)
             self.assertEqual(self.output.exists(), result == 0)
         self.assertEqual(json.loads(self.output.read_text().removeprefix("qualified=")), digests)
+
+
+class BenchmarkHistory(unittest.TestCase):
+    """Run the publishing fragments against a local origin and stand-in artifacts."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.lab = Path(temporary.name)
+        self.origin = self.lab / "origin.git"
+        self.git("init", "--quiet", "--bare", "--initial-branch=main", str(self.origin))
+        seed = self.lab / "seed"
+        self.git("clone", "--quiet", str(self.origin), str(seed))
+        (seed / "README.md").write_text("source\n")
+        self.git("-C", str(seed), "add", "README.md")
+        self.git("-C", str(seed), "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                 "commit", "--quiet", "-m", "source")
+        self.git("-C", str(seed), "push", "--quiet", "origin", "HEAD:refs/heads/main")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], check=True, capture_output=True, text=True,
+                              env={"PATH": os.environ["PATH"]}).stdout
+
+    def upload(self, system, run):
+        """What the measure job of one platform stores, as paths within its artifact."""
+        temp = self.lab / f"measure-{system}-{run}"
+        results = temp / "measurements/current"
+        results.mkdir(parents=True)
+        (results / "observation.json").write_text(json.dumps({"run": run, "system": system}) + "\n")
+        (results / "summary.md").write_text(f"{system} {run}\n")
+        env = {"RUNNER_TEMP": str(temp), "RUNNER_OS": system, "RESULTS": str(temp / "measurements")}
+        steps = performance["measure"]["steps"]
+        for step in steps:
+            if step.get("name", "").startswith("Stage"):
+                self.assertEqual(shell(step, temp, **env).returncode, 0)
+        paths = steps[-1]["with"]["path"].replace("${{ env.RESULTS }}", env["RESULTS"])
+        paths = [Path(p) for p in paths.replace("${{ runner.temp }}", str(temp)).split()]
+        root = paths[0] if len(paths) == 1 else Path(os.path.commonpath(paths))
+        files = [f for p in paths for f in ([p] if p.is_file() else p.rglob("*")) if f.is_file()]
+        self.assertEqual(len(files), 2)
+        return {file.relative_to(root): file for file in files}
+
+    def record(self, run, *systems):
+        """Extract like download-artifact, which gives a lone match no directory of its own."""
+        checkout, download, append = performance["record"]["steps"]
+        self.assertEqual(checkout["with"]["fetch-depth"], "0")
+        temp = self.lab / f"record-{run}"
+        merge = download["with"].get("merge-multiple") == "true"
+        for system in systems:
+            root = temp / "observations"
+            if len(systems) > 1 and not merge:
+                root /= f"observation-{system}-1"
+            for name, file in self.upload(system, run).items():
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self.assertFalse(target.exists(), "artifacts overwrite each other")
+                shutil.copyfile(file, target)
+        clone = self.lab / f"clone-{run}"
+        self.git("clone", "--quiet", str(self.origin), str(clone))
+        return shell(append, clone, RUNNER_TEMP=str(temp), GITHUB_SHA="a" * 40,
+                     GITHUB_RUN_ID=str(run), GITHUB_RUN_ATTEMPT="1")
+
+    def history(self):
+        """Runs recorded per platform. Each summary must match the last of them."""
+        found = {}
+        ref = "benchmark-history"
+        for name in self.git("-C", str(self.origin), "ls-tree", "--name-only", ref).split():
+            text = self.git("-C", str(self.origin), "show", f"{ref}:{name}")
+            system, kind = name.split(".")
+            if kind == "jsonl":
+                records = [json.loads(line) for line in text.splitlines()]
+                self.assertEqual({record["system"] for record in records}, {system})
+                found[system] = [record["run"] for record in records]
+                summary = self.git("-C", str(self.origin), "show", f"{ref}:{system}.md")
+                self.assertEqual(summary, f"{system} {found[system][-1]}\n")
+        return found
+
+    def test_each_completed_platform_is_recorded_whatever_its_sibling_did(self):
+        for run, systems, expected in (
+                (1, ["Linux"], {"Linux": [1]}),
+                (2, ["Linux", "macOS"], {"Linux": [1, 2], "macOS": [2]}),
+                (3, ["macOS"], {"Linux": [1, 2], "macOS": [2, 3]}),
+                (4, ["Linux"], {"Linux": [1, 2, 4], "macOS": [2, 3]})):
+            with self.subTest(run=run, systems=systems):
+                result = self.record(run, *systems)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.history(), expected)
+
+    def test_nothing_to_record_fails_with_the_reason_and_pushes_nothing(self):
+        for run, prior in ((1, False), (3, True)):
+            with self.subTest(prior=prior):
+                if prior:
+                    self.assertEqual(self.record(2, "Linux", "macOS").returncode, 0)
+                before = self.git("-C", str(self.origin), "for-each-ref")
+                result = self.record(run)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"::error::No platform", result.stdout)
+                self.assertEqual(self.git("-C", str(self.origin), "for-each-ref"), before)
 
 
 if __name__ == "__main__":

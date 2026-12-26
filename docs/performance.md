@@ -24,7 +24,8 @@ manual runs on main can write. The repository must allow the job's
 `GITHUB_TOKEN` to create and update that branch. Each raw artifact keeps
 the inventory, Cargo log and Criterion samples for 14 days. A missing
 measurement, invalid estimate or failed command fails that platform.
-A completed platform can still publish if the other fails.
+A completed platform still publishes if the other fails or never gets a
+runner. The recording job fails if neither completes.
 
 Compare only the same OS and runner image family, architecture, CPU model
 and count, Rust compiler, measurement settings and benchmark source file.

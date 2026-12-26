@@ -84,13 +84,19 @@ jobs:
           path: ${{ env.RESULTS }}
           retention-days: 14
           if-no-files-found: warn
+      # The platform is a directory inside the artifact. The artifact's own
+      # name becomes one on download only when several match.
+      - name: Stage the observation under its platform
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p "$RUNNER_TEMP/observation/$RUNNER_OS"
+          cp "$RESULTS/current/observation.json" "$RESULTS/current/summary.md" \
+            "$RUNNER_TEMP/observation/$RUNNER_OS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           name: observation-${{ runner.os }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.RESULTS }}/current/observation.json
-            ${{ env.RESULTS }}/current/summary.md
+          path: ${{ runner.temp }}/observation
           if-no-files-found: error
 
   # Keep repository write access off the benchmark runners. Preserve a
@@ -112,6 +118,7 @@ jobs:
         with:
           pattern: observation-*-${{ github.run_attempt }}
           path: ${{ runner.temp }}/observations
+          merge-multiple: true
       - name: Append completed observations on the data branch
         run: |
           if git rev-parse --verify --quiet origin/benchmark-history; then
@@ -120,13 +127,17 @@ jobs:
             git switch --orphan benchmark-history
           fi
           for os in Linux macOS; do
-            dir="$RUNNER_TEMP/observations/observation-$os-$GITHUB_RUN_ATTEMPT"
+            dir="$RUNNER_TEMP/observations/$os"
             if [[ -d "$dir" ]]; then
               cat "$dir/observation.json" >> "$os.jsonl"
               cp "$dir/summary.md" "$os.md"
               git add -- "$os.jsonl" "$os.md"
             fi
           done
+          if git diff --cached --quiet; then
+            echo "::error::No platform completed a measurement in this attempt"
+            exit 1
+          fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m "Record Sweep performance at $GITHUB_SHA (run $GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT)"
