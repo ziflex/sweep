@@ -84,13 +84,19 @@ jobs:
           path: ${{ env.RESULTS }}
           retention-days: 14
           if-no-files-found: warn
+      # The platform is in the file names because the download below merges
+      # every artifact into one directory.
+      - name: Name the completed observation after its platform
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir "$RUNNER_TEMP/observation"
+          cp "$RESULTS/current/observation.json" "$RUNNER_TEMP/observation/$RUNNER_OS.json"
+          cp "$RESULTS/current/summary.md" "$RUNNER_TEMP/observation/$RUNNER_OS.md"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           name: observation-${{ runner.os }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.RESULTS }}/current/observation.json
-            ${{ env.RESULTS }}/current/summary.md
+          path: ${{ runner.temp }}/observation/
           if-no-files-found: error
 
   # Keep repository write access off the benchmark runners. Preserve a
@@ -112,6 +118,9 @@ jobs:
         with:
           pattern: observation-*-${{ github.run_attempt }}
           path: ${{ runner.temp }}/observations
+          # Without this, the layout depends on how many artifacts match: a
+          # single one is extracted without a directory of its own.
+          merge-multiple: true
       - name: Append completed observations on the data branch
         run: |
           if git rev-parse --verify --quiet origin/benchmark-history; then
@@ -119,14 +128,22 @@ jobs:
           else
             git switch --orphan benchmark-history
           fi
+          recorded=0
           for os in Linux macOS; do
-            dir="$RUNNER_TEMP/observations/observation-$os-$GITHUB_RUN_ATTEMPT"
-            if [[ -d "$dir" ]]; then
-              cat "$dir/observation.json" >> "$os.jsonl"
-              cp "$dir/summary.md" "$os.md"
+            observation="$RUNNER_TEMP/observations/$os"
+            if [[ -f "$observation.json" ]]; then
+              cat "$observation.json" >> "$os.jsonl"
+              cp "$observation.md" "$os.md"
               git add -- "$os.jsonl" "$os.md"
+              recorded=$((recorded + 1))
+            else
+              echo "::warning::No $os observation in attempt $GITHUB_RUN_ATTEMPT"
             fi
           done
+          if [[ "$recorded" == 0 ]]; then
+            echo "::error::No platform uploaded an observation in attempt $GITHUB_RUN_ATTEMPT. Nothing was recorded."
+            exit 1
+          fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m "Record Sweep performance at $GITHUB_SHA (run $GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT)"
