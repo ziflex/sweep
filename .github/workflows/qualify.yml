@@ -2,6 +2,12 @@ name: Qualification
 
 on:
   workflow_call:
+    # Each caller must name the key, although only the environment of the
+    # draft job holds its value. Unnamed, it is silently empty here.
+    # Required proves that the caller names it, not that it has a value.
+    secrets:
+      SWEEP_PACKAGE_KEY:
+        required: true
     outputs:
       qualified:
         description: Native package record digests checked by the draft rehearsal

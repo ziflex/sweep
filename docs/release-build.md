@@ -704,7 +704,10 @@ OpenSSL CMS with AES-256-GCM and RSA-OAEP, using Homebrew's `openssl@3`
 on macOS. Only the simulation and draft jobs name the environment, without
 [recording a deployment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/control-deployments),
 and only their decryption steps receive the secret. A rehearsal that uploads
-only records names no environment and cannot read the key.
+only records names no environment and cannot read the key. CI and the release
+workflow must name `SWEEP_PACKAGE_KEY` when they call the qualification.
+[GitHub passes an empty value otherwise](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows),
+although the environment holds the key.
 The draft checks the independent digests after decryption. The transfer
 key grants no signing identity or distribution approval.
 

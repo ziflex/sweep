@@ -844,7 +844,11 @@ class Workflows(unittest.TestCase):
         self.assertIn("if: ${{ needs.transfer.outputs.records-only == 'false' }}", qualify)
         for text in (qualify, release):
             before, draft = text.split("\n  draft:\n")
-            self.assertNotIn("secrets.SWEEP_PACKAGE_KEY", before)
+            # Naming the key for the called workflow is the only other use.
+            handoff = ("    secrets:\n"
+                       "      SWEEP_PACKAGE_KEY: ${{ secrets.SWEEP_PACKAGE_KEY }}\n")
+            self.assertEqual(before.count(handoff), int(text is release))
+            self.assertNotIn("secrets.SWEEP_PACKAGE_KEY", before.replace(handoff, ""))
             self.assertEqual(draft.count("secrets.SWEEP_PACKAGE_KEY"), 1)
             self.assertIn("scripts/release_transfer.py --unseal", draft)
 

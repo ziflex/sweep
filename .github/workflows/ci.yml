@@ -559,3 +559,6 @@ jobs:
       !cancelled() && (github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'schedule' && github.ref == 'refs/heads/main'))
     uses: ./.github/workflows/qualify.yml
+    # An environment secret reaches a called workflow only if the caller names it.
+    secrets:
+      SWEEP_PACKAGE_KEY: ${{ secrets.SWEEP_PACKAGE_KEY }}
