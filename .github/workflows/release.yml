@@ -47,6 +47,9 @@ jobs:
   qualify:
     needs: tag
     uses: ./.github/workflows/qualify.yml
+    # An environment secret reaches a called workflow only if the caller names it.
+    secrets:
+      SWEEP_PACKAGE_KEY: ${{ secrets.SWEEP_PACKAGE_KEY }}
 
   # The only job that can write. It runs only after full qualification,
   # attests the four files, creates one draft and never replaces, deletes or

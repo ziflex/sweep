@@ -66,6 +66,21 @@ class Pins(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(unpinned(f"      {line}\n"), [])
 
+    def test_every_caller_of_the_qualification_names_the_transfer_key(self):
+        # GitHub gives a called workflow an empty string for a secret of its
+        # job's environment that the caller did not name, without an error.
+        call = "    uses: ./.github/workflows/qualify.yml\n"
+        named = re.compile(re.escape(call) + r"(?:    #.*\n)*    secrets:\n"
+                           r"      SWEEP_PACKAGE_KEY: \$\{\{ secrets\.SWEEP_PACKAGE_KEY \}\}\n")
+        callers = {name for name, text in self.texts.items() if call in text}
+        self.assertEqual(callers, {"ci.yml", "release.yml"})
+        for name in callers:
+            with self.subTest(workflow=name):
+                self.assertEqual(self.texts[name].count(call), 1)
+                self.assertRegex(self.texts[name], named)
+        self.assertIn("    secrets:\n      SWEEP_PACKAGE_KEY:\n        required: true\n",
+                      self.texts["qualify.yml"])
+
     def test_the_nightly_is_dated_wherever_it_runs(self):
         ci = self.texts["ci.yml"]
         dated, = re.findall(r"^  SWEEP_NIGHTLY: (\S+)$", ci, re.M)
