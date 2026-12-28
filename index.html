@@ -218,6 +218,14 @@
           <h2 id="install" tabindex="-1">Install Sweep</h2>
           <p>Sweep runs on Apple silicon Macs and on Linux with glibc (x86-64 and arm64).
             If you already have a <code>sweep</code> command, run <code>which -a sweep</code> before changing it.</p>
+          <h3 id="homebrew">Homebrew</h3>
+          <p>Install a prebuilt release without Rust. Homebrew may ask for developer tools.
+            Include the full URL because the tap lives in the Sweep repository.</p>
+          <div class="command">
+            <pre><code>brew tap ziflex/sweep https://github.com/<wbr>ziflex/sweep.git &amp;&amp;
+brew install ziflex/sweep/sweep</code></pre>
+            <button hidden>Copy Homebrew commands</button>
+          </div>
           <h3 id="cargo">Cargo</h3>
           <p>Build <a href="https://crates.io/crates/sweep-disk">sweep-disk</a> locally from crates.io
             with <a href="https://rustup.rs/">Rust</a> 1.100 or newer and native build tools.
@@ -225,14 +233,6 @@
           <div class="command">
             <pre><code>cargo install sweep-disk --locked</code></pre>
             <button hidden>Copy Cargo command</button>
-          </div>
-          <h3>Homebrew</h3>
-          <p><strong>Upcoming. Use <a href="#cargo">Cargo</a> for now.</strong> Homebrew will install
-            a prebuilt release without Rust. It may ask for developer tools.
-            Include the URL because the tap lives in the Sweep repository.</p>
-          <div class="command">
-            <pre><code>brew tap ziflex/sweep https://github.com/<wbr>ziflex/sweep.git &amp;&amp;
-brew install ziflex/sweep/sweep</code></pre>
           </div>
           <p class="note">Prebuilt Linux binaries require system glibc 2.35 or later.
             Homebrew has its own host requirements.</p>
