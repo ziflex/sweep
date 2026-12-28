@@ -163,7 +163,16 @@ fn normalize(screen: &str, width: Option<usize>) -> String {
             }
             col += word.chars().count();
         }
-        if let (Some(w), Some((at, start))) = (width, first_duration) {
+
+        if let Some((at, _)) = first_duration
+            && let Some((label, mark)) = l.split_once("<t>  ")
+            && label.trim() == "Elapsed"
+        {
+            // The broom is anchored to the right, independently of the
+            // duration. Preserve its column when the clock gains a digit.
+            let room = line.chars().count().saturating_sub(at);
+            l = format!("{label}<t>{:>room$}", mark.trim_start());
+        } else if let (Some(w), Some((at, start))) = (width, first_duration) {
             let keep = w.saturating_sub(start + MAX_DURATION);
             l = l.chars().take(at + keep).collect();
         }
@@ -202,6 +211,11 @@ fn golden_normalization_does_not_depend_on_the_duration() {
         normalize(&clipped("0s"), Some(40)),
         normalize(&clipped("10ms"), Some(40))
     );
+    let elapsed = |time: &str| normalize(&format!("   Elapsed     {time:<56}▄▄██▄"), Some(80));
+
+    assert_eq!(elapsed("3s"), elapsed("120s"));
+    assert!(elapsed("3s").ends_with("▄▄██▄\n"));
+
     // Lines narrower than the screen keep their text.
     assert_eq!(normalize("took 3ms · done", Some(40)), "took <t> · done\n");
 }

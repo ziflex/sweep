@@ -95,8 +95,23 @@ Review stays read-only.
 
 These are Ratatui `TestBackend` frames from one synthetic fixture, typeset
 in a fixed grid. The captions sit outside the terminal. Actual fonts, ANSI
-colors and dimming vary. The retro themes also show a two-frame broom when
-there is room during an active initial scan. It conveys no progress estimate.
+colors and dimming vary.
+
+Midnight and Paper show a broom during the initial scan and at the top
+of Help when there are 10 × 5 spare cells in a region at least 64 columns
+wide. Long paths and waiting messages below the broom keep their full row.
+The broom gives no progress estimate.
+
+Sweep uses a static 96 × 96 PNG in recognized direct iTerm2 and WezTerm
+sessions. It checks `TERM_PROGRAM` and `TERM` without querying the terminal.
+iTerm2 keeps the resting block drawing if it ignores the image. WezTerm
+draws over a blank area so the blocks cannot show through the PNG. Sweep
+requires a numeric `WEZTERM_PANE` for this mode and fits the image to
+the cell grid, so its proportions depend on your font.
+
+Other terminals, detected multiplexers and SSH sessions use the block
+drawing. Its bristles move during the scan and pause while a slow read
+is listed.
 
 To inspect the original cell data, run
 `SWEEP_CAPTURE_THEMES=1 cargo test --locked --lib tui::sweep::tests::themes::explorer_and_confirmation -- --exact --nocapture`.

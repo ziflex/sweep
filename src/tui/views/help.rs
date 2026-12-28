@@ -326,7 +326,7 @@ impl Page {
         (height, self.0.len().saturating_sub(height))
     }
 
-    pub(super) fn render(&self, f: &mut Frame<'_>, t: Theme, area: Rect, scroll: usize) {
+    pub(super) fn render(&self, f: &mut Frame<'_>, t: Theme, area: Rect, scroll: usize) -> Rect {
         let r = centered(area, 100, area.height);
         let block = Block::bordered().title(" Help ");
         let inner = block.inner(r);
@@ -339,8 +339,7 @@ impl Page {
             .collect();
         t.clear(f, r);
         f.render_widget(Paragraph::new(lines).block(block), r);
-        if scroll == 0 {
-            super::broom(f, t, inner, false);
-        }
+
+        inner
     }
 }
