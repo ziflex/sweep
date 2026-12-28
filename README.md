@@ -10,7 +10,7 @@
 <h1 align="center">Explore disk usage on macOS and Linux</h1>
 
 <p align="center">
-  <a href="#install-from-source">Install</a> ·
+  <a href="#install">Install</a> ·
   <a href="#first-exploration">Quick start</a> ·
   <a href="#common-commands">Commands</a> ·
   <a href="docs/tui.md">Explorer guide</a> ·
@@ -28,51 +28,48 @@ and tool caches.
 `target/` folder for comparison. Only a separately confirmed
 [manual Sweep](#optional-permanent-deletion) can delete files.
 
-## Install from source
+## Install
 
-**Install directly from GitHub.** With Rust 1.100 or newer and your system's
-build tools, you can install the latest code from `main` without cloning the repo.
+Sweep runs on Apple silicon Macs and [Linux with glibc on x86-64 and arm64](docs/cli.md#linux).
+If you already have a `sweep` command, run `which -a sweep` and
+[identify its owner](docs/cli.md#installation) before changing it.
+
+### Cargo
+
+Cargo builds [`sweep-disk` from crates.io](https://crates.io/crates/sweep-disk)
+locally. You'll need Rust 1.100 or newer and your system's
+[native build tools](#install-from-source).
 
 ```sh
-cargo install --locked --git https://github.com/ziflex/sweep.git sweep-disk &&
+cargo install sweep-disk --locked
+```
+
+The `sweep-disk` package installs the `sweep` command. The crate named `sweep`
+is unrelated.
+
+### Homebrew
+
+**Upcoming. Use [Cargo](#cargo) for now.** Homebrew will install a
+[prebuilt release](#download-a-release) without Rust. It may ask for developer
+tools. The tap lives in this repository, so include the full URL.
+
+```sh
+brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&
+brew install ziflex/sweep/sweep
+```
+
+Prebuilt Linux binaries need system glibc 2.35 or later. Homebrew has its
+own [host requirements](https://docs.brew.sh/Support-Tiers#linux).
+
+### Check the installation
+
+```sh
 sweep version
 ```
 
-**New to Rust?** Start with the build tools for your system.
-
-- **macOS on Apple silicon** — Run `xcode-select --install` if you don't
-  already have Xcode or the Command Line Tools.
-- **Linux on x86-64 or arm64** — Install your distribution's C build tools
-  (on Debian or Ubuntu, run `sudo apt install build-essential`). Sweep needs
-  glibc and [Linux 5.8 or later with `openat2` and `statx` mount IDs](docs/cli.md#linux).
-
-Then install Rust and Cargo with [rustup](https://rustup.rs/), open a new
-terminal and run the commands above. If your shell can't find `sweep`, try
-`~/.cargo/bin/sweep version` and add `~/.cargo/bin` to your `PATH`.
-If you already have a `sweep` command, [identify its owner first](docs/cli.md#installation).
-
-<details>
-<summary>Install from a local checkout with the pinned Rust version</summary>
-
-You'll need Git and rustup. If you've already cloned Sweep, start at
-`rustup toolchain install` in the checkout to use the [pinned Rust version](rust-toolchain.toml).
-
-```sh
-git clone https://github.com/ziflex/sweep.git &&
-cd sweep &&
-rustup toolchain install &&
-cargo install --locked --path . &&
-sweep version
-```
-
-</details>
-
-Cargo lists the package as `sweep-disk` and installs the `sweep` command.
-To remove it, run `cargo uninstall sweep-disk`. Sweep isn't on crates.io yet.
-
-[Build and uninstall options](docs/cli.md#installation) ·
-[Homebrew](#homebrew) ·
-[Release archives](#download-a-release)
+See the [CLI guide](docs/cli.md#installation) for PATH conflicts, upgrades
+and removal. You can also [download and verify an archive](#download-a-release)
+or [build the development version](#development-builds).
 
 ## First exploration
 
@@ -232,46 +229,51 @@ Homebrew, which may have side effects.
 Sweep never requests elevated privileges. `Ctrl+C` stops an initial scan
 and can leave partial results. See [access limits and prompts](docs/accounting.md#access-errors-and-prompts).
 
-## Homebrew
+## Install from source
 
-One tap serves macOS on Apple silicon and Linux on x86-64 and arm64. It becomes
-available when a maintainer merges the first
-[Homebrew formula PR](docs/release-build.md#homebrew-publication) into `main`.
-Until `Formula/sweep.rb` appears there, use the [source install](#install-from-source).
-Each stable GitHub release can open a new PR. Holding or closing it leaves
-the tap on the previous version.
+For the [Cargo release](#cargo) or a development build, install the native
+build tools for your system.
 
-Once available, these commands install the [release archive](#download-a-release)
-for your computer. Use the full repository URL because the tap lives here.
+- **macOS on Apple silicon** — Run `xcode-select --install` if you don't
+  already have Xcode or the Command Line Tools.
+- **Linux on x86-64 or arm64** — Install your distribution's C build tools
+  (on Debian or Ubuntu, run `sudo apt install build-essential`). Sweep needs
+  glibc and [Linux 5.8 or later with `openat2` and `statx` mount IDs](docs/cli.md#linux).
+
+Then install Rust and Cargo with [rustup](https://rustup.rs/), open a new
+terminal and run the [Cargo command](#cargo). If your shell can't find
+`sweep`, try `~/.cargo/bin/sweep version` and add `~/.cargo/bin` to your
+`PATH`.
+
+### Development builds
+
+Cargo can install the latest code from `main` without a local checkout.
 
 ```sh
-brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&
-brew install ziflex/sweep/sweep &&
-sweep version &&
-brew test ziflex/sweep/sweep
+cargo install --locked --git https://github.com/ziflex/sweep.git sweep-disk &&
+sweep version
 ```
 
-- **Mac** — Apple silicon only. Homebrew refuses the formula on an Intel Mac.
-- **Linux** — glibc 2.35 or later and [kernel 5.8 or later](docs/cli.md#linux).
-  Homebrew itself [fully supports](https://docs.brew.sh/Support-Tiers#linux) only
-  newer systems, currently with glibc 2.39.
-- **Developer tools** — Homebrew asks for a C compiler, or Apple's command line
-  tools, although nothing is compiled.
+<details>
+<summary>Install from a local checkout with the pinned Rust version</summary>
 
-Use `brew update && brew upgrade ziflex/sweep/sweep` to upgrade. If
-`sweep version` shows another copy, check `which -a sweep`.
+You'll need Git and rustup. If you've already cloned Sweep, start at
+`rustup toolchain install` in the checkout to use the [pinned Rust version](rust-toolchain.toml).
 
-Homebrew checks the archive's digest. It cannot establish the publisher's
-identity. The macOS executable has only an ad hoc signature and lacks Apple
-notarization. If Gatekeeper blocks it, keep security settings and quarantine
-intact. [Uninstall the Homebrew copy](docs/cli.md#installation) and use the
-[source fallback at the release commit](#download-a-release).
-See the [CLI guide](docs/cli.md#installation) for upgrades and PATH conflicts.
+```sh
+git clone https://github.com/ziflex/sweep.git &&
+cd sweep &&
+rustup toolchain install &&
+cargo install --locked --path . &&
+sweep version
+```
+
+</details>
 
 ## Download a release
 
-Use the [source install](#install-from-source) unless a
-[GitHub Release](https://github.com/ziflex/sweep/releases) includes the
+To install without Cargo or Homebrew, choose a
+[GitHub Release](https://github.com/ziflex/sweep/releases) with the
 archive for your computer and `SHA256SUMS`.
 
 | Your computer | Archive |
@@ -282,7 +284,7 @@ archive for your computer and `SHA256SUMS`.
 
 On Linux, `uname -m` prints `x86_64` or `aarch64` and `getconf GNU_LIBC_VERSION`
 prints the glibc version. Linux also needs
-[kernel 5.8 or later](docs/cli.md#linux). Build from source on an older glibc.
+[kernel 5.8 or later](docs/cli.md#linux). On older glibc, try a [local Cargo build](#cargo).
 
 <details>
 <summary>Verify and install a release archive, or handle a Gatekeeper warning</summary>
@@ -356,7 +358,7 @@ cargo install --locked --path .
 
 The CLI is the supported product. Its Rust library is internal.
 
-Sweep **0.1.0** supports source builds on Apple silicon and
+Sweep **0.1.0** offers Cargo builds and release archives for Apple silicon Macs and
 [Linux with glibc on x86-64 and arm64](docs/cli.md#linux). Both platforms
 offer the explorer, reports and Cargo Review. Manual deletion has
 [additional filesystem requirements](#optional-permanent-deletion).
@@ -375,7 +377,7 @@ switch are macOS-specific. Linux reports availability through `statvfs`.
 
 | Linux limitation | What would close the gap |
 | --- | --- |
-| Release archives, and the Homebrew formula that installs them, need glibc 2.35 or later. There are no distribution packages. | Add and verify native distribution packages. Older glibc and musl need their own build and tests. |
+| Prebuilt release archives need glibc 2.35 or later. There are no distribution packages. | Add and verify native distribution packages. Older glibc and musl need their own build and tests. |
 | Each scan stays on its starting filesystem. Name each mount explicitly. | Define accounting for procfs and sysfs and verify mount boundaries before enabling cross-device traversal. |
 | Deletion requires local ext4. | Verify creation times, mount and subvolume identities and name rules on each additional filesystem. Extend the [safeguards](docs/execution.md#guarding-the-native-operation) and add confined native tests. |
 | A folder above the selection that reports a creation time of January 1, 1970 must be on ext4, or deletion stops before removing anything. | Establish how each additional filesystem assigns and reports creation times, then extend the [epoch rule](docs/execution.md#linux) and its confined native tests. |
