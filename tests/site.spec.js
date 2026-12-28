@@ -10,8 +10,12 @@ const mounts = [
 const cargo = 'cargo install sweep-disk --locked';
 const homebrew = 'brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&\nbrew install ziflex/sweep/sweep';
 const quickStart = 'sweep scan . --depth 1 --top 10\nsweep explore .';
-const copyCommands = [
+const installCommands = [
+  ['Copy Homebrew commands', homebrew],
   ['Copy Cargo command', cargo],
+];
+const copyCommands = [
+  ...installCommands,
   ['Copy version check', 'sweep version'],
   ['Copy quick start', quickStart],
 ];
@@ -54,11 +58,12 @@ for (const mount of mounts) {
       'https://crates.io/crates/sweep-disk');
     await expect(install.getByRole('link', { name: 'Installation guide' })).toHaveAttribute('href',
       'https://github.com/ziflex/sweep/blob/main/docs/cli.md#installation');
-    await expect(install).toContainText('Upcoming. Use Cargo for now.');
-    await expect(install.getByRole('button')).toHaveAccessibleName('Copy Cargo command');
-    const brewBox = install.locator('.command').filter({ hasText: homebrew });
-    await expect(brewBox).toBeVisible();
-    await expect(brewBox.locator('button')).toHaveCount(0);
+    await expect(install).not.toContainText('Upcoming');
+    await expect(install.getByRole('button')).toHaveCount(installCommands.length);
+    for (const [label, command] of installCommands) {
+      const box = install.locator('.command').filter({ hasText: command });
+      await expect(box.getByRole('button', { name: label })).toBeVisible();
+    }
     await page.locator('.pitch .quick').click();
     await expect(page).toHaveURL(mount + '#quick-start');
     await expect(page.locator('#quick-start')).toBeInViewport();
@@ -94,9 +99,9 @@ for (const mount of mounts) {
     await expect(page.locator('#install')).toBeInViewport();
     await expect(page.locator('.steps')).toContainText('Apple silicon Mac');
     await expect(page.locator('.steps')).toContainText('Linux with glibc (x86-64 and arm64)');
-    await expect(page.locator('.steps')).toContainText('Upcoming. Use Cargo for now.');
+    await expect(page.locator('.steps')).toContainText('prebuilt release without Rust');
     const commands = page.locator('.command code');
-    expect(await commands.allTextContents()).toEqual([cargo, homebrew, 'sweep version', quickStart]);
+    expect(await commands.allTextContents()).toEqual([homebrew, cargo, 'sweep version', quickStart]);
     for (const command of await commands.all()) {
       await command.selectText();
       expect(await page.evaluate(() => getSelection().toString())).toBe(await command.textContent());
@@ -130,6 +135,9 @@ test('keyboard copy writes only the selected command and restores its label', as
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.clock.install();
   await page.goto('./');
+  await page.getByRole('link', { name: 'Install Sweep', exact: true }).click();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Copy Homebrew commands' })).toBeFocused();
   await page.getByRole('link', { name: 'Rust', exact: true }).focus();
   await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: 'Copy Cargo command' })).toBeFocused();
