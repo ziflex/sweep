@@ -695,6 +695,15 @@ fn changes_protection_and_interruption() {
                     "before" => token.cancel(),
                     _ => {}
                 }
+
+                let changed_folder =
+                    matches!(case, "replace" | "substitute" | "missing" | "late" | "case");
+
+                if changed_folder {
+                    // Force a distinct stamp even on a coarse clock.
+                    continuation::touch_folder(&dir);
+                }
+
                 let report = dispatch(home, req, &token, |p| {
                     if p.phase == Phase::Removing && p.counts.removed == 1 {
                         match case {
@@ -706,12 +715,20 @@ fn changes_protection_and_interruption() {
                     }
                 });
                 let partial = matches!(case, "cancel" | "partial" | "during" | "edited");
-                assert!(report.stopped.is_some(), "{case}");
+
                 assert_eq!(report.partial(), partial, "{case}");
-                assert_eq!(report.unattempted().len(), if partial { 2 } else { 3 });
-                if case == "cancel" || case == "before" {
-                    assert_eq!(report.stopped.unwrap().1.error, Error::Cancelled);
+
+                if changed_folder {
+                    continuation::assert_skipped_folder(&report, case);
+                } else {
+                    assert!(report.stopped.is_some(), "{case}");
+                    assert_eq!(report.unattempted().len(), if partial { 2 } else { 3 });
+
+                    if case == "cancel" || case == "before" {
+                        assert_eq!(report.stopped.unwrap().1.error, Error::Cancelled);
+                    }
                 }
+
                 assert_eq!(a.try_exists().unwrap(), !partial);
                 assert_eq!(fs::read(control).unwrap(), b"unchanged");
                 assert!(dir.try_exists().unwrap());
@@ -1190,6 +1207,64 @@ fn permission_denial_boundaries() {
             continuation::boundaries(base, |home| scan(&[home], reader, 2));
         }
     });
+}
+
+#[test]
+fn changed_folder_below_epoch_ancestor_fits_three_descriptors() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    use std::os::fd::AsRawFd;
+
+    supervise(
+        "execute::fixtures::changed_folder_below_epoch_ancestor_fits_three_descriptors",
+        |home| {
+            let epoch = home.join("epoch");
+            let parent = epoch.join("parent");
+            let changed = parent.join("busy");
+            let later = parent.join("z");
+            fs::create_dir_all(&changed).unwrap();
+            fs::write(&later, b"reviewed").unwrap();
+            epoch_dir(&epoch, false);
+            let s = scan(&[home], Reader::Bulk, 1);
+            let req = request(&s, &[&changed, &later]).unwrap();
+            continuation::touch_folder(&changed);
+
+            // Only this single-case sandbox child gets the lower soft limit.
+            // Prove the fourth open fails before handing back three slots.
+            let slots = [(); 3].map(|_| fs::File::open(home).unwrap());
+            let limit = getrlimit(Resource::Nofile);
+            let current = Some(u64::try_from(slots[2].as_raw_fd()).unwrap() + 1);
+            setrlimit(Resource::Nofile, Rlimit { current, ..limit }).unwrap();
+            assert_eq!(
+                fs::File::open(home).unwrap_err().raw_os_error(),
+                Some(libc::EMFILE)
+            );
+            drop(slots);
+
+            let report = dispatch(home, req, &CancelToken::new(), |_| {});
+            setrlimit(Resource::Nofile, limit).unwrap();
+            assert_eq!(report.stopped, None);
+            assert_eq!(report.outcome(0).status(), Status::Skipped);
+            assert_eq!(report.outcome(1).status(), Status::Removed);
+            assert!(changed.is_dir());
+            assert!(!later.try_exists().unwrap());
+        },
+    );
+}
+
+#[test]
+fn changed_folders_preserve_unrelated_work() {
+    supervise(
+        "execute::fixtures::changed_folders_preserve_unrelated_work",
+        |base| {
+            for reader in [Reader::Bulk, Reader::Fstatat] {
+                continuation::changed_folders(
+                    base,
+                    |home| explorer(home, reader),
+                    |home| scan(&[home], reader, 2),
+                );
+            }
+        },
+    );
 }
 
 #[test]

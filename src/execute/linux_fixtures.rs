@@ -405,6 +405,17 @@ fn changes_protection_and_interruption() {
                     "before" => token.cancel(),
                     _ => {}
                 }
+
+                let changed_folder = matches!(
+                    case,
+                    "replace" | "substitute" | "missing" | "late" | "case" | "touched"
+                );
+
+                if changed_folder {
+                    // Force a distinct stamp even on a coarse clock.
+                    continuation::touch_folder(&dir);
+                }
+
                 let report = dispatch(&home, req, &token, |p| {
                     if p.phase == Phase::Removing && p.counts.removed == 1 {
                         match case {
@@ -416,21 +427,27 @@ fn changes_protection_and_interruption() {
                     }
                 });
                 let partial = matches!(case, "cancel" | "partial" | "during" | "edited" | "mode");
-                assert!(report.stopped.is_some(), "{case}");
+
                 assert_eq!(report.partial(), partial, "{case}");
-                assert_eq!(
-                    report.unattempted().len(),
-                    if partial { 2 } else { 3 },
-                    "{case}"
-                );
-                // A new, renamed or missing name also changes its parent's
-                // stamp, which is compared before the listing.
-                let error = report.stopped.unwrap().1.error;
-                if matches!(case, "cancel" | "before") {
-                    assert_eq!(error, Error::Cancelled);
+
+                if changed_folder {
+                    continuation::assert_skipped_folder(&report, case);
                 } else {
-                    assert_eq!(error, Error::Changed, "{case}");
+                    assert!(report.stopped.is_some(), "{case}");
+                    assert_eq!(
+                        report.unattempted().len(),
+                        if partial { 2 } else { 3 },
+                        "{case}"
+                    );
+                    let error = report.stopped.unwrap().1.error;
+
+                    if matches!(case, "cancel" | "before") {
+                        assert_eq!(error, Error::Cancelled);
+                    } else {
+                        assert_eq!(error, Error::Changed, "{case}");
+                    }
                 }
+
                 assert_eq!(a.try_exists().unwrap(), !partial, "{case}");
                 assert_eq!(fs::read(&control).unwrap(), b"unchanged");
                 assert!(dir.try_exists().unwrap());
@@ -796,6 +813,16 @@ fn permission_denial_boundaries() {
         "execute::linux_fixtures::permission_denial_boundaries",
         |base| {
             continuation::boundaries(base, |home| scan(&[home], 2));
+        },
+    );
+}
+
+#[test]
+fn changed_folders_preserve_unrelated_work() {
+    supervise(
+        "execute::linux_fixtures::changed_folders_preserve_unrelated_work",
+        |base| {
+            continuation::changed_folders(base, explorer, |home| scan(&[home], 2));
         },
     );
 }

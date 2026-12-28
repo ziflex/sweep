@@ -349,3 +349,233 @@ pub(super) fn boundaries(base: &Path, load: impl Fn(&Path) -> Arc<ScanResult>) {
     assert!(empty.is_dir());
     assert_eq!(identity(&kept), original);
 }
+
+pub(super) fn assert_skipped_folder(report: &Report, case: &str) {
+    assert_eq!(report.stopped, None, "{case}");
+    assert!(report.attempts().is_empty(), "{case}");
+    assert_eq!(
+        report.counts(),
+        Counts {
+            skipped: 3,
+            ..Counts::default()
+        },
+        "{case}"
+    );
+    assert!(
+        report
+            .entries()
+            .all(|(_, o)| matches!(o, Outcome::SkippedChange { .. }))
+    );
+}
+
+pub(super) fn touch_folder(path: &Path) {
+    let new_time =
+        fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(60);
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(new_time)
+        .unwrap();
+}
+
+// The user confirmed two roots. A nested folder changed while the
+// confirmation was on screen. Nothing under that folder may be dispatched.
+pub(super) fn changed_folders(
+    base: &Path,
+    explore: impl Fn(&Path) -> crate::tui::Harness,
+    load: impl Fn(&Path) -> Arc<ScanResult>,
+) {
+    use Status::{Kept, Removed, Skipped};
+
+    let tmp = tempfile::tempdir_in(base).unwrap();
+    let home = tmp.path();
+    let root = home.join("build");
+    let folder = root.join("busy");
+    let nested = folder.join("nested");
+    let leaf = nested.join("reviewed");
+    let late = folder.join("late");
+    let first = root.join("a");
+    let sibling = root.join("z");
+    let other = home.join("other");
+    fs::create_dir_all(&nested).unwrap();
+
+    for path in [&first, &leaf, &sibling, &other] {
+        fs::write(path, b"reviewed").unwrap();
+    }
+
+    let before = identity(&leaf);
+    let mut t = explore(home);
+    t.resize(220, 44);
+    mark(&mut t, &root);
+    mark(&mut t, &other);
+    t.chars("W");
+    assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+    fs::write(&late, b"new").unwrap();
+    touch_folder(&folder);
+    confirm(&mut t);
+    assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+    assert!(t.settle());
+
+    let r = t.app().sweep_receipt();
+    assert_eq!(r.stopped, None);
+    assert_eq!(
+        r.entries().map(|(_, o)| o.status()).collect::<Vec<_>>(),
+        [Removed, Skipped, Skipped, Skipped, Removed, Kept, Removed]
+    );
+    assert_eq!(r.attempts().len(), 3);
+    assert_eq!(identity(&leaf), before);
+    assert_eq!(fs::read(&leaf).unwrap(), b"reviewed");
+    assert_eq!(fs::read(&late).unwrap(), b"new");
+
+    for path in [&first, &sibling, &other] {
+        assert!(!path.try_exists().unwrap());
+    }
+
+    let fresh = t.app().result().unwrap();
+    let remaining = fresh
+        .entry_points()
+        .find(root.as_os_str().as_bytes())
+        .unwrap();
+    assert_eq!(t.app().selection.set, [remaining].into());
+    let screen = t.render();
+
+    for text in [
+        "Partially completed",
+        "3 confirmed removed · 0 failed calls · 3 skipped · 1 kept · 0 uncertain · 0 unattempted",
+        "Changed folder skipped",
+        "build/busy",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+
+    t.key(KeyCode::Esc);
+    t.chars("V");
+    assert_eq!(t.render().split("\n\n").next(), screen.split("\n\n").next());
+    drop(t);
+
+    // Every remaining root has changed. This is neither a successful
+    // cleanup nor a failed call. All the original marks must survive.
+    let empty = home.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let mut t = explore(home);
+    mark(&mut t, &root);
+    mark(&mut t, &empty);
+    t.chars("W");
+    assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+    touch_folder(&root);
+    touch_folder(&empty);
+    confirm(&mut t);
+    assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+    assert!(t.settle());
+    assert!(t.app().sweep_receipt().attempts().is_empty());
+    assert_eq!(t.app().selection.set.len(), 2);
+    let screen = t.render();
+    assert!(screen.contains("No entries removed"), "{screen}");
+    assert!(screen.contains("2 changed folders skipped"), "{screen}");
+    assert!(empty.is_dir());
+    assert_eq!(fs::read(&late).unwrap(), b"new");
+    drop(t);
+
+    directory_changes(base, load);
+}
+
+fn directory_changes(base: &Path, load: impl Fn(&Path) -> Arc<ScanResult>) {
+    use Status::{Removed, Skipped, Unattempted};
+
+    for case in ["root", "final", "parent", "replacement", "mode", "account"] {
+        let tmp = tempfile::tempdir_in(base).unwrap();
+        let root = tmp.path();
+        let home = root.join("accounts/home");
+        let folder = root.join("busy");
+
+        // For a replacement, bind a different parent first so the entry
+        // identity check itself has to catch the substitution.
+        let first = if case == "replacement" {
+            home.join("anchor")
+        } else {
+            root.join("a")
+        };
+
+        let child = folder.join("child");
+        let last = root.join("z");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&folder).unwrap();
+        // A 0066 umask would otherwise start the mode case at its final 0711.
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for path in [&first, &child, &last] {
+            fs::write(path, b"reviewed").unwrap();
+        }
+
+        let req = request(&load(root), &[&first, &folder, &last]).unwrap();
+        let mut injected = false;
+        let r = dispatch(&home, req, &CancelToken::new(), |p| {
+            if p.phase != Phase::Removing
+                || injected
+                || p.counts.removed != 1 + usize::from(case == "final")
+            {
+                return;
+            }
+
+            injected = true;
+
+            match case {
+                "parent" => touch_folder(root),
+                "replacement" => {
+                    let saved = root.join("saved");
+                    fs::rename(&folder, &saved).unwrap();
+                    let original = fs::metadata(&saved).unwrap();
+                    fs::create_dir(&folder).unwrap();
+                    fs::set_permissions(&folder, original.permissions()).unwrap();
+                    let replacement = fs::metadata(&folder).unwrap();
+                    assert_eq!(replacement.mode(), original.mode());
+                    assert_ne!(replacement.ino(), original.ino());
+                }
+                "mode" => fs::set_permissions(&folder, fs::Permissions::from_mode(0o711)).unwrap(),
+                "account" => {
+                    fs::rename(&home, folder.join("saved")).unwrap();
+                    fs::create_dir(&home).unwrap();
+                }
+                _ => {}
+            }
+
+            touch_folder(&folder);
+        });
+        assert!(injected);
+        assert!(!first.try_exists().unwrap());
+        assert!(folder.is_dir());
+
+        let expected = match case {
+            "root" => [Removed, Skipped, Skipped, Removed],
+            "final" => [Removed, Removed, Skipped, Removed],
+            _ => [Removed, Unattempted, Unattempted, Unattempted],
+        };
+
+        assert_eq!(
+            r.entries().map(|(_, o)| o.status()).collect::<Vec<_>>(),
+            expected,
+            "{case}"
+        );
+        assert_eq!(r.stopped.is_none(), expected[3] == Removed, "{case}");
+
+        if let Some((_, stop)) = r.stopped {
+            let reason = if case == "account" {
+                Error::Protected
+            } else {
+                Error::Changed
+            };
+
+            assert_eq!(stop.error, reason, "{case}");
+            assert_eq!(
+                matches!(stop.source, CheckSource::Enclosing(_)),
+                case == "parent",
+                "{case}"
+            );
+        }
+
+        assert_eq!(last.try_exists().unwrap(), expected[3] != Removed);
+        assert_eq!(
+            child.try_exists().unwrap(),
+            !matches!(case, "final" | "replacement")
+        );
+    }
+}

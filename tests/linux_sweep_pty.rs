@@ -299,8 +299,8 @@ fn release_smoke() {
         s.wait("[ Cancel ]    Delete");
         s.wait("Pause builds and file syncing first.");
         s.wait("A stop won't undo earlier deletions.");
-        s.wait("If access is denied, Sweep may keep");
-        s.wait("that branch and delete other entries.");
+        s.wait("Sweep may skip changed folders or");
+        s.wait("denied items and delete other entries.");
         s.resize(120, 24);
         s.wait("Pause builds and file syncing first. A stop won't undo earlier deletions.");
         s.sync();

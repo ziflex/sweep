@@ -401,7 +401,10 @@ fn repeated_denials_group_examples_without_entering_skipped_trees() {
     t.key(KeyCode::Esc);
     t.resize(40, 10);
     prompt(&mut t);
-    assert!(t.render().contains("that branch and delete other entries."));
+    assert!(
+        t.render()
+            .contains("denied items and delete other entries.")
+    );
     t.key(KeyCode::End);
     assert!(t.render().contains("/r/build"));
     t.key(KeyCode::Enter);

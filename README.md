@@ -197,10 +197,12 @@ See [Linux operation](docs/execution.md#linux-operation).
 3. **Cancel** starts focused. Press `Esc` to cancel. To delete permanently,
    use → or `Tab` to focus **Delete**, wait for that focus to appear, then
    press `Enter`.
-4. If a removal is denied and Sweep verifies that the original entry
-   remains, it keeps the affected branch and can still delete other
-   confirmed entries. Check **Partially completed** for the paths and
-   reasons. Other errors or uncertainty stop the batch.
+4. If a folder's timestamps have changed but Sweep still verifies the
+   folder and its surroundings, it skips that folder and continues outside
+   it. A verified permission denial also leaves the affected branch in
+   place. Check the report for skipped paths and reasons. A detected
+   replacement of the folder, a failed parent check or an uncertain
+   removal still stops the batch.
 5. Press `x` to request a stop. An operation in progress may finish.
    Earlier deletions are permanent. An uncertain result can mean an entry
    was deleted even if the report confirms zero removals.

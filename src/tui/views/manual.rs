@@ -10,16 +10,15 @@ pub(in crate::tui) fn manual_width(width: u16) -> usize {
 
 fn caution(width: u16) -> &'static [&'static str] {
     const FULL: &str = "Pause builds and file syncing first. A stop won't undo earlier deletions.";
-    const BRANCH: &str =
-        "If access is denied, Sweep may keep that branch and delete other entries.";
+    const BRANCH: &str = "Sweep may skip changed folders or denied items and delete other entries.";
     if manual_width(width) >= FULL.len().max(BRANCH.len()) {
         &[FULL, BRANCH]
     } else {
         &[
             "Pause builds and file syncing first.",
             "A stop won't undo earlier deletions.",
-            "If access is denied, Sweep may keep",
-            "that branch and delete other entries.",
+            "Sweep may skip changed folders or",
+            "denied items and delete other entries.",
         ]
     }
 }

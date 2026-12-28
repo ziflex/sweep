@@ -72,6 +72,7 @@ pub(crate) enum Status {
 pub(crate) enum Outcome {
     Attempted(Attempt),
     Skipped { denied: NodeId },
+    SkippedChange { folder: NodeId },
     Kept { survivor: NodeId },
     // A panic in apply can lose a return. It cannot establish no dispatch.
     Interrupted,
@@ -82,7 +83,7 @@ impl Outcome {
     pub(crate) fn status(self) -> Status {
         match self {
             Self::Attempted(a) => a.status(),
-            Self::Skipped { .. } => Status::Skipped,
+            Self::Skipped { .. } | Self::SkippedChange { .. } => Status::Skipped,
             Self::Kept { .. } => Status::Kept,
             Self::Interrupted => Status::Uncertain,
             Self::Unattempted => Status::Unattempted,
@@ -160,7 +161,8 @@ impl Report {
     }
 
     pub(crate) fn partial(&self) -> bool {
-        self.counts.removed != 0 && (self.stopped.is_some() || self.counts.failed != 0)
+        self.counts.removed != 0
+            && (self.stopped.is_some() || self.counts.removed != self.outcomes.len())
     }
 
     #[cfg(test)]

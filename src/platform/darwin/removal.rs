@@ -308,6 +308,8 @@ impl Native {
         )?;
         *source = CheckSource::Entry;
         let m = checked_entry(&fd, &name, n, expected.dev, || check(cancel))?;
+        let mut changed = false;
+
         if n.is_dir() {
             check(cancel)?;
             let child = fs::openat(
@@ -339,11 +341,20 @@ impl Native {
             } else {
                 reviewed_stamp(n, vol)
             };
-            if stamp(m, vol) != expected_dir {
-                return Err(Error::Changed);
-            }
 
-            if purpose != BindingCheck::Verify {
+            if stamp(m, vol) != expected_dir {
+                // Never reuse the new stamp or inspect children of a stale
+                // folder. Only a stable time difference can isolate it.
+                if purpose == BindingCheck::Verify
+                    || object(m).weak()
+                    || m.mode != expected_dir.mode
+                    || vol != expected_dir.volume
+                {
+                    return Err(Error::Changed);
+                }
+
+                changed = true;
+            } else if purpose != BindingCheck::Verify {
                 let removing = purpose == BindingCheck::Remove;
 
                 #[cfg(test)]
@@ -357,7 +368,7 @@ impl Native {
             }
 
             check(cancel)?;
-            if stamp(stat(&child)?, vol) != expected_dir {
+            if stamp(stat(&child)?, vol) != stamp(m, vol) {
                 return Err(Error::Changed);
             }
         } else {
@@ -375,6 +386,15 @@ impl Native {
                 return Err(Error::Changed);
             }
         }
+
+        if changed {
+            // The child has closed. Checking an epoch ancestor can require
+            // two more descriptors in addition to the held parent.
+            check(cancel)?;
+            self.verify_account()?;
+            self.verify_chain(scan, n, parent, true, source, cancel)?;
+        }
+
         check(cancel)?;
         *source = CheckSource::Enclosing(n.parent());
         verify_path(&fd, parent)?;
@@ -398,6 +418,10 @@ impl Native {
         // publish verified stamps, including for a newly entered directory.
         if first_binding {
             self.parents.insert(parent_key, current);
+        }
+
+        if changed {
+            return Err(Error::VerifiedDirectoryChange);
         }
 
         if n.is_dir() && purpose == BindingCheck::Enter {

@@ -231,6 +231,7 @@ fn reason(err: engine::Error, protection: engine::Protection) -> String {
         Incomplete => "Incomplete scan or identity evidence. Rescan before retrying",
         UnverifiedEpoch => "Creation time missing or epoch unverified",
         Changed => "The entry, parent or spelling changed. Rescan before retrying",
+        VerifiedDirectoryChange => "Folder timestamps changed. Review the refreshed scan",
         Overlap => "Two marks reach one location by different paths. Unmark one and review again",
         Unexpected => "Directory contents changed. Rescan before retrying",
         Protected => "Protected location, home directory or account restriction",
@@ -454,6 +455,7 @@ impl Diagnostics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
     Completed,
+    Skipped,
     Partial,
     PartiallyUncertain,
     Uncertain,
@@ -468,6 +470,7 @@ impl Outcome {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Completed => "Removal complete",
+            Self::Skipped => "No entries removed",
             Self::Partial => "Partially completed",
             Self::PartiallyUncertain => "Partially completed · uncertain effect",
             Self::Uncertain => "Uncertain effect",
@@ -503,9 +506,10 @@ impl Record {
                 Outcome::Uncertain
             }
         } else if r.stopped.is_none() {
-            match (c.failed, c.removed) {
-                (0, _) => Outcome::Completed,
-                (_, 0) => Outcome::Failed,
+            match (c.failed, c.skipped, c.removed) {
+                (0, 0, _) => Outcome::Completed,
+                (0, _, 0) => Outcome::Skipped,
+                (_, _, 0) => Outcome::Failed,
                 _ => Outcome::Partial,
             }
         } else if r.partial() {
@@ -581,9 +585,21 @@ impl Record {
         // of each here. The paged operation list has the full evidence.
         let mut denials = std::collections::BTreeMap::new();
 
-        if r.counts().failed != 0 || r.counts().uncertain != 0 {
+        let mut changes = 0;
+        let mut example = None;
+        let mut last = None;
+        let counts = r.counts();
+
+        if counts.failed != 0 || counts.uncertain != 0 || counts.skipped != 0 {
             for (id, result) in r.entries() {
                 match result {
+                    // Each skipped subtree occupies consecutive slots, even
+                    // when cancellation leaves its last slot unattempted.
+                    engine::Outcome::SkippedChange { folder } if last != Some(folder) => {
+                        changes += 1;
+                        example.get_or_insert(folder);
+                        last = Some(folder);
+                    }
                     engine::Outcome::Attempted(a) if result.status() == engine::Status::Denied => {
                         if let Err(errno) = a.call {
                             denials.entry(errno).or_insert((0usize, id)).0 += 1;
@@ -619,6 +635,22 @@ impl Record {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        if let Some(folder) = example {
+            if !detail.is_empty() {
+                detail.push_str(" · ");
+            }
+
+            let name = path(r.request.scan(), folder);
+
+            if changes == 1 {
+                detail.push_str(&format!("Changed folder skipped · {name}"));
+            } else {
+                detail.push_str(&format!(
+                    "{changes} changed folders skipped · example {name}"
+                ));
             }
         }
 
@@ -732,6 +764,13 @@ impl Record {
             }
             engine::Outcome::Skipped { denied } => {
                 line.push_str(&format!(" · same branch as {}", path(scan, denied)));
+            }
+            engine::Outcome::SkippedChange { folder } => {
+                if id == folder {
+                    line.push_str(" · folder timestamps changed");
+                } else {
+                    line.push_str(&format!(" · inside changed folder {}", path(scan, folder)));
+                }
             }
             engine::Outcome::Kept { survivor } => {
                 line.push_str(&format!(" · contains {}", path(scan, survivor)));

@@ -321,3 +321,106 @@ fn progress_panic_preserves_the_receipt() {
         }
     }
 }
+
+#[test]
+fn only_verified_folder_changes_skip_the_reviewed_subtree() {
+    let change = Error::VerifiedDirectoryChange;
+    let mut fake = Fake {
+        reject_check: Some((DIR, BindingCheck::Enter, change)),
+        ..Fake::default()
+    };
+    let r = script(ready(), &mut fake);
+    verify(&r, &[Skipped, Skipped, Skipped, Removed], &fake, &[Z]);
+    assert!(r.partial());
+    assert_eq!(r.stopped, None);
+    assert_eq!(
+        fake.trace,
+        [
+            Visit::Begin,
+            Visit::Enter(DIR),
+            Visit::Verify(Z),
+            Visit::Remove(Z)
+        ]
+    );
+
+    for i in 0..3 {
+        assert_eq!(r.outcome(i), Outcome::SkippedChange { folder: DIR });
+    }
+
+    // No other context can turn this into a continuation.
+    let enclosing = InspectionFailure {
+        source: CheckSource::Enclosing(Some(DIR)),
+        error: change,
+    };
+
+    for (id, failure) in [(A, change.into()), (DIR, enclosing)] {
+        let mut fake = Fake {
+            reject: Some((id, failure)),
+            ..Fake::default()
+        };
+        fake.scripted.insert(
+            B,
+            Attempt {
+                call: Ok(()),
+                observed: Observation::Absent,
+                uncertainty: None,
+            },
+        );
+        let r = script(ready(), &mut fake);
+        assert_eq!(r.stopped, Some((Some(id), failure)));
+        assert_eq!(r.outcome(3), Outcome::Unattempted);
+        assert!(!fake.trace.contains(&Visit::Verify(Z)));
+    }
+
+    let mut fake = Fake {
+        reject_check: Some((DIR, BindingCheck::Verify, change)),
+        ..Fake::default()
+    };
+    fake.scripted.insert(A, denied(libc::EPERM));
+    let r = script(ready(), &mut fake);
+    assert_eq!(r.stopped, Some((Some(DIR), change.into())));
+    verify(
+        &r,
+        &[Denied, Skipped, Unattempted, Unattempted],
+        &fake,
+        &[A],
+    );
+}
+
+#[test]
+fn skipped_folder_preserves_cancellation_and_subsequent_stops() {
+    let token = CancelToken::new();
+    let req = ready();
+    let selected = req.selected.clone();
+    let mut fake = Fake {
+        reject_check: Some((DIR, BindingCheck::Enter, Error::VerifiedDirectoryChange)),
+        ..Fake::default()
+    };
+    let r = run(
+        AuthorizedRequest::fixture(req),
+        &selected,
+        &mut fake,
+        &token,
+        |p| {
+            if p.phase == Phase::Removing && p.counts.skipped == 1 {
+                token.cancel();
+            }
+        },
+    );
+    assert_eq!(r.stopped, Some((Some(B), Error::Cancelled.into())));
+    verify(
+        &r,
+        &[Skipped, Unattempted, Unattempted, Unattempted],
+        &fake,
+        &[],
+    );
+
+    let mut fake = Fake {
+        reject_check: Some((DIR, BindingCheck::Enter, Error::VerifiedDirectoryChange)),
+        reject: Some((Z, Error::Changed.into())),
+        ..Fake::default()
+    };
+    let r = script(ready(), &mut fake);
+    assert_eq!(r.stopped, Some((Some(Z), Error::Changed.into())));
+    verify(&r, &[Skipped, Skipped, Skipped, Unattempted], &fake, &[]);
+}

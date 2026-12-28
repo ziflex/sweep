@@ -654,8 +654,10 @@ execute::tests::component_and_protection_boundaries
 execute::tests::continuation::cancellation_and_uncertainty_after_a_denial_prevent_further_dispatch
 execute::tests::continuation::independent_roots_and_denied_directory_calls_are_isolated
 execute::tests::continuation::inspection_and_later_drift_still_stop_the_batch
+execute::tests::continuation::only_verified_folder_changes_skip_the_reviewed_subtree
 execute::tests::continuation::only_verified_permission_denials_continue
 execute::tests::continuation::progress_panic_preserves_the_receipt
+execute::tests::continuation::skipped_folder_preserves_cancellation_and_subsequent_stops
 execute::tests::distinguish_failure_and_uncertain_success
 execute::tests::every_root_is_checked_before_the_first_step
 execute::tests::exact_namespace_and_postorder
@@ -686,6 +688,7 @@ platform::account::tests::database_home_is_absolute_and_unknown_ids_have_none
 platform::linux::removal::tests::restricted_accounts_and_relative_homes_get_no_backend
 
 native removal-fixtures Re-executes the test binary under Landlock and removes real entries on ext4; the mount cases need privileged fixtures and a controller for the transition. Portable coverage: manual-removal, native-policy, mount-paths and linux-removal.
+execute::linux_fixtures::changed_folders_preserve_unrelated_work
 execute::linux_fixtures::changes_protection_and_interruption
 execute::linux_fixtures::direct_roots_verify_parent_before_first_effect
 execute::linux_fixtures::interactive_changed_ancestor

@@ -479,11 +479,11 @@ fn confirmation_footer_owns_the_last_two_rows() {
                 "{frame}"
             );
             assert!(
-                frame.contains("If access is denied, Sweep may keep"),
+                frame.contains("Sweep may skip changed folders or"),
                 "{frame}"
             );
             assert!(
-                frame.contains("that branch and delete other entries."),
+                frame.contains("denied items and delete other entries."),
                 "{frame}"
             );
             let end = if w < 75 { 3 } else { 2 };
@@ -512,7 +512,7 @@ fn preview_pages_and_large_counters_preserve_both_choices() {
     let last = t.render();
     assert!(last.contains("Pause builds and file syncing first."));
     assert!(last.contains("A stop won't undo earlier deletions."));
-    assert!(last.contains("that branch and delete other entries."));
+    assert!(last.contains("denied items and delete other entries."));
     assert!(last.lines().nth(8).unwrap().ends_with("4 / 5"));
     t.resize(80, 24);
     assert!(t.render().lines().nth(22).unwrap().ends_with("1 / 4"));
