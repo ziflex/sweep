@@ -1,12 +1,12 @@
 //! The overview: scan totals, volumes and the requested locations.
 
 use super::explorer::{Cols, SIZE_W, sel_mark};
-use super::{Theme, completeness};
+use super::{Theme, completeness, footer};
 use crate::platform::Volume;
 use crate::report::{self, format_bytes, format_ucount};
 use crate::storage::RootStatus;
 use crate::tui::app::{App, Loaded, OverviewRow};
-use crate::tui::text;
+use crate::tui::{Scope, text};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -20,29 +20,8 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
     let Some(d) = app.data.as_ref() else { return };
     let w = body.width as usize;
     let res = &d.result;
-    let title = if d.default_targets() {
-        let count = if app.provisional() {
-            "shown"
-        } else {
-            "present"
-        };
-        let absent = if d.not_present.is_empty() {
-            String::new()
-        } else {
-            format!(", {} absent", d.not_present.len())
-        };
-        format!(" Default targets ({} {count}{absent})", d.rows.len())
-    } else {
-        format!(" Requested locations ({})", d.rows.len())
-    };
-    let tag = completeness(app)
-        .map(|(s, _)| format!("  {s}"))
-        .unwrap_or_default();
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(title, t.bold()),
-            Span::styled(tag, t.warn()),
-        ])),
+        Paragraph::new(scope_line(d, t, context.width.into())),
         context,
     );
 
@@ -58,7 +37,7 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
                 format_ucount(tot.dirs)
             )
         } else {
-            " Entry counts and sizes need a fresh scan".into()
+            " Counts and sizes need a fresh scan".into()
         };
         let sizes = if measured {
             let unique = if d.projection.unique_pending() {
@@ -74,43 +53,23 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         } else {
             String::new()
         };
+
+        let source = match completeness(app) {
+            Some((tag, _)) => Line::styled(format!(" Prior scan · {tag}"), t.warn()),
+            None => Line::styled(" Based on the previous scan and report", t.dim()),
+        };
+
         vec![
             Line::raw(summary),
             Line::raw(sizes),
-            Line::styled(" Based on the previous scan and report", t.dim()),
+            source,
             Line::styled(exclusions(d), t.dim()),
         ]
     } else {
-        let info = res.info();
-        let state = if info.interrupted {
-            (
-                "INTERRUPTED: partial result, figures are lower bounds".to_string(),
-                true,
-            )
-        } else if !d.complete() {
-            (
-                format!(
-                    "INCOMPLETE: {}; ≥ marks lower bounds",
-                    incomplete_reasons(d)
-                ),
-                true,
-            )
-        } else {
-            ("complete".to_string(), false)
-        };
         let (volume, note) = volume_lines(d, w, t, app.platform);
+
         vec![
-            Line::from(vec![
-                Span::raw(format!(
-                    " Scanned {} entries in {} · ",
-                    format_ucount(tot.entries()),
-                    crate::report::units::go_duration(crate::report::units::round_ns(
-                        u64::try_from(info.duration.as_nanos()).unwrap_or(u64::MAX),
-                        10_000_000,
-                    ))
-                )),
-                Span::styled(state.0, if state.1 { t.warn() } else { t.dim() }),
-            ]),
+            coverage_line(d, lb, w, t),
             Line::from(Span::raw(text::fit(
                 &format!(
                     " Allocated {} · logical {} · unique {} · {} files · {} dirs (overlaps counted once)",
@@ -135,13 +94,17 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         ..Cols::for_width(w, true)
     };
     let colh = Rect::new(body.x, body.y + HEADER_LINES as u16, body.width, 1);
-    f.render_widget(
-        Paragraph::new(Span::styled(
-            text::fit(&cols.header(w, "Location"), w).into_owned(),
-            t.dim(),
-        )),
-        colh,
-    );
+    let headings = cols.header(w, "Location");
+    let left = Line::styled(headings.trim_end().to_owned(), t.dim());
+    let hint = "Scan elsewhere · sweep explore PATH";
+
+    let hint = if left.width() + 2 + text::width(hint) <= w {
+        hint
+    } else {
+        "? for scan tips"
+    };
+
+    f.render_widget(Paragraph::new(footer::right(left, hint.into(), w, t)), colh);
     let list_y = body.y + HEADER_LINES as u16 + 1;
     let list = Rect::new(
         body.x,
@@ -172,6 +135,97 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         .map(|(i, row)| row_line(app, d, t, row, base, cols, w, c.offset + i == c.index))
         .collect();
     f.render_widget(Paragraph::new(lines), list);
+}
+
+/// A pending directory rescan can have a different scope from the visible rows.
+fn scope_line(d: &Loaded, t: Theme, w: usize) -> Line<'static> {
+    let roots = d.result.roots();
+
+    let title = match &d.request.scope {
+        Scope::Defaults => {
+            let count = if d.projection.active()
+                || roots
+                    .iter()
+                    .any(|r| matches!(r.status, RootStatus::Inaccessible | RootStatus::NotScanned))
+            {
+                "shown"
+            } else {
+                "present"
+            };
+
+            let absent = if d.not_present.is_empty() {
+                String::new()
+            } else {
+                format!(", {} absent", d.not_present.len())
+            };
+
+            format!(" Default targets ({} {count}{absent})", d.rows.len())
+        }
+        Scope::Home(_) => " Home directory".into(),
+        Scope::Paths(_) if roots.len() == 1 => " Selected path".into(),
+        Scope::Paths(_) => format!(" Selected paths ({})", roots.len()),
+    };
+
+    let mut line = Line::from(Span::styled(title, t.bold()));
+
+    if d.projection.active() {
+        return line;
+    }
+
+    let entries = d.result.totals().entries();
+
+    let count = if entries == 1 {
+        " · 1 entry".to_string()
+    } else {
+        format!(" · {} entries", format_ucount(entries))
+    };
+
+    if line.width() + text::width(&count) > w {
+        return line;
+    }
+
+    line.push_span(count);
+
+    if w >= 60 {
+        let elapsed = report::units::go_duration(report::units::round_ns(
+            u64::try_from(d.result.info().duration.as_nanos()).unwrap_or(u64::MAX),
+            10_000_000,
+        ));
+
+        if line.width() + 4 + text::width(&elapsed) <= w {
+            line.push_span(format!(" in {elapsed}"));
+        }
+    }
+
+    line
+}
+
+fn coverage_line(d: &Loaded, incomplete: bool, w: usize, t: Theme) -> Line<'static> {
+    let mut status = if d.result.info().interrupted {
+        " PARTIAL: interrupted".to_string()
+    } else if incomplete {
+        format!(" INCOMPLETE · {}", incomplete_reasons(d, w < 60))
+    } else {
+        " Complete for this scope".to_string()
+    };
+
+    let skipped = d.result.totals().skipped;
+
+    if skipped > 0 {
+        status.push_str(&format!(" · {} skipped", format_ucount(skipped)));
+    }
+
+    let (style, note) = if incomplete {
+        (t.warn(), " · ≥ marks lower bounds")
+    } else {
+        (t.plain(), " · Other locations may also use disk space")
+    };
+
+    if text::width(&status) + text::width(note) <= w {
+        status.push_str(note);
+    }
+
+    Line::styled(text::fit(&status, w).into_owned(), style)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -394,40 +448,47 @@ fn exclusions(d: &Loaded) -> String {
 }
 
 /// Why a (non-interrupted) result is incomplete, counted per cause.
-fn incomplete_reasons(d: &Loaded) -> String {
+fn incomplete_reasons(d: &Loaded, compact: bool) -> String {
     let tot = d.result.totals();
     let count = |st: RootStatus| d.result.roots().iter().filter(|r| r.status == st).count();
     let mut parts = Vec::new();
     let unread = tot.unreadable + tot.not_scanned;
-    if unread > 0 {
-        parts.push(format!(
-            "{} location{} could not be read",
-            format_ucount(unread),
-            if unread == 1 { "" } else { "s" }
-        ));
-    }
     let inaccessible = count(RootStatus::Inaccessible);
-    if inaccessible > 0 {
-        parts.push(format!(
-            "{inaccessible} requested location{} inaccessible",
-            plural_verb(inaccessible)
-        ));
+
+    let missing = if d.default_targets() {
+        0
+    } else {
+        count(RootStatus::Missing)
+    };
+
+    if unread > 0 {
+        let reason = if compact {
+            "unreadable"
+        } else if unread == 1 {
+            "location could not be read"
+        } else {
+            "locations could not be read"
+        };
+
+        parts.push(format!("{} {reason}", format_ucount(unread)));
     }
-    if !d.default_targets() {
-        let missing = count(RootStatus::Missing);
-        if missing > 0 {
-            parts.push(format!(
-                "{missing} requested location{} missing",
-                plural_verb(missing)
-            ));
+
+    for (n, reason) in [(inaccessible, "inaccessible"), (missing, "missing")] {
+        if n > 0 {
+            let noun = if compact {
+                ""
+            } else if n == 1 {
+                " requested location is"
+            } else {
+                " requested locations are"
+            };
+
+            parts.push(format!("{n}{noun} {reason}"));
         }
     }
+
     if parts.is_empty() {
         parts.push("some data could not be read".into());
     }
     parts.join(", ")
-}
-
-fn plural_verb(n: usize) -> &'static str {
-    if n == 1 { " is" } else { "s are" }
 }

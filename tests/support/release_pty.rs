@@ -377,11 +377,11 @@ fn smoke() {
         s.arm();
         s.key(b"\r", "4 confirmed removed");
         s.wait("Measurements refreshed");
-        s.key(b"\r", "Requested locations");
+        s.key(b"\r", "Selected path");
         s.key(b"\r", "keep");
         s.key(b"V", "4 confirmed removed");
         s.wait("1 Overview · Enter/Esc back · q quit");
-        s.key(b"1", "Requested locations");
+        s.key(b"1", "Selected path");
     });
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     assert!(!tree.try_exists().unwrap());
@@ -668,7 +668,7 @@ fn independent_and_nested_marks() {
         s.arm();
         s.key(b"\r", "258 confirmed removed");
         s.wait("Measurements refreshed");
-        s.key(b"\r", "Requested locations");
+        s.key(b"\r", "Selected path");
         s.key(b"\r", "survivor");
     });
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);

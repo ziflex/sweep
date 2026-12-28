@@ -63,7 +63,7 @@ fn overview_and_mark(t: &mut Harness) -> (Instant, Duration, Duration) {
     let overview = t.render();
     let first = start.elapsed();
     assert!(
-        overview.contains("Requested locations") && overview.contains("Estimated sizes"),
+        overview.contains("Selected path") && overview.contains("Estimated sizes"),
         "{overview}"
     );
     t.key(KeyCode::Enter);
@@ -596,6 +596,11 @@ fn removed_explicit_root_disappears_and_recreated_path_returns_unmarked() {
         t.key(KeyCode::Esc);
         assert_eq!(t.app().view, View::Overview);
         assert_eq!(t.app().list_len(), 1);
+        let frame = t.render();
+        assert!(
+            frame.contains("Selected paths (3)") && frame.contains("Estimated"),
+            "{frame}"
+        );
         let remaining = node(&t, "/other");
         assert_eq!(t.app().highlighted(), Some(remaining));
         let d = t.app().data.as_ref().unwrap();
@@ -612,6 +617,7 @@ fn removed_explicit_root_disappears_and_recreated_path_returns_unmarked() {
         assert_eq!(t.app().selection.set, [node(&t, "/other/stable")].into());
         t.chars("1");
         let overview = t.render();
+        assert!(overview.contains("Selected paths (3)"), "{overview}");
         assert_eq!(overview.contains("missing"), !recreate, "{overview}");
         assert_eq!(t.app().highlighted(), Some(node(&t, "/other")));
         assert_eq!(
@@ -628,7 +634,13 @@ fn removed_explicit_root_disappears_and_recreated_path_returns_unmarked() {
 
 #[test]
 fn volume_figures_require_a_fresh_lookup_after_manual_sweep() {
-    let Case { mut t, fs, .. } = case(Behavior::Remove, false);
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/build/output", 4096, 8192).file("/r/keep", 1, 1);
+    let mut cfg = config();
+    cfg.home = "/r".into();
+    cfg.request.scope = Scope::Home("/r".into());
+    let Case { mut t, .. } = configured_case(fs.clone(), Behavior::Remove, false, cfg);
+
     let reading = |generation, available| {
         Msg::Driver(DriverEvent::Volumes {
             generation,
@@ -646,15 +658,29 @@ fn volume_figures_require_a_fresh_lookup_after_manual_sweep() {
     let original = t.app().generation;
     t.send(reading(original, 762));
     t.chars("1");
+    let reads = fs.stats.reads.load(Ordering::SeqCst);
     assert!(t.render().contains("Free now 762 B"));
+    t.chars("?");
+    assert!(t.render().contains("sweep explore PATH"));
+    t.key(KeyCode::Esc);
+    assert_eq!(fs.stats.reads.load(Ordering::SeqCst), reads);
     t.chars("2");
     let mut gate = blocked(&mut t, &fs);
     t.render();
     t.chars("1");
-    let check = |t: &mut Harness| {
+
+    let check = |t: &mut Harness, estimates: bool| {
         t.send(reading(original, 762));
         t.send(reading(t.app().generation, 765));
         assert!(t.app().data.as_ref().unwrap().volumes.is_none());
+        let frame = t.render();
+        assert!(
+            frame.contains("Home directory") && !frame.contains("Complete for this scope"),
+            "{frame}"
+        );
+        assert_eq!(frame.contains("Estimated"), estimates, "{frame}");
+        assert_eq!(frame.contains("Allocated"), estimates, "{frame}");
+
         for key in ["", "?"] {
             t.chars(key);
             let frame = t.render();
@@ -670,22 +696,27 @@ fn volume_figures_require_a_fresh_lookup_after_manual_sweep() {
         }
         t.key(KeyCode::Esc);
     };
-    check(&mut t);
+
+    check(&mut t, true);
     t.chars("x");
     assert!(t.pump_until(WAIT, |a| a.report_state() == ReportState::Retry));
-    check(&mut t);
+    check(&mut t, false);
     let cancelled = t.app().generation;
     let mut retry = fs.gate_resolve("/r");
     gate.release();
     t.chars("r");
     retry.entered.recv_timeout(WAIT).unwrap();
-    check(&mut t);
+    check(&mut t, false);
     retry.release();
     assert!(t.settle());
     t.send(reading(cancelled, 762));
     assert!(!t.render().contains("762 B"));
     t.send(reading(t.app().generation, 753));
     let frame = t.render();
+    assert!(
+        frame.contains("Home directory") && frame.contains("Complete for this scope"),
+        "{frame}"
+    );
     assert!(
         frame.contains("Free now 753 B") && frame.contains("931 B"),
         "{frame}"

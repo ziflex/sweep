@@ -50,13 +50,13 @@ fn confirm(s: &mut Session) {
     s.wait(counts);
     wait_for_denial(s);
     s.wait("Measurements refreshed");
-    s.key(b"1", "Requested locations");
+    s.key(b"1", "Selected path");
     s.key(b"4", "1 selected (0 inside");
     s.wait("build");
     s.key(b"V", "Partially completed");
     s.wait(counts);
     wait_for_denial(s);
-    s.key(b"1", "Requested locations");
+    s.key(b"1", "Selected path");
 }
 
 fn wait_for_denial(s: &mut Session) {

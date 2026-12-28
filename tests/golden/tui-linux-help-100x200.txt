@@ -4,8 +4,12 @@
 │ Free now shows filesystem space available to your account.                                       │
 │ Space reserved for the superuser is in neither Free now nor Used.                                │
 │ User and group quotas are not reflected.                                                         │
+│ A complete scan can cover only part of a disk. To scan elsewhere, run                            │
+│ sweep --home  or  sweep explore PATH                                                             │
 │ /                                                                                                │
 │ Free now 195.0 GB of 500.0 GB                                                                    │
+│ Default targets are known locations. --home replaces them and can miss targets outside home.     │
+│ Skips include exclusions, filesystem boundaries and repeat visits. See e Diagnostics.            │
 │                                                                                                  │
 │ ↑/k ↓/j            move                                                                          │
 │ PgUp PgDn ^U ^D    page                                                                          │
@@ -76,10 +80,6 @@
 │ Unfinished marks stay only if verified at the same path. Check 4 then D for drops. Sweep never   │
 │ retries deletion automatically.                                                                  │
 │ Cargo Review stays read-only.                                                                    │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

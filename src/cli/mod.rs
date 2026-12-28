@@ -859,6 +859,8 @@ fn explorer_theme(getenv: &GetEnv, no_theme: bool) -> crate::tui::Theme {
 }
 
 fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Selection<'_>) -> Res {
+    use crate::tui::Scope;
+
     if l.follow_symlinks {
         return Err(usage(
             "--follow-symlinks is not available in this release: symbolic links are never followed",
@@ -876,7 +878,15 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
         None => 0,
     };
     let exclude = compile_exclude(d, l.exclude)?;
-    let roots = d.roots(selection)?;
+
+    let scope = match selection {
+        Selection::Defaults => {
+            d.home.require()?;
+            Scope::Defaults
+        }
+        Selection::Home => Scope::Home(d.home.require()?.to_owned()),
+        Selection::Paths(_) => Scope::Paths(d.roots(selection)?),
+    };
 
     if !d.interactive {
         return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
@@ -884,11 +894,6 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
     let provider = (d.provider)(l.metadata_backend).map_err(Fail::from)?;
     let engine = Engine::new(provider, workers);
 
-    let scope = if selection.is_default() {
-        crate::tui::Scope::Defaults
-    } else {
-        crate::tui::Scope::Paths(roots)
-    };
     let cfg = crate::tui::Config {
         request: crate::tui::ScanRequest {
             scope,
