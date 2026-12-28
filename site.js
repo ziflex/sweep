@@ -54,9 +54,9 @@ document.addEventListener('click', event => {
   if (!picker.contains(event.target)) setMenu(false);
 });
 
-for (const box of document.querySelectorAll('.command')) {
-  const copy = box.querySelector('button');
-  const code = box.querySelector('code');
+for (const copy of document.querySelectorAll('.command button')) {
+  const code = copy.closest('.command').querySelector('code');
+  const label = copy.textContent;
   copy.hidden = false;
   copy.setAttribute('aria-live', 'polite');
   let timer;
@@ -73,6 +73,6 @@ for (const box of document.querySelectorAll('.command')) {
       selection.addRange(range);
       copy.textContent = 'Copy manually';
     }
-    timer = setTimeout(() => { copy.textContent = 'Copy'; }, 3000);
+    timer = setTimeout(() => { copy.textContent = label; }, 3000);
   });
 }
