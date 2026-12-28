@@ -165,10 +165,16 @@ class Remote(unittest.TestCase):
             return dict(content=base64.b64encode(manifest.encode()).decode())
         if path.startswith("commits/"):
             sha = path.split("/")[-1]
-            login, parents, message = git(self.remote, "show", "-s", "--format=%cn%n%P%n%B",
-                                          sha).decode().rstrip().split("\n", 2)
-            return dict(committer=dict(login=login), parents=[dict(sha=s) for s in parents.split()],
-                        commit=dict(message=message))
+            author, committer, parents, message = git(
+                self.remote, "show", "-s", "--format=%an%n%cn%n%P%n%B", sha
+            ).decode().rstrip().split("\n", 3)
+            # GitHub signs the Actions bot's REST commits as web-flow.
+            signed = committer == BOT
+            verification = dict(verified=signed, reason="valid" if signed else "unsigned")
+            return dict(sha=sha, author=dict(login=author),
+                        committer=dict(login="web-flow" if signed else committer),
+                        parents=[dict(sha=s) for s in parents.split()],
+                        commit=dict(message=message, verification=verification))
         if path.startswith("actions/runs/"):
             match = re.fullmatch(r"actions/runs/(\d+)/attempts/(\d+)(/jobs\?per_page=100)?", path)
             self.assertIsNotNone(match, path)
@@ -379,6 +385,54 @@ class Baseline(Remote):
             self.propose()
         self.assertEqual(rev(self.remote, branch), self.main)
         self.assertFalse(self.writes)
+
+    def test_proposal_requires_bot_author_and_verified_signature(self):
+        self.propose()
+        head = self.pulls[1]["head"]["sha"]
+        commit = self.get(f"commits/{head}", False)
+        self.assertEqual(commit["committer"]["login"], "web-flow")
+        self.assertEqual(self.check(), "only=true\n")
+        writes = self.writes.copy()
+        direct = commit | dict(committer=dict(login=BOT))
+        with patch.object(pr, "api", return_value=direct):
+            self.assertEqual(pr.proposal_commit(head), direct)
+        for change in (dict(sha="a" * 40), dict(parents=commit["parents"] * 2),
+                       dict(author=None), dict(author=dict(login="maintainer")),
+                       dict(committer=None), dict(committer=dict(login="maintainer"))):
+            with self.subTest(change=change), patch.object(pr, "api", return_value=commit | change), \
+                    self.assertRaisesRegex(Failure, "automation commit"):
+                pr.proposal_commit(head)
+        for record in (commit, direct):
+            for proof in (None, {}, dict(verified=False, reason="unsigned"),
+                          dict(verified="true", reason="valid"), dict(verified=True, reason="invalid")):
+                with self.subTest(committer=record["committer"], proof=proof), \
+                        patch.dict(record["commit"], verification=proof), \
+                        patch.object(pr, "api", return_value=record), \
+                        self.assertRaisesRegex(Failure, "automation commit"):
+                    pr.proposal_commit(head)
+        self.assertEqual(self.writes, writes)
+
+    def test_interrupted_branch_with_stale_tooling_requires_maintainer_recovery(self):
+        self.deny.add("pulls")
+        with self.assertRaisesRegex(Failure, "permissions"):
+            self.propose()
+        self.deny.clear()
+        branch = "refs/heads/" + PREFIX + "0.9.0"
+        head = rev(self.remote, branch)
+        self.advance("scripts/homebrew_pr.py", b"updated tooling")
+        self.checkout()
+        writes = self.writes.copy()
+        with self.assertRaisesRegex(Failure, "tooling changed"):
+            self.propose(event="workflow_dispatch")
+        self.assertEqual(self.writes, writes)
+        self.assertEqual(rev(self.remote, branch), head)
+        self.assertFalse(self.pulls)
+        # Only the maintainer moves the unreviewed branch out of the way.
+        git(self.remote, "branch", "-m", PREFIX + "0.9.0", "archive/old-proposal")
+        self.propose(event="workflow_dispatch")
+        self.assertEqual(rev(self.remote, "archive/old-proposal"), head)
+        self.assertEqual(rev(self.remote, branch + "^"), self.main)
+        self.assertEqual(self.check(), "only=true\n")
 
 
 class Evidence(Remote):
