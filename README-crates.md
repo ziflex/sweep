@@ -7,23 +7,31 @@ Deletion is permanent, with no Trash or undo.
 
 ## Install from crates.io
 
-Once published, use Rust 1.100 or later with Cargo and a native linker.
+Use Rust 1.100 or later with Cargo and a native linker.
 On Apple silicon macOS install Xcode Command Line Tools. On glibc Linux
 (x86-64 or arm64) install your distribution's C build tools and use Linux
 5.8 or later with `openat2` and `statx` mount IDs.
 
+The `sweep-disk` package installs the `sweep` executable. The crate named
+`sweep` is unrelated. If you already have a `sweep` command, check
+`which -a sweep` and `cargo install --list`. Follow the
+[migration guide](https://github.com/ziflex/sweep/blob/main/docs/cli.md#installation)
+before replacing any copy.
+
 ```sh
 cargo install sweep-disk --locked
+```
+
+Check the installation and try Sweep in a small project directory.
+
+```sh
 sweep version
 sweep --help
 sweep scan . --depth 1
 sweep explore .
 ```
 
-To remove this package run `cargo uninstall sweep-disk`. If a command
-called `sweep` already exists, check `which -a sweep` and `cargo install --list`.
-Follow the [migration guide](https://github.com/ziflex/sweep/blob/main/docs/cli.md#installation)
-before replacing any copy.
+To remove this package run `cargo uninstall sweep-disk`.
 
 The supported product is the `sweep` CLI. Its Rust library is an
 implementation detail with no independent API stability guarantee.

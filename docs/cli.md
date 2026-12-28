@@ -6,81 +6,90 @@ after the command. Paths belong after a command such as `scan` or `explore`.
 
 ## Installation
 
-The [source install](../README.md#install-from-source) uses Cargo, a native
-linker and the pinned Rust toolchain on both macOS and Linux. If Cargo cannot
-find the requested toolchain, check that your `cargo` comes from rustup. If
-your shell cannot find `sweep`, put the installation root's `bin` directory
-on `PATH`.
+Sweep runs on Apple silicon Macs and [Linux with glibc](#linux) on x86-64
+and arm64. Choose [one installation method](../README.md#install).
+Run `sweep version` after installing or upgrading.
 
-From a checkout, use `cargo build --locked --release` to build
-`./target/release/sweep` or `cargo install --locked --path .` to install it.
-Check the build with `sweep version`.
+### Check which copy runs
 
-Use `cargo uninstall sweep-disk` for a Cargo installation. If you chose a custom
-root, supply the same `--root DIR` to install and uninstall. Building in the
-checkout alone does not install a command on your path.
+If you already have a `sweep` command, run `which -a sweep` before changing
+anything. This lists copies in PATH order. Check a known copy by running
+its full path with `version`. Leave unknown commands alone.
 
-Sweep is not on crates.io yet. Until this page gives a registry command, do
-not install a crate named `sweep-disk` from there. A checkout install already
-uses that package name. The command and Rust library are named `sweep`. Only
-the CLI is supported as a product.
+For Cargo, check `cargo install --list` (add `--root DIR` for a custom
+prefix). Match the package, source path or Git URL and its indented `sweep`
+executable to your installation. Only if you recognize an older
+ziflex/sweep checkout registered as `sweep`, run `cargo uninstall sweep`
+in that same prefix before migrating. The registry package named `sweep`
+is unrelated. If there's a conflict, install into a fresh `--root DIR`
+and run `DIR/bin/sweep` directly.
 
-Before migrating, check `which -a sweep` and `cargo install --list`
-(add `--root DIR` for a custom prefix). Match the listed package, source
-path or Git URL and its indented `sweep` executable to your earlier
-ziflex/sweep checkout. Only if it is that older package registered as
-`sweep`, run `cargo uninstall sweep` in the same prefix, then install the
-new package. The registry package named `sweep` is unrelated. Leave any
-unknown command, manual copy or Homebrew install alone. Use a fresh
-`--root DIR` and run `DIR/bin/sweep` if there is a conflict.
+### Cargo
 
-A [release archive](../README.md#download-a-release) needs no Rust. There is
-one for macOS on Apple silicon and one each for Linux on x86-64 and arm64,
-which need glibc 2.35 or later. Download the one for your computer and
-`SHA256SUMS`, run the [check for that archive](../README.md#download-a-release)
-before you extract it, and stop on anything but `OK`. A plain
-`-c SHA256SUMS` fails because the file also lists the archives you did not
-download. `INSTALL.txt` installs a manual copy in `~/.local/bin`.
-
-No archive carries a publisher signature. The macOS copy is not signed with a
-Developer ID or notarized, so Gatekeeper may block it. If it does, or if a
-Linux copy does not run on your system, remove it and use the source install
-at the commit that `INSTALL.txt` names. Never weaken security settings to
-run it.
-
-The [Homebrew tap](../README.md#homebrew) installs the same archives
-once a maintainer [merges its formula PR](release-build.md#homebrew-publication).
-Use the source install until the first merge. A pending or closed PR leaves
-the previous version in place, and release archives stay available either way.
-The tap lives in this repository, so give its URL when you add it:
+To install or upgrade from [crates.io](https://crates.io/crates/sweep-disk),
+use Rust 1.100 or later with Cargo and
+[native build tools](../README.md#install-from-source).
 
 ```sh
-brew tap ziflex/sweep https://github.com/ziflex/sweep.git
+cargo install sweep-disk --locked
+```
+
+Cargo builds `sweep-disk` locally and installs the `sweep` executable. The
+glibc 2.35 minimum for prebuilt archives doesn't apply to local builds.
+Linux still needs [kernel 5.8 or later with `openat2` and `statx` mount IDs](#linux).
+
+If your shell can't find `sweep`, try `~/.cargo/bin/sweep version` and add
+the installation root's `bin` directory to `PATH`. To remove the Cargo copy,
+run `cargo uninstall sweep-disk`. For a custom prefix, pass the same
+`--root DIR` to install, upgrade and uninstall.
+
+For [development builds](../README.md#development-builds) from a checkout,
+use rustup for the pinned toolchain. `cargo build --locked --release`
+creates `./target/release/sweep` without installing it on your path.
+Run `cargo install --locked --path .` to install the checkout.
+
+### Homebrew
+
+**Upcoming. Use [Cargo](#cargo) for now.** The tap will be available after
+a maintainer [merges the first formula](release-build.md#homebrew-publication).
+Include the repository URL because the tap lives in the Sweep repository.
+
+```sh
+brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&
 brew install ziflex/sweep/sweep
 ```
 
-The formula picks the package for macOS on Apple silicon, Linux on x86-64 or
-Linux on arm64. On anything else Homebrew stops before it downloads one, and
-it never builds Sweep from source instead. It asks for a C compiler (on macOS,
-Apple's command line tools) because the formula has no Homebrew bottle, but
-compiles nothing.
+Homebrew will install the prebuilt release for your platform. It may ask for a
+C compiler or Apple's Command Line Tools even though it doesn't compile
+Sweep. You don't need Rust.
 
-On Linux, the program uses your distribution's glibc, which must be 2.35 or
-later. [Homebrew's support tiers](https://docs.brew.sh/Support-Tiers#linux)
-are a separate matter. They currently ask for glibc 2.39, and on an older
-system Homebrew may install a glibc of its own. Sweep does not use that copy.
-If the installed program does not start, uninstall it and use the source install.
+The Linux archives require **system glibc 2.35 or later**. Sweep doesn't use
+the separate glibc that Homebrew may install.
+[Homebrew's Tier 1 Linux support](https://docs.brew.sh/Support-Tiers#linux)
+currently requires glibc 2.39 or later.
 
-To upgrade after a merge, run
-`brew update && brew upgrade ziflex/sweep/sweep`. Check it with
-`brew test ziflex/sweep/sweep` or run `"$(brew --prefix)/bin/sweep" version`.
-To remove it, run `brew uninstall ziflex/sweep/sweep`. Optionally remove
-the tap with `brew untap ziflex/sweep`.
+To upgrade, run `brew update && brew upgrade ziflex/sweep/sweep`.
+Check the Homebrew copy with `"$(brew --prefix)/bin/sweep" version` or
+`brew test ziflex/sweep/sweep`. To remove it, run
+`brew uninstall ziflex/sweep/sweep`. Optionally remove the tap with
+`brew untap ziflex/sweep`.
 
-Homebrew, manual and Cargo copies can coexist on your PATH. List them in the
-order the shell tries them with `which -a sweep`, and check the first with
-`sweep version`. Remove the manual copy with `rm "$HOME/.local/bin/sweep"`
-and the Cargo copy with `cargo uninstall sweep-disk`.
+### Release archives
+
+Manual installation needs no Rust. To install or upgrade, download the
+archive for your computer and `SHA256SUMS` from the same release. Run the
+[check for that archive](../README.md#download-a-release) before extracting
+it and stop on anything but `OK`. A plain `-c SHA256SUMS` fails because the
+file also lists the archives you did not download. Follow `INSTALL.txt` for
+installation, upgrades and rollback. To remove a confirmed manual copy,
+run `rm "$HOME/.local/bin/sweep"`.
+
+The archives used by both Homebrew and manual installs lack a publisher
+signature. The macOS binary has only an ad hoc signature and lacks Apple
+notarization. If Gatekeeper blocks it, leave quarantine and security
+settings intact. Remove that copy using its installation method and
+[build from the release commit](../README.md#download-a-release). Use the
+same fallback if the prebuilt Linux binary doesn't run on your system.
 
 ## Choosing a command
 
