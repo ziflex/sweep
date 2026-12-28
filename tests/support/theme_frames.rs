@@ -487,11 +487,34 @@ fn scan_motif_obeys_lifecycle() {
         t.resize(80, 24);
         t.rt.app.update(Msg::Tick, start + 2 * TICK);
         assert_eq!(redraw(&mut t), flex[i]);
-        t.rt.app.progress.as_mut().unwrap().stalled.push(Stall {
-            path: "/r/cache".into(),
-            waiting: Duration::from_secs(10),
-        });
-        no_broom(&mut t);
+        // Long paths fill their own rows below the broom. A slow directory
+        // read pauses the sweep without removing the mark.
+        let p = t.rt.app.progress.as_mut().unwrap();
+        p.current = Some(format!("/r/{}/tail", "deep/".repeat(60)).into());
+        p.stalled = (0..3)
+            .map(|n| Stall {
+                path: format!("/r/slow-{n}/{}", "long/".repeat(60)).into(),
+                waiting: Duration::from_secs(10),
+            })
+            .collect();
+
+        for width in [80, 288] {
+            t.resize(width, 24);
+            t.rt.app.update(Msg::Tick, start + 2 * TICK);
+
+            let waiting = redraw(&mut t);
+            let text = screen_text(&waiting);
+
+            assert!(text.contains("/tail"));
+            assert_eq!(text.matches("Waiting 10s on /r/slow-").count(), 3);
+            check_broom(&waiting, theme, (width - 12, 2), false);
+        }
+
+        t.resize(80, 24);
+        t.rt.app.progress.as_mut().unwrap().stalled.clear();
+        t.rt.app.update(Msg::Tick, start + 2 * TICK);
+        check_broom(&redraw(&mut t), theme, (68, 2), true);
+
         // Without counters only the phase and elapsed rows remain, so the
         // drawing keeps clear space.
         t.rt.app.progress = None;

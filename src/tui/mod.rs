@@ -19,6 +19,7 @@
 pub mod app;
 mod diagnostics;
 pub mod driver;
+mod inline_broom;
 pub mod input;
 pub mod listing;
 pub mod live;
@@ -88,6 +89,7 @@ pub(crate) fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 #[derive(Debug)]
 pub struct Runtime {
     pub app: App,
+    broom: Option<inline_broom::Image>,
     driver: Driver,
     queries: QueryWorker,
     live: Option<live::Worker>,
@@ -134,6 +136,7 @@ impl Runtime {
         let driver = Driver::spawn(Arc::new(engine), env)?;
         Ok(Runtime {
             app: App::new(cfg, now),
+            broom: None,
             driver,
             queries,
             live: None,
@@ -425,7 +428,10 @@ pub fn run<P: Provider>(
             // Review refuses `L` where the platform has no live observers;
             // the native inspector is installed only where it has them.
             let live = cfg.platform.live_inspection();
+            let broom = inline_broom::Image::detect(cfg.theme, &env.getenv);
             let mut rt = Runtime::new(engine, cfg, env, Instant::now())?;
+            rt.broom = broom;
+
             if live {
                 rt.set_inspector(live::Inspect(Arc::new(live::native)));
             }
@@ -550,7 +556,12 @@ where
             terminal
                 .draw(|f| {
                     size = (f.area().width, f.area().height);
-                    views::render(f, &rt.app)
+
+                    let placement = views::render_frame(f, &rt.app, rt.broom.is_none());
+
+                    if let (Some(image), Some(area)) = (&rt.broom, placement) {
+                        image.place(f.buffer_mut(), area);
+                    }
                 })
                 .map(drop)
                 .map_err(Into::into)

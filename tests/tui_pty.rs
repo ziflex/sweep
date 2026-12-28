@@ -422,6 +422,95 @@ fn assert_launch_theme(cmd: &mut Command, ready: &[u8], expected: Theme) {
 }
 
 #[test]
+fn broom_uses_inline_png_only_on_direct_supported_terminals() {
+    let (_d, h) = home();
+    let dark = include_bytes!("../assets/brand/exports/icons/sweep-broom-on-dark-96px.png");
+    let light = include_bytes!("../assets/brand/exports/icons/sweep-broom-on-light-96px.png");
+    let osc = b"\x1b]1337;File=";
+    let pane = Some(("WEZTERM_PANE", "0"));
+
+    for (program, theme, extra, width, png) in [
+        ("iTerm.app", "midnight", None, 80, Some(dark.as_slice())),
+        ("WezTerm", "paper", pane, 80, Some(light.as_slice())),
+        ("WezTerm", "midnight", pane, 80, Some(dark.as_slice())),
+        ("WezTerm", "paper", None, 80, None),
+        ("iTerm.app", "midnight", Some(("TMUX", "1")), 80, None),
+        ("iTerm.app", "paper", Some(("TERM", "screen")), 80, None),
+        ("iTerm.app", "midnight", Some(("SSH_TTY", "tty")), 80, None),
+        ("iTerm.app", "paper", Some(("NO_COLOR", "1")), 80, None),
+        ("iTerm.app", "terminal", None, 80, None),
+        ("iTerm.app", "midnight", None, 63, None),
+        ("unknown", "midnight", None, 80, None),
+    ] {
+        let mut pty = Pty::open(width, 24);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let mut cmd = child_command("broom", &pty, pty.stdio());
+
+        cmd.current_dir(&h)
+            .env("TERM_PROGRAM", program)
+            .env("SWEEP_THEME", theme);
+
+        if let Some((key, value)) = extra {
+            cmd.env(key, value);
+        }
+
+        let child = cmd.spawn().unwrap();
+
+        pty.wait_for(b"big.bin");
+        pty.send(b"q");
+        assert!(wait_exit(child).success());
+        pty.drain();
+        assert_restored(&pty, &before);
+
+        // The first resolving frame always precedes the result, even for
+        // a tiny fixture. Progress updates must not retransmit the PNG.
+        assert_eq!(count(&pty.seen, osc), usize::from(png.is_some()), "{cmd:?}");
+
+        if let Some(bytes) = png {
+            let aspect = if program == "WezTerm" { 0 } else { 1 };
+            let expected = format!(
+                "\x1b[3;69H\x1b]1337;File=inline=1;width=10;height=5;preserveAspectRatio={aspect}:{}\x07\x1b[7;79H",
+                sweep::report::b64(bytes)
+            );
+            let start = position(&pty.seen, expected.as_bytes()).unwrap();
+            let end = start + expected.len();
+
+            assert!(position(&pty.seen, ENTER_ALT).unwrap() < start);
+            assert!(end < position(&pty.seen, b"big.bin").unwrap());
+
+            let mut parser = vt100::Parser::new(24, width, 0);
+            parser.process(&pty.seen[..start]);
+
+            // WezTerm composites transparent pixels over the existing text.
+            // iTerm2 replaces each cell, so it can retain an ignored-OSC fallback.
+            let screen = parser.screen();
+            let clear = (2..7)
+                .all(|y| (68..78).all(|x| screen.cell(y, x).unwrap().contents().trim().is_empty()));
+            assert_eq!(clear, program == "WezTerm");
+
+            // Model all 50 image cells, even the transparent corners.
+            // The first result must repaint every one of them.
+            for row in 3..=7 {
+                parser.process(format!("\x1b[{row};69H##########").as_bytes());
+            }
+
+            let exit = position(&pty.seen, LEAVE_ALT).unwrap();
+            parser.process(&pty.seen[end - b"\x1b[7;79H".len()..exit]);
+            let result = parser.screen().contents();
+
+            assert!(
+                result.contains("big.bin") && !result.contains('#'),
+                "{result}"
+            );
+        }
+
+        let blocks =
+            width >= 64 && theme != "terminal" && extra != Some(("NO_COLOR", "1")) && extra != pane;
+        assert_eq!(contains(&pty.seen, "▄█".as_bytes()), blocks, "{cmd:?}");
+    }
+}
+
+#[test]
 fn explore_uses_midnight_by_default_and_respects_overrides() {
     let (_d, h) = home();
     let plain = &["explore", "proj"][..];
@@ -690,6 +779,7 @@ fn piped_output_never_gets_escape_sequences() {
         &["scan", "--json", "proj"],
     ] {
         let out = sweep(&h)
+            .env("TERM_PROGRAM", "iTerm.app")
             .env("SWEEP_THEME", "paper")
             .args(args)
             .stdin(pty.stdio())
@@ -1012,7 +1102,7 @@ fn child() {
     // the runner's controlling terminal so it measures our PTY instead.
     rustix::process::setsid().unwrap();
 
-    if matches!(case.as_str(), "resize" | "resize-review") {
+    if matches!(case.as_str(), "resize" | "resize-review" | "broom") {
         use std::os::unix::process::CommandExt;
 
         let mut explorer = sweep(&std::env::current_dir().unwrap());
@@ -1020,6 +1110,20 @@ fn child() {
 
         if case == "resize-review" {
             explorer.args(["--exclude", "review-gap"]);
+        } else if case == "broom" {
+            for key in [
+                "TERM",
+                "TERM_PROGRAM",
+                "WEZTERM_PANE",
+                "SWEEP_THEME",
+                "TMUX",
+                "SSH_TTY",
+                "NO_COLOR",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    explorer.env(key, value);
+                }
+            }
         }
 
         panic!("could not exec the explorer: {}", explorer.exec());

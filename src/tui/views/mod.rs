@@ -62,6 +62,12 @@ pub(super) fn list_rows_for(app: &App, view: View) -> usize {
 
 /// Draws the whole screen.
 pub fn render(f: &mut Frame<'_>, app: &App) {
+    render_frame(f, app, true);
+}
+
+/// Return the exact cells occupied by the fallback so the terminal owner
+/// can place an image over them without guessing the layout.
+pub(super) fn render_frame(f: &mut Frame<'_>, app: &App, animate: bool) -> Option<Rect> {
     let area = f.area();
     let t = app.theme;
     t.paint(f, area);
@@ -120,23 +126,30 @@ pub fn render(f: &mut Frame<'_>, app: &App) {
                 Rect::new(area.x, area.bottom() - 1, area.width, 1),
             );
         }
-        return;
+
+        return None;
     }
+
     if app.sweep.page != super::sweep::Page::Closed {
         manual::render(f, app, t, area);
-        return;
+        return None;
     }
+
     let layout = footer::layout(area);
-    let status = if app.mode == Mode::Diagnostics {
-        diagnostics::render(f, app, t, layout.content)
+
+    let (status, icon) = if app.mode == Mode::Diagnostics {
+        (diagnostics::render(f, app, t, layout.content), None)
     } else {
-        render_browsing(f, app, t, area, layout.content)
+        render_browsing(f, app, t, area, layout.content, animate)
     };
+
     f.render_widget(Paragraph::new(status), layout.status);
     f.render_widget(
         Paragraph::new(footer::line(t, &hints(app), area.width as usize)),
         layout.keys,
     );
+
+    icon
 }
 
 fn render_browsing(
@@ -145,8 +158,10 @@ fn render_browsing(
     t: Theme,
     area: Rect,
     content: Rect,
-) -> Line<'static> {
+    animate: bool,
+) -> (Line<'static>, Option<Rect>) {
     let mut position = None;
+    let mut icon = None;
     let w = area.width;
     let header = Rect::new(area.x, area.y, w, 1);
     let context = Rect::new(area.x, area.y + 1, w, 1);
@@ -154,6 +169,12 @@ fn render_browsing(
     f.render_widget(Paragraph::new(header_line(app, t, w as usize)), header);
     if app.data.is_none() {
         progress::render(f, app, t, context, body);
+
+        if app.mode == Mode::Normal
+            && let Some(swing) = progress::broom_frame(app)
+        {
+            icon = broom(f, t, body, animate && swing);
+        }
     } else if app.view == View::Review {
         review::render(f, app, t, context, body);
         if app.mode == Mode::Normal
@@ -203,7 +224,13 @@ fn render_browsing(
         }
     }
     match &app.mode {
-        Mode::Help { scroll, page } => page.render(f, t, content, *scroll),
+        Mode::Help { scroll, page } => {
+            let inner = page.render(f, t, content, *scroll);
+
+            if *scroll == 0 {
+                icon = broom(f, t, inner, false);
+            }
+        }
         Mode::Details => {
             if let Some(id) = app.inspected() {
                 position = details::render_modal(f, app, t, area, id);
@@ -217,12 +244,15 @@ fn render_browsing(
         Mode::Normal | Mode::Diagnostics | Mode::Input { .. } => {}
     }
     let width = usize::from(w);
-    if let Some(position) = position {
+
+    let status = if let Some(position) = position {
         let room = width.saturating_sub(text::width(&position) + 1);
         footer::right(status_line(app, t, room), position, width, t)
     } else {
         status_line(app, t, width)
-    }
+    };
+
+    (status, icon)
 }
 
 fn refresh_status(app: &App, room: usize) -> String {
@@ -318,16 +348,19 @@ fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
 
 // Draw into spare cells only after wrapping and clipping. The extra
 // column on the left keeps the mark clear of a wide glyph's trailing cell.
-fn broom(f: &mut Frame<'_>, t: Theme, area: Rect, swing: bool) {
+fn broom(f: &mut Frame<'_>, t: Theme, area: Rect, swing: bool) -> Option<Rect> {
     if !t.retro() || area.width < 64 || area.height < 5 {
-        return;
+        return None;
     }
+
     let x = area.right() - 12;
     let y = area.top();
     let buf = f.buffer_mut();
+
     if (y..y + 5).any(|j| (x - 2..area.right()).any(|i| buf[(i, j)].symbol() != " ")) {
-        return;
+        return None;
     }
+
     let straw = t.mark();
     let (shift, tufts, tips) = if swing {
         (1, "▄█▀███", "▀▀▄█")
@@ -344,6 +377,8 @@ fn broom(f: &mut Frame<'_>, t: Theme, area: Rect, swing: bool) {
     ] {
         buf.set_string(x + dx, y + dy, cells, style);
     }
+
+    Some(Rect::new(x, y, 10, 5))
 }
 
 /// Context-dependent tag for result completeness.

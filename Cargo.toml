@@ -14,6 +14,9 @@ publish = ["crates-io"]
 include = [
     "/src/", "/build.rs", "/LICENSE", "/README-crates.md", "/Cargo.lock",
     "/tests/", "/benches/", "/examples/",
+    # Embedded in the interactive terminal. No runtime asset lookup.
+    "/assets/brand/exports/icons/sweep-broom-on-dark-96px.png",
+    "/assets/brand/exports/icons/sweep-broom-on-light-96px.png",
     # The read-only guards load these files from the unpacked crate.
     "/docs/architecture.md", "/clippy.toml",
     # Tests compile these references into the library test harness.

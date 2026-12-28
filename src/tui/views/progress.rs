@@ -177,17 +177,24 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         }
     }
     f.render_widget(Paragraph::new(lines), body);
-    // Reuse the session clock. Frequent progress snapshots can preempt
-    // the timeout, so sample the same two-tick phase on existing draws.
-    if matches!(
+}
+
+/// Keep the resting pose while a slow read is listed. Waiting rows and
+/// the current path are below the broom and need the full terminal width.
+pub(super) fn broom_frame(app: &App) -> Option<bool> {
+    if !matches!(
         app.phase,
         Phase::Scanning(crate::scanner::Phase::Resolving | crate::scanner::Phase::Traversing)
-    ) && app.progress.as_ref().is_none_or(|p| p.stalled.is_empty())
-        && app.mode == super::Mode::Normal
-    {
-        let frame = app.elapsed().as_millis() / (2 * crate::tui::TICK.as_millis());
-        super::broom(f, t, body, frame % 2 == 1);
+    ) {
+        return None;
     }
+
+    // Frequent progress snapshots can preempt the tick. Use the same
+    // session clock on every draw, without scheduling extra redraws.
+    let waiting = app.progress.as_ref().is_some_and(|p| !p.stalled.is_empty());
+    let frame = app.elapsed().as_millis() / (2 * crate::tui::TICK.as_millis());
+
+    Some(!waiting && frame % 2 == 1)
 }
 
 pub(super) fn hints(app: &App) -> Vec<Hint> {
