@@ -7,6 +7,15 @@ const mounts = [
   'http://127.0.0.1:4175/sweep/',
 ];
 
+const cargo = 'cargo install sweep-disk --locked';
+const homebrew = 'brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&\nbrew install ziflex/sweep/sweep';
+const quickStart = 'sweep scan . --depth 1 --top 10\nsweep explore .';
+const copyCommands = [
+  ['Copy Cargo command', cargo],
+  ['Copy version check', 'sweep version'],
+  ['Copy quick start', quickStart],
+];
+
 async function ready(page) {
   await page.evaluate(() => document.fonts.ready);
   await expect(page.locator('#rows')).toHaveAttribute('tabindex', '0');
@@ -35,10 +44,21 @@ for (const mount of mounts) {
     const broken = await page.locator('a').evaluateAll(links => links.map(a => a.getAttribute('href'))
       .filter(href => !href || (href.startsWith('#') && !document.getElementById(href.slice(1)))));
     expect(broken).toEqual([]);
-    await expect(page.getByRole('link', { name: 'Docs' })).toHaveAttribute('href', /ziflex\/sweep\/blob\/main/);
+    await expect(page.getByRole('link', { name: 'Docs' })).toHaveAttribute('href',
+      'https://github.com/ziflex/sweep/blob/main/README.md#first-exploration');
     await page.locator('.pitch .cta').click();
     await expect(page).toHaveURL(mount + '#install');
     await expect(page.locator('#install')).toBeInViewport();
+    const install = page.getByRole('region', { name: 'Install Sweep' });
+    await expect(install.getByRole('link', { name: 'sweep-disk' })).toHaveAttribute('href',
+      'https://crates.io/crates/sweep-disk');
+    await expect(install.getByRole('link', { name: 'Installation guide' })).toHaveAttribute('href',
+      'https://github.com/ziflex/sweep/blob/main/docs/cli.md#installation');
+    await expect(install).toContainText('Upcoming. Use Cargo for now.');
+    await expect(install.getByRole('button')).toHaveAccessibleName('Copy Cargo command');
+    const brewBox = install.locator('.command').filter({ hasText: homebrew });
+    await expect(brewBox).toBeVisible();
+    await expect(brewBox.locator('button')).toHaveCount(0);
     await page.locator('.pitch .quick').click();
     await expect(page).toHaveURL(mount + '#quick-start');
     await expect(page.locator('#quick-start')).toBeInViewport();
@@ -73,7 +93,15 @@ for (const mount of mounts) {
     await page.locator('.cta').click();
     await expect(page.locator('#install')).toBeInViewport();
     await expect(page.locator('.steps')).toContainText('Apple silicon Mac');
-    await expect(page.locator('.command').first()).toContainText('cargo install --locked --path .');
+    await expect(page.locator('.steps')).toContainText('Linux with glibc (x86-64 and arm64)');
+    await expect(page.locator('.steps')).toContainText('Upcoming. Use Cargo for now.');
+    const commands = page.locator('.command code');
+    expect(await commands.allTextContents()).toEqual([cargo, homebrew, 'sweep version', quickStart]);
+    for (const command of await commands.all()) {
+      await command.selectText();
+      expect(await page.evaluate(() => getSelection().toString())).toBe(await command.textContent());
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
     await page.locator('.quick').click();
     await expect(page.locator('#quick-start')).toBeInViewport();
     await expect(page.locator('.command').last()).toContainText('sweep explore .');
@@ -98,20 +126,35 @@ test('the static sample matches the interactive explorer after reset', async ({ 
   expect(await snapshot()).toBe(entries);
 });
 
-test('copy feedback reflects success and clipboard denial', async ({ page, context }) => {
+test('keyboard copy writes only the selected command and restores its label', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.clock.install();
   await page.goto('./');
-  for (const box of await page.locator('.command').all()) {
-    await box.getByRole('button').click();
-    await expect(box.getByRole('button')).toHaveText('Copied!');
-    const command = await box.locator('code').textContent();
-    expect(await page.evaluate(() => navigator.clipboard.readText())).toEqual(command);
+  await page.getByRole('link', { name: 'Rust', exact: true }).focus();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Copy Cargo command' })).toBeFocused();
+  for (const [label, command] of copyCommands) {
+    const button = page.locator('.command').filter({ hasText: command }).getByRole('button');
+    await expect(button).toHaveAccessibleName(label);
+    await button.press('Enter');
+    await expect(button).toHaveText('Copied!');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(command);
+    await page.clock.fastForward(3000);
+    await expect(button).toHaveAccessibleName(label);
   }
-  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }));
-  const first = page.locator('.command').first();
-  await first.getByRole('button').click();
-  await expect(first.getByRole('button')).toHaveText('Copy manually');
-  expect(await page.evaluate(() => getSelection().toString())).toEqual(await first.locator('code').textContent());
+});
+
+test('clipboard denial selects only the requested command for manual copy', async ({ page }) => {
+  await page.goto('./');
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async () => { throw new DOMException('Denied', 'NotAllowedError'); };
+  });
+  for (const [label, command] of copyCommands) {
+    await page.getByRole('button', { name: label }).click();
+    const box = page.locator('.command').filter({ hasText: command });
+    await expect(box.getByRole('button')).toHaveText('Copy manually');
+    expect(await page.evaluate(() => getSelection().toString())).toBe(command);
+  }
 });
 
 test('only the chosen city loads, including the first paint after a saved choice', async ({ page }) => {

@@ -458,9 +458,11 @@ h3 { font-size: clamp(1.8rem, 2.6vw, 2.65rem); font-weight: 765; letter-spacing:
 .steps section {
   display: grid;
   grid-template-rows: subgrid;
-  grid-row: span 6;
+  grid-row: span 11;
 }
 .steps h2 { scroll-margin-top: 2em; font-size: clamp(2.3rem, 3.6vw, 3.5rem); }
+.steps h3 { margin-top: 1.2em; font-size: clamp(1.4rem, 2vw, 1.8rem); }
+.steps p code { white-space: nowrap; }
 .steps .note:not(.overline) { font-size: clamp(0.95rem, 1.13vw, 1.1rem); }
 .steps .text-link { justify-self: start; }
 .command {
@@ -474,7 +476,7 @@ h3 { font-size: clamp(1.8rem, 2.6vw, 2.65rem); font-weight: 765; letter-spacing:
   font-size: clamp(0.94rem, 1.25vw, 1.2rem);
   border-radius: 8px;
 }
-.command pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.command pre { white-space: pre-wrap; overflow-wrap: anywhere; text-wrap: pretty; }
 .command button {
   display: block;
   color: var(--accent);
@@ -595,7 +597,8 @@ footer nav { font-size: inherit; }
   .pitch p { font-size: 1rem; }
   .cta { font-size: 0.95em; padding-inline: 0.65em; }
   .quick { font-size: 0.92em; }
-  .command { font-size: 0.875rem; }
+  .command { font-size: 0.875rem; padding-inline: 0.75em; }
+  .command pre { letter-spacing: -0.024em; }
   .example-visual { padding: 0.8em; font-size: 0.885rem; }
   .example-visual small, footer nav { font-size: 0.8rem; }
 }
