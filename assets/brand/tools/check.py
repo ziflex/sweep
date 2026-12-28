@@ -80,19 +80,14 @@ for surface in SURFACES:
         union = ImageChops.lighter(anchor, candidate).histogram()[255]
         assert intersection / union >= minimum, (surface, n, 'check silhouette against 32 px')
 
-# Compare the full decoded canvas, including the gaps in the broom and all
-# extra rows or columns, against the explorer's actual palette.
-palettes = (ROOT.parents[1] / 'src/tui/views/theme.rs').read_text()
+# Only the broom can paint pixels. The terminal supplies the background
+# through the gaps in the bristles and all the padding, even on tinted panes.
 for theme, surface in THEMES.items():
-    rgb = re.search(rf'const {theme.upper()}: Palette = Palette \{{\s*canvas: Rgb\(([^)]+)\)', palettes)
-    assert rgb, f'missing {theme} canvas'
-    canvas = tuple(map(int, rgb[1].split(',')))
-    assert canvas == ImageColor.getrgb(COLORS[theme]), f'{theme} canvas differs from brand color'
     source = icon(96, f'on-{surface}')
     lines = (TUI / f'broom-{theme}.b64').read_bytes().splitlines()
     for pad, line in zip(range(-48, 49), lines, strict=True):
         size = (96 + 2*max(pad, 0), 96 + 2*max(-pad, 0))
-        expected = Image.new('RGBA', size, canvas)
+        expected = Image.new('RGBA', size)
         expected.alpha_composite(source, ((size[0]-96)//2, (size[1]-96)//2))
         with Image.open(BytesIO(b64decode(line, validate=True))) as actual:
             assert actual.format == 'PNG' and actual.size == size and actual.info['srgb'] == 0

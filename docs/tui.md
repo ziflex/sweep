@@ -102,21 +102,30 @@ of Help when there are 10 × 5 spare cells in a region at least 64 columns
 wide. Long paths and waiting messages below the broom keep their full row.
 The broom gives no progress estimate.
 
-Sweep uses a static PNG in recognized direct iTerm2 and WezTerm sessions.
-It checks `TERM_PROGRAM` and `TERM` without querying the terminal. iTerm2
-keeps the resting block drawing if it ignores the image. WezTerm requires
-a numeric `WEZTERM_PANE` and draws over blank cells.
+Sweep draws a transparent PNG over blank, themed cells in recognized
+direct sessions. The corners, gaps between bristles and padding show
+the same background as the surrounding text, even if the terminal
+changes the opacity of cell backgrounds.
 
-The PNG fills all 10 × 5 cells with the broom and the theme's canvas.
+- iTerm2 3.5.6 and later use Kitty graphics. The inline file command
+  replaces the underlying cells, so it cannot preserve their background.
+  Sweep checks `TERM_PROGRAM_VERSION` to account for the reversed row
+  and column settings through 3.6.4.
+- WezTerm uses its inline file command and requires a numeric `WEZTERM_PANE`.
+
+Sweep checks the environment without querying the terminal. If a
+recognized terminal silently ignores the overlay, the space stays blank.
+The block drawing would show through the transparent pixels.
+
 When the operating system supplies pixel dimensions at startup or resize,
 Sweep chooses a PNG with matching padding around the 96 × 96 artwork.
 The bundled images cover placements from twice as tall as wide to twice
 as wide as tall. Outside that range, or without pixel dimensions, the
 font can affect the broom's proportions.
 
-Other terminals, detected multiplexers and SSH sessions use the block
-drawing. Its bristles move during the scan and pause while a slow read
-is listed.
+Older or unrecognized iTerm2 versions, other terminals, detected
+multiplexers and SSH sessions use the block drawing. Its bristles
+move during the scan and pause while a slow read is listed.
 
 To inspect the original cell data, run
 `SWEEP_CAPTURE_THEMES=1 cargo test --locked --lib tui::sweep::tests::themes::explorer_and_confirmation -- --exact --nocapture`.
@@ -1001,8 +1010,10 @@ to find a listed file even when its size is unknown.
 * **Ownership.** One `terminal::Session` exists while the explorer owns the
   terminal. It is created on the UI thread (the *owner*), holds a duplicate
   of the descriptor the explorer draws on, and records each terminal change
-  (raw mode, alternate screen, hidden cursor, bracketed paste) *before*
-  attempting it. `Session::restore` undoes exactly the recorded changes,
+  (raw mode, alternate screen, hidden cursor, bracketed paste, iTerm2
+  overlay) *before* attempting it. Sweep removes its own overlay when the
+  broom leaves the screen or before leaving the alternate screen.
+  `Session::restore` undoes exactly the recorded changes,
   writing to its own descriptor: it takes no standard-stream lock and never
   writes to a redirected standard error.
 * **Restoration lifecycle.** *Active* (changes pending) → *Restoring* (one
@@ -1117,12 +1128,16 @@ to find a listed file even when its size is unknown.
 
 ## Testing the explorer
 
-After changing the [brand icons](../assets/brand/README.md) or theme
-canvases, run `python3 -B assets/brand/tools/inline_broom.py` to rebuild
-the embedded PNGs in `assets/tui/`. Run `python3 assets/brand/tools/check.py`
-to compare every pixel with the transparent originals and the TUI palette.
+After changing the [brand icons](../assets/brand/README.md), run
+`python3 -B assets/brand/tools/inline_broom.py` to rebuild the embedded
+PNGs in `assets/tui/`. Run `python3 assets/brand/tools/check.py` to compare
+every pixel with the original artwork and check the transparent padding.
 The [WezTerm comparison](screens/inline-broom-wezterm.png) shows how the
 padding keeps the broom nearly square in a tall 10 × 5 cell area.
+The [opacity comparison](screens/inline-broom-opacity.png) shows both
+protocols in WezTerm with text backgrounds at 92% opacity. Verify the
+overlay separately in iTerm2 on macOS, including after scrolling Help,
+resizing below 64 columns and returning to results.
 
 Use `tui::Harness` with the real runtime, `Engine<MemFs>` and ratatui
 `TestBackend` for [in-process behavior](../tests/tui.rs). Never enable

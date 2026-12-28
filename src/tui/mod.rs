@@ -547,17 +547,14 @@ fn frame_size<B: Backend>(
 
 /// `session`, when the terminal is real: frames are drawn as session output,
 /// so none is written once restoration was claimed.
-fn event_loop<B: Backend>(
+fn event_loop<B: Backend<Error = std::io::Error>>(
     rt: &mut Runtime,
     terminal: &mut Terminal<B>,
     session: Option<&terminal::Session>,
     input: &Receiver<(Instant, Event)>,
     resized: &AtomicBool,
     signals: &Receiver<()>,
-) -> Result<i32, TuiError>
-where
-    B::Error: Into<std::io::Error>,
-{
+) -> Result<i32, TuiError> {
     let mut repaint = false;
 
     loop {
@@ -566,24 +563,29 @@ where
             // Not `Terminal::clear`: it asks the terminal for the cursor
             // position. Resizing clears too, even to the same size.
             if std::mem::take(&mut repaint) {
-                let area = frame_size(terminal, &mut rt.broom)
-                    .map_err(Into::into)?
-                    .into();
-                terminal.resize(area).map_err(Into::into)?;
+                let area = frame_size(terminal, &mut rt.broom)?.into();
+                terminal.resize(area)?;
             }
 
             terminal
-                .draw(|f| {
+                .try_draw(|f| {
                     size = (f.area().width, f.area().height);
 
                     let placement = views::render_frame(f, &rt.app, rt.broom.is_none());
 
+                    if let (Some(image), Some(session)) = (&rt.broom, session)
+                        && image.needs_removal()
+                    {
+                        session.broom_overlay(placement.is_some())?;
+                    }
+
                     if let (Some(image), Some(area)) = (&rt.broom, placement) {
                         image.place(f.buffer_mut(), area);
                     }
+
+                    Ok::<_, std::io::Error>(())
                 })
                 .map(drop)
-                .map_err(Into::into)
         };
         match session {
             Some(s) => s.output(draw),
@@ -601,8 +603,7 @@ where
         }
         match rt.next_input(input, signals, None, std::convert::identity) {
             Next::Msg(m) => {
-                repaint |=
-                    deliver(rt, terminal, resized, m).map_err(|e| TuiError::Terminal(e.into()))?;
+                repaint |= deliver(rt, terminal, resized, m)?;
             }
             Next::Timeout => {}
             Next::InputClosed => return Err(TuiError::InputClosed),
@@ -614,8 +615,7 @@ where
             }
             match rt.next_input(input, signals, Some(Duration::ZERO), std::convert::identity) {
                 Next::Msg(m) => {
-                    repaint |= deliver(rt, terminal, resized, m)
-                        .map_err(|e| TuiError::Terminal(e.into()))?;
+                    repaint |= deliver(rt, terminal, resized, m)?;
                 }
                 Next::Timeout => break,
                 Next::InputClosed => return Err(TuiError::InputClosed),

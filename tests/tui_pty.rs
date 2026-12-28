@@ -427,13 +427,18 @@ fn broom_uses_inline_png_only_on_direct_supported_terminals() {
     let dark = include_str!("../assets/tui/broom-midnight.b64");
     let light = include_str!("../assets/tui/broom-paper.b64");
     let pane = Some(("WEZTERM_PANE", "0"));
+    let swapped = Some(("TERM_PROGRAM_VERSION", "3.6.4"));
+    let legacy = Some(("TERM_PROGRAM_VERSION", "3.5.5"));
+    let unknown = Some(("TERM_PROGRAM_VERSION", ""));
 
     // Cell pixels and the expected PNG. An 80×100 placement needs 12
     // extra rows on each side of the 96px square. A 100×80 one needs
     // 12 extra columns. Unknown pixel sizes use the square itself.
     for (program, theme, extra, width, png) in [
         ("iTerm.app", "midnight", None, 80, Some((8, 20, dark, 36))),
-        ("iTerm.app", "paper", None, 80, Some((10, 16, light, 60))),
+        ("iTerm.app", "paper", swapped, 80, Some((10, 16, light, 60))),
+        ("iTerm.app", "paper", legacy, 80, None),
+        ("iTerm.app", "midnight", unknown, 80, None),
         ("WezTerm", "paper", pane, 80, Some((8, 20, light, 36))),
         ("WezTerm", "midnight", pane, 80, Some((0, 0, dark, 48))),
         ("WezTerm", "paper", None, 80, None),
@@ -452,6 +457,7 @@ fn broom_uses_inline_png_only_on_direct_supported_terminals() {
 
         cmd.current_dir(&h)
             .env("TERM_PROGRAM", program)
+            .env("TERM_PROGRAM_VERSION", "3.6.5")
             .env("SWEEP_THEME", theme);
 
         if let Some((key, value)) = extra {
@@ -472,11 +478,13 @@ fn broom_uses_inline_png_only_on_direct_supported_terminals() {
         }
 
         let child = cmd.spawn().unwrap();
+        let id = 0x5300_0000 | child.id();
         pty.wait_screen(width, 24, |s| s.contains("big.bin"));
 
         if let Some((_, _, images, index)) = png {
             let data = images.lines().nth(index).unwrap();
-            check_inline_brooms(&mut pty, data, program, theme);
+            let image = broom_command(program, id, extra == swapped, data);
+            check_inline_brooms(&mut pty, &image, theme);
         }
 
         pty.send(b"q");
@@ -484,20 +492,49 @@ fn broom_uses_inline_png_only_on_direct_supported_terminals() {
         pty.drain();
         assert_restored(&pty, &before);
 
-        let osc = b"\x1b]1337;File=";
         let blocks = width >= 64
             && !matches!(theme, "terminal" | "mono")
             && extra != Some(("NO_COLOR", "1"))
-            && extra != pane;
+            && png.is_none();
         assert_eq!(contains(&pty.seen, "▄█".as_bytes()), blocks, "{cmd:?}");
 
         // Once on the initial scan and once per visit to the top of Help.
-        let expected = if png.is_some() { 3 } else { 0 };
-        assert_eq!(count(&pty.seen, osc), expected, "{cmd:?}");
+        let wez = png.is_some() && program == "WezTerm";
+        let iterm = png.is_some() && program == "iTerm.app";
+        assert_eq!(
+            count(&pty.seen, b"\x1b]1337;File="),
+            3 * usize::from(wez),
+            "{cmd:?}"
+        );
+        assert_eq!(
+            count(&pty.seen, b"\x1b_G"),
+            6 * usize::from(iterm),
+            "{cmd:?}"
+        );
+        assert_eq!(
+            count(&pty.seen, overlay_removal(id).as_bytes()),
+            3 * usize::from(iterm),
+            "{cmd:?}"
+        );
     }
 }
 
-fn check_inline_brooms(pty: &mut Pty, png: &str, program: &str, theme: &str) {
+fn broom_command(program: &str, id: u32, swapped: bool, data: &str) -> String {
+    if program == "WezTerm" {
+        return format!(
+            "\x1b]1337;File=inline=1;width=10;height=5;preserveAspectRatio=0:{data}\x07"
+        );
+    }
+
+    let size = if swapped { "c=5,r=10" } else { "c=10,r=5" };
+    format!("\x1b_Ga=T,f=100,i={id},p={id},{size},C=1,q=2;{data}\x1b\\")
+}
+
+fn overlay_removal(id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={id},q=2;\x1b\\")
+}
+
+fn check_inline_brooms(pty: &mut Pty, image: &str, theme: &str) {
     let canvas = match theme {
         "midnight" => vt100::Color::Rgb(11, 9, 40),
         "paper" => vt100::Color::Rgb(255, 249, 239),
@@ -517,34 +554,30 @@ fn check_inline_brooms(pty: &mut Pty, png: &str, program: &str, theme: &str) {
         }
 
         let cursor = format!("\x1b[{};{}H", y + 5, x + 11);
-        let expected = format!(
-            "\x1b[{};{}H\x1b]1337;File=inline=1;width=10;height=5;preserveAspectRatio=0:{png}\x07{cursor}",
-            y + 1,
-            x + 1,
-        );
+        let expected = format!("\x1b[{};{}H{image}{cursor}", y + 1, x + 1);
         let output = &pty.seen;
         let offset = start
             + position(&output[start..], expected.as_bytes())
-                .unwrap_or_else(|| panic!("missing {program} {theme} broom at ({x}, {y})"));
+                .unwrap_or_else(|| panic!("missing {theme} broom at ({x}, {y})"));
         let end = offset + expected.len();
         assert_eq!(end < results, y == 2);
         parser.process(&output[start..offset]);
 
-        // WezTerm requires blank backing. iTerm2 keeps the block fallback
-        // if the image is ignored. Both must repaint every cell on removal.
-        let mut blank = true;
-
+        // The transparent background must reveal only the themed cells.
         for row in y..y + 5 {
             for col in x..x + 10 {
                 let cell = parser.screen().cell(row, col).unwrap();
                 assert_eq!(cell.bgcolor(), canvas);
-                blank &= cell.contents().trim().is_empty();
+                assert!(cell.contents().trim().is_empty());
             }
 
             parser.process(format!("\x1b[{};{}H##########", row + 1, x + 1).as_bytes());
         }
 
-        assert_eq!(blank, program == "WezTerm");
+        if image.starts_with("\x1b_G") {
+            assert_eq!(count(&output[end..], b"\x1b_Ga=d,d=I,i="), 1);
+        }
+
         parser.process(&output[end - cursor.len()..]);
         assert!(
             !parser.screen().contents().contains('#'),
@@ -554,6 +587,54 @@ fn check_inline_brooms(pty: &mut Pty, png: &str, program: &str, theme: &str) {
     }
 
     assert!(parser.screen().contents().contains("big.bin"));
+}
+
+#[test]
+fn iterm_broom_clears_on_resize_and_before_restoration_on_signal() {
+    let (_d, h) = home();
+    let mut pty = Pty::open(80, 24);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = child_command("broom", &pty, pty.stdio())
+        .current_dir(&h)
+        .env("TERM_PROGRAM", "iTerm.app")
+        .env("TERM_PROGRAM_VERSION", "3.7.0")
+        .env("SWEEP_THEME", "midnight")
+        .spawn()
+        .unwrap();
+    let removal = overlay_removal(0x5300_0000 | child.id());
+    let pid = Pid::from_child(&child);
+
+    let resize = |pty: &Pty, width| {
+        tcsetwinsize(
+            &pty.slave,
+            Winsize {
+                ws_col: width,
+                ws_row: 24,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        kill_process(pid, Signal::WINCH).unwrap();
+    };
+
+    pty.wait_screen(80, 24, |s| s.contains("big.bin"));
+    pty.send(b"?");
+    pty.wait_screen(80, 24, |s| s.contains("quit (close dialogs first)"));
+    pty.seen.clear();
+    resize(&pty, 63);
+    pty.wait_for(removal.as_bytes());
+    pty.seen.clear();
+    resize(&pty, 80);
+    pty.wait_for(b"\x1b_Ga=T");
+
+    kill_process(pid, Signal::TERM).unwrap();
+    assert_eq!(wait_exit(child).code(), Some(130));
+    pty.drain();
+    assert_restored(&pty, &before);
+    let cleaned = position(&pty.seen, removal.as_bytes()).unwrap();
+    assert!(cleaned < position(&pty.seen, LEAVE_ALT).unwrap());
+    assert_eq!(count(&pty.seen, removal.as_bytes()), 1);
 }
 
 #[test]
@@ -826,6 +907,7 @@ fn piped_output_never_gets_escape_sequences() {
     ] {
         let out = sweep(&h)
             .env("TERM_PROGRAM", "iTerm.app")
+            .env("TERM_PROGRAM_VERSION", "3.7.0")
             .env("SWEEP_THEME", "paper")
             .args(args)
             .stdin(pty.stdio())
@@ -840,6 +922,7 @@ fn piped_output_never_gets_escape_sequences() {
 
     let out = sweep(&h)
         .env("TERM_PROGRAM", "iTerm.app")
+        .env("TERM_PROGRAM_VERSION", "3.7.0")
         .env("SWEEP_THEME", "paper")
         .args(["explore", "proj"])
         .stdin(pty.stdio())
@@ -1161,6 +1244,7 @@ fn child() {
             for key in [
                 "TERM",
                 "TERM_PROGRAM",
+                "TERM_PROGRAM_VERSION",
                 "WEZTERM_PANE",
                 "SWEEP_THEME",
                 "TMUX",
