@@ -4734,3 +4734,89 @@ fn unavailable_home_keeps_explicit_and_highlighted_rescan_scope() {
         assert!(t.app().home.is_empty());
     }
 }
+
+// Regression for SCOPE.4. The event loop can process a driver event and
+// another key before it draws again. Use Runtime::next so the same input
+// filter as the terminal decides whether that key is still applicable.
+fn pending_scope_key(key: KeyCode, modifiers: KeyModifiers, editing: bool) -> Harness {
+    use ratatui::crossterm::event::{Event, KeyEvent};
+    use sweep::tui::Next;
+
+    let fs = fixture();
+    fs.file("/home/u/new-file", 7, 7);
+    let mut t = ready(&fs, &["/r"], 80, 18);
+    let mut gate = fs.gate("/home/u");
+
+    t.chars("Oj");
+    t.key(KeyCode::Enter);
+    assert!(t.render().contains("[Scan]"));
+    t.key(KeyCode::Enter);
+    gate.entered.recv_timeout(WAIT).unwrap();
+
+    if editing {
+        t.chars("Fs");
+    }
+
+    let frame = t.render();
+    assert!(frame.contains("Pending · Home"), "{frame}");
+
+    if editing {
+        assert!(frame.contains("Search names: s"), "{frame}");
+        assert!(matches!(t.app().mode, Mode::Input { .. }));
+    }
+
+    // Queue input for the visible screen. Choose the legal event order
+    // Finished -> key -> draw by holding the input back for one turn.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    tx.send(Event::Key(KeyEvent::new(key, modifiers))).unwrap();
+    gate.release();
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    assert_eq!(t.app().request.scope, Scope::Home("/home/u".into()));
+    assert!(t.app().selection.set.is_empty());
+
+    let signals = crossbeam_channel::never();
+    let deadline = std::time::Instant::now() + WAIT;
+
+    while !rx.is_empty() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "queued input timed out");
+        match t.rt.next(&rx, &signals, Some(remaining)) {
+            Next::Msg(msg) => t.rt.handle(msg),
+            Next::Timeout if rx.is_empty() => break, // stale key discarded
+            _ => panic!("queued input was never consumed"),
+        }
+    }
+
+    t
+}
+
+#[test]
+fn scope_frame_search_q_cannot_quit() {
+    let t = pending_scope_key(KeyCode::Char('q'), KeyModifiers::NONE, true);
+    assert_eq!(t.app().exit, None, "the user was typing sql");
+}
+
+#[test]
+fn scope_frame_space_cannot_mark_an_unseen_file() {
+    let t = pending_scope_key(KeyCode::Char(' '), KeyModifiers::NONE, true);
+    assert!(
+        t.app().selection.set.is_empty(),
+        "unexpected mark on {:?}",
+        t.app()
+            .selection
+            .set
+            .iter()
+            .map(|&id| String::from_utf8_lossy(&locate::path_of(&res(&t), id)).into_owned())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn scope_frame_cancel_cannot_quit() {
+    let t = pending_scope_key(KeyCode::Char('c'), KeyModifiers::CONTROL, false);
+    assert_eq!(
+        t.app().exit,
+        None,
+        "Ctrl+C was offered to cancel the pending change"
+    );
+}

@@ -723,6 +723,7 @@ tui::sweep::tests::events::a_reply_after_cancelling_prepares_nothing
 tui::sweep::tests::events::a_reply_for_another_review_changes_nothing
 tui::sweep::tests::events::progress_of_a_superseded_review_is_dropped
 tui::sweep::tests::events::scope_confirmation_cannot_reuse_a_manual_preview
+tui::sweep::tests::events::scope_input_must_follow_the_first_matching_frame
 
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
 tui::sweep::tests::a_delivered_resize_allows_a_fresh_choice

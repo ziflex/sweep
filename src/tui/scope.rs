@@ -1,7 +1,7 @@
 //! The scope chooser works entirely from the installed scan. Keep the
 //! native paths separate from the wrapped, terminal-safe preview rows.
 
-use super::app::{App, Loaded, Mode, Phase, scroll_key};
+use super::app::{App, Loaded, Mode, Msg, Phase, scroll_key};
 use super::driver::Scope;
 use super::{text, views};
 use crate::platform::Kind;
@@ -11,6 +11,48 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
+
+/// The first frame after a pending scope ends changes the meaning of
+/// input. Keep its timestamp even after later redraws and query updates.
+#[derive(Debug)]
+pub(super) enum ScopeFrame {
+    Unchanged,
+    Waiting,
+    TooSmall(Instant),
+    Visible(Instant),
+}
+
+impl ScopeFrame {
+    pub(super) fn drawn(&mut self, at: Instant, usable: bool) {
+        match self {
+            Self::Waiting | Self::TooSmall(_) if usable => *self = Self::Visible(at),
+            Self::Waiting => *self = Self::TooSmall(at),
+            _ => {}
+        }
+    }
+
+    pub(super) fn accepts(&self, at: Instant, msg: &Msg) -> bool {
+        if !matches!(msg, Msg::Key(_) | Msg::Paste(_)) {
+            return true;
+        }
+
+        match self {
+            Self::Unchanged => true,
+            Self::Waiting => false,
+            Self::Visible(since) => at >= *since,
+            // Keep the exit keys on the resize notice usable. The scan
+            // itself still needs a frame before it can receive commands.
+            Self::TooSmall(since) => {
+                let Msg::Key(key) = msg else { return false };
+                let interrupt = key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('c' | 'C'));
+
+                at >= *since && (interrupt || matches!(key.code, KeyCode::Esc | KeyCode::Char('q')))
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Choice {
@@ -298,7 +340,6 @@ impl App {
             },
             true,
         );
-        self.invalidate_browsing_frame();
         self.mode = Mode::Scope(Box::new(chooser));
     }
 

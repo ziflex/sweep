@@ -123,6 +123,20 @@ fn explore_draws_and_q_restores_the_terminal() {
     assert_restored(&pty, &before);
 }
 
+// The PTY can receive the last cell before the owner records the draw.
+// An unbound Ctrl+L wakes the loop even if discarded as early input. The
+// next cursor hide proves that the preceding frame has been acknowledged.
+fn wait_for_scope_redraw(pty: &mut Pty) {
+    let start = pty.seen.len();
+    let deadline = Instant::now() + WAIT;
+    pty.send(b"\x0c");
+
+    while !contains(&pty.seen[start..], b"\x1b[?25l") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        pty.seen.extend(pty.rx.recv_timeout(left).unwrap());
+    }
+}
+
 #[test]
 fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
     let (_dir, home) = home();
@@ -160,6 +174,7 @@ fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
             && s.contains("Clears 1 mark")
             && s.contains("[Cancel]")
     });
+    wait_for_scope_redraw(&mut pty);
     pty.send(b"\r");
     pty.wait_screen(40, 10, |s| {
         s.contains("Selected paths (2)") && s.contains("1 selected")
@@ -170,6 +185,7 @@ fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
     pty.wait_screen(40, 10, |s| s.contains("[Scan]"));
     pty.send(b"\r");
     pty.wait_screen(40, 10, |s| s.contains("proj/") && s.contains("Library/"));
+    wait_for_scope_redraw(&mut pty);
     pty.send(b"1");
     pty.wait_screen(40, 10, |s| {
         s.contains("Home directory") && !s.contains("1 selected")
@@ -198,6 +214,7 @@ fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
             && !s.contains("Preview")
             && !s.contains("1 selected")
     });
+    wait_for_scope_redraw(&mut pty);
     pty.send(b"q");
     assert_eq!(wait_exit(child).code(), Some(0));
     pty.drain();
@@ -220,6 +237,7 @@ fn ctrl_c_during_scope_change_keeps_browsing_the_marked_result() {
     });
     pty.send(b"\x03");
     pty.wait_screen(80, 18, |s| s.contains("original scan retained"));
+    wait_for_scope_redraw(&mut pty);
     pty.send(b"4");
     pty.wait_screen(80, 18, |s| {
         s.contains("1 selected") && s.contains("alpha.bin")

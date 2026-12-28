@@ -928,7 +928,10 @@ tick (250 ms, only while a scan runs) ────────┘
   confirmed paths in order, byte for byte. A difference ends the generation
   with a new preview. Cancelling a change discards even a finished result
   waiting for delivery. Installing a new scope resets navigation and
-  snapshot-derived views together.
+  snapshot-derived views together. When a switch ends, Sweep discards
+  keys and pasted text read before the resulting screen reached the
+  terminal. This also covers input still queued after the first redraw.
+  An undersized screen keeps its exit keys available.
 * **Latest-wins progress.** The driver forwards only the newest snapshot; a
   slow frame never builds a backlog.
 * **Cancellation** goes through `ScanHandle::cancel`; the scanner contract

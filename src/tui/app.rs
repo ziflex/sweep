@@ -19,7 +19,7 @@ use super::query::{
     SelectionAccounting, SelectionSpec, Spec,
 };
 use super::reconcile::{self, Dropped};
-use super::scope::{Chooser, Proposal};
+use super::scope::{Chooser, Proposal, ScopeFrame};
 use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use super::text;
 use crate::classify::{
@@ -640,6 +640,7 @@ pub struct App {
     pub(super) scope_home: crate::Home,
     pub(super) previous_paths: Vec<PathBuf>,
     pub(super) switching: Option<Proposal>,
+    pub(super) scope_frame: ScopeFrame,
     pub now_ns: i64,
     pub theme: super::Theme,
     /// The platform whose wording and actions this session follows.
@@ -706,6 +707,7 @@ impl App {
             scope_home: cfg.home,
             previous_paths: Vec::new(),
             switching: None,
+            scope_frame: ScopeFrame::Unchanged,
             now_ns,
             theme: cfg.theme,
             platform: cfg.platform,
@@ -1114,13 +1116,25 @@ impl App {
         }
     }
 
+    /// A pending cancellation key could quit once browsing resumes, even
+    /// when the switch ended without installing a replacement.
+    fn finish_scope_change(&mut self) -> bool {
+        if self.switching.take().is_none() {
+            return false;
+        }
+
+        self.invalidate_browsing_frame();
+        self.scope_frame = ScopeFrame::Waiting;
+        true
+    }
+
     fn restore_installed(&mut self) {
         if let Some(data) = &self.data {
             self.request = data.request.clone();
         }
 
         self.phase = Phase::Browsing;
-        self.switching = None;
+        self.finish_scope_change();
         self.progress = None;
         self.discovered = None;
     }
@@ -1239,7 +1253,6 @@ impl App {
     /// A new scope starts at its own entry point. No query, cursor,
     /// selection or suspended Review origin belongs to the replacement.
     fn reset_scope(&mut self) {
-        self.invalidate_browsing_frame();
         self.invalidate_review();
 
         for kind in [QueryKind::Files, QueryKind::Search, QueryKind::Selection] {
@@ -1295,7 +1308,7 @@ impl App {
             self.previous_paths.clone_from(paths);
         }
 
-        let switched = self.switching.take().is_some();
+        let switched = self.finish_scope_change();
 
         if switched {
             self.reset_scope();

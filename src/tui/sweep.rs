@@ -898,6 +898,11 @@ impl App {
         let usable = size == self.size
             && size.0 >= super::views::MIN_WIDTH
             && size.1 >= super::views::MIN_HEIGHT;
+
+        if size == self.size {
+            self.scope_frame.drawn(at, usable);
+        }
+
         if !usable {
             s.visible_since = None;
             s.delete = false;
@@ -910,6 +915,10 @@ impl App {
     // key stamped before the current frame reached the terminal must not act
     // on what that frame shows.
     pub(super) fn accept_sweep_input(&self, at: Instant, msg: &super::Msg) -> bool {
+        if !self.scope_frame.accepts(at, msg) {
+            return false;
+        }
+
         let super::Msg::Key(k) = msg else { return true };
         let current = self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
         let usable =
