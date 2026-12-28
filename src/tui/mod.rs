@@ -49,6 +49,7 @@ use query::QueryWorker;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, TestBackend};
 use ratatui::crossterm::event::Event;
+use ratatui::layout::Size;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -512,8 +513,8 @@ fn run_session(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _watch = crate::platform::signals::ResizeWatch::new(resized.clone())?;
     let input = input::InputThread::spawn()?;
-    let size = guard.terminal.size()?;
     let mut rt = make_runtime()?;
+    let size = frame_size(&mut guard.terminal, &mut rt.broom)?;
     rt.manual.slot = Some(slot);
     rt.begin(size.width, size.height);
     let result = event_loop(
@@ -526,6 +527,22 @@ fn run_session(
     );
     fallbacks.extend_from_slice(rt.app.fallbacks());
     result
+}
+
+/// Crossterm gets both sizes from the same ioctl. Keep its ordinary
+/// character-size fallback if the window size is unavailable.
+fn frame_size<B: Backend>(
+    terminal: &mut Terminal<B>,
+    broom: &mut Option<inline_broom::Image>,
+) -> Result<Size, B::Error> {
+    if let Some(image) = broom
+        && let Ok(window) = terminal.backend_mut().window_size()
+    {
+        image.fit(window);
+        return Ok(window.columns_rows);
+    }
+
+    terminal.size()
 }
 
 /// `session`, when the terminal is real: frames are drawn as session output,
@@ -549,7 +566,9 @@ where
             // Not `Terminal::clear`: it asks the terminal for the cursor
             // position. Resizing clears too, even to the same size.
             if std::mem::take(&mut repaint) {
-                let area = terminal.size().map_err(Into::into)?.into();
+                let area = frame_size(terminal, &mut rt.broom)
+                    .map_err(Into::into)?
+                    .into();
                 terminal.resize(area).map_err(Into::into)?;
             }
 

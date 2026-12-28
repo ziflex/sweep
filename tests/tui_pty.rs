@@ -424,21 +424,25 @@ fn assert_launch_theme(cmd: &mut Command, ready: &[u8], expected: Theme) {
 #[test]
 fn broom_uses_inline_png_only_on_direct_supported_terminals() {
     let (_d, h) = home();
-    let dark = include_bytes!("../assets/brand/exports/icons/sweep-broom-on-dark-96px.png");
-    let light = include_bytes!("../assets/brand/exports/icons/sweep-broom-on-light-96px.png");
-    let osc = b"\x1b]1337;File=";
+    let dark = include_str!("../assets/tui/broom-midnight.b64");
+    let light = include_str!("../assets/tui/broom-paper.b64");
     let pane = Some(("WEZTERM_PANE", "0"));
 
+    // Cell pixels and the expected PNG. An 80×100 placement needs 12
+    // extra rows on each side of the 96px square. A 100×80 one needs
+    // 12 extra columns. Unknown pixel sizes use the square itself.
     for (program, theme, extra, width, png) in [
-        ("iTerm.app", "midnight", None, 80, Some(dark.as_slice())),
-        ("WezTerm", "paper", pane, 80, Some(light.as_slice())),
-        ("WezTerm", "midnight", pane, 80, Some(dark.as_slice())),
+        ("iTerm.app", "midnight", None, 80, Some((8, 20, dark, 36))),
+        ("iTerm.app", "paper", None, 80, Some((10, 16, light, 60))),
+        ("WezTerm", "paper", pane, 80, Some((8, 20, light, 36))),
+        ("WezTerm", "midnight", pane, 80, Some((0, 0, dark, 48))),
         ("WezTerm", "paper", None, 80, None),
         ("iTerm.app", "midnight", Some(("TMUX", "1")), 80, None),
         ("iTerm.app", "paper", Some(("TERM", "screen")), 80, None),
         ("iTerm.app", "midnight", Some(("SSH_TTY", "tty")), 80, None),
         ("iTerm.app", "paper", Some(("NO_COLOR", "1")), 80, None),
         ("iTerm.app", "terminal", None, 80, None),
+        ("iTerm.app", "mono", None, 80, None),
         ("iTerm.app", "midnight", None, 63, None),
         ("unknown", "midnight", None, 80, None),
     ] {
@@ -454,60 +458,102 @@ fn broom_uses_inline_png_only_on_direct_supported_terminals() {
             cmd.env(key, value);
         }
 
-        let child = cmd.spawn().unwrap();
+        if let Some((w, h, _, _)) = png {
+            tcsetwinsize(
+                &pty.slave,
+                Winsize {
+                    ws_row: 24,
+                    ws_col: width,
+                    ws_xpixel: width * w,
+                    ws_ypixel: 24 * h,
+                },
+            )
+            .unwrap();
+        }
 
-        pty.wait_for(b"big.bin");
+        let child = cmd.spawn().unwrap();
+        pty.wait_screen(width, 24, |s| s.contains("big.bin"));
+
+        if let Some((_, _, images, index)) = png {
+            let data = images.lines().nth(index).unwrap();
+            check_inline_brooms(&mut pty, data, program, theme);
+        }
+
         pty.send(b"q");
         assert!(wait_exit(child).success());
         pty.drain();
         assert_restored(&pty, &before);
 
-        // The first resolving frame always precedes the result, even for
-        // a tiny fixture. Progress updates must not retransmit the PNG.
-        assert_eq!(count(&pty.seen, osc), usize::from(png.is_some()), "{cmd:?}");
+        let osc = b"\x1b]1337;File=";
+        let blocks = width >= 64
+            && !matches!(theme, "terminal" | "mono")
+            && extra != Some(("NO_COLOR", "1"))
+            && extra != pane;
+        assert_eq!(contains(&pty.seen, "▄█".as_bytes()), blocks, "{cmd:?}");
 
-        if let Some(bytes) = png {
-            let aspect = if program == "WezTerm" { 0 } else { 1 };
-            let expected = format!(
-                "\x1b[3;69H\x1b]1337;File=inline=1;width=10;height=5;preserveAspectRatio={aspect}:{}\x07\x1b[7;79H",
-                sweep::report::b64(bytes)
-            );
-            let start = position(&pty.seen, expected.as_bytes()).unwrap();
-            let end = start + expected.len();
+        // Once on the initial scan and once per visit to the top of Help.
+        let expected = if png.is_some() { 3 } else { 0 };
+        assert_eq!(count(&pty.seen, osc), expected, "{cmd:?}");
+    }
+}
 
-            assert!(position(&pty.seen, ENTER_ALT).unwrap() < start);
-            assert!(end < position(&pty.seen, b"big.bin").unwrap());
+fn check_inline_brooms(pty: &mut Pty, png: &str, program: &str, theme: &str) {
+    let canvas = match theme {
+        "midnight" => vt100::Color::Rgb(11, 9, 40),
+        "paper" => vt100::Color::Rgb(255, 249, 239),
+        _ => unreachable!(),
+    };
 
-            let mut parser = vt100::Parser::new(24, width, 0);
-            parser.process(&pty.seen[..start]);
+    let mut parser = vt100::Parser::new(24, 80, 0);
+    let mut start = position(&pty.seen, ENTER_ALT).unwrap();
+    let results = position(&pty.seen, b"big.bin").unwrap();
 
-            // WezTerm composites transparent pixels over the existing text.
-            // iTerm2 replaces each cell, so it can retain an ignored-OSC fallback.
-            let screen = parser.screen();
-            let clear = (2..7)
-                .all(|y| (68..78).all(|x| screen.cell(y, x).unwrap().contents().trim().is_empty()));
-            assert_eq!(clear, program == "WezTerm");
-
-            // Model all 50 image cells, even the transparent corners.
-            // The first result must repaint every one of them.
-            for row in 3..=7 {
-                parser.process(format!("\x1b[{row};69H##########").as_bytes());
-            }
-
-            let exit = position(&pty.seen, LEAVE_ALT).unwrap();
-            parser.process(&pty.seen[end - b"\x1b[7;79H".len()..exit]);
-            let result = parser.screen().contents();
-
-            assert!(
-                result.contains("big.bin") && !result.contains('#'),
-                "{result}"
-            );
+    for (x, y, show, hide) in [(68, 2, "", ""), (67, 1, "?", "j"), (67, 1, "g", "\x1b")] {
+        if !show.is_empty() {
+            pty.send(show.as_bytes());
+            pty.wait_screen(80, 24, |s| s.contains("quit (close dialogs first)"));
+            pty.send(hide.as_bytes());
+            pty.wait_screen(80, 24, |s| !s.contains("quit (close dialogs first)"));
         }
 
-        let blocks =
-            width >= 64 && theme != "terminal" && extra != Some(("NO_COLOR", "1")) && extra != pane;
-        assert_eq!(contains(&pty.seen, "▄█".as_bytes()), blocks, "{cmd:?}");
+        let cursor = format!("\x1b[{};{}H", y + 5, x + 11);
+        let expected = format!(
+            "\x1b[{};{}H\x1b]1337;File=inline=1;width=10;height=5;preserveAspectRatio=0:{png}\x07{cursor}",
+            y + 1,
+            x + 1,
+        );
+        let output = &pty.seen;
+        let offset = start
+            + position(&output[start..], expected.as_bytes())
+                .unwrap_or_else(|| panic!("missing {program} {theme} broom at ({x}, {y})"));
+        let end = offset + expected.len();
+        assert_eq!(end < results, y == 2);
+        parser.process(&output[start..offset]);
+
+        // WezTerm requires blank backing. iTerm2 keeps the block fallback
+        // if the image is ignored. Both must repaint every cell on removal.
+        let mut blank = true;
+
+        for row in y..y + 5 {
+            for col in x..x + 10 {
+                let cell = parser.screen().cell(row, col).unwrap();
+                assert_eq!(cell.bgcolor(), canvas);
+                blank &= cell.contents().trim().is_empty();
+            }
+
+            parser.process(format!("\x1b[{};{}H##########", row + 1, x + 1).as_bytes());
+        }
+
+        assert_eq!(blank, program == "WezTerm");
+        parser.process(&output[end - cursor.len()..]);
+        assert!(
+            !parser.screen().contents().contains('#'),
+            "stale image cells"
+        );
+        start = output.len();
     }
+
+    assert!(parser.screen().contents().contains("big.bin"));
 }
 
 #[test]
@@ -793,6 +839,7 @@ fn piped_output_never_gets_escape_sequences() {
     }
 
     let out = sweep(&h)
+        .env("TERM_PROGRAM", "iTerm.app")
         .env("SWEEP_THEME", "paper")
         .args(["explore", "proj"])
         .stdin(pty.stdio())

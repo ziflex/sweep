@@ -102,12 +102,17 @@ of Help when there are 10 × 5 spare cells in a region at least 64 columns
 wide. Long paths and waiting messages below the broom keep their full row.
 The broom gives no progress estimate.
 
-Sweep uses a static 96 × 96 PNG in recognized direct iTerm2 and WezTerm
-sessions. It checks `TERM_PROGRAM` and `TERM` without querying the terminal.
-iTerm2 keeps the resting block drawing if it ignores the image. WezTerm
-draws over a blank area so the blocks cannot show through the PNG. Sweep
-requires a numeric `WEZTERM_PANE` for this mode and fits the image to
-the cell grid, so its proportions depend on your font.
+Sweep uses a static PNG in recognized direct iTerm2 and WezTerm sessions.
+It checks `TERM_PROGRAM` and `TERM` without querying the terminal. iTerm2
+keeps the resting block drawing if it ignores the image. WezTerm requires
+a numeric `WEZTERM_PANE` and draws over blank cells.
+
+The PNG fills all 10 × 5 cells with the broom and the theme's canvas.
+When the operating system supplies pixel dimensions at startup or resize,
+Sweep chooses a PNG with matching padding around the 96 × 96 artwork.
+The bundled images cover placements from twice as tall as wide to twice
+as wide as tall. Outside that range, or without pixel dimensions, the
+font can affect the broom's proportions.
 
 Other terminals, detected multiplexers and SSH sessions use the block
 drawing. Its bristles move during the scan and pause while a slow read
@@ -1111,6 +1116,13 @@ to find a listed file even when its size is unknown.
   details panel shows their raw name bytes.
 
 ## Testing the explorer
+
+After changing the [brand icons](../assets/brand/README.md) or theme
+canvases, run `python3 -B assets/brand/tools/inline_broom.py` to rebuild
+the embedded PNGs in `assets/tui/`. Run `python3 assets/brand/tools/check.py`
+to compare every pixel with the transparent originals and the TUI palette.
+The [WezTerm comparison](screens/inline-broom-wezterm.png) shows how the
+padding keeps the broom nearly square in a tall 10 × 5 cell area.
 
 Use `tui::Harness` with the real runtime, `Engine<MemFs>` and ratatui
 `TestBackend` for [in-process behavior](../tests/tui.rs). Never enable

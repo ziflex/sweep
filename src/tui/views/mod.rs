@@ -23,7 +23,7 @@ use super::app::{App, Confirm, InputKind, Mode, Phase, View};
 use super::text;
 use footer::{Hint, hint, scroll};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Rect, Size};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
@@ -33,6 +33,8 @@ pub const MIN_HEIGHT: u16 = 10;
 
 /// Width from which details are a side panel.
 pub const PANEL_WIDTH: u16 = 46;
+
+pub(super) const BROOM_SIZE: Size = Size::new(10, 5);
 
 pub(super) fn body_rect(area: Rect) -> Rect {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
@@ -349,15 +351,17 @@ fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
 // Draw into spare cells only after wrapping and clipping. The extra
 // column on the left keeps the mark clear of a wide glyph's trailing cell.
 fn broom(f: &mut Frame<'_>, t: Theme, area: Rect, swing: bool) -> Option<Rect> {
-    if !t.retro() || area.width < 64 || area.height < 5 {
+    let Size { width, height } = BROOM_SIZE;
+
+    if !t.retro() || area.width < 64 || area.height < height {
         return None;
     }
 
-    let x = area.right() - 12;
+    let x = area.right() - width - 2;
     let y = area.top();
     let buf = f.buffer_mut();
 
-    if (y..y + 5).any(|j| (x - 2..area.right()).any(|i| buf[(i, j)].symbol() != " ")) {
+    if (y..y + height).any(|j| (x - 2..area.right()).any(|i| buf[(i, j)].symbol() != " ")) {
         return None;
     }
 
@@ -378,7 +382,7 @@ fn broom(f: &mut Frame<'_>, t: Theme, area: Rect, swing: bool) -> Option<Rect> {
         buf.set_string(x + dx, y + dy, cells, style);
     }
 
-    Some(Rect::new(x, y, 10, 5))
+    Some(Rect::new(x, y, width, height))
 }
 
 /// Context-dependent tag for result completeness.
