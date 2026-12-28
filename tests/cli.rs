@@ -4050,3 +4050,82 @@ fn home_expansion_preserves_literal_bytes_and_suffix_globs() {
         }
     }
 }
+
+#[test]
+fn age_options_validate_before_any_discovery_or_scan() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let mut e = Env::new();
+        e.platform = platform;
+
+        for route in [&[][..], &["scan"], &["files"], &["explore"]] {
+            for args in [
+                &["--older-than", "0h"][..],
+                &["--newer-than", "1.5w"],
+                &["--newer-than", "3d5h"],
+                &["--older-than", "18446744073709551615w"],
+                &["--older-than", "1w", "--newer-than", "7d"],
+                &["--older-than", "30d", "--newer-than", "1d"],
+            ] {
+                let args = [route, &["--probe"], args].concat();
+                assert_eq!(e.run(&args), 2, "{args:?}");
+                assert!(e.out.is_empty());
+                assert!(e.err.contains("--older-than") && e.err.contains("--newer-than"));
+            }
+
+            assert_eq!(e.run(&[route, &["--help"]].concat()), 0);
+            assert!(e.out.contains("--older-than") && e.out.contains("--newer-than"));
+        }
+
+        for route in ["artifacts", "plan", "disk", "targets"] {
+            assert_eq!(e.run(&[route, "--older-than", "1d"]), 2);
+        }
+
+        assert_eq!(e.providers.load(SeqCst), 0);
+        assert_eq!(e.calls.reads.load(SeqCst), 0);
+        assert_eq!(e.calls.probes.load(SeqCst), 0);
+        assert_eq!(e.calls.terminal.load(SeqCst), 0);
+        assert!(e.fs.opened().is_empty());
+    }
+}
+
+#[test]
+fn age_flags_apply_to_files_explicit_scan_and_redirected_home() {
+    for platform in [Platform::Darwin, Platform::Linux] {
+        let fs = MemFs::new();
+        fs.file("/home/u/new/old", 50, 100)
+            .set_mtime("/home/u/new/old", 1)
+            .set_mtime("/home/u/new", i64::MAX)
+            .file("/home/u/unknown", 5, 200)
+            .set_mtime("/home/u/unknown", 0)
+            .file("/home/u/future", 5, 300)
+            .set_mtime("/home/u/future", i64::MAX);
+        let mut e = Env::with(fs);
+        e.platform = platform;
+        let older = ["--older-than", "30d", "--min-size", "100", "--json"];
+        assert_eq!(e.run(&[&["files"][..], &older].concat()), 0);
+        let files = e.json();
+        assert_eq!(files["matched"]["count"], 1);
+        assert_eq!(files["files"][0]["path"], "/home/u/new/old");
+        assert_eq!(files["presentation"]["unknown_mtime"], 1);
+
+        for route in [&["--home"][..], &["scan", "/home/u"]] {
+            let args = [route, &["--depth", "2"], &older].concat();
+            assert_eq!(e.run(&args), 0, "{}", e.err);
+            let doc = e.json();
+            let children = &doc["roots"][0]["entry"]["children"];
+            assert_eq!(children.as_array().unwrap().len(), 1);
+            assert_eq!(children[0]["age_context"], true);
+            assert_eq!(children[0]["children"][0]["name"], "old");
+            assert_eq!(doc["totals"]["allocated_bytes"], 600);
+        }
+
+        assert_eq!(
+            e.run(&["files", "--newer-than", "1w", "--min-size", "0", "--json"]),
+            0
+        );
+        assert_eq!(e.json()["files"][0]["path"], "/home/u/future");
+        assert_eq!(e.json()["matched"]["count"], 1);
+    }
+}

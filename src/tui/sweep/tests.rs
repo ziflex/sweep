@@ -7,7 +7,6 @@ use crate::{
     tui::{Config, DriverEnv, Harness, Msg, ScanRequest, Scope, state::Measure},
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::UNIX_EPOCH;
 
 #[path = "../../../tests/support/diagnostic_fixture.rs"]
 mod diagnostic_fixture;
@@ -31,7 +30,7 @@ fn config() -> Config {
         measure: Measure::Allocated,
         min_size: 0,
         home: "/home/test".into(),
-        now: UNIX_EPOCH,
+        age: Default::default(),
         theme: crate::tui::Theme::Mono,
         platform: crate::platform::Platform::Darwin,
     }

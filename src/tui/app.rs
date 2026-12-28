@@ -23,11 +23,10 @@ use super::scope::{Chooser, Proposal, ScopeFrame};
 use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use super::text;
 use crate::classify::{
-    Acc, Analysis, Contribution, Ecosystem, Group, GroupBy, GroupKey, Kind as Role,
-    RegistryContext, Selector,
+    Acc, Analysis, Contribution, Group, GroupBy, GroupKey, RegistryContext, Selector,
 };
 use crate::platform::Volume;
-use crate::report::{RootLabel, parse_size};
+use crate::report::{AgeFilter, RootLabel, parse_size};
 use crate::scanner::{self, Progress};
 use crate::storage::{NodeId, RootStatus, ScanResult};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -36,7 +35,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Default threshold of the largest-files view (as `sweep files`).
 pub const DEFAULT_FILES_MIN: u64 = 100_000_000;
@@ -121,7 +120,7 @@ pub struct Config {
     /// Initial explorer filter threshold.
     pub min_size: u64,
     pub home: crate::Home,
-    pub now: SystemTime,
+    pub age: AgeFilter,
     /// Resolved once at interactive startup.
     pub theme: super::Theme,
     /// Selects wording, capacity notes and the actions the platform offers.
@@ -294,12 +293,7 @@ pub enum Mode {
         kind: InputKind,
         error: Option<String>,
     },
-    /// The filter form; `min_text` is the minimum-size field being edited.
-    Filter {
-        field: usize,
-        min_text: String,
-        error: Option<String>,
-    },
+    Filter(super::filter::Form),
     Confirm(Confirm),
     Help {
         scroll: usize,
@@ -535,6 +529,7 @@ pub struct FilesState {
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchState {
+    pub age: AgeFilter,
     /// The raw input (may contain a `>SIZE` token).
     pub input: String,
     pub by_path: bool,
@@ -641,7 +636,6 @@ pub struct App {
     pub(super) previous_paths: Vec<PathBuf>,
     pub(super) switching: Option<Proposal>,
     pub(super) scope_frame: ScopeFrame,
-    pub now_ns: i64,
     pub theme: super::Theme,
     /// The platform whose wording and actions this session follows.
     pub platform: crate::platform::Platform,
@@ -693,11 +687,6 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config, now: Instant) -> App {
-        let now_ns = cfg
-            .now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
         App {
             home: cfg
                 .home
@@ -708,7 +697,6 @@ impl App {
             previous_paths: Vec::new(),
             switching: None,
             scope_frame: ScopeFrame::Unchanged,
-            now_ns,
             theme: cfg.theme,
             platform: cfg.platform,
             phase: Phase::Initializing,
@@ -726,6 +714,7 @@ impl App {
             sort: Sort::default(),
             filter: Filter {
                 min_size: cfg.min_size,
+                age: cfg.age,
                 ..Filter::default()
             },
             query: String::new(),
@@ -1243,7 +1232,7 @@ impl App {
                 Mode::Input {
                     kind: InputKind::Local,
                     ..
-                } | Mode::Filter { .. }
+                } | Mode::Filter(_)
             ) {
                 self.mode = Mode::Normal;
             }
@@ -1586,7 +1575,7 @@ impl App {
 
         if !matches!(
             self.mode,
-            Mode::Input { .. } | Mode::Filter { .. } | Mode::Scope(_)
+            Mode::Input { .. } | Mode::Filter(_) | Mode::Scope(_)
         ) && k.code != KeyCode::Char('O')
         {
             self.message = None;
@@ -1599,11 +1588,7 @@ impl App {
             Mode::Diagnostics => self.diagnostics_key(k),
             Mode::Normal => self.key_normal(k),
             Mode::Input { kind, .. } => self.key_input(kind, k),
-            Mode::Filter {
-                field,
-                min_text,
-                error,
-            } => self.key_filter(field, min_text, error, k),
+            Mode::Filter(form) => form.key(self, k),
             Mode::Confirm(c) => self.key_confirm(c, k),
             Mode::Help { scroll, page } => match k.code {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
@@ -1848,17 +1833,7 @@ impl App {
                         error: None,
                     }
                 }
-                KeyCode::Char('f') => {
-                    self.mode = Mode::Filter {
-                        field: 0,
-                        min_text: if self.filter.min_size > 0 {
-                            crate::report::format_bytes(self.filter.min_size).replace(' ', "")
-                        } else {
-                            String::new()
-                        },
-                        error: None,
-                    }
-                }
+                KeyCode::Char('f') => self.open_filters(),
                 KeyCode::Char('c') => {
                     self.filter = Filter::default();
                     self.query.clear();
@@ -1904,6 +1879,8 @@ impl App {
                 _ => {}
             },
             View::Search => match k.code {
+                KeyCode::Char('f') if !self.queries_lost => self.open_filters(),
+                KeyCode::Char('c') => self.set_search_age(AgeFilter::default()),
                 _ if enter => self.goto_highlighted(),
                 KeyCode::Char('/') => {
                     self.mode = Mode::Input {
@@ -2067,14 +2044,7 @@ impl App {
                     self.run_search();
                 }
             }
-            Mode::Filter {
-                field: 0,
-                mut min_text,
-                ..
-            } => {
-                min_text.push_str(&s);
-                self.apply_min_text(min_text);
-            }
+            Mode::Filter(form) => form.insert(self, &s),
             // Pasted text never triggers commands.
             _ => {}
         }
@@ -2115,81 +2085,6 @@ impl App {
             self.query = t;
             self.refresh_listing();
         }
-    }
-
-    fn key_filter(&mut self, field: usize, min_text: String, _err: Option<String>, k: KeyEvent) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        const FIELDS: usize = 7;
-        let set_field = |app: &mut App, f: usize| {
-            if let Mode::Filter { field, .. } = &mut app.mode {
-                *field = f;
-            }
-        };
-        match k.code {
-            KeyCode::Esc => self.mode = Mode::Normal,
-            KeyCode::Enter if field == 0 => self.mode = Mode::Normal,
-            KeyCode::Up => set_field(self, (field + FIELDS - 1) % FIELDS),
-            KeyCode::Down | KeyCode::Tab => set_field(self, (field + 1) % FIELDS),
-            KeyCode::BackTab => set_field(self, (field + FIELDS - 1) % FIELDS),
-            KeyCode::Char('r') if ctrl => {
-                self.filter = Filter::default();
-                self.mode = Mode::Filter {
-                    field,
-                    min_text: String::new(),
-                    error: None,
-                };
-                self.refresh_listing();
-            }
-            KeyCode::Backspace if field == 0 => {
-                let mut t = min_text;
-                t.pop();
-                self.apply_min_text(t);
-            }
-            KeyCode::Char(c) if field == 0 && !ctrl && !c.is_control() => {
-                let mut t = min_text;
-                if t.len() < 32 {
-                    t.push(c);
-                }
-                self.apply_min_text(t);
-            }
-            KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Left | KeyCode::Right if field > 0 => {
-                match field {
-                    1 => self.filter.kind = self.filter.kind.next(),
-                    2 => self.filter.hide_hidden = !self.filter.hide_hidden,
-                    3 => self.filter.incomplete_only = !self.filter.incomplete_only,
-                    4 => {
-                        self.filter.ecosystem = super::state::cycle_option(
-                            self.filter.ecosystem,
-                            Ecosystem::offered(self.platform),
-                        )
-                    }
-                    5 => self.filter.role = super::state::cycle_option(self.filter.role, Role::ALL),
-                    _ => self.filter.unclassified = !self.filter.unclassified,
-                }
-                self.refresh_listing();
-            }
-            _ => {}
-        }
-    }
-
-    fn apply_min_text(&mut self, t: String) {
-        let field = match &self.mode {
-            Mode::Filter { field, .. } => *field,
-            _ => 0,
-        };
-        let error = match parse_threshold(&t) {
-            Ok(v) => {
-                self.filter.min_size = v;
-                self.refresh_listing();
-                None
-            }
-            Err(e) => Some(e),
-        };
-        self.mode = Mode::Filter {
-            field,
-            min_text: t,
-            error,
-        };
     }
 
     fn key_confirm(&mut self, c: Confirm, k: KeyEvent) {
@@ -2816,6 +2711,24 @@ impl App {
         self.files.list.pending = self.query(Spec::Files(spec));
     }
 
+    pub(super) fn set_search_age(&mut self, age: AgeFilter) {
+        if age == self.search.age {
+            return;
+        }
+
+        // An invalid >SIZE token prevents a replacement query. Keep the
+        // last valid bounds and results together until it is corrected.
+        if self.search.error.is_some() {
+            self.message = Some("Fix the >SIZE token before changing age".into());
+            return;
+        }
+
+        // The previous answer must never appear under the new bounds.
+        self.search.age = age;
+        self.search.list.reset_for(Some);
+        self.run_search();
+    }
+
     pub fn run_search(&mut self) {
         let (text, min) = match split_size_token(&self.search.input) {
             Ok(v) => v,
@@ -2826,12 +2739,19 @@ impl App {
         };
         self.search.error = None;
         self.search.min_size = min;
-        if text.is_empty() && min == 0 && self.search.kind == TypeFilter::All {
+
+        if text.is_empty()
+            && min == 0
+            && self.search.kind == TypeFilter::All
+            && !self.search.age.active()
+        {
             self.effects.push(Effect::CancelQuery(QueryKind::Search));
             self.search.list = QueryList::default();
             return;
         }
+
         let spec = SearchSpec {
+            age: self.search.age,
             text,
             by_path: self.search.by_path,
             kind: self.search.kind,
@@ -3000,7 +2920,7 @@ pub fn split_size_token(input: &str) -> Result<(String, u64), String> {
     Ok((words.join(" ").trim().to_string(), min))
 }
 
-fn parse_threshold(t: &str) -> Result<u64, String> {
+pub(super) fn parse_threshold(t: &str) -> Result<u64, String> {
     if t.trim().is_empty() {
         Ok(0)
     } else {
@@ -3149,7 +3069,7 @@ mod tests {
             measure: Measure::Allocated,
             min_size: 0,
             home: "/home/u".into(),
-            now: UNIX_EPOCH,
+            age: Default::default(),
             theme: crate::tui::Theme::Mono,
             platform: crate::platform::Platform::Darwin,
         };
@@ -3245,9 +3165,9 @@ mod tests {
         }
         // "1MBq" does not parse: error shown, last valid value kept, no quit.
         assert!(a.exit.is_none());
-        assert!(matches!(&a.mode, Mode::Filter { error: Some(_), .. }));
+        assert!(matches!(&a.mode, Mode::Filter(form) if form.error.is_some()));
         key(&mut a, KeyCode::Backspace);
-        assert!(matches!(&a.mode, Mode::Filter { error: None, .. }));
+        assert!(matches!(&a.mode, Mode::Filter(form) if form.error.is_none()));
         assert_eq!(a.filter.min_size, 1_000_000);
         assert_eq!(names(&a), ["d"]);
         // Type field: dirs → files.
@@ -3382,7 +3302,7 @@ mod tests {
             measure: Measure::Logical,
             min_size: 0,
             home: "/home/u".into(),
-            now: UNIX_EPOCH,
+            age: Default::default(),
             theme: crate::tui::Theme::Terminal,
             platform: crate::platform::Platform::Darwin,
         }

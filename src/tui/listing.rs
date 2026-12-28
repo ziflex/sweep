@@ -31,6 +31,8 @@ pub struct Listing {
     pub total: u64,
     /// Children hidden by the filter or query, and their value.
     pub hidden: usize,
+    /// Otherwise eligible children hidden for missing modification times.
+    pub unknown_mtime: usize,
     pub hidden_value: u64,
 }
 
@@ -49,6 +51,8 @@ impl Listing {
         let m = key.measure;
         let total = m.of(&projection.stats(&dir));
         let q = fold(&key.query);
+        let age = key.filter.age.at(res.info().started);
+        let mut unknown_mtime = 0;
         let mut hidden = 0;
         let mut hidden_value = 0;
         // (primary key, id); children are stored in name order, so a stable
@@ -64,22 +68,28 @@ impl Listing {
                 tags.reserve(dir.child_count());
                 cls.child_tags(res, key.dir, |_, t| tags.push(t)).is_ok()
             });
+
         for (i, c) in dir.children().enumerate() {
             if projection.hidden(c) {
                 continue;
             }
+
             let n = res.node(c);
             let st = projection.stats(&n);
+
             if !key.filter.accepts(&n, &st, m)
                 || !contains_folded(n.name_bytes(), &q)
                 || (label_filter && !key.filter.accepts_label(tags[i]))
+                || !age.accepts(&n, &mut unknown_mtime)
             {
                 hidden += 1;
                 hidden_value += m.of(&st);
                 continue;
             }
+
             keyed.push((key.sort.key.value(&n, &st, m), c));
         }
+
         sort_keyed(&mut keyed, key.sort, |id| {
             if key.sort.key == SortKey::Kind {
                 m.of(&projection.stats(&res.node(id)))
@@ -91,6 +101,7 @@ impl Listing {
             rows: keyed.into_iter().map(|(_, id)| id).collect(),
             total,
             hidden,
+            unknown_mtime,
             hidden_value,
             key,
         }

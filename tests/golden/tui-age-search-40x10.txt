@@ -1,0 +1,10 @@
+ sweep  1  2    allocated · sort size ↓
+ INCOMPLETE · Name: >100MiB · files · ≥…
+ Age >7d <30d · 1 unknown · f age
+         Size Path
+     314.6 MB /r/recent/large
+*    104.9 MB /r/jan12
+     104.9 MB /r/link (link)
+
+ ● 1 selected · 104.9 MB allocated
+ ↑↓ move  / edit query  ? help  q quit

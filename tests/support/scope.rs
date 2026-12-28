@@ -583,3 +583,62 @@ fn cancelled_and_failed_switches_preserve_both_selections_until_a_new_snapshot_w
     assert!(t.app().review.plan.is_none() && t.app().review.live_report.is_none());
     assert!(!t.render().contains("late error"));
 }
+
+#[test]
+fn scope_replacement_preserves_age_until_the_new_scan_installs() {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/old", 42, 42)
+        .set_mtime("/r/old", 1)
+        .file("/home/u/new", 10, 10);
+    let mut t = ready(&fs, &["/r"], 100, 18);
+    open_filter_field(&mut t, 7);
+    t.chars("30d");
+    t.key(KeyCode::Enter);
+    t.chars("5f7d");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    let original = res(&t);
+    let explorer = t.app().filter.age;
+    let search = t.app().search.clone();
+    assert!(search.age.active() && search.age != explorer);
+    assert!(
+        search
+            .list
+            .rows
+            .as_ref()
+            .unwrap()
+            .rows
+            .contains(&node(&t, "/r/old"))
+    );
+
+    for cancel in [true, false] {
+        let mut gate = fs.gate_resolve(HOME);
+        preview(&mut t, "j");
+        confirm(&mut t);
+        gate.entered.recv_timeout(WAIT).unwrap();
+
+        if cancel {
+            ctrl(&mut t, 'c');
+        } else {
+            t.send(Msg::Driver(DriverEvent::Failed {
+                generation: t.app().generation,
+                message: "test failure".into(),
+                interrupted: false,
+            }));
+        }
+
+        gate.release();
+        assert!(t.settle());
+        assert!(Arc::ptr_eq(&original, &res(&t)));
+        assert_eq!(t.app().filter.age, explorer);
+        assert_eq!(t.app().search.age, search.age);
+        assert_eq!(t.app().search.list.rows, search.list.rows);
+    }
+
+    preview(&mut t, "j");
+    confirm(&mut t);
+    assert!(t.settle());
+    assert_eq!(t.app().filter.age, explorer);
+    assert!(!t.app().search.age.active());
+    assert!(t.app().search.list.rows.is_none());
+}

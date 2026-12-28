@@ -176,6 +176,7 @@ impl TypeFilter {
 /// Presentation filters of the explorer. They never change totals.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Filter {
+    pub age: crate::report::AgeFilter,
     /// Hide complete entries smaller than this (active measure). Incomplete
     /// entries are lower bounds and stay visible.
     pub min_size: u64,
@@ -215,7 +216,7 @@ impl Filter {
         }
     }
 
-    /// Whether `n` passes (the name query is applied separately).
+    /// Check type, visibility and size before name, label and age filters.
     pub fn accepts(&self, n: &Node<'_>, st: &Stats, m: Measure) -> bool {
         if !self.kind.accepts(n.kind()) {
             return false;

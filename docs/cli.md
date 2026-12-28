@@ -285,6 +285,8 @@ Unreadable locations can leave an incomplete report even on exit 0.
 | `--no-progress` | scan, files, artifacts, plan | Suppress progress on terminal stderr. Progress is already off for `TERM=dumb` and redirected stderr. |
 | `--sort allocated` or `--sort logical` | scan, files, artifacts, explore | Order by size or set the explorer's initial measure. Default is allocated. |
 | `--min-size SIZE` | scan, files, artifacts, plan, explore | Filter displayed entries. Files starts at 100 MB, other commands at zero. |
+| `--older-than AGE` | bare sweep, scan, files, explore | Show entries last modified strictly more than AGE before the scan started. |
+| `--newer-than AGE` | bare sweep, scan, files, explore | Show entries last modified strictly after the scan start minus AGE. |
 | `--top N` | scan, files, artifacts, plan | Limit rows, per directory for scan. Default 50 for files and 20 elsewhere. `0` shows all. |
 | `--depth N` | scan | Levels below each root. Defaults to 1 with paths or `--home` and 0 for default targets. |
 | `--probe` | targets, default-target scan, artifacts, explore | Allow [external location queries](targets.md) where applicable. These tools can have side effects. |
@@ -318,6 +320,38 @@ values. See `sweep artifacts --help` for the names. `--group-by` accepts
 `ecosystem` (default), `kind`, `location` or `confidence`. `--unclassified`
 lists locations with unlabeled storage. In `plan` the filters leave the
 full diagnostics and estimates intact.
+
+## Modification age
+
+Find the 20 largest downloads of at least 100 MiB last modified more than
+30 days ago, inspect a narrower range in a tree, or start Explorer with
+the last week's changes.
+
+```sh
+sweep files ~/Downloads --older-than 30d --min-size 100MiB --top 20
+sweep scan ~/Downloads --older-than 7d --newer-than 30d --depth 2 --json
+sweep explore --home --newer-than 1w
+```
+
+Use a positive whole number followed by `h` (hours), `d` (24 hours) or
+`w` (seven days). With both flags, the older-than duration must be shorter
+than the newer-than duration. Equal durations like `1w` and `7d`, reversed
+ranges, zero, signs, decimals, compound durations and overflow give exit 2
+before discovery or scanning.
+
+Both cutoffs exclude equality. If the scan starts at noon UTC on January 31,
+2026, the second example accepts timestamps strictly between noon on
+January 1 and noon on January 24 UTC. A future timestamp passes a newer-only
+filter. Missing metadata and zero timestamps count as unknown and cannot
+match an active age filter.
+
+Sweep uses each entry's own modification time. A directory can look old
+even after a file inside it changes. Age says nothing about whether an
+entry is safe to remove. Filters leave traversal, totals and issues intact.
+`scan` keeps all requested roots and shows the ancestors needed to reach
+matches within the depth limit. It labels rows outside the range as
+`[context]`. The row limit still applies per directory. In an interactive
+session these flags initialize the [Explorer filters](tui.md#modification-age).
 
 ## Using reports in scripts
 

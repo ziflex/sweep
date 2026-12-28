@@ -77,6 +77,16 @@ newline.
 `follow_symlinks` is always `false`: following symbolic links is deferred and
 `--follow-symlinks` is a usage error.
 
+For `scan` and `files`, [modification age](cli.md#modification-age) adds
+only the active duration strings to `presentation`, for example
+`"older_than": "7d", "newer_than": "30d"`. Comparisons use the full
+precision of the scan start and each entry's own modification timestamp.
+When filtering by age, `presentation.unknown_mtime` gives the nonzero count
+of otherwise eligible entries with missing metadata or a zero timestamp
+before `--top`. They cannot match. The scan count includes roots with
+entries and size-eligible children within depth, counting overlapping
+routes to the same node once. Without age bounds all three fields are absent.
+
 **Root**: `id`, `name`, `category`, `notes` (registry roots only); `requested`;
 `path` (resolved); `status` ∈ `scanned` | `covered` (inside another requested
 root; same nodes, not re-read) | `duplicate` (same namespace entry as an earlier root) | `missing` | `inaccessible` | `not_scanned` *(added: the scan was
@@ -99,6 +109,12 @@ filter. Depth and row limits can still omit them. Check the full scope's
 Ordinary scan completeness is relative to the traversal policy. Exclusions
 and skipped filesystem boundaries count as skips, and [planning](#kind-plan-sweep-plan)
 treats skips as incomplete.
+
+With age filtering, `age_context: true` marks a root or ancestor shown
+despite its own time falling outside the range or being unknown. All root
+statuses remain. Ancestors count toward the per-directory row limit.
+Age can hide an incomplete child even when it passes the size filter.
+Omissions count each hidden immediate child and its subtree bytes once.
 
 **Issue**: `path`, `op` (`readdir`, `lstat`, `resolve`), `class`
 (`permission_denied` | `operation_not_permitted` | `vanished` | `error` |
@@ -139,6 +155,9 @@ Only regular files with measured sizes enter `files` and `matched`. The
 threshold uses allocated bytes under either sort order. At `--min-size 0`,
 measured zeroes qualify. Each qualifying hard-link path contributes its
 allocated bytes to `matched.allocated_bytes` before `--top`.
+Age bounds apply to these measured paths before computing `matched` and
+ranking the results. Only size-eligible measured files can contribute to
+`presentation.unknown_mtime` here.
 
 A failed metadata lookup can leave a file in the `scan` tree with
 `state: "unreadable"`. Its byte fields cannot establish an empty file.

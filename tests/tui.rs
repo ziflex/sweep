@@ -26,6 +26,8 @@ const WAIT: Duration = Duration::from_secs(10);
 mod capacity;
 #[path = "support/diagnostics.rs"]
 mod diagnostics;
+#[path = "support/modification_age.rs"]
+mod modification_age;
 #[path = "support/overview.rs"]
 mod overview;
 #[path = "support/scope.rs"]
@@ -42,15 +44,12 @@ fn request(roots: &[&str]) -> ScanRequest {
 }
 
 fn config(roots: &[&str]) -> Config {
-    let three_days = 3 * 86_400;
-    let now = UNIX_EPOCH
-        + Duration::from_secs(u64::try_from(MEMFS_TIME_NS / 1_000_000_000).unwrap() + three_days);
     Config {
         request: request(roots),
         measure: Measure::Allocated,
         min_size: 0,
         home: "/home/u".into(),
-        now,
+        age: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     }
@@ -108,6 +107,52 @@ fn harness(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
 fn ready(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
     let mut t = harness(fs, roots, w, h);
     assert!(t.settle(), "scan did not finish: {:?}", t.app().phase);
+    t
+}
+
+// Pin the result before the app or any query can see it. A fixed session
+// clock would leave the scan start (and thus boundary comparisons) live.
+fn install_at(t: &mut Harness, started: SystemTime) {
+    use sweep::tui::Next;
+    let deadline = std::time::Instant::now() + WAIT;
+    let input = crossbeam_channel::never();
+    let signals = crossbeam_channel::never();
+
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Next::Msg(msg) = t.rt.next(&input, &signals, Some(left)) else {
+            panic!("timed out before the scan result");
+        };
+
+        match msg {
+            Msg::Driver(DriverEvent::Finished {
+                generation,
+                result,
+                labels,
+                locations,
+            }) => {
+                let result = Arc::try_unwrap(result)
+                    .unwrap()
+                    .with_timing(started, Duration::from_secs(1));
+                t.send(Msg::Driver(DriverEvent::Finished {
+                    generation,
+                    result: Arc::new(result),
+                    labels,
+                    locations,
+                }));
+                assert!(t.settle());
+                return;
+            }
+            other => t.send(other),
+        }
+    }
+}
+
+fn golden_ready(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
+    let mut t = harness(fs, roots, w, h);
+    let start =
+        UNIX_EPOCH + Duration::from_nanos(MEMFS_TIME_NS as u64) + Duration::from_secs(3 * 86_400);
+    install_at(&mut t, start);
     t
 }
 
@@ -1063,10 +1108,19 @@ fn active_view_owns_the_bottom_row() {
         t.chars("f");
         let field = footer_keys(&mut t);
         assert!(field.contains("Enter close") && field.contains("Esc close"));
-        assert!(t.render().contains("Unclassified only:"));
+        assert!(t.render().contains("Minimum size"));
         t.key(KeyCode::Down);
         let field = footer_keys(&mut t);
         assert!(field.contains("Enter change") && !field.contains("Enter close"));
+
+        for _ in 0..5 {
+            t.key(KeyCode::Down);
+        }
+
+        assert!(t.render().contains("Unclassified only:"));
+        t.key(KeyCode::Down);
+        assert!(t.render().contains("Older than:"));
+        assert!(footer_keys(&mut t).contains("Enter apply"));
         t.key(KeyCode::Esc);
         t.chars("4U");
         let keys = footer_keys(&mut t);
@@ -1203,7 +1257,7 @@ fn resize_down_to_too_small_and_back() {
 fn golden_screens() {
     for (w, h) in [(120u16, 40u16), (80, 24), (40, 12)] {
         let fs = fixture();
-        let mut t = ready(&fs, &["/r", "/r/cache", "/nope"], w, h);
+        let mut t = golden_ready(&fs, &["/r", "/r/cache", "/nope"], w, h);
         let sz = format!("{w}x{h}");
         golden(&format!("overview-{sz}"), &t.render());
 
@@ -2159,7 +2213,7 @@ fn deep() -> Arc<MemFs> {
 #[test]
 fn details_scroll_to_the_last_field_in_a_small_terminal() {
     let fs = deep();
-    let mut t = ready(
+    let mut t = golden_ready(
         &fs,
         &["/r/very-long-directory-name-that-will-not-fit"],
         40,
@@ -2191,7 +2245,7 @@ fn details_scroll_to_the_last_field_in_a_small_terminal() {
 #[test]
 fn details_panel_focus_scrolls_instead_of_moving() {
     let fs = deep();
-    let mut t = ready(&fs, &["/r"], 120, 14);
+    let mut t = golden_ready(&fs, &["/r"], 120, 14);
     let before = highlighted_path(&t);
     t.key(KeyCode::Char('I'));
     assert!(t.app().details && t.app().details_focus);
@@ -2207,7 +2261,7 @@ fn details_panel_focus_scrolls_instead_of_moving() {
             .lines()
             .nth(12)
             .unwrap()
-            .ends_with("Details · ↑1 ↓10 more")
+            .ends_with("Details · ↑1 ↓13 more")
     );
     assert!(footer_keys(&mut t).contains("↑↓ move"));
     t.key(KeyCode::Char('j'));

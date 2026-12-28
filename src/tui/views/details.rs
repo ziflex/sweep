@@ -12,7 +12,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
-fn time(ns: i64, now: i64) -> String {
+fn time(ns: i64, now: i128) -> String {
     if ns == 0 {
         "unavailable".into()
     } else {
@@ -223,14 +223,23 @@ pub fn fields(app: &App, id: NodeId) -> Vec<(&'static str, String)> {
             v.push(("Hard links", n.nlink().to_string()));
         }
         v.push(("Mode", format!("{:o}", n.mode())));
-        v.push(("Modified", time(n.mtime_ns(), app.now_ns)));
-        v.push(("Accessed", time(n.atime_ns(), app.now_ns)));
-        v.push(("Changed", time(n.ctime_ns(), app.now_ns)));
-        v.push(("Created", time(n.btime_ns(), app.now_ns)));
+        let reference = crate::report::age::timestamp_ns(d.result.info().started);
+        v.push(("Modified", time(n.mtime_ns(), reference)));
+        v.push(("Accessed", time(n.atime_ns(), reference)));
+        v.push(("Changed", time(n.ctime_ns(), reference)));
+        v.push(("Created", time(n.btime_ns(), reference)));
     } else {
         v.push(("Identity", "unavailable".into()));
         v.push(("Times", "unavailable".into()));
     }
+
+    if n.is_dir() {
+        v.push((
+            "Directory time",
+            "Own modification time only. Editing a nested file can leave this unchanged.".into(),
+        ));
+    }
+
     if n.mount_point() {
         v.push(("Mount point", "yes".into()));
     }

@@ -17,7 +17,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use sweep::platform::{Kind, Meta};
 use sweep::scanner::Exclude;
 use sweep::storage::{
@@ -187,7 +187,7 @@ fn app(res: &Arc<ScanResult>) -> App {
         measure: Measure::Allocated,
         min_size: 0,
         home: "/home/u".into(),
-        now: UNIX_EPOCH + Duration::from_secs(1_700_100_000),
+        age: Default::default(),
         theme: sweep::tui::Theme::Terminal,
         platform: sweep::platform::Platform::Darwin,
     };
@@ -268,6 +268,7 @@ fn trees(c: &mut Criterion) {
         });
 
         let spec = SearchSpec {
+            age: Default::default(),
             text: "f007".into(),
             by_path: false,
             kind: TypeFilter::All,
@@ -761,7 +762,7 @@ fn review(c: &mut Criterion) {
         measure: Measure::Allocated,
         min_size: 0,
         home: "/r".into(),
-        now: UNIX_EPOCH,
+        age: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     };
