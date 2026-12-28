@@ -2,8 +2,8 @@
  3 entries · 1 root
  Pause builds and file syncing first.
  A stop won't undo earlier deletions.
- If access is denied, Sweep may keep
- that branch and delete other entries.
+ Sweep may skip changed folders or
+ denied items and delete other entries.
  Snapshot · 4.1 KB logical · 12.3 KB
  allocated per path
  [ Cancel ]    Delete              1 / 5

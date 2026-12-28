@@ -536,7 +536,7 @@ for your system before use.
    shortens this to "Pause builds and file syncing first." A change between
    the last check and removal can cause Sweep to delete a different file.
    There is no Trash, backup or undo. A stop leaves earlier deletions
-   in place. An inaccessible branch may stay while other selected entries
+   in place. A changed or inaccessible branch may stay while other selected entries
    are deleted. These warnings stay visible as you scroll. The
    prompt opens on **Cancel**. Enter on **Cancel**, Esc, `n`, `q` or Ctrl+C dismisses
    confirmation. Cancelling a reduced review before dispatch restores
@@ -546,12 +546,15 @@ for your system before use.
    resets the choice.
 4. **Follow progress.** After checking account and home protections, Sweep
    verifies each folder's immediate contents on entry and checks each name
-   before deleting it. If a removal is denied and Sweep can
+   before deleting it. If the [folder timestamps changed](execution.md#changed-folders)
+   and Sweep can still verify its identity and surroundings, it skips
+   the folder and any remaining work inside it. Other reviewed branches
+   can continue. If a removal is denied and Sweep can
    [verify the original entry and its surroundings](execution.md#verified-permission-denials),
    it leaves the remaining contents of that folder alone. It keeps the
    necessary parents and continues with siblings outside the folder.
    A denied mark with no selected ancestor affects only that root.
-   A failed check, other error or uncertain effect stops the request.
+   A failed parent check, other error or uncertain effect stops the request.
    The current path and counts are sampled. Short operations may
    finish between frames. During review preparation or execution, `x`,
    Esc, `q`, `n` or Ctrl+C requests cancellation.
@@ -565,8 +568,10 @@ for your system before use.
 5. **Read the outcome.** The report lists entries in operation order and
    distinguishes confirmed removals, failed calls, skipped descendants,
    kept parents, uncertain effects and entries left unattempted by a stop.
-   **Partially completed** can include removals after a denied entry.
-   Repeated denials show a count and an example. Scroll through
+   **Partially completed** can include removals after a changed folder
+   or a denied entry. **No entries removed** means all work was skipped
+   due to folder changes. Repeated changes and denials each show a count
+   and an example. Scroll through
    **Operation order** for each path and reason. A failed call can also
    have an uncertain effect. Both counts then refer to the same entry.
    Groups excluded at review stay separate above the operation list in
@@ -648,8 +653,8 @@ both the warnings and the focused choice visible while you scroll.
  3 entries · 1 root
  Pause builds and file syncing first.
  A stop won't undo earlier deletions.
- If access is denied, Sweep may keep
- that branch and delete other entries.
+ Sweep may skip changed folders or
+ denied items and delete other entries.
  Snapshot · 4.1 KB logical · 12.3 KB
  allocated per path
  [ Cancel ]    Delete              1 / 5

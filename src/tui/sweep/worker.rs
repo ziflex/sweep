@@ -198,7 +198,7 @@ fn serve(job: Job) {
                 send(phase, p.current, &|| {
                     let c = p.counts;
 
-                    if c.failed == 0 && c.uncertain == 0 {
+                    if c.failed == 0 && c.uncertain == 0 && c.skipped == 0 {
                         return format!("{} / {} removed", c.removed, p.total);
                     }
 

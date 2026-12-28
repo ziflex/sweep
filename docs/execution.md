@@ -63,7 +63,7 @@ None of these checks grants permission.
 4. The executor checks the captured selection again before creating a
    native backend. Account and home checks cover the request before
    the first effect. Then Sweep verifies and deletes in one traversal.
-   A stop leaves earlier deletions in place. An inaccessible branch can
+   A stop leaves earlier deletions in place. A changed or inaccessible branch can
    survive while other entries are deleted. Both warnings stay visible
    while scrolling. Each consumed step permits at most one
    descriptor-relative call.
@@ -167,8 +167,8 @@ last of them or clearing the selection releases it. A rescan carries the
 folder by path and identity like a mark. If it no longer matches or no
 longer encloses a mark, that mark is dropped with a reason.
 
-Live account, volume and drift failures stop the confirmed request.
-The only exception to stopping on an error is a
+Live account and volume failures stop the confirmed request. Sweep can
+continue only after a [verified folder change](#changed-folders) or a
 [verified denial of a removal](#verified-permission-denials).
 The executor cannot repartition, extend the selection or retry.
 Groups excluded at review appear separately in the report and `V`.
@@ -473,6 +473,35 @@ The Linux adapter follows the same order. Its differences are listed below.
   raw component, with `REMOVEDIR` only for directories. The observation
   and reconciliation steps match Darwin's.
 
+### Changed folders
+
+When entering a reviewed directory, or just before removing it, Sweep
+can skip it if its modification or change time differs from the expected
+value. On entry the expected times come from the scan. At removal they
+include updates from confirmed child removals. A timestamp difference
+does not identify the writer or tell Sweep which names changed.
+
+Both adapters require a strong, nonzero birth time, the same object,
+kind, mode and spelling, and a stable live observation across the check.
+They verify the opened directory, filesystem and mounts, recheck the
+account, home and full ancestry, and finish the normal parent and name
+checks. Linux also checks aliases and the mount watch. The adapter never
+returns a dispatchable binding for this folder or adopts its changed
+timestamps. A detected replacement of the folder, a failed parent check,
+an unstable observation or an epoch directory with changed times stops
+the request. An ordinary unselected parent gets its first live timestamps
+when Sweep verifies it. Later checks compare against those timestamps
+or the update from a confirmed removal. A mismatch first seen while
+listing contents, checking a child or verifying a retained directory
+also stops the request.
+
+On entry the executor consumes the folder's reviewed slots as **skipped**
+without opening descendants. At final removal only the folder's own slot
+is skipped. Earlier effects stand. Selected ancestors stay in place and
+still require verification. Siblings and separate roots retain all their
+ordinary live checks. Cancellation still stops the walk. There is no
+retry or expansion of the confirmed selection.
+
 ### Verified permission denials
 
 Only an `EACCES` or `EPERM` **returned by the removal call** can qualify.
@@ -493,7 +522,7 @@ replacement, unknown observation or a failed postcheck makes the failed call
 counts as **failed**, without uncertainty, if the parent still checks out and
 the same object is at the name. A folder that gained a child after its last
 emptiness check is the usual case. Its enclosing marks stay available.
-An inspection error (including a permission denial), drift, protection
+An inspection error (including a permission denial), unverified drift, protection
 failure, cancellation or lost return stops the request too. Reconcile an
 in-flight return even if cancellation arrived meanwhile.
 
@@ -560,8 +589,9 @@ The report, exit summary, `V` replay, estimates and mark recovery use
 these same results. Denials group by errno with a count and an example.
 Each failed path has its own reason in operation order. A failed call
 can also be uncertain. Only verified successes throughout give full
-completion. Any confirmed removals alongside a denial or stop give a
-partial result. If all calls were denied the batch failed.
+completion. Any confirmed removals alongside a changed folder, denial or
+stop give a partial result. If every entry was skipped, the report says
+**No entries removed**. If all calls were denied the batch failed.
 A successful call followed by an inconclusive observation may have
 deleted the entry even when the confirmed count is zero. A panic inside
 a step preserves earlier results and marks that step uncertain. Loss of the
@@ -695,6 +725,13 @@ checks the removed sibling, skipped entries, sentinel, replay and refresh.
 `permission_and_unsupported_object` also uses both readers to keep a nested
 `0555` folder, remove its sibling and refuse a split account home twice, before
 and after the refresh.
+`changed_folders_preserve_unrelated_work` exercises a changed folder
+inside a selection, an independent mark, a late change before directory
+removal, the all-skipped report, replay, refresh and hard stops for
+identity, mode, parent and account changes with both readers.
+`changed_folder_below_epoch_ancestor_fits_three_descriptors` checks that
+the macOS adapter can skip a changed folder below an epoch grandparent
+and remove a sibling with only three descriptors available.
 `interactive_permission_denial` runs the [ten-entry example](#verified-permission-denials)
 with both readers. The fixture checks the exact calls, on-disk identities
 and contents, refreshed selection and the entire replayed receipt.
@@ -833,6 +870,7 @@ cases use a synthetic account home with the real account checks.
 | `symlinked_home_protects_every_spelling` | The configured home has a symlinked parent and a final symlink. Marking either link, the destination or an enclosing folder stops the whole request. An ordinary file inside the home and an unrelated link remain eligible. |
 | `mount_lab_preserves_collisions` | A pre-existing grant directory or sentinel survives partial setup. The supervisor cleans up only the entries it created. |
 | `permission_and_unsupported_object` | A FIFO or socket blocks preparation. A `0555` parent blocks a direct mark. The explorer keeps a nested `0555` folder and removes a sibling after reduced review. A `0575` parent still denies its owner with `EACCES` and the name remains without a retry. Splitting the account home is refused before the first effect, and so is a second review of the marks that survive the refresh. |
+| `changed_folders_preserve_unrelated_work` | The same changed-folder and hard-stop cases as on macOS, under Landlock. |
 | `interactive_permission_denial` | The ten reviewed entries, six calls, five confirmed removals, surviving identities and contents, one refreshed mark and an identical receipt on replay. |
 | `permission_denial_boundaries` | Entry, parent stamp and home changes during postchecks. A refused folder with a late child counts as failed, a replaced one as uncertain. Cancellation, a new child, an edit or replacement after denial. Cross-branch hard links, multiple denied branches, a denied directory removal and independently denied roots sharing a parent. |
 | `direct_roots_verify_parent_before_first_effect` | A direct root's parent is verified before any effect. |

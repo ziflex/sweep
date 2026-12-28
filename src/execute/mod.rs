@@ -35,6 +35,9 @@ pub(crate) enum Error {
     Incomplete,
     UnverifiedEpoch,
     Changed,
+    /// Only a native pre-dispatch check of this directory can establish
+    /// that its timestamps changed while the binding stayed verifiable.
+    VerifiedDirectoryChange,
     // Two marks reach one location through different spellings. A rescan
     // observes the same namespace again; only the selection can resolve it.
     Overlap,

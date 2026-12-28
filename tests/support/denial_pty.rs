@@ -42,7 +42,7 @@ fn confirm(s: &mut Session) {
     s.key(b" ", "2 selected");
     s.key(b"W", "[ Cancel ]    Delete");
     s.wait("10 entries · 2 roots");
-    s.wait("If access is denied, Sweep may keep");
+    s.wait("Sweep may skip changed folders or");
     s.sync();
     s.key(b"\x1b[C", "Cancel    [ Delete ]");
     s.sync();

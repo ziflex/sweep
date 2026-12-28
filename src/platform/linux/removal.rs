@@ -604,6 +604,8 @@ impl Native {
         let m = checked_entry(&fd, &name, n, current.mnt_id, cancel)?;
         self.mount_paths()?
             .verify(current.mnt_id, &path, &self.home_paths, cancel)?;
+        let mut changed = false;
+
         if n.is_dir() {
             // The listing may have seen another mount even when the
             // enclosing directory has stayed put. Check empty trees too.
@@ -617,9 +619,7 @@ impl Native {
             } else {
                 reviewed_stamp(n, current.mnt_id)
             };
-            if stamp(m) != expected_dir {
-                return Err(Error::Changed);
-            }
+
             check(cancel)?;
             let rel = Path::new(OsStr::from_bytes(name.to_bytes()));
             let (child, mnt_id) = admitted(&fd, rel, file_id(object(m.meta)))?;
@@ -635,7 +635,23 @@ impl Native {
             // not. Check before both the initial and the final listing.
             check(cancel)?;
             self.qualify(&child, mnt_id, m.meta.dev)?;
-            if purpose != BindingCheck::Verify {
+
+            if stamp(m) != expected_dir {
+                // Keep every mount, account and ancestry check even though
+                // the changed folder will not receive a removal call.
+                if purpose == BindingCheck::Verify
+                    || object(m.meta).weak()
+                    || m.meta.mode != expected_dir.mode
+                    || m.mnt_id != expected_dir.mnt_id
+                {
+                    return Err(Error::Changed);
+                }
+
+                changed = true;
+                self.verify_account()?;
+                self.verify_chain(scan, n, parent, source, ChainCheck::Binding, cancel)?;
+                *source = CheckSource::Entry;
+            } else if purpose != BindingCheck::Verify {
                 members(
                     scan,
                     n,
@@ -687,6 +703,10 @@ impl Native {
         // publish verified stamps, including for a newly entered directory.
         if first_binding {
             self.parents.insert(expected, current);
+        }
+
+        if changed {
+            return Err(Error::VerifiedDirectoryChange);
         }
 
         if n.is_dir() && purpose == BindingCheck::Enter {

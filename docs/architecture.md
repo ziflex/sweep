@@ -820,9 +820,11 @@ fresh preparation after an explicit selection change. Each preparation
 has its own binding and completion channel. A temporary reduction keeps
 the original marks for guarded cancellation only. The report retains
 skipped groups as diagnostic node references outside operation accounting.
-The [executor](execution.md#verified-permission-denials) records outcomes
-in reviewed order. A stack isolates a verified local denial to the
-containing branch. A kept directory has a read-only verification step
+The executor records outcomes in reviewed order. A stack isolates a
+[verified local denial](execution.md#verified-permission-denials) to its
+containing branch and a [verified timestamp change](execution.md#changed-folders)
+to the folder itself. Only the native adapter can verify the change.
+A kept directory has a read-only verification step
 and cannot receive a removal capability. An unsuccessful verification
 ends execution. The worker derives progress and receipt counts from the
 same outcomes, including calls that both failed and have uncertain effects.

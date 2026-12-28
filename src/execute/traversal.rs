@@ -2,8 +2,8 @@
 //! contains only reviewed directories, never a root's unselected parent.
 
 use super::{
-    AuthorizedRequest, Backend, BindingCheck, Error, InspectionFailure, Outcome, Phase, Progress,
-    Report, Selection, Status, Step, check,
+    AuthorizedRequest, Backend, BindingCheck, CheckSource, Error, InspectionFailure, Outcome,
+    Phase, Progress, Report, Selection, Status, Step, check,
 };
 use crate::scanner::CancelToken;
 use crate::storage::{NodeId, ScanResult};
@@ -59,6 +59,8 @@ enum Branch {
     // An immediate child was denied. Consume the rest without binding
     // descendants, including any directory enters at the same offset.
     Skip(NodeId),
+    // Never descend into this directory or issue a step for its name.
+    Changed,
     // A child directory survived. Its siblings still need normal checks.
     Keep(NodeId),
 }
@@ -111,18 +113,34 @@ impl Traversal<'_> {
     }
 
     fn enter(&mut self, scan: &ScanResult, dir: NodeId) -> Result<(), InspectionFailure> {
-        if matches!(self.stack.last().map(|f| f.state), Some(Branch::Skip(_))) {
+        if matches!(
+            self.stack.last().map(|f| f.state),
+            Some(Branch::Skip(_) | Branch::Changed)
+        ) {
             self.current = Some(dir);
             check(self.cancel)?;
             return Ok(());
         }
 
         self.checkpoint(dir)?;
-        self.backend
-            .inspect_directory(scan, scan.node(dir), BindingCheck::Enter, self.cancel)?;
+
+        let state = match self.backend.inspect_directory(
+            scan,
+            scan.node(dir),
+            BindingCheck::Enter,
+            self.cancel,
+        ) {
+            Ok(()) => Branch::Open,
+            Err(InspectionFailure {
+                source: CheckSource::Entry,
+                error: Error::VerifiedDirectoryChange,
+            }) => Branch::Changed,
+            Err(failure) => return Err(failure),
+        };
+
         self.stack.push(Frame {
             directory: dir,
-            state: Branch::Open,
+            state,
         });
         Ok(())
     }
@@ -130,6 +148,20 @@ impl Traversal<'_> {
     fn visit(&mut self, scan: &ScanResult, index: usize) -> Result<(), InspectionFailure> {
         let id = self.report.request.order[index];
         self.checkpoint(id)?;
+
+        if let Some(frame) = self.stack.last()
+            && let Branch::Changed = frame.state
+        {
+            let folder = frame.directory;
+
+            if id == folder {
+                self.stack.pop();
+                self.keep_parent(folder);
+            }
+
+            self.report.record(index, Outcome::SkippedChange { folder });
+            return Ok(());
+        }
 
         if let Some(frame) = self.stack.last()
             && let Branch::Skip(denied) = frame.state
@@ -156,10 +188,7 @@ impl Traversal<'_> {
                 )?;
                 self.report.record(index, Outcome::Kept { survivor });
 
-                if let Some(parent) = self.stack.last_mut() {
-                    parent.state = Branch::Keep(id);
-                }
-
+                self.keep_parent(id);
                 return Ok(());
             }
         }
@@ -167,7 +196,20 @@ impl Traversal<'_> {
         self.in_flight = Some(index);
         let result = self.backend.apply(Step { scan, id }, self.cancel);
         self.in_flight = None;
-        let attempt = result?;
+
+        let attempt = match result {
+            Err(InspectionFailure {
+                source: CheckSource::Entry,
+                error: Error::VerifiedDirectoryChange,
+            }) if scan.node(id).is_dir() => {
+                self.report
+                    .record(index, Outcome::SkippedChange { folder: id });
+                self.keep_parent(id);
+                return Ok(());
+            }
+            other => other?,
+        };
+
         self.report.record(index, Outcome::Attempted(attempt));
 
         if attempt.confirmed()? == Status::Denied {
@@ -179,6 +221,12 @@ impl Traversal<'_> {
         }
 
         Ok(())
+    }
+
+    fn keep_parent(&mut self, survivor: NodeId) {
+        if let Some(parent) = self.stack.last_mut() {
+            parent.state = Branch::Keep(survivor);
+        }
     }
 
     fn checkpoint(&mut self, id: NodeId) -> Result<(), Error> {
