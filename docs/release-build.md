@@ -889,7 +889,10 @@ available even if validation or PR creation fails.
    A private Git index and GitHub must agree on the tree, with one regular
    `100644` formula matching the validated bytes. The job only creates a
    new branch, never updates an existing ref or pushes to `main`. The
-   summary links to the PR.
+   proposal and review jobs require a single-parent commit authored by
+   `github-actions[bot]` with a signature GitHub verifies as valid. The
+   committer can be the bot or GitHub's signing account (`web-flow`).
+   The bot must also open the PR. The summary links to the PR.
 4. **Review.** [Read-only PR CI](../.github/workflows/ci.yml) uses code
    from `main` and reads the PR head as Git objects. It checks the actual
    diff from the common ancestor, file mode, the whole file against bytes
@@ -926,9 +929,18 @@ gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=v0.10.0
 
 - **Duplicate or interrupted run.** The workflow reads remote state after
   writes, including lost responses. It can finish an intact branch without
-  a PR, reuses an identical open PR and leaves a merged or newer version
-  alone. A moving base gets at most three attempts. Investigate a denied
-  write or a conflicting branch before retrying.
+  a PR if the validation tooling is unchanged. It reuses an identical
+  open PR and leaves a merged or newer version alone. A moving base gets
+  at most three attempts. Investigate a denied write or a conflicting
+  branch before retrying.
+- **Interrupted before PR creation and tooling has changed.** An old
+  branch still refers to the earlier validation. Wait for any runs for
+  that version to finish. Confirm there is no open or closed PR for the
+  branch and verify its exact head, bot commit, validation run and
+  formula-only diff. If any check fails, stop and investigate. Otherwise
+  a maintainer can rename the branch outside `automation/homebrew/` to
+  preserve the old commit. Run the complete workflow on `main` again to
+  create a fresh proposal. Opening the PR by hand fails the bot check.
 - **Closed PR.** A retry respects an unmerged closure. To resume, explicitly
   reopen the original PR on GitHub, restore its original branch first if
   needed, and approve and review fresh checks. Check for a newer version

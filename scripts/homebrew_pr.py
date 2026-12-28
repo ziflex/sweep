@@ -226,6 +226,20 @@ def check_owner(pull, branch, head, *, allow_closed=False):
             "proposal ownership, state or head changed")
 
 
+def proposal_commit(original):
+    """Read the single signed Actions commit that created the proposal."""
+    commit = api(f"commits/{original}")
+    # GitHub can sign REST commits as web-flow on behalf of the bot. Neither
+    # that shared committer nor a bot author alone identifies our proposal.
+    verification = commit["commit"].get("verification") or {}
+    require(commit.get("sha") == original and len(commit["parents"]) == 1
+            and (commit.get("author") or {}).get("login") == BOT
+            and (commit.get("committer") or {}).get("login") in (BOT, "web-flow")
+            and verification.get("verified") is True and verification.get("reason") == "valid",
+            "expected a single automation commit with the Actions bot as author and a valid signature")
+    return commit
+
+
 def verified_branch(repo, version, tip, *, pull=None, allow_update=False):
     """Recover the original validation from a branch, including a partial create."""
     branch = PREFIX + version
@@ -240,9 +254,7 @@ def verified_branch(repo, version, tip, *, pull=None, allow_update=False):
             require(match and git(repo, "merge-base", "--all", match[1], head).split()
                     == [match[1].encode()], "original proposal missing from head")
             original = match[1]
-    commit = api(f"commits/{original}")
-    require((commit["committer"] or {}).get("login") == BOT and len(commit["parents"]) == 1,
-            "expected a single automation commit")
+    commit = proposal_commit(original)
     parent = commit["parents"][0]["sha"]
     message = re.fullmatch(rf"sweep {re.escape(version)} \(Homebrew\)\n\n"
                            r"Validated ([0-9a-f]{40}) in ([0-9]+)/([0-9]+)",
