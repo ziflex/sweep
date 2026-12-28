@@ -26,6 +26,8 @@ const WAIT: Duration = Duration::from_secs(10);
 mod capacity;
 #[path = "support/diagnostics.rs"]
 mod diagnostics;
+#[path = "support/overview.rs"]
+mod overview;
 
 fn request(roots: &[&str]) -> ScanRequest {
     ScanRequest {
@@ -402,6 +404,12 @@ fn cancellation_mid_scan_leaves_a_browsable_partial_result() {
     // Reopen the known root. The first child can be a file or a directory
     // depending on which listings finished before cancellation.
     t.chars("1");
+    let overview = t.render();
+    assert!(
+        overview.contains("Selected path") && overview.contains("PARTIAL: interrupted"),
+        "{overview}"
+    );
+    assert!(overview.contains("Allocated ≥"), "{overview}");
     t.key(KeyCode::Enter);
     assert_eq!(t.app().view, View::Explorer);
     gate.release();

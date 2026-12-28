@@ -41,6 +41,8 @@ pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
 pub enum Scope {
     /// The target registry's default locations.
     Defaults,
+    /// The absolute path selected with `--home`. The scan determines its kind.
+    Home(PathBuf),
     /// Explicit paths (already `~`-expanded).
     Paths(Vec<PathBuf>),
 }
@@ -291,16 +293,23 @@ fn generation<P: Provider>(
     // cancellable). It only decides the roots for the default targets: a
     // failure of the pool itself leaves an explicit scan without
     // locations instead of preventing it.
-    let discovered = discover(engine, env, s);
-    let (roots, labels, locations) = match (&s.request.scope, discovered) {
-        (_, Err(ScanError::Interrupted)) => {
+    let (defaults, labels, locations) = match discover(engine, env, s) {
+        Ok(discovered) => discovered,
+        Err(ScanError::Interrupted) => {
             return out.send(failed("interrupted during target discovery".into(), true));
         }
-        (Scope::Paths(p), Ok((_, _, locs))) => (p.clone(), Vec::new(), locs),
-        (Scope::Paths(p), Err(_)) => (p.clone(), Vec::new(), RegistryContext::default()),
-        (Scope::Defaults, Ok((roots, labels, locs))) => (roots, labels, locs),
-        (Scope::Defaults, Err(e)) => return out.send(failed(e.to_string(), false)),
+        Err(e) if s.request.scope == Scope::Defaults => {
+            return out.send(failed(e.to_string(), false));
+        }
+        Err(_) => Discovered::default(),
     };
+
+    let (roots, labels) = match &s.request.scope {
+        Scope::Defaults => (defaults, labels),
+        Scope::Home(home) => (vec![home.clone()], Vec::new()),
+        Scope::Paths(paths) => (paths.clone(), Vec::new()),
+    };
+
     if s.cancel.is_cancelled() {
         return out.send(failed("cancelled before the scan started".into(), true));
     }

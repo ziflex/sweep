@@ -168,23 +168,60 @@ and modification date.
  ↑↓ move  ← up  Enter open  Space mark  / filter  f filters  s/S sort  m measure  i/I details  F search  ? help  q quit
 ```
 
-Overview lists the requested locations and their scan totals. Covered and
-duplicate roots are dimmed and never added. The next two lines after the
-scan figures describe the volume independently.
+### What Overview covers
+
+Press **1** for Overview. A single directory can open directly in Explorer.
+The heading tells you which locations the totals describe.
+
+| Heading | What Sweep was asked to scan |
+|---|---|
+| **Default targets** | Known locations for this platform, chosen by bare `sweep` or `sweep explore`. Sweep counts absent optional targets separately. |
+| **Home directory** | `sweep --home` or `sweep explore --home` found a directory at `HOME`. An empty directory shows 0 entries. |
+| **Home · symlink not followed** | Sweep measured only the symbolic link at `HOME`. Its target remains unscanned. To scan the directory it points to, pass that directory to `sweep explore PATH`. |
+| **Home · regular file** | The sizes and completion status describe just the file at `HOME`. |
+| **Home** | Sweep could not determine the entry type or found another kind of entry. Check the scan status and the location row. |
+| **Selected path** | One path supplied to `sweep explore`, even if it was `~`, or a directory selected with `R`. |
+| **Selected paths (N)** | All N requested paths, including missing, inaccessible, nested and duplicate paths. Overlaps count once in the totals. |
+
+[`--home`](cli.md#scan-your-home-directory) replaces the default list and can
+leave out targets outside your home. Overview uses the type recorded in the
+displayed scan. If `HOME` changes on disk, press **r** to rescan.
+
+**Complete for this scope** means Sweep finished without a gap in the
+requested scan. It may still cover only part of a disk. Exclusions, filesystem
+boundaries and already visited entries can contribute to the skipped
+count. A missing requested path or a permission gap makes the result
+**INCOMPLETE**. An interrupted scan is **PARTIAL**. In either case,
+`≥` marks lower bounds. Press **e** for [Diagnostics](#scan-diagnostics).
+
+For example, the three requests below include a directory, one of its
+subdirectories and a missing path. The subdirectory's 420 MB is already
+in the 720 MB total.
 
 ```text
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
- Requested locations (3)  INCOMPLETE
- Scanned 11 entries in <t> · INCOMPLETE: 1 requested location is missing; ≥ marks lower bounds
+ Selected paths (3) · 11 entries in <t>
+ INCOMPLETE · 1 requested location is missing · ≥ marks lower bounds
  Allocated ≥ 720.0 MB · logical ≥ 720.0 MB · unique ≥ 420.0 MB · 7 files · 4 dirs (overlaps counted once)
  Free now 200.0 GB of 500.0 GB · /
  macOS may count purgeable space, like caches it clears automatically.
-         Size                       % Location
+         Size                       % Location                                       Scan elsewhere · sweep explore PATH
      720.0 MB ████████████████ 100.0% /r
      420.0 MB █████████▍        58.3% /r/cache  (included in /r)
  !           ? /nope  (missing)
  ↑↓ move  Enter open  Space select  Tab views  m measure  i/I details  F search  r rescan  e Diagnostics  ? help  q quit
 ```
+
+To explore elsewhere, start a separate scan with `sweep --home` or
+`sweep explore PATH`, replacing `PATH` with a directory. Press **?** in
+Overview and scroll for these commands on narrow screens. Press **r** to
+repeat the scan or **R** to scan only the highlighted directory. Overview
+keeps the previous heading and totals until a new result arrives. If you
+cancel a rescan or it fails, the previous result stays in place.
+
+The volume can include data outside the listed locations, and the scan can
+span volumes or count hard links more than once. Subtracting scan totals
+from volume usage cannot tell you how many bytes remain unscanned.
 
 **Free now** shows the filesystem space available to your account.
 **Estimated for important writes** includes that space and space macOS
@@ -194,7 +231,7 @@ even on a volume with plenty of free space. See the
 
 Press **?** in Overview for the explanation, then scroll for every full,
 escaped mount path and its figures. Overview leads with the first
-writable local mount (otherwise the first mount); a `+N` beside it counts
+writable local mount (otherwise the first mount). A `+N` beside it counts
 additional mounts. APFS volumes in one container share capacity. Sweep
 never sums them. A narrow screen shortens the name first. Exclusions
 retain their line, followed by the estimate or `? estimate` where it
@@ -215,8 +252,10 @@ uses the second line.
 
 ![Monochrome Overview and Help at 40×10](screens/capacity-narrow.png)
 
-Largest files and selection (80×24): `+` marks an entry included through a
-selected directory; the second hard link is marked `(link)`.
+### Largest files and Selection
+
+In these 80×24 views, `+` marks an entry included through a selected
+directory. The second hard link is marked `(link)`.
 
 ```text
  sweep  1  2  Largest files  4  5  6  7                 allocated · sort size ↓
@@ -343,11 +382,12 @@ count cannot tell you how many bytes are missing.
 ![The pending read and the completed Diagnostics summary at 40×10 in Mono](screens/diagnostics-40x10.png)
 
 After the scan, press **e** in any ordinary browsing view. Overview shows
-the shortcut for issues, incomplete results or target fallbacks. When Sweep
-could not read a target setting, **d** on the summary lists every affected
-target and reason for this scan. This includes explicit paths because
-classification also uses the registry. Fallbacks do not change scan coverage.
-Cargo Review keeps its own **D** diagnostics.
+the shortcut for issues, skipped entries, incomplete results or target
+fallbacks. When Sweep could not read a target setting, **d** on the
+summary lists every affected target and reason for this scan. This
+includes explicit paths because classification also uses the registry.
+Fallbacks do not change scan coverage. Cargo Review keeps its own **D**
+diagnostics.
 
 1. Choose **All issues** or one cause and press Enter. To narrow the list
    first, press **f** on the summary, choose a requested root and press

@@ -315,10 +315,10 @@ fn release_smoke() {
         s.key(b"\r", "6 confirmed removed");
         s.wait("Removal complete");
         s.wait("Measurements refreshed");
-        s.key(b"\r", "Requested locations");
+        s.key(b"\r", "Selected path");
         s.key(b"\r", "keep");
         s.key(b"V", "6 confirmed removed");
-        s.key(b"1", "Requested locations");
+        s.key(b"1", "Selected path");
     });
 
     // Independent of Sweep's report: names, link counts and contents.

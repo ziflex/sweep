@@ -957,9 +957,8 @@ fn browse_hints(app: &App) -> Vec<Hint> {
     }
     if app.view == View::Overview
         && app.data.as_ref().is_some_and(|d| {
-            d.projection.totals(&d.result).warnings > 0
-                || !d.complete()
-                || !d.fallbacks().is_empty()
+            let totals = d.projection.totals(&d.result);
+            totals.warnings > 0 || totals.skipped > 0 || !d.complete() || !d.fallbacks().is_empty()
         })
     {
         keys.push(hint("e Diagnostics").essential());

@@ -1836,17 +1836,22 @@ fn unavailable_home_rejects_defaults_before_terminal_setup_and_allows_explicit_b
     assert_restored(&pty, &before);
 }
 
-/// Both launch forms browse the home directory, and a rescan keeps that
-/// scope: a new file in home appears, its neighbors never do.
+/// Home and an explicit path can scan exactly the same directory. Overview
+/// must preserve how it was chosen, including after a rescan.
 #[test]
 fn home_flag_explores_and_rescans_only_the_home_directory() {
     let (_dir, base) = home();
     let h = base.join("proj");
     std::fs::write(base.join("neighbor-file"), b"outside").unwrap();
 
-    for (args, added) in [
-        (&["--home"][..], "added-first"),
-        (&["explore", "--home"][..], "added-second"),
+    for (args, added, label) in [
+        (&["--home"][..], "added-first", "Home directory"),
+        (&["explore", "--home"][..], "added-second", "Home directory"),
+        (
+            &["explore", h.to_str().unwrap()][..],
+            "added-third",
+            "Selected path",
+        ),
     ] {
         let mut pty = Pty::open(100, 30);
         let before = tcgetattr(&pty.slave).unwrap();
@@ -1860,9 +1865,25 @@ fn home_flag_explores_and_rescans_only_the_home_directory() {
             .unwrap();
         pty.wait_for(ENTER_ALT);
         pty.wait_for(b"big.bin");
+
+        let overview = |s: &str| {
+            if !s.contains("% Location") {
+                return false;
+            }
+
+            assert!(s.lines().nth(1).unwrap().contains(label), "{s}");
+            s.lines().any(|line| line.trim_end().ends_with(" ~"))
+        };
+
+        pty.send(b"1");
+        pty.wait_screen(100, 30, overview);
+        pty.send(b"2");
+        pty.wait_screen(100, 30, |s| s.contains("big.bin"));
         std::fs::write(h.join(added), b"new").unwrap();
         pty.send(b"r");
-        pty.wait_for(added.as_bytes());
+        pty.wait_screen(100, 30, |s| s.contains(added));
+        pty.send(b"1");
+        pty.wait_screen(100, 30, overview);
         pty.send(b"q");
         assert_eq!(wait_exit(child).code(), Some(0));
         pty.drain();
@@ -1871,5 +1892,60 @@ fn home_flag_explores_and_rescans_only_the_home_directory() {
         for outside in [&b"neighbor-file"[..], b"Library"] {
             assert!(!contains(&pty.seen, outside), "{args:?}");
         }
+    }
+}
+
+#[test]
+fn home_symlink_is_explained_in_overview_before_and_after_rescan() {
+    let (_dir, base) = home();
+    let link = base.join("home-link");
+    std::fs::create_dir(base.join("target")).unwrap();
+    std::fs::write(base.join("target/payload"), vec![1u8; 1 << 20]).unwrap();
+
+    for (args, w, h) in [
+        (&["--home"][..], 40, 10),
+        (&["explore", "--home"][..], 100, 12),
+    ] {
+        std::os::unix::fs::symlink("target", &link).unwrap();
+        let mut pty = Pty::open(w, h);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let child = sweep(&link)
+            .current_dir(&base)
+            .args(args)
+            .stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(pty.stdio())
+            .spawn()
+            .unwrap();
+
+        let overview = |s: &str| {
+            if !s.contains("Location") {
+                return false;
+            }
+
+            assert!(s.contains("Home · symlink not followed"), "{s}");
+            assert!(s.contains("Measured link only · target unscanned"), "{s}");
+            assert!(s.contains("e Diagnostics"), "{s}");
+            true
+        };
+
+        pty.wait_for(ENTER_ALT);
+        pty.send(b"1");
+        pty.wait_screen(w, h, overview);
+        pty.send(b"e");
+        pty.wait_screen(w, h, |s| s.contains("Symlink not followed"));
+        pty.send(b"\x1b");
+        pty.wait_screen(w, h, overview);
+
+        // Change the stored link text so the old frame cannot satisfy the rescan check.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("./target", &link).unwrap();
+        pty.send(b"r");
+        pty.wait_screen(w, h, |s| s.contains("logical 8 B") && overview(s));
+        pty.send(b"q");
+        assert_eq!(wait_exit(child).code(), Some(0));
+        pty.drain();
+        assert_restored(&pty, &before);
+        std::fs::remove_file(&link).unwrap();
     }
 }
