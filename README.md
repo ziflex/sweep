@@ -31,8 +31,23 @@ and tool caches.
 ## Install
 
 Sweep runs on Apple silicon Macs and [Linux with glibc on x86-64 and arm64](docs/cli.md#linux).
+Choose Homebrew for a prebuilt binary or Cargo to build locally.
 If you already have a `sweep` command, run `which -a sweep` and
 [identify its owner](docs/cli.md#installation) before changing it.
+
+### Homebrew
+
+Homebrew installs the [prebuilt release](#download-a-release) for your
+platform without a Rust toolchain. It may ask for developer tools.
+Include the full URL because the tap lives in this repository.
+
+```sh
+brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&
+brew install ziflex/sweep/sweep
+```
+
+Prebuilt Linux binaries need system glibc 2.35 or later. Homebrew has its
+own [host requirements](https://docs.brew.sh/Support-Tiers#linux).
 
 ### Cargo
 
@@ -46,20 +61,6 @@ cargo install sweep-disk --locked
 
 The `sweep-disk` package installs the `sweep` command. The crate named `sweep`
 is unrelated.
-
-### Homebrew
-
-**Upcoming. Use [Cargo](#cargo) for now.** Homebrew will install a
-[prebuilt release](#download-a-release) without Rust. It may ask for developer
-tools. The tap lives in this repository, so include the full URL.
-
-```sh
-brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&
-brew install ziflex/sweep/sweep
-```
-
-Prebuilt Linux binaries need system glibc 2.35 or later. Homebrew has its
-own [host requirements](https://docs.brew.sh/Support-Tiers#linux).
 
 ### Check the installation
 
