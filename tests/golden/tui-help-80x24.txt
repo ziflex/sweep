@@ -1,6 +1,7 @@
 ┌ Help ────────────────────────────────────────────────────────────────────────┐
 │ q                  quit (close dialogs first)                                │
 │ Esc                back or close dialog                                      │
+│ O                  Change scope · preview before scanning                    │
 │ ↑/k ↓/j            move                                                      │
 │ PgUp PgDn ^U ^D    page                                                      │
 │ Home/g End/G       first / last                                              │
@@ -18,7 +19,6 @@
 │ s / S              sort key (size, name, modified, entries, type) / reverse  │
 │ /                  filter the current list by name (live)                    │
 │ f / c              filter form (min size, type, dotfiles, incomplete,        │
-│                    ecosystem, role, unclassified) / clear filters            │
 └──────────────────────────────────────────────────────────────────────────────┘
  ● 1 selected · 420.0 MB allocated
  ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close

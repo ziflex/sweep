@@ -22,6 +22,7 @@ pub fn spawn<P: Provider>(engine: Arc<Engine<P>>, lookup: VolumeOf) -> Driver {
 pub fn start(generation: u64, roots: &[&Path]) -> Start {
     Start {
         generation,
+        confirmed_defaults: None,
         request: Arc::new(ScanRequest {
             scope: Scope::Paths(roots.iter().map(|p| p.to_path_buf()).collect()),
             exclude: Default::default(),

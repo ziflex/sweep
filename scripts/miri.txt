@@ -722,6 +722,7 @@ tui::sweep::tests::events::a_receipt_for_another_request_does_not_end_the_runnin
 tui::sweep::tests::events::a_reply_after_cancelling_prepares_nothing
 tui::sweep::tests::events::a_reply_for_another_review_changes_nothing
 tui::sweep::tests::events::progress_of_a_superseded_review_is_dropped
+tui::sweep::tests::events::scope_confirmation_cannot_reuse_a_manual_preview
 
 native interactive-sweep Real scanner clock, TestBackend goldens and gated session workers require native runtime and ASan.
 tui::sweep::tests::a_delivered_resize_allows_a_fresh_choice
@@ -748,6 +749,7 @@ tui::sweep::tests::refresh::every_confirmed_prefix_matches_the_refresh_of_a_stab
 tui::sweep::tests::refresh::failure_hides_old_figures_in_every_view_and_rejects_the_old_result
 tui::sweep::tests::refresh::fresh_scan_during_report_replay_preserves_latest_explorer_position
 tui::sweep::tests::refresh::late_queries_and_cancelled_generations_cannot_restore_removed_rows
+tui::sweep::tests::refresh::scope_switch_waits_for_a_successful_mandatory_refresh
 tui::sweep::tests::refresh::latest_marks_reconcile_and_new_review_includes_changed_folder
 tui::sweep::tests::refresh::old_cargo_plan_cannot_return_and_largest_files_keeps_its_anchor
 tui::sweep::tests::refresh::partial_and_uncertain_calls_do_not_hide_unconfirmed_names

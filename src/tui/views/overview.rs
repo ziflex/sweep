@@ -181,6 +181,19 @@ fn home_entry(d: &Loaded) -> Option<HomeEntry> {
     }
 }
 
+pub(super) fn active_scope(d: &Loaded) -> String {
+    if let Some(entry) = home_entry(d) {
+        return entry.title.trim().into();
+    }
+
+    match &d.request.scope {
+        Scope::Defaults => "Default targets".into(),
+        Scope::Home(_) => "Home directory".into(),
+        Scope::Paths(paths) if paths.len() == 1 => "Selected path".into(),
+        Scope::Paths(paths) => format!("Selected paths ({})", paths.len()),
+    }
+}
+
 /// A pending directory rescan can have a different scope from the visible rows.
 fn scope_line(d: &Loaded, t: Theme, w: usize) -> Line<'static> {
     let roots = d.result.roots();
@@ -205,9 +218,7 @@ fn scope_line(d: &Loaded, t: Theme, w: usize) -> Line<'static> {
 
             format!(" Default targets ({} {count}{absent})", d.rows.len())
         }
-        Scope::Home(_) => " Home directory".into(),
-        Scope::Paths(_) if roots.len() == 1 => " Selected path".into(),
-        Scope::Paths(_) => format!(" Selected paths ({})", roots.len()),
+        _ => format!(" {}", active_scope(d)),
     };
 
     let mut line = Line::from(Span::styled(title, t.bold()));

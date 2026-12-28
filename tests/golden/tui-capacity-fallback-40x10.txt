@@ -7,4 +7,4 @@
          Size Location   ? for scan tips
  ! ≥ 300.0 MB /r
 
- ↑↓ move  e Diagnostics  ? help  q quit
+ O scope  e Diagnostics  ? help  q quit

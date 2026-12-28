@@ -28,6 +28,8 @@ mod capacity;
 mod diagnostics;
 #[path = "support/overview.rs"]
 mod overview;
+#[path = "support/scope.rs"]
+mod scope;
 
 fn request(roots: &[&str]) -> ScanRequest {
     ScanRequest {
