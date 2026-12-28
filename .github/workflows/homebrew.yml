@@ -47,12 +47,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/release_homebrew.py --resolve
       - &retry
-        name: Report how to retry the complete validation
+        name: Explain how to retry Homebrew validation
         if: failure()
         shell: bash
         run: |
           if [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Retry after resolving the failure with \`gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=$RELEASE_TAG\`" | tee -a "$GITHUB_STEP_SUMMARY"
+            {
+              echo 'For a transient runner or proposal failure with unchanged inputs, choose **Re-run failed jobs**.'
+              echo 'Before branch creation, choose **Re-run all jobs** if earlier tests cannot be verified.'
+              echo 'An existing branch pins its original evidence. If that cannot be verified, stop for maintainer review.'
+              echo "If tooling changed, check any existing branch first, then start a new run from updated main with \`gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=$RELEASE_TAG\`."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
   validate:
@@ -88,7 +93,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RESOLVED_PROOF: ${{ needs.resolve.outputs.proof }}
         run: python3 -B scripts/release_homebrew.py --prepare "$RUNNER_TEMP/package" --target "$TARGET"
-      # The proposal and the PR check look up this step in this run attempt.
+      # The proposal and PR check trace copied results to this step in the
+      # attempt that installed the formula.
       # Homebrew runs here without any token.
       - name: Test formula ${{ matrix.target }} ${{ needs.resolve.outputs.proof }}
         run: python3 -B scripts/homebrew_smoke.py --package "$RUNNER_TEMP/package" --target "$TARGET"

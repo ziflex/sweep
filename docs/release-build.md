@@ -881,11 +881,28 @@ available even if validation or PR creation fails.
    uninstalls and untaps. Its step name records the platform and the proof.
 3. **Propose.** The [proposal job](../scripts/homebrew_pr.py) starts from
    the tested SHA, regenerates the proof and fetches current `main` with
-   full history. Before any write, it reads this run attempt's jobs from
-   GitHub and requires one successful test of the same proof for **each**
-   platform. A missing, repeated, skipped, cancelled or failed job stops it,
-   and so does a result carried over from an earlier attempt.
-   It runs neither the release program nor proposed Ruby.
+   full history. Before any write, it reads the triggering run and attempt
+   from GitHub. Each platform must have exactly one completed, successful
+   job with one successful test of the same proof. A missing, repeated,
+   skipped, cancelled, failed or incomplete result stops the proposal.
+
+   On a partial retry GitHub gives earlier successes new job IDs and the
+   new attempt number, but keeps their original job and test times. For
+   each such result, the verifier follows the same platform back one
+   attempt at a time within this run. Every copy must match the original
+   proof, successful outcomes and both start and finish times for the job
+   and test. The original job must have run in its own attempt. Another
+   platform may have failed there. A gap, an intervening failure for this
+   platform or ambiguous timing stops the proposal. The verifier reads at
+   most 50 earlier attempts and needs none for a fully fresh matrix.
+
+   The summary and PR distinguish fresh and reused tests and link to
+   each actual execution with its attempt number. The signed proposal
+   records the tested `main` revision and the run and attempt that
+   supplied the complete matrix. If the open PR uses different evidence,
+   the summary lists the triggering validation and the signed proposal's
+   tests separately. The proposal job runs neither the release program
+   nor the proposed Ruby.
    A private Git index and GitHub must agree on the tree, with one regular
    `100644` formula matching the validated bytes. The job only creates a
    new branch, never updates an existing ref or pushes to `main`. The
@@ -897,8 +914,12 @@ available even if validation or PR creation fails.
    from `main` and reads the PR head as Git objects. It checks the actual
    diff from the common ancestor, file mode, the whole file against bytes
    regenerated from fresh release metadata, version order, current base and
-   the three native tests in the linked run attempt. This host cannot run the
-   other platforms' branches, but an edit to any of them changes the bytes. Only an isolated formula change skips the Rust, Miri
+   the three native tests. It rebuilds the evidence from GitHub starting
+   at the run and attempt in the signed commit, even if a later retry
+   exists. Branch recovery and supersession use the same check. The PR
+   title and body must match the regenerated text. This host cannot run the
+   other platforms' branches, but an edit to any of them changes the bytes.
+   Only an isolated formula change skips the Rust, Miri
    and sanitizer jobs. Both Linux check names still resolve.
    Mixed or uncertain changes get the normal PR checks. Those checks
    never inspect what Homebrew loads from the tap, so such a change fails
@@ -910,23 +931,34 @@ available even if validation or PR creation fails.
 
 ### Recovery and verification
 
-**Retry a failed or missed run** after checking the release, current tap,
-proposal branch and PRs. Use **Actions → Homebrew → Run workflow** on
-`main` with the exact published tag, or replace the example tag below.
-This repeats the entire validation.
+Check the published release, current tap, proposal branch and PRs before
+retrying. These options apply only to the **Homebrew** workflow.
 
-**If one platform failed, repeat all of them.** Start a new run as above, or
-choose **Re-run all jobs**. With **Re-run failed jobs**, GitHub lists the
-earlier successes under the new attempt. The proposal job detects them by
-their start time and stops, because three results must come from one attempt.
-Also start a new run if the release's tag contains an older version of this
-workflow. A release event runs the workflow file of its tag with the scripts
-of `main`, and evidence in an older format cannot pass.
+- **Re-run failed jobs** after resolving a transient failure with unchanged
+  inputs. For example, if macOS missed a runner after both Linux tests
+  passed, only macOS needs to install again. If just the proposal failed,
+  all three native successes can be reused. Check the summary for the
+  original jobs and attempts.
+- **Re-run all jobs** to test every platform again if GitHub cannot verify
+  a copied result before the proposal branch is created. A failed current
+  test must pass on retry before the proposal can proceed.
+- **Start a new run on updated `main`** if validation tooling changed,
+  the release event used an older workflow from its tag, or the run was
+  missed. Choose **Actions → Homebrew → Run workflow** on `main` with the
+  exact published tag, or replace the example tag below. All three tests
+  must run again. A new run cannot reuse results from another run or
+  replace an existing proposal branch.
 
 ```sh
 gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=v0.10.0
 ```
 
+- **Missing history for a signed proposal.** An existing branch pins its
+  original run and attempt, even if PR creation failed. Neither a full
+  rerun nor a new dispatch can replace that evidence. Check access to the
+  original attempt and its earlier jobs. Retry verification when GitHub
+  can supply the records. If verification still fails, leave the branch
+  and any PR untouched for maintainer investigation.
 - **Duplicate or interrupted run.** The workflow reads remote state after
   writes, including lost responses. It can finish an intact branch without
   a PR if the validation tooling is unchanged. It reuses an identical
