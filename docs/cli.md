@@ -50,18 +50,16 @@ Run `cargo install --locked --path .` to install the checkout.
 
 ### Homebrew
 
-**Upcoming. Use [Cargo](#cargo) for now.** The tap will be available after
-a maintainer [merges the first formula](release-build.md#homebrew-publication).
-Include the repository URL because the tap lives in the Sweep repository.
+Homebrew installs a prebuilt release without Rust. Include the full URL
+when adding the tap because it lives in the Sweep repository.
 
 ```sh
 brew tap ziflex/sweep https://github.com/ziflex/sweep.git &&
 brew install ziflex/sweep/sweep
 ```
 
-Homebrew will install the prebuilt release for your platform. It may ask for a
-C compiler or Apple's Command Line Tools even though it doesn't compile
-Sweep. You don't need Rust.
+Homebrew may ask for a C compiler or Apple's Command Line Tools even though
+it doesn't compile Sweep.
 
 The Linux archives require **system glibc 2.35 or later**. Sweep doesn't use
 the separate glibc that Homebrew may install.
