@@ -176,9 +176,16 @@ The heading tells you which locations the totals describe.
 | Heading | What Sweep was asked to scan |
 |---|---|
 | **Default targets** | Known locations for this platform, chosen by bare `sweep` or `sweep explore`. Sweep counts absent optional targets separately. |
-| **Home directory** | Your home directory, chosen with `sweep --home` or `sweep explore --home`. This replaces the default list and can leave out targets outside your home. |
+| **Home directory** | `sweep --home` or `sweep explore --home` found a directory at `HOME`. An empty directory shows 0 entries. |
+| **Home · symlink not followed** | Sweep measured only the symbolic link at `HOME`. Its target remains unscanned. To scan the directory it points to, pass that directory to `sweep explore PATH`. |
+| **Home · regular file** | The sizes and completion status describe just the file at `HOME`. |
+| **Home** | Sweep could not determine the entry type or found another kind of entry. Check the scan status and the location row. |
 | **Selected path** | One path supplied to `sweep explore`, even if it was `~`, or a directory selected with `R`. |
 | **Selected paths (N)** | All N requested paths, including missing, inaccessible, nested and duplicate paths. Overlaps count once in the totals. |
+
+[`--home`](cli.md#scan-your-home-directory) replaces the default list and can
+leave out targets outside your home. Overview uses the type recorded in the
+displayed scan. If `HOME` changes on disk, press **r** to rescan.
 
 **Complete for this scope** means Sweep finished without a gap in the
 requested scan. It may still cover only part of a disk. Exclusions, filesystem

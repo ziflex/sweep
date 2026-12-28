@@ -2,7 +2,7 @@
 
 use super::explorer::{Cols, SIZE_W, sel_mark};
 use super::{Theme, completeness, footer};
-use crate::platform::Volume;
+use crate::platform::{Kind, Volume};
 use crate::report::{self, format_bytes, format_ucount};
 use crate::storage::RootStatus;
 use crate::tui::app::{App, Loaded, OverviewRow};
@@ -16,14 +16,25 @@ use std::os::unix::ffi::OsStrExt;
 /// Summary lines above the list.
 pub(super) const HEADER_LINES: usize = 4;
 
+/// Entry counts describe descendants. A Home root that isn't a directory
+/// needs a heading and coverage statement about the entry itself instead.
+struct HomeEntry {
+    title: &'static str,
+    complete: &'static str,
+}
+
 pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body: Rect) {
     let Some(d) = app.data.as_ref() else { return };
     let w = body.width as usize;
     let res = &d.result;
-    f.render_widget(
-        Paragraph::new(scope_line(d, t, context.width.into())),
-        context,
-    );
+    let entry = home_entry(d);
+
+    let heading = match &entry {
+        Some(entry) => Line::styled(entry.title, t.bold()),
+        None => scope_line(d, t, context.width.into()),
+    };
+
+    f.render_widget(Paragraph::new(heading), context);
 
     let tot = d.projection.totals(res);
     let lb = !d.complete();
@@ -67,20 +78,24 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         ]
     } else {
         let (volume, note) = volume_lines(d, w, t, app.platform);
+        let mut sizes = format!(
+            " Allocated {} · logical {} · unique {}",
+            text::size(tot.allocated, lb),
+            text::size(tot.logical, lb),
+            text::size(tot.unique, lb),
+        );
+
+        if entry.is_none() {
+            sizes.push_str(&format!(
+                " · {} files · {} dirs (overlaps counted once)",
+                format_ucount(tot.files),
+                format_ucount(tot.dirs)
+            ));
+        }
 
         vec![
-            coverage_line(d, lb, w, t),
-            Line::from(Span::raw(text::fit(
-                &format!(
-                    " Allocated {} · logical {} · unique {} · {} files · {} dirs (overlaps counted once)",
-                    text::size(tot.allocated, lb),
-                    text::size(tot.logical, lb),
-                    text::size(tot.unique, lb),
-                    format_ucount(tot.files),
-                    format_ucount(tot.dirs)
-                ),
-                w,
-            ).into_owned())),
+            coverage_line(d, lb, entry.as_ref(), w, t),
+            Line::raw(text::fit(&sizes, w).into_owned()),
             volume,
             note,
         ]
@@ -135,6 +150,35 @@ pub(super) fn render(f: &mut Frame<'_>, app: &App, t: Theme, context: Rect, body
         .map(|(i, row)| row_line(app, d, t, row, base, cols, w, c.offset + i == c.index))
         .collect();
     f.render_widget(Paragraph::new(lines), list);
+}
+
+fn home_entry(d: &Loaded) -> Option<HomeEntry> {
+    if !matches!(d.request.scope, Scope::Home(_)) {
+        return None;
+    }
+
+    let kind = d
+        .result
+        .roots()
+        .first()
+        .and_then(|root| root.node)
+        .map_or(Kind::Unknown, |id| d.result.node(id).kind());
+
+    match kind {
+        Kind::Dir => None,
+        Kind::Symlink => Some(HomeEntry {
+            title: " Home · symlink not followed",
+            complete: " Measured link only · target unscanned",
+        }),
+        Kind::File => Some(HomeEntry {
+            title: " Home · regular file",
+            complete: " Complete for this file only",
+        }),
+        Kind::Other | Kind::Unknown => Some(HomeEntry {
+            title: " Home",
+            complete: " Complete for this entry only",
+        }),
+    }
 }
 
 /// A pending directory rescan can have a different scope from the visible rows.
@@ -200,11 +244,19 @@ fn scope_line(d: &Loaded, t: Theme, w: usize) -> Line<'static> {
     line
 }
 
-fn coverage_line(d: &Loaded, incomplete: bool, w: usize, t: Theme) -> Line<'static> {
+fn coverage_line(
+    d: &Loaded,
+    incomplete: bool,
+    entry: Option<&HomeEntry>,
+    w: usize,
+    t: Theme,
+) -> Line<'static> {
     let mut status = if d.result.info().interrupted {
         " PARTIAL: interrupted".to_string()
     } else if incomplete {
         format!(" INCOMPLETE · {}", incomplete_reasons(d, w < 60))
+    } else if let Some(entry) = entry {
+        entry.complete.to_string()
     } else {
         " Complete for this scope".to_string()
     };

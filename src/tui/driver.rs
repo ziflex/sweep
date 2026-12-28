@@ -41,7 +41,7 @@ pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
 pub enum Scope {
     /// The target registry's default locations.
     Defaults,
-    /// The validated directory selected with `--home`.
+    /// The absolute path selected with `--home`. The scan determines its kind.
     Home(PathBuf),
     /// Explicit paths (already `~`-expanded).
     Paths(Vec<PathBuf>),

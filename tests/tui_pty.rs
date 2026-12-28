@@ -1894,3 +1894,58 @@ fn home_flag_explores_and_rescans_only_the_home_directory() {
         }
     }
 }
+
+#[test]
+fn home_symlink_is_explained_in_overview_before_and_after_rescan() {
+    let (_dir, base) = home();
+    let link = base.join("home-link");
+    std::fs::create_dir(base.join("target")).unwrap();
+    std::fs::write(base.join("target/payload"), vec![1u8; 1 << 20]).unwrap();
+
+    for (args, w, h) in [
+        (&["--home"][..], 40, 10),
+        (&["explore", "--home"][..], 100, 12),
+    ] {
+        std::os::unix::fs::symlink("target", &link).unwrap();
+        let mut pty = Pty::open(w, h);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let child = sweep(&link)
+            .current_dir(&base)
+            .args(args)
+            .stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(pty.stdio())
+            .spawn()
+            .unwrap();
+
+        let overview = |s: &str| {
+            if !s.contains("Location") {
+                return false;
+            }
+
+            assert!(s.contains("Home · symlink not followed"), "{s}");
+            assert!(s.contains("Measured link only · target unscanned"), "{s}");
+            assert!(s.contains("e Diagnostics"), "{s}");
+            true
+        };
+
+        pty.wait_for(ENTER_ALT);
+        pty.send(b"1");
+        pty.wait_screen(w, h, overview);
+        pty.send(b"e");
+        pty.wait_screen(w, h, |s| s.contains("Symlink not followed"));
+        pty.send(b"\x1b");
+        pty.wait_screen(w, h, overview);
+
+        // Change the stored link text so the old frame cannot satisfy the rescan check.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("./target", &link).unwrap();
+        pty.send(b"r");
+        pty.wait_screen(w, h, |s| s.contains("logical 8 B") && overview(s));
+        pty.send(b"q");
+        assert_eq!(wait_exit(child).code(), Some(0));
+        pty.drain();
+        assert_restored(&pty, &before);
+        std::fs::remove_file(&link).unwrap();
+    }
+}
