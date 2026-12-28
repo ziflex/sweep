@@ -123,6 +123,131 @@ fn explore_draws_and_q_restores_the_terminal() {
     assert_restored(&pty, &before);
 }
 
+// The PTY can receive the last cell before the owner records the draw.
+// An unbound Ctrl+L wakes the loop even if discarded as early input. The
+// next cursor hide proves that the preceding frame has been acknowledged.
+fn wait_for_scope_redraw(pty: &mut Pty) {
+    let start = pty.seen.len();
+    let deadline = Instant::now() + WAIT;
+    pty.send(b"\x0c");
+
+    while !contains(&pty.seen[start..], b"\x1b[?25l") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        pty.seen.extend(pty.rx.recv_timeout(left).unwrap());
+    }
+}
+
+#[test]
+fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
+    let (_dir, home) = home();
+    let mut pty = Pty::open(100, 18);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = child_command("scope", &pty, pty.stdio())
+        .current_dir(&home)
+        .spawn()
+        .unwrap();
+
+    let resize = |pty: &Pty, cols, rows| {
+        tcsetwinsize(
+            &pty.slave,
+            Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        kill_process(Pid::from_child(&child), Signal::WINCH).unwrap();
+    };
+
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Selected paths (2)") && s.contains("O Change scope")
+    });
+    pty.send(b" Oj\r");
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Preview · Home") && s.contains("[Cancel]")
+    });
+    resize(&pty, 40, 10);
+    pty.wait_screen(40, 10, |s| {
+        s.lines().nth(9).is_some_and(|row| row.contains("Esc back"))
+            && s.contains("Clears 1 mark")
+            && s.contains("[Cancel]")
+    });
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Selected paths (2)") && s.contains("1 selected")
+    });
+    pty.send(b"Oj\r");
+    pty.wait_screen(40, 10, |s| s.contains("[Cancel]"));
+    pty.send(b"\x1b[C");
+    pty.wait_screen(40, 10, |s| s.contains("[Scan]"));
+    pty.send(b"\r");
+    pty.wait_screen(40, 10, |s| s.contains("proj/") && s.contains("Library/"));
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"1");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Home directory") && !s.contains("1 selected")
+    });
+    pty.send(b"Ojjj\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("1. proj") && s.contains("2. Library")
+    });
+    resize(&pty, 100, 18);
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Active · Home directory")
+            && s.contains("[Scan]")
+            && s.lines()
+                .nth(17)
+                .is_some_and(|row| row.contains("Esc back"))
+    });
+    pty.send(b"\x1b[D");
+    pty.wait_screen(100, 18, |s| s.contains("[Cancel]"));
+    pty.send(b"\x1b[C");
+    pty.wait_screen(100, 18, |s| s.contains("[Scan]"));
+    pty.send(b"\r");
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Selected paths (2)")
+            && s.contains("proj")
+            && s.contains("Library")
+            && !s.contains("Preview")
+            && !s.contains("1 selected")
+    });
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
+#[test]
+fn ctrl_c_during_scope_change_keeps_browsing_the_marked_result() {
+    let mut pty = Pty::open(80, 18);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = spawn_child("scope-cancel", &pty, pty.stdio());
+    pty.wait_screen(80, 18, |s| s.contains("alpha.bin"));
+    pty.send(b" Oj\r");
+    pty.wait_screen(80, 18, |s| s.contains("[Cancel]"));
+    pty.send(b"\t");
+    pty.wait_screen(80, 18, |s| s.contains("[Scan]"));
+    pty.send(b"\r");
+    pty.wait_screen(80, 18, |s| {
+        s.contains("Pending · Home") && s.contains("alpha.bin")
+    });
+    pty.send(b"\x03");
+    pty.wait_screen(80, 18, |s| s.contains("original scan retained"));
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"4");
+    pty.wait_screen(80, 18, |s| {
+        s.contains("1 selected") && s.contains("alpha.bin")
+    });
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
 /// Linux, with an entry marked: the Selection view announces permanent
 /// deletion after confirmation (no review is started here; the confined
 /// release smoke in tests/linux_sweep_pty.rs confirms one), and Largest
@@ -1102,13 +1227,18 @@ fn child() {
     // the runner's controlling terminal so it measures our PTY instead.
     rustix::process::setsid().unwrap();
 
-    if matches!(case.as_str(), "resize" | "resize-review" | "broom") {
+    if matches!(
+        case.as_str(),
+        "resize" | "resize-review" | "broom" | "scope"
+    ) {
         use std::os::unix::process::CommandExt;
 
         let mut explorer = sweep(&std::env::current_dir().unwrap());
         explorer.args(["explore", "proj"]);
 
-        if case == "resize-review" {
+        if case == "scope" {
+            explorer.arg("Library");
+        } else if case == "resize-review" {
             explorer.args(["--exclude", "review-gap"]);
         } else if case == "broom" {
             for key in [
@@ -1136,6 +1266,12 @@ fn child() {
     if case == "provider-panic" {
         fs.panic_on_open("/r/bad");
     }
+
+    // Hold Home until the session ends, regardless of input timing.
+    let _scope_gate = (case == "scope-cancel").then(|| {
+        fs.mkdir_all("/home/u");
+        fs.gate("/home/u")
+    });
     let slot = TuiSlot::new();
     let code = child_session(&fs, &case, &slot);
     if case == "twice" {

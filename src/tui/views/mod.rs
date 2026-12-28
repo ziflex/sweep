@@ -16,6 +16,7 @@ pub(super) use manual::{manual_height, manual_width, preview_lines, sweep_lines}
 mod overview;
 mod progress;
 pub mod review;
+mod scope;
 mod theme;
 pub use theme::Theme;
 
@@ -135,6 +136,11 @@ pub(super) fn render_frame(f: &mut Frame<'_>, app: &App, animate: bool) -> Optio
         return None;
     }
 
+    if let Mode::Scope(chooser) = &app.mode {
+        scope::render(f, app, chooser);
+        return None;
+    }
+
     let layout = footer::layout(area);
 
     let (status, icon) = if app.mode == Mode::Diagnostics {
@@ -241,7 +247,7 @@ fn render_browsing(
         } => filter_form(f, app, t, content, *field, min_text),
         Mode::Confirm(c) => confirm(f, t, content, c),
         Mode::Dropped { scroll } => position = dropped(f, app, t, content, *scroll),
-        Mode::Normal | Mode::Diagnostics | Mode::Input { .. } => {}
+        Mode::Normal | Mode::Scope(_) | Mode::Diagnostics | Mode::Input { .. } => {}
     }
     let width = usize::from(w);
 
@@ -397,6 +403,15 @@ fn rescan_status(app: &App) -> Option<String> {
     if app.data.is_none() || app.provisional() || !app.phase.scanning() {
         return None;
     }
+
+    if let Some(pending) = &app.switching {
+        return Some(format!(
+            "Pending · {} · {}",
+            pending.title(),
+            app.phase.label()
+        ));
+    }
+
     Some(if app.phase == Phase::Cancelling {
         "Cancelling rescan · keeping original".into()
     } else if app.view == View::Review {
@@ -805,6 +820,7 @@ fn hints(app: &App) -> Vec<Hint> {
     let ends = hint("Home/End first/last").secondary();
     let close = hint("Esc close").essential();
     match &app.mode {
+        Mode::Scope(_) => Vec::new(),
         Mode::Diagnostics => diagnostics::hints(app),
         Mode::Input { kind, .. } => match kind {
             InputKind::Search => vec![
@@ -854,6 +870,16 @@ fn confirm_hints() -> Vec<Hint> {
 
 fn browse_hints(app: &App) -> Vec<Hint> {
     use super::app::ArtMode;
+
+    if app.switching.is_some() {
+        return vec![
+            hint("↑↓ move"),
+            hint("Tab views"),
+            hint("Esc/Ctrl+C cancel").essential(),
+            hint("q quit").essential(),
+        ];
+    }
+
     let mut keys = Vec::new();
     let entry = app.highlighted().is_some();
     if app.list_len() > 0 {
@@ -933,7 +959,18 @@ fn browse_hints(app: &App) -> Vec<Hint> {
                 hint("u unclassified").secondary(),
             ]);
         }
-        View::Overview => keys.push(hint("Tab views").secondary()),
+        View::Overview => {
+            if !app.scanner_lost && app.phase == Phase::Browsing && !app.provisional() {
+                let change = hint("O Change scope").essential();
+                keys.push(if app.size.0 < 80 {
+                    change.compact("O scope")
+                } else {
+                    change
+                });
+            }
+
+            keys.push(hint("Tab views").secondary());
+        }
         _ => {}
     }
     if app.view == View::Explorer

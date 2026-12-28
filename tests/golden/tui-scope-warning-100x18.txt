@@ -1,0 +1,18 @@
+ Change scope
+ Active · Selected path
+ Preview · Home
+ 1. /home/u
+
+
+
+
+
+
+
+
+
+
+ Clears 1 mark · 2 Review selections
+ [Cancel]   Scan    ←/→ choose
+ Only a successful change clears them.
+ Tab choose · Enter confirm · Esc back

@@ -1,12 +1,12 @@
 ┌ Help ────────────────────────────────┐
 │ q          quit (close dialogs first)│
 │ Esc        back or close dialog      │
+│ O          Change scope · preview    │
+│            before scanning           │
 │ ↑/k ↓/j    move                      │
 │ PgUp PgDn ^U ^D page                 │
 │ Home/g End/G first / last            │
 │ Enter → l  open directory · go to an │
-│            entry's location ·        │
-│            details of a file         │
 └──────────────────────────────────────┘
  ● 1 selected · 420.0 MB allocated
  ↑↓ scroll · PgUp/PgDn page · Esc close

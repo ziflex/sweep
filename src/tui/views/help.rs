@@ -14,6 +14,7 @@ use std::sync::Arc;
 pub const KEYS: &[(&str, &str)] = &[
     ("q", "quit (close dialogs first)"),
     ("Esc", "back or close dialog"),
+    ("O", "Change scope · preview before scanning"),
     ("↑/k ↓/j", "move"),
     ("PgUp PgDn ^U ^D", "page"),
     ("Home/g End/G", "first / last"),

@@ -1,10 +1,11 @@
  sweep  1 ┌ Help ────────────────────────────────────────────────────────────────────────────────────────────┐rt path ↑
  Selected │ q                  quit (close dialogs first)                                                    │
  1 selecte│ Esc                back or close dialog                                                          │
- Unique wi│ ↑/k ↓/j            move                                                                          │
-          │ PgUp PgDn ^U ^D    page                                                                          │
-         S│ Home/g End/G       first / last                                                                  │Modified
-*    420.0│ Enter → l          open directory · go to an entry's location · details of a file                │2024-01-02
+ Unique wi│ O                  Change scope · preview before scanning                                        │
+          │ ↑/k ↓/j            move                                                                          │
+         S│ PgUp PgDn ^U ^D    page                                                                          │Modified
+*    420.0│ Home/g End/G       first / last                                                                  │2024-01-02
+          │ Enter → l          open directory · go to an entry's location · details of a file                │
           │ ← h Backspace      parent directory (from a top-level location: overview)                        │
           │ [ ]                previous / next requested location                                            │
           │ e                  scan Diagnostics · Enter lists a cause · f filters by requested root          │
@@ -34,7 +35,6 @@
           │ r / R              rescan the same locations / highlighted directory · either selection prompts  │
           │ Ctrl+C             stop a scan (initial: partial result; rescan: keep original); again, or idle: │
           │                    quit                                                                          │
-          │ 7 / p              Review potential Cargo units / inspect highlighted artifact                   │
           └──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ● 1 selected · 420.0 MB allocated
  ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close

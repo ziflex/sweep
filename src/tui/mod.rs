@@ -27,6 +27,7 @@ pub mod locate;
 pub mod query;
 pub mod reconcile;
 pub mod review;
+mod scope;
 pub mod state;
 mod sweep;
 pub(crate) use sweep::Affirmed;
@@ -226,6 +227,7 @@ impl Runtime {
                 Effect::Start {
                     generation,
                     request,
+                    confirmed_defaults,
                 } => {
                     if let Some((c, a)) = self.current.take() {
                         c.cancel();
@@ -235,6 +237,7 @@ impl Runtime {
                     let started = self.driver.start(Start {
                         generation,
                         request,
+                        confirmed_defaults,
                         cancel: cancel.clone(),
                         abort: abort.clone(),
                     });
@@ -248,6 +251,12 @@ impl Runtime {
                             }),
                             Instant::now(),
                         );
+                    }
+                }
+                Effect::Abort => {
+                    if let Some((cancel, abort)) = self.current.take() {
+                        cancel.cancel();
+                        abort.cancel();
                     }
                 }
                 Effect::Cancel => {

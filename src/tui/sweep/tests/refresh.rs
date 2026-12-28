@@ -1276,3 +1276,70 @@ fn unavailable_home_preserves_explicit_scope_on_mandatory_refresh() {
     assert_eq!(result.totals().files, 1);
     assert_eq!(result.totals().allocated, 10);
 }
+
+#[test]
+fn scope_switch_waits_for_a_successful_mandatory_refresh() {
+    let Case {
+        mut t, fs, calls, ..
+    } = case(Behavior::Remove, false);
+    fs.file("/home/test/fresh", 17, 17);
+    let original = t.app().request.clone();
+    let reads = fs.stats.reads.load(Ordering::SeqCst);
+    t.chars("Oj");
+    t.key(KeyCode::Enter);
+    t.render();
+    t.key(KeyCode::Esc);
+    t.key(KeyCode::Esc);
+    assert_eq!(fs.stats.reads.load(Ordering::SeqCst), reads);
+
+    let mut gate = blocked(&mut t, &fs);
+    t.render();
+    t.chars("1");
+
+    let blocked = |t: &mut Harness| {
+        let generation = t.app().generation;
+        t.chars("O");
+        assert_eq!(t.app().mode, Mode::Normal);
+        assert_eq!(t.app().generation, generation);
+        assert!(Arc::ptr_eq(&t.app().request, &original));
+        assert!(t.app().switching.is_none() && t.app().provisional());
+        t.render();
+    };
+
+    blocked(&mut t);
+    t.chars("x");
+    assert!(t.pump_until(WAIT, |a| a.report_state() == ReportState::Retry));
+    blocked(&mut t);
+    gate.release();
+
+    let mut retry = fs.gate_resolve("/r");
+    t.chars("r");
+    retry.entered.recv_timeout(WAIT).unwrap();
+    blocked(&mut t);
+    t.send(Msg::Driver(DriverEvent::Failed {
+        generation: t.app().generation,
+        message: "fixture failure".into(),
+        interrupted: false,
+    }));
+    blocked(&mut t);
+    retry.release();
+    t.chars("r");
+    assert!(t.settle());
+    assert!(!t.app().provisional());
+    t.render();
+    let mut gate = fs.gate_resolve("/home/test");
+    t.chars("Oj");
+    t.key(KeyCode::Enter);
+    assert!(t.render().contains("[Scan]"));
+    t.key(KeyCode::Enter);
+    gate.entered.recv_timeout(WAIT).unwrap();
+    t.chars(" WVR");
+    assert!(t.app().selection.set.is_empty());
+    assert_eq!(t.app().sweep.page, Page::Closed);
+    assert!(t.app().sweep.binding.is_none() && t.app().sweep.prepared.is_none());
+    gate.release();
+    assert!(t.settle());
+    assert_eq!(t.app().request.scope, Scope::Home("/home/test".into()));
+    assert_eq!(t.app().result().unwrap().totals().allocated, 17);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}

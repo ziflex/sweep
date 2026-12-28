@@ -11,6 +11,7 @@
 │ Default targets are known locations. --home replaces them and can miss targets outside home.     │
 │ Skips include exclusions, filesystem boundaries and repeat visits. See e Diagnostics.            │
 │                                                                                                  │
+│ O                  Change scope · preview before scanning                                        │
 │ ↑/k ↓/j            move                                                                          │
 │ PgUp PgDn ^U ^D    page                                                                          │
 │ Home/g End/G       first / last                                                                  │
@@ -80,7 +81,6 @@
 │ Unfinished marks stay only if verified at the same path. Check 4 then D for drops. Sweep never   │
 │ retries deletion automatically.                                                                  │
 │ Cargo Review stays read-only.                                                                    │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

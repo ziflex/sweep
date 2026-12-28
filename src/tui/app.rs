@@ -19,6 +19,7 @@ use super::query::{
     SelectionAccounting, SelectionSpec, Spec,
 };
 use super::reconcile::{self, Dropped};
+use super::scope::{Chooser, Proposal, ScopeFrame};
 use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use super::text;
 use crate::classify::{
@@ -164,7 +165,10 @@ pub enum Effect {
     Start {
         generation: u64,
         request: Arc<ScanRequest>,
+        confirmed_defaults: Option<Arc<[PathBuf]>>,
     },
+    /// Discard the whole generation, including any follow-up lookups.
+    Abort,
     /// Cancel the running generation (its partial result still arrives).
     Cancel,
     Inspect(crate::qualify::Request),
@@ -284,6 +288,7 @@ impl Eq for ScanRequestEq {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Normal,
+    Scope(Box<Chooser>),
     Diagnostics,
     Input {
         kind: InputKind,
@@ -632,6 +637,10 @@ pub struct SelectionState {
 #[derive(Debug)]
 pub struct App {
     pub home: Vec<u8>,
+    pub(super) scope_home: crate::Home,
+    pub(super) previous_paths: Vec<PathBuf>,
+    pub(super) switching: Option<Proposal>,
+    pub(super) scope_frame: ScopeFrame,
     pub now_ns: i64,
     pub theme: super::Theme,
     /// The platform whose wording and actions this session follows.
@@ -695,6 +704,10 @@ impl App {
                 .path()
                 .map(|p| p.as_os_str().as_bytes().to_vec())
                 .unwrap_or_default(),
+            scope_home: cfg.home,
+            previous_paths: Vec::new(),
+            switching: None,
+            scope_frame: ScopeFrame::Unchanged,
             now_ns,
             theme: cfg.theme,
             platform: cfg.platform,
@@ -749,7 +762,7 @@ impl App {
     /// Requests the first scan.
     pub fn start(&mut self) {
         let r = self.request.clone();
-        self.start_scan(r);
+        self.start_scan(r, None);
     }
 
     /// Takes the effects recorded since the last call.
@@ -808,6 +821,11 @@ impl App {
             Msg::Resize(w, h) => {
                 self.size = (w, h);
                 self.sweep_resize();
+
+                if let Mode::Scope(chooser) = &mut self.mode {
+                    chooser.resize(self.size);
+                }
+
                 self.refresh_help();
                 self.clamp_all();
                 self.resize_diagnostics();
@@ -978,7 +996,14 @@ impl App {
         self.effects.push(Effect::Quit(code));
     }
 
-    pub(super) fn start_scan(&mut self, request: Arc<ScanRequest>) {
+    pub(super) fn start_scan(&mut self, request: Arc<ScanRequest>, switch: Option<Proposal>) {
+        self.switching = switch;
+        let confirmed_defaults = self
+            .switching
+            .as_ref()
+            .filter(|_| request.scope == Scope::Defaults)
+            .map(|p| p.roots.clone());
+
         self.discard_preview();
         self.invalidate_live();
         self.cancel_review_preparation();
@@ -997,6 +1022,7 @@ impl App {
         self.effects.push(Effect::Start {
             generation: self.generation,
             request,
+            confirmed_defaults,
         });
     }
 
@@ -1011,7 +1037,13 @@ impl App {
             return; // a replaced generation: never overwrites newer state
         }
         match e {
-            DriverEvent::Discovered { roots, .. } => {
+            DriverEvent::Revised { roots, .. }
+                if self.switching.is_some() && self.request.scope == Scope::Defaults =>
+            {
+                self.restore_installed();
+                self.revised_scope(roots);
+            }
+            DriverEvent::Discovered { roots, .. } if self.phase.scanning() => {
                 self.discovered = Some(roots);
                 if self.phase == Phase::Discovering {
                     self.phase = Phase::Scanning(scanner::Phase::Resolving);
@@ -1038,6 +1070,17 @@ impl App {
                     && (self.cancelled_rescan || result.info().interrupted)
                 {
                     self.retain_rescan(None);
+                } else if let Some(proposal) = &self.switching {
+                    if self
+                        .result()
+                        .is_some_and(|old| old.identity() == result.identity())
+                    {
+                        self.retain_rescan(Some("No new scan"));
+                    } else if let Err(reason) = proposal.check(&result) {
+                        self.retain_rescan(Some(reason));
+                    } else {
+                        self.load(result, labels, locations);
+                    }
                 } else {
                     self.load(result, labels, locations);
                 }
@@ -1073,11 +1116,39 @@ impl App {
         }
     }
 
-    fn retain_rescan(&mut self, failure: Option<&str>) {
+    /// A pending cancellation key could quit once browsing resumes, even
+    /// when the switch ended without installing a replacement.
+    fn finish_scope_change(&mut self) -> bool {
+        if self.switching.take().is_none() {
+            return false;
+        }
+
+        self.invalidate_browsing_frame();
+        self.scope_frame = ScopeFrame::Waiting;
+        true
+    }
+
+    fn restore_installed(&mut self) {
         if let Some(data) = &self.data {
             self.request = data.request.clone();
         }
+
         self.phase = Phase::Browsing;
+        self.finish_scope_change();
+        self.progress = None;
+        self.discovered = None;
+    }
+
+    fn retain_rescan(&mut self, failure: Option<&str>) {
+        let switching = self.switching.is_some();
+        self.restore_installed();
+
+        if switching {
+            let reason = failure.unwrap_or("Cancelled");
+            self.message = Some(format!("{reason} · original scan retained"));
+            return;
+        }
+
         self.message = Some(match failure {
             Some(error) => {
                 format!("Rescan failed · original scan and selections retained · {error}")
@@ -1179,9 +1250,32 @@ impl App {
         }
     }
 
-    /// Installs a new result. Position (directory, highlighted row) is
-    /// carried across by path; the selection only where the new result has
-    /// the same object at the same path ([`super::reconcile`]).
+    /// A new scope starts at its own entry point. No query, cursor,
+    /// selection or suspended Review origin belongs to the replacement.
+    fn reset_scope(&mut self) {
+        self.invalidate_review();
+
+        for kind in [QueryKind::Files, QueryKind::Search, QueryKind::Selection] {
+            self.effects.push(Effect::CancelQuery(kind));
+        }
+
+        self.review = Default::default();
+        self.view = View::Overview;
+        self.mode = Mode::Normal;
+        self.overview = Cursor::default();
+        self.dismiss_details();
+        self.details_entry = None;
+        self.query.clear();
+        self.files.list = QueryList::default();
+        self.files.text.clear();
+        self.files.text_input = None;
+        self.search = SearchState::default();
+        self.artifacts = ArtifactsState::default();
+    }
+
+    /// A chooser switch starts fresh. Rescans carry position by path and
+    /// preserve marks only on the same object at the same path
+    /// ([`super::reconcile`]).
     fn load(
         &mut self,
         result: Arc<ScanResult>,
@@ -1206,12 +1300,27 @@ impl App {
             self.measure,
         );
         let mut notes = Vec::new();
-        let first = self.data.is_none();
+
+        if let Some(old) = &self.data
+            && old.request.scope != loaded.request.scope
+            && let Scope::Paths(paths) = &old.request.scope
+        {
+            self.previous_paths.clone_from(paths);
+        }
+
+        let switched = self.finish_scope_change();
+
+        if switched {
+            self.reset_scope();
+        }
+
+        let first = self.data.is_none() || switched;
         let mut explorer = Explorer::default();
         let mut selection = SelectionState::default();
         let mut row = None;
         let mut selected_row = None;
-        if let Some(old) = &self.data {
+
+        if let Some(old) = self.data.as_ref().filter(|_| !switched) {
             let scan = &old.result;
             let points = result.entry_points();
             let find = |id| points.find(&locate::path_of(scan, id));
@@ -1474,13 +1583,19 @@ impl App {
             self.interrupt();
             return;
         }
-        if !matches!(self.mode, Mode::Input { .. } | Mode::Filter { .. }) {
+
+        if !matches!(
+            self.mode,
+            Mode::Input { .. } | Mode::Filter { .. } | Mode::Scope(_)
+        ) && k.code != KeyCode::Char('O')
+        {
             self.message = None;
         }
         if self.view == View::Review && self.mode == Mode::Normal && self.review_key(k) {
             return;
         }
         match self.mode.clone() {
+            Mode::Scope(chooser) => self.scope_key(chooser, k),
             Mode::Diagnostics => self.diagnostics_key(k),
             Mode::Normal => self.key_normal(k),
             Mode::Input { kind, .. } => self.key_input(kind, k),
@@ -1553,6 +1668,17 @@ impl App {
     /// Ctrl+C: cancel a running scan; quit otherwise (or when pressed again
     /// while a cancellation is pending).
     fn interrupt(&mut self) {
+        if self.switching.is_some() {
+            self.effects.push(Effect::Abort);
+            self.retain_rescan(None);
+            return;
+        }
+
+        if matches!(self.mode, Mode::Scope(_)) {
+            self.mode = Mode::Normal;
+            return;
+        }
+
         if self.provisional() {
             if self.phase.scanning() && self.phase != Phase::Cancelling {
                 self.stop_refresh();
@@ -1593,6 +1719,14 @@ impl App {
     }
 
     fn key_normal(&mut self, k: KeyEvent) {
+        if self.switching.is_some() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('x') => return self.interrupt(),
+                KeyCode::Char(' ' | '-' | 'U' | 'O' | 'r' | 'R') => return,
+                _ => {}
+            }
+        }
+
         if self.view != View::Review
             && self.details_focus
             && self.details
@@ -1624,6 +1758,7 @@ impl App {
             return;
         }
         match k.code {
+            KeyCode::Char('O') if !self.details_focus => self.open_scope(),
             KeyCode::Char('e') if self.view != View::Review && !self.details_focus => {
                 self.open_diagnostics();
             }
@@ -1652,8 +1787,8 @@ impl App {
             }
             KeyCode::Char(c @ ('r' | 'R' | 'x')) if self.provisional() => self.refresh_key(c),
             KeyCode::Char('r') => {
-                let r = self.request.clone();
-                self.request_rescan(r);
+                let request = self.data.as_ref().map_or(&self.request, |d| &d.request);
+                self.request_rescan(request.clone());
             }
             KeyCode::Char('R') => self.rescan_highlighted(),
             KeyCode::Char('F') => {
@@ -1909,6 +2044,11 @@ impl App {
     }
 
     fn paste(&mut self, s: &str) {
+        if let Mode::Scope(chooser) = &mut self.mode {
+            chooser.paste(s);
+            return;
+        }
+
         let s = text::clean_input(s);
         if self.view == View::Review && self.mode == Mode::Normal {
             for c in s.chars().take(256) {
@@ -2075,7 +2215,8 @@ impl App {
 
     pub(super) fn cycle_view(&mut self, forward: bool) {
         let i = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
-        let n = View::ALL.len() - usize::from(self.provisional());
+        let n = View::ALL.len() - usize::from(self.provisional() || self.switching.is_some());
+
         let next = if forward {
             (i + 1) % n
         } else {
@@ -2811,13 +2952,14 @@ impl App {
                 Some("Error: the scanner stopped unexpectedly; rescans are unavailable".into());
             return;
         }
-        self.start_scan(r);
+
+        self.start_scan(r, None);
     }
 
     fn rescan_highlighted(&mut self) {
-        let Some(res) = self.result().cloned() else {
-            return;
-        };
+        let Some(data) = &self.data else { return };
+        let res = &data.result;
+
         let target = match self.highlighted() {
             Some(id) if res.node(id).is_dir() => Some(id),
             _ => self.explorer.dir.filter(|_| self.view == View::Explorer),
@@ -2826,8 +2968,8 @@ impl App {
             self.message = Some("Highlight a directory to rescan it".into());
             return;
         };
-        let p = PathBuf::from(OsString::from_vec(locate::path_of(&res, id)));
-        let mut req = (*self.request).clone();
+        let p = PathBuf::from(OsString::from_vec(locate::path_of(res, id)));
+        let mut req = (*data.request).clone();
         req.scope = Scope::Paths(vec![p]);
         self.request_rescan(Arc::new(req));
     }
