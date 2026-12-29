@@ -619,8 +619,13 @@ Before the draft job calls GitHub, `scripts/release_draft.py`:
 
 It then checks that the tag still points to the packaged commit and that no
 release or draft exists for it. One request creates the draft with four
-files. Afterwards the job reads the draft back and compares every name, size
-and digest. The workflow never replaces, deletes or publishes a release.
+files. The job appends a unique HTML comment to the draft notes for that
+request. It reads the draft back and checks the comment, names, sizes and
+digests before recording the receipt. This lets a lost response recover
+without adopting an earlier upload that was temporarily missing from the
+listing. Public verification uses the recorded receipt independently of
+the editable notes. The workflow never replaces, deletes or publishes a
+release.
 
 ### Build provenance
 
@@ -640,11 +645,11 @@ write.
 
 Provenance records origin. It is neither a code signature nor
 notarization, and the [trust decision](#trust-decision) for a browser
-download is unchanged. A file that is replaced after the draft, or
-uploaded by hand, has no valid statement. The
-[Homebrew validation](#what-automation-checks) verifies the statement of
-every file it downloads before a formula can pin its digest. Anyone can
-repeat that check on a download:
+download is unchanged. The attestation covers the file digests. A
+byte-identical re-upload retains valid provenance but changes the asset
+ID, so [Homebrew validation](#what-automation-checks) rejects it against
+the draft receipt. Anyone can repeat the provenance check on a download
+with the following command.
 
 ```sh
 gh attestation verify sweep-0.1.0-aarch64-apple-darwin.zip \
@@ -742,7 +747,7 @@ repair a tag run.
 | `a release or draft already exists` | Nothing changed. Inspect that release first. |
 | `incomplete draft` | Inspect the ID, author, tag and missing or changed files in the summary. A concurrent writer may own the draft. Leave it intact and resolve the discrepancy with its author before continuing. |
 | Published or multiple releases | Stop. Check the listed IDs and publication history with the other maintainers. |
-| `could not confirm the draft` or no release visible | The upload may have succeeded. Check the Releases page and compare the tag and files with the job summary. Wait until the outcome is clear before retrying. |
+| Unconfirmed draft, missing upload marker or no release visible | The upload may have succeeded. Check the Releases page and compare the tag and files with the job summary. Wait until the outcome is clear before retrying. |
 | The tag moved | Do not publish. Find out who moved it and restore it, or release a new version. |
 
 For the independent source package, follow the [crates.io procedure](crates.md).
@@ -972,10 +977,10 @@ retrying. These options apply only to the **Homebrew** workflow.
 - **Legacy releases including v0.1.0.** Their two-version rehearsal
   covered private packages. Only the old post-publication matrix tested
   their public downloads. An existing signed proposal needs those original
-  Homebrew jobs and unchanged tooling. If #135 is still open, review and
-  merge it first if accepting that version, then merge the workflow change.
-  Otherwise hold it for maintainer review. Once tooling changes, stop.
-  Never treat a legacy tag as qualified by the new package checks or
+  Homebrew jobs and unchanged tooling. [PR #135](https://github.com/ziflex/sweep/pull/135)
+  merged under those rules. Once tooling changes, leave any interrupted
+  legacy proposal for maintainer review. Never treat a legacy tag as
+  qualified by the new package checks or
   dispatch the new workflow to retrofit them. Qualify a new version.
 - **Missed event or stale checkout.** Inspect existing branches first.
   For a release with package evidence and no stale proposal, use

@@ -313,6 +313,12 @@ def draft(github, assembly):
     require(github.commit(tag) == assembly.revision,
             "the tag no longer points to the packaged commit")
 
+    # A stale preflight can hide an earlier complete draft. Correlate
+    # readback to this request even when gh loses the response. Only the
+    # Actions receipt is used after publication, never the editable notes.
+    marker = f"<!-- Sweep draft upload {os.urandom(16).hex()} -->"
+    with assembly.notes.open("a", encoding="utf-8") as notes:
+        print(f"\n{marker}", file=notes)
     code = github.create_draft(assembly)
     # A tag match cannot prove ownership, even after a successful command.
     # Another writer could have raced us or published during confirmation.
@@ -348,6 +354,9 @@ def draft(github, assembly):
                          f"{inspect} Do not re-run until the tag points at {assembly.revision}.")
     if problems:
         raise Unfinished("incomplete draft (" + ", ".join(problems) + ")", inspect)
+    body = release.get("body")
+    if not isinstance(body, str) or not body.rstrip().endswith(marker):
+        raise Unfinished("could not confirm this draft upload", inspect)
     return release
 
 

@@ -665,6 +665,35 @@ class Command(Release):
             self.assertEqual(stopped.exception.code, 2)
         self.assertEqual(self.github.calls, [])
 
+    def test_stale_listing_of_a_cancelled_upload_cannot_issue_another_receipt(self):
+        class Stale(Simulation):
+            def lookup(self, path, paginated=False):
+                if not self.writes and path.startswith("releases?"):
+                    return [[]]
+                return super().lookup(path, paginated)
+
+            def create(self, *args):
+                return self.answer(1)
+
+        previous = self.draft()
+        stale = Stale(TAG, REVISION, [previous])
+        status, out = self.main(stale)
+        self.assertEqual(status, 1)
+        self.assertIn("could not confirm this draft upload", out)
+        self.assertIn("Do not publish or retry", out)
+        self.assertFalse((self.temp / "outputs").exists())
+        self.assertEqual(stale.releases, [previous])
+
+    def test_lost_response_to_this_upload_still_issues_its_receipt(self):
+        class Lost(Simulation):
+            def create(self, *args):
+                super().create(*args)
+                return self.answer(1)
+
+        status, _ = self.main(Lost(TAG, REVISION))
+        self.assertEqual(status, 0)
+        self.assertRegex((self.temp / "outputs").read_text(), r"^receipt=[0-9a-f]{64}\n$")
+
     def test_draft_is_held_until_receipt_and_attempt_succeed(self):
         status, out = self.main()
         self.assertEqual(status, 0)
