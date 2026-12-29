@@ -3,6 +3,7 @@ import math
 import re
 
 REFERENCE = "2907cc69f1909741ad9c4ebfef2bec74cf558a98"
+MEASURED = "fd4665cee5092f5dac918353995f84aa0eafd0ed"
 # Ordinary one-byte files, selected directories, regular survivors including control.
 SHAPES = {
     "mixed": (10000, 134, 1),
@@ -115,17 +116,21 @@ def verify_leg(meta, expected, row):
             "inconsistent PTY intervals")
 
 
-def verify_profile(system, row, shape, trial):
+def verify_profile(system, row, shape, trial, *, mount_timer=False):
     require(row["shape"] == shape and integer(row["trial"]) and row["trial"] == trial
             and "failure" not in row, "wrong diagnostic")
     files, dirs, _ = SHAPES[shape]
     p = row["phases"]
-    fields = PHASES + FILE_CHECKS + (("first_stat_ns",) if system == "Darwin" else ())
+    checks = FILE_CHECKS + (("mount_verify_ns",) if mount_timer else ())
+    fields = PHASES + checks + (("first_stat_ns",) if system == "Darwin" else ())
+    if mount_timer:
+        require(system == "Linux" and p["mount_checks"] == files, "wrong mount check count")
+        fields += ("mount_checks",)
     require(set(p) == set(fields) | {"files", "listings", "calls"}, "unknown diagnostic fields")
     require(all(integer(v) for v in p.values()) and integer(row["verified"]), "bad diagnostic")
     require(p["files"] == files and p["listings"] == 2 * dirs
             and p["calls"] == row["verified"] == files + dirs, "wrong diagnostic counts")
     require(all(integer(row[k]) for k in ("executor_ns", "selection_ns", "prepare_ns"))
             and p.get("first_stat_ns", 0) <= p["checked_entry_ns"]
-            and sum(p[k] for k in FILE_CHECKS) <= p["binding_ns"]
+            and sum(p[k] for k in checks) <= p["binding_ns"]
             and sum(p[k] for k in PHASES) <= row["executor_ns"], "invalid diagnostic intervals")

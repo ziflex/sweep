@@ -1,6 +1,9 @@
 """Offline controls. No test here starts a process or uses a native fixture."""
 from copy import deepcopy
+import hashlib
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from statistics import median
 import unittest
 
@@ -85,6 +88,12 @@ class Summary(unittest.TestCase):
             with self.assertRaises(ValueError):
                 protocol.verify_header(bad)
 
+    def test_round_only_after_the_median(self):
+        group = summary.pairs(summary.validate(self.rows)[0], "wide")
+        for (_, rm), us in zip(group, [100000, 100000, 742632, 764278, 900000, 900000]):
+            rm["usage"].update(system_us=us, invocation_ns=10**9)
+        self.assertIn("753.46 (100.00–900.00)", summary.render([self.rows]))
+
     def test_pair_before_aggregation(self):
         legs, _ = summary.validate(self.rows)
         group = summary.pairs(legs, "mixed")
@@ -138,6 +147,27 @@ class Summary(unittest.TestCase):
                 rows[self.first]["usage"][key] = bad
                 summary.validate(rows)
 
+    def test_entire_contended_campaign_is_retained_and_excluded(self):
+        def line(row):
+            return json.dumps(row).encode() + b"\n"
+
+        raw = b"".join(map(line, self.rows))
+        note = {"excluded": "competing-builds", "raw_sha256": hashlib.sha256(raw).hexdigest()}
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, "run.jsonl")
+            path.write_bytes(raw + line(note))
+            rows = summary.read(path)
+            output = summary.render([rows])
+            self.assertIn("Excluded all 36 pairs", output)
+            self.assertNotIn("entries/s", output)
+            with self.assertRaises(ValueError):
+                summary.validate(rows)
+            with self.assertRaises(ValueError):
+                summary.render([rows[:3] + rows[4:]])
+            path.write_bytes(b" " + raw + line(note))
+            with self.assertRaises(ValueError):
+                summary.read(path)
+
     def test_profile_and_completeness(self):
         for key, bad in (("listings", 1), ("files", 0), ("unlinkat_ns", 10000),
                          ("binding_ns", 4999), ("paths_ns", -1), ("open_parent_ns", 3000)):
@@ -152,6 +182,31 @@ class Summary(unittest.TestCase):
         output = summary.render([partial])
         self.assertIn("first control failed", output)
         self.assertNotIn("entries/s", output)
+
+    def test_separate_mount_timer(self):
+        _, passes = summary.validate(self.rows)
+        header = dict(self.rows[0], mode="mount-timer", measured=protocol.MEASURED)
+        for row in passes:
+            p = row["phases"]
+            p.update(mount_checks=p["files"], mount_verify_ns=900)
+        timers = {"diagnostic_patch_sha256": "c" * 64, "mount_patch_sha256": "e" * 64}
+        rows = [header, timers, *passes, {"landlock": 8, "confined": True}, self.rows[-1]]
+        output = summary.render([rows])
+        self.assertIn("9.0 (9.0–9.0) | 15.0 (15.0–15.0)", output)
+        self.assertNotIn("entries/s", output)
+        with self.assertRaises(ValueError):
+            summary.validate(self.rows)  # Reject extra timers in the original measurements.
+        for i, changes in [(0, {"measured": "a" * 40}), (-2, {"landlock": 2}),
+                           (-2, {"confined": False}), (1, {"mount_patch_sha256": "x"})]:
+            bad = deepcopy(rows)
+            bad[i].update(changes)
+            with self.assertRaises(ValueError):
+                summary.render([bad])
+        for key, value in [("mount_checks", 9999), ("mount_verify_ns", 1001)]:
+            bad = deepcopy(rows)
+            bad[2]["phases"][key] = value
+            with self.assertRaises(ValueError):
+                summary.render([bad])
 
 
 if __name__ == "__main__":

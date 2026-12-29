@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Offline only. One validated campaign per section, never pool revisions or hosts."""
 import argparse
+from decimal import Decimal
+import hashlib
 import json
 from pathlib import Path
 import re
 from statistics import median
 
-from protocol import (FILE_CHECKS, LEGS, PHASES, SHAPES, plan, profile_plan, require,
-                      verify_header, verify_leg, verify_profile)
+from protocol import (FILE_CHECKS, LEGS, MEASURED, PHASES, REFERENCE, SHAPES, integer, plan,
+                      profile_plan, require, verify_header, verify_leg, verify_profile)
+
+# Keep integer time units exact through the paired arithmetic and median.
+# Binary floating point can move an exact half to the wrong side of a tie.
+NS_PER_MS = Decimal(1_000_000)
+US_PER_MS = Decimal(1000)
 
 
 def unique(items):
@@ -19,8 +26,12 @@ def unique(items):
 
 
 def read(path):
-    with path.open(encoding="utf-8") as stream:
-        return [json.loads(line, object_pairs_hook=unique) for line in stream]
+    lines = path.read_bytes().splitlines(keepends=True)
+    rows = [json.loads(line, object_pairs_hook=unique) for line in lines]
+    if rows and "excluded" in rows[-1]:
+        require(hashlib.sha256(b"".join(lines[:-1])).hexdigest() == rows[-1]["raw_sha256"],
+                "excluded campaign does not match the recorded bytes")
+    return rows
 
 
 def validate(rows):
@@ -55,7 +66,9 @@ def comparison(pair):
     a = sweep["pty"]["execution_ns"]
     b = rm["usage"]["invocation_ns"]
     entries = sweep["verified"]
-    return (a / 1e6, b / 1e6, a / b, (a - b) / 1e6, entries * 1e9 / a, entries * 1e9 / b)
+    scale = Decimal(entries * 1_000_000_000)
+    return (a / NS_PER_MS, b / NS_PER_MS, Decimal(a) / b, (a - b) / NS_PER_MS,
+            scale / a, scale / b)
 
 
 def spread(values, digits=2):
@@ -73,17 +86,61 @@ def table(out, columns, rows):
 
 
 def estimate(execution_ms, passes, field):
-    shares = [r["phases"][field] / r["executor_ns"] for r in passes]
+    shares = [Decimal(r["phases"][field]) / r["executor_ns"] for r in passes]
     return execution_ms * median(shares)
+
+
+def mount_section(rows):
+    meta, patches, *passes, control, end = rows
+    require(meta["system"] == "Linux" and meta["filesystem"] == "ext4" and meta["schema"] == 1
+            and meta["measured"] == MEASURED and meta["reference"] == REFERENCE
+            and meta["workers"] == 2, "wrong mount timer source")
+    require(set(end) == {"complete"} and end["complete"] and control["confined"] is True
+            and integer(control["landlock"], 3), "unverified mount timer")
+    for key in ("diagnostic_patch_sha256", "mount_patch_sha256"):
+        require(re.fullmatch("[0-9a-f]{64}", patches[key]), "missing timer digest")
+    for (shape, i), row in zip(profile_plan(), passes, strict=True):
+        verify_profile("Linux", row, shape, i, mount_timer=True)
+    out = ["## Separate Linux mount-path diagnostic", "",
+           f'Three further passes per shape at `{MEASURED}`. The added timer covers the '
+           "mount watch and path verification inside file binding. The remainder is the part "
+           "of binding outside the six nested timers in these passes. No pairing or pooling.", ""]
+    rows = []
+    for shape in SHAPES:
+        group = [r for r in passes if r["shape"] == shape]
+        phases = [r["phases"] for r in group]
+        costs = [p["mount_verify_ns"] for p in phases]
+        residual = [p["binding_ns"] - p["mount_verify_ns"] - sum(p[k] for k in FILE_CHECKS)
+                    for p in phases]
+        rows.append([shape, spread((r["executor_ns"] / NS_PER_MS for r in group), 2),
+                     spread((v / NS_PER_MS for v in costs), 3),
+                     spread((Decimal(100 * v) / r["executor_ns"] for v, r in zip(costs, group)), 1),
+                     spread((Decimal(100 * v) / p["binding_ns"] for v, p in zip(costs, phases)), 1),
+                     spread((v / NS_PER_MS for v in residual), 3)])
+    table(out, ["Shape", "Executor ms", "Mount check ms", "Executor share %",
+                "Binding share %", "Binding remainder ms"], rows)
+    return out
 
 
 def section(rows):
     meta = rows[0]
+    if "excluded" in rows[-1]:
+        # A complete capture can fail the idle-host condition after launch.
+        # Validate all of it and show the disposition without reporting speeds.
+        require(rows[-1]["excluded"] == "competing-builds", "unknown exclusion")
+        legs, _ = validate(rows[:-1])
+        primary = [r for r in legs if r["kind"] == "primary"]
+        return [f'## Excluded {meta["system"]} run from {meta["started"]}', "",
+                f'Other builds overlapped this campaign. Excluded all {len(primary) // 2} pairs '
+                f'before comparison. One-minute load before primary legs '
+                f'{spread(r["load"][0] for r in primary)}.', ""]
     if "stopped" in rows[-1]:
         failures = [r["failure"] for r in rows if "failure" in r]
         why = ", ".join(failures) or rows[-1]["reason"]
         return [f'## {meta["system"]} stopped at {rows[-1]["stopped"]}', "",
                 f"Excluded the whole campaign ({why}). No pairs reported.", ""]
+    if meta["mode"] == "mount-timer":
+        return mount_section(rows)
     legs, profiles = validate(rows)
     mac = meta["system"] == "Darwin"
     os_name = "macOS" if mac else "Linux"
@@ -105,39 +162,39 @@ def section(rows):
                     + [spread(column, 0 if i >= 4 else 2)
                        for i, column in enumerate(zip(*values))])
         times = [a["pty"] for a, _ in group]
-        ui.append([shape] + [spread((r[k + "_ns"] / 1e6 for r in times), 3)
+        ui.append([shape] + [spread((r[k + "_ns"] / NS_PER_MS for r in times), 3)
                              for k in ("selection", "review", "first", "execution", "refresh", "fresh")]
                   + [sum(r["coalesced"] for r in times)])
         order.append([shape] + [spread(v[2] for pair, v in zip(group, values)
                                        if pair[0]["order"] == first) for first in LEGS]
-                     + [spread((r["polls"] for r in times), 0)])
+                     + [spread((r["polls"] for r in times), 1)])
         for side, leg in enumerate(LEGS):
             usage = [pair[side]["usage"] for pair in group]
             fds, = [r["usage"]["fds"] for r in legs if r["kind"] == "fds"
                     and r["shape"] == shape and r["leg"] == leg]
-            resources.append([f"{shape} / {leg}", spread(r["user_us"] / 1000 for r in usage),
-                              spread(r["system_us"] / 1000 for r in usage),
-                              spread(r["rss_bytes"] / 2**20 for r in usage),
+            resources.append([f"{shape} / {leg}", spread(r["user_us"] / US_PER_MS for r in usage),
+                              spread(r["system_us"] / US_PER_MS for r in usage),
+                              spread(r["rss_bytes"] / Decimal(2**20) for r in usage),
                               fds["peak"] or "unobserved", fds["samples"]])
         passes = [r for r in profiles if r["shape"] == shape]
-        details.append([shape] + [spread((r[k] / 1e6 for r in passes), 3)
+        details.append([shape] + [spread((r[k] / NS_PER_MS for r in passes), 3)
                                   for k in ("selection_ns", "prepare_ns", "executor_ns")])
         for k in PHASES + ("other",):
             amounts = [(r["phases"][k] if k != "other" else
                         r["executor_ns"] - sum(r["phases"][f] for f in PHASES)) for r in passes]
-            shares.append([shape, k.removesuffix("_ns"), spread((v / 1e6 for v in amounts), 3),
-                           spread((100 * v / r["executor_ns"] for r, v in zip(passes, amounts)), 1)])
+            shares.append([shape, k.removesuffix("_ns"), spread((v / NS_PER_MS for v in amounts), 3),
+                           spread((Decimal(100 * v) / r["executor_ns"] for r, v in zip(passes, amounts)), 1)])
         for k in FILE_CHECKS + (("first_stat_ns",) if mac else ()):
             nested.append([shape, k.removesuffix("_ns"),
-                           spread((r["phases"][k] / 1e6 for r in passes), 3),
-                           spread((100 * r["phases"][k] / r["executor_ns"] for r in passes), 1)])
+                           spread((r["phases"][k] / NS_PER_MS for r in passes), 3),
+                           spread((Decimal(100 * r["phases"][k]) / r["executor_ns"] for r in passes), 1)])
         base = median(v[0] for v in values)
         metadata = estimate(base, passes, "checked_entry_ns")
         stat = estimate(base, passes, "first_stat_ns") if mac else None
         opens = estimate(base, passes, "open_parent_ns")
         savings.append([shape, f"{base:.2f}", f"{metadata:.2f}",
                         f"{stat:.2f}" if mac else "—", f"{stat / 2:.2f}" if mac else "—",
-                        f"{opens:.2f}", f"{opens * .10:.2f}", f"{base / 2:.2f}"])
+                        f"{opens:.2f}", f"{opens / 10:.2f}", f"{base / 2:.2f}"])
 
     table(out, ["Shape", "Entries", "Pairs", "Sweep ms", "rm ms", "Ratio", "Sweep − rm ms",
                 "Sweep entries/s", "rm entries/s"], main)
