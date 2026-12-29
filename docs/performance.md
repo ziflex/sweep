@@ -1891,7 +1891,7 @@ fixture construction, query scratch space and validation.
 | macOS | Deep | On | 0.432 | 1.462 | 1.451 | — | 1100.69 | 28.39 |
 | Linux | Wide | Base | — | 3.331 | 1.695 | 2.650 | 2.29 | 30.63 |
 | Linux | Wide | Off | — | 3.485 | 1.759 | 2.741 | 2.21 | 31.03 |
-| Linux | Wide | On | 0.472 | 3.726 | 1.980 | 2.860 | 445.01 | 31.00 |
+| Linux | Wide | On | 0.472 | 3.726 | 1.980 | 2.860 | 445.00 | 31.00 |
 | Linux | Deep | Base | — | 1.473 | 1.330 | — | 2.31 | 25.90 |
 | Linux | Deep | Off | — | 1.477 | 1.352 | — | 2.35 | 25.89 |
 | Linux | Deep | On | 0.522 | 1.523 | 1.440 | — | 1474.58 | 26.36 |
