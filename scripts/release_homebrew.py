@@ -73,8 +73,8 @@ def api(path, *, method="GET", data=None, paginate=False):
 def published(tag, *, event=True):
     version = version_of(tag)
     release = api(f"releases/tags/{tag}")
-    require(type(release["id"]) is int and release["id"] > 0
-            and release["tag_name"] == tag and release["published_at"]
+    release_draft.check_release(release)
+    require(release["tag_name"] == tag and release["published_at"]
             and release["draft"] is False and release["prerelease"] is False,
             "expected a published stable release")
     revision = api(f"commits/refs/tags/{tag}")["sha"]
@@ -88,21 +88,18 @@ def published(tag, *, event=True):
 
     assets = release["assets"]
     names = archive.asset_names(version)
-    require(isinstance(assets, list) and len(assets) == len(names),
-            "expected only the three archives and SHA256SUMS")
+    require(len(assets) == len(names), "expected only the three archives and SHA256SUMS")
     pins = []
     for name in names:
         limit = 4096 if name == SUMS else archive.MAX_ARCHIVE
         matches = [a for a in assets if a["name"] == name]
         require(len(matches) == 1, "missing or duplicate release asset")
         asset = matches[0]
-        require(type(asset["id"]) is int and asset["id"] > 0
-                and asset["state"] == "uploaded" and type(asset["size"]) is int and 0 < asset["size"] <= limit
+        require(asset["state"] == "uploaded" and 0 < asset["size"] <= limit
                 and asset["browser_download_url"] == url(version, name), "release asset metadata")
         digest = asset.get("digest") or ""
         require(re.fullmatch("sha256:[0-9a-f]{64}", digest), "missing GitHub SHA-256")
         pins.append((asset["id"], asset["size"], digest[7:]))
-    require(len({pin[0] for pin in pins}) == len(names), "duplicate asset ID")
     return Release(version, revision, release["id"], tuple(pins))
 
 

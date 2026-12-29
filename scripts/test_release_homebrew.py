@@ -202,11 +202,12 @@ class NativeRunner:
     def command(self, args, **options):
         if args[0] == "git":
             return self.original(args, **options)
+        for name in ("GH_TOKEN", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "ACTIONS_RUNTIME_TOKEN"):
+            self.test.assertNotIn(name, options["env"])
         if args[0] == self.link:
             self.test.assertEqual(args[1:], ["version"])
             return f"sweep {self.version} (commit {self.revision[:12]}, fixture) {self.target.platform}\n"
         self.test.assertEqual(args[0], "brew")
-        self.test.assertNotIn("GH_TOKEN", options["env"])
         command = args[1]
         self.commands.append(command)
         self.hook(command)
@@ -244,6 +245,7 @@ class NativeRunner:
         output = self.prefix / "output"
         env = dict(PATH=os.environ["PATH"], HOME=str(self.prefix), GIT_CONFIG_NOSYSTEM="1",
                    GIT_ALLOW_PROTOCOL="file", GITHUB_SHA=self.revision, GITHUB_OUTPUT=str(output),
+                   GITHUB_STEP_SUMMARY=str(self.prefix / "summary"), ACTIONS_RUNTIME_TOKEN="fixture",
                    RUNNER_ENVIRONMENT="github-hosted")
         argv = ["homebrew_smoke.py", "--identify", str(self.directory), "--target", (target or self.target).triple]
         with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", argv), \
@@ -281,6 +283,9 @@ class Package(unittest.TestCase):
                 proof = recipe.install_proof(VERSION, REVISION, target, len(runner.data), sha256(runner.data))
                 self.assertEqual(check, f"Test Homebrew {target.triple} {sha256(runner.data)} {proof}")
                 self.assertEqual(result, sha256(original[archive.RECORD]) + ":" + proof)
+                summary = (runner.prefix / "summary").read_text()
+                for field in (runner.path.name, sha256(runner.data), "loopback", "Ubuntu"):
+                    self.assertIn(field, summary)
 
     def test_prerelease_verifies_record_without_a_stable_install(self):
         runner = self.runner(MACOS, version="1.2.3-rc.1")
@@ -288,6 +293,7 @@ class Package(unittest.TestCase):
         self.assertEqual(check, f"Verify prerelease {MACOS.triple}")
         self.assertEqual(result, sha256((runner.directory / archive.RECORD).read_bytes()))
         self.assertFalse(runner.commands)
+        self.assertFalse((runner.prefix / "summary").exists())
 
     def test_extra_private_formula_edits_are_refused_before_install(self):
         runner = self.runner(MACOS)
@@ -323,7 +329,7 @@ class Package(unittest.TestCase):
 
     def test_changed_inputs_skips_and_failed_cleanup_cannot_issue_a_result(self):
         for failure in ("missing", "record", "archive", "target", "step", "test", "uninstall", "untap",
-                        "changed after install", "record after install"):
+                        "changed after install", "record after install", "checkout after install"):
             runner = self.runner(MACOS)
             record = runner.directory / archive.RECORD
 
@@ -342,6 +348,8 @@ class Package(unittest.TestCase):
                     runner.path.write_bytes(b"changed")
                 if command == "untap" and failure == "record after install":
                     record.write_bytes(record.read_bytes() + b" ")
+                if command == "untap" and failure == "checkout after install":
+                    release_draft.checkout_identity.return_value = (VERSION, "0" * 40)
 
             if failure == "missing":
                 record.unlink()
@@ -350,6 +358,7 @@ class Package(unittest.TestCase):
                 runner.run(target=LINUX_ARM64 if failure == "target" else MACOS, changed=change)
             output = runner.prefix / "output"
             self.assertFalse(output.exists() and output.read_text())
+            self.assertFalse((runner.prefix / "summary").exists())
 
 
 class Formula(unittest.TestCase):
@@ -662,6 +671,9 @@ class Assets(unittest.TestCase):
 
     def test_missing_duplicate_extra_and_invalid_asset(self):
         sums, x86, mac, arm = assets = self.data["assets"]
+        for value in (x86["id"], True, "42", None, -1, 0):
+            with self.subTest(asset_id=value), patch.dict(sums, id=value), self.assertRaises(Failure):
+                brew.published(TAG)
         for changed in ([], [sums, mac], assets[1:], assets[:3], [*assets, mac],
                         [*assets, dict(x86, name="other.tar.gz")], [sums, x86, mac, x86],
                         [sums, sums, mac, arm]):

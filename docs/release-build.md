@@ -607,8 +607,9 @@ Before tagging, confirm distribution approval, including the
    does it repeat the checks and create a GitHub **draft** with the notes
    and the same bytes. It is the only job that can write. GitHub adds
    separate source archives. Reports and symbols stay on the runners.
-5. Review the draft notes and all four assets in GitHub. When ready, click
-   **Publish release**. Only a maintainer publishes.
+5. Wait for **Confirm draft** to record the receipt and for the entire
+   Release attempt to succeed. Then review the draft notes and all four
+   assets in GitHub. Only a maintainer clicks **Publish release**.
 
 Before calling GitHub, the [draft job](../scripts/release_draft.py) checks the transferred packages.
 
@@ -624,10 +625,13 @@ Before calling GitHub, the [draft job](../scripts/release_draft.py) checks the t
 
 It then checks that the tag still points to the packaged commit and that no
 release or draft exists for it. One request creates the draft with four
-files. Afterwards the job reads the draft back and compares every name, size
-and digest. Its **Confirm draft** step records a digest of the version,
-commit, release ID and four asset names, IDs, sizes and SHA-256 values in
-the job history. Check that this step and the job succeeded before publishing.
+files and a unique upload marker in a comment in the release notes.
+The job reads back the marker, checks for four distinct positive asset IDs
+and compares every name, size and digest. This lets it recover a lost
+response without accepting an earlier draft hidden by a stale listing.
+The **Confirm draft** step records a digest of the version, commit, release
+ID and four asset names, IDs, sizes and SHA-256 values in the job history.
+Public verification uses that receipt independently of the editable notes.
 The workflow never replaces, deletes or publishes a release.
 
 ### Build provenance
@@ -748,9 +752,10 @@ repair a tag run.
 | A package job failed | This run did not attempt an upload to Releases. Fix a runner or network problem with **Re-run failed jobs**. The encrypted packages that passed are kept for one day. After that, re-run all jobs. A code change needs a new version and tag. |
 | `not qualified` or a mismatch | This run stopped before creating a draft. Re-run all jobs so each package and its digest come from the same attempt. |
 | `a release or draft already exists` | Nothing changed. Inspect that release first. |
+| Draft uploaded but receipt or Release attempt missing, failed or cancelled | Hold the draft unpublished for maintainer investigation. Another run cannot supply the missing receipt. If the original attempt cannot be confirmed, qualify a new version. |
 | `incomplete draft` | Inspect the ID, author, tag and missing or changed files in the summary. A concurrent writer may own the draft. Leave it intact and resolve the discrepancy with its author before continuing. |
 | Published or multiple releases | Stop. Check the listed IDs and publication history with the other maintainers. |
-| `could not confirm the draft` or no release visible | The upload may have succeeded. Check the Releases page and compare the tag and files with the job summary. Wait until the outcome is clear before retrying. |
+| Unconfirmed draft, missing upload marker or no release visible | The upload may have succeeded. Check the Releases page and compare the tag and files with the job summary. Wait until the outcome is clear before retrying. |
 | The tag moved | Do not publish. Find out who moved it and restore it, or release a new version. |
 
 For the independent source package, follow the [crates.io procedure](crates.md).
@@ -887,13 +892,16 @@ available even if validation or PR creation fails.
    The test checks Homebrew's platform selections, linked program,
    installed bytes, license, notices, version, commit and platform.
    `brew test` exercises version, help and a synthetic JSON scan. Uninstall,
-   untap and a final check against the original record must all succeed.
+   untap and final checks against the original checkout and record must
+   all succeed. The step summary identifies the loopback archive and digest.
 
    The **Test Homebrew** step name carries the target, archive SHA-256 and
    a digest binding the stable version, tag commit, target, archive name,
    size, SHA-256 and complete Ruby with the canonical URL and stand-in
    checksums. Only the successful step supplies the qualification output.
-   Staging, simulation and both draft assemblies check it against the record.
+   Staging requires a successful step and the original build's record digest.
+   Staging, simulation and both draft assemblies check the full qualification
+   against the record.
    The three archives and `SHA256SUMS` remain the only release assets.
 
 2. **Verify after publication.** Drafts and prereleases are ineligible.
@@ -946,9 +954,12 @@ available even if validation or PR creation fails.
    writes. Unrelated commits may advance. It never executes a download,
    candidate Ruby or PR code.
 
-   The signed proposal records the checked-out `main`, public proof and
-   separate Release and Homebrew run and attempt numbers. A retry cannot
-   replace them. If an open PR uses different evidence, the summary lists
+   The signed proposal records the checked-out `main`, public proof,
+   separate Release and Homebrew run and attempt numbers, and a digest of
+   the public job ID and three native job links. Recovery checks those
+   identities even if PR creation failed. Before opening a PR, the writer
+   checks again for competing proposals, holds and changes to the branch.
+   If an open PR uses different evidence, the summary lists
    the triggering checks and signed proposal separately.
    A private Git index and GitHub must agree on the tree, with one regular
    `100644` formula matching the validated bytes. The job only creates a
@@ -963,8 +974,9 @@ available even if validation or PR creation fails.
    regenerated from fresh release metadata, version order, current base and
    the three native tests. It downloads and verifies all four files anew,
    rechecks the original signed attempts even after later retries, and
-   requires the exact regenerated PR title and body. Recovery and
-   supersession share this verifier. Earlier successes in a different run
+   requires the exact regenerated PR title and body. It rechecks the PR
+   number, ownership, state, head and text after verifying the downloads.
+   Recovery and supersession share this verifier. Earlier successes in a different run
    cannot repair missing history.
    Only an isolated formula change skips the Rust, Miri
    and sanitizer jobs. Both Linux check names still resolve.

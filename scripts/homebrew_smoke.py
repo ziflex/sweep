@@ -117,8 +117,9 @@ def smoke(lab, packages, rehearsal, target):
     (tap / "Formula").mkdir()
     home = lab / "home"
     home.mkdir()
-    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
-               HOMEBREW_CACHE=str(home / "cache"), HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_ANALYTICS="1",
+    env = dict(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+               HOMEBREW_CACHE=str(home / "cache"), LANG="en_US.UTF-8",
+               HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_ANALYTICS="1",
                HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_AUTOREMOVE="1",
                HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1",
                PATH=f"{PREFIXES[platform.system()]}/bin:{os.environ['PATH']}")
@@ -227,8 +228,12 @@ def package(directory, target, *, identify):
             digests = brew_formula.native_digests(version, pin["name"], pin["sha256"])
             (copy / SUMS).write_text(archive.sums_text(digests), encoding="ascii")
             smoke(lab, [copy], False, target)
-        require(release_draft.candidate(directory, target, version, revision)[1] == qualified,
+        require(release_draft.checkout_identity() == (version, revision)
+                and release_draft.candidate(directory, target, version, revision)[1] == qualified,
                 "package changed during install")
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            print(f"Homebrew installed and tested a loopback copy of `{pin['name']}` "
+                  f"at `{pin['sha256']}`. Ubuntu checks public downloads separately.", file=summary)
     # Only this step supplies the independent job output, after all cleanup.
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"{target.triple}={qualified}", file=output)

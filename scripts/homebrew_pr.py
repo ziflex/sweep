@@ -263,8 +263,9 @@ def verified_branch(repo, version, tip, verifier, *, pull=None, allow_update=Fal
     if re.fullmatch(heading + r"Validated [0-9a-f]{40} in [0-9]+/[0-9]+", text):
         raise Failure(LEGACY)
     message = re.fullmatch(heading + r"BREW\.4 main ([0-9a-f]{40}) proof ([0-9a-f]{64})\n"
-                           r"Release ([1-9][0-9]*)/([1-9][0-9]*) Homebrew ([1-9][0-9]*)/([1-9][0-9]*)", text)
-    require(message, "unexpected proposal commit")
+                           r"Release ([1-9][0-9]*)/([1-9][0-9]*) Homebrew ([1-9][0-9]*)/([1-9][0-9]*)\n"
+                           r"Jobs [0-9a-f]{64}", text)
+    require(message, "unexpected proposal commit. Keep the signed branch intact for maintainer review")
     source, proof, run, attempt, public, number = message.groups()
     release = published("v" + version, event=False)
     require(release.proof(source) == proof, "signed proposal release changed since validation")
@@ -276,7 +277,7 @@ def verified_branch(repo, version, tip, verifier, *, pull=None, allow_update=Fal
         require(read_formula(repo, head) == (version, release.ruby), "wrong proposed formula bytes")
     qualified_source(repo, release, source)
     validation = verifier.verify(release, source, (int(public), int(number)), pinned=(int(run), int(attempt)))
-    require(validation.message == text, "unexpected proposal evidence")
+    require(validation.message == text, "signed proposal evidence changed")
     text = description(release, old, original, validation)
     if pull:
         require(all(pull[key] == value for key, value in text.items()), "proposal text was edited")
@@ -316,11 +317,11 @@ def summary(version, result, pull=None):
     report(f"### Homebrew v{version} · {result}{link}")
 
 
-def recheck(pull, *, allow_closed=False):
+def recheck(pull, *, allow_closed=False, phase="supersession"):
     latest = api(f"pulls/{pull['number']}")
     check_owner(latest, pull["head"]["ref"], pull["head"]["sha"], allow_closed=allow_closed)
-    require(latest["title"] == pull["title"] and latest["body"] == pull["body"],
-            f"PR #{pull['number']} changed during supersession")
+    require(latest["number"] == pull["number"] and latest["title"] == pull["title"]
+            and latest["body"] == pull["body"], f"PR #{pull['number']} changed during {phase}")
     return latest["state"] == "open"
 
 
@@ -343,6 +344,7 @@ def supersede(repo, tip, active, triggering, verifier):
     winner = max(active, key=version_key)
     successor = active[winner]
     _, signed, _ = verified_branch(repo, winner, tip, verifier, pull=successor)
+    recheck(successor)
     require(unchanged(repo, tip, triggering.release, signed.release), "main changed during verification")
     if signed != triggering:
         report(signed.summary(f"Signed proposal for v{winner}"))
@@ -408,8 +410,10 @@ def propose(repo, tag, proof, attested):
                     continue
             text, signed, head = verified_branch(repo, version, tip, verifier)
             require(signed.release == release, "branch release changed since validation")
-            # Verification can take time. A maintainer may have moved the
-            # branch or closed a competing PR while we were checking it.
+            # Verification can take time. Check for competing proposals
+            # and holds again before the final branch and release reads.
+            if any(version_key(v) >= version_key(version) for v in open_proposals()):
+                continue
             if closed_proposal(branch):
                 continue
             require(fetch(repo, "refs/heads/" + branch) == head, "proposal branch changed before PR creation")
@@ -418,7 +422,7 @@ def propose(repo, tag, proof, attested):
             write(verifier, "pulls", dict(head=branch, base="main", draft=False, **text))
             active = open_proposals()
             require(version in active, "could not confirm PR creation, check Actions PR permissions "
-                    "and retry on main. Keep the signed proposal branch intact")
+                    "after HTTP 403 and retry on main. Keep the signed proposal branch intact")
         if fetch(repo, MAIN) == tip:
             return supersede(repo, tip, active, validation, verifier)
     raise Failure("main kept advancing, retry validation")
@@ -446,13 +450,15 @@ def check_pr(repo):
     require(proposed, "formula removal requires maintainer review")
     version = proposed[0]
     pull = api(f"pulls/{pr_number}")
-    require(pull["head"]["sha"] == head, "PR head changed")
+    require(pull["number"] == pr_number and pull["head"]["sha"] == head, "PR head changed")
     _, signed, _ = verified_branch(repo, version, tip, Verifier(), pull=pull, allow_update=True)
     active = open_proposals()
-    require(version in active and active[version]["head"]["sha"] == head
+    require(version in active and active[version]["number"] == pr_number
+            and active[version]["head"]["sha"] == head
             and max(active, key=version_key) == version,
             "a newer proposal is open or this proposal is no longer open")
     require(unchanged(repo, tip, signed.release), "main changed, rerun the check")
+    recheck(pull, phase="formula review")
     print(f"Verified {FORMULA} v{version} at {head} against main {tip}")
 
 

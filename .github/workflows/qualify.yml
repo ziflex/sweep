@@ -128,7 +128,8 @@ jobs:
     if: >-
       !cancelled() && needs.transfer.result == 'success' &&
       needs.asan.result == 'success' && needs.package.result == 'success' &&
-      ((needs.transfer.outputs.rehearse == 'false' && needs.homebrew.result == 'skipped') ||
+      ((github.event_name == 'push' && needs.transfer.outputs.rehearse == 'false' &&
+        needs.homebrew.result == 'skipped') ||
        (needs.transfer.outputs.rehearse == 'true' && needs.homebrew.result == 'success'))
     outputs:
       qualified: ${{ steps.simulate.outputs.qualified }}

@@ -82,10 +82,17 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          PASSED: ${{ steps.record.outcome }}
+          ORIGINAL: ${{ steps.build.outputs.record }}
           PACKAGE_QUALIFIED: ${{ steps.record.outputs[matrix.target] }}
           RECORDS_ONLY: ${{ inputs.records-only }}
           SWEEP_PACKAGE_CERT: ${{ vars.SWEEP_PACKAGE_CERT }}
         run: |
+          # Stable qualifications append the install proof to the record digest.
+          if [[ "$PASSED" != success || -z "$ORIGINAL" || "${PACKAGE_QUALIFIED%%:*}" != "$ORIGINAL" ]]; then
+            echo "Missing or mismatched package qualification for $TARGET" >&2
+            exit 1
+          fi
           if [[ "$RUNNER_OS" == macOS && "$RECORDS_ONLY" == false ]]; then
             prefix=$(brew --prefix openssl@3)
             export PATH="$prefix/bin:$PATH"

@@ -405,6 +405,12 @@ class Draft(Release):
         self.draft(github)
         self.assertEqual(len(github.releases), 2)
 
+    def test_invalid_asset_ids_block_preflight_before_tag_filtering(self):
+        asset = dict(id=42, name="other", size=10, state="uploaded")
+        for assets in ([dict(asset, id=True)], [asset, dict(asset, name="another")]):
+            other = dict(id=77, tag_name="v9.8.6", draft=True, assets=assets)
+            self.refuse(Simulation(TAG, REVISION, [other]), "GitHub lookup")
+
     def test_unanswered_preflight_creates_nothing(self):
         """A failed or malformed answer is never read as an empty list."""
         valid = [[]], {"sha": REVISION}
@@ -672,12 +678,64 @@ class Command(Release):
             self.assertEqual(stopped.exception.code, 2)
         self.assertEqual(self.github.calls, [])
 
-    def test_draft_is_reported_for_manual_publication(self):
+    def test_stale_listing_of_a_cancelled_upload_cannot_issue_another_receipt(self):
+        class Stale(Simulation):
+            def lookup(self, path, paginated=False):
+                if not self.writes and path.startswith("releases?"):
+                    return [[]]
+                return super().lookup(path, paginated)
+
+            def create(self, *args):
+                return self.answer(code)
+
+        previous = self.draft()
+        for code in (0, 1):
+            with self.subTest(code=code):
+                stale = Stale(TAG, REVISION, [previous])
+                status, out = self.main(stale)
+                self.assertEqual((status, len(stale.writes)), (1, 1))
+                self.assertIn("could not confirm this draft upload", out)
+                self.assertIn("Do not publish or retry", out)
+                self.assertFalse((self.temp / "step-output").exists())
+                self.assertEqual(stale.releases, [previous])
+
+    def test_lost_response_to_this_upload_still_issues_its_receipt(self):
+        class Lost(Simulation):
+            def create(self, *args):
+                super().create(*args)
+                return self.answer(1)
+
+        status, _ = self.main(Lost(TAG, REVISION))
+        self.assertEqual(status, 0)
+        self.assertRegex((self.temp / "step-output").read_text(), r"^receipt=[0-9a-f]{64}\n$")
+
+    def test_draft_is_held_until_receipt_and_attempt_succeed(self):
         status, out = self.main()
         self.assertEqual(status, 0)
         self.assertIn("Draft 1001 for v9.8.7 holds exactly these 4 files", out)
-        self.assertIn("publish it by hand", out)
+        self.assertIn("Hold the draft until Confirm draft and this Release attempt both succeed", out)
+        self.assertNotIn("publish it by hand", out)
         self.assertEqual(len(self.github.writes), 1)
+
+    def test_malformed_asset_ids_never_issue_a_receipt(self):
+        class Broken(Simulation):
+            def create(self, *args):
+                result = super().create(*args)
+                first, second, *_ = self.releases[0]["assets"]
+                if case == "missing":
+                    first.pop("id")
+                else:
+                    first["id"] = second["id"] if case == "duplicate" else case
+                return result
+
+        for case in ("missing", "duplicate", None, "5002", True, 0, -1):
+            with self.subTest(case=case):
+                github = Broken(TAG, REVISION)
+                status, out = self.main(github)
+                self.assertEqual((status, len(github.writes)), (1, 1))
+                self.assertIn("could not confirm the draft", out)
+                self.assertIn("Do not publish or retry", out)
+                self.assertFalse((self.temp / "step-output").exists())
 
     def test_tag_must_name_the_packaged_version(self):
         for env in (dict(GITHUB_REF_NAME="v9.8.8", GITHUB_REF="refs/tags/v9.8.8"),
@@ -720,21 +778,6 @@ class Command(Release):
                 self.assertIn("could not confirm the draft", out)
                 self.assertIn("Inspect", out)
                 self.assertNotRegex(out, "nothing to remove|DELETE|did not attempt")
-
-    def test_no_receipt_if_asset_ids_cannot_be_confirmed(self):
-        class BrokenIDs(Simulation):
-            def create(self, *args):
-                result = super().create(*args)
-                self.releases[0]["assets"][0]["id"] = self.bad_id
-                return result
-
-        for value in (True, 0, None, "5002", 5002):
-            github = BrokenIDs(TAG, REVISION)
-            github.bad_id = value
-            status, message = self.main(github)
-            self.assertEqual((status, len(github.writes)), (1, 1))
-            self.assertIn("could not confirm draft asset IDs", message)
-            self.assertFalse((self.temp / "step-output").exists())
 
 
 class Homebrew(Release):

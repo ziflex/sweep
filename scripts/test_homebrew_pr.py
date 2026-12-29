@@ -950,6 +950,7 @@ class Evidence(Remote):
             "skipped": lambda job: job["steps"][0].update(conclusion="skipped"),
             "failed": lambda job: job["steps"][0].update(conclusion="failure"),
             "unfinished": lambda job: job["steps"][0].update(status="in_progress"),
+            "empty interval": lambda job: job["steps"][0].update(completed_at=timestamp(1, 70)),
             "copied": lambda job: job.update(started_at=timestamp(0)),
             "wrong revision": lambda job: job.update(head_sha=self.main),
         }.items():
@@ -1044,6 +1045,13 @@ class Evidence(Remote):
             self.propose(change_public=delay)
         self.assertEqual(len(self.downloads), 2)
         self.assertFalse(self.writes)
+
+    def test_cancelled_after_upload_does_not_authorize_a_proposal(self):
+        def cancelled(records):
+            records[1].update(conclusion="cancelled")
+            records[1]["jobs"][-1]["steps"].pop()
+
+        self.refuse_attempt(1, cancelled, "one attested Release attempt")
 
     def test_no_substitution_of_other_green_runs_or_failed_draft_steps(self):
         for index in (0, 4, 5, 6):
@@ -1355,8 +1363,8 @@ class Evidence(Remote):
         self.assertEqual(self.check(), "only=true\n")
         self.assertFalse(any("/attempts/3" in path for path in self.lookups))
         job = self.job(records[1]["jobs"], MACOS)
-        for change, reason in ((dict(id=999), "edited"), (dict(conclusion="failure"), MACOS.triple),
-                               (dict(steps=[]), MACOS.triple),
+        for change, reason in ((dict(id=999), "signed proposal evidence"),
+                               (dict(conclusion="failure"), MACOS.triple), (dict(steps=[]), MACOS.triple),
                                (dict(completed_at=timestamp(1, 121)), MACOS.triple)):
             with self.subTest(change=change), patch.dict(job, change), \
                     self.assertRaisesRegex(Failure, reason):
@@ -1395,7 +1403,7 @@ class Evidence(Remote):
                         self.assertRaisesRegex(Failure, "native validation"):
                     self.check()
         # The links in the text belong to the jobs that ran.
-        with patch.dict(self.job(jobs, MACOS), id=999), self.assertRaisesRegex(Failure, "edited"):
+        with patch.dict(self.job(jobs, MACOS), id=999), self.assertRaisesRegex(Failure, "signed proposal evidence"):
             self.check()
 
     def test_run_of_another_workflow_or_repository(self):
@@ -1548,6 +1556,92 @@ class Writer(Remote):
 
 
 class Lifecycle(Remote):
+    def test_signed_branch_pins_public_and_native_jobs_even_before_a_pr_exists(self):
+        self.deny.add("pulls")
+        with self.assertRaisesRegex(Failure, "permissions"):
+            self.propose()
+        self.deny.clear()
+        before = self.writes.copy()
+        native = [job for job in self.runs["1"][1]["jobs"] if job["name"].startswith(evidence.PACKAGE)]
+        self.assertEqual(len(native), len(TARGETS))
+        for job in [self.public_runs["9000"][1]["jobs"][0], *native]:
+            with self.subTest(job=job["name"]), patch.dict(job, id=999), \
+                    self.assertRaisesRegex(Failure, "signed proposal evidence"):
+                self.propose()
+            self.assertEqual(self.writes, before)
+            self.assertFalse(self.pulls)
+        self.propose()
+        self.propose()
+        self.assertEqual(self.writes, before + ["pulls"])
+
+    def change_before_pr(self, change, reason):
+        # The branch survived a denied PR creation. The retry must
+        # recheck it and its inputs after looking up concurrent proposals.
+        self.deny.add("pulls")
+        with self.assertRaisesRegex(Failure, "permissions"):
+            self.propose()
+        self.deny.clear()
+        before = list(self.writes)
+        listing = "pulls?state=open&per_page=100"
+
+        def initial():
+            self.before[listing] = change
+
+        self.before[listing] = initial
+        with self.assertRaisesRegex(Failure, reason):
+            self.propose()
+        self.assertEqual(self.writes, before)
+        self.assertFalse(self.pulls)
+
+    def test_release_replaced_during_final_pr_lookup(self):
+        def replace_release():
+            self.releases["v0.9.0"] = replace(self.releases["v0.9.0"], release_id=999)
+        self.change_before_pr(replace_release, "release changed")
+
+    def test_branch_moved_during_final_pr_lookup(self):
+        def move():
+            git(self.remote, "update-ref", "refs/heads/" + PREFIX + "0.9.0", self.main)
+        self.change_before_pr(move, "branch changed")
+
+    def test_tooling_advanced_during_final_pr_lookup(self):
+        self.change_before_pr(lambda: self.advance("scripts/homebrew_evidence.py", b"new"),
+                              "tooling changed")
+
+    def test_newer_pr_appeared_during_verification(self):
+        self.propose("0.10.0")
+        winner = self.pulls.pop(1)
+        before = self.writes.copy()
+        self.before["git/refs"] = lambda: self.pulls.update({1: winner})
+        self.propose()
+        self.assertEqual(self.writes, before + ["git/trees", "git/commits", "git/refs"])
+        self.assertEqual(self.pulls, {1: winner})
+
+    def test_winner_edited_while_recovering_is_not_reported_as_ready(self):
+        self.propose()
+        self.summary.write_text("")
+        before = self.writes.copy()
+        winner = self.pulls[1]
+        self.before["commits/" + winner["head"]["sha"]] = lambda: winner.update(body="hold")
+        with self.assertRaisesRegex(Failure, "changed during supersession"):
+            self.propose()
+        self.assertNotIn("Ready for maintainer review", self.summary.read_text())
+        self.assertEqual(self.writes, before)
+
+    def test_edited_during_public_verification_cannot_pass_review(self):
+        self.propose()
+        original = self.pulls[1]
+        before = self.writes.copy()
+        for change in (dict(body="hold"), dict(title="wait"), dict(draft=True),
+                       dict(user=dict(login="maintainer"))):
+            def edit(value):
+                self.pulls[1] = original | change
+                return self.attested[value.version]
+            with self.subTest(change=change), patch.object(brew, "public_checks", edit), \
+                    self.assertRaisesRegex(Failure, "changed during formula review|ownership"):
+                self.check()
+            self.pulls[1] = original
+        self.assertEqual(self.writes, before)
+
     def test_branch_moved_during_recovery_cannot_be_proposed(self):
         self.deny.add("pulls")
         with self.assertRaisesRegex(Failure, "permissions"):

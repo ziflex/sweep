@@ -258,13 +258,16 @@ def check_release(release):
             and type(release.get("draft")) is bool
             and (not release["draft"] or release.get("published_at") is None)
             and isinstance(release.get("assets"), list), "GitHub lookup")
+    ids = set()
     for asset in release["assets"]:
         require(isinstance(asset, dict)
+                and type(asset.get("id")) is int and asset["id"] > 0 and asset["id"] not in ids
                 and isinstance(asset.get("name"), str) and asset["name"].strip()
                 and isinstance(asset.get("state"), str) and asset["state"].strip()
                 and type(asset.get("size")) is int and asset["size"] >= 0
                 and (asset.get("digest") is None or isinstance(asset["digest"], str)),
                 "GitHub lookup")
+        ids.add(asset["id"])
 
 
 class GitHub:
@@ -353,6 +356,12 @@ def draft(github, assembly):
     require(github.commit(tag) == assembly.revision,
             "the tag no longer points to the packaged commit")
 
+    # A stale preflight can hide an earlier complete draft. Correlate
+    # readback to this request even when gh loses the response. Only the
+    # Actions receipt is used after publication, never the editable notes.
+    marker = f"<!-- Sweep draft upload {os.urandom(16).hex()} -->"
+    with assembly.notes.open("a", encoding="utf-8") as notes:
+        print(f"\n{marker}", file=notes)
     code = github.create_draft(assembly)
     # A tag match cannot prove ownership, even after a successful command.
     # Another writer could have raced us or published during confirmation.
@@ -388,9 +397,9 @@ def draft(github, assembly):
                          f"{inspect} Do not re-run until the tag points at {assembly.revision}.")
     if problems:
         raise Unfinished("incomplete draft (" + ", ".join(problems) + ")", inspect)
-    ids = [asset.get("id") for asset in release["assets"]]
-    if not all(type(i) is int and i > 0 for i in ids) or len(set(ids)) != len(assembly.assets):
-        raise Unfinished("could not confirm draft asset IDs", inspect)
+    body = release.get("body")
+    if not isinstance(body, str) or not body.rstrip().endswith(marker):
+        raise Unfinished("could not confirm this draft upload", inspect)
     return release
 
 
@@ -442,7 +451,9 @@ def main():
             with open(output, "a") as stream:
                 print(f"receipt={receipt}", file=stream)
         report(f"Draft {release['id']} for {tag} holds exactly these "
-               f"{len(assembly.assets)} files. Review and publish it by hand.")
+               f"{len(assembly.assets)} files. Hold the draft until Confirm draft and this "
+               "Release attempt both succeed. If either fails, leave it unpublished and "
+               "investigate before any retry.")
     except Unfinished as error:
         report(f"FAIL · {error}\n\n{error.recovery}")
         return 1

@@ -164,7 +164,7 @@ class Routing(unittest.TestCase):
         self.assertEqual(QUALIFY["on"]["workflow_call"]["outputs"]["qualified"]["value"],
                          "${{ jobs.draft.outputs.qualified }}")
         self.assertEqual(qualify["draft"]["outputs"]["qualified"], "${{ steps.simulate.outputs.qualified }}")
-        for flow in (CI, QUALIFY, PACKAGE, RELEASE):
+        for flow in (CI, QUALIFY, PACKAGE, RELEASE, HOMEBREW):
             self.assertNotIn("continue-on-error", json.dumps(flow))
         for flow in (CI, QUALIFY, PACKAGE):
             self.assertNotIn(': "write"', json.dumps(flow))
@@ -176,7 +176,8 @@ class Routing(unittest.TestCase):
         self.assertEqual(" ".join(qualify["draft"]["if"].split()),
                          "!cancelled() && needs.transfer.result == 'success' && "
                          "needs.asan.result == 'success' && needs.package.result == 'success' && "
-                         "((needs.transfer.outputs.rehearse == 'false' && needs.homebrew.result == 'skipped') || "
+                         "((github.event_name == 'push' && needs.transfer.outputs.rehearse == 'false' && "
+                         "needs.homebrew.result == 'skipped') || "
                          "(needs.transfer.outputs.rehearse == 'true' && needs.homebrew.result == 'success'))")
         for job in (qualify["asan"], package):
             self.assertNotIn("if", job)
@@ -252,6 +253,25 @@ class Fragments(unittest.TestCase):
                 rehearse = "false" if event == "push" and ref == TAG else "true"
                 text = f"records-only={expected}\nrehearse={rehearse}\n" if expected else ""
                 self.assertEqual(self.output.read_text(), text)
+
+    def test_transfer_requires_successful_package_step_and_original_digest(self):
+        step = package["steps"][-2]
+        self.assertEqual(step["env"]["PASSED"], "${{ steps.record.outcome }}")
+        self.assertEqual(step["env"]["PACKAGE_QUALIFIED"], "${{ steps.record.outputs[matrix.target] }}")
+        self.assertEqual(step["env"]["ORIGINAL"], "${{ steps.build.outputs.record }}")
+        scripts = self.lab / "scripts"
+        scripts.mkdir()
+        (scripts / "release_transfer.py").write_text("print('staged')")
+        for state, original, record, expected in (
+                ("skipped", "a", "a", False), ("cancelled", "a", "a:proof", False),
+                ("failure", "a", "a:proof", False), ("success", "a", "", False),
+                ("success", "", "", False), ("success", "a", "b:proof", False),
+                ("success", "a", "a", True), ("success", "a", "a:proof", True)):
+            with self.subTest(state=state, original=original, record=record):
+                result = shell(step, self.lab, PASSED=state, PACKAGE_QUALIFIED=record, ORIGINAL=original,
+                               RECORDS_ONLY="true", TARGET="target", RUNNER_OS="Linux")
+                self.assertEqual(b"staged" in result.stdout, expected)
+                self.assertEqual(result.returncode == 0, expected)
 
     def test_each_homebrew_leg_must_report_success(self):
         brew = qualify["homebrew"]

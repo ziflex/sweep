@@ -311,7 +311,7 @@ def public_job(release, source, public, trigger, *, expected_job=None):
         require(pending is None or pending == identity, "public verification changed during lookup")
         if passed(step):
             done = timestamp(step["completed_at"])
-            require(start <= done, "public verification times")
+            require(start < done, "public verification times")
             if not running:
                 require(done <= timestamp(job["completed_at"]), "public verification after job")
             verified = PublicJob(*identity, done)
@@ -335,9 +335,13 @@ class Validation:
 
     @property
     def message(self):
+        # A denied PR creation leaves only the signed branch. Bind the
+        # original job links here before any PR description exists.
+        jobs = [self.job.id, *(self.links[target] for target in TARGETS)]
         return (f"sweep {self.release.version} (Homebrew)\n\n"
                 f"BREW.4 main {self.source} proof {self.release.proof(self.source)}\n"
-                f"Release {self.build[0]}/{self.build[1]} Homebrew {self.public[0]}/{self.public[1]}")
+                f"Release {self.build[0]}/{self.build[1]} Homebrew {self.public[0]}/{self.public[1]}\n"
+                f"Jobs {archive.sha256(json.dumps(jobs).encode())}")
 
     @property
     def reference(self):
@@ -396,6 +400,7 @@ class Verifier:
                 attempt = release_attempt(release, candidates)
             except Failure as error:
                 raise Failure(f"native validation of v{release.version}: {error}") from None
+            require(attempt.run != public[0], "Release and Homebrew runs must be distinct")
             links = trace_installs(release, attempt)
             validation = Validation(release, source, (attempt.run, attempt.number), public, job, links)
             if trigger is not None and pinned is None and self.writer is None:
