@@ -424,13 +424,13 @@ impl PipeEvidence {
 /// Scanner-only companion to the public root metadata. Providers without
 /// precise type evidence keep the conservative default.
 #[doc(hidden)]
-#[derive(Debug)]
-pub struct RootObservation {
-    pub(crate) root: Resolved,
+#[derive(Debug, Default)]
+pub struct RootEvidence {
     pub(crate) parent_mount: Option<u64>,
     pub(crate) pipe: PipeEvidence,
-    /// Identity of a contrary follow-up observation not in the public row.
-    pub(crate) displaced: Option<(FileId, i64)>,
+    /// Contrary identities survive even when the root lookup ultimately
+    /// fails. They can only withhold eligibility from surviving peers.
+    pub(crate) displaced: Vec<(FileId, i64)>,
 }
 
 /// One directory entry. `name` indexes [`Listing::names`].
@@ -611,15 +611,11 @@ pub trait Provider: Send + Sync + 'static {
         &self,
         path: &Path,
         _stale: &dyn Fn() -> bool,
-    ) -> Result<RootObservation, FsError> {
+        evidence: &mut RootEvidence,
+    ) -> Result<Resolved, FsError> {
         let (root, parent_mount) = self.resolve_root_with_mount(path)?;
-
-        Ok(RootObservation {
-            root,
-            parent_mount,
-            pipe: PipeEvidence::None,
-            displaced: None,
-        })
+        evidence.parent_mount = parent_mount;
+        Ok(root)
     }
 
     /// `lstat` without following a final symbolic link.
@@ -656,8 +652,9 @@ impl<P: Provider> Provider for std::sync::Arc<P> {
         &self,
         path: &Path,
         stale: &dyn Fn() -> bool,
-    ) -> Result<RootObservation, FsError> {
-        (**self).resolve_root_for_scan(path, stale)
+        evidence: &mut RootEvidence,
+    ) -> Result<Resolved, FsError> {
+        (**self).resolve_root_for_scan(path, stale, evidence)
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {

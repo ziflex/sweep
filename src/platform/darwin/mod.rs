@@ -34,7 +34,7 @@ pub use volumes::{volume_of, volumes};
 
 use super::{
     DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, PipeEvidence, Provider, Resolved,
-    RootObservation, SysOp,
+    RootEvidence, SysOp,
 };
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, Stat};
 use std::collections::HashMap;
@@ -183,23 +183,24 @@ fn entry_name(path: &Path) -> Option<(Vec<u8>, Meta, PipeEvidence)> {
 // Keep the original stat for reporting if a follow-up cannot confirm it.
 // A failed repeat lookup must not leave a pipe eligible for removal.
 fn corroborate_name(
-    observation: &mut RootObservation,
+    root: &mut Resolved,
+    evidence: &mut RootEvidence,
     stored: Option<(Vec<u8>, Meta, PipeEvidence)>,
 ) {
     let Some((name, again, observed)) = stored else {
-        if observation.pipe == PipeEvidence::Fifo {
-            observation.pipe = PipeEvidence::Unverified;
+        if evidence.pipe == PipeEvidence::Fifo {
+            evidence.pipe = PipeEvidence::Unverified;
         }
 
         return;
     };
-    let meta = &observation.root.meta;
-    observation.pipe = observation.pipe.reconcile(meta, observed, &again);
+    let meta = &root.meta;
+    evidence.pipe = evidence.pipe.reconcile(meta, observed, &again);
 
-    if observation.pipe == PipeEvidence::Unverified {
-        observation.displaced = Some((again.id(), again.btime));
+    if evidence.pipe == PipeEvidence::Unverified {
+        evidence.displaced.push((again.id(), again.btime));
     } else if again.id() == meta.id() && again.kind == meta.kind {
-        observation.root.name = Some(name);
+        root.name = Some(name);
     }
 }
 
@@ -214,7 +215,7 @@ fn observed_lstat(path: &Path) -> Result<(Meta, PipeEvidence), FsError> {
         .map_err(|e| FsError::os(SysOp::Lstat, errno_of(e)))
 }
 
-fn observe_root(path: &Path) -> Result<RootObservation, FsError> {
+fn observe_root(path: &Path, evidence: &mut RootEvidence) -> Result<Resolved, FsError> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -241,16 +242,12 @@ fn observe_root(path: &Path) -> Result<RootObservation, FsError> {
         .and_then(|p| lstat(p).ok())
         .map(|m| m.id());
     let name = resolved.file_name().map(|n| n.as_bytes().to_vec());
-    let mut observation = RootObservation {
-        root: Resolved {
-            path: resolved,
-            meta,
-            parent,
-            name,
-        },
-        parent_mount: None,
-        pipe,
-        displaced: None,
+    evidence.pipe = pipe;
+    let mut root = Resolved {
+        path: resolved,
+        meta,
+        parent,
+        name,
     };
 
     // realpath can name a sibling link of a FIFO. Keep the requested
@@ -258,20 +255,17 @@ fn observe_root(path: &Path) -> Result<RootObservation, FsError> {
     let multiple = pipe == PipeEvidence::Fifo && meta.nlink > 1;
 
     if !multiple && !matches!(meta.kind, Kind::Dir | Kind::Symlink) {
-        let stored = entry_name(&observation.root.path);
-        corroborate_name(&mut observation, stored);
+        let stored = entry_name(&root.path);
+        corroborate_name(&mut root, evidence, stored);
     }
 
     // A direct root has no enclosing listing. Use the same no-follow
     // lookup as the directory reader, on the resolved parent only.
-    let meta = &mut observation.root.meta;
+    let meta = &mut root.meta;
 
     if matches!(meta.kind, Kind::File | Kind::Dir)
         && meta.btime == 0
-        && let (Some(dir), Some(raw)) = (
-            observation.root.path.parent(),
-            observation.root.name.as_ref(),
-        )
+        && let (Some(dir), Some(raw)) = (root.path.parent(), root.name.as_ref())
         && let Ok(c) = std::ffi::CString::new(raw.as_slice())
         && let Ok(fd) = rustix::fs::open(
             dir,
@@ -284,28 +278,29 @@ fn observe_root(path: &Path) -> Result<RootObservation, FsError> {
         attributes::corroborate(&fd, &c, meta);
     }
 
-    Ok(observation)
+    Ok(root)
 }
 
 impl Provider for Darwin {
     type Dir = DarwinDir;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
-        observe_root(path).map(|r| r.root)
+        observe_root(path, &mut RootEvidence::default())
     }
 
     fn resolve_root_for_scan(
         &self,
         path: &Path,
         stale: &dyn Fn() -> bool,
-    ) -> Result<RootObservation, FsError> {
-        let mut observation = observe_root(path)?;
+        evidence: &mut RootEvidence,
+    ) -> Result<Resolved, FsError> {
+        let mut root = observe_root(path, evidence)?;
 
-        if observation.pipe == PipeEvidence::Fifo && observation.root.meta.nlink > 1 {
-            pipe_name::verify(&mut observation, stale)?;
+        if evidence.pipe == PipeEvidence::Fifo && root.meta.nlink > 1 {
+            pipe_name::verify(&mut root, evidence, stale)?;
         }
 
-        Ok(observation)
+        Ok(root)
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
@@ -462,32 +457,35 @@ mod tests {
         let replacement = Meta { ino: 7, ..meta };
 
         for again in [None, Some(replacement), Some(meta)] {
-            let mut observation = RootObservation {
-                root: Resolved {
-                    path: "/r/P".into(),
-                    name: Some(b"P".to_vec()),
-                    meta,
-                    parent: None,
-                },
-                parent_mount: None,
+            let mut root = Resolved {
+                path: "/r/P".into(),
+                name: Some(b"P".to_vec()),
+                meta,
+                parent: None,
+            };
+            let mut evidence = RootEvidence {
                 pipe: PipeEvidence::Fifo,
-                displaced: None,
+                ..RootEvidence::default()
             };
 
             corroborate_name(
-                &mut observation,
+                &mut root,
+                &mut evidence,
                 again.map(|m| (b"p".to_vec(), m, PipeEvidence::Fifo)),
             );
-            assert_eq!(observation.root.meta, meta);
+            assert_eq!(root.meta, meta);
 
             if again == Some(meta) {
-                assert_eq!(observation.root.name.as_deref(), Some(b"p".as_slice()));
-                assert_eq!(observation.pipe, PipeEvidence::Fifo);
-                assert_eq!(observation.displaced, None);
+                assert_eq!(root.name.as_deref(), Some(b"p".as_slice()));
+                assert_eq!(evidence.pipe, PipeEvidence::Fifo);
+                assert!(evidence.displaced.is_empty());
             } else {
-                assert_eq!(observation.root.name.as_deref(), Some(b"P".as_slice()));
-                assert_eq!(observation.pipe, PipeEvidence::Unverified);
-                assert_eq!(observation.displaced, again.map(|m| (m.id(), m.btime)));
+                assert_eq!(root.name.as_deref(), Some(b"P".as_slice()));
+                assert_eq!(evidence.pipe, PipeEvidence::Unverified);
+                assert_eq!(
+                    evidence.displaced,
+                    again.map(|m| (m.id(), m.btime)).as_slice()
+                );
             }
         }
     }

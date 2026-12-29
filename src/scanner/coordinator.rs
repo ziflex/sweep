@@ -434,8 +434,8 @@ impl<'a> Coordinator<'a> {
             Msg::Root {
                 idx,
                 result,
+                evidence,
                 ancestors,
-                parent_mount,
                 parent_mode,
             } => {
                 self.resolving.remove(&idx);
@@ -444,16 +444,17 @@ impl<'a> Coordinator<'a> {
                     return Ok(());
                 }
                 r.answered = true;
+                self.b.displaced.extend(evidence.displaced);
+
                 match result {
-                    Ok(observation) => {
-                        self.b.displaced.extend(observation.displaced);
-                        r.resolved = Some(observation.root);
-                        r.pipe = observation.pipe;
+                    Ok(root) => {
+                        r.resolved = Some(root);
+                        r.pipe = evidence.pipe;
                     }
                     Err(e) => r.error = Some(e),
                 }
                 r.ancestors = ancestors;
-                r.parent_mount = parent_mount;
+                r.parent_mount = evidence.parent_mount;
                 r.parent_mode = parent_mode;
                 self.roots_pending -= 1;
                 if self.roots_pending == 0 {

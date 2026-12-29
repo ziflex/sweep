@@ -10,7 +10,7 @@
 use super::coordinator::Coordinator;
 use super::{CancelToken, Progress, ScanError, ScanHandle, ScanOptions};
 use crate::platform::{
-    DirReader, FileId, FsError, Listing, Provider, Resolved, RootObservation, SysOp,
+    DirReader, FileId, FsError, Listing, Provider, Resolved, RootEvidence, SysOp,
 };
 use crate::storage::{NodeId, ScanResult};
 use crossbeam_channel::{Receiver, Sender, TrySendError, after, bounded, select, unbounded};
@@ -93,9 +93,9 @@ pub(crate) struct Ancestor {
 pub(crate) enum Msg {
     Root {
         idx: usize,
-        result: Result<RootObservation, FsError>,
+        result: Result<Resolved, FsError>,
+        evidence: RootEvidence,
         ancestors: Vec<Ancestor>,
-        parent_mount: Option<u64>,
         parent_mode: Option<u16>,
     },
     Dir {
@@ -345,8 +345,8 @@ fn worker<P: Provider>(p: &P, rx: &Receiver<Job>, live: &AtomicUsize, busy: &Ato
             JobKind::Root { idx, .. } => Some(Msg::Root {
                 idx: *idx,
                 result: Err(internal_error()),
+                evidence: RootEvidence::default(),
                 ancestors: Vec::new(),
-                parent_mount: None,
                 parent_mode: None,
             }),
             JobKind::Dir { node, .. } => Some(Msg::Dir {
@@ -377,18 +377,18 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
             None
         }
         JobKind::Root { idx, path } => {
-            let result = p.resolve_root_for_scan(&path, &|| job.scan.stale());
+            let mut evidence = RootEvidence::default();
+            let result = p.resolve_root_for_scan(&path, &|| job.scan.stale(), &mut evidence);
 
             if job.scan.stale() {
                 return None;
             }
 
             let mut ancestors = Vec::new();
-            let mut parent_mount = None;
+            let resolved_mount = evidence.parent_mount.take();
             let mut parent_mode = None;
 
-            if let Ok(observation) = &result {
-                let r = &observation.root;
+            if let Ok(r) = &result {
                 let mut cur: Option<&Path> = r.path.parent();
                 while let Some(a) = cur {
                     if job.scan.stale() {
@@ -399,8 +399,8 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
                             parent_mode = (!m.mode_missing).then_some(m.mode);
 
                             // Resolution and the ancestor walk must agree.
-                            parent_mount =
-                                mount.filter(|&id| id != 0 && Some(id) == observation.parent_mount);
+                            evidence.parent_mount =
+                                mount.filter(|&id| id != 0 && Some(id) == resolved_mount);
                         }
 
                         let dir = m.kind == crate::platform::Kind::Dir;
@@ -416,8 +416,8 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
             Some(Msg::Root {
                 idx,
                 result,
+                evidence,
                 ancestors,
-                parent_mount,
                 parent_mode,
             })
         }

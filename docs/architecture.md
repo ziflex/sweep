@@ -1116,9 +1116,12 @@ pointer nodes):
   Check requested names against listings before applying exclusions or
   coalescing roots. A complete parent listing that omits a requested pipe
   contradicts its earlier lookup. Keep conflicting identities from covered
-  roots and reader fallbacks until the allocation pass so a surviving
-  link cannot lose that evidence. Check matching observations for consistent
-  metadata and link counts. Each distinct excluded name still requires a
+  roots and reader fallbacks until the allocation pass. If a returned FIFO
+  identity precedes a failed stat, incomplete record or failed parent check,
+  it still constrains surviving links. A missing birth time matches any birth
+  for that device and inode for this check alone. An error without returned
+  type and identity supplies no such evidence. Check matching observations
+  for consistent metadata and link counts. Each distinct excluded name requires a
   link. A placeholder for a separately seeded root represents the same
   name, and a mount can be an alias. Skipped and discarded observations
   add no paths or bytes to the public group. Access time alone can change

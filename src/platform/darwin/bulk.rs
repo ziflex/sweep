@@ -288,13 +288,22 @@ impl<S: Source> BulkDir<S> {
                 } else {
                     Kind::Unknown
                 };
+
+                // A failed stat cannot complete the public row. A FIFO
+                // identity returned by the first lookup still constrains
+                // other names of the allocation, even on ENOENT.
+                let pipe = match bulk {
+                    PipeEvidence::None => PipeEvidence::None,
+                    _ => PipeEvidence::Unverified,
+                };
+
                 (
                     Meta {
                         kind,
                         ..Meta::default()
                     },
                     Some(err),
-                    PipeEvidence::None,
+                    pipe,
                 )
             }
         };
@@ -372,10 +381,14 @@ impl<S: Source> BulkDir<S> {
                         if let Some((i, pipe)) = seen.get_mut(name) {
                             // Preserve the first row and accounting. Only the
                             // private evidence can change on a second sighting.
-                            let prior = out
-                                .entries
-                                .get_mut(*i)
-                                .ok_or_else(FsError::identity_changed)?;
+                            // The scanner appends into one listing. Other
+                            // callers may drain or replace it between reads.
+                            // Suppress the repeat without editing a new row.
+                            if !out.entries.get(*i).is_some_and(|e| out.name(e) == name) {
+                                continue;
+                            }
+
+                            let prior = &mut out.entries[*i];
                             *pipe = pipe.reconcile(&prior.meta, e.pipe, &e.meta);
                             prior.pipe = *pipe;
                             if *pipe == PipeEvidence::Unverified {
@@ -999,6 +1012,105 @@ mod tests {
                 .into_iter()
                 .collect();
             assert_eq!(l.displaced, discarded);
+        }
+    }
+
+    #[test]
+    fn failed_fifo_stat_retains_only_the_returned_private_identity() {
+        let mut peer = Spec::file(b"q", 42, 0, 512);
+        peer.objtype = a::VFIFO;
+        peer.nlink = 1;
+        let mut partial = peer.clone();
+        partial.name = b"p".to_vec();
+        partial.file &= !a::ATTR_FILE_ALLOCSIZE;
+        partial.nlink = 2;
+        let mut independent = peer.clone();
+        independent.ino = 43;
+        independent.name = b"z".to_vec();
+
+        for missing in [
+            0,
+            a::ATTR_CMN_CRTIME,
+            a::ATTR_CMN_FILEID,
+            a::ATTR_CMN_DEVID,
+            a::ATTR_CMN_OBJTYPE,
+        ] {
+            let mut first = partial.clone();
+            first.cmn &= !missing;
+            let (out, err) = drain(
+                Fake {
+                    fills: [Ok(vec![first]), Ok(vec![peer.clone(), independent.clone()])].into(),
+                    // Unscripted fallback stat returns ENOENT.
+                    ..Fake::default()
+                },
+                1,
+            );
+
+            assert_eq!(err, None);
+            let rows = out.entries();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].error.unwrap().class, ErrClass::Vanished);
+            assert_eq!(rows[0].meta.ino, 0);
+            assert_eq!(rows[1].pipe, PipeEvidence::Fifo);
+            assert_eq!(rows[2].pipe, PipeEvidence::Fifo);
+            let m = rows[1].meta;
+            assert_eq!((m.nlink, m.allocated), (1, 512));
+
+            if missing == 0 || missing == a::ATTR_CMN_CRTIME {
+                assert_eq!(
+                    out.displaced,
+                    [(m.id(), if missing == 0 { m.btime } else { 0 })]
+                );
+            } else {
+                assert!(out.displaced.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn rewind_accepts_cumulative_cleared_and_replaced_output_batches() {
+        for mode in ["cumulative", "clear", "replace", "reuse"] {
+            let src = Fake {
+                fills: [Ok(files(&["a", "b"])), Err(libc::ENOTSUP)].into(),
+                fallback: Some(listed(&["a", "b", "c"])),
+                ..Fake::default()
+            };
+            let mut reader = BulkDir::with_source(src, Vec::new());
+            let mut out = Listing::default();
+
+            // First read consumes the bulk rows and the first repeated name.
+            assert!(reader.read_batch(&mut out, 3).unwrap());
+            let mut names: Vec<_> = out.entries().iter().map(|e| out.name(e).to_vec()).collect();
+            assert_eq!(names, [b"a", b"b"]);
+
+            match mode {
+                "clear" => out.clear(),
+                "replace" => out = Listing::default(),
+                "reuse" => {
+                    out.clear();
+                    for name in [b"x", b"y"] {
+                        out.push_observed(
+                            name,
+                            stat_meta(73, 0, 0, Kind::Other),
+                            None,
+                            PipeEvidence::Fifo,
+                        );
+                    }
+                }
+                _ => {}
+            }
+
+            let start = out.len();
+            assert_eq!(reader.read_batch(&mut out, 3), Ok(false), "{mode}");
+            names.extend(out.entries()[start..].iter().map(|e| out.name(e).to_vec()));
+            assert_eq!(names, [b"a", b"b", b"c"]);
+            if mode == "reuse" {
+                assert!(
+                    out.entries()[..2]
+                        .iter()
+                        .all(|e| e.pipe == PipeEvidence::Fifo)
+                );
+            }
         }
     }
 

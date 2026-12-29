@@ -1458,16 +1458,44 @@ fn named_pipe_aliases(base: &Path, reader: Reader) {
 
         // An alternate spelling cannot take the byte-exact shortcut.
         // Cancel between reads and check that no evidence can escape.
-        use crate::platform::Provider;
+        use crate::platform::{FsError, Provider, RootEvidence};
         let checks = std::cell::Cell::new(0);
-        let interrupted = Darwin::new(reader)
-            .resolve_root_for_scan(&alias, &|| {
-                checks.set(checks.get() + 1);
-                checks.get() >= 2
-            })
+        let mut interrupted = RootEvidence::default();
+        Darwin::new(reader)
+            .resolve_root_for_scan(
+                &alias,
+                &|| {
+                    checks.set(checks.get() + 1);
+                    checks.get() >= 2
+                },
+                &mut interrupted,
+            )
             .unwrap();
         assert_eq!(checks.get(), 2);
         assert_eq!(interrupted.pipe, PipeEvidence::Unverified);
+
+        // Change the parent after its first stamp. An inaccessible root
+        // still carries the first FIFO identity back to the coordinator.
+        let changed = std::cell::Cell::new(false);
+        let mut failed = RootEvidence::default();
+        let provider = Darwin::new(reader);
+        let original = provider.lstat(&left).unwrap();
+        let err = provider
+            .resolve_root_for_scan(
+                &left,
+                &|| {
+                    if !changed.replace(true) {
+                        fs::create_dir(home.join("late")).unwrap();
+                    }
+
+                    false
+                },
+                &mut failed,
+            )
+            .unwrap_err();
+        assert_eq!(err, FsError::identity_changed());
+        assert_eq!(failed.pipe, PipeEvidence::Unverified);
+        assert_eq!(failed.displaced, [(original.id(), original.btime)]);
 
         let both = scan(&[&left, &alias, &sibling], reader, 2);
         let roots = both.roots();

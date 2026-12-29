@@ -23,7 +23,7 @@
 //! is `#[non_exhaustive]`, so synthetic records for tests could not be built
 //! from it.
 
-use crate::platform::{FsError, Kind, Meta, PipeEvidence, SysOp};
+use crate::platform::{FileId, FsError, Kind, Meta, PipeEvidence, SysOp};
 use rustix::fs::{Statx, StatxAttributes, StatxFlags, StatxTimestamp};
 
 /// Fields requested for every entry.
@@ -137,6 +137,36 @@ impl Record {
         } else {
             PipeEvidence::Unverified
         }
+    }
+
+    /// Roots and directory entries use the same returned fields. A failed
+    /// conversion yields no public metadata, but a returned FIFO identity
+    /// can still contradict an otherwise complete observation of a peer.
+    pub(super) fn for_scan(
+        &self,
+        displaced: &mut Vec<(FileId, i64)>,
+    ) -> Result<(Meta, u64, PipeEvidence), FsError> {
+        let pipe = self.pipe();
+        let (meta, mount) = meta_of(self).inspect_err(|_| {
+            let mask = StatxFlags::from_bits_retain(self.mask);
+
+            if pipe != PipeEvidence::None && mask.contains(StatxFlags::INO) {
+                let id = FileId {
+                    dev: device(self.dev_major, self.dev_minor),
+                    ino: self.ino,
+                };
+
+                let birth = if mask.contains(StatxFlags::BTIME) {
+                    ns(self.btime)
+                } else {
+                    0
+                };
+
+                displaced.push((id, birth));
+            }
+        })?;
+
+        Ok((meta, mount, pipe))
     }
 
     /// The kernel reported a creation time of exactly the epoch, in the same
@@ -281,6 +311,25 @@ pub(crate) mod tests {
         for bit in (REQUIRED | COMPARISON_FIELDS) - StatxFlags::TYPE {
             assert_eq!(without(r, bit).pipe(), PipeEvidence::Unverified, "{bit:?}");
         }
+
+        for bit in REQUIRED {
+            let mut discarded = Vec::new();
+            assert!(without(r, bit).for_scan(&mut discarded).is_err());
+
+            if bit == StatxFlags::TYPE || bit == StatxFlags::INO {
+                assert!(discarded.is_empty());
+            } else {
+                assert_eq!(discarded, [(m.id(), m.btime)]);
+            }
+        }
+
+        let mut discarded = Vec::new();
+        let overflow = Record {
+            blocks: u64::MAX,
+            ..r
+        };
+        assert!(overflow.for_scan(&mut discarded).is_err());
+        assert_eq!(discarded, [(m.id(), m.btime)]);
 
         for mode in [
             libc::S_IFSOCK,

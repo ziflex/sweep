@@ -4,34 +4,40 @@
 //! the exact bytes of the reviewed name in its verified parent.
 
 use super::{
-    FsError, Meta, PipeEvidence, RootObservation, SysOp, corroborate_name, errno_of, fstatat_name,
-    meta_from_stat, verified_directory,
+    FileId, FsError, Meta, PipeEvidence, Resolved, RootEvidence, SysOp, corroborate_name, errno_of,
+    fstatat_name, meta_from_stat, verified_directory,
 };
 use rustix::fs::{self, Dir};
 use std::ffi::{c_long, c_ulong, c_void};
 use std::ptr;
 
 pub(super) fn verify(
-    observation: &mut RootObservation,
+    root: &mut Resolved,
+    evidence: &mut RootEvidence,
     stale: &dyn Fn() -> bool,
 ) -> Result<(), FsError> {
-    let name = match stored(&observation.root, stale) {
+    let name = match stored(root, stale, &mut evidence.displaced) {
         Ok(name) => Some(name),
         // A changed parent or ambiguous match cannot identify a namespace
         // entry. Never guess which link should absorb another requested root.
-        Err(e) if e == FsError::identity_changed() => return Err(e),
+        Err(e) if e == FsError::identity_changed() => {
+            evidence.pipe = PipeEvidence::Unverified;
+            evidence.displaced.push((root.meta.id(), root.meta.btime));
+            return Err(e);
+        }
         // Failure to enumerate must not turn a successful stat into a
         // missing public row. It still withholds permission to remove.
         Err(_) => None,
     };
 
-    corroborate_name(observation, name);
+    corroborate_name(root, evidence, name);
     Ok(())
 }
 
 fn stored(
-    root: &super::Resolved,
+    root: &Resolved,
     stale: &dyn Fn() -> bool,
+    displaced: &mut Vec<(FileId, i64)>,
 ) -> Result<(Vec<u8>, Meta, PipeEvidence), FsError> {
     let unavailable = || FsError::os(SysOp::Readdir, libc::ENOENT);
     let directory = root.path.parent().ok_or_else(unavailable)?;
@@ -79,13 +85,22 @@ fn stored(
     let name = candidate.ok_or_else(unavailable)?;
     let fd = dir.fd().map_err(read_error)?;
     let (again, evidence) = fstatat_name(fd, &name)?;
-    let after = fs::fstat(fd).map_err(|e| FsError::os(SysOp::Fstat, errno_of(e)))?;
 
-    if !before.agrees_except_atime(&meta_from_stat(&after)) {
-        return Err(FsError::identity_changed());
+    let error = match fs::fstat(fd) {
+        Ok(after) if before.agrees_except_atime(&meta_from_stat(&after)) => {
+            return Ok((name, again, evidence));
+        }
+        Ok(_) => FsError::identity_changed(),
+        Err(e) => FsError::os(SysOp::Fstat, errno_of(e)),
+    };
+
+    // The parent check discarded a successful lookup. Neither identity
+    // gets to appear as an independent, uncontested pipe elsewhere.
+    if again.id() != root.meta.id() || again.btime != root.meta.btime {
+        displaced.push((again.id(), again.btime));
     }
 
-    Ok((name, again, evidence))
+    Err(error)
 }
 
 // The original no-follow lookup already resolved the requested bytes.

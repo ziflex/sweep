@@ -226,8 +226,9 @@ No [epoch exception](#epoch-creation-times) applies to a FIFO.
 Conflicting observations of a name or its hard links block review,
 including conflicts with skipped rows and repeated Darwin lookups.
 If a complete listing omits a previously resolved pipe, review blocks it.
-When a nested root has been replaced, the earlier identity can still
-block its surviving links. These checks use the snapshot alone.
+When a nested root has been replaced or a lookup fails after returning
+a FIFO identity, the earlier observation can still block surviving links.
+It adds no paths or bytes. These checks use the snapshot alone.
 [Alias resolution](accounting.md#hard-links-and-file-identity) groups
 roots. It never permits deletion through an alternate spelling.
 
@@ -762,7 +763,9 @@ under `out`, just `channel`, or the folder and its overlapping mark.
 Check Cancel, exact call order, surviving names, one refresh and `V`.
 Case and Unicode aliases of hard-linked pipes must bind to the right name,
 produce one warning and leave the other link intact. Interrupt the name
-search between directory reads. In a searchable but non-listable `0311`
+search between directory reads and change the parent during a separate
+lookup. The failed root must retain its original identity as evidence
+against a surviving link. In a searchable but non-listable `0311`
 parent, public lookup and the scan must retain a known pipe's metadata.
 Overview must block removal even if the parent becomes readable after
 the scan. Direct roots, hard links, verified denial, case changes and a synchronous

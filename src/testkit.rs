@@ -15,7 +15,7 @@
 
 use crate::platform::{
     DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, PipeEvidence, Provider, Resolved,
-    RootObservation, SysOp,
+    RootEvidence, SysOp,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::collections::{BTreeMap, HashMap};
@@ -833,14 +833,15 @@ impl Provider for MemFs {
     const POLL_LISTINGS: bool = true;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
-        self.resolve_root_for_scan(path, &|| false).map(|r| r.root)
+        self.resolve_root_for_scan(path, &|| false, &mut RootEvidence::default())
     }
 
     fn resolve_root_for_scan(
         &self,
         path: &Path,
         _stale: &dyn Fn() -> bool,
-    ) -> Result<RootObservation, FsError> {
+        evidence: &mut RootEvidence,
+    ) -> Result<Resolved, FsError> {
         #[cfg(test)]
         self.stats.reads.fetch_add(1, Ordering::SeqCst);
         let raw = bytes(path);
@@ -902,16 +903,13 @@ impl Provider for MemFs {
 
         let nodes = self.nodes();
 
-        Ok(RootObservation {
-            displaced: None,
-            root: Resolved {
-                path: PathBuf::from(OsString::from_vec(canon)),
-                meta: nodes[idx].meta,
-                parent,
-                name,
-            },
-            parent_mount: None,
-            pipe: nodes[idx].pipe,
+        evidence.pipe = nodes[idx].pipe;
+
+        Ok(Resolved {
+            path: PathBuf::from(OsString::from_vec(canon)),
+            meta: nodes[idx].meta,
+            parent,
+            name,
         })
     }
 

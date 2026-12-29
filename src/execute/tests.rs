@@ -1681,13 +1681,22 @@ fn fifo_peers_must_agree_without_changing_allocation_totals() {
     // phantom paths. A later reuse with a distinct birth remains distinct.
     for birth in [0, pipe.btime, pipe.btime + 1] {
         let mut b = ScanBuilder::new();
-        let id = b.add_tree(b"/a", &pipe, State::Scanned).unwrap();
-        b.record_pipe(id, Fifo);
+        let survivor = Meta { nlink: 1, ..pipe };
+        let independent = Meta { ino: 8, ..survivor };
+        let q = b.add_tree(b"/q", &survivor, State::Scanned).unwrap();
+        let z = b.add_tree(b"/z", &independent, State::Scanned).unwrap();
+
+        for id in [q, z] {
+            b.root_parents.insert(id, [TOP].into());
+            b.record_pipe(id, Fifo);
+        }
+
         b.displaced.insert((pipe.id(), birth));
-        let scan = b.finish(vec![], ScanInfo::default());
-        assert_eq!(scan.totals().allocated, pipe.allocated);
-        assert_eq!(scan.node(id).link_group().unwrap().paths, 1);
-        assert_eq!(validate(scan.node(id)).is_ok(), birth > pipe.btime);
+        let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+        assert_eq!(scan.totals().allocated, 2 * pipe.allocated);
+        assert!(scan.node(q).link_group().is_none());
+        check_pipe_review(&scan, q, birth > pipe.btime);
+        check_pipe_review(&scan, z, true);
     }
 
     for (peer, evidence) in [
@@ -2071,6 +2080,89 @@ fn a_nested_root_cannot_borrow_fifo_evidence_across_replacement() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn failed_root_observation_only_blocks_its_surviving_pipe() {
+    use crate::platform::{FileId, FsError, Provider, Resolved, RootEvidence};
+    use crate::scanner::{Engine, ScanOptions};
+    use crate::storage::RootStatus;
+    use crate::testkit::MemFs;
+
+    // The first lookup succeeds. A subsequent check fails before the
+    // provider can publish the root. Only the original identity survives.
+    struct FailedFollowup(MemFs);
+
+    impl Provider for FailedFollowup {
+        type Dir = <MemFs as Provider>::Dir;
+
+        fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
+            self.0.resolve_root(path)
+        }
+
+        fn resolve_root_for_scan(
+            &self,
+            path: &Path,
+            stale: &dyn Fn() -> bool,
+            evidence: &mut RootEvidence,
+        ) -> Result<Resolved, FsError> {
+            let mut root = self.0.resolve_root_for_scan(path, stale, evidence)?;
+
+            if path == Path::new("/r/p") {
+                assert_eq!(root.meta.nlink, 2);
+                evidence.displaced.push((root.meta.id(), root.meta.btime));
+                return Err(FsError::identity_changed());
+            }
+
+            if path == Path::new("/r/q") {
+                // The remaining name now reports a single link.
+                root.meta.nlink = 1;
+            }
+
+            Ok(root)
+        }
+
+        fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
+            self.0.lstat(path)
+        }
+
+        fn open_dir(&self, path: &Path, expect: FileId) -> Result<Self::Dir, FsError> {
+            self.0.open_dir(path, expect)
+        }
+    }
+
+    for workers in [1, 4] {
+        let fs = MemFs::new();
+        fs.mkdir_all("/r")
+            .fifo("/r/p")
+            .link("/r/p", "/r/q")
+            .fifo("/r/z");
+        let opts = ScanOptions::new(vec!["/r/p".into(), "/r/q".into(), "/r/z".into()]);
+        let scan = Arc::new(
+            Engine::new(FailedFollowup(fs), workers)
+                .scan(&opts, &CancelToken::new(), None)
+                .unwrap(),
+        );
+        let roots = scan.roots();
+        assert_eq!(roots[0].status, RootStatus::Inaccessible);
+        assert_eq!(
+            roots[0].issue.as_ref().unwrap().err,
+            FsError::identity_changed()
+        );
+        assert!(roots[0].node.is_none());
+        assert_eq!(scan.totals().entries(), 0);
+
+        for root in &roots[1..] {
+            assert_eq!(root.status, RootStatus::Scanned);
+            assert_eq!(scan.node(root.node.unwrap()).kind(), Kind::Other);
+        }
+
+        let q = roots[1].node.unwrap();
+        assert_eq!(scan.node(q).nlink(), 1);
+        assert!(scan.node(q).link_group().is_none());
+        check_pipe_review(&scan, q, false);
+        check_pipe_review(&scan, roots[2].node.unwrap(), true);
     }
 }
 
