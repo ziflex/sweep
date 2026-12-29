@@ -7,6 +7,7 @@ use super::{
 };
 use crate::classify::Analysis;
 use crate::execute as engine;
+use crate::platform::PipeEvidence;
 use crate::scanner::CancelToken;
 use crate::storage::{NodeId, ScanResult, Stats};
 use crossbeam_channel::{Receiver, Sender, bounded, never};
@@ -114,6 +115,7 @@ pub(super) enum ReportState {
 pub(super) struct Preview {
     pub roots: Vec<String>,
     pub total: usize,
+    pub pipes: usize,
     pub stats: Stats,
     pub warnings: Vec<String>,
     /// False when classification was unavailable. The warnings then hold
@@ -160,6 +162,8 @@ fn preview(
         stats.add(&node.stats());
         let kind = if node.is_dir() {
             "directory + contents"
+        } else if node.pipe() == PipeEvidence::Fifo {
+            "named pipe"
         } else if node.kind() == crate::platform::Kind::Symlink {
             "symlink only"
         } else {
@@ -181,21 +185,32 @@ fn preview(
             }
         }
     }
-    if let Some(index) = index {
-        // Include labels deep in a selected directory without walking its
-        // ancestors again for every descendant.
-        for &id in req.order() {
-            engine::check(stop)?;
-            if let Some(d) = index.find(id.0) {
-                for l in index.direct_labels(d) {
-                    if let Some(rule) = l.rule_id() {
-                        labels
-                            .entry((rule.rule().label, l.confidence.as_str(), "direct"))
-                            .or_insert(id);
-                    }
+
+    // Count names in this exact postorder, independent of classification
+    // and of overlapping explicit marks. Reduced reviews have a new order.
+    let mut pipes = 0;
+
+    for &id in req.order() {
+        engine::check(stop)?;
+
+        if scan.node(id).pipe() == PipeEvidence::Fifo {
+            pipes += 1;
+        }
+
+        if let Some(index) = index
+            && let Some(d) = index.find(id.0)
+        {
+            for l in index.direct_labels(d) {
+                if let Some(rule) = l.rule_id() {
+                    labels
+                        .entry((rule.rule().label, l.confidence.as_str(), "direct"))
+                        .or_insert(id);
                 }
             }
         }
+    }
+
+    if index.is_some() {
         for ((label, confidence, via), id) in labels {
             warnings.push(format!(
                 "{label} ({confidence}, {via}) · {}",
@@ -208,13 +223,16 @@ fn preview(
     Ok(Preview {
         roots,
         total: req.order().len(),
+        pipes,
         stats,
         warnings,
         classified: index.is_some(),
-        contents: (after_sweep && req.order().len() > req.roots().len()).then(|| Contents {
-            scan: scan.clone(),
-            order: req.order().to_vec(),
-        }),
+        contents: ((after_sweep || pipes > 0) && req.order().len() > req.roots().len()).then(
+            || Contents {
+                scan: scan.clone(),
+                order: req.order().to_vec(),
+            },
+        ),
     })
 }
 
@@ -250,7 +268,7 @@ fn reason(err: engine::Error, protection: engine::Protection) -> String {
             }
         },
         ReadOnlyDirectory => "Read-only folder · no write bits at scan time",
-        Unsupported => "Only files, directories and symbolic links are supported",
+        Unsupported => "Only files, folders, symbolic links and named pipes are supported",
         Cancelled => "Cancellation requested",
         Io(libc::EACCES) => "Permission denied (EACCES)",
         Io(libc::EPERM) => "Operation not permitted (EPERM)",
@@ -1005,7 +1023,8 @@ impl App {
             let anchor = *s
                 .preview_anchor
                 .get_or_insert_with(|| s.lines.iter().take(s.scroll).map(String::len).sum());
-            let height = super::views::manual_height(self.size, &s.page);
+            let height = super::views::manual_height(self.size, s);
+
             if height == 0 {
                 return;
             }
@@ -1536,7 +1555,7 @@ impl App {
         if s.paged() {
             s.scroll_report(self.size, k);
         } else {
-            let h = super::views::manual_height(self.size, &s.page);
+            let h = super::views::manual_height(self.size, s);
             if h > 0
                 && let Some(i) =
                     super::app::scroll_key(k, s.scroll, h, s.lines.len().saturating_sub(h))

@@ -13,7 +13,7 @@
 
 use super::result::{ScanInfo, ScanResult};
 use super::{Issue, NodeId, RootRecord, State};
-use crate::platform::{Kind, Meta};
+use crate::platform::{Kind, Meta, PipeEvidence};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -31,6 +31,11 @@ pub(crate) const F_MODE_MISSING: u8 = 1 << 4;
 pub(crate) const F_PARENT_NO_WRITE_BITS: u8 = 1 << 5;
 /// A second sighting stays uncharged even if its coverage becomes incomplete.
 const F_DIRECTORY_ALIAS: u8 = 1 << 6;
+const F_PIPE_UNVERIFIED: u8 = 1 << 7;
+
+/// Bit 3 of kind_state refines Other without changing the public kind.
+const FIFO: u8 = 1 << 3;
+const _: () = assert!((Kind::Other as u8) < FIFO);
 
 /// One entry. Field order minimises padding; size is pinned below.
 #[derive(Debug, Clone, Copy)]
@@ -53,7 +58,7 @@ pub(crate) struct NodeRecord {
     pub name_len: u16,
     pub dev: u16,
     pub mode: u16,
-    /// Kind in the low nibble, [`State`] in the high nibble.
+    /// Kind and FIFO bit in the low nibble, [`State`] in the high nibble.
     pub kind_state: u8,
     pub flags: u8,
 }
@@ -61,7 +66,21 @@ pub(crate) struct NodeRecord {
 impl NodeRecord {
     #[inline]
     pub fn kind(&self) -> Kind {
-        Kind::from_u8(self.kind_state & 0x0f)
+        Kind::from_u8(self.kind_state & (FIFO - 1))
+    }
+
+    pub fn pipe(&self) -> PipeEvidence {
+        if self.flags & F_PIPE_UNVERIFIED != 0 {
+            PipeEvidence::Unverified
+        } else if self.kind_state & FIFO != 0 {
+            PipeEvidence::Fifo
+        } else {
+            PipeEvidence::None
+        }
+    }
+
+    pub fn invalidate_pipe(&mut self) {
+        self.flags |= F_PIPE_UNVERIFIED;
     }
 
     #[inline]
@@ -240,6 +259,20 @@ impl ScanBuilder {
         let id = self.push(NONE, path, Some(meta), meta.kind, state)?;
         self.trees.push(id);
         Ok(id)
+    }
+
+    pub(crate) fn record_pipe(&mut self, id: NodeId, pipe: PipeEvidence) {
+        let record = &mut self.nodes[id.index()];
+
+        match pipe {
+            PipeEvidence::None => {}
+            PipeEvidence::Fifo
+                if record.kind() == Kind::Other && record.flags & F_HAS_META != 0 =>
+            {
+                record.kind_state |= FIFO;
+            }
+            _ => record.invalidate_pipe(),
+        }
     }
 
     pub(crate) fn record_root_parent_mode(&mut self, root: NodeId, mode: u16) {

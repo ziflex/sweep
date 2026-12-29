@@ -269,7 +269,9 @@ the requested name.
    target).
 2. A root with the same namespace-entry identity as an earlier one is a
    `duplicate`. Examples include APFS case and normalization aliases and
-   directory firmlinks. Distinct hard links are not duplicates.
+   directory firmlinks. Distinct hard links are not duplicates. On APFS
+   a multiply linked FIFO keeps its requested name because `realpath` can
+   [return a sibling's spelling](accounting.md#hard-links-and-file-identity).
 3. A root whose ancestor (found by `lstat`ing the resolved path's ancestors)
    has the traversal identity of another root is **nested**: it is not
    traversed again. A nested directory root is bound (`covered`) to the
@@ -537,6 +539,15 @@ never confused. Re-examination is one descriptor-relative
 accounting with a defaulted `(0, 0)`. Directories are always re-examined
 (table above), so the contract applies to their bulk metadata only for
 traversal.
+
+**Named pipes.** Only a returned `VFIFO` identifies a pipe in a successful
+bulk record. Direct use for manual review also requires the common
+comparison fields, link count and data length. The existing stat fallback
+can supply missing fields for an incomplete record. Conflicting successful
+observations leave the entry ineligible. A directory listing hint cannot
+supply this evidence. Darwin stat and Linux `statx` check `S_IFIFO` in the
+same no-follow observation as the metadata. Linux also checks the returned
+type and comparison bits. See [manual removal](execution.md#named-pipes).
 
 **Explicit Unix epoch.** A flag in the 88-byte record belongs to one
 observation of a regular file or directory. The returned mask must cover
@@ -1085,6 +1096,14 @@ pointer nodes):
   `child_count` (children are **contiguous** and name-sorted), `name_off`,
   `nlink`, `stats` slot, `name_len`, interned device index, `mode`, packed
   kind/state, flags. A `const` assertion pins the size.
+* Bit 3 of the packed kind records an observed FIFO. A separate flag
+  withholds eligibility for incomplete or conflicting pipe evidence.
+  The scanner carries this distinction beside root and listing metadata.
+  Existing providers default to no pipe evidence. Public `Kind::Other`,
+  permission bits, JSON v1, allocation keys and byte totals stay the same.
+  The allocation pass checks matching pipe observations for consistent
+  metadata and link counts. Mark reconciliation and provisional views
+  keep the distinction, including for a surviving hard link.
 * Names: one byte arena of raw bytes (never assumed UTF-8). A tree root's
   name is its absolute path; paths are rebuilt by walking parents.
 * For a root with complete, matching ancestry, one existing flag bit

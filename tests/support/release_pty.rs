@@ -697,7 +697,7 @@ fn stopped_operations() {
         let blocked = s.until("unsupported socket and blocked controls", |screen| {
             let text = screen.split_whitespace().collect::<Vec<_>>().join(" ");
             text.contains(
-                "/batch/socket · Only files, directories and symbolic links are supported",
+                "/batch/socket · Only files, folders, symbolic links and named pipes are supported",
             ) && text.contains("Enter/Esc return")
         });
         assert!(blocked.contains("1 selected · 1 blocked · 0 remaining"));

@@ -22,7 +22,7 @@ pub(super) fn lookup<'a>(
         bitmapcount: attrbuf::ATTR_BIT_MAP_COUNT,
         reserved: 0,
         commonattr: if epoch.is_some() {
-            attrbuf::EPOCH_COMMON
+            attrbuf::COMPARISON_COMMON
         } else {
             libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME
         },
@@ -33,7 +33,7 @@ pub(super) fn lookup<'a>(
             0
         },
         fileattr: if epoch == Some(Kind::File) {
-            attrbuf::EPOCH_FILE
+            attrbuf::COMPARISON_FILE
         } else {
             0
         },
@@ -58,7 +58,8 @@ pub(super) fn lookup<'a>(
                 .unwrap_or(libc::EIO),
         ));
     }
-    let (row, _) = attrbuf::parse_first(bytes).map_err(|_| LookupError::Missing)?;
+
+    let (row, _, _) = attrbuf::parse_first(bytes).map_err(|_| LookupError::Missing)?;
     Ok(row)
 }
 
@@ -130,7 +131,7 @@ mod tests {
         dir.dir = attrbuf::ATTR_DIR_MOUNTSTATUS;
         let proof = |s: &Spec| {
             let bytes = encode(s);
-            let (row, _) = attrbuf::parse_first(&bytes).unwrap();
+            let (row, _, _) = attrbuf::parse_first(&bytes).unwrap();
             check_name(&row, c"dir", Some(Kind::Dir))
         };
         let attr = proof(&dir).unwrap();

@@ -3,7 +3,7 @@
 //! link never hides another name for the same allocation.
 
 use super::{Record, engine};
-use crate::platform::Kind;
+use crate::platform::{Kind, PipeEvidence};
 use crate::storage::{AllocId, Node, NodeId, ScanIdentity, ScanResult, Stats, locate};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -106,6 +106,7 @@ enum Entry<'a> {
         parent: AllocId,
         name: &'a [u8],
         kind: Kind,
+        pipe: PipeEvidence,
         object: AllocId,
     },
 }
@@ -120,6 +121,7 @@ impl<'a> Entry<'a> {
                 parent: engine::parent_id(scan, n).ok()?,
                 name: locate::components(n.name_bytes()).next_back()?,
                 kind: n.kind(),
+                pipe: n.pipe(),
                 object,
             }
         })

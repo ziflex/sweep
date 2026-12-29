@@ -94,6 +94,42 @@ fn names(r: &report::ScanReport) -> String {
 }
 
 #[test]
+fn fifo_reports_are_identical_to_other_special_entries() {
+    let render = |pipe| {
+        let fs = MemFs::new();
+        fs.mkdir_all("/data");
+
+        if pipe {
+            fs.fifo("/data/input.c");
+        } else {
+            fs.other("/data/input.c");
+        }
+
+        fs.link("/data/input.c", "/direct");
+        let res = scan_fs(fs, &["/data", "/direct"]);
+        // Per-kind counts cover descendants. The direct root still has
+        // its own entry and contributes its bytes.
+        assert_eq!(res.totals().others, 1);
+        assert_eq!(res.totals().files, 0);
+        let report = report::build_scan(
+            &res,
+            Options {
+                depth: 1,
+                ..Options::default()
+            },
+            &meta(),
+        );
+        assert_eq!(report.roots[1].entry.as_ref().unwrap().kind, "other");
+        let doc = json(&report);
+        let value: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        assert_eq!(value["schema_version"], 1);
+        (doc, text_scan(&report, None))
+    };
+
+    assert_eq!(render(true), render(false));
+}
+
+#[test]
 fn depth_top_min_size_are_view_only() {
     let res = scan_fs(fixture(), &["/data"]);
     let full = *res.totals();

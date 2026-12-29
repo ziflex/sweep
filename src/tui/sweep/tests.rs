@@ -1215,6 +1215,7 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
         t.rt.app.sweep.preview = Some(Arc::new(Preview {
             stats: original.stats,
             total: 123456789,
+            pipes: 0,
             roots: original.roots.clone(),
             warnings: vec![String::new(); n],
             classified: true,
@@ -1233,6 +1234,32 @@ fn nested_classification_is_advisory_and_paths_are_escaped() {
         assert!(frame.contains("Pause builds and file syncing first."));
         assert!(frame.contains("A stop won't undo earlier deletions."));
     }
+
+    let long = Preview {
+        stats: original.stats,
+        total: 123456789,
+        pipes: 12345678,
+        roots: original.roots.clone(),
+        warnings: vec![String::new(); 100],
+        classified: true,
+        contents: None,
+    };
+    let lines = crate::tui::views::preview_lines(&long, 40);
+    assert!(lines.iter().any(|line| line == "123456789 entries"));
+    assert!(lines.iter().any(|line| line == "100 label warnings"));
+    t.rt.app.sweep.preview = Some(Arc::new(long));
+    t.rt.app.sweep.lines = lines;
+    t.key(KeyCode::End);
+    let narrow = t.render();
+    assert!(
+        narrow
+            .lines()
+            .nth(1)
+            .unwrap()
+            .contains("12345678 named pipes")
+    );
+    assert!(narrow.contains("Removing pipe names can disrupt jobs."));
+    assert!(narrow.contains("[ Cancel ]    Delete"));
     t.key(KeyCode::Esc);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

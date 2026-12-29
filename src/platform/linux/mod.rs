@@ -65,7 +65,10 @@ mod reader;
 pub(crate) mod removal;
 mod statx;
 
-use super::{DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, SysOp};
+use super::{
+    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, PipeEvidence, Provider, Resolved,
+    RootObservation, SysOp,
+};
 use reader::{FdSource, Reader};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, StatFs, StatxFlags};
@@ -187,7 +190,7 @@ impl Linux {
 
 /// `statx` of `path` without following a final symbolic link or triggering
 /// an automount, under the metadata contract.
-fn stat_path(path: &Path) -> Result<(Meta, u64), FsError> {
+fn stat_path(path: &Path) -> Result<(Meta, u64, PipeEvidence), FsError> {
     let x = rustix::fs::statx(
         CWD,
         path,
@@ -195,7 +198,10 @@ fn stat_path(path: &Path) -> Result<(Meta, u64), FsError> {
         statx::REQUEST,
     )
     .map_err(|e| FsError::os(SysOp::Lstat, e.raw_os_error()))?;
-    statx::meta_of(&statx::Record::from(&x))
+    let record = statx::Record::from(&x);
+    let (meta, mount) = statx::meta_of(&record)?;
+
+    Ok((meta, mount, record.pipe()))
 }
 
 /// `f_type` is a signed or unsigned word depending on the architecture.
@@ -304,6 +310,11 @@ impl Provider for Linux {
     }
 
     fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
+        self.resolve_root_for_scan(path)
+            .map(|r| (r.root, r.parent_mount))
+    }
+
+    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -312,28 +323,30 @@ impl Provider for Linux {
                 .join(path)
         };
         let resolved = entry_path(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?;
-        let meta = self.lstat(&resolved)?;
+        let (meta, _, pipe) = stat_path(&resolved)?;
         let parent = resolved.parent().and_then(|p| stat_path(p).ok());
         // Linux looks names up byte for byte: the requested final component
         // is the stored one. Case-folded directories are not qualified.
         let name = resolved.file_name().map(|n| n.as_bytes().to_vec());
-        Ok((
-            Resolved {
+
+        Ok(RootObservation {
+            root: Resolved {
                 path: resolved,
                 meta,
-                parent: parent.map(|(m, _)| m.id()),
+                parent: parent.map(|(m, _, _)| m.id()),
                 name,
             },
-            parent.map(|(_, mount)| mount),
-        ))
+            parent_mount: parent.map(|(_, mount, _)| mount),
+            pipe,
+        })
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {
-        stat_path(path).map(|(meta, _)| meta)
+        stat_path(path).map(|(meta, _, _)| meta)
     }
 
     fn lstat_with_mount(&self, path: &Path) -> Result<(Meta, Option<u64>), FsError> {
-        stat_path(path).map(|(meta, mount)| (meta, Some(mount)))
+        stat_path(path).map(|(meta, mount, _)| (meta, Some(mount)))
     }
 
     fn open_dir(&self, path: &Path, expect: FileId) -> Result<LinuxDir, FsError> {

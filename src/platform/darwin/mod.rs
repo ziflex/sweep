@@ -31,7 +31,10 @@ mod volumes;
 pub use capacity::important_capacity;
 pub use volumes::{volume_of, volumes};
 
-use super::{DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, SysOp};
+use super::{
+    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, PipeEvidence, Provider, Resolved,
+    RootObservation, SysOp,
+};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, Stat};
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -137,6 +140,14 @@ pub(crate) fn meta_from_stat(st: &Stat) -> Meta {
     }
 }
 
+pub(super) fn pipe_from_stat(st: &Stat) -> PipeEvidence {
+    if st.st_mode & libc::S_IFMT == libc::S_IFIFO {
+        PipeEvidence::Fifo
+    } else {
+        PipeEvidence::None
+    }
+}
+
 fn kind_from_dtype(t: rustix::fs::FileType) -> Kind {
     use rustix::fs::FileType as T;
     match t {
@@ -152,20 +163,33 @@ fn kind_from_dtype(t: rustix::fs::FileType) -> Kind {
 /// that is not a symbolic link (case- and normalisation-insensitive APFS
 /// accepts other spellings).
 ///
-/// `realpath(3)` returns the stored name of the link that was looked up,
-/// also for a file with several hard links in one directory (experiment in
-/// docs/accounting.md). It follows a final symbolic link, so the answer is
+/// For regular files, `realpath(3)` returns the stored name of the link
+/// that was looked up, even with several hard links in one directory
+/// (experiment in docs/accounting.md). It follows a final symbolic link, so the answer is
 /// accepted only if it names the same object in the same directory;
 /// otherwise (a concurrent replacement) the caller keeps the requested name.
-fn entry_name(path: &Path, meta: &Meta) -> Option<Vec<u8>> {
-    if matches!(meta.kind, Kind::Dir | Kind::Symlink) {
+fn entry_name(path: &Path, meta: &Meta, pipe: &mut PipeEvidence) -> Option<Vec<u8>> {
+    // realpath can return another name of a multiply linked FIFO, even
+    // inside this directory. Only the requested bytes can bind that root.
+    if matches!(meta.kind, Kind::Dir | Kind::Symlink)
+        || (*pipe == PipeEvidence::Fifo && meta.nlink > 1)
+    {
         return None;
     }
     let canon = std::fs::canonicalize(path).ok()?;
     if canon.parent() != path.parent() {
         return None;
     }
-    let again = lstat(&canon).ok()?;
+
+    let (again, observed) = observed_lstat(&canon).ok()?;
+
+    if *pipe != observed
+        || (*pipe == PipeEvidence::Fifo && (again.id() != meta.id() || again.btime != meta.btime))
+    {
+        *pipe = PipeEvidence::Unverified;
+        return None;
+    }
+
     if again.id() != meta.id() || again.kind != meta.kind {
         return None;
     }
@@ -174,8 +198,12 @@ fn entry_name(path: &Path, meta: &Meta) -> Option<Vec<u8>> {
 
 /// `lstat(path)`.
 pub fn lstat(path: &Path) -> Result<Meta, FsError> {
+    observed_lstat(path).map(|(meta, _)| meta)
+}
+
+fn observed_lstat(path: &Path) -> Result<(Meta, PipeEvidence), FsError> {
     rustix::fs::lstat(path)
-        .map(|s| meta_from_stat(&s))
+        .map(|s| (meta_from_stat(&s), pipe_from_stat(&s)))
         .map_err(|e| FsError::os(SysOp::Lstat, errno_of(e)))
 }
 
@@ -183,6 +211,10 @@ impl Provider for Darwin {
     type Dir = DarwinDir;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
+        self.resolve_root_for_scan(path).map(|r| r.root)
+    }
+
+    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -201,14 +233,16 @@ impl Provider for Darwin {
             }
             _ => std::fs::canonicalize(&abs).map_err(|e| FsError::from_io(SysOp::Realpath, &e))?,
         };
-        let mut meta = lstat(&resolved)?;
+
+        let (mut meta, mut pipe) = observed_lstat(&resolved)?;
         let parent = resolved
             .parent()
             .and_then(|p| lstat(p).ok())
             .map(|m| m.id());
-        let name = resolved
-            .file_name()
-            .map(|n| entry_name(&resolved, &meta).unwrap_or_else(|| n.as_bytes().to_vec()));
+        let name = resolved.file_name().map(|n| {
+            entry_name(&resolved, &meta, &mut pipe).unwrap_or_else(|| n.as_bytes().to_vec())
+        });
+
         // A direct root has no enclosing listing. Use the same no-follow
         // lookup as the directory reader, on the resolved parent only.
         if matches!(meta.kind, Kind::File | Kind::Dir)
@@ -225,11 +259,16 @@ impl Provider for Darwin {
         {
             attributes::corroborate(&fd, &c, &mut meta);
         }
-        Ok(Resolved {
-            path: resolved,
-            meta,
-            parent,
-            name,
+
+        Ok(RootObservation {
+            root: Resolved {
+                path: resolved,
+                meta,
+                parent,
+                name,
+            },
+            parent_mount: None,
+            pipe,
         })
     }
 
@@ -318,10 +357,10 @@ pub(crate) fn read_fstatat(
             .fd()
             .map_err(|e| FsError::os(SysOp::Readdir, errno_of(e)))?;
         match stat_entry(fd, name) {
-            Ok(mut meta) => {
+            Ok((mut meta, pipe)) => {
                 meta.mount_point =
                     meta.kind == Kind::Dir && mounts.iter().any(|m| m.as_bytes() == bytes);
-                out.push(bytes, meta, None);
+                out.push_observed(bytes, meta, None, pipe);
             }
             Err(e) => {
                 let kind = kind_from_dtype(entry.file_type());
@@ -342,17 +381,24 @@ pub(crate) fn read_fstatat(
 
 /// Re-stat of one entry relative to an open directory (used by the bulk
 /// backend for mount points).
-pub(crate) fn fstatat_name(dirfd: impl rustix::fd::AsFd, name: &[u8]) -> Result<Meta, FsError> {
+pub(crate) fn fstatat_name(
+    dirfd: impl rustix::fd::AsFd,
+    name: &[u8],
+) -> Result<(Meta, PipeEvidence), FsError> {
     let c = std::ffi::CString::new(name).map_err(|_| FsError::os(SysOp::Lstat, libc::EINVAL))?;
     stat_entry(dirfd, &c)
 }
 
-fn stat_entry(fd: impl rustix::fd::AsFd, name: &std::ffi::CStr) -> Result<Meta, FsError> {
+fn stat_entry(
+    fd: impl rustix::fd::AsFd,
+    name: &std::ffi::CStr,
+) -> Result<(Meta, PipeEvidence), FsError> {
     let st = rustix::fs::statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| FsError::os(SysOp::Lstat, errno_of(e)))?;
     let mut meta = meta_from_stat(&st);
     if matches!(meta.kind, Kind::File | Kind::Dir) && meta.btime == 0 {
         attributes::corroborate(fd, name, &mut meta);
     }
-    Ok(meta)
+
+    Ok((meta, pipe_from_stat(&st)))
 }

@@ -253,14 +253,15 @@ impl<S: Source> Reader<S> {
             let observed = src
                 .stat(name)
                 .map_err(|e| FsError::os(SysOp::Lstat, e.raw_os_error()))
-                .and_then(|r| Ok((statx::meta_of(&r)?, r.automount_trigger())));
+                .and_then(|r| Ok((statx::meta_of(&r)?, r.automount_trigger(), r.pipe())));
+
             match observed {
-                Ok(((mut meta, mnt_id), trigger)) => {
+                Ok(((mut meta, mnt_id), trigger, pipe)) => {
                     // An automount or referral point belongs to the
                     // filesystem it would mount, even before it is mounted
                     // (same mount ID): a boundary, never entered unasked.
                     meta.mount_point = mnt_id != *dir_mnt_id || trigger;
-                    out.push(bytes, meta, None);
+                    out.push_observed(bytes, meta, None, pipe);
                 }
                 // Only the kind from d_type survives a failed examination:
                 // no identity, no size.
@@ -477,6 +478,40 @@ mod tests {
         assert_eq!(r.read_batch(&mut out, 256), Ok(false));
         assert_eq!(r.src.fill_calls, 2, "no getdents64 after the end");
         assert_eq!(names(&out), ["a"]);
+    }
+
+    #[test]
+    fn pipe_evidence_never_comes_from_a_listing_hint() {
+        use crate::platform::PipeEvidence;
+
+        let src = Fake {
+            fills: VecDeque::from([Ok(vec![
+                (b"fifo".to_vec(), Kind::Other),
+                (b"file.c".to_vec(), Kind::File),
+                (b"failed".to_vec(), Kind::Other),
+            ])]),
+            stats: HashMap::from([
+                (b"file.c".to_vec(), Ok(record(Kind::Other, 7))),
+                (b"failed".to_vec(), Err(Errno::IO)),
+            ]),
+            ..Fake::default()
+        };
+        let (out, err, _) = drain(src, 1);
+        assert!(err.is_none());
+        let e = out.entries();
+        assert_eq!(
+            (e[0].meta.kind, e[0].pipe),
+            (Kind::File, PipeEvidence::None)
+        );
+        assert_eq!(
+            (e[1].meta.kind, e[1].pipe),
+            (Kind::Other, PipeEvidence::Fifo)
+        );
+        assert_eq!(
+            (e[2].meta.kind, e[2].pipe),
+            (Kind::Other, PipeEvidence::None)
+        );
+        assert!(e[2].error.is_some());
     }
 
     /// A failed examination keeps only the listed kind.

@@ -219,6 +219,15 @@ to `unique_bytes` and show `duplicate_link` in `sweep files`.
   guard is therefore needed; the result is still accepted only if it has the
   same identity and the same parent as the requested path (otherwise the
   requested name is used, a race guard).
+* **FIFO hard links on APFS.** In a confined fixture with two names for
+  one FIFO, `realpath` of the second name returned the first. A named
+  `ATTR_CMN_NAME` lookup also reported another link's name across
+  directories. The Darwin provider keeps the requested bytes for a
+  multiply linked FIFO. The [manual adapter](execution.md#named-pipes)
+  checks those bytes and the inode in the held parent. A spelling that
+  merely resolves to the same inode cannot pass that check.
+  [The native fixture](../tests/support/pipes.rs) checks overlapping
+  roots, a case-only rename and the surviving link on both readers.
 * `nlink` is reported for non-directories only **(Rust)**: directory link
   counts mean different things per filesystem and metadata backend (APFS
   `st_nlink` is 2 + entries; `ATTR_DIR_LINKCOUNT` is 1) and are not used.

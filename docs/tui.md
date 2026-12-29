@@ -656,11 +656,23 @@ for your system before use.
    only the loaded scan. They make no filesystem calls. Read the effective
    roots, operation count, logical bytes, allocated bytes per path and
    warnings. Released space is unknown.
+
+   A named pipe (FIFO) can be marked on its own or included in a folder.
+   The prompt counts each reviewed pipe name once and warns that removing
+   pipe names can disrupt jobs. Sweep never connects to a pipe or checks
+   whether a job is using it. Check the marked names before confirming.
+   For a folder containing pipes, scroll through the current contents in
+   deletion order. Each pipe is labelled **named pipe**. A socket, device,
+   whiteout or unknown entry still blocks its group. After `s`, only
+   pipes in the remaining operations count toward the warning.
+
    Classification shows representative direct and inherited labels,
    or an unavailable warning if analysis was unfinished. Labels are
    advisory. The count of label warnings covers only that advice and
-   disappears when zero. Without classification, the header says
-   "classification unavailable" instead of counting the warning. Use ↑/↓, PgUp/PgDn and Home/End to scroll.
+   disappears when zero. Unavailable classification has its own notice.
+   On narrow screens the pipe count takes priority in the header. The
+   pipe warning and both choices stay visible while you scroll to the
+   classification advice with ↑/↓, PgUp/PgDn and Home/End.
 
    **Nothing deleted** means the selection failed a check. Read the
    reasons under each affected top-level item. The counts distinguish
@@ -812,8 +824,10 @@ and Cargo Review stay unavailable during provisional browsing.
 ### Screenshots
 
 These monochrome captures use synthetic paths. See the tested frames for
-[ordinary confirmation](../tests/golden/tui-sweep-confirm.txt) and
-[reduced review](../tests/golden/tui-sweep-remaining.txt).
+[ordinary confirmation](../tests/golden/tui-sweep-confirm.txt),
+[reduced review](../tests/golden/tui-sweep-remaining.txt) and a folder
+with two pipes at [100×24](../tests/golden/tui-sweep-pipes.txt) and
+[40×10](../tests/golden/tui-sweep-pipes-40x10.txt).
 The native filesystem checks use separate confined fixtures.
 
 ![Blocked Sweep with one failed group](screens/sweep-blocked.png)
@@ -1041,7 +1055,8 @@ tick (250 ms, only while a scan runs) ────────┘
   directory and the highlighted entry) is carried by path bytes. After
   removal, the explorer also checks the folder and highlighted child
   against their previous identities. The *selection* is carried by identity: before the new result is installed,
-  each selected entry is fingerprinted in the old result (kind, object
+  each selected entry is fingerprinted in the old result (kind including
+  the FIFO distinction within `other`, object
   identity `(dev, ino, birth time)`, parent directory `(dev, ino)` and
   whether the entry was skipped), its
   path is resolved in the new result (`tui::locate`: the trees and every
@@ -1052,7 +1067,7 @@ tick (250 ms, only while a scan runs) ────────┘
   |---|---|---|---|
   | found | same kind, object and skipped status, with matching parent identities for non-directories | **kept** | |
   | found | content changed in place (size, mtime) | **kept** (same object) | |
-  | found | different kind (file → symlink, file → dir …) | dropped | a different object is at this path now |
+  | found | different kind (file → symlink, FIFO → socket, file → dir …) | dropped | a different object is at this path now |
   | found | different `(dev, ino)`, or same inode with another birth time (inode reuse) | dropped | a different object is at this path now |
   | found | a non-directory whose parent directory identity changed | dropped | a different object is at this path now |
   | found | either side without metadata, birth time 0, or missing parent evidence for a non-directory | dropped | identity could not be established |

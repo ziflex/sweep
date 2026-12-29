@@ -385,11 +385,33 @@ pub struct Resolved {
     pub name: Option<Vec<u8>>,
 }
 
+/// Additional evidence for manual review. Only the native no-follow
+/// observation can distinguish a pipe from the other special objects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum PipeEvidence {
+    #[default]
+    None,
+    Fifo,
+    /// Missing comparison fields or incompatible observations of a pipe.
+    Unverified,
+}
+
+/// Scanner-only companion to the public root metadata. Providers without
+/// precise type evidence keep the conservative default.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct RootObservation {
+    pub(crate) root: Resolved,
+    pub(crate) parent_mount: Option<u64>,
+    pub(crate) pipe: PipeEvidence,
+}
+
 /// One directory entry. `name` indexes [`Listing::names`].
 #[derive(Debug, Clone, Copy)]
 pub struct RawEntry {
     name_off: u32,
     name_len: u32,
+    pub(crate) pipe: PipeEvidence,
     /// Metadata; when `error` is set only `meta.kind` (from `d_type`) is valid.
     pub meta: Meta,
     pub error: Option<FsError>,
@@ -406,6 +428,16 @@ pub struct Listing {
 impl Listing {
     /// Appends an entry.
     pub fn push(&mut self, name: &[u8], meta: Meta, error: Option<FsError>) {
+        self.push_observed(name, meta, error, PipeEvidence::None);
+    }
+
+    pub(crate) fn push_observed(
+        &mut self,
+        name: &[u8],
+        meta: Meta,
+        error: Option<FsError>,
+        pipe: PipeEvidence,
+    ) {
         // Names are bounded by NAME_MAX (255 bytes on APFS, 1023 UTF-8 bytes
         // at most anywhere); a listing would need 4 GiB of names to overflow.
         let name_off = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
@@ -414,6 +446,7 @@ impl Listing {
         self.entries.push(RawEntry {
             name_off,
             name_len,
+            pipe,
             meta,
             error,
         });
@@ -483,6 +516,19 @@ pub trait Provider: Send + Sync + 'static {
         self.resolve_root(path).map(|root| (root, None))
     }
 
+    /// Preserve evidence from the same no-follow lookup. Default providers
+    /// cannot promote a generic special entry to a named pipe.
+    #[doc(hidden)]
+    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
+        let (root, parent_mount) = self.resolve_root_with_mount(path)?;
+
+        Ok(RootObservation {
+            root,
+            parent_mount,
+            pipe: PipeEvidence::None,
+        })
+    }
+
     /// `lstat` without following a final symbolic link.
     fn lstat(&self, path: &Path) -> Result<Meta, FsError>;
 
@@ -511,6 +557,10 @@ impl<P: Provider> Provider for std::sync::Arc<P> {
 
     fn resolve_root_with_mount(&self, path: &Path) -> Result<(Resolved, Option<u64>), FsError> {
         (**self).resolve_root_with_mount(path)
+    }
+
+    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
+        (**self).resolve_root_for_scan(path)
     }
 
     fn lstat(&self, path: &Path) -> Result<Meta, FsError> {

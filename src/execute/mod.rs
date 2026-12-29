@@ -2,7 +2,7 @@
 //! See docs/execution.md for the limits of live validation.
 #![forbid(unsafe_code)]
 
-use crate::platform::{ErrClass, Kind, SysOp};
+use crate::platform::{ErrClass, Kind, PipeEvidence, SysOp};
 use crate::scanner::CancelToken;
 use crate::storage::{AllocId, Node, NodeId, ScanIdentity, ScanResult, State, locate};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -331,6 +331,7 @@ impl Request {
                     if root.is_dir()
                         || other.object_id() != root.object_id()
                         || other.kind() != root.kind()
+                        || other.pipe() != root.pipe()
                     {
                         return Err(Error::Changed.into());
                     }
@@ -619,9 +620,28 @@ fn validate(n: Node<'_>) -> Result<(), Error> {
     {
         return Err(Error::Incomplete);
     }
-    if !matches!(n.kind(), Kind::File | Kind::Symlink | Kind::Dir) {
-        return Err(Error::Unsupported);
+
+    match n.pipe() {
+        PipeEvidence::Fifo => {
+            let id = n.file_id();
+
+            if id.dev == 0
+                || id.ino == 0
+                || !n.has_mode()
+                || n.nlink() == 0
+                || n.has_weak_allocation_peer()
+            {
+                return Err(Error::Incomplete);
+            }
+        }
+        PipeEvidence::Unverified => return Err(Error::Incomplete),
+        PipeEvidence::None => {
+            if !matches!(n.kind(), Kind::File | Kind::Symlink | Kind::Dir) {
+                return Err(Error::Unsupported);
+            }
+        }
     }
+
     if n.is_dir() {
         reviewed_directory(n)?;
     } else if n.btime_ns() == 0 && !reviewed_epoch_entry(n) {
@@ -649,7 +669,7 @@ pub(crate) fn reviewed_epoch_entry(n: Node<'_>) -> bool {
 fn reviewed_directory(n: Node<'_>) -> Result<AllocId, Error> {
     let id = n
         .object_id()
-        .filter(|_| n.is_dir())
+        .filter(|_| n.is_dir() && n.pipe() == PipeEvidence::None)
         .ok_or(Error::Incomplete)?;
     if id.weak() {
         if n.is_fs_boundary() {

@@ -159,7 +159,13 @@ impl Sweep {
                 i -= 1;
 
                 if let Some(&id) = contents.order.get(i) {
-                    return Some(super::path(&contents.scan, id));
+                    let path = super::path(&contents.scan, id);
+
+                    return if contents.scan.node(id).pipe() == super::PipeEvidence::Fifo {
+                        Some(format!("named pipe  {path}"))
+                    } else {
+                        Some(path)
+                    };
                 }
 
                 i -= contents.order.len();
@@ -178,7 +184,7 @@ impl Sweep {
             len: self.page_len(),
             width: views::manual_width(width),
             // The report keeps its guidance on the last body row.
-            height: views::manual_height((width, height), &self.page)
+            height: views::manual_height((width, height), self)
                 .saturating_sub(usize::from(self.page == Page::Report))
                 .max(1),
             text: |i| self.row_text(i).unwrap_or_default(),

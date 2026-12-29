@@ -14,7 +14,8 @@
 //! what tests observe.
 
 use crate::platform::{
-    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, Provider, Resolved, SysOp,
+    DirReader, ErrClass, FileId, FsError, Kind, Listing, Meta, PipeEvidence, Provider, Resolved,
+    RootObservation, SysOp,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +31,7 @@ pub const MEMFS_TIME_NS: i64 = 1_704_164_645 * 1_000_000_000;
 #[derive(Debug, Clone)]
 struct MNode {
     meta: Meta,
+    pipe: PipeEvidence,
     children: BTreeMap<Vec<u8>, usize>,
     target: Vec<u8>,
 }
@@ -73,6 +75,9 @@ pub struct MemStats {
     /// Every provider entry point, including non-directory reads.
     #[cfg(test)]
     pub(crate) reads: AtomicUsize,
+    /// Attempts to open a pipe, including ones rejected as non-directories.
+    #[cfg(test)]
+    pub(crate) pipe_opens: AtomicUsize,
     pub opens: AtomicUsize,
     pub open_now: AtomicUsize,
     pub open_max: AtomicUsize,
@@ -118,6 +123,7 @@ impl MemFs {
     pub fn new() -> MemFs {
         let root = MNode {
             meta: dir_meta(1, 1),
+            pipe: PipeEvidence::None,
             children: BTreeMap::new(),
             target: Vec::new(),
         };
@@ -296,7 +302,11 @@ impl MemFs {
         self.insert_raw(path.as_bytes(), meta, target)
     }
 
-    fn insert_raw(&self, path: &[u8], mut meta: Meta, target: &[u8]) -> u64 {
+    fn insert_raw(&self, path: &[u8], meta: Meta, target: &[u8]) -> u64 {
+        self.insert_entry(path, meta, target, PipeEvidence::None)
+    }
+
+    fn insert_entry(&self, path: &[u8], mut meta: Meta, target: &[u8], pipe: PipeEvidence) -> u64 {
         let mut nodes = self.nodes();
         let (parent, name) = self.parent_and_name(&nodes, path);
         meta.dev = if meta.dev == 0 {
@@ -309,6 +319,7 @@ impl MemFs {
         let idx = nodes.len();
         nodes.push(MNode {
             meta,
+            pipe,
             children: BTreeMap::new(),
             target: target.to_vec(),
         });
@@ -371,15 +382,24 @@ impl MemFs {
         self
     }
 
-    /// Creates a FIFO-like "other" entry.
+    /// Creates an unsupported special entry.
     pub fn other(&self, path: &str) -> &MemFs {
+        self.special(path, PipeEvidence::None)
+    }
+
+    /// Creates a named pipe with positive no-follow metadata.
+    pub fn fifo(&self, path: &str) -> &MemFs {
+        self.special(path, PipeEvidence::Fifo)
+    }
+
+    fn special(&self, path: &str, pipe: PipeEvidence) -> &MemFs {
         let m = Meta {
             kind: Kind::Other,
             mode: 0o644,
             nlink: 1,
             ..times()
         };
-        self.insert(path, m, b"");
+        self.insert_entry(path.as_bytes(), m, b"", pipe);
         self
     }
 
@@ -607,8 +627,11 @@ impl MemFs {
         meta.allocated = allocated;
         let (p, name) = self.parent_and_name(&nodes, path.as_bytes());
         let new = nodes.len();
+        let pipe = nodes[idx].pipe;
+
         nodes.push(MNode {
             meta,
+            pipe,
             children: BTreeMap::new(),
             target: Vec::new(),
         });
@@ -743,10 +766,18 @@ fn scramble(name: &[u8]) -> u64 {
     h
 }
 
+#[derive(Debug)]
+struct MemEntry {
+    name: Vec<u8>,
+    meta: Result<Meta, FsError>,
+    kind: Kind,
+    pipe: PipeEvidence,
+}
+
 /// An open MemFs directory: a snapshot taken at open time.
 #[derive(Debug)]
 pub struct MemDir {
-    entries: Vec<(Vec<u8>, Result<Meta, FsError>, Kind)>,
+    entries: Vec<MemEntry>,
     pos: usize,
     fail_after: Option<(usize, i32)>,
     stats: Arc<MemStats>,
@@ -769,9 +800,16 @@ impl DirReader for MemDir {
             {
                 return Err(err(SysOp::Readdir, errno));
             }
-            let (name, meta, kind) = &self.entries[self.pos];
+
+            let MemEntry {
+                name,
+                meta,
+                kind,
+                pipe,
+            } = &self.entries[self.pos];
+
             match meta {
-                Ok(m) => out.push(name, *m, None),
+                Ok(m) => out.push_observed(name, *m, None, *pipe),
                 Err(e) => out.push(
                     name,
                     Meta {
@@ -795,6 +833,10 @@ impl Provider for MemFs {
     const POLL_LISTINGS: bool = true;
 
     fn resolve_root(&self, path: &Path) -> Result<Resolved, FsError> {
+        self.resolve_root_for_scan(path).map(|r| r.root)
+    }
+
+    fn resolve_root_for_scan(&self, path: &Path) -> Result<RootObservation, FsError> {
         #[cfg(test)]
         self.stats.reads.fetch_add(1, Ordering::SeqCst);
         let raw = bytes(path);
@@ -853,12 +895,18 @@ impl Provider for MemFs {
         if let Some(e) = self.lstat_fault(&canon) {
             return Err(e);
         }
-        let meta = self.nodes()[idx].meta;
-        Ok(Resolved {
-            path: PathBuf::from(OsString::from_vec(canon)),
-            meta,
-            parent,
-            name,
+
+        let nodes = self.nodes();
+
+        Ok(RootObservation {
+            root: Resolved {
+                path: PathBuf::from(OsString::from_vec(canon)),
+                meta: nodes[idx].meta,
+                parent,
+                name,
+            },
+            parent_mount: None,
+            pipe: nodes[idx].pipe,
         })
     }
 
@@ -898,6 +946,12 @@ impl Provider for MemFs {
             }
         })?;
         let node = &nodes[idx];
+
+        #[cfg(test)]
+        if node.pipe == PipeEvidence::Fifo {
+            self.stats.pipe_opens.fetch_add(1, Ordering::SeqCst);
+        }
+
         if node.meta.kind == Kind::Symlink {
             return Err(FsError {
                 sys: SysOp::Open,
@@ -927,9 +981,16 @@ impl Provider for MemFs {
                 Some(e) => Err(e),
                 None => Ok(nodes[ci].meta),
             };
-            entries.push((name.clone(), meta, kind));
+
+            entries.push(MemEntry {
+                name: name.clone(),
+                meta,
+                kind,
+                pipe: nodes[ci].pipe,
+            });
         }
-        entries.sort_by_key(|(n, _, _)| scramble(n));
+
+        entries.sort_by_key(|entry| scramble(&entry.name));
         let fail_after = self.faults.lock().unwrap().fail_after.get(&raw).copied();
         self.stats.opens.fetch_add(1, Ordering::SeqCst);
         self.opened.lock().unwrap().push(raw.clone());

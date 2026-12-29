@@ -8,7 +8,18 @@ pub(in crate::tui) fn manual_width(width: u16) -> usize {
     usize::from(width.saturating_sub(2)).max(1)
 }
 
-fn caution(width: u16) -> &'static [&'static str] {
+fn caution(width: u16, sweep: &Sweep) -> impl Iterator<Item = &'static str> {
+    let pipe = sweep.preview.as_ref().is_some_and(|p| p.pipes > 0);
+    let notes = general_caution(width);
+
+    // Even at 40×10 keep one scrollable row below the fixed warnings.
+    notes
+        .iter()
+        .copied()
+        .chain(pipe.then_some("Removing pipe names can disrupt jobs."))
+}
+
+fn general_caution(width: u16) -> &'static [&'static str] {
     const FULL: &str = "Pause builds and file syncing first. A stop won't undo earlier deletions.";
     const BRANCH: &str = "Sweep may skip changed folders or denied items and delete other entries.";
     if manual_width(width) >= FULL.len().max(BRANCH.len()) {
@@ -23,10 +34,10 @@ fn caution(width: u16) -> &'static [&'static str] {
     }
 }
 
-pub(in crate::tui) fn manual_height((w, h): (u16, u16), page: &Page) -> usize {
+pub(in crate::tui) fn manual_height((w, h): (u16, u16), sweep: &Sweep) -> usize {
     let height = usize::from(super::body_rect(Rect::new(0, 0, w, h)).height);
-    if *page == Page::Confirm {
-        height.saturating_sub(caution(w).len())
+    if sweep.page == Page::Confirm {
+        height.saturating_sub(caution(w, sweep).count())
     } else {
         height
     }
@@ -59,6 +70,12 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
         format_bytes(p.stats.allocated)
     ));
     lines.extend(wrap("Space released is unknown."));
+
+    if p.pipes > 0 {
+        let (_, overflow) = confirmation_counts(p, usize::from(width.saturating_sub(1)));
+        lines.extend(overflow);
+    }
+
     lines.push("Selected roots · includes hidden items".into());
     for root in &p.roots {
         lines.extend(wrap(root));
@@ -72,21 +89,41 @@ pub(in crate::tui) fn preview_lines(p: &Preview, width: u16) -> Vec<String> {
     lines
 }
 
-fn confirmation_counts(p: &Preview, room: usize) -> String {
+// Keep the pipe count in the fixed header. If the other counts do not
+// fit, give each one a whole scrollable row so digits never wrap.
+fn confirmation_counts(p: &Preview, room: usize) -> (String, Vec<String>) {
     let entries = format!(
         "{} {}",
         p.total,
         if p.total == 1 { "entry" } else { "entries" }
     );
-    let roots = p.roots.len();
-    let counts = format!(
-        "{entries} · {roots} {}",
-        if roots == 1 { "root" } else { "roots" }
-    );
-    let n = p.warnings.len();
-    if n == 0 {
-        return counts;
+    let n = p.roots.len();
+    let roots = format!("{n} {}", if n == 1 { "root" } else { "roots" });
+    let mut counts = format!("{entries} · {roots}");
+    let mut overflow = Vec::new();
+
+    if p.pipes > 0 {
+        let pipes = format!(
+            "{} named pipe{}",
+            p.pipes,
+            if p.pipes == 1 { "" } else { "s" }
+        );
+        let full = format!("{counts} · {pipes}");
+
+        if text::width(&full) <= room {
+            counts = full;
+        } else {
+            counts = pipes;
+            overflow.extend([entries, roots]);
+        }
     }
+
+    let n = p.warnings.len();
+
+    if n == 0 {
+        return (counts, overflow);
+    }
+
     // Classification advice is separate from the risks of every removal.
     // Its absence is not a label.
     let labels = if p.classified {
@@ -95,12 +132,16 @@ fn confirmation_counts(p: &Preview, room: usize) -> String {
         "classification unavailable".to_owned()
     };
     let full = format!("{counts} · {labels}");
+
     if text::width(&full) <= room {
-        full
+        counts = full;
+    } else if p.pipes > 0 {
+        overflow.push(labels);
     } else {
-        // Keep the warning count intact even when the counts are long.
-        format!("{labels} · {counts}")
+        counts = format!("{labels} · {counts}");
     }
+
+    (counts, overflow)
 }
 
 fn buttons(t: Theme, delete: bool) -> Line<'static> {
@@ -295,12 +336,12 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
     let (title, subtitle, status, keys) = match s.page {
         Page::Confirm => {
             let Some(p) = &s.preview else { return };
-            let summary = confirmation_counts(p, w - 1);
+            let (summary, _) = confirmation_counts(p, w - 1);
             (
                 line("PERMANENT DELETION · NO UNDO", t.error()),
                 line(
                     &summary,
-                    if p.warnings.is_empty() {
+                    if p.warnings.is_empty() && p.pipes == 0 {
                         t.bold()
                     } else {
                         t.bold().patch(t.warn())
@@ -385,11 +426,12 @@ pub(super) fn render(f: &mut Frame<'_>, a: &App, t: Theme, area: Rect) {
     f.render_widget(Paragraph::new(vec![title, subtitle]), layout.content);
     if s.page == Page::Confirm {
         // Keep all deletion warnings in view at every scroll position.
-        let notes = caution(area.width);
-        let lines: Vec<_> = notes.iter().map(|v| line(v, t.warn())).collect();
+        let lines: Vec<_> = caution(area.width, s).map(|v| line(v, t.warn())).collect();
+        let height = lines.len() as u16;
+
         f.render_widget(Paragraph::new(lines), body);
-        body.y += notes.len() as u16;
-        body.height = body.height.saturating_sub(notes.len() as u16);
+        body.y += height;
+        body.height = body.height.saturating_sub(height);
     }
     let style = if s.page == Page::Blocked {
         t.warn()

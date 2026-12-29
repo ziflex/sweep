@@ -48,7 +48,7 @@ use crate::execute::{
     same_entry,
 };
 use crate::platform::mountinfo::Mount;
-use crate::platform::{ErrClass, FileId, FsError, Kind, Listing, Meta};
+use crate::platform::{ErrClass, FileId, FsError, Kind, Listing, Meta, PipeEvidence};
 use crate::scanner::CancelToken;
 use crate::storage::{AllocId, Node, ScanResult};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -66,11 +66,7 @@ const EXT4_MAGIC: u64 = 0xef53;
 
 /// Fields every examined entry and directory must report. A missing link
 /// count, timestamp or creation time is never read as 0.
-const REQUIRED: StatxFlags = statx::REQUIRED
-    .union(StatxFlags::NLINK)
-    .union(StatxFlags::MTIME)
-    .union(StatxFlags::CTIME)
-    .union(StatxFlags::BTIME);
+const REQUIRED: StatxFlags = statx::REQUIRED.union(statx::COMPARISON_FIELDS);
 
 /// Entries examined per membership batch.
 const BATCH: usize = 256;
@@ -117,6 +113,7 @@ fn magic(fs: &rustix::fs::StatFs) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Examined {
     meta: Meta,
+    pipe: PipeEvidence,
     mnt_id: u64,
     /// `STATX_ATTR_MOUNT_ROOT` or an automount trigger.
     mount_root: bool,
@@ -132,6 +129,7 @@ fn examined(r: &statx::Record) -> Result<Examined, Error> {
         StatxAttributes::from_bits_retain(r.attributes).contains(StatxAttributes::MOUNT_ROOT);
     Ok(Examined {
         meta,
+        pipe: r.pipe(),
         mnt_id,
         mount_root: mount_root || r.automount_trigger(),
     })
@@ -365,7 +363,12 @@ fn checked_entry(
     check(cancel)?;
     let e = examine(fd, name)?;
     same_mount(mnt_id, &e)?;
-    if n.kind() != e.meta.kind || n.object_id() != Some(object(e.meta)) || n.mode() != e.meta.mode {
+
+    if n.kind() != e.meta.kind
+        || n.pipe() != e.pipe
+        || n.object_id() != Some(object(e.meta))
+        || n.mode() != e.meta.mode
+    {
         return Err(Error::Changed);
     }
 
@@ -691,6 +694,7 @@ impl Native {
         same_mount(current.mnt_id, &last)?;
         if object(last.meta) != object(m.meta)
             || last.meta.kind != m.meta.kind
+            || last.pipe != m.pipe
             || stamp(last) != stamp(m)
             || last.meta.nlink != m.meta.nlink
             || last.meta.size != m.meta.size
@@ -717,6 +721,7 @@ impl Native {
             name,
             parent: parent.to_owned(),
             meta: last.meta,
+            pipe: last.pipe,
             expected,
             mnt_id: current.mnt_id,
         })
@@ -866,7 +871,7 @@ impl Native {
                 &CancelToken::new(),
             )?;
 
-            if !same_entry(fresh.meta, b.meta) {
+            if fresh.pipe != b.pipe || !same_entry(fresh.meta, b.meta) {
                 return Err(Error::Changed);
             }
 
@@ -935,6 +940,7 @@ struct Binding {
     name: CString,
     parent: PathBuf,
     meta: Meta,
+    pipe: PipeEvidence,
     expected: AllocId,
     mnt_id: u64,
 }
@@ -943,7 +949,12 @@ fn observe(b: &Binding) -> Observation {
     match examine(&b.fd, &b.name) {
         Err(Error::Io(libc::ENOENT)) => Observation::Absent,
         Err(_) => Observation::Unknown,
-        Ok(e) if object(e.meta) != object(b.meta) || e.meta.kind != b.meta.kind => {
+        Ok(e)
+            if object(e.meta) != object(b.meta)
+                || e.meta.kind != b.meta.kind
+                || e.pipe != b.pipe
+                || same_mount(b.mnt_id, &e).is_err() =>
+        {
             Observation::Changed
         }
         Ok(_) => Observation::Remains,

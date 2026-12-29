@@ -9,7 +9,9 @@
 
 use super::coordinator::Coordinator;
 use super::{CancelToken, Progress, ScanError, ScanHandle, ScanOptions};
-use crate::platform::{DirReader, FileId, FsError, Listing, Provider, Resolved, SysOp};
+use crate::platform::{
+    DirReader, FileId, FsError, Listing, Provider, Resolved, RootObservation, SysOp,
+};
 use crate::storage::{NodeId, ScanResult};
 use crossbeam_channel::{Receiver, Sender, TrySendError, after, bounded, select, unbounded};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -91,7 +93,7 @@ pub(crate) struct Ancestor {
 pub(crate) enum Msg {
     Root {
         idx: usize,
-        result: Result<Resolved, FsError>,
+        result: Result<RootObservation, FsError>,
         ancestors: Vec<Ancestor>,
         parent_mount: Option<u64>,
         parent_mode: Option<u16>,
@@ -375,15 +377,13 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
             None
         }
         JobKind::Root { idx, path } => {
-            let (result, resolved_mount) = match p.resolve_root_with_mount(&path) {
-                Ok((root, mount)) => (Ok(root), mount),
-                Err(error) => (Err(error), None),
-            };
+            let result = p.resolve_root_for_scan(&path);
             let mut ancestors = Vec::new();
             let mut parent_mount = None;
             let mut parent_mode = None;
 
-            if let Ok(r) = &result {
+            if let Ok(observation) = &result {
+                let r = &observation.root;
                 let mut cur: Option<&Path> = r.path.parent();
                 while let Some(a) = cur {
                     if job.scan.stale() {
@@ -395,7 +395,7 @@ fn run_job<P: Provider>(p: &P, job: Job) -> Option<Msg> {
 
                             // Resolution and the ancestor walk must agree.
                             parent_mount =
-                                mount.filter(|&id| id != 0 && Some(id) == resolved_mount);
+                                mount.filter(|&id| id != 0 && Some(id) == observation.parent_mount);
                         }
 
                         let dir = m.kind == crate::platform::Kind::Dir;

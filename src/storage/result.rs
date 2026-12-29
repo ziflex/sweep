@@ -5,7 +5,7 @@ use super::builder::{
     NONE, NodeRecord, ScanBuilder, name_of, path_bytes_of, path_of,
 };
 use super::{Issue, NodeId, RootRecord, RootStatus, State, Stats};
-use crate::platform::{FileId, Kind};
+use crate::platform::{FileId, Kind, PipeEvidence};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::num::NonZeroU64;
@@ -310,27 +310,7 @@ impl ScanResult {
                 j += 1;
             }
             let paths = (j - i) as u32;
-            // A zero key alone cannot identify two sightings as hard links.
-            // Keep the accounting key, but withhold manual epoch evidence if
-            // another observation is missing it or contradicts the first.
-            if bt == 0 && paths > 1 {
-                let first = &nodes[order[first as usize] as usize];
-                if paths > lo
-                    || lo != hi
-                    || ids[i..j].iter().any(|&(_, _, _, pos)| {
-                        let n = &nodes[order[pos as usize] as usize];
-                        n.flags & F_EPOCH_BIRTH == 0
-                            || n.ctime != first.ctime
-                            || n.mtime != first.mtime
-                            || n.mode != first.mode
-                            || n.logical != first.logical
-                    })
-                {
-                    for &(_, _, _, pos) in &ids[i..j] {
-                        nodes[order[pos as usize] as usize].flags &= !F_EPOCH_BIRTH;
-                    }
-                }
-            }
+
             if bt == 0
                 && (i
                     .checked_sub(1)
@@ -342,14 +322,20 @@ impl ScanResult {
                 weak_peers.push((dev, ino));
             }
             if paths > 1 || hi > 1 {
-                links.push(LinkRecord {
-                    key,
-                    group: LinkGroup {
-                        paths,
-                        nlink_min: lo,
-                        nlink_max: hi,
-                    },
-                });
+                let group = LinkGroup {
+                    paths,
+                    nlink_min: lo,
+                    nlink_max: hi,
+                };
+
+                if paths > 1 {
+                    let peers = ids[i..j]
+                        .iter()
+                        .map(|&(_, _, _, pos)| order[pos as usize] as usize);
+                    check_link_evidence(&mut nodes, group, peers);
+                }
+
+                links.push(LinkRecord { key, group });
             }
             i = j;
         }
@@ -743,6 +729,49 @@ impl ScanResult {
     }
 }
 
+// Keep the allocation key and totals. For a pipe or an epoch exception,
+// every observation must independently support review and agree with its
+// peers. Never use a reported epoch to strengthen a pipe identity.
+fn check_link_evidence(
+    nodes: &mut [NodeRecord],
+    group: LinkGroup,
+    peers: impl Iterator<Item = usize> + Clone,
+) {
+    let Some(first) = peers.clone().next().map(|i| &nodes[i]) else {
+        return;
+    };
+    let epoch = first.btime == 0;
+    let pipe = peers.clone().any(|i| nodes[i].pipe() != PipeEvidence::None);
+
+    if !epoch && !pipe {
+        return;
+    }
+
+    let consistent = group.paths <= group.nlink_min
+        && group.nlink_min == group.nlink_max
+        && peers.clone().all(|i| {
+            let n = &nodes[i];
+            let known_pipe = n.pipe() == PipeEvidence::Fifo && n.flags & F_MODE_MISSING == 0;
+
+            (!epoch || n.flags & F_EPOCH_BIRTH != 0)
+                && (!pipe || (known_pipe && n.allocated == first.allocated))
+                && n.ctime == first.ctime
+                && n.mtime == first.mtime
+                && n.mode == first.mode
+                && n.logical == first.logical
+        });
+
+    if !consistent {
+        for i in peers {
+            nodes[i].flags &= !F_EPOCH_BIRTH;
+
+            if pipe {
+                nodes[i].invalidate_pipe();
+            }
+        }
+    }
+}
+
 fn self_stats(r: &NodeRecord, (warnings, errors): (u64, u64)) -> Stats {
     let st = r.state();
     let mut s = Stats {
@@ -958,6 +987,11 @@ impl<'a> Node<'a> {
     /// Creation time. Zero can also mean unavailable.
     pub fn btime_ns(&self) -> i64 {
         self.rec().btime
+    }
+
+    /// No-follow evidence used only when the exact namespace type matters.
+    pub(crate) fn pipe(&self) -> PipeEvidence {
+        self.rec().pipe()
     }
 
     /// Per-observation evidence, deliberately outside the allocation key.

@@ -166,6 +166,7 @@ platform::attrbuf::tests::genuine_zero_values_are_accepted
 platform::attrbuf::tests::missing_identities_are_never_defaulted
 platform::attrbuf::tests::missing_optional_attributes_are_unknown_not_fatal
 platform::attrbuf::tests::missing_required_attributes_need_stat
+platform::attrbuf::tests::only_returned_vfifo_identifies_a_named_pipe
 platform::attrbuf::tests::parses_file_and_directory_entries
 platform::attrbuf::tests::per_entry_error
 platform::attrbuf::tests::rejects_truncated_and_hostile_buffers
@@ -184,6 +185,7 @@ platform::linux::statx::tests::automount_attribute_marks_the_record
 platform::linux::statx::tests::complete_records_convert_by_kind
 platform::linux::statx::tests::devices_keep_all_bits_and_share_one_encoding
 platform::linux::statx::tests::every_required_field_is_required
+platform::linux::statx::tests::fifo_needs_the_returned_type_and_comparison_fields
 platform::linux::statx::tests::missing_birth_time_is_the_weak_sentinel
 platform::linux::statx::tests::optional_fields_outside_the_mask_are_not_observations
 platform::linux::statx::tests::reported_epoch_needs_the_whole_mask
@@ -200,6 +202,7 @@ platform::linux::reader::tests::failure_after_a_partial_listing_keeps_what_was_r
 platform::linux::reader::tests::interrupted_fills_are_retried_within_a_bound
 platform::linux::reader::tests::names_are_bounded_and_errors_surface
 platform::linux::reader::tests::other_mount_ids_are_mount_points
+platform::linux::reader::tests::pipe_evidence_never_comes_from_a_listing_hint
 platform::linux::reader::tests::removed_directory_is_an_error_not_an_empty_listing
 
 A linux-live Decide name confirmation from filesystem type and the casefold flag, require a mount signal for a boundary, keep weak and replaced identities apart, and surface vanished children and removed directories during live enumeration instead of matching them.
@@ -392,7 +395,8 @@ report::units::tests::rfc3339_matches_reference_over_the_range
 A listing-poll Decide when the scan coordinator polls for a listing: failed polls double the waits skipped up to a bound, a success resets them, and a listing that is already there changes nothing.
 scanner::coordinator::tests::failed_polls_back_off_until_one_succeeds
 
-native root-chain The real Engine reads the realtime clock, unavailable in isolation. The scan records which directories above a root reported the epoch; how that record is used runs under Miri in execute::tests::a_reported_epoch_above_a_tree_needs_the_scan_record. Keep native and ASan runs.
+native root-chain The real Engine reads the realtime clock, unavailable in isolation. The scan records reported epoch ancestors and gates a replacement between root resolution and listing. Epoch and conflicting FIFO evidence run under Miri in execute::tests. Keep native and ASan runs.
+scanner::coordinator::tests::a_covered_root_cannot_borrow_fifo_evidence_across_replacement
 scanner::coordinator::tests::roots_record_which_ancestors_reported_the_epoch
 
 A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.
@@ -430,6 +434,7 @@ tui::listing::tests::measures_change_order_and_totals
 tui::listing::tests::sorts_by_every_key_with_name_ties
 
 A reconcile Bind rescan entries to the right parent and allocation despite aliases and missing evidence.
+tui::reconcile::tests::a_pipe_mark_needs_the_same_precise_type
 tui::reconcile::tests::containment_respects_component_boundaries
 tui::reconcile::tests::covered_and_duplicate_roots_are_entry_points
 tui::reconcile::tests::file_root_requires_parent_evidence_on_both_sides
@@ -646,6 +651,8 @@ execute::tests::unverifiable_ancestry_blocks_only_its_group
 execute::tests::home_protection_matches_identity_or_enclosing_path
 execute::tests::branch_checks_interleave_with_removal_and_preserve_the_untouched_suffix
 execute::tests::preparation_cancellation_discards_any_partition
+execute::tests::fifo_review_needs_strong_complete_unprotected_evidence
+execute::tests::fifo_peers_must_agree_without_changing_allocation_totals
 execute::tests::epoch_links_must_agree_even_when_only_one_is_marked
 execute::tests::epoch_directory_review_partitions_only_unverified_groups
 execute::tests::only_attested_epoch_entries_are_reviewable
@@ -701,6 +708,7 @@ execute::linux_fixtures::mount_lab_preserves_collisions
 execute::linux_fixtures::mounts_alias_protection
 execute::linux_fixtures::mounts_epoch_creation_times
 execute::linux_fixtures::mounts_removal_boundaries
+execute::linux_fixtures::named_pipes
 execute::linux_fixtures::native_removal
 execute::linux_fixtures::permission_denial_boundaries
 execute::linux_fixtures::permission_and_unsupported_object
@@ -768,6 +776,10 @@ tui::sweep::tests::refresh::volume_figures_require_a_fresh_lookup_after_manual_s
 tui::sweep::tests::remaining::both_reviews_use_only_the_snapshot
 tui::sweep::tests::remaining::direct_root_uses_its_recorded_parent_mode
 tui::sweep::tests::remaining::mixed_split_and_whole_blockers_explain_both
+tui::sweep::tests::remaining::pipes::confirmed_order_cancel_refresh_and_replay
+tui::sweep::tests::remaining::pipes::remaining_counts_only_reviewed_names_without_classification
+tui::sweep::tests::remaining::pipes::skipped_pipes_cannot_warn_for_an_ordinary_remaining_file
+tui::sweep::tests::remaining::pipes::surviving_pipe_link_keeps_its_type_during_refresh
 tui::sweep::tests::remaining::protection::a_replaced_split_folder_drops_the_marks_it_protected
 tui::sweep::tests::remaining::protection::cancellation_before_the_home_check_keeps_protection
 tui::sweep::tests::remaining::protection::edits_and_restored_reviews_keep_split_protection

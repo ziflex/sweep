@@ -2,7 +2,7 @@
 
 use super::pool::{Job, JobKind, Msg, ScanShared};
 use super::{CancelToken, Phase, Progress, ScanError, ScanOptions, Stall};
-use crate::platform::{ErrClass, FileId, FsError, Kind, Meta, Resolved, SysOp};
+use crate::platform::{ErrClass, FileId, FsError, Kind, Meta, PipeEvidence, Resolved, SysOp};
 use crate::storage::{
     ChildSpec, Issue, IssueOp, NodeId, RootRecord, RootStatus, ScanBuilder, ScanInfo, ScanResult,
     State,
@@ -92,6 +92,7 @@ struct RootState {
     requested: PathBuf,
     answered: bool,
     resolved: Option<Resolved>,
+    pipe: PipeEvidence,
     error: Option<FsError>,
     ancestors: Vec<super::pool::Ancestor>,
     parent_mount: Option<u64>,
@@ -99,6 +100,27 @@ struct RootState {
     dup_of: Option<usize>,
     status: Option<RootStatus>,
     node: Option<NodeId>,
+}
+
+impl RootState {
+    // A duplicate or a covered root can have a second observation of
+    // the same name. Never borrow pipe evidence across a replacement.
+    fn check_pipe(&mut self, meta: &Meta, pipe: PipeEvidence) {
+        if self.pipe == PipeEvidence::None && pipe == PipeEvidence::None {
+            return;
+        }
+
+        let same = self.resolved.as_ref().is_some_and(|r| {
+            Meta {
+                atime: meta.atime,
+                ..r.meta
+            } == *meta
+        });
+
+        if self.pipe != pipe || !same {
+            self.pipe = PipeEvidence::Unverified;
+        }
+    }
 }
 
 /// Namespace-entry identity of a requested root: what makes two requests
@@ -221,6 +243,7 @@ impl<'a> Coordinator<'a> {
                 requested: r.clone(),
                 answered: false,
                 resolved: None,
+                pipe: PipeEvidence::None,
                 error: None,
                 ancestors: Vec::new(),
                 parent_mount: None,
@@ -440,7 +463,10 @@ impl<'a> Coordinator<'a> {
                 }
                 r.answered = true;
                 match result {
-                    Ok(res) => r.resolved = Some(res),
+                    Ok(observation) => {
+                        r.resolved = Some(observation.root);
+                        r.pipe = observation.pipe;
+                    }
                     Err(e) => r.error = Some(e),
                 }
                 r.ancestors = ancestors;
@@ -475,7 +501,12 @@ impl<'a> Coordinator<'a> {
             };
             let key = EntryKey::of(res);
             match primary.get(&key) {
-                Some(&p) => self.roots[idx].dup_of = Some(p),
+                Some(&p) => {
+                    let pipe = self.roots[idx].pipe;
+                    let meta = res.meta;
+                    self.roots[p].check_pipe(&meta, pipe);
+                    self.roots[idx].dup_of = Some(p);
+                }
                 None => {
                     primary.insert(key, idx);
                 }
@@ -534,6 +565,8 @@ impl<'a> Coordinator<'a> {
         let id = self
             .b
             .add_tree(res.path.as_os_str().as_encoded_bytes(), &m, state)?;
+        self.b.record_pipe(id, self.roots[idx].pipe);
+
         // A tree root has no arena parent. Retain only a complete, consistent
         // chain from resolution, never fill gaps with a later observation.
         let parents = &self.roots[idx].ancestors;
@@ -796,6 +829,8 @@ impl<'a> Coordinator<'a> {
                 self.b.add_issue(id, issue);
             }
             if e.error.is_none() {
+                self.b.record_pipe(id, e.pipe);
+
                 match d.state {
                     State::NotScanned => {
                         self.visited.insert(e.meta.id(), id);
@@ -824,6 +859,8 @@ impl<'a> Coordinator<'a> {
                     if let Some(idx) = bound {
                         let r = &mut self.roots[idx];
                         r.node = Some(id);
+                        r.check_pipe(&e.meta, e.pipe);
+                        self.b.record_pipe(id, r.pipe);
                         r.status = Some(RootStatus::Covered);
                     }
                 }
@@ -1085,6 +1122,53 @@ mod tests {
             looks.get() == 2
         });
         assert_eq!((poll.skip, poll.penalty), (0, 0));
+    }
+
+    #[test]
+    fn a_covered_root_cannot_borrow_fifo_evidence_across_replacement() {
+        use crate::scanner::{Engine, ScanOptions};
+        use crate::testkit::MemFs;
+        use std::sync::Arc;
+
+        for workers in [1, 4] {
+            for before in [true, false] {
+                let fs = Arc::new(MemFs::new());
+                let path = "/r/pipe";
+                fs.mkdir_all("/r");
+
+                if before {
+                    fs.fifo(path);
+                } else {
+                    fs.other(path);
+                }
+
+                // Resolution of all requested roots completes before the
+                // first directory read. Replace only the nested name.
+                let mut gate = fs.gate("/r");
+                let engine = Engine::new(fs.clone(), workers);
+                let scan = std::thread::spawn(move || {
+                    let opts = ScanOptions::new(vec!["/r".into(), path.into()]);
+                    engine.scan(&opts, &CancelToken::new(), None).unwrap()
+                });
+                gate.entered
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+
+                if before {
+                    fs.other(path);
+                } else {
+                    fs.fifo(path);
+                }
+
+                gate.release();
+                let result = scan.join().unwrap();
+                let root = &result.roots()[1];
+                assert_eq!(root.status, RootStatus::Covered);
+                let n = result.node(root.node.unwrap());
+                assert_eq!(n.kind(), Kind::Other);
+                assert_eq!(n.pipe(), PipeEvidence::Unverified);
+            }
+        }
     }
 
     /// The chain above a root keeps, per directory, whether the provider

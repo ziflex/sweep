@@ -1441,7 +1441,7 @@ fn epoch_directory_review_partitions_only_unverified_groups() {
                     }
                     index += 1;
                     let bytes = synth::encode(&spec);
-                    let (row, _) = attrbuf::parse_first(&bytes).unwrap();
+                    let (row, _, _) = attrbuf::parse_first(&bytes).unwrap();
                     (name, row.meta)
                 })
                 .collect();
@@ -1559,6 +1559,179 @@ fn only_attested_epoch_entries_are_reviewable() {
                 Error::UnverifiedEpoch
             };
             assert_eq!(errors, [expected], "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn fifo_review_needs_strong_complete_unprotected_evidence() {
+    use PipeEvidence::{Fifo, Unverified};
+
+    let pipe = Meta {
+        dev: 1,
+        ino: 7,
+        kind: Kind::Other,
+        nlink: 1,
+        btime: 11,
+        mode: 0,
+        ..Meta::default()
+    };
+
+    for (policy, protected) in [
+        (Protection::Darwin, &b"/private/var/pipe"[..]),
+        (Protection::Linux, b"/etc/pipe"),
+    ] {
+        let review = |path: &[u8], meta: Meta, evidence| {
+            let mut b = ScanBuilder::new();
+            let id = b.add_tree(path, &meta, State::Scanned).unwrap();
+            b.record_pipe(id, evidence);
+            b.root_parents.insert(id, [TOP].into());
+            let scan = Arc::new(b.finish(vec![], ScanInfo::default()));
+            let marks = Selection::capture(&scan, 1, &[id].into());
+
+            match Request::prepare_with(scan, marks, policy, &CancelToken::new(), |_| {}).unwrap() {
+                Preparation::Ready(r) => {
+                    assert_eq!(r.order(), [id]);
+                    None
+                }
+                Preparation::Blocked(b) => {
+                    assert!(b.remaining.is_empty());
+                    Some(b.groups[0].findings[0].error)
+                }
+            }
+        };
+
+        assert_eq!(review(b"/input.c", pipe, Fifo), None);
+        assert_eq!(review(protected, pipe, Fifo), Some(Error::Protected));
+        assert_eq!(
+            review(b"/fifo", pipe, PipeEvidence::None),
+            Some(Error::Unsupported)
+        );
+        assert_eq!(
+            review(
+                b"/fifo",
+                Meta {
+                    kind: Kind::Unknown,
+                    ..pipe
+                },
+                PipeEvidence::None
+            ),
+            Some(Error::Unsupported)
+        );
+        assert_eq!(review(b"/fifo", pipe, Unverified), Some(Error::Incomplete));
+        assert_eq!(
+            review(
+                b"/fifo",
+                Meta {
+                    mount_point: true,
+                    ..pipe
+                },
+                Fifo
+            ),
+            Some(Error::Boundary)
+        );
+
+        for epoch_birth in [false, true] {
+            assert_eq!(
+                review(
+                    b"/fifo",
+                    Meta {
+                        btime: 0,
+                        epoch_birth,
+                        ..pipe
+                    },
+                    Fifo
+                ),
+                Some(Error::UnverifiedEpoch)
+            );
+        }
+
+        for incomplete in [
+            Meta {
+                mode_missing: true,
+                ..pipe
+            },
+            Meta { dev: 0, ..pipe },
+            Meta { ino: 0, ..pipe },
+            Meta { nlink: 0, ..pipe },
+            Meta {
+                kind: Kind::File,
+                ..pipe
+            },
+        ] {
+            assert_eq!(review(b"/fifo", incomplete, Fifo), Some(Error::Incomplete));
+        }
+    }
+}
+
+#[test]
+fn fifo_peers_must_agree_without_changing_allocation_totals() {
+    use PipeEvidence::{Fifo, Unverified};
+    let pipe = Meta {
+        dev: 1,
+        ino: 7,
+        btime: 5,
+        kind: Kind::Other,
+        nlink: 2,
+        allocated: 512,
+        ..Meta::default()
+    };
+    for (peer, evidence) in [
+        (pipe, Fifo),
+        (pipe, PipeEvidence::None),
+        (pipe, Unverified),
+        (
+            Meta {
+                kind: Kind::File,
+                ..pipe
+            },
+            PipeEvidence::None,
+        ),
+        (Meta { nlink: 1, ..pipe }, Fifo),
+        (
+            Meta {
+                mode_missing: true,
+                ..pipe
+            },
+            Fifo,
+        ),
+        (
+            Meta {
+                mode: 0o600,
+                ..pipe
+            },
+            Fifo,
+        ),
+        (Meta { ctime: 12, ..pipe }, Fifo),
+        (Meta { mtime: 12, ..pipe }, Fifo),
+        (Meta { size: 4, ..pipe }, Fifo),
+        (
+            Meta {
+                allocated: 0,
+                ..pipe
+            },
+            Fifo,
+        ),
+        (Meta { btime: 0, ..pipe }, Fifo),
+    ] {
+        let mut b = ScanBuilder::new();
+        let a = b.add_tree(b"/a", &pipe, State::Scanned).unwrap();
+        let z = b.add_tree(b"/z", &peer, State::Scanned).unwrap();
+        b.record_pipe(a, Fifo);
+        b.record_pipe(z, evidence);
+        let scan = b.finish(vec![], ScanInfo::default());
+        let same_key = peer.btime == pipe.btime;
+        assert_eq!(scan.totals().allocated, pipe.allocated + peer.allocated);
+        assert_eq!(scan.totals().unique, if same_key { 512 } else { 1024 });
+        assert_eq!(
+            scan.node(a).link_group().unwrap().paths,
+            if same_key { 2 } else { 1 }
+        );
+        for id in [a, z] {
+            assert_eq!(
+                validate(scan.node(id)).is_ok(),
+                peer == pipe && evidence == Fifo
+            );
         }
     }
 }
