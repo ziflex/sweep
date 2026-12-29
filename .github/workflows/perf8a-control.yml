@@ -1,0 +1,27 @@
+name: PERF.8a allocator comparison
+on:
+  push:
+    branches: [research/perf8a-mac-control]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and record host
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          rustc --version
+          cargo build --release --locked
+          python3 -m venv "$RUNNER_TEMP/perf8"
+          "$RUNNER_TEMP/perf8/bin/python" -m pip install pyte==0.8.2 wcwidth==0.9.6
+      - name: Long names ABBA
+        run: "$RUNNER_TEMP/perf8/bin/python -B docs/research/perf8a/compare.py long"
+      - name: Large tree ABBA
+        if: success() || failure()
+        run: "$RUNNER_TEMP/perf8/bin/python -B docs/research/perf8a/compare.py large"
