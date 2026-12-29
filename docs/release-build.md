@@ -529,22 +529,25 @@ backup or undo.
 [CI](../.github/workflows/ci.yml) checks the source. Full runs also call
 [Qualification](../.github/workflows/qualify.yml), the same read-only
 workflow that [Release](../.github/workflows/release.yml) requires on the
-tagged commit. Counts are macOS jobs for one successful first attempt.
+tagged commit. Counts compare macOS jobs on a successful first attempt
+before and after moving installs into packaging.
 
 | Event | Before → now | Work |
 | --- | --- | --- |
-| Ordinary PR | 2 → 1 | Native Apple silicon and both Linux architectures, Linux ASan, cargo-deny and release controls. Drafts check Miri discovery. Ready PRs run Miri, including when marked ready without a push. |
+| Ordinary PR | 1 → 1 | Native Apple silicon and both Linux architectures, Linux ASan, cargo-deny and release controls. Drafts check Miri discovery. Ready PRs run Miri, including when marked ready without a push. |
 | Verified formula-only PR | 0 → 0 | [Trusted review](#what-automation-checks) and both Linux check names. An uncertain diff takes the ordinary path. |
-| Push to `main` | 4 → 1 | Ordinary jobs with full Miri and source-crate checks on all three platforms. Each commit keeps its own run. |
-| Nightly on `main` | none → 4 | At 04:23 UTC, full CI and qualification with simulated draft. GitHub may delay scheduled runs. |
+| Push to `main` | 1 → 1 | Ordinary jobs with full Miri and source-crate checks on all three platforms. Each commit keeps its own run. |
+| Nightly on `main` | 4 → 4 | At 04:23 UTC, full CI and qualification with simulated draft. GitHub may delay scheduled runs. |
 | Manual CI | 4 → 4 | Full non-publishing rehearsal on the selected revision. |
-| Pushed `v*` tag | 1 → 3 | Gate, then fresh qualification including simulation, then attestation and draft. |
+| Stable tag | 3 → 2 | Gate, macOS ASan and native package installs, simulation, attestation and draft. |
+| Prerelease tag | 3 → 3 | Keep the two-version rehearsal and archive gates. No stable formula. |
+| Stable publication or manual Homebrew run | 1 → 0 | Five jobs become one Ubuntu x86-64 job. |
 
 A newer PR run supersedes its predecessor. CI runs Linux → macOS → cargo-deny
 alongside Linux ASan → Miri. Full runs join those chains before qualification.
-Qualification pairs macOS ASan with one Homebrew platform at a time, then
-runs at most two package jobs together. The limit is per run, including
-called workflows.
+On full CI and prerelease tags, qualification pairs macOS ASan with one
+Homebrew platform at a time, then runs at most two package jobs together.
+The limit applies per run, including called workflows.
 
 The tradeoff is later detection. macOS ASan or distribution regressions
 may surface after merge. Nightly and tag jobs cost runner time too. Compare
@@ -581,13 +584,14 @@ Before tagging, confirm distribution approval, including the
    rehearsal. A nightly run cannot satisfy the gate. The PR-only formula
    review and the push's unused qualification call may be skipped.
    The certificate must be present and readable before builds start.
-3. On that SHA, even if `main` advances, require macOS ASan and the
-   two-version Homebrew rehearsal on each platform. The
-   [package workflow](../.github/workflows/package.yml) runs separately. It
+3. On that SHA, even if `main` advances, require macOS ASan. Stable tags
+   skip the private upgrade matrix. Prereleases retain that rehearsal.
+   The [package workflow](../.github/workflows/package.yml)
    builds the tag's commit once per target with the same `--package` command
    as the [local rehearsal](#local-package-rehearsal), at most two jobs at a
-   time. These jobs can only read. Each uploads its qualification record
-   and an [encrypted archive](#package-transfer).
+   time. For stable versions, [Homebrew must install that very archive](#what-automation-checks)
+   on each native host. These jobs can only read. Each uploads its
+   qualification record and an [encrypted archive](#package-transfer).
 4. Only after all suites pass, a read-only job decrypts those packages,
    simulates draft creation and validates the simulated stable release
    for Homebrew. Only successful simulation passes the record digests to
@@ -714,7 +718,8 @@ key grants no signing identity or distribution approval.
 ### Recovering from a failure
 
 If **draft** is skipped, start with **tag**, then open **qualify**. Inspect
-macOS ASan, all three Homebrew and package legs, and the simulation. Check
+macOS ASan, the three package jobs and their Homebrew steps, and the
+simulation. On prereleases check the private upgrade matrix as well. Check
 for cancelled jobs, empty outputs, expired artifacts and pending environment
 approvals. A green summary alone cannot authorize a draft. Re-run **all**
 jobs for incomplete CI evidence or missing outputs. GitHub copies earlier
@@ -747,7 +752,11 @@ Select **Actions → CI → Run workflow**, choose `main` or a development
 branch and verify the run's SHA. Equivalently, run
 `gh workflow run ci.yml --repo ziflex/sweep --ref main` with the desired
 branch in place of `main`. Check full Miri, both sanitizer results, all
-Homebrew and package targets and **Release draft rehearsal**. The same
+Homebrew and package targets and **Release draft rehearsal**. Before a
+stable tag, use the stable manifest version and require a successful
+**Test package** step with the expected digest on each of the three
+platforms. A skipped check, ordinary PR or push provides no release
+evidence. The same
 rehearsal runs nightly. With [package transfer](#package-transfer) configured,
 a run on `main` decrypts and assembles the actual archives. A missing or
 mismatched key stops this run.
@@ -799,8 +808,10 @@ mise exec github:ziflex/sweep@VERSION -- sweep version
 **A maintainer distributes an update by merging its formula PR into
 `main`.** Publishing a stable GitHub Release starts the
 [Homebrew workflow](../.github/workflows/homebrew.yml) in `ziflex/sweep`.
-It installs and tests the published archive on each of the three platforms.
-Only if all three pass does it open one ready-for-review PR
+Each native package runner has already installed a loopback copy of its
+final archive. One Ubuntu job checks the public downloads and proves they
+match those installs. This drops direct testing of Homebrew fetching from
+GitHub on each native host. Only after verification does it open one PR
 changing only `Formula/sweep.rb`. The first merge makes the
 [tap](../README.md#homebrew) available. The explicit
 repository URL points Homebrew here instead of `ziflex/homebrew-sweep`.
@@ -812,8 +823,8 @@ repository URL points Homebrew here instead of `ziflex/homebrew-sweep`.
 | Linux, arm64 | `sweep-VERSION-aarch64-unknown-linux-gnu.tar.gz` |
 
 The one formula names all three archives with their own URL and SHA-256.
-Every job renders the same bytes. Each branch requires its architecture, so
-Homebrew refuses any other system before it downloads anything. An Intel Mac
+Each branch requires its architecture, so Homebrew refuses any other
+system before it downloads anything. An Intel Mac
 still sees the Apple silicon URL next to that requirement. Homebrew loads a
 formula for every system when it checks a tap, and one without a URL there
 fails on all of them. `brew style` flags `url` inside `on_macos` as a
@@ -830,7 +841,9 @@ available even if validation or PR creation fails.
   The workflow never approves or merges. Keep the default token read-only.
   Allow the proposal job to create `automation/homebrew/vX.Y.Z` branches
   with `contents: write`, manage PRs with `pull-requests: write` and read
-  validation results with `actions: read`. It uses only `GITHUB_TOKEN`.
+  validation results with `actions: read` and provenance with
+  `attestations: read`. It uses only `GITHUB_TOKEN`. Permissions apply to
+  the entire job. Only the trusted proposal code makes write requests.
 - When the built-in token opens, updates or reopens a PR, GitHub can
   [hold the PR workflows for approval](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow).
   A collaborator with write access should inspect the diff and select
@@ -844,7 +857,7 @@ available even if validation or PR creation fails.
   enforce those rules or invalidate an old green check when the base moves.
 - Read the PR's version change, release link, peeled commit and tested `main`
   revision. Check the table's three archive names and digests against the
-  release and open its three validation jobs. Confirm the single
+  release. Open its three native jobs and the Ubuntu verification. Confirm the single
   formula diff and the latest passing check before merging. If only
   unrelated files advanced, use **Update branch** with a merge commit to
   retain the original proposal, then review the new run. Automation leaves
@@ -852,57 +865,70 @@ available even if validation or PR creation fails.
 
 ### What automation checks
 
-1. **Resolve.** Drafts and prereleases are ineligible. One read-only job
-   checks out `main` without persisting credentials. The
-   [verifier](../scripts/release_homebrew.py) checks the release ID,
-   stable tag and peeled commit. The package version comes from that
-   commit's Cargo manifest, even when `main` has moved to a prerelease.
-   The release must hold exactly the [four assets](#unsigned-github-release),
-   found by name in any order. The job fixes the `main` SHA for the run and a
-   digest, the **proof**, that binds it to the release ID, version, tag commit,
-   the IDs, sizes and digests of all four assets, and the rendered Ruby.
-2. **Validate on each platform.** Three read-only jobs run on the
-   [package runners](../.github/workflows/package.yml), at most two at a time.
-   Each looks the release up again and stops if the proof differs. It
-   downloads its own archive and `SHA256SUMS`, verifies GitHub's digests of
-   both and requires every checksum row to equal GitHub's digest for that
-   archive. The [archive and executable gates](#archive-contract) then
-   inspect the package, its notices and the revision in its guide.
-   `gh attestation verify` must then find valid
-   [build provenance](#build-provenance) for both files: signed for this
-   repository by its release workflow, at this tag and commit, on a hosted
-   runner. The job can read attestations and nothing else beyond contents.
-   The [native test](../scripts/homebrew_smoke.py) has no token. On a
-   disposable runner of that platform it installs the exact formula from a
-   private Git tap. It checks the URL and checksum that Homebrew selects, for
-   this platform and for every other system Homebrew knows, then the linked
-   program, installed bytes, license, notices, version, commit and platform.
-   `brew test` exercises version, help and a synthetic JSON scan. The test
-   uninstalls and untaps. Its step name records the platform and the proof.
-3. **Propose.** The [proposal job](../scripts/homebrew_pr.py) starts from
-   the tested SHA, regenerates the proof and fetches current `main` with
-   full history. Before any write, it reads the triggering run and attempt
-   from GitHub. Each platform must have exactly one completed, successful
-   job with one successful test of the same proof. A missing, repeated,
-   skipped, cancelled, failed or incomplete result stops the proposal.
+1. **Install during packaging.** For a stable version each existing
+   [package job](../.github/workflows/package.yml) checks its target,
+   checkout, original record, archive name, size and SHA-256. The
+   [native test](../scripts/homebrew_smoke.py) uses no token. It serves
+   byte-identical archive bytes on loopback and loads a private tap. The
+   production renderer uses the real checksum for this host and the SHA-256
+   of each unavailable archive's name for the other two. Only the local
+   URL changes. The copy, private checksum file and tap stay off the
+   transfer path. Homebrew must select the correct URL and checksum for
+   every known system. The test checks the link, installed bytes, license,
+   notices, version, commit and platform. `brew test` checks version, help
+   and a JSON fixture scan. Uninstall, untap and rechecking the original
+   record and archive must succeed before the independent record digest
+   goes to simulation and the draft writer.
 
-   On a partial retry GitHub gives earlier successes new job IDs and the
-   new attempt number, but keeps their original job and test times. For
-   each such result, the verifier follows the same platform back one
-   attempt at a time within this run. Every copy must match the original
-   proof, successful outcomes and both start and finish times for the job
-   and test. The original job must have run in its own attempt. Another
-   platform may have failed there. A gap, an intervening failure for this
-   platform or ambiguous timing stops the proposal. The verifier reads at
-   most 50 earlier attempts and needs none for a fully fresh matrix.
+   The successful step name includes the target, archive digest and a
+   digest over target, name, size, SHA-256, version, revision and the
+   formula before the loopback URL substitution. In public verification,
+   restoring just the two stand-in checksum lines must reproduce those
+   exact formula bytes. A change to install logic requires fresh native
+   qualification. The draft job records a second digest after upload,
+   covering the release ID, version, revision and all four names, asset
+   IDs, sizes and checksums. This distinguishes a replacement even when
+   its bytes are identical.
 
-   The summary and PR distinguish fresh and reused tests and link to
-   each actual execution with its attempt number. The signed proposal
-   records the tested `main` revision and the run and attempt that
-   supplied the complete matrix. If the open PR uses different evidence,
-   the summary lists the triggering validation and the signed proposal's
-   tests separately. The proposal job runs neither the release program
-   nor the proposed Ruby.
+2. **Verify public downloads.** One Ubuntu x86-64 job checks out full
+   `main` history once without persisting credentials. The
+   [verifier](../scripts/release_homebrew.py) requires a published stable
+   release, peels the tag and checks the package name and version in that
+   commit's Cargo manifest. The proof in the public verification step
+   binds the checked-out `main`, tag commit, version, release ID, all four
+   asset IDs, sizes and digests, and the production Ruby. Names and URLs
+   must match the canonical set. The job downloads all four files once
+   into a fresh directory. It checks sizes, GitHub digests, all checksum
+   rows, [archive contents and executable formats](#archive-contract),
+   architecture and embedded revision. Downloaded files are data only.
+
+   `gh attestation verify` must verify all four files for the hosted
+   Release workflow at that tag and commit. The
+   [evidence verifier](../scripts/homebrew_evidence.py) takes the run and
+   attempt from the verified SLSA invocation for the four subjects. Only
+   one successful invocation may have confirmed this draft. Its package
+   jobs must each contain the successful test of the exact public bytes.
+   A green run for the commit alone proves nothing about these downloads.
+
+   On a partial Release retry GitHub can copy a successful job with a new
+   ID. The verifier follows it back one attempt at a time in that run.
+   Every copy must match both the job and test intervals, proof and
+   successful results. It stops at the execution in its own attempt, even
+   if a different target failed there. A gap, conflicting history,
+   ambiguous timing or more than 50 prior attempts stops verification.
+   This evidence survives expiration of the encrypted artifacts. It still
+   requires the original Actions history and signed provenance.
+
+3. **Propose.** The [proposal script](../scripts/homebrew_pr.py) checks
+   the successful public verification step of this Homebrew attempt.
+   The enclosing job can still be running or have failed later while
+   opening the PR. The signed proposal pins the proof, both workflow runs
+   and attempts and the job links. The summary and PR link the actual
+   native executions separately from Ubuntu's public verification. A
+   later retry cannot reinterpret a signed branch. The job rechecks
+   release identity, current `main`, tooling and the tap before writing.
+   It never runs a downloaded program, proposed Ruby or PR code.
+
    A private Git index and GitHub must agree on the tree, with one regular
    `100644` formula matching the validated bytes. The job only creates a
    new branch, never updates an existing ref or pushes to `main`. The
@@ -914,11 +940,11 @@ available even if validation or PR creation fails.
    from `main` and reads the PR head as Git objects. It checks the actual
    diff from the common ancestor, file mode, the whole file against bytes
    regenerated from fresh release metadata, version order, current base and
-   the three native tests. It rebuilds the evidence from GitHub starting
-   at the run and attempt in the signed commit, even if a later retry
-   exists. Branch recovery and supersession use the same check. The PR
-   title and body must match the regenerated text. This host cannot run the
-   other platforms' branches, but an edit to any of them changes the bytes.
+   the three native tests. It downloads and verifies the four files again,
+   rebuilding the evidence from the pinned Release and Homebrew attempts,
+   even if a later retry exists. Branch recovery and supersession use
+   the same check. The PR title and body must match the regenerated text.
+   An edit to any platform branch changes the formula bytes.
    Only an isolated formula change skips the Rust, Miri
    and sanitizer jobs. Both Linux check names still resolve.
    Mixed or uncertain changes get the normal PR checks. Those checks
@@ -934,20 +960,25 @@ available even if validation or PR creation fails.
 Check the published release, current tap, proposal branch and PRs before
 retrying. These options apply only to the **Homebrew** workflow.
 
-- **Re-run failed jobs** after resolving a transient failure with unchanged
-  inputs. For example, if macOS missed a runner after both Linux tests
-  passed, only macOS needs to install again. If just the proposal failed,
-  all three native successes can be reused. Check the summary for the
-  original jobs and attempts.
-- **Re-run all jobs** to test every platform again if GitHub cannot verify
-  a copied result before the proposal branch is created. A failed current
-  test must pass on retry before the proposal can proceed.
-- **Start a new run on updated `main`** if validation tooling changed,
-  the release event used an older workflow from its tag, or the run was
-  missed. Choose **Actions → Homebrew → Run workflow** on `main` with the
-  exact published tag, or replace the example tag below. All three tests
-  must run again. A new run cannot reuse results from another run or
-  replace an existing proposal branch.
+- **Transient failure or PR creation denied (HTTP 403).** Check the
+  [repository permissions](#maintainer-setup-and-review) with a
+  maintainer. Leave the bot branch intact. Re-run the failed job or start
+  a new Homebrew run on `main` with the exact tag. Ubuntu verifies all
+  four files again, checks the original evidence and reuses an intact
+  branch. Even a full Homebrew rerun requires no builds, native installs
+  or macOS runners. A failed native Release check cannot be repaired here.
+- **Legacy releases including v0.1.0.** Their two-version rehearsal
+  covered private packages. Only the old post-publication matrix tested
+  their public downloads. An existing signed proposal needs those original
+  Homebrew jobs and unchanged tooling. If #135 is still open, review and
+  merge it first if accepting that version, then merge the workflow change.
+  Otherwise hold it for maintainer review. Once tooling changes, stop.
+  Never treat a legacy tag as qualified by the new package checks or
+  dispatch the new workflow to retrofit them. Qualify a new version.
+- **Missed event or stale checkout.** Inspect existing branches first.
+  For a release with package evidence and no stale proposal, use
+  **Actions → Homebrew → Run workflow** on `main` with the exact stable
+  tag, or replace the example tag below.
 
 ```sh
 gh workflow run homebrew.yml --repo ziflex/sweep --ref main -f tag=v0.10.0
@@ -1012,7 +1043,7 @@ checksum and fixture controls, and `python3 -B scripts/test_homebrew_pr.py`
 for bare Git remotes, simulated GitHub responses and PR checks.
 
 The Homebrew rehearsal runs during nightly and manual **CI** runs and
-on gated release tags, one platform at a time.
+on gated prerelease tags, one platform at a time.
 To test a branch before merging, select
 **Actions → CI → Run workflow** and choose the branch.
 
@@ -1026,9 +1057,10 @@ checksum rejection, recovery, installation, `brew update`, upgrade, tests
 of both versions, uninstall and untap. This rehearsal creates no GitHub
 release, tag or PR and uploads no package.
 
-A passing rehearsal covers real packages of its own platform, with stand-in
-checksums for the other two. It does not show that a published release
-installs. Only the Homebrew workflow does that.
+The upgrade rehearsal uses private versions. A stable CI checkout also
+rehearses the single-archive test in each package job. Only the stable
+tag's package tests and the public verification together establish the
+link to the shipped bytes.
 
 ## Qualifying a trusted download
 

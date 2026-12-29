@@ -7,15 +7,21 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
 import io
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import draft_smoke
+import homebrew_evidence as evidence
+import release_draft as draft
+import test_release_homebrew as fixtures
 import homebrew_pr as pr
 import release_archive as archive
 import release_homebrew as brew
@@ -30,6 +36,14 @@ def release(version):
     return brew.Release(version, identity[:40], int(identity[:6], 16), (
         *((index, 1000 + index, value) for index, value in enumerate(digests.values(), 1)),
         (4, len(sums), sha256(sums))))
+
+
+def legacy_release():
+    return brew.Release("0.1.0", "5b6734ba0d967a6d96caab5527f31cbcc81c49a4", 500309328, (
+        (955980732, 1909247, "a9837935e8b4bf55497f7a59ca3cfc48003c3832d368247a69020def0e99f38c"),
+        (955980743, 2021365, "685051f7c0bab62887d24a7770ab305e3f0037aa18fc3980ef63914488f5fd57"),
+        (955980733, 2109810, "af6c1643ab8f64f1d6d8ebac151a7b0997914ed04476fd9935a4018d306caacf"),
+        (955980731, 324, "6bb46cb7042d9a0eb6c5d3f4668f01d13fc4cca315251f35a5dc7fadcc22d2b2")))
 
 
 def changed_formula(version, target):
@@ -70,6 +84,38 @@ def workflow_run(run, count, event, version, revision, proof):
             for n in range(1, count + 1)}
 
 
+def release_run(run, count, value):
+    attempts = workflow_run(run, count, "release", value.version, value.revision, "")
+    for n, record in attempts.items():
+        record.update(event="push", path=evidence.RELEASE, workflow_id=12345,
+                      status="completed", conclusion="success")
+        jobs = record["jobs"]
+        jobs[0].update(name="tag")
+        for target, job in zip(TARGETS, jobs[1:4], strict=True):
+            _, size, digest = value.pins[archive.archive_name(value.version, target)]
+            binding = brew.binding(value.version, value.revision, target, size, digest)
+            job.update(name=evidence.PACKAGE + target.triple)
+            job["steps"][-1].update(name=evidence.NATIVE + target.triple + " " + binding)
+        receipt = evidence.receipt(value.version, value.revision, value.release_id, value.pins)
+        jobs[-1].update(name="draft", status="completed", conclusion="success",
+                        started_at=timestamp(n, 150), completed_at=timestamp(n, 200),
+                        steps=[dict(name=name, status="completed", conclusion="success") for name in
+                               ("Attest the three archives and SHA256SUMS", "Confirm draft " + receipt)])
+    return attempts
+
+
+def public_run(run, count, event, value, source, proof):
+    revision = value.revision if event == "release" else source
+    attempts = workflow_run(run, count, event, value.version, revision, proof)
+    for record in attempts.values():
+        jobs = record["jobs"]
+        job = jobs[-1]
+        job.update(steps=[dict(jobs[1]["steps"][-1], name=evidence.PUBLIC + proof)],
+                   completed_at=None)
+        record.update(jobs=[job])
+    return attempts
+
+
 class Remote(unittest.TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
@@ -91,6 +137,10 @@ class Remote(unittest.TestCase):
         self.pulls = {}
         self.comments = {}
         self.runs = {}
+        self.public = {}
+        self.attested = {}
+        self.enterContext(patch.object(evidence, "api", self.api))
+        self.enterContext(patch.object(evidence, "verify_public", lambda value: self.attested[value.version]))
         self.lookups = []
         self.releases = {"v" + v: release(v) for v in ("0.8.0", "0.9.0", "0.10.0", "1.0.0")}
         self.writes = []
@@ -123,18 +173,30 @@ class Remote(unittest.TestCase):
         git(self.repo, "checkout", "-q", "--detach", pr.fetch(self.repo, MAIN))
 
     def propose(self, version="0.9.0", event="release", *, validated=None, attempt=1, change=None,
-                run=None):
+                run=None, public_change=None):
         value = self.releases["v" + version]
         source = rev(self.repo, "HEAD")
         proof = (validated or value).proof(source)
         revision = value.revision if event == "release" else source
         if run is None:
             run = str(len(self.runs) + 1)
-            self.runs[run] = workflow_run(run, attempt, event, version, revision, proof)
+            self.runs[run] = release_run(run, attempt, value)
+        public = str(int(run) + 10000)
+        self.public.setdefault(public, {})[attempt] = public_run(
+            public, attempt, event, value, source, proof)[attempt]
+        if public_change:
+            public_change(self.public[public][attempt])
+        invocation = f"{run}/{attempt}"
+        # One Release per version, regardless of the number of Homebrew retries.
+        known = any(p["head"]["ref"] == PREFIX + version for p in self.pulls.values())
+        if version not in self.attested or (not known and not git(
+                self.remote, "branch", "--list", PREFIX + version)):
+            self.attested[version] = [invocation]
         if change:
             change(self.runs[run])
         with chdir(self.repo), patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=MAIN,
-                GITHUB_RUN_ID=run, GITHUB_RUN_ATTEMPT=str(attempt),
+                GITHUB_RUN_ID=public, GITHUB_RUN_ATTEMPT=str(attempt),
+                ATTESTED_RUNS=json.dumps(self.attested[version]),
                 RELEASE_ID=str(value.release_id), GITHUB_SHA=revision,
                 RELEASE_TAG="v" + version, VALIDATED_PROOF=proof), \
                 patch.object(sys, "argv", ["homebrew_pr.py", "--propose"]):
@@ -194,13 +256,15 @@ class Remote(unittest.TestCase):
                         parents=[dict(sha=s) for s in parents.split()],
                         commit=dict(message=message, verification=verification))
         if path.startswith("actions/runs/"):
-            self.lookups.append(path)
             match = re.fullmatch(r"actions/runs/(\d+)/attempts/(\d+)(/jobs\?per_page=100)?", path)
             self.assertIsNotNone(match, path)
             run, attempt, listing = match.groups()
-            if int(attempt) not in self.runs[run]:
+            histories = self.public if run in self.public else self.runs
+            if histories is self.runs:
+                self.lookups.append(path)
+            if int(attempt) not in histories[run]:
                 raise subprocess.CalledProcessError(1, "history unavailable")
-            record = self.runs[run][int(attempt)]
+            record = histories[run][int(attempt)]
             if listing:
                 return dict(total_count=len(record["jobs"]), jobs=record["jobs"])
             return {key: value for key, value in record.items() if key != "jobs"}
@@ -265,6 +329,119 @@ class Remote(unittest.TestCase):
                     head=dict(ref=branch, sha=sha, repo=dict(full_name=REPO)))
             return self.pulls[number]
         self.fail(path)
+
+
+class Publication(Remote):
+    def test_install_through_draft_denied_pr_two_retries_and_independent_review(self):
+        # Real package formats, HTTP copies, disposable taps and Git objects.
+        # Stand-ins for brew, installed commands, GitHub, signatures and curl.
+        artifacts = self.lab / "artifacts"
+        bindings = {}
+        for target in TARGETS:
+            path = fixtures.candidate(artifacts / (draft.ARTIFACT + target.triple), target)
+            runner = fixtures.Native(self.lab / target.triple, target, path)
+            bindings[target] = runner.qualify(self.output)
+            self.assertEqual(runner.calls.count("install"), 1)
+            self.assertEqual(runner.calls[-4:], ["test", "uninstall", "untap", "tap"])
+            self.assertEqual(set(path.parent.iterdir()), {path, path.parent / archive.RECORD})
+        qualified = dict(row.split("=") for row in self.output.read_text().splitlines())
+        version, revision, tag = fixtures.VERSION, fixtures.REVISION, fixtures.TAG
+        assembly = draft.assemble(artifacts, self.lab / "release", REPO, version, revision, qualified)
+        simulated = draft_smoke.Simulation(tag, revision)
+        draft.draft(draft.GitHub(REPO, simulated), assembly)
+        with patch.object(brew, "api", draft_smoke.homebrew_api(simulated.publish(), revision, version)):
+            value = self.releases[tag] = brew.published(tag, event=False)
+        self.runs["1"] = release_run("1", 1, value)
+        for job, target in zip(self.runs["1"][1]["jobs"][1:4], TARGETS, strict=True):
+            self.assertEqual(job["steps"][-1]["name"], f"Test package {target.triple} {bindings[target]}")
+
+        downloads = []
+        real = subprocess.run
+
+        def tools(args, **options):
+            if args[0] == "curl":
+                name = args[-2].name
+                self.assertEqual(args[-1], brew.url(version, name))
+                downloads.append(name)
+                shutil.copyfile(assembly.directory / name, args[-2])
+                return subprocess.CompletedProcess(args, 0)
+            if args[0] == "gh":
+                self.assertEqual(args[1:3], ["attestation", "verify"])
+                return subprocess.CompletedProcess(args, 0, fixtures.provenance(value, 1, 1))
+            return real(args, **options)
+
+        with patch("subprocess.run", tools), patch.object(evidence, "verify_public", brew.verify_public):
+            self.deny.add("pulls")
+            for attempt in (1, 2, 3):
+                self.attested[version] = brew.verify_public(value)
+                if attempt == 1:
+                    with self.assertRaisesRegex(Failure, "403"):
+                        self.propose(version, run="1")
+                    self.deny.clear()
+                    head = rev(self.remote, "refs/heads/" + PREFIX + version)
+                    self.public["10001"][1]["jobs"][0].update(status="completed", conclusion="failure")
+                else:
+                    self.propose(version, run="1", attempt=attempt)
+                    self.assertEqual(self.pulls[1]["head"]["sha"], head)
+                self.assertEqual(downloads, archive.asset_names(version) * attempt)
+            self.assertEqual(self.check(), "only=true\n")
+            self.assertEqual(downloads, archive.asset_names(version) * 4)
+        self.assertEqual(self.writes, ["git/trees", "git/commits", "git/refs", "pulls", "pulls"])
+        self.assertEqual(len(self.pulls), 1)
+        self.assertIn("Ubuntu public verification 10001, attempt 1", self.pulls[1]["body"])
+
+    def test_block_before_first_write_on_changes_during_verification(self):
+        value = self.releases["v0.9.0"]
+        for field in ("release_id", "assets", "revision"):
+            change = {"release_id": 945, "assets": (*value.assets[:3], (999, *value.assets[3][1:])),
+                      "revision": "b" * 40}
+            def replace_release():
+                self.releases["v0.9.0"] = replace(value, **{field: change[field]})
+            self.before["pulls?state=open&per_page=100"] = replace_release
+            with self.subTest(field=field), self.assertRaisesRegex(Failure, "release changed"):
+                self.propose()
+            self.releases["v0.9.0"] = value
+            self.assertFalse(self.writes)
+
+    def test_missing_public_output_stops_before_writes(self):
+        with patch.object(pr.json, "loads", side_effect=ValueError), self.assertRaisesRegex(
+                Failure, "public verification output"):
+            self.propose()
+        self.assertFalse(self.writes)
+
+    def test_wrong_public_step_or_release_confirmation(self):
+        for change in (dict(status="in_progress"), dict(conclusion="failure"),
+                       dict(conclusion="skipped"), dict(name="Verify public assets " + "f" * 64)):
+            with self.subTest(change=change), self.assertRaisesRegex(Failure, "Verify public assets"):
+                self.propose(public_change=lambda record: record["jobs"][0]["steps"][0].update(change))
+        for change in (dict(conclusion="skipped"), dict(name="Confirm draft " + "a"*64)):
+            with self.subTest(change=change), self.assertRaisesRegex(Failure, "Confirm draft"):
+                self.propose(change=lambda records: records[1]["jobs"][-1]["steps"][-1].update(change))
+        self.assertFalse(self.writes)
+
+    def test_unrelated_green_run_cannot_supply_the_attested_invocation(self):
+        value = release("0.9.0")
+        self.runs["7"] = release_run("7", 1, value)
+        self.runs["8"] = release_run("8", 1, value)
+        with self.assertRaisesRegex(Failure, "ambiguous"):
+            evidence.draft_origin(value, ["7/1", "8/1"])
+        self.runs["7"][1]["conclusion"] = "failure"
+        with self.assertRaisesRegex(Failure, "missing"):
+            self.propose(run="7")
+        self.assertFalse(self.writes)
+        self.propose(run="8")
+        self.attested[value.version] = ["7/1"]
+        with self.assertRaisesRegex(Failure, "no longer attested"):
+            self.check()
+
+    def test_unqualified_install_logic_never_proposed(self):
+        original = brew.formula
+        def changed(*args):
+            return original(*args).replace(b'bin.install "sweep"', b'bin.install "other"')
+        self.runs["1"] = release_run("1", 1, release("0.9.0"))
+        with patch.object(brew, "formula", changed), self.assertRaisesRegex(Failure, "native validation"):
+            self.propose(run="1")
+        self.assertFalse(self.writes)
 
 
 class Baseline(Remote):
@@ -457,7 +634,7 @@ class Evidence(Remote):
     """The pinned attempt must account for three successful native executions."""
 
     def job(self, jobs, target):
-        found, = [job for job in jobs if job["name"] == f"validate ({target.triple})"]
+        found, = [job for job in jobs if job["name"] in (evidence.PACKAGE + target.triple, f"validate ({target.triple})")]
         return found
 
     def carry(self, attempts, number, *targets):
@@ -467,7 +644,7 @@ class Evidence(Remote):
             copy = self.job(attempts[number]["jobs"], target)
             copy.update(deepcopy(old), id=copy["id"], run_attempt=number)
 
-    def refuse(self, change, reason="native validation"):
+    def refuse(self, change, reason="native validation|duplicate job identity"):
         self.refuse_attempt(1, lambda attempts: change(attempts[1]["jobs"]), reason)
 
     def refuse_attempt(self, attempt, change, reason):
@@ -533,7 +710,7 @@ class Evidence(Remote):
         self.propose(attempt=2, change=fail_first)
         pull = self.pulls[1]
         message = git(self.remote, "show", "-s", "--format=%B", pull["head"]["sha"]).decode()
-        self.assertIn(f"Validated {self.main} in 1/2", message)
+        self.assertIn(f"Validated {self.main} in 10001/2", message)
         for target in TARGETS:
             job = self.job(self.runs["1"][2]["jobs"], target)
             self.assertIn(f"/actions/runs/1/job/{job['id']})", pull["body"])
@@ -546,11 +723,7 @@ class Evidence(Remote):
         run = "52343041129"
         source = "12f99ce56d8d70327b769731971052559dd7d3eb"
         proof = "3011c4730a59aebe3dc36ef23de567ebe6ad4d5443fa98409603c34ccdf80339"
-        value = brew.Release("0.1.0", "5b6734ba0d967a6d96caab5527f31cbcc81c49a4", 500309328, (
-            (955980732, 1909247, "a9837935e8b4bf55497f7a59ca3cfc48003c3832d368247a69020def0e99f38c"),
-            (955980743, 2021365, "685051f7c0bab62887d24a7770ab305e3f0037aa18fc3980ef63914488f5fd57"),
-            (955980733, 2109810, "af6c1643ab8f64f1d6d8ebac151a7b0997914ed04476fd9935a4018d306caacf"),
-            (955980731, 324, "6bb46cb7042d9a0eb6c5d3f4668f01d13fc4cca315251f35a5dc7fadcc22d2b2")))
+        value = legacy_release()
         self.assertEqual(value.proof(source), proof)
         records = self.runs[run] = workflow_run(run, 2, "workflow_dispatch", value.version, source, proof)
         records[1].update(run_started_at="2026-12-28T17:02:31Z", conclusion="failure")
@@ -569,11 +742,42 @@ class Evidence(Remote):
         self.carry(records, 2, LINUX_X86_64, LINUX_ARM64)
         self.job(records[2]["jobs"], LINUX_X86_64)["id"] = 161903187199
         self.job(records[2]["jobs"], LINUX_ARM64)["id"] = 161903188765
-        links = pr.native_check(value, source, run, "2").links
+        links = evidence.Evidence().check(value, source, run, "2").links
         for target, number, job_id, *_ in executions:
             self.assertIn(f"/actions/runs/{run}/job/{job_id})", links[target])
             self.assertIn(f"attempt {number}", links[target])
         self.assertEqual(len(self.lookups), 4)
+
+    def test_legacy_52431933801_and_pr_135_keep_the_original_public_matrix(self):
+        run = "52431933801"
+        source = "e1e34f3e86049c38c40fc417bbf0774273e815f6"
+        head = "6ae10bd1eb346ea8935f2c29074957c0b3a377de"
+        value = legacy_release()
+        proof = "77930821ee032fdfb4412a94b19fca114df8de78b8be9f68c10ef7c421bf145e"
+        self.assertEqual(value.proof(source), proof)
+        attempts = self.runs[run] = workflow_run(run, 2, "workflow_dispatch", value.version, source, proof)
+        for target, job_id in zip(TARGETS, (162193453608, 162193453551, 162193453558), strict=True):
+            self.job(attempts[1]["jobs"], target).update(id=job_id)
+        # PR creation was denied after the branch existed. The signed
+        # proposal kept attempt 1, even after GitHub copied all three jobs.
+        attempts[1]["jobs"][-1].update(status="completed", conclusion="failure")
+        self.carry(attempts, 2, *TARGETS)
+        verified = evidence.Evidence().check(value, source, run, "1")
+        text = pr.description(value, None, head, verified)
+        self.assertEqual(text["title"], "Homebrew · First install of Sweep 0.1.0")
+        self.assertEqual(text["body"].count("fresh in attempt 1"), 3)
+        self.assertIn("162193453608", text["body"])
+        self.assertNotIn("loopback", text["body"])
+        with self.assertRaisesRegex(Failure, "one Ubuntu"):
+            evidence.Evidence().check(value, source, run, "1", trigger=("workflow_dispatch", source))
+        for n in range(4):
+            early = str(100 + n)
+            records = self.runs[early] = workflow_run(early, 1, "workflow_dispatch",
+                                                     value.version, source, proof)
+            self.job(records[1]["jobs"], MACOS).update(conclusion="cancelled", steps=[])
+            with self.assertRaisesRegex(Failure, "native validation"):
+                evidence.Evidence().check(value, source, early, "1")
+        self.assertFalse(self.writes)
 
     def partial_retry(self, fresh):
         def retry(attempts):
@@ -611,7 +815,7 @@ class Evidence(Remote):
                 self.job(records[n]["jobs"], LINUX_X86_64).update(conclusion="failure")
             self.carry(records, 2, LINUX_ARM64)
             self.carry(records, 3, LINUX_ARM64, MACOS)
-            records[3]["jobs"][-1].update(status="completed", conclusion="failure")
+            records[3].update(conclusion="failure")
             self.carry(records, 4, *TARGETS)
 
         self.propose(attempt=4, change=retries)
@@ -641,12 +845,12 @@ class Evidence(Remote):
         # for the already signed branch.
         before = self.writes.copy()
         with patch.dict(records, {2: records[2]}, clear=True), \
-                self.assertRaisesRegex(Failure, f"{MACOS.triple}.*signed proposal.*maintainer review") as error:
+                self.assertRaisesRegex(Failure, f"{MACOS.triple}.*maintainer review") as error:
             self.propose(event="workflow_dispatch")
         self.assertNotIn("Re-run all jobs", str(error.exception))
         self.assertEqual(self.writes, before)
         value = release("0.9.0")
-        records[3] = workflow_run("1", 3, "release", value.version, value.revision, value.proof(self.main))[3]
+        records[3] = release_run("1", 3, value)[3]
         self.carry(records, 3, *TARGETS)
         self.summary.write_text("")
         self.propose(run="1", attempt=3)
@@ -657,8 +861,10 @@ class Evidence(Remote):
         self.assertIn("reused from attempt 1", self.pulls[1]["body"])
         triggered, signed = self.summary.read_text().split("### Signed proposal")
         self.assertIn("Triggering validation", triggered)
-        self.assertIn("/actions/runs/1/attempts/3)", triggered)
-        self.assertEqual(triggered.count("reused from"), 3)
+        self.assertIn("Ubuntu public verification 10001, attempt 3", triggered)
+        self.assertIn("Ubuntu public verification 10001, attempt 2", signed)
+        self.assertIn("/actions/runs/1/attempts/2)", triggered)
+        self.assertEqual(triggered.count("reused from"), 1)
         self.assertIn("/actions/runs/1/attempts/2)", signed)
         for target in TARGETS:
             row, = [line for line in signed.splitlines() if target.title in line]
@@ -695,7 +901,7 @@ class Evidence(Remote):
                 corrupt(self.job(records[2]["jobs"], LINUX_X86_64))
 
             with self.subTest(case=case):
-                self.refuse_attempt(2, retry, "native validation")
+                self.refuse_attempt(2, retry, "native validation|job identity")
         self.assertFalse(any("/attempts/1" in path for path in self.lookups))
 
     def broken_history(self, change):
@@ -704,7 +910,7 @@ class Evidence(Remote):
             self.carry(records, 3, MACOS)
             change(records)
 
-        self.refuse_attempt(3, corrupt, f"{MACOS.triple}.*Re-run all jobs")
+        self.refuse_attempt(3, corrupt, f"{MACOS.triple}.*maintainer review")
 
     def test_each_historical_row_must_be_the_same_successful_execution(self):
         other = f"Test formula {MACOS.triple} {'0' * 64}"
@@ -759,7 +965,7 @@ class Evidence(Remote):
         }.items():
             with self.subTest(case=case):
                 self.broken_history(change)
-        with patch.object(pr, "MAX_CARRY_OVERS", 1):
+        with patch.object(evidence, "MAX_CARRY_OVERS", 1):
             self.lookups.clear()
             self.broken_history(lambda records: None)
             self.assertEqual(len(self.lookups), 4)
@@ -787,7 +993,7 @@ class Evidence(Remote):
             "reversed step": lambda job: job["steps"][-1].update(started_at=timestamp(1, 115)),
         }.items():
             with self.subTest(case=case):
-                self.refuse(lambda jobs: change(self.job(jobs, MACOS)), f"{MACOS.triple}.*Re-run all jobs")
+                self.refuse(lambda jobs: change(self.job(jobs, MACOS)), f"{MACOS.triple}.*maintainer review")
 
     def test_review_pins_partial_attempt_and_rebuilds_each_link(self):
         self.propose(attempt=2, change=lambda records: self.carry(records, 2, MACOS))
@@ -798,14 +1004,14 @@ class Evidence(Remote):
         self.assertEqual(self.check(), "only=true\n")
         self.assertFalse(any("/attempts/3" in path for path in self.lookups))
         job = self.job(records[1]["jobs"], MACOS)
-        for change, reason in ((dict(id=999), "edited"), (dict(conclusion="failure"), MACOS.triple),
+        for change, reason in ((dict(id=999), "signed evidence changed"), (dict(conclusion="failure"), MACOS.triple),
                                (dict(steps=[]), MACOS.triple),
                                (dict(completed_at=timestamp(1, 121)), MACOS.triple)):
             with self.subTest(change=change), patch.dict(job, change), \
                     self.assertRaisesRegex(Failure, reason):
                 self.check()
         with patch.dict(records, {2: records[2]}, clear=True), \
-                self.assertRaisesRegex(Failure, f"{MACOS.triple}.*signed proposal.*maintainer review") as error:
+                self.assertRaisesRegex(Failure, f"{MACOS.triple}.*maintainer review") as error:
             self.check()
         self.assertNotIn("Re-run all jobs", str(error.exception))
         pull = self.pulls[1]
@@ -838,7 +1044,7 @@ class Evidence(Remote):
                         self.assertRaisesRegex(Failure, "native validation"):
                     self.check()
         # The links in the text belong to the jobs that ran.
-        with patch.dict(self.job(jobs, MACOS), id=999), self.assertRaisesRegex(Failure, "edited"):
+        with patch.dict(self.job(jobs, MACOS), id=999), self.assertRaisesRegex(Failure, "signed evidence changed"):
             self.check()
 
     def test_run_of_another_workflow_or_repository(self):
@@ -846,10 +1052,10 @@ class Evidence(Remote):
         for change in (dict(path=".github/workflows/ci.yml"), dict(head_sha="b" * 40),
                        dict(id=999), dict(run_attempt=2), dict(repository=dict(full_name="other/sweep")),
                        dict(event="workflow_dispatch", head_branch="main"),
-                       dict(head_repository=dict(full_name="other/sweep")), dict(event="push")):
+                       dict(head_repository=dict(full_name="other/sweep")), dict(event="release")):
             def other(path, paginate):
                 found = get(path, paginate)
-                return found | change if path.endswith("/attempts/1") else found
+                return found | change if path.endswith("/attempts/1") and path.split("/")[2] in self.runs else found
 
             with self.subTest(change=change), patch.object(self, "get", other):
                 self.refuse(lambda jobs: None, "unexpected validation run")
@@ -1017,7 +1223,7 @@ class Lifecycle(Remote):
         with self.assertRaisesRegex(Failure, "confirm supersession"):
             self.propose("0.10.0")
         self.deny.clear()
-        self.runs["2"][1]["jobs"] = validation("0" * 64, 2, release("0.10.0").revision)
+        self.runs["2"][1]["jobs"][1]["steps"] = []
         with self.assertRaisesRegex(Failure, "native validation"):
             self.propose("0.10.0")
         self.assertEqual(self.pulls[1]["state"], "open")
@@ -1099,12 +1305,12 @@ class Review(Remote):
 
     def test_no_native_evidence_or_changed_assets(self):
         self.propose()
-        with patch.dict(self.runs["1"][1], jobs=validation("0" * 64, 1, release("0.9.0").revision)), \
+        with patch.dict(self.runs["1"][1]["jobs"][1], steps=[]), \
                 self.assertRaisesRegex(Failure, "native validation"):
             self.check()
         value = self.releases["v0.9.0"]
         self.releases["v0.9.0"] = replace(value, release_id=value.release_id + 1)
-        with self.assertRaisesRegex(Failure, "native validation"):
+        with self.assertRaisesRegex(Failure, "Verify public assets"):
             self.check()
 
     def test_updated_branch_keeps_evidence_but_blocks_automatic_closure(self):

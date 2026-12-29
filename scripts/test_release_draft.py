@@ -567,6 +567,7 @@ class Command(Release):
         summary = self.temp / "summary"
         summary.write_text("")
         env = {"GITHUB_REPOSITORY": REPO, "GITHUB_REF_NAME": TAG, "GITHUB_REF": f"refs/tags/{TAG}",
+               "GITHUB_OUTPUT": str(self.temp / "outputs"),
                "QUALIFIED": json.dumps(self.qualified), "GITHUB_STEP_SUMMARY": str(summary), **env}
         self.outputs += 1
         output = self.temp / f"command-{self.outputs}"
@@ -608,6 +609,16 @@ class Command(Release):
         draft, = self.github.releases
         self.assertEqual({asset["name"]: asset["digest"].removeprefix("sha256:")
                           for asset in draft["assets"]}, expected)
+        public = self.github.publish()
+        lookup = draft_smoke.homebrew_api(public, REVISION, VERSION)
+        with patch.object(release_homebrew, "api", lookup):
+            release = release_homebrew.published(TAG, event=False)
+        seen = (self.temp / "outputs").read_text()
+        self.assertEqual(seen, "receipt=" + release_draft.receipt(
+            VERSION, REVISION, release.release_id, release.pins) + "\n")
+        replaced = release.pins
+        replaced[SUMS] = (9999, *replaced[SUMS][1:])
+        self.assertNotIn(release_draft.receipt(VERSION, REVISION, release.release_id, replaced), seen)
 
     def test_the_draft_holds_the_attested_bytes(self):
         _, _, attested = self.step(self.github, "--assemble")

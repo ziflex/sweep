@@ -351,6 +351,11 @@ def draft(github, assembly):
     return release
 
 
+def receipt(version, revision, release_id, pins):
+    """Bind the uploaded draft, including GitHub IDs, to one Release attempt."""
+    return sha256(json.dumps([version, revision, release_id, pins], sort_keys=True).encode())
+
+
 def report(text):
     print(text, flush=True)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -393,6 +398,11 @@ def main():
         check_attested(args.attested, assembly)
         report(provenance(assembly))
         release = draft(GitHub(repo), assembly)
+        pins = {asset["name"]: (asset["id"], asset["size"], asset["digest"][7:])
+                for asset in release["assets"]}
+        if output := os.environ.get("GITHUB_OUTPUT"):
+            with open(output, "a") as stream:
+                print("receipt=" + receipt(version, revision, release["id"], pins), file=stream)
         report(f"Draft {release['id']} for {tag} holds exactly these "
                f"{len(assembly.assets)} files. Review and publish it by hand.")
     except Unfinished as error:

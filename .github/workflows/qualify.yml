@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       records-only: ${{ steps.mode.outputs.records-only }}
+      rehearse: ${{ steps.mode.outputs.rehearse }}
     steps:
       - id: mode
         shell: bash
@@ -37,7 +38,12 @@ jobs:
             workflow_dispatch:*) records=true ;;
             *) exit 1 ;;
           esac
+          rehearse=true
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            rehearse=false
+          fi
           echo "records-only=$records" >> "$GITHUB_OUTPUT"
+          echo "rehearse=$rehearse" >> "$GITHUB_OUTPUT"
 
   asan:
     needs: transfer
@@ -64,6 +70,7 @@ jobs:
 
   homebrew:
     needs: transfer
+    if: needs.transfer.outputs.rehearse == 'true'
     name: Homebrew ${{ matrix.target }} (two private packages, install, test, upgrade, uninstall)
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -114,6 +121,14 @@ jobs:
 
   draft:
     needs: [transfer, asan, homebrew, package]
+    # Only the stable tag omits the private upgrade matrix. A missing
+    # selector, failed job or any other skip must never reach simulation.
+    if: >-
+      !cancelled() && needs.transfer.result == 'success' &&
+      needs.asan.result == 'success' && needs.package.result == 'success' &&
+      ((needs.transfer.outputs.rehearse == 'true' && needs.homebrew.result == 'success') ||
+       (needs.transfer.outputs.rehearse == 'false' && github.event_name == 'push' &&
+        needs.homebrew.result == 'skipped'))
     outputs:
       qualified: ${{ steps.simulate.outputs.qualified }}
     name: Release draft rehearsal (simulated GitHub)
@@ -129,6 +144,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Require all three Homebrew rehearsals
+        if: needs.transfer.outputs.rehearse == 'true'
         env:
           HOMEBREW: ${{ toJSON(needs.homebrew.outputs) }}
         run: |

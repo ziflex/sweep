@@ -18,7 +18,9 @@ from threading import Thread
 import release_archive as archive
 from release_archive import (LINUX_ARM64, LINUX_X86_64, MACOS, SUMS, TARGETS, require,
                              sha256)
-from release_homebrew import FORMULA, REPO, formula, git, inspect_package, url
+from release_draft import checkout_identity
+from release_homebrew import (FORMULA, REPO, VERSION, binding, formula, git, inspect_package,
+                              native_digests, url)
 
 NAME = REPO + "/sweep"
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,8 +59,7 @@ def fixture_version(source, version):
 def complete_sums(directory, version, target):
     """SHA256SUMS as a release has it. Stand-in rows replace the other platforms."""
     name = archive.archive_name(version, target)
-    digests = {other: sha256(other.encode()) for other in archive.archive_names(version)}
-    digests[name] = sha256((directory / name).read_bytes())
+    digests = native_digests(version, target, sha256((directory / name).read_bytes()))
     (directory / SUMS).write_text(archive.sums_text(digests), encoding="ascii")
 
 
@@ -108,7 +109,8 @@ def smoke(lab, packages, rehearsal, target):
     (tap / "Formula").mkdir()
     home = lab / "home"
     home.mkdir()
-    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+    env = dict(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+               HOMEBREW_CACHE=str(home / "cache"), LANG="en_US.UTF-8",
                HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_ANALYTICS="1",
                HOMEBREW_NO_INSTALL_CLEANUP="1", HOMEBREW_NO_AUTOREMOVE="1",
                HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK="1",
@@ -126,25 +128,25 @@ def smoke(lab, packages, rehearsal, target):
     require(REPO not in brew("tap").splitlines() and not os.path.lexists(link)
             and not os.path.lexists(cellar), "need a clean disposable Homebrew runner")
     with ExitStack() as cleanup:
-        if rehearsal:
-            downloads = lab / "downloads"
-            server = serve(downloads, cleanup)
+        downloads = lab / "downloads"
+        server = serve(downloads, cleanup)
         for index, directory in enumerate(packages):
             path, = directory.glob(f"sweep-*-{target.triple}{target.suffix}")
             version = path.name.removeprefix("sweep-").removesuffix(
                 f"-{target.triple}{target.suffix}")
             digest, members, revision = inspect_package(directory, version, target)
             digests = archive.read_sums(directory / SUMS, version)
-            ruby, source = formula(version, digests), url(version, path.name)
-            if rehearsal:
-                # Only this host's package URL differs from a published formula.
-                source = f"{server}/{path.name}"
-                ruby = ruby.replace(url(version, path.name).encode(), source.encode())
-                served = downloads / path.name
-                shutil.copyfile(path, served)
-            else:
-                require(ruby == (directory / FORMULA).read_bytes(), "generated formula changed")
-            (tap / FORMULA).write_bytes(ruby)
+            require(digests == native_digests(version, target, digest), "unexpected checksum inputs")
+            ruby = formula(version, digests)
+            public = url(version, path.name).encode()
+            source = f"{server}/{path.name}"
+            require(ruby.count(public) == 1, "expected one package URL")
+            local = ruby.replace(public, source.encode())
+            require(local.replace(source.encode(), public) == ruby, "unexpected local formula change")
+            served = downloads / path.name
+            shutil.copyfile(path, served)
+            require(sha256(served.read_bytes()) == digest, "loopback archive differs")
+            (tap / FORMULA).write_bytes(local)
             git(tap, "add", FORMULA)
             commit(tap, f"Sweep {version}")
             if index == 0:
@@ -153,7 +155,9 @@ def smoke(lab, packages, rehearsal, target):
                 checkout = Path(brew("--repository", REPO))
             else:
                 brew("update")
-            require((checkout / FORMULA).read_bytes() == ruby, "tap formula mismatch")
+            require((checkout / FORMULA).read_bytes() == local, "tap formula mismatch")
+            if not rehearsal:
+                require((version, revision) == checkout_identity(), "wrong candidate revision")
             if rehearsal and not index:
                 served.write_bytes(b"damaged fixture")
                 try:
@@ -193,10 +197,54 @@ def smoke(lab, packages, rehearsal, target):
     print(f"Homebrew verification passed on {target.triple}")
 
 
+def identify(package, target):
+    """Pin the candidate before Homebrew and repeat after all cleanup."""
+    version, revision = checkout_identity()
+    path = package / archive.RECORD
+    require(path.is_file() and not path.is_symlink(), "missing qualification record")
+    data = path.read_bytes()
+    record = archive.read_record(data)
+    require(record["target"] == target.triple and record["version"] == version
+            and record["revision"] == revision == os.environ["GITHUB_SHA"], "wrong package identity")
+    name = archive.archive_name(version, target)
+    packed = archive.read_archive(package / name)
+    size, digest = len(packed), sha256(packed)
+    require(record["archive"] == dict(name=name, size=size, sha256=digest),
+            "archive differs from its original record")
+    proof = binding(version, revision, target, size, digest) if VERSION.fullmatch(version) else "prerelease"
+    return sha256(data), proof, version, name
+
+
+def qualify(package, target):
+    pinned = identify(package, target)
+    original, proof, version, name = pinned
+    require((original, proof) == (os.environ["ORIGINAL"], os.environ["BINDING"]),
+            "candidate changed before Homebrew")
+    if VERSION.fullmatch(version):
+        with tempfile.TemporaryDirectory() as tmp:
+            lab = Path(tmp)
+            local = lab / "candidate"
+            local.mkdir()
+            shutil.copyfile(package / name, local / name)
+            require(sha256((local / name).read_bytes()) == proof.split()[0], "candidate copy")
+            complete_sums(local, version, target)
+            smoke(lab, [local], False, target)
+    else:
+        print(f"Homebrew only distributes stable versions, keeping {version} archive checks")
+    require(identify(package, target) == pinned, "candidate changed during Homebrew")
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print(f"{target.triple}={original}", file=output)
+    if VERSION.fullmatch(version):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+            print(f"Homebrew installed and tested a loopback copy of `{name}` "
+                  f"at `{proof.split()[0]}`. Ubuntu checks public downloads separately.", file=summary)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--package", type=Path)
+    mode.add_argument("--identify", type=Path)
     mode.add_argument("--rehearse", action="store_true")
     parser.add_argument("--target", type=archive.target_of, required=True,
                         help="the platform this runner must have")
@@ -204,7 +252,13 @@ if __name__ == "__main__":
     require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "need a disposable GitHub-hosted runner")
     require(native_target() == args.target, "runner is not the expected platform")
-    with tempfile.TemporaryDirectory() as tmp:
-        lab = Path(tmp)
-        smoke(lab, packages(lab, args.target) if args.rehearse else [args.package],
-              args.rehearse, args.target)
+    if args.identify:
+        digest, proof, _, _ = identify(args.identify, args.target)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"digest={digest}\nbinding={proof}", file=output)
+    elif args.package:
+        qualify(args.package, args.target)
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            lab = Path(tmp)
+            smoke(lab, packages(lab, args.target), True, args.target)

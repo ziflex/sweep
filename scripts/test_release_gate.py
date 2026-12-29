@@ -220,7 +220,7 @@ class Workflows(unittest.TestCase):
         self.assertIn("fetch-depth: 0", tag)
         self.assertIn("permissions:\n      actions: read\n      contents: read\n", tag)
         self.assertIn("python3 -B scripts/release_gate.py", tag)
-        self.assertIn("qualify:\n    needs: tag\n", self.release)
+        self.assertIn("qualify:\n    name: Qualification\n    needs: tag\n", self.release)
         self.assertEqual(self.release.count("scripts/release_gate.py"), 1)
 
     def test_the_skipped_job_is_named_as_in_ci(self):

@@ -45,6 +45,7 @@ jobs:
           openssl x509 -noout <<<"$SWEEP_PACKAGE_CERT"
 
   qualify:
+    name: Qualification
     needs: tag
     uses: ./.github/workflows/qualify.yml
     # An environment secret reaches a called workflow only if the caller names it.
@@ -94,6 +95,7 @@ jobs:
         with:
           subject-path: ${{ runner.temp }}/attested/*
       - name: Verify the three packages again and create one draft of the attested bytes
+        id: upload
         env:
           GH_TOKEN: ${{ github.token }}
           QUALIFIED: ${{ needs.qualify.outputs.qualified }}
@@ -101,3 +103,7 @@ jobs:
           python3 -B scripts/release_draft.py
           --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"
           --attested "$RUNNER_TEMP/attested"
+      - name: Confirm draft ${{ steps.upload.outputs.receipt }}
+        env:
+          RECEIPT: ${{ steps.upload.outputs.receipt }}
+        run: test -n "$RECEIPT"
