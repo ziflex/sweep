@@ -3,11 +3,14 @@ import json
 import re
 import sys
 import xml.etree.ElementTree as ET
+from base64 import b64decode
+from io import BytesIO
 
 from PIL import Image, ImageChops, ImageColor, ImageDraw
 
 sys.dont_write_bytecode = True
 from export import COLORS, ICONS, OUT, ROOT, SIZES, SURFACES, icon, layers, raster
+from inline_broom import THEMES, TUI
 
 palette = {ImageColor.getrgb(color) for color in COLORS.values()}
 guide = (ROOT / 'README.md').read_text()
@@ -76,6 +79,19 @@ for surface in SURFACES:
         intersection = ImageChops.darker(anchor, candidate).histogram()[255]
         union = ImageChops.lighter(anchor, candidate).histogram()[255]
         assert intersection / union >= minimum, (surface, n, 'check silhouette against 32 px')
+
+# Only the broom can paint pixels. The terminal supplies the background
+# through the gaps in the bristles and all the padding, even on tinted panes.
+for theme, surface in THEMES.items():
+    source = icon(96, f'on-{surface}')
+    lines = (TUI / f'broom-{theme}.b64').read_bytes().splitlines()
+    for pad, line in zip(range(-48, 49), lines, strict=True):
+        size = (96 + 2*max(pad, 0), 96 + 2*max(-pad, 0))
+        expected = Image.new('RGBA', size)
+        expected.alpha_composite(source, ((size[0]-96)//2, (size[1]-96)//2))
+        with Image.open(BytesIO(b64decode(line, validate=True))) as actual:
+            assert actual.format == 'PNG' and actual.size == size and actual.info['srgb'] == 0
+            assert actual.convert('RGBA').tobytes() == expected.tobytes(), (theme, pad)
 
 with Image.open(OUT / 'icons/favicon.ico') as ico:
     assert ico.ico.sizes() == {(16, 16), (32, 32), (48, 48)}
