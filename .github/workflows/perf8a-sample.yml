@@ -1,0 +1,50 @@
+name: PERF.8a native footprint attribution
+on:
+  push:
+    branches: [research/perf8a-mac-sample]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: macos-latest
+    timeout-minutes: 32
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and record host
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          rustc --version
+          cargo build --release --locked
+          python3 -m venv "$RUNNER_TEMP/perf8"
+          "$RUNNER_TEMP/perf8/bin/python" -m pip install pyte==0.8.2 wcwidth==0.9.6
+      - name: Build separate diagnostic
+        run: |
+          set -eu
+          d=docs/research/perf8a
+          out=target/diag
+          mkdir -p "$out"
+          curl -fsSL https://static.crates.io/crates/stats_alloc/stats_alloc-0.1.10.crate -o "$out/stats.crate"
+          echo "5c0e04424e733e69714ca1bbb9204c1a57f09f5493439520f9f68c132ad25eec  $out/stats.crate" | shasum -a 256 -c -
+          tar xf "$out/stats.crate" -C "$out"
+          rustc --crate-type=rlib --crate-name=stats_alloc -O -C embed-bitcode=yes "$out/stats_alloc-0.1.10/src/lib.rs" -o "$out/libstats_alloc.rlib"
+          awk '{ print } /^fn main\(\) -> ExitCode \{/ { print "    meter();" }' src/main.rs > "$out/perf8diag.rs"
+          cc -Wall -Wextra -O2 -c "$d/native.c" -o "$out/native.o"
+          cat "$d/meter.rs" >> "$out/perf8diag.rs"
+          paths=()
+          for dir in target/release/build/*/*/out target/release/deps; do
+            if [ -d "$dir" ]; then paths+=(-L "dependency=$dir"); fi
+          done
+          CARGO_PKG_VERSION=0.2.0 SWEEP_BUILD_COMMIT=diagnostic SWEEP_BUILD_DATE=unknown \
+            SWEEP_BUILD_RUSTC=1.100.1 rustc -C link-arg="$out/native.o" --edition 2024 -O -C codegen-units=1 -C lto=thin \
+            --extern stats_alloc="$out/libstats_alloc.rlib" --extern sweep=target/release/libsweep.rlib \
+            "${paths[@]}" "$out/perf8diag.rs" -o "$out/perf8diag"
+      - name: Long names
+        run: |
+          "$RUNNER_TEMP/perf8/bin/python" -B docs/research/perf8a/observe.py long direct release review
+      - name: Large tree
+        if: success() || failure()
+        run: |
+          "$RUNNER_TEMP/perf8/bin/python" -B docs/research/perf8a/observe.py large release review direct

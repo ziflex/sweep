@@ -107,7 +107,7 @@ def finish(pid, fd):
         os.close(fd)
 
 
-def explorer(binary, home, root, cycles, diagnostic, files, fixed, direct, settle):
+def explorer(binary, home, root, cycles, diagnostic, files, fixed, direct, settle, observe=None):
     meter = home / "meter"
     screen = pyte.Screen(140, 24)
     stream = pyte.ByteStream(screen)
@@ -160,6 +160,8 @@ def explorer(binary, home, root, cycles, diagnostic, files, fixed, direct, settl
                         samples.seek(offset)
                         live = [v for v, in struct.iter_unpack("<Q", samples.read())]
                         stages[name].update(live=live[-1], live_peak=max(live))
+                if observe is not None:
+                    observe(pid, name, stages[name])
                 return
         raise TimeoutError(name)
 
