@@ -812,6 +812,18 @@ impl App {
 
         self.clock = now;
 
+        // Keep the previous target through a list rebuild. Scan replacement
+        // has its own identity checks in load.
+        let inspected = match msg {
+            Msg::Answer(_) if self.view == View::Explorer && self.details_open() => {
+                self.inspected()
+            }
+            Msg::Answer(_) | Msg::Key(_) | Msg::Paste(_) | Msg::Lost(_) => {
+                self.pending_inspection()
+            }
+            _ => None,
+        };
+
         match msg {
             Msg::Key(k) => {
                 if k.kind != KeyEventKind::Release && !self.sweep_key(k) {
@@ -850,23 +862,42 @@ impl App {
             }
             Msg::Lost(c) => self.lost(c),
         }
+
+        // Navigation or a changed filter can replace the row at the old
+        // index. Review suspends the ordinary inspection until return.
+        if inspected.is_some() && self.view != View::Review && self.inspected() != inspected {
+            self.dismiss_details();
+        }
+
         self.sync_details();
     }
 
-    // While the new query is pending, load has already checked the
-    // inspected object in the fresh scan. It can keep its details, but
-    // there is no actionable row until the query actually returns it.
+    fn details_open(&self) -> bool {
+        self.details || self.mode == Mode::Details
+    }
+
+    // The restore target belongs to the installed scan. A sort keeps it
+    // by node and load clears or revalidates it on replacement. Keep an
+    // existing inspection visible without making the target actionable.
     fn pending_inspection(&self) -> Option<NodeId> {
-        if !self.details && self.mode != Mode::Details {
+        if !self.details_open() {
             return None;
         }
-        let list = match self.view {
-            View::Files => &self.files.list,
-            View::Search => &self.search.list,
+
+        // Search cannot submit its rows query until the shared table is ready.
+        let waiting_for_tree =
+            self.needs_tree(self.view) && self.data.as_ref()?.tree.pending().is_some();
+
+        let target = match self.view {
+            View::Explorer if waiting_for_tree => self.explorer.restore.as_ref()?.id,
+            View::Search if waiting_for_tree || self.search.list.pending.is_some() => {
+                self.search.list.restore?.1?
+            }
+            View::Files if self.files.list.pending.is_some() => self.files.list.restore?.1?,
             _ => return None,
         };
-        list.pending?;
-        list.restore?.1.filter(|&id| self.details_entry == Some(id))
+
+        self.details_entry.filter(|&id| id == target)
     }
 
     pub(super) fn inspected(&self) -> Option<NodeId> {
@@ -1466,7 +1497,7 @@ impl App {
                 self.run_search();
             }
             if refreshing
-                && (self.details || self.mode == Mode::Details)
+                && self.details_open()
                 && (self.details_entry.is_none() || self.details_entry != self.inspected())
             {
                 self.dismiss_details();
@@ -1509,12 +1540,6 @@ impl App {
             return;
         }
         let highlighted = self.highlighted();
-        let inspected =
-            if self.view == View::Explorer && (self.details || self.mode == Mode::Details) {
-                highlighted
-            } else {
-                self.pending_inspection()
-            };
         self.review_answer(a.id, &a.output);
         match a.output {
             Output::TreeTimes(times) => self.finish_tree_times(a.id, Some(times)),
@@ -1589,11 +1614,7 @@ impl App {
             }
             _ => {}
         }
-        // The refreshed entry may no longer pass the filter. Never move
-        // its open details to a different match at the same list index.
-        if inspected.is_some() && self.inspected() != inspected {
-            self.dismiss_details();
-        }
+
         // A result can be drawn before search, ranking or classification
         // finishes. Its row is no longer the target of the next mark.
         if self.sweep.page == super::sweep::Page::Closed && highlighted != self.highlighted() {
@@ -2613,7 +2634,7 @@ impl App {
     }
 
     fn toggle_details(&mut self) {
-        if self.highlighted().is_none() {
+        if self.inspected().is_none() {
             return;
         }
         if self.details_as_panel() {
@@ -2626,7 +2647,7 @@ impl App {
 
     /// Opens the details (if needed) with the keyboard on them, to scroll.
     fn focus_details(&mut self) {
-        if self.highlighted().is_none() {
+        if self.inspected().is_none() {
             return;
         }
         if self.details_as_panel() {

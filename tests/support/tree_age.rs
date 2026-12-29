@@ -457,14 +457,18 @@ fn narrow_and_wide_tree_details_keep_the_full_explanation_reachable() {
     }
 }
 
+fn hold_tree_request(t: &mut Harness) -> sweep::tui::query::Query {
+    t.chars("ss");
+    hold_tree_sort(t)
+}
+
 /// Hold the request before dispatch so cancellation and late delivery do
 /// not depend on the worker winning a scheduling race.
-fn hold_tree_request(t: &mut Harness) -> sweep::tui::query::Query {
+fn hold_tree_sort(t: &mut Harness) -> sweep::tui::query::Query {
     use ratatui::crossterm::event::KeyEvent;
     use sweep::tui::app::Effect;
     use sweep::tui::query::Spec;
 
-    t.chars("ss");
     let msg = Msg::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
     t.rt.app.update(msg, t.app().clock);
     let mut requests =
@@ -480,6 +484,153 @@ fn hold_tree_request(t: &mut Harness) -> sweep::tui::query::Query {
     assert!(t.app().highlighted().is_none());
     assert!(t.render().contains("Computing tree"));
     request
+}
+
+fn tree_sort_rows(t: &Harness) -> &[NodeId] {
+    if t.app().view == View::Search {
+        &search_rows(t).rows
+    } else {
+        &explorer(t).rows
+    }
+}
+
+fn pending_album(view: View, keys: &str) -> (Harness, Answer) {
+    let fs = archive(false);
+    controls(&fs);
+    let mut t = setup(&fs, Platform::Linux, AgeFilter::default());
+    t.resize(120, 14);
+
+    if view == View::Search {
+        t.chars("5/>100MiB /a");
+        ctrl(&mut t, 't');
+        ctrl(&mut t, 'n');
+        t.key(KeyCode::Enter);
+    }
+
+    t.chars("ss");
+    assert!(t.settle());
+    assert_eq!(t.app().view, view);
+    assert_eq!(tree_sort_rows(&t)[0], node(&t, ALBUM));
+    assert_eq!(highlighted_path(&t), ALBUM);
+    t.chars(keys);
+    let q = hold_tree_sort(&mut t);
+    let answer = Answer {
+        generation: q.generation,
+        id: q.id,
+        output: sweep::tui::query::execute(&q, &|| false).unwrap(),
+    };
+    (t, answer)
+}
+
+fn check_pending_album(t: &mut Harness, notice: &str) {
+    assert!(t.app().details && t.app().details_focus);
+    assert_eq!(t.app().details_scroll, 1);
+    t.key(KeyCode::Home);
+    let frame = t.render();
+    assert!(frame.contains(notice) && frame.contains(ALBUM), "{frame}");
+    assert!(t.app().highlighted().is_none());
+
+    let view = t.app().view;
+    let dir = t.app().explorer.dir;
+    t.chars(" ");
+    t.key(KeyCode::Enter);
+    assert!(t.app().selection.set.is_empty());
+    assert_eq!(t.app().view, view);
+    assert_eq!(t.app().explorer.dir, dir);
+
+    t.key(KeyCode::End);
+    let bottom = t.app().details_scroll;
+    t.resize(120, 18);
+    let (lines, height) = details::line_count(t.app(), node(t, ALBUM)).unwrap();
+    assert_eq!(t.app().details_scroll, lines.saturating_sub(height));
+    assert!(t.app().details_scroll < bottom);
+    t.resize(120, 14);
+    t.key(KeyCode::Home);
+    t.key(KeyCode::Down);
+    assert_eq!(t.app().details_scroll, 1);
+}
+
+#[test]
+fn pending_tree_sort_keeps_only_details_active_until_the_row_moves() {
+    for view in [View::Explorer, View::Search] {
+        let (mut t, answer) = pending_album(view, "Ij");
+        check_pending_album(&mut t, "Computing tree");
+        t.send(Msg::Answer(answer));
+
+        if view == View::Search {
+            // The harness only processes the Search answer on the next pump.
+            assert!(t.app().search.list.pending.is_some());
+            check_pending_album(&mut t, "Searching…");
+        }
+
+        assert!(t.settle());
+        assert_eq!(paths(&t, &tree_sort_rows(&t)[..2]), [ARCHIVE, ALBUM]);
+        assert_eq!(highlighted_path(&t), ALBUM);
+        t.key(KeyCode::Down);
+        assert_eq!(t.app().details_scroll, 2);
+    }
+}
+
+#[test]
+fn pending_tree_sort_respects_list_focus_and_explicit_dismissal() {
+    for view in [View::Explorer, View::Search] {
+        let (mut t, answer) = pending_album(view, "i");
+        assert!(t.render().contains(ALBUM));
+        t.send(Msg::Answer(answer));
+        assert!(t.settle());
+        assert!(t.app().details && !t.app().details_focus);
+        t.key(KeyCode::Down);
+        assert_ne!(highlighted_path(&t), ALBUM);
+
+        let (mut t, answer) = pending_album(view, "I");
+        t.key(KeyCode::Esc);
+        assert!(t.app().details && !t.app().details_focus);
+        t.chars("i");
+        assert!(!t.app().details);
+        t.send(Msg::Answer(answer));
+        assert!(t.settle());
+        assert_eq!(highlighted_path(&t), ALBUM);
+        assert!(!t.app().details && !t.app().details_focus);
+    }
+}
+
+#[test]
+fn pending_tree_sort_cannot_follow_navigation_or_reopen_on_a_stale_answer() {
+    for view in [View::Explorer, View::Search] {
+        let (mut t, answer) = pending_album(view, "I");
+        t.chars("1");
+        assert_eq!(t.app().view, View::Overview);
+        assert!(!t.app().details_focus);
+        t.send(Msg::Answer(answer));
+        assert!(t.settle());
+        assert_eq!(t.app().view, View::Overview);
+        assert!(!t.app().details_focus);
+
+        let (mut t, answer) = pending_album(view, "I");
+        t.chars("is");
+        assert!(t.settle());
+        t.key(KeyCode::Down);
+        let current = highlighted_path(&t);
+        assert_ne!(current, ALBUM);
+        t.send(Msg::Answer(answer));
+        assert_eq!(highlighted_path(&t), current);
+        assert!(!t.app().details && !t.app().details_focus);
+    }
+}
+
+#[test]
+fn pending_tree_sort_never_transfers_details_to_a_fallback_match() {
+    for view in [View::Explorer, View::Search] {
+        let (mut t, answer) = pending_album(view, "I");
+        t.chars("/");
+        ctrl(&mut t, 'u');
+        t.chars("archive");
+        t.key(KeyCode::Enter);
+        t.send(Msg::Answer(answer));
+        assert!(t.settle());
+        assert_eq!(highlighted_path(&t), ARCHIVE);
+        assert!(!t.app().details && !t.app().details_focus);
+    }
 }
 
 #[test]
@@ -502,10 +653,11 @@ fn pending_cancelled_failed_and_foreign_answers_cannot_lend_a_time_or_an_actiona
 
     t.chars(" ");
     assert!(t.app().selection.set.is_empty());
-    t.chars("sss");
+    t.chars("sssI");
     assert_eq!(highlighted_path(&t), ARCHIVE);
     let current = hold_tree_request(&mut t);
     t.send(answer(first.id, late.clone()));
+    assert!(t.app().details_focus);
     assert!(t.app().highlighted().is_none());
     let other = setup(&archive(true), Platform::Darwin, AgeFilter::default());
     t.send(answer(
@@ -514,22 +666,27 @@ fn pending_cancelled_failed_and_foreign_answers_cannot_lend_a_time_or_an_actiona
     ));
     assert!(t.render().contains("Tree modified unavailable"));
     assert!(t.app().highlighted().is_none());
-    t.chars("sss");
+    assert!(!t.app().details && !t.app().details_focus);
+    t.chars("sssI");
     let next = hold_tree_request(&mut t);
+    assert!(t.app().details_focus);
     let failure = Output::Failed(QueryFailure {
         kind: QueryKind::TreeTimes,
         message: "failure".into(),
     });
     t.send(answer(next.id, failure));
     assert!(t.render().contains("Tree modified unavailable"));
-    t.chars("sss");
+    assert!(!t.app().details && !t.app().details_focus);
+    t.chars("sssI");
     let next = hold_tree_request(&mut t);
+    assert!(t.app().details_focus);
 
     // A new scan may reuse exactly the same numeric node IDs.
     fs.set_mtime(RECENT, OLD);
     t.chars("r");
     install_at(&mut t, at(0));
     t.send(answer(next.id, late));
+    assert!(!t.app().details && !t.app().details_focus);
     let now = res(&t);
     assert!(!Arc::ptr_eq(&now, &first.result));
     assert_eq!(
