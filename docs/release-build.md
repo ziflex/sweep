@@ -935,10 +935,12 @@ available even if validation or PR creation fails.
 
 3. **Propose in that same job.** Only the [proposal code](../scripts/homebrew_pr.py)
    writes. It requires a successful **Verify public assets** step for the
-   proof in this Homebrew attempt. The current writer must still be running.
-   A completed job can serve as evidence for an existing signed proposal.
-   If GitHub still shows that exact step in progress, the proposal briefly
-   rechecks its status. Missing, failed or conflicting evidence stops it.
+   proof in this Homebrew attempt. At first lookup, the proposal can briefly
+   wait for GitHub to report that step's success. Immediately before each
+   GitHub write, it checks that the same workflow attempt and job are still
+   running and that the successful step is unchanged. A completed job can
+   supply evidence for an existing signed proposal. A retry must pass its
+   own checks before writing. Missing or conflicting evidence stops the write.
    It compares the qualification tooling with the tag, verifies ancestry
    and tap state, and rechecks release identity and current `main` before
    writes. Unrelated commits may advance. It never executes a download,
@@ -985,6 +987,10 @@ retrying. These options apply only to the **Homebrew** workflow.
   downloads again, checks the original successful public verification step
   (even in a failed job), then reuses the branch. Another retry reuses the
   PR. No builds, native installs or macOS runners are needed.
+- **Cancelled proposal.** A request already in flight can still take effect.
+  Check the branch, PR and any supersession comment before retrying. A new
+  active job can reuse the signed branch or existing comment and finish the
+  remaining work. Closing an older PR requires a fresh check after linking it.
 - **Missed publication or stale checkout.** Choose **Actions → Homebrew →
   Run workflow** on `main` with the exact stable tag, or replace the example
   below. This works only while the release qualification still matches.

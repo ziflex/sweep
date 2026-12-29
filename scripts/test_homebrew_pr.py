@@ -1412,6 +1412,141 @@ class Evidence(Remote):
                 self.refuse(lambda jobs: None, "unexpected validation run")
 
 
+class Writer(Remote):
+    """The signed proposal and the process about to write may belong to different jobs."""
+
+    def current(self):
+        return self.public_runs[os.environ["GITHUB_RUN_ID"]][int(os.environ["GITHUB_RUN_ATTEMPT"])]
+
+    def cancel(self):
+        run = self.current()
+        run.update(status="completed", conclusion="cancelled")
+        run["jobs"][0].update(status="completed", conclusion="cancelled",
+                              completed_at=timestamp(run["run_attempt"], 130))
+
+    def test_every_mutation_immediately_follows_a_fresh_read_of_the_current_job(self):
+        calls = []
+
+        def trace(path, *, method="GET", **args):
+            if method != "GET":
+                run = self.current()
+                attempt = f"actions/runs/{run['id']}/attempts/{run['run_attempt']}"
+                self.assertEqual(calls[-2:], [attempt, attempt + "/jobs?per_page=100"], path)
+            calls.append(path)
+            return self.api(path, method=method, **args)
+
+        with patch.object(pr, "api", trace), patch.object(brew, "api", trace):
+            self.propose()
+            self.propose("0.10.0")
+        self.assertEqual(self.writes, ["git/trees", "git/commits", "git/refs", "pulls"] * 2
+                         + ["issues/1/comments", "pulls/1"])
+
+    def test_cancelled_retry_cannot_open_a_pr_after_a_403(self):
+        self.deny.add("pulls")
+        with self.assertRaisesRegex(Failure, "permissions"):
+            self.propose()
+        self.deny.clear()
+        first = self.public_runs["9000"][1]
+        first.update(status="completed", conclusion="failure")
+        first["jobs"][0].update(status="completed", conclusion="failure", completed_at=timestamp(1, 130))
+        branch = "refs/heads/" + PREFIX + "0.9.0"
+        head = rev(self.remote, branch)
+        before = self.writes.copy()
+
+        # Cancel attempt 2 while it recovers the valid signature from attempt 1.
+        self.before["commits/" + head] = self.cancel
+        with self.assertRaisesRegex(Failure, "invalid public"):
+            self.propose(public="9000", public_attempt=2)
+        self.assertEqual(self.writes, before)
+        self.assertFalse(self.pulls)
+        self.assertEqual(rev(self.remote, branch), head)
+
+        self.propose(public="9000", public_attempt=3)
+        self.propose(public="9000", public_attempt=4)
+        self.assertEqual(self.writes, before + ["pulls"])
+        self.assertEqual(self.pulls[1]["head"]["sha"], head)
+        self.assertIn("Public verification 9000, attempt 1", self.pulls[1]["body"])
+        self.assertEqual(self.check(), "only=true\n")
+
+    def test_cancelled_supersession_stops_before_each_comment_and_close(self):
+        self.propose()
+        self.deny.add("issues/1/comments")
+        with self.assertRaisesRegex(Failure, "confirm successor link"):
+            self.propose("0.10.0")
+        self.deny.clear()
+        before = self.writes.copy()
+
+        # Both signed branches predate this dispatch. Neither authorizes it.
+        self.before["commits/" + self.pulls[1]["head"]["sha"]] = self.cancel
+        with self.assertRaisesRegex(Failure, "invalid public"):
+            self.propose("0.10.0", "workflow_dispatch")
+        self.assertEqual(self.writes, before)
+        self.assertFalse(self.comments)
+        self.assertEqual(self.pulls[1]["state"], "open")
+
+        # A comment already in flight can land. It must not authorize closure.
+        self.before["issues/1/comments"] = self.cancel
+        with self.assertRaisesRegex(Failure, "invalid public"):
+            self.propose("0.10.0", "workflow_dispatch")
+        self.assertEqual(self.writes, before + ["issues/1/comments"])
+        self.assertEqual(self.pulls[1]["state"], "open")
+
+        self.propose("0.10.0")
+        self.propose("0.10.0")
+        self.assertEqual(self.writes, before + ["issues/1/comments", "pulls/1"])
+        self.assertEqual(len(self.comments[1]), 1)
+        self.assertEqual(self.pulls[1]["state"], "closed")
+        self.assertEqual(self.pulls[2]["state"], "open")
+
+    def test_cancelled_writer_stops_before_each_git_mutation(self):
+        for path, allowed in (("pulls?state=open&per_page=100", []),
+                              ("git/trees", ["git/trees"]),
+                              ("git/commits", ["git/trees", "git/commits"])):
+            with self.subTest(path=path):
+                self.before[path] = self.cancel
+                before = len(self.writes)
+                with self.assertRaisesRegex(Failure, "invalid public"):
+                    self.propose()
+                self.assertEqual(self.writes[before:], allowed)
+                self.assertFalse(self.pulls)
+
+    def test_writer_identity_and_verification_must_stay_fixed(self):
+        for field, change in {
+            "workflow": lambda run, job, step: run.update(workflow_id=run["workflow_id"] + 1),
+            "attempt start": lambda run, job, step: run.update(run_started_at=timestamp(1, 1)),
+            "job": lambda run, job, step: job.update(id=job["id"] + 1),
+            "job start": lambda run, job, step: job.update(started_at=timestamp(1, 61)),
+            "step start": lambda run, job, step: step.update(started_at=timestamp(1, 71)),
+            "step finish": lambda run, job, step: step.update(completed_at=timestamp(1, 111)),
+        }.items():
+            def swap():
+                run = self.current()
+                job = run["jobs"][0]
+                change(run, job, job["steps"][0])
+
+            self.before["pulls?state=open&per_page=100"] = swap
+            with self.subTest(field=field), self.assertRaisesRegex(Failure, "writer changed"):
+                self.propose()
+            self.assertFalse(self.writes)
+
+    def test_writer_recheck_cannot_wait_or_treat_a_failed_read_as_a_lost_write(self):
+        def regress():
+            step = self.current()["jobs"][0]["steps"][0]
+            step.update(status="in_progress", conclusion=None, completed_at=None)
+
+        self.before["pulls?state=open&per_page=100"] = regress
+        with patch.object(evidence.time, "sleep") as waited, self.assertRaisesRegex(Failure, "did not succeed"):
+            self.propose()
+        waited.assert_not_called()
+        self.assertFalse(self.writes)
+
+        self.before["git/commits"] = lambda: self.public_runs["9001"].clear()
+        with self.assertRaisesRegex(Failure, "Cannot confirm the active Homebrew writer"):
+            self.propose()
+        self.assertEqual(self.writes, ["git/trees", "git/commits"])
+        self.assertFalse(self.pulls)
+
+
 class Lifecycle(Remote):
     def test_branch_moved_during_recovery_cannot_be_proposed(self):
         self.deny.add("pulls")

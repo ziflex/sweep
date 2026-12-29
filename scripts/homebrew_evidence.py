@@ -272,8 +272,18 @@ def release_attempt(release, invocations):
     return matches[0]
 
 
-def public_job(release, source, public, trigger):
-    """Only an exact, pending step in the live proposal can need a status refresh."""
+@dataclass(frozen=True)
+class PublicJob:
+    id: int
+    workflow: tuple
+    run_started: datetime
+    started: datetime
+    step_started: datetime
+    step_finished: datetime
+
+
+def public_job(release, source, public, trigger, *, expected_job=None):
+    """Only the initial lookup can wait for a pending verification step."""
     expected = PUBLIC + release.proof(source)
     pending = None
     for delay in PUBLIC_DELAYS:
@@ -295,17 +305,19 @@ def public_job(release, source, public, trigger):
                     "invalid public verification job")
         step = matching_step(job, PUBLIC, expected)
         start = timestamp(step["started_at"])
-        require(attempt.started <= timestamp(job["started_at"]) <= start,
-                "public verification from another attempt")
-        identity = (attempt.identity, attempt.started, job["id"], job["started_at"], start)
+        started = timestamp(job["started_at"])
+        require(attempt.started <= started <= start, "public verification from another attempt")
+        identity = (job["id"], attempt.identity, attempt.started, started, start)
         require(pending is None or pending == identity, "public verification changed during lookup")
         if passed(step):
             done = timestamp(step["completed_at"])
             require(start <= done, "public verification times")
             if not running:
                 require(done <= timestamp(job["completed_at"]), "public verification after job")
-            return job["id"]
-        require(trigger is not None and step["status"] == "in_progress"
+            verified = PublicJob(*identity, done)
+            require(expected_job is None or verified == expected_job, "Homebrew writer changed")
+            return verified
+        require(expected_job is None and trigger is not None and step["status"] == "in_progress"
                 and step["conclusion"] is None and step["completed_at"] is None,
                 "public verification did not succeed")
         pending = identity
@@ -318,7 +330,7 @@ class Validation:
     source: str
     build: tuple
     public: tuple
-    job: int
+    job: PublicJob
     links: dict
 
     @property
@@ -335,7 +347,7 @@ class Validation:
     @property
     def verification(self):
         run, number = self.public
-        return f"[Public verification {run}, attempt {number}]({WEB}/actions/runs/{run}/job/{self.job})"
+        return f"[Public verification {run}, attempt {number}]({WEB}/actions/runs/{run}/job/{self.job.id})"
 
     def summary(self, heading):
         rows = "\n".join(f"- {target.title} · {self.links[target]}" for target in TARGETS)
@@ -351,14 +363,29 @@ class Verifier:
         require((live_attempt is None) == (trigger is None), "incomplete live Homebrew identity")
         self.live_attempt = live_attempt
         self.trigger = trigger
+        self.writer = None
         self.attested = {}
+
+    def recheck_writer(self):
+        """Re-read the triggering job, even when recovering a different signed attempt."""
+        require(self.writer is not None, "no verified Homebrew writer")
+        try:
+            return public_job(self.writer.release, self.writer.source, self.live_attempt, self.trigger,
+                              expected_job=self.writer.job)
+        except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.CalledProcessError):
+            raise Failure("Cannot confirm the active Homebrew writer. Retry the Ubuntu job") from None
 
     def verify(self, release, source, public, *, pinned=None):
         try:
             # Re-reading a brand-new branch does not turn its current
             # writer into a historical recovery attempt.
             trigger = self.trigger if public == self.live_attempt else None
-            job = public_job(release, source, public, trigger)
+            if trigger is not None and self.writer is not None:
+                require((release, source) == (self.writer.release, self.writer.source),
+                        "Homebrew writer changed release or source")
+                job = self.recheck_writer()
+            else:
+                job = public_job(release, source, public, trigger)
             if release not in self.attested:
                 self.attested[release] = brew.public_checks(release)
             candidates = self.attested[release]
@@ -370,7 +397,10 @@ class Verifier:
             except Failure as error:
                 raise Failure(f"native validation of v{release.version}: {error}") from None
             links = trace_installs(release, attempt)
-            return Validation(release, source, (attempt.run, attempt.number), public, job, links)
+            validation = Validation(release, source, (attempt.run, attempt.number), public, job, links)
+            if trigger is not None and pinned is None and self.writer is None:
+                self.writer = validation
+            return validation
         except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.CalledProcessError):
             raise Failure("Unavailable or malformed verification history. Recover the original Release "
                           "and Homebrew attempts before retrying") from None

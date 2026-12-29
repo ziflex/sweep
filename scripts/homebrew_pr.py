@@ -139,9 +139,10 @@ def unchanged(repo, tip, *releases):
     return fetch(repo, MAIN) == tip
 
 
-def create_branch(repo, parent, release, validation):
+def create_branch(repo, parent, validation, verifier):
     # Compare GitHub's tree to a private local index before creating any ref.
     # POST git/refs is create-only, even if someone wins the race for the name.
+    release = validation.release
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
         git(repo, "read-tree", parent, env=env)
@@ -151,32 +152,36 @@ def create_branch(repo, parent, release, validation):
     check_diff(repo, parent, tree, release)
     if not unchanged(repo, parent, release):
         return False
-    result = api("git/trees", method="POST", data={
+    result = write(verifier, "git/trees", {
         "base_tree": rev(repo, parent + "^{tree}"),
         "tree": [dict(path=FORMULA, mode="100644", type="blob", content=release.ruby.decode())],
-    })
+    }, require_response=True)
     require(result["sha"] == tree, "unexpected GitHub tree")
     if not unchanged(repo, parent, release):
         return False
-    commit = api("git/commits", method="POST",
-                 data=dict(message=validation.message, tree=tree, parents=[parent]))
+    commit = write(verifier, "git/commits", dict(message=validation.message, tree=tree, parents=[parent]),
+                   require_response=True)
     require(commit["tree"]["sha"] == tree and [p["sha"] for p in commit["parents"]] == [parent],
             "unexpected GitHub commit")
     if not unchanged(repo, parent, release):
         return False
     ref = "refs/heads/" + PREFIX + release.version
-    write("git/refs", dict(ref=ref, sha=commit["sha"]))
+    write(verifier, "git/refs", dict(ref=ref, sha=commit["sha"]))
     require(git(repo, "ls-remote", "--refs", "origin", ref),
             "could not confirm branch creation, check permissions")
     return True
 
 
-def write(path, data, method="POST"):
-    # The caller always reads the remote result, including after an ambiguous
-    # response. Never infer from a failed POST that no branch or PR exists.
+def write(verifier, path, data, method="POST", *, require_response=False):
+    # A failed status read must stop the write, never look like a lost response.
+    verifier.recheck_writer()
     try:
-        api(path, method=method, data=data)
+        return api(path, method=method, data=data)
     except (subprocess.CalledProcessError, ValueError):
+        # Trees and commits need a returned SHA. For refs, PRs and comments
+        # the caller reads remote state even after an ambiguous response.
+        if require_response:
+            raise
         print(f"Unconfirmed {method} {path}, checking remote state")
 
 
@@ -319,7 +324,7 @@ def recheck(pull, *, allow_closed=False):
     return latest["state"] == "open"
 
 
-def link_successor(older, successor, still_open):
+def link_successor(older, successor, still_open, verifier):
     # A PATCH of the PR body can overwrite a maintainer edit made after
     # our last read. Leave the description alone, even when closing.
     path = f"issues/{older['number']}/comments"
@@ -330,7 +335,7 @@ def link_successor(older, successor, still_open):
                    for comment in api(path + "?per_page=100", paginate=True))
 
     if not linked() and still_open(older):
-        write(path, dict(body=message))
+        write(verifier, path, dict(body=message))
         require(linked(), "could not confirm successor link")
 
 
@@ -362,10 +367,10 @@ def supersede(repo, tip, active, triggering, verifier):
 
         if not still_open(older):
             continue
-        link_successor(older, successor, still_open)
+        link_successor(older, successor, still_open, verifier)
         if not still_open(older):
             continue
-        write(f"pulls/{older['number']}", dict(state="closed"), "PATCH")
+        write(verifier, f"pulls/{older['number']}", dict(state="closed"), "PATCH")
         require(not recheck(older, allow_closed=True), "could not confirm supersession")
         recheck(successor)
     if conflicts:
@@ -399,7 +404,7 @@ def propose(repo, tag, proof, attested):
                 result = "Already merged" if held["merged_at"] else "Closed without merge"
                 return summary(version, result, held)
             if not git(repo, "ls-remote", "--refs", "origin", "refs/heads/" + branch):
-                if not create_branch(repo, tip, release, validation):
+                if not create_branch(repo, tip, validation, verifier):
                     continue
             text, signed, head = verified_branch(repo, version, tip, verifier)
             require(signed.release == release, "branch release changed since validation")
@@ -410,7 +415,7 @@ def propose(repo, tag, proof, attested):
             require(fetch(repo, "refs/heads/" + branch) == head, "proposal branch changed before PR creation")
             if not unchanged(repo, tip, release):
                 continue
-            write("pulls", dict(head=branch, base="main", draft=False, **text))
+            write(verifier, "pulls", dict(head=branch, base="main", draft=False, **text))
             active = open_proposals()
             require(version in active, "could not confirm PR creation, check Actions PR permissions "
                     "and retry on main. Keep the signed proposal branch intact")
