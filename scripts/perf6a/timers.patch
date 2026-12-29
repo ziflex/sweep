@@ -1,0 +1,350 @@
+--- a/src/platform/darwin/removal.rs
++++ b/src/platform/darwin/removal.rs
+@@ -153,4 +153,5 @@
+     device: u64,
+     checkpoint: impl Fn() -> Result<(), Error>,
++    #[cfg(test)] first_stat: Option<&mut u128>,
+ ) -> Result<Meta, Error> {
+     checkpoint()?;
+@@ -164,5 +165,11 @@
+         })?;
+     checkpoint()?;
++    #[cfg(test)]
++    let first_time = std::time::Instant::now();
+     let m = entry(fd, name)?;
++    #[cfg(test)]
++    if let Some(elapsed) = first_stat {
++        *elapsed += first_time.elapsed().as_nanos();
++    }
+     if m.dev != device {
+         return Err(Error::Boundary);
+@@ -188,4 +195,6 @@
+ /// One fresh instance per request. No cached descriptor survives a step.
+ pub(crate) struct Native {
++    #[cfg(test)]
++    pub(crate) times: crate::execute::Times,
+     home: PathBuf,
+     home_id: AllocId,
+@@ -226,4 +235,6 @@
+             parents: HashMap::new(),
+             decrements: HashMap::new(),
++            #[cfg(test)]
++            times: Default::default(),
+             #[cfg(test)]
+             visits: Visits::default(),
+@@ -276,4 +287,6 @@
+         cancel: &CancelToken,
+     ) -> Result<Binding, Error> {
++        #[cfg(test)]
++        let path_timer = std::time::Instant::now();
+         let path = n.path();
+         let parent = path.parent().ok_or(Error::Protected)?;
+@@ -291,5 +304,15 @@
+         let expected = parent_id(scan, n)?;
+         let parent_key = directory_key(expected, n.parent())?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.paths_ns += path_timer.elapsed().as_nanos();
++        }
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         let (fd, current) = self.open_parent(scan, parent, expected, parent_key, cancel)?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.open_parent_ns += t.elapsed().as_nanos();
++        }
+         let vol = current.volume;
+         let first_binding = !self.parents.contains_key(&parent_key);
+@@ -308,5 +331,20 @@
+         )?;
+         *source = CheckSource::Entry;
+-        let m = checked_entry(&fd, &name, n, expected.dev, || check(cancel))?;
++        #[cfg(test)]
++        let t = std::time::Instant::now();
++        let m = checked_entry(
++            &fd,
++            &name,
++            n,
++            expected.dev,
++            || check(cancel),
++            #[cfg(test)]
++            (!n.is_dir()).then_some(&mut self.times.first_stat_ns),
++        )?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.checked_entry_ns += t.elapsed().as_nanos();
++            self.times.files += 1;
++        }
+         let mut changed = false;
+
+@@ -365,5 +403,12 @@
+                 }
+
++                #[cfg(test)]
++                let t = std::time::Instant::now();
+                 members(scan, n, &child, removing, cancel)?;
++                #[cfg(test)]
++                {
++                    self.times.members_ns += t.elapsed().as_nanos();
++                    self.times.listings += 1;
++                }
+             }
+
+@@ -398,4 +443,6 @@
+         check(cancel)?;
+         *source = CheckSource::Enclosing(n.parent());
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         verify_path(&fd, parent)?;
+         check(cancel)?;
+@@ -405,5 +452,15 @@
+         check(cancel)?;
+         *source = CheckSource::Entry;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.parent_recheck_ns += t.elapsed().as_nanos();
++        }
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         let last = entry(&fd, &name)?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.final_stat_ns += t.elapsed().as_nanos();
++        }
+         if object(last) != object(m)
+             || last.kind != m.kind
+@@ -608,5 +665,13 @@
+         return Err(Error::Boundary);
+     }
+-    let named = checked_entry(&parent, &name, n, expected.dev, checkpoint)?;
++    let named = checked_entry(
++        &parent,
++        &name,
++        n,
++        expected.dev,
++        checkpoint,
++        #[cfg(test)]
++        None,
++    )?;
+     if stamp(named, current.volume) != current {
+         return Err(Error::Changed);
+@@ -741,7 +806,13 @@
+         let (scan, n) = step.entry();
+         let mut source = CheckSource::Entry;
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         let b = self
+             .bind(scan, n, BindingCheck::Remove, &mut source, cancel)
+             .map_err(|error| InspectionFailure { source, error })?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.binding_ns += t.elapsed().as_nanos();
++        }
+         let flags = if n.is_dir() {
+             AtFlags::REMOVEDIR
+@@ -750,8 +821,22 @@
+         };
+         check(cancel)?;
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         #[allow(clippy::disallowed_methods)] // Sole dispatch, bound to the consumed Step.
+         let call =
+             rustix::fs::unlinkat(&b.fd, b.name.as_c_str(), flags).map_err(|e| e.raw_os_error());
+-        Ok(self.returned(scan, n, b, call))
++        #[cfg(test)]
++        {
++            self.times.unlinkat_ns += t.elapsed().as_nanos();
++            self.times.calls += 1;
++        }
++        #[cfg(test)]
++        let t = std::time::Instant::now();
++        let attempt = self.returned(scan, n, b, call);
++        #[cfg(test)]
++        {
++            self.times.returned_ns += t.elapsed().as_nanos();
++        }
++        Ok(attempt)
+     }
+ }
+--- a/src/platform/linux/removal.rs
++++ b/src/platform/linux/removal.rs
+@@ -390,4 +390,6 @@
+ /// One fresh instance per request. Only the mount table watch survives a step.
+ pub(crate) struct Native {
++    #[cfg(test)]
++    pub(crate) times: crate::execute::Times,
+     home_paths: Vec<PathBuf>,
+     home_id: AllocId,
+@@ -431,4 +433,6 @@
+             parents: HashMap::new(),
+             decrements: HashMap::new(),
++            #[cfg(test)]
++            times: Default::default(),
+             mounts: None,
+         })
+@@ -571,4 +575,6 @@
+         cancel: &CancelToken,
+     ) -> Result<Binding, Error> {
++        #[cfg(test)]
++        let path_timer = std::time::Instant::now();
+         let path = n.path();
+         let parent = path.parent().ok_or(Error::Protected)?;
+@@ -585,4 +591,10 @@
+         *source = CheckSource::Enclosing(n.parent());
+         let expected = parent_id(scan, n)?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.paths_ns += path_timer.elapsed().as_nanos();
++        }
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         let (fd, current) = self.open_parent(
+             parent,
+@@ -592,4 +604,8 @@
+             cancel,
+         )?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.open_parent_ns += t.elapsed().as_nanos();
++        }
+         let first_binding = !self.parents.contains_key(&expected);
+
+@@ -602,5 +618,12 @@
+         }
+         *source = CheckSource::Entry;
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         let m = checked_entry(&fd, &name, n, current.mnt_id, cancel)?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.checked_entry_ns += t.elapsed().as_nanos();
++            self.times.files += 1;
++        }
+         self.mount_paths()?
+             .verify(current.mnt_id, &path, &self.home_paths, cancel)?;
+@@ -653,4 +676,6 @@
+                 *source = CheckSource::Entry;
+             } else if purpose != BindingCheck::Verify {
++                #[cfg(test)]
++                let t = std::time::Instant::now();
+                 members(
+                     scan,
+@@ -662,4 +687,9 @@
+                     cancel,
+                 )?;
++                #[cfg(test)]
++                {
++                    self.times.members_ns += t.elapsed().as_nanos();
++                    self.times.listings += 1;
++                }
+             }
+         } else {
+@@ -681,4 +711,6 @@
+         check(cancel)?;
+         *source = CheckSource::Enclosing(n.parent());
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         verify_path(&fd, parent)?;
+         check(cancel)?;
+@@ -688,5 +720,15 @@
+         check(cancel)?;
+         *source = CheckSource::Entry;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.parent_recheck_ns += t.elapsed().as_nanos();
++        }
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         let last = examine(&fd, &name)?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.final_stat_ns += t.elapsed().as_nanos();
++        }
+         same_mount(current.mnt_id, &last)?;
+         if object(last.meta) != object(m.meta)
+@@ -993,7 +1035,13 @@
+         let (scan, n) = step.entry();
+         let mut source = CheckSource::Entry;
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         let b = self
+             .bind(scan, n, BindingCheck::Remove, &mut source, cancel)
+             .map_err(|error| InspectionFailure { source, error })?;
++        #[cfg(test)]
++        if !n.is_dir() {
++            self.times.binding_ns += t.elapsed().as_nanos();
++        }
+         let flags = if n.is_dir() {
+             AtFlags::REMOVEDIR
+@@ -1002,8 +1050,22 @@
+         };
+         check(cancel)?;
++        #[cfg(test)]
++        let t = std::time::Instant::now();
+         #[allow(clippy::disallowed_methods)] // Sole dispatch, bound to the consumed Step.
+         let call =
+             rustix::fs::unlinkat(&b.fd, b.name.as_c_str(), flags).map_err(|e| e.raw_os_error());
+-        Ok(self.returned(scan, n, b, call))
++        #[cfg(test)]
++        {
++            self.times.unlinkat_ns += t.elapsed().as_nanos();
++            self.times.calls += 1;
++        }
++        #[cfg(test)]
++        let t = std::time::Instant::now();
++        let attempt = self.returned(scan, n, b, call);
++        #[cfg(test)]
++        {
++            self.times.returned_ns += t.elapsed().as_nanos();
++        }
++        Ok(attempt)
+     }
+ }
+--- a/src/execute/mod.rs
++++ b/src/execute/mod.rs
+@@ -838,2 +838,21 @@
+     }
+ }
++
++#[cfg(test)]
++#[derive(Default, serde::Serialize)]
++pub(crate) struct Times {
++    pub files: usize,
++    pub listings: usize,
++    pub calls: usize,
++    pub(crate) binding_ns: u128,
++    #[cfg(target_os = "macos")]
++    pub(crate) first_stat_ns: u128,
++    pub(crate) paths_ns: u128,
++    pub(crate) open_parent_ns: u128,
++    pub(crate) checked_entry_ns: u128,
++    pub(crate) parent_recheck_ns: u128,
++    pub(crate) final_stat_ns: u128,
++    pub(crate) members_ns: u128,
++    pub(crate) unlinkat_ns: u128,
++    pub(crate) returned_ns: u128,
++}
+--- a/src/execute/fixtures.rs
++++ b/src/execute/fixtures.rs
+@@ -1532,2 +1532,4 @@
+     });
+ }
++
++include!("../../scripts/perf6a/native.rs");
+--- a/src/execute/linux_fixtures.rs
++++ b/src/execute/linux_fixtures.rs
+@@ -1982,2 +1982,4 @@
+     });
+ }
++
++include!("../../scripts/perf6a/native.rs");
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -9,4 +9,7 @@
+ //! wires commands. [`targets`] names well-known locations. Only an explicitly confirmed
+ //! interactive Sweep can invoke the private executor. See docs/execution.md.
++
++#[cfg(test)]
++extern crate self as sweep;
+
+ mod capacity;
