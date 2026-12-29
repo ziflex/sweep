@@ -1,0 +1,26 @@
+name: PERF.8 isolated Apple silicon sample
+on:
+  push:
+    branches: [research/perf8-mac-sample]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and record host
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          rustc --version
+          cargo build --release --locked
+          cc -Wall -Wextra -o peak docs/research/perf8/peak.c
+          python3 -m venv "$RUNNER_TEMP/perf8"
+          "$RUNNER_TEMP/perf8/bin/python" -m pip install pyte==0.8.2
+      - name: Collect memory samples
+        run: |
+          "$RUNNER_TEMP/perf8/bin/python" docs/research/perf8/measure.py medium large small wide deep long
