@@ -124,8 +124,9 @@ CHECKS = {
     "freshness", "lab setup", "session setup", "grant proof", "fixture creation",
     "scan", "selection and review", "manifest before", "sentinel before", "reference release",
     "confirmation and receipt", "quit", "launcher wait", "launcher log", "launcher",
-    "launcher setup", "explorer", "reference", "child record", "terminal restoration",
-    "survivors", "removed roots", "outside sentinel", "lab listing", "cleanup", "uninterrupted",
+    "group retirement", "launcher setup", "explorer", "reference", "child record",
+    "terminal restoration", "survivors", "removed roots", "outside sentinel", "lab listing",
+    "cleanup", "uninterrupted",
 }
 
 

@@ -3,7 +3,9 @@
 use super::{Pty, WAIT};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, waitid,
+};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -12,16 +14,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Installed only in a one-leg supervisor process. Keep the handlers until
-/// it exits so another interrupt cannot bypass the final checks.
-pub fn interrupt_flag() -> Arc<AtomicBool> {
-    let stop = Arc::new(AtomicBool::new(false));
-
-    for signal in [SIGINT, SIGTERM, SIGHUP] {
-        signal_hook::flag::register(signal, Arc::clone(&stop)).unwrap();
-    }
-
-    stop
+pub struct Retired {
+    pub status: Option<ExitStatus>,
+    pub log: Option<String>,
+    pub stopped: bool,
 }
 
 pub struct Group {
@@ -68,23 +64,54 @@ impl Group {
         }
     }
 
-    /// The group can outlive the launcher, including a child holding
-    /// stderr. Stop it while the unreaped leader still reserves its ID.
-    pub fn retire(mut self) -> (Option<ExitStatus>, Option<String>) {
+    pub fn retire(mut self) -> Retired {
+        let clean = matches!(self.observe(), Ok(Some(s)) if s.exit_status() == Some(0));
         let mut child = self.child.take().unwrap();
-        let status = stop_and_reap(&mut child);
-        (status, child.stderr.take().and_then(diagnostics))
+
+        // The fixed launcher emits its one result only after reaping every
+        // child. A normal exit with this record and EOF needs no signal.
+        // Signalling an empty group can return EPERM on Darwin.
+        let mut log = None;
+
+        if clean {
+            log = child.stderr.take().and_then(diagnostics);
+
+            if log
+                .as_deref()
+                .and_then(|s| s.lines().last())
+                .is_some_and(|s| s.starts_with("PERF6A "))
+            {
+                return Retired {
+                    status: child.wait().ok(),
+                    log,
+                    stopped: true,
+                };
+            }
+        }
+
+        // A child holding stderr can outlive a failed launcher. Stop it
+        // while the unreaped leader still reserves the group ID.
+        let (status, stopped) = stop_and_reap(&mut child);
+        let log = log.or_else(|| child.stderr.take().and_then(diagnostics));
+        Retired {
+            status,
+            log,
+            stopped,
+        }
     }
 
     fn exited(&self) -> bool {
+        self.observe().unwrap().is_some()
+    }
+
+    fn observe(&self) -> Result<Option<WaitIdStatus>, Errno> {
         let pid = Pid::from_child(self.child.as_ref().unwrap());
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
 
         loop {
             match waitid(WaitId::Pid(pid), options) {
-                Ok(status) => return status.is_some(),
                 Err(Errno::INTR) => continue,
-                Err(e) => panic!("cannot observe launcher: {e}"),
+                result => return result,
             }
         }
     }
@@ -98,16 +125,26 @@ impl Drop for Group {
     }
 }
 
-fn stop_and_reap(child: &mut Child) -> Option<ExitStatus> {
+/// Installed only in a one-leg supervisor process. Keep the handlers until
+/// it exits so another interrupt cannot bypass the final checks.
+pub fn interrupt_flag() -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+        signal_hook::flag::register(signal, Arc::clone(&stop)).unwrap();
+    }
+
+    stop
+}
+
+fn stop_and_reap(child: &mut Child) -> (Option<ExitStatus>, bool) {
     let group = Pid::from_child(child);
     let stopped = kill_process_group(group, Signal::KILL);
     let _ = child.kill();
-    let status = child.wait().ok();
-
-    match stopped {
-        Ok(()) | Err(Errno::SRCH) => status,
-        Err(_) => None,
-    }
+    (
+        child.wait().ok(),
+        matches!(stopped, Ok(()) | Err(Errno::SRCH)),
+    )
 }
 
 // The group signal can precede the last writer's exit. Require EOF, but
@@ -158,6 +195,7 @@ mod tests {
     #[test]
     fn launcher_failure_and_interrupt_retire_the_group() {
         match std::env::var("PERF6A_TEST_ROLE").as_deref() {
+            Ok("complete") => eprintln!("PERF6A {{}}"),
             Ok("writer") => {
                 eprintln!("holding");
                 block();
@@ -174,9 +212,10 @@ mod tests {
             Ok("owner") => {
                 // Process-wide signal handlers belong only in this child.
                 let stop = interrupt_flag();
+                check_retirement("complete", &stop);
                 check_retirement("exit", &stop);
                 check_retirement("block", &stop);
-                println!("both retired");
+                println!("all retired");
             }
             _ => {
                 let output = helper("owner").output().unwrap();
@@ -184,7 +223,7 @@ mod tests {
                 assert!(
                     String::from_utf8(output.stdout)
                         .unwrap()
-                        .contains("both retired")
+                        .contains("all retired")
                 );
             }
         }
@@ -210,7 +249,7 @@ mod tests {
             Ok(1)
         );
 
-        if role == "exit" {
+        if role != "block" {
             let end = Instant::now() + WAIT;
             while !group.exited() {
                 assert!(Instant::now() < end);
@@ -222,7 +261,19 @@ mod tests {
             assert!(std::panic::catch_unwind(|| group.checkpoint()).is_err());
         }
 
-        let (status, log) = group.retire();
+        let Retired {
+            status,
+            log,
+            stopped,
+        } = group.retire();
+        assert!(stopped);
+
+        if role == "complete" {
+            assert_eq!(log.as_deref(), Some("PERF6A {}\n"));
+            assert!(status.unwrap().success());
+            return;
+        }
+
         assert_eq!(log.as_deref(), Some("holding\n"));
 
         if role == "exit" {

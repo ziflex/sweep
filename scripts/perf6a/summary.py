@@ -137,7 +137,8 @@ def section(rows):
     if "stopped" in rows[-1]:
         failures = [r["failure"] for r in rows if "failure" in r]
         why = ", ".join(failures) or rows[-1]["reason"]
-        return [f'## {meta["system"]} stopped at {rows[-1]["stopped"]}', "",
+        return [f'## {meta["system"]} {meta["mode"]} stopped at {rows[-1]["stopped"]}', "",
+                f'Revision `{meta["measured"]}`. '
                 f"Excluded the whole campaign ({why}). No pairs reported.", ""]
     if meta["mode"] == "mount-timer":
         return mount_section(rows)
@@ -150,8 +151,8 @@ def section(rows):
            f'{meta["os"]}, kernel {meta["kernel"]}, {meta["tool"]} ({tool}). '
            f'Measured `{meta["measured"]}`. One-minute load before primary legs '
            f'{spread(r["load"][0] for r in legs if r["kind"] == "primary")}.', "",
-           "36 valid pairs. Six warm-ups, one link control and six descriptor pairs "
-           "are separate. No failed or excluded primary pairs.", "",
+           "This campaign includes all 36 primary pairs. Six warm-ups, one link control "
+           "and six descriptor pairs are separate.", "",
            "### Confirmation to report and invocation to exit", ""]
     main, ui, order, resources = [], [], [], []
     details, shares, nested, savings = [], [], [], []

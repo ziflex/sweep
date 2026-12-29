@@ -210,9 +210,10 @@ fn exercise(
         audit.check("launcher wait", || group.wait(&mut pty));
     }
 
-    let (status, log) = group.retire();
-    audit.record("launcher log", Some(log.is_some()));
-    let usage = audit.launcher(status, log.as_deref().unwrap_or_default());
+    let retired = group.retire();
+    audit.record("group retirement", Some(retired.stopped));
+    audit.record("launcher log", Some(retired.log.is_some()));
+    let usage = audit.launcher(retired.status, retired.log.as_deref().unwrap_or_default());
     audit.check("terminal restoration", || {
         pty.drain();
         assert_restored(&pty, &before);
