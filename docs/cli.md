@@ -284,7 +284,11 @@ Unreadable locations can leave an incomplete report even on exit 0.
 | `--workers N` | scan, explore, files, artifacts, plan | Concurrent directory reads, at most 256. Omitted or `0` uses the available CPU count clamped to 1–8. A negative or larger value is a usage error (exit 2). |
 | `--no-progress` | scan, files, artifacts, plan | Suppress progress on terminal stderr. Progress is already off for `TERM=dumb` and redirected stderr. |
 | `--sort allocated` or `--sort logical` | scan, files, artifacts, explore | Order by size or set the explorer's initial measure. Default is allocated. |
+| `--sort tree-modified` | bare sweep, scan, explore | Order by latest observed tree modification, newest first. Leaves the age source unchanged. Explorer starts with allocated sizes. |
+| `--age-source entry` or `--age-source tree` | bare sweep, scan, explore | Choose the [modification time](#modification-age) used by both age bounds. The default is `entry`. |
 | `--min-size SIZE` | scan, files, artifacts, plan, explore | Filter displayed entries. Files starts at 100 MB, other commands at zero. |
+| `--older-than AGE` | bare sweep, scan, files, explore | Show entries last modified strictly more than AGE before the scan started. |
+| `--newer-than AGE` | bare sweep, scan, files, explore | Show entries last modified strictly after the scan start minus AGE. |
 | `--top N` | scan, files, artifacts, plan | Limit rows, per directory for scan. Default 50 for files and 20 elsewhere. `0` shows all. |
 | `--depth N` | scan | Levels below each root. Defaults to 1 with paths or `--home` and 0 for default targets. |
 | `--probe` | targets, default-target scan, artifacts, explore | Allow [external location queries](targets.md) where applicable. These tools can have side effects. |
@@ -318,6 +322,80 @@ values. See `sweep artifacts --help` for the names. `--group-by` accepts
 `ecosystem` (default), `kind`, `location` or `confidence`. `--unclassified`
 lists locations with unlabeled storage. In `plan` the filters leave the
 full diagnostics and estimates intact.
+
+## Modification age
+
+Find the 20 largest downloads of at least 100 MiB last modified more than
+30 days ago, inspect a narrower range in a tree, or start Explorer with
+the last week's changes.
+
+```sh
+sweep files ~/Downloads --older-than 30d --min-size 100MiB --top 20
+sweep scan ~/Downloads --older-than 7d --newer-than 30d --depth 2 --json
+sweep explore --home --newer-than 1w
+```
+
+Use a positive whole number followed by `h` (hours), `d` (24 hours) or
+`w` (seven days). With both flags, the older-than duration must be shorter
+than the newer-than duration. Equal durations like `1w` and `7d`, reversed
+ranges, zero, signs, decimals, compound durations and overflow give exit 2
+before discovery or scanning.
+
+Both cutoffs exclude equality. If the scan starts at noon UTC on January 31,
+2026, the second example accepts timestamps strictly between noon on
+January 1 and noon on January 24 UTC. A future timestamp passes a newer-only
+filter. Sweep compares signed nanoseconds. Missing metadata and the zero
+timestamp supply no date.
+
+**Entry** uses each entry's own modification time. A directory can look old
+even after a file inside it changes. This is the default and the only source
+for `files`. An entry without a date cannot match an active Entry filter.
+
+**Tree** uses the latest modification observed on the entry or any scanned
+descendant. To keep the largest folders first while finding recent edits,
+change the age source and leave size sorting in place.
+
+```sh
+sweep explore ~/Downloads --age-source tree --newer-than 7d --min-size 100MiB
+sweep scan ~/Downloads --age-source tree --older-than 30d --depth 1 --json
+sweep scan ~/Downloads --sort tree-modified --depth 1 --top 20
+```
+
+The last command changes the order and shows the evidence. Its age source
+remains Entry. Either tree option exposes dates, coverage and contributors
+without requiring a bound. Neither option changes bare Sweep's choice of
+terminal or report. Other commands reject these options with exit 2.
+
+| Tree evidence | What the date establishes | Effect of age bounds |
+| --- | --- | --- |
+| Known | Latest modification across the whole observed subtree | Both strict comparisons apply. |
+| Partial | A lower bound. An unseen change may be newer. | A date strictly after a newer-only cutoff matches. A date at or after an older-than cutoff rules out a match. Every other case is indeterminate. |
+| Unknown | No usable date | Indeterminate for any active bound. |
+
+Only definite matches pass. Counts of indeterminate rows distinguish
+unknown times from partial observations before the row limit. For example,
+if an unreadable folder has a sibling edited yesterday, their parent can
+match `--newer-than 7d`. A month-old observation with the same gap proves
+neither that match nor `--older-than 7d`.
+
+An empty, readable directory uses its own time. A symlink contributes only
+its own time. A missing date, unread or interrupted listing, vanished name
+or skipped entry leaves a gap in its ancestors. Excluded, other-filesystem
+and already-visited placeholders contribute no time, even if their own
+metadata is available. A filesystem actually traversed contributes normally.
+On ties, the entry itself wins, then the first descendant in bytewise
+name preorder. Each hard-link path remains a separate observation.
+
+Sweep computes these dates before applying filters or display limits. A
+4 KiB file can supply the date of a 200 MiB directory even below `--depth`.
+All requested roots remain, with `[context]` on roots and ancestors needed
+to reach matches within depth. A rejected parent can have a matching child.
+The per-directory row limit still applies. Traversal, totals, issues and
+ordinary scan completeness do not change.
+
+Modification times cannot establish last access, use or whether to delete.
+See the [Explorer controls](tui.md#modification-age) and
+[JSON evidence](json-output.md#tree-modification-evidence).
 
 ## Using reports in scripts
 

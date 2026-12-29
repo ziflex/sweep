@@ -5,6 +5,7 @@ import base64
 from contextlib import chdir, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime, timedelta
 import io
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ import homebrew_pr as pr
 import release_archive as archive
 import release_homebrew as brew
 from homebrew_pr import BOT, FORMULA, MAIN, PREFIX, REPO, WEB, git, rev
-from release_archive import MACOS, TARGETS, Failure, sha256
+from release_archive import LINUX_ARM64, LINUX_X86_64, MACOS, TARGETS, Failure, sha256
 
 
 def release(version):
@@ -37,19 +38,36 @@ def changed_formula(version, target):
     return brew.formula(version, digests | {archive.archive_name(version, target): "a" * 64})
 
 
-def validation(proof, number, attempt=1):
+def timestamp(attempt, seconds=0):
+    start = datetime(2026, 1, 1) + timedelta(hours=attempt)
+    return (start + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validation(proof, number, revision, attempt=1):
     """The jobs of one complete run attempt, as GitHub lists them."""
     def job(index, name, *steps, conclusion="success"):
         return dict(id=100 * number + 10 * (attempt - 1) + index, name=name,
-                    conclusion=conclusion, run_attempt=attempt,
-                    started_at=f"2026-01-{attempt:02d}T00:01:00Z",
-                    steps=[dict(name=step, conclusion="success") for step in steps])
+                    run_id=number, run_attempt=attempt, head_sha=revision,
+                    status="completed" if conclusion else "in_progress", conclusion=conclusion,
+                    started_at=timestamp(attempt, 60), completed_at=timestamp(attempt, 120),
+                    steps=[dict(name=step, status="completed", conclusion="success",
+                                started_at=timestamp(attempt, 70), completed_at=timestamp(attempt, 110))
+                           for step in steps])
 
     return [job(0, "resolve", "Identify the published release and its formula"),
             *(job(index, f"validate ({target.triple})", "Set up job",
                   f"Test formula {target.triple} {proof}") for index, target in enumerate(TARGETS, 1)),
             # The proposal job lists itself while it runs.
             job(4, "propose", conclusion=None)]
+
+
+def workflow_run(run, count, event, version, revision, proof):
+    return {n: dict(id=int(run), run_attempt=n, workflow_id=463082841,
+                    path=".github/workflows/homebrew.yml", repository=dict(full_name=REPO),
+                    head_repository=dict(full_name=REPO), event=event, head_sha=revision,
+                    head_branch="v" + version if event == "release" else "main",
+                    run_started_at=timestamp(n), jobs=validation(proof, int(run), revision, n))
+            for n in range(1, count + 1)}
 
 
 class Remote(unittest.TestCase):
@@ -73,6 +91,7 @@ class Remote(unittest.TestCase):
         self.pulls = {}
         self.comments = {}
         self.runs = {}
+        self.lookups = []
         self.releases = {"v" + v: release(v) for v in ("0.8.0", "0.9.0", "0.10.0", "1.0.0")}
         self.writes = []
         self.turn = 0
@@ -103,21 +122,20 @@ class Remote(unittest.TestCase):
     def checkout(self):
         git(self.repo, "checkout", "-q", "--detach", pr.fetch(self.repo, MAIN))
 
-    def propose(self, version="0.9.0", event="release", *, validated=None, attempt=1, change=None):
+    def propose(self, version="0.9.0", event="release", *, validated=None, attempt=1, change=None,
+                run=None):
         value = self.releases["v" + version]
         source = rev(self.repo, "HEAD")
         proof = (validated or value).proof(source)
-        run = str(len(self.runs) + 1)
-        attempts = {n: dict(event=event, revision=value.revision,
-                            run_started_at=f"2026-01-{n:02d}T00:00:30Z",
-                            jobs=validation(proof, int(run), n))
-                    for n in range(1, attempt + 1)}
-        self.runs[run] = attempts
+        revision = value.revision if event == "release" else source
+        if run is None:
+            run = str(len(self.runs) + 1)
+            self.runs[run] = workflow_run(run, attempt, event, version, revision, proof)
         if change:
-            change(attempts)
+            change(self.runs[run])
         with chdir(self.repo), patch.dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=MAIN,
                 GITHUB_RUN_ID=run, GITHUB_RUN_ATTEMPT=str(attempt),
-                RELEASE_ID=str(value.release_id), GITHUB_SHA=value.revision,
+                RELEASE_ID=str(value.release_id), GITHUB_SHA=revision,
                 RELEASE_TAG="v" + version, VALIDATED_PROOF=proof), \
                 patch.object(sys, "argv", ["homebrew_pr.py", "--propose"]):
             pr.main()
@@ -176,16 +194,16 @@ class Remote(unittest.TestCase):
                         parents=[dict(sha=s) for s in parents.split()],
                         commit=dict(message=message, verification=verification))
         if path.startswith("actions/runs/"):
+            self.lookups.append(path)
             match = re.fullmatch(r"actions/runs/(\d+)/attempts/(\d+)(/jobs\?per_page=100)?", path)
             self.assertIsNotNone(match, path)
             run, attempt, listing = match.groups()
-            self.assertIn(int(attempt), self.runs[run], path)
+            if int(attempt) not in self.runs[run]:
+                raise subprocess.CalledProcessError(1, "history unavailable")
             record = self.runs[run][int(attempt)]
             if listing:
                 return dict(total_count=len(record["jobs"]), jobs=record["jobs"])
-            return dict(path=".github/workflows/homebrew.yml", head_repository=dict(full_name=REPO),
-                        event=record["event"], head_sha=record["revision"], head_branch="main",
-                        run_attempt=int(attempt), run_started_at=record["run_started_at"])
+            return {key: value for key, value in record.items() if key != "jobs"}
         if path == "pulls?state=open&per_page=100":
             self.assertTrue(paginate)
             return [p for p in self.pulls.values() if p["state"] == "open"]
@@ -436,11 +454,18 @@ class Baseline(Remote):
 
 
 class Evidence(Remote):
-    """Three native results from this run attempt, or nothing is written."""
+    """The pinned attempt must account for three successful native executions."""
 
     def job(self, jobs, target):
         found, = [job for job in jobs if job["name"] == f"validate ({target.triple})"]
         return found
+
+    def carry(self, attempts, number, *targets):
+        # GitHub assigns a new ID and attempt, but keeps job and step times.
+        for target in targets:
+            old = self.job(attempts[number - 1]["jobs"], target)
+            copy = self.job(attempts[number]["jobs"], target)
+            copy.update(deepcopy(old), id=copy["id"], run_attempt=number)
 
     def refuse(self, change, reason="native validation"):
         self.refuse_attempt(1, lambda attempts: change(attempts[1]["jobs"]), reason)
@@ -513,16 +538,281 @@ class Evidence(Remote):
             job = self.job(self.runs["1"][2]["jobs"], target)
             self.assertIn(f"/actions/runs/1/job/{job['id']})", pull["body"])
         self.assertEqual(self.check(), "only=true\n")
+        self.assertFalse(any("/attempts/1" in path for path in self.lookups))
 
-    def test_partial_rerun_keeps_results_of_an_earlier_attempt(self):
+    def test_incident_52343041129(self):
+        # Reduced REST records from the failed v0.1.0 dispatch. Reproduce its
+        # proof without depending on a checkout containing the tested commit.
+        run = "52343041129"
+        source = "12f99ce56d8d70327b769731971052559dd7d3eb"
+        proof = "3011c4730a59aebe3dc36ef23de567ebe6ad4d5443fa98409603c34ccdf80339"
+        value = brew.Release("0.1.0", "5b6734ba0d967a6d96caab5527f31cbcc81c49a4", 500309328, (
+            (955980732, 1909247, "a9837935e8b4bf55497f7a59ca3cfc48003c3832d368247a69020def0e99f38c"),
+            (955980743, 2021365, "685051f7c0bab62887d24a7770ab305e3f0037aa18fc3980ef63914488f5fd57"),
+            (955980733, 2109810, "af6c1643ab8f64f1d6d8ebac151a7b0997914ed04476fd9935a4018d306caacf"),
+            (955980731, 324, "6bb46cb7042d9a0eb6c5d3f4668f01d13fc4cca315251f35a5dc7fadcc22d2b2")))
+        self.assertEqual(value.proof(source), proof)
+        records = self.runs[run] = workflow_run(run, 2, "workflow_dispatch", value.version, source, proof)
+        records[1].update(run_started_at="2026-12-28T17:02:31Z", conclusion="failure")
+        records[2].update(run_started_at="2026-12-28T17:22:08Z", conclusion="failure")
+        self.job(records[1]["jobs"], MACOS).update(conclusion="cancelled", steps=[])
+        executions = (
+            (LINUX_X86_64, 1, 161891180014, "02:53", "03:02", "03:45", "03:46"),
+            (LINUX_ARM64, 1, 161891179827, "03:50", "04:03", "04:43", "04:45"),
+            (MACOS, 2, 161903184908, "27:13", "27:27", "28:00", "28:05"))
+        for target, number, job_id, start, test, passed, end in executions:
+            job = self.job(records[number]["jobs"], target)
+            job.update(id=job_id, started_at=f"2026-12-28T17:{start}Z",
+                       completed_at=f"2026-12-28T17:{end}Z")
+            job["steps"][-1].update(started_at=f"2026-12-28T17:{test}Z",
+                                    completed_at=f"2026-12-28T17:{passed}Z")
+        self.carry(records, 2, LINUX_X86_64, LINUX_ARM64)
+        self.job(records[2]["jobs"], LINUX_X86_64)["id"] = 161903187199
+        self.job(records[2]["jobs"], LINUX_ARM64)["id"] = 161903188765
+        links = pr.native_check(value, source, run, "2").links
+        for target, number, job_id, *_ in executions:
+            self.assertIn(f"/actions/runs/{run}/job/{job_id})", links[target])
+            self.assertIn(f"attempt {number}", links[target])
+        self.assertEqual(len(self.lookups), 4)
+
+    def partial_retry(self, fresh):
+        def retry(attempts):
+            self.job(attempts[1]["jobs"], fresh).update(conclusion="cancelled", steps=[])
+            self.carry(attempts, 2, *(target for target in TARGETS if target != fresh))
+
+        self.propose(attempt=2, change=retry)
+        self.assertEqual(self.writes, ["git/trees", "git/commits", "git/refs", "pulls"])
+        pull = self.pulls[1]
+        self.assertTrue(pr.only_formula(self.remote, self.main, pull["head"]["sha"]))
         for target in TARGETS:
-            def carry_over(attempts):
-                # GitHub reports run_attempt=2 even for a job that started in attempt 1.
-                original = self.job(attempts[1]["jobs"], target)
-                self.job(attempts[2]["jobs"], target)["started_at"] = original["started_at"]
+            original = 2 if target == fresh else 1
+            job = self.job(self.runs["1"][original]["jobs"], target)
+            link = f"/actions/runs/1/job/{job['id']})"
+            for text in (pull["body"], self.summary.read_text()):
+                line, = [line for line in text.splitlines() if target.title in line]
+                self.assertIn(link, line)
+                self.assertIn(f"attempt {original}", line)
+                self.assertIn("fresh" if target == fresh else "reused", line.lower())
+        self.assertEqual(self.check(), "only=true\n")
 
-            with self.subTest(target=target.triple):
-                self.refuse_attempt(2, carry_over, "earlier attempt")
+    def test_rerun_macos_only(self):
+        self.partial_retry(MACOS)
+
+    def test_rerun_linux_arm64_only(self):
+        self.partial_retry(LINUX_ARM64)
+
+    def test_rerun_linux_x86_64_only(self):
+        self.partial_retry(LINUX_X86_64)
+
+    def test_repeated_partial_then_proposal_only_retry(self):
+        def retries(records):
+            self.job(records[1]["jobs"], MACOS).update(conclusion="cancelled", steps=[])
+            for n in (1, 2):
+                self.job(records[n]["jobs"], LINUX_X86_64).update(conclusion="failure")
+            self.carry(records, 2, LINUX_ARM64)
+            self.carry(records, 3, LINUX_ARM64, MACOS)
+            records[3]["jobs"][-1].update(status="completed", conclusion="failure")
+            self.carry(records, 4, *TARGETS)
+
+        self.propose(attempt=4, change=retries)
+        pull = self.pulls[1]
+        self.assertIn("/actions/runs/1/attempts/4)", pull["body"])
+        for target, number in ((LINUX_ARM64, 1), (MACOS, 2), (LINUX_X86_64, 3)):
+            job = self.job(self.runs["1"][number]["jobs"], target)
+            self.assertIn(f"/job/{job['id']}) · reused from attempt {number}", pull["body"])
+        self.assertNotIn("fresh", self.summary.read_text())
+        self.lookups.clear()
+        self.assertEqual(self.check(), "only=true\n")
+        # Two reads per attempt, shared by every target still being traced.
+        self.assertEqual(self.lookups, [f"actions/runs/1/attempts/{n}{suffix}"
+                                        for n in (4, 3, 2, 1) for suffix in ("", "/jobs?per_page=100")])
+        self.propose(run="1", attempt=4)
+        self.assertEqual(self.writes, ["git/trees", "git/commits", "git/refs", "pulls"])
+        self.assertFalse(self.comments)
+
+    def test_proposal_only_retry_recovers_the_signed_attempt(self):
+        self.deny.add("pulls")
+        with self.assertRaisesRegex(Failure, "permissions"):
+            self.propose(attempt=2, change=lambda records: self.carry(records, 2, MACOS))
+        head = rev(self.remote, "refs/heads/" + PREFIX + "0.9.0")
+        self.deny.clear()
+        records = self.runs["1"]
+        # An identical proof in a new run cannot fill in missing history
+        # for the already signed branch.
+        before = self.writes.copy()
+        with patch.dict(records, {2: records[2]}, clear=True), \
+                self.assertRaisesRegex(Failure, f"{MACOS.triple}.*signed proposal.*maintainer review") as error:
+            self.propose(event="workflow_dispatch")
+        self.assertNotIn("Re-run all jobs", str(error.exception))
+        self.assertEqual(self.writes, before)
+        value = release("0.9.0")
+        records[3] = workflow_run("1", 3, "release", value.version, value.revision, value.proof(self.main))[3]
+        self.carry(records, 3, *TARGETS)
+        self.summary.write_text("")
+        self.propose(run="1", attempt=3)
+        self.assertEqual(self.pulls[1]["head"]["sha"], head)
+        self.assertEqual(self.writes, ["git/trees", "git/commits", "git/refs", "pulls", "pulls"])
+        self.assertIn("/actions/runs/1/attempts/2)", self.pulls[1]["body"])
+        self.assertIn("fresh in attempt 2", self.pulls[1]["body"])
+        self.assertIn("reused from attempt 1", self.pulls[1]["body"])
+        triggered, signed = self.summary.read_text().split("### Signed proposal")
+        self.assertIn("Triggering validation", triggered)
+        self.assertIn("/actions/runs/1/attempts/3)", triggered)
+        self.assertEqual(triggered.count("reused from"), 3)
+        self.assertIn("/actions/runs/1/attempts/2)", signed)
+        for target in TARGETS:
+            row, = [line for line in signed.splitlines() if target.title in line]
+            self.assertIn(row.split(" · ", 1)[1], self.pulls[1]["body"])
+        self.assertEqual(self.check(), "only=true\n")
+
+    def test_supersession_checks_the_winners_original_execution(self):
+        self.propose()
+        self.deny.add("pulls/1")
+        with self.assertRaisesRegex(Failure, "confirm supersession"):
+            self.propose("0.10.0", attempt=2, change=lambda records: self.carry(records, 2, MACOS))
+        self.deny.clear()
+        self.job(self.runs["2"][1]["jobs"], MACOS)["conclusion"] = "failure"
+        before = self.writes.copy()
+        with self.assertRaisesRegex(Failure, MACOS.triple):
+            self.propose("0.10.0")
+        self.assertEqual(self.pulls[1]["state"], "open")
+        self.assertEqual(self.writes, before)
+
+    def test_current_failure_never_falls_back_to_an_older_success(self):
+        other = f"Test formula {LINUX_X86_64.triple} {'0' * 64}"
+        for case, corrupt in {
+            "new failure": lambda job: job.update(conclusion="failure"),
+            "failed test": lambda job: job["steps"][-1].update(conclusion="failure"),
+            "job incomplete": lambda job: job.update(status="in_progress"),
+            "test incomplete": lambda job: job["steps"][-1].update(status="in_progress"),
+            "wrong run": lambda job: job.update(run_id=9999),
+            "wrong attempt": lambda job: job.update(run_attempt=1),
+            "wrong revision": lambda job: job.update(head_sha=self.main),
+            "changed proof": lambda job: job["steps"][-1].update(name=other),
+        }.items():
+            def retry(records):
+                self.carry(records, 2, MACOS, LINUX_ARM64)
+                corrupt(self.job(records[2]["jobs"], LINUX_X86_64))
+
+            with self.subTest(case=case):
+                self.refuse_attempt(2, retry, "native validation")
+        self.assertFalse(any("/attempts/1" in path for path in self.lookups))
+
+    def broken_history(self, change):
+        def corrupt(records):
+            self.carry(records, 2, MACOS)
+            self.carry(records, 3, MACOS)
+            change(records)
+
+        self.refuse_attempt(3, corrupt, f"{MACOS.triple}.*Re-run all jobs")
+
+    def test_each_historical_row_must_be_the_same_successful_execution(self):
+        other = f"Test formula {MACOS.triple} {'0' * 64}"
+        for number in (1, 2):
+            for case, change in {
+                "missing": lambda jobs, job: jobs.remove(job),
+                "duplicate": lambda jobs, job: jobs.append(dict(job, id=98765)),
+                "cancelled": lambda jobs, job: job.update(conclusion="cancelled"),
+                "failed rerun": lambda jobs, job: job.update(conclusion="failure"),
+                "unfinished": lambda jobs, job: job.update(status="in_progress"),
+                "another run": lambda jobs, job: job.update(run_id=999),
+                "another revision": lambda jobs, job: job.update(head_sha="f" * 40),
+                "missing ID": lambda jobs, job: job.pop("id"),
+                "duplicate ID": lambda jobs, job: job.update(id=jobs[0]["id"]),
+                "wrong step": lambda jobs, job: job.update(steps=self.job(jobs, LINUX_ARM64)["steps"]),
+                "extra step": lambda jobs, job: job["steps"].append(job["steps"][-1]),
+                "missing test": lambda jobs, job: job.update(steps=[]),
+                "failed test": lambda jobs, job: job["steps"][-1].update(conclusion="failure"),
+                "wrong proof": lambda jobs, job: job["steps"][-1].update(name=other),
+                "job start": lambda jobs, job: job.update(started_at=timestamp(1, 61)),
+                "job end": lambda jobs, job: job.update(completed_at=timestamp(1, 121)),
+                "test start": lambda jobs, job: job["steps"][-1].update(started_at=timestamp(1, 71)),
+                "test end": lambda jobs, job: job["steps"][-1].update(completed_at=timestamp(1, 111)),
+            }.items():
+                def corrupt(records):
+                    jobs = records[number]["jobs"]
+                    change(jobs, self.job(jobs, MACOS))
+
+                with self.subTest(attempt=number, case=case):
+                    self.broken_history(corrupt)
+
+    def test_no_gaps_or_inconsistent_attempts(self):
+        def intervening_rerun(records):
+            job = self.job(records[2]["jobs"], MACOS)
+            job.update(started_at=timestamp(2, 60), completed_at=timestamp(2, 120))
+            job["steps"][-1].update(started_at=timestamp(2, 70), completed_at=timestamp(2, 110))
+
+        for case, change in {
+            "no origin": lambda records: records.pop(1),
+            "gap": lambda records: records.pop(2),
+            "another run": lambda records: records[2].update(id=999),
+            "another workflow": lambda records: records[1].update(workflow_id=999),
+            "another attempt": lambda records: records[2].update(run_attempt=3),
+            "another event": lambda records: records[1].update(event="workflow_dispatch", head_branch="main"),
+            "intervening success at different times": intervening_rerun,
+            "missing start": lambda records: records[2].pop("run_started_at"),
+            "equal starts": lambda records: records[2].update(run_started_at=timestamp(3)),
+            "reversed starts": lambda records: records[2].update(run_started_at=timestamp(4)),
+            "predates run": lambda records: records[1].update(run_started_at=timestamp(1, 180)),
+            "overlapping": lambda records: records[2].update(run_started_at=timestamp(1, 100)),
+            "ambiguous boundary": lambda records: records[2].update(run_started_at=timestamp(1, 120)),
+        }.items():
+            with self.subTest(case=case):
+                self.broken_history(change)
+        with patch.object(pr, "MAX_CARRY_OVERS", 1):
+            self.lookups.clear()
+            self.broken_history(lambda records: None)
+            self.assertEqual(len(self.lookups), 4)
+
+    def test_truncated_history_is_not_evidence(self):
+        get = self.get
+
+        def truncated(path, paginate):
+            response = get(path, paginate)
+            if path.endswith("/attempts/2/jobs?per_page=100"):
+                return dict(response, total_count=101)
+            return response
+
+        with patch.object(self, "get", truncated):
+            self.broken_history(lambda records: None)
+
+    def test_inconsistent_or_missing_times_even_when_fresh(self):
+        for case, change in {
+            "empty timestamp": lambda job: job.update(started_at=None),
+            "missing timestamp": lambda job: job["steps"][-1].pop("completed_at"),
+            "invalid date": lambda job: job.update(completed_at="2026-02-30T00:00:01Z"),
+            "missing timezone": lambda job: job.update(started_at=timestamp(1, 60)[:-1]),
+            "step before job": lambda job: job.update(started_at=timestamp(1, 80)),
+            "step after job": lambda job: job.update(completed_at=timestamp(1, 90)),
+            "reversed step": lambda job: job["steps"][-1].update(started_at=timestamp(1, 115)),
+        }.items():
+            with self.subTest(case=case):
+                self.refuse(lambda jobs: change(self.job(jobs, MACOS)), f"{MACOS.triple}.*Re-run all jobs")
+
+    def test_review_pins_partial_attempt_and_rebuilds_each_link(self):
+        self.propose(attempt=2, change=lambda records: self.carry(records, 2, MACOS))
+        writes = self.writes.copy()
+        records = self.runs["1"]
+        records[3] = dict(records[2], run_attempt=3, jobs=[])
+        self.lookups.clear()
+        self.assertEqual(self.check(), "only=true\n")
+        self.assertFalse(any("/attempts/3" in path for path in self.lookups))
+        job = self.job(records[1]["jobs"], MACOS)
+        for change, reason in ((dict(id=999), "edited"), (dict(conclusion="failure"), MACOS.triple),
+                               (dict(steps=[]), MACOS.triple),
+                               (dict(completed_at=timestamp(1, 121)), MACOS.triple)):
+            with self.subTest(change=change), patch.dict(job, change), \
+                    self.assertRaisesRegex(Failure, reason):
+                self.check()
+        with patch.dict(records, {2: records[2]}, clear=True), \
+                self.assertRaisesRegex(Failure, f"{MACOS.triple}.*signed proposal.*maintainer review") as error:
+            self.check()
+        self.assertNotIn("Re-run all jobs", str(error.exception))
+        pull = self.pulls[1]
+        edited = pull["body"].replace("reused from attempt 1", "fresh in attempt 2")
+        with patch.dict(pull, body=edited), self.assertRaisesRegex(Failure, "edited"):
+            self.check()
+        self.assertEqual(self.writes, writes)
 
     def test_truncated_job_list(self):
         get = self.get
@@ -554,6 +844,8 @@ class Evidence(Remote):
     def test_run_of_another_workflow_or_repository(self):
         get = self.get
         for change in (dict(path=".github/workflows/ci.yml"), dict(head_sha="b" * 40),
+                       dict(id=999), dict(run_attempt=2), dict(repository=dict(full_name="other/sweep")),
+                       dict(event="workflow_dispatch", head_branch="main"),
                        dict(head_repository=dict(full_name="other/sweep")), dict(event="push")):
             def other(path, paginate):
                 found = get(path, paginate)
@@ -725,7 +1017,7 @@ class Lifecycle(Remote):
         with self.assertRaisesRegex(Failure, "confirm supersession"):
             self.propose("0.10.0")
         self.deny.clear()
-        self.runs["2"][1]["jobs"] = validation("0" * 64, 2)
+        self.runs["2"][1]["jobs"] = validation("0" * 64, 2, release("0.10.0").revision)
         with self.assertRaisesRegex(Failure, "native validation"):
             self.propose("0.10.0")
         self.assertEqual(self.pulls[1]["state"], "open")
@@ -807,7 +1099,7 @@ class Review(Remote):
 
     def test_no_native_evidence_or_changed_assets(self):
         self.propose()
-        with patch.dict(self.runs["1"][1], jobs=validation("0" * 64, 1)), \
+        with patch.dict(self.runs["1"][1], jobs=validation("0" * 64, 1, release("0.9.0").revision)), \
                 self.assertRaisesRegex(Failure, "native validation"):
             self.check()
         value = self.releases["v0.9.0"]

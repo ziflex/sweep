@@ -259,12 +259,24 @@ pub(super) fn render_search(f: &mut Frame<'_>, app: &App, t: Theme, context: Rec
     };
     header(f, t, body, cols, "Path");
     let area = list_area(body, 1);
+
+    if let Some(msg) = app.tree_notice() {
+        f.render_widget(
+            Paragraph::new(Span::styled(format!(" {msg}"), t.warn())),
+            area,
+        );
+        return;
+    }
+
     match &s.list.rows {
         Some(r) if r.rows.is_empty() => f.render_widget(
             Paragraph::new(Span::styled(" (no match in this scan)", t.dim())),
             area,
         ),
         Some(r) => draw_rows(f, app, t, area, &r.rows, s.list.cursor, cols),
+        None if s.list.pending.is_some() => {
+            f.render_widget(Paragraph::new(Span::styled(" Searching…", t.dim())), area)
+        }
         None => f.render_widget(
             Paragraph::new(Span::styled(
                 " Type to search names in the whole scan. Nothing is read from disk.",

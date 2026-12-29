@@ -19,6 +19,7 @@
 pub mod app;
 mod diagnostics;
 pub mod driver;
+mod filter;
 mod inline_broom;
 pub mod input;
 pub mod listing;
@@ -27,12 +28,14 @@ pub mod locate;
 pub mod query;
 pub mod reconcile;
 pub mod review;
+mod scope;
 pub mod state;
 mod sweep;
 pub(crate) use sweep::Affirmed;
 pub use sweep::Projection;
 pub mod terminal;
 pub mod text;
+mod tree_time;
 pub mod views;
 pub use views::Theme;
 
@@ -227,6 +230,7 @@ impl Runtime {
                 Effect::Start {
                     generation,
                     request,
+                    confirmed_defaults,
                 } => {
                     if let Some((c, a)) = self.current.take() {
                         c.cancel();
@@ -236,6 +240,7 @@ impl Runtime {
                     let started = self.driver.start(Start {
                         generation,
                         request,
+                        confirmed_defaults,
                         cancel: cancel.clone(),
                         abort: abort.clone(),
                     });
@@ -249,6 +254,12 @@ impl Runtime {
                             }),
                             Instant::now(),
                         );
+                    }
+                }
+                Effect::Abort => {
+                    if let Some((cancel, abort)) = self.current.take() {
+                        cancel.cancel();
+                        abort.cancel();
                     }
                 }
                 Effect::Cancel => {
@@ -757,7 +768,10 @@ impl Harness {
         self.pump_until(Duration::from_secs(20), |a| {
             a.phase == app::Phase::Browsing
                 && a.data.as_ref().is_some_and(|d| d.volumes.is_some())
-                && !a.data.as_ref().is_some_and(|d| d.analysis.pending())
+                && !a
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d.analysis.pending() || d.tree.pending().is_some())
                 && a.files.list.pending.is_none()
                 && a.search.list.pending.is_none()
                 && a.selection.pending.is_none()
@@ -833,7 +847,8 @@ mod tests {
             measure: state::Measure::Allocated,
             min_size: 0,
             home: "/home/u".into(),
-            now: std::time::SystemTime::UNIX_EPOCH,
+            age: Default::default(),
+            sort: Default::default(),
             theme: crate::tui::Theme::Mono,
             platform: crate::platform::Platform::Darwin,
         };

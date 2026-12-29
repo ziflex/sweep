@@ -763,7 +763,8 @@ fn explorer_for(scope: &Path, home: &Path) -> crate::tui::Harness {
         measure: Measure::Allocated,
         min_size: 0,
         home: home.to_owned().into(),
-        now: std::time::SystemTime::UNIX_EPOCH,
+        age: Default::default(),
+        sort: Default::default(),
         theme: crate::tui::Theme::Mono,
         platform: linux,
     };

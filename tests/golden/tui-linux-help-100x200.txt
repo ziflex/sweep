@@ -4,9 +4,14 @@
 │ Free now shows filesystem space available to your account.                                       │
 │ Space reserved for the superuser is in neither Free now nor Used.                                │
 │ User and group quotas are not reflected.                                                         │
+│ A complete scan can cover only part of a disk. To scan elsewhere, run                            │
+│ sweep --home  or  sweep explore PATH                                                             │
 │ /                                                                                                │
 │ Free now 195.0 GB of 500.0 GB                                                                    │
+│ Default targets are known locations. --home replaces them and can miss targets outside home.     │
+│ Skips include exclusions, filesystem boundaries and repeat visits. See e Diagnostics.            │
 │                                                                                                  │
+│ O                  Change scope · preview before scanning                                        │
 │ ↑/k ↓/j            move                                                                          │
 │ PgUp PgDn ^U ^D    page                                                                          │
 │ Home/g End/G       first / last                                                                  │
@@ -17,11 +22,16 @@
 │ In issues          i shows the full record · Enter reveals its location · Esc goes back          │
 │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
 │ m                  measure: allocated → logical → unique                                         │
-│ s / S              sort key (size, name, modified, entries, type) / reverse                      │
+│ s / S              sort by size, name, modified, tree modified, entries or type / reverse ·      │
+│                    Largest Files skips tree modified                                             │
 │ /                  filter the current list by name (live)                                        │
-│ f / c              filter form (min size, type, dotfiles, incomplete, ecosystem, role,           │
-│                    unclassified) / clear filters                                                 │
+│ f / c              Explorer filters (size, type, dotfiles, incomplete, labels, age) / clear all ·│
+│                     Search age / clear age                                                       │
 │ F                  search the whole scan (^T type, ^N name/path, >100MB minimum size)            │
+│ Age fields         ↑↓ move · ← Entry or → Tree · Enter applies source and bounds · Esc discards ·│
+│                     ^U clears a field                                                            │
+│ Age range          Strictly older or newer at scan start · positive 2h, 3d or 1w · days are 24h  │
+│                    and weeks 7d · older duration must be shorter                                 │
 │ t                  largest files: size threshold                                                 │
 │ g / u              artifacts view: change the grouping / where unclassified storage sits (Enter  │
 │                    opens a group, Esc goes back)                                                 │
@@ -68,6 +78,12 @@
 │ Labels (Label column, details, artifacts view) say what an entry appears to be and why; ~        │
 │ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything │
 │ may be deleted.                                                                                  │
+│ Modified uses the entry’s own time. Tree modified includes the latest change observed on the     │
+│ entry or a scanned descendant, even when hidden. Open Details for the contributor.               │
+│ Partial (≥) means unseen entries may be newer. A recent observation can prove a newer-only       │
+│ match. Older and bounded ranges need complete evidence. Unknown means no usable time.            │
+│ Future times pass newer-only filters. Modification times cannot establish last access, use or    │
+│ whether to delete.                                                                               │
 │ Only an explicitly confirmed manual Sweep permanently deletes entries.                           │
 │ Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.   │
 │ If a denied entry is verified to remain, Sweep keeps its branch and can still delete other       │
@@ -76,22 +92,6 @@
 │ Unfinished marks stay only if verified at the same path. Check 4 then D for drops. Sweep never   │
 │ retries deletion automatically.                                                                  │
 │ Cargo Review stays read-only.                                                                    │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
-│                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │
 │                                                                                                  │

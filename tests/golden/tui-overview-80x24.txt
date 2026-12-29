@@ -1,10 +1,10 @@
  sweep  Overview  2  3  4  5  6  7                      allocated · sort size ↓
- Requested locations (3)  INCOMPLETE
- Scanned 11 entries in <t> · INCOMPLETE: 1 requested location is missing;
+ Selected paths (3) · 11 entries in <t>
+ INCOMPLETE · 1 requested location is missing · ≥ marks lower bounds
  Allocated ≥ 720.0 MB · logical ≥ 720.0 MB · unique ≥ 420.0 MB · 7 files · 4 di…
  Free now 200.0 GB of 500.0 GB · /
  macOS may count purgeable space, like caches it clears automatically.
-         Size                 % Location
+         Size                 % Location     Scan elsewhere · sweep explore PATH
      720.0 MB ██████████ 100.0% /r
      420.0 MB █████▉      58.3% /r/cache  (included in /r)
  !           ? /nope  (missing)
@@ -21,4 +21,4 @@
 
 
 
- ↑↓ move  Enter open  Space select  Tab views  e Diagnostics  ? help  q quit
+ ↑↓ move  Enter open  Space mark  O Change scope  e Diagnostics  ? help  q quit

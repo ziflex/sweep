@@ -6,6 +6,7 @@
 use super::Projection;
 use super::state::{Filter, Measure, Sort, SortKey, contains_folded, fold};
 use crate::classify::{Classification, Tag};
+use crate::report::{TreeTimes, age::Indeterminate};
 use crate::storage::{NodeId, ScanResult};
 
 /// What a listing was built from; a listing is reused while this is equal.
@@ -17,6 +18,8 @@ pub struct ListingKey {
     pub measure: Measure,
     pub sort: Sort,
     pub filter: Filter,
+    /// Present only for tree filtering or sorting on the installed scan.
+    pub tree: Option<TreeTimes>,
     pub query: String,
     /// The classification the label filters were applied with.
     pub classified: bool,
@@ -31,6 +34,9 @@ pub struct Listing {
     pub total: u64,
     /// Children hidden by the filter or query, and their value.
     pub hidden: usize,
+    /// Otherwise eligible children hidden for missing modification times.
+    pub unknown_mtime: usize,
+    pub partial_mtime: usize,
     pub hidden_value: u64,
 }
 
@@ -49,6 +55,8 @@ impl Listing {
         let m = key.measure;
         let total = m.of(&projection.stats(&dir));
         let q = fold(&key.query);
+        let age = key.filter.age.at(res.info().started);
+        let mut counts = Indeterminate::default();
         let mut hidden = 0;
         let mut hidden_value = 0;
         // (primary key, id); children are stored in name order, so a stable
@@ -64,22 +72,29 @@ impl Listing {
                 tags.reserve(dir.child_count());
                 cls.child_tags(res, key.dir, |_, t| tags.push(t)).is_ok()
             });
+
         for (i, c) in dir.children().enumerate() {
             if projection.hidden(c) {
                 continue;
             }
+
             let n = res.node(c);
             let st = projection.stats(&n);
+            let time = key.tree.as_ref().and_then(|t| t.get(res, c));
+
             if !key.filter.accepts(&n, &st, m)
                 || !contains_folded(n.name_bytes(), &q)
                 || (label_filter && !key.filter.accepts_label(tags[i]))
+                || !age.accepts(&n, time, &mut counts)
             {
                 hidden += 1;
                 hidden_value += m.of(&st);
                 continue;
             }
-            keyed.push((key.sort.key.value(&n, &st, m), c));
+
+            keyed.push((key.sort.key.value(&n, &st, m, time), c));
         }
+
         sort_keyed(&mut keyed, key.sort, |id| {
             if key.sort.key == SortKey::Kind {
                 m.of(&projection.stats(&res.node(id)))
@@ -91,6 +106,8 @@ impl Listing {
             rows: keyed.into_iter().map(|(_, id)| id).collect(),
             total,
             hidden,
+            unknown_mtime: counts.unknown,
+            partial_mtime: counts.partial,
             hidden_value,
             key,
         }
@@ -129,6 +146,10 @@ pub fn sort_keyed(v: &mut [(u64, NodeId)], sort: Sort, secondary: impl Fn(NodeId
             for (slot, (k, _, _, id)) in v.iter_mut().zip(sec) {
                 *slot = (k, id);
             }
+        }
+        SortKey::TreeModified if !sort.desc => {
+            // Unknown is rank zero and stays last in either direction.
+            v.sort_by_key(|a| (a.0 == 0, a.0));
         }
         _ => {
             if sort.desc {
@@ -218,6 +239,7 @@ mod tests {
             measure: Measure::Allocated,
             sort: Sort::default(),
             filter: Filter::default(),
+            tree: None,
             query: String::new(),
             classified: false,
         }

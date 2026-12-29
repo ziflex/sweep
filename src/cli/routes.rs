@@ -30,7 +30,7 @@ const LINUX_EXAMPLES: &str = "Examples:
   sweep --json
   sweep explore ~/src
   sweep scan ~/src --depth 2
-  sweep files ~ --min-size 500MB
+  sweep files ~/Downloads --older-than 30d --min-size 100MiB --top 20
   sweep artifacts ~/src --ecosystem rust,node
   sweep plan ~/src --json
   sweep disk";
@@ -38,6 +38,8 @@ const LINUX_EXAMPLES: &str = "Examples:
 const LINUX_EXPLORE: &str = "Examples:
   sweep explore
   sweep explore --home
+  sweep explore --home --newer-than 1w
+  sweep explore ~/Downloads --age-source tree --newer-than 7d --min-size 100MiB
   sweep explore ~/src
   sweep explore --no-theme ~/src
   sweep explore ~/src ~/.cache --exclude node_modules
@@ -48,7 +50,7 @@ on writable local ext4 for permanent deletion with explicit confirmation. Cargo
 Review only describes Cargo units. Requires an interactive terminal.";
 
 const LINUX_FILES_EXAMPLES: &str = "Examples:
-  sweep files ~ --min-size 500MB
+  sweep files ~/Downloads --older-than 30d --min-size 100MiB --top 20
   sweep files ~/src --top 20 --sort logical";
 
 const LINUX_SCAN_EXAMPLES: &str = "Examples:
@@ -56,7 +58,9 @@ const LINUX_SCAN_EXAMPLES: &str = "Examples:
   sweep scan --home
   sweep scan ~/src ~/.cache
   sweep scan ~/.cache --depth 3 --top 30
-  sweep scan --min-size 100MB --json";
+  sweep scan --min-size 100MB --json
+  sweep scan ~/Downloads --sort tree-modified --depth 1
+  sweep scan ~/Downloads --older-than 7d --newer-than 30d --depth 2 --json";
 
 const LINUX_PLAN: &str =
     "With no paths, scans your home directory. Only recognized Cargo build output
@@ -97,7 +101,19 @@ Kinds: {}.",
 
 /// The parser with help for `platform`. macOS keeps the derived text.
 pub(super) fn command(platform: Platform) -> clap::Command {
-    let cmd = Cli::command();
+    let scan_sort = |a: clap::Arg| {
+        a.help("Sort by allocated or logical size, or tree-modified (newest first). Independent of --age-source.")
+    };
+
+    let cmd = Cli::command()
+        .mut_arg("sort", scan_sort)
+        .mut_subcommand("scan", |s| s.mut_arg("sort", scan_sort))
+        .mut_subcommand("files", |s| {
+            s.mut_arg("older_than", |a| {
+                a.help("Own modification time strictly before scan start minus AGE (e.g. 12h, 30d, 2w)")
+            })
+        });
+
     match platform {
         Platform::Darwin => cmd,
         Platform::Linux => linux(cmd),

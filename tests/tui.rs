@@ -26,6 +26,12 @@ const WAIT: Duration = Duration::from_secs(10);
 mod capacity;
 #[path = "support/diagnostics.rs"]
 mod diagnostics;
+#[path = "support/modification_age.rs"]
+mod modification_age;
+#[path = "support/overview.rs"]
+mod overview;
+#[path = "support/scope.rs"]
+mod scope;
 
 fn request(roots: &[&str]) -> ScanRequest {
     ScanRequest {
@@ -38,15 +44,13 @@ fn request(roots: &[&str]) -> ScanRequest {
 }
 
 fn config(roots: &[&str]) -> Config {
-    let three_days = 3 * 86_400;
-    let now = UNIX_EPOCH
-        + Duration::from_secs(u64::try_from(MEMFS_TIME_NS / 1_000_000_000).unwrap() + three_days);
     Config {
         request: request(roots),
         measure: Measure::Allocated,
         min_size: 0,
         home: "/home/u".into(),
-        now,
+        age: Default::default(),
+        sort: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     }
@@ -104,6 +108,52 @@ fn harness(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
 fn ready(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
     let mut t = harness(fs, roots, w, h);
     assert!(t.settle(), "scan did not finish: {:?}", t.app().phase);
+    t
+}
+
+// Pin the result before the app or any query can see it. A fixed session
+// clock would leave the scan start (and thus boundary comparisons) live.
+fn install_at(t: &mut Harness, started: SystemTime) {
+    use sweep::tui::Next;
+    let deadline = std::time::Instant::now() + WAIT;
+    let input = crossbeam_channel::never();
+    let signals = crossbeam_channel::never();
+
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Next::Msg(msg) = t.rt.next(&input, &signals, Some(left)) else {
+            panic!("timed out before the scan result");
+        };
+
+        match msg {
+            Msg::Driver(DriverEvent::Finished {
+                generation,
+                result,
+                labels,
+                locations,
+            }) => {
+                let result = Arc::try_unwrap(result)
+                    .unwrap()
+                    .with_timing(started, Duration::from_secs(1));
+                t.send(Msg::Driver(DriverEvent::Finished {
+                    generation,
+                    result: Arc::new(result),
+                    labels,
+                    locations,
+                }));
+                assert!(t.settle());
+                return;
+            }
+            other => t.send(other),
+        }
+    }
+}
+
+fn golden_ready(fs: &Arc<MemFs>, roots: &[&str], w: u16, h: u16) -> Harness {
+    let mut t = harness(fs, roots, w, h);
+    let start =
+        UNIX_EPOCH + Duration::from_nanos(MEMFS_TIME_NS as u64) + Duration::from_secs(3 * 86_400);
+    install_at(&mut t, start);
     t
 }
 
@@ -402,6 +452,12 @@ fn cancellation_mid_scan_leaves_a_browsable_partial_result() {
     // Reopen the known root. The first child can be a file or a directory
     // depending on which listings finished before cancellation.
     t.chars("1");
+    let overview = t.render();
+    assert!(
+        overview.contains("Selected path") && overview.contains("PARTIAL: interrupted"),
+        "{overview}"
+    );
+    assert!(overview.contains("Allocated ≥"), "{overview}");
     t.key(KeyCode::Enter);
     assert_eq!(t.app().view, View::Explorer);
     gate.release();
@@ -1053,10 +1109,19 @@ fn active_view_owns_the_bottom_row() {
         t.chars("f");
         let field = footer_keys(&mut t);
         assert!(field.contains("Enter close") && field.contains("Esc close"));
-        assert!(t.render().contains("Unclassified only:"));
+        assert!(t.render().contains("Minimum size"));
         t.key(KeyCode::Down);
         let field = footer_keys(&mut t);
         assert!(field.contains("Enter change") && !field.contains("Enter close"));
+
+        for _ in 0..5 {
+            t.key(KeyCode::Down);
+        }
+
+        assert!(t.render().contains("Unclassified only:"));
+        t.key(KeyCode::Down);
+        assert!(t.render().contains("Older than:"));
+        assert!(footer_keys(&mut t).contains("Enter apply"));
         t.key(KeyCode::Esc);
         t.chars("4U");
         let keys = footer_keys(&mut t);
@@ -1193,7 +1258,7 @@ fn resize_down_to_too_small_and_back() {
 fn golden_screens() {
     for (w, h) in [(120u16, 40u16), (80, 24), (40, 12)] {
         let fs = fixture();
-        let mut t = ready(&fs, &["/r", "/r/cache", "/nope"], w, h);
+        let mut t = golden_ready(&fs, &["/r", "/r/cache", "/nope"], w, h);
         let sz = format!("{w}x{h}");
         golden(&format!("overview-{sz}"), &t.render());
 
@@ -2149,7 +2214,7 @@ fn deep() -> Arc<MemFs> {
 #[test]
 fn details_scroll_to_the_last_field_in_a_small_terminal() {
     let fs = deep();
-    let mut t = ready(
+    let mut t = golden_ready(
         &fs,
         &["/r/very-long-directory-name-that-will-not-fit"],
         40,
@@ -2181,7 +2246,7 @@ fn details_scroll_to_the_last_field_in_a_small_terminal() {
 #[test]
 fn details_panel_focus_scrolls_instead_of_moving() {
     let fs = deep();
-    let mut t = ready(&fs, &["/r"], 120, 14);
+    let mut t = golden_ready(&fs, &["/r"], 120, 14);
     let before = highlighted_path(&t);
     t.key(KeyCode::Char('I'));
     assert!(t.app().details && t.app().details_focus);
@@ -2197,12 +2262,150 @@ fn details_panel_focus_scrolls_instead_of_moving() {
             .lines()
             .nth(12)
             .unwrap()
-            .ends_with("Details · ↑1 ↓10 more")
+            .ends_with("Details · ↑1 ↓13 more")
     );
     assert!(footer_keys(&mut t).contains("↑↓ move"));
     t.key(KeyCode::Char('j'));
     assert_ne!(highlighted_path(&t), before, "unfocused: j moves");
     assert_eq!(t.app().details_scroll, 0, "a new entry starts at the top");
+}
+
+fn check_first_tree_sort_focus(view: View) {
+    let fs = Arc::new(MemFs::new());
+    fs.file("/r/a/f", 30, 30).file("/r/b/f", 20, 20);
+
+    for cached in [true, false] {
+        let mut t = golden_ready(&fs, &["/r"], 120, 14);
+
+        if view == View::Search {
+            t.chars("5/>1");
+            t.key(KeyCode::Enter);
+            assert!(t.settle());
+        }
+
+        // Warm up the shared table, then return to size order.
+        if cached {
+            t.chars("sss");
+            assert!(t.settle());
+            t.chars("sss");
+            assert!(t.settle());
+        }
+
+        t.chars("ss");
+        assert!(t.settle());
+        t.chars("I");
+        assert!(t.app().details_focus);
+        let before = highlighted_path(&t);
+
+        t.chars("s");
+        assert!(t.settle());
+        assert!(t.render().contains("tree modified ↓"));
+        assert_eq!(highlighted_path(&t), before);
+
+        t.key(KeyCode::Down);
+        assert_eq!(highlighted_path(&t), before, "{view:?}, cached={cached}");
+        assert!(t.app().details && t.app().details_focus);
+        assert_eq!(t.app().details_scroll, 1);
+    }
+}
+
+#[test]
+fn explorer_keeps_details_on_first_tree_sort() {
+    check_first_tree_sort_focus(View::Explorer);
+}
+
+#[test]
+fn search_keeps_details_on_first_tree_sort() {
+    check_first_tree_sort_focus(View::Search);
+}
+
+fn check_directory_scroll(t: &mut Harness, dir: &str, hidden: usize) {
+    assert_eq!(highlighted_path(t), dir);
+    t.key(KeyCode::End);
+    let end = t.render();
+    let status = end.lines().nth_back(1).unwrap();
+    assert!(
+        end.contains("Directory time Own modification time only.")
+            && end.contains("Editing a nested file can")
+            && end.contains("leave this unchanged.")
+            && status.ends_with(&format!("↑{hidden}")),
+        "{end}"
+    );
+    t.key(KeyCode::PageDown);
+    assert_eq!(t.render(), end);
+
+    t.key(KeyCode::Home);
+    let top = t.render();
+    let status = top.lines().nth_back(1).unwrap();
+    assert!(
+        top.contains("│Path") && status.ends_with(&format!("↓{hidden} more")),
+        "{top}"
+    );
+    assert_eq!(t.app().details_scroll, 0);
+    assert_eq!(highlighted_path(t), dir);
+}
+
+fn check_age_panel_end(view: View) {
+    let mut t = golden_ready(&deep(), &["/r"], 120, 14);
+    let dir = highlighted_path(&t);
+
+    if view == View::Search {
+        t.chars("5/very-long-directory");
+        t.key(KeyCode::Enter);
+        assert!(t.settle());
+    }
+
+    // The directory wraps to 22 lines in the panel. Eight fit without
+    // the age row and seven with it.
+    assert_eq!(t.app().view, view);
+    t.chars("I");
+    assert!(t.app().details_focus);
+    assert_eq!(t.app().list_height(), 9);
+    check_directory_scroll(&mut t, &dir, 14);
+    t.key(KeyCode::Esc);
+
+    t.chars("f");
+    t.key(KeyCode::Up); // Newer than is the last field in both views.
+    t.chars("1w");
+    t.key(KeyCode::Enter);
+    assert!(t.settle());
+    t.chars("I");
+    assert!(t.app().details_focus);
+    assert!(t.render().contains("Age <1w"));
+    assert_eq!(t.app().list_height(), 8);
+    check_directory_scroll(&mut t, &dir, 15);
+    t.key(KeyCode::PageDown);
+    assert_eq!(t.app().details_scroll, 7);
+
+    // The modal covers the summary and has ten text rows. Resizing at
+    // the end must clamp to its last page without losing the entry.
+    t.key(KeyCode::End);
+    t.resize(119, 14);
+    assert_eq!(t.app().mode, Mode::Details);
+    assert_eq!(t.app().details_scroll, 8);
+    t.key(KeyCode::Home);
+    check_directory_scroll(&mut t, &dir, 8);
+    t.resize(120, 14);
+    assert!(t.app().details && t.app().details_focus);
+    check_directory_scroll(&mut t, &dir, 15);
+
+    t.key(KeyCode::Esc);
+    t.chars("c");
+    assert!(t.settle());
+    t.chars("I");
+    assert!(!t.render().contains("Age <1w"));
+    assert_eq!(t.app().list_height(), 9);
+    check_directory_scroll(&mut t, &dir, 14);
+}
+
+#[test]
+fn explorer_age_panel_reaches_last_line() {
+    check_age_panel_end(View::Explorer);
+}
+
+#[test]
+fn search_age_panel_reaches_last_line() {
+    check_age_panel_end(View::Search);
 }
 
 #[test]
@@ -4723,4 +4926,90 @@ fn unavailable_home_keeps_explicit_and_highlighted_rescan_scope() {
         assert_eq!(res(&t).roots()[0].requested, Path::new("/r/apps"));
         assert!(t.app().home.is_empty());
     }
+}
+
+// Regression for SCOPE.4. The event loop can process a driver event and
+// another key before it draws again. Use Runtime::next so the same input
+// filter as the terminal decides whether that key is still applicable.
+fn pending_scope_key(key: KeyCode, modifiers: KeyModifiers, editing: bool) -> Harness {
+    use ratatui::crossterm::event::{Event, KeyEvent};
+    use sweep::tui::Next;
+
+    let fs = fixture();
+    fs.file("/home/u/new-file", 7, 7);
+    let mut t = ready(&fs, &["/r"], 80, 18);
+    let mut gate = fs.gate("/home/u");
+
+    t.chars("Oj");
+    t.key(KeyCode::Enter);
+    assert!(t.render().contains("[Scan]"));
+    t.key(KeyCode::Enter);
+    gate.entered.recv_timeout(WAIT).unwrap();
+
+    if editing {
+        t.chars("Fs");
+    }
+
+    let frame = t.render();
+    assert!(frame.contains("Pending · Home"), "{frame}");
+
+    if editing {
+        assert!(frame.contains("Search names: s"), "{frame}");
+        assert!(matches!(t.app().mode, Mode::Input { .. }));
+    }
+
+    // Queue input for the visible screen. Choose the legal event order
+    // Finished -> key -> draw by holding the input back for one turn.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    tx.send(Event::Key(KeyEvent::new(key, modifiers))).unwrap();
+    gate.release();
+    assert!(t.pump_until(WAIT, |a| a.phase == Phase::Browsing));
+    assert_eq!(t.app().request.scope, Scope::Home("/home/u".into()));
+    assert!(t.app().selection.set.is_empty());
+
+    let signals = crossbeam_channel::never();
+    let deadline = std::time::Instant::now() + WAIT;
+
+    while !rx.is_empty() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "queued input timed out");
+        match t.rt.next(&rx, &signals, Some(remaining)) {
+            Next::Msg(msg) => t.rt.handle(msg),
+            Next::Timeout if rx.is_empty() => break, // stale key discarded
+            _ => panic!("queued input was never consumed"),
+        }
+    }
+
+    t
+}
+
+#[test]
+fn scope_frame_search_q_cannot_quit() {
+    let t = pending_scope_key(KeyCode::Char('q'), KeyModifiers::NONE, true);
+    assert_eq!(t.app().exit, None, "the user was typing sql");
+}
+
+#[test]
+fn scope_frame_space_cannot_mark_an_unseen_file() {
+    let t = pending_scope_key(KeyCode::Char(' '), KeyModifiers::NONE, true);
+    assert!(
+        t.app().selection.set.is_empty(),
+        "unexpected mark on {:?}",
+        t.app()
+            .selection
+            .set
+            .iter()
+            .map(|&id| String::from_utf8_lossy(&locate::path_of(&res(&t), id)).into_owned())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn scope_frame_cancel_cannot_quit() {
+    let t = pending_scope_key(KeyCode::Char('c'), KeyModifiers::CONTROL, false);
+    assert_eq!(
+        t.app().exit,
+        None,
+        "Ctrl+C was offered to cancel the pending change"
+    );
 }

@@ -41,6 +41,8 @@ pub type VolumeOf = Arc<dyn Fn(&Path) -> Result<Volume, FsError> + Send + Sync>;
 pub enum Scope {
     /// The target registry's default locations.
     Defaults,
+    /// The session's absolute Home path. The scan determines its kind.
+    Home(PathBuf),
     /// Explicit paths (already `~`-expanded).
     Paths(Vec<PathBuf>),
 }
@@ -87,6 +89,9 @@ impl std::fmt::Debug for DriverEnv {
 pub struct Start {
     pub generation: u64,
     pub request: Arc<ScanRequest>,
+    /// Only a chooser switch binds discovery to a preview. An empty
+    /// preview requests resolution without traversal.
+    pub confirmed_defaults: Option<Arc<[PathBuf]>>,
     pub cancel: CancelToken,
     pub abort: CancelToken,
 }
@@ -94,6 +99,11 @@ pub struct Start {
 /// Lifecycle events, tagged with their generation.
 #[derive(Debug, Clone)]
 pub enum DriverEvent {
+    /// Fresh discovery differed from the preview. No traversal started.
+    Revised {
+        generation: u64,
+        roots: Arc<[PathBuf]>,
+    },
     /// Discovery finished; `roots` locations will be scanned.
     Discovered { generation: u64, roots: usize },
     /// The immutable result exists (complete or partial).
@@ -122,7 +132,8 @@ pub enum DriverEvent {
 impl DriverEvent {
     pub fn generation(&self) -> u64 {
         match self {
-            DriverEvent::Discovered { generation, .. }
+            DriverEvent::Revised { generation, .. }
+            | DriverEvent::Discovered { generation, .. }
             | DriverEvent::Finished { generation, .. }
             | DriverEvent::Failed { generation, .. }
             | DriverEvent::Volumes { generation, .. } => *generation,
@@ -291,19 +302,40 @@ fn generation<P: Provider>(
     // cancellable). It only decides the roots for the default targets: a
     // failure of the pool itself leaves an explicit scan without
     // locations instead of preventing it.
-    let discovered = discover(engine, env, s);
-    let (roots, labels, locations) = match (&s.request.scope, discovered) {
-        (_, Err(ScanError::Interrupted)) => {
+    let (defaults, labels, locations) = match discover(engine, env, s) {
+        Ok(discovered) => discovered,
+        Err(ScanError::Interrupted) => {
             return out.send(failed("interrupted during target discovery".into(), true));
         }
-        (Scope::Paths(p), Ok((_, _, locs))) => (p.clone(), Vec::new(), locs),
-        (Scope::Paths(p), Err(_)) => (p.clone(), Vec::new(), RegistryContext::default()),
-        (Scope::Defaults, Ok((roots, labels, locs))) => (roots, labels, locs),
-        (Scope::Defaults, Err(e)) => return out.send(failed(e.to_string(), false)),
+        Err(e) if s.request.scope == Scope::Defaults => {
+            return out.send(failed(e.to_string(), false));
+        }
+        Err(_) => Discovered::default(),
     };
+
+    let (roots, labels) = match &s.request.scope {
+        Scope::Defaults => (defaults, labels),
+        Scope::Home(home) => (vec![home.clone()], Vec::new()),
+        Scope::Paths(paths) => (paths.clone(), Vec::new()),
+    };
+
     if s.cancel.is_cancelled() {
         return out.send(failed("cancelled before the scan started".into(), true));
     }
+
+    if let Some(preview) = &s.confirmed_defaults
+        && !roots.is_empty()
+        && !preview
+            .iter()
+            .map(|p| p.as_os_str())
+            .eq(roots.iter().map(|p| p.as_os_str()))
+    {
+        return out.send(DriverEvent::Revised {
+            generation: g,
+            roots: roots.into(),
+        });
+    }
+
     if !out.send(DriverEvent::Discovered {
         generation: g,
         roots: roots.len(),

@@ -1,21 +1,27 @@
  sweep  1 ┌ Help ────────────────────────────────────────────────────────────────────────────────────────────┐rt path ↑
  Selected │ q                  quit (close dialogs first)                                                    │
  1 selecte│ Esc                back or close dialog                                                          │
- Unique wi│ ↑/k ↓/j            move                                                                          │
-          │ PgUp PgDn ^U ^D    page                                                                          │
-         S│ Home/g End/G       first / last                                                                  │Modified
-*    420.0│ Enter → l          open directory · go to an entry's location · details of a file                │2024-01-02
+ Unique wi│ O                  Change scope · preview before scanning                                        │
+          │ ↑/k ↓/j            move                                                                          │
+         S│ PgUp PgDn ^U ^D    page                                                                          │Modified
+*    420.0│ Home/g End/G       first / last                                                                  │2024-01-02
+          │ Enter → l          open directory · go to an entry's location · details of a file                │
           │ ← h Backspace      parent directory (from a top-level location: overview)                        │
           │ [ ]                previous / next requested location                                            │
           │ e                  scan Diagnostics · Enter lists a cause · f filters by requested root          │
           │ In issues          i shows the full record · Enter reveals its location · Esc goes back          │
           │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection, search, artifacts, review│
           │ m                  measure: allocated → logical → unique                                         │
-          │ s / S              sort key (size, name, modified, entries, type) / reverse                      │
+          │ s / S              sort by size, name, modified, tree modified, entries or type / reverse ·      │
+          │                    Largest Files skips tree modified                                             │
           │ /                  filter the current list by name (live)                                        │
-          │ f / c              filter form (min size, type, dotfiles, incomplete, ecosystem, role,           │
-          │                    unclassified) / clear filters                                                 │
+          │ f / c              Explorer filters (size, type, dotfiles, incomplete, labels, age) / clear all ·│
+          │                     Search age / clear age                                                       │
           │ F                  search the whole scan (^T type, ^N name/path, >100MB minimum size)            │
+          │ Age fields         ↑↓ move · ← Entry or → Tree · Enter applies source and bounds · Esc discards ·│
+          │                     ^U clears a field                                                            │
+          │ Age range          Strictly older or newer at scan start · positive 2h, 3d or 1w · days are 24h  │
+          │                    and weeks 7d · older duration must be shorter                                 │
           │ t                  largest files: size threshold                                                 │
           │ g / u              artifacts view: change the grouping / where unclassified storage sits (Enter  │
           │                    opens a group, Esc goes back)                                                 │
@@ -29,12 +35,6 @@
           │ During refresh     edit unfinished marks · sizes are estimates · W needs a fresh scan            │
           │ U                  clear the selection (asks first)                                              │
           │ i                  details of the highlighted entry (panel on wide terminals)                    │
-          │ I                  focus the details to scroll them (↑↓ PgUp PgDn g G); Esc returns to the list  │
-          │ D                  selection view: entries the last rescan dropped, and why                      │
-          │ r / R              rescan the same locations / highlighted directory · either selection prompts  │
-          │ Ctrl+C             stop a scan (initial: partial result; rescan: keep original); again, or idle: │
-          │                    quit                                                                          │
-          │ 7 / p              Review potential Cargo units / inspect highlighted artifact                   │
           └──────────────────────────────────────────────────────────────────────────────────────────────────┘
  ● 1 selected · 420.0 MB allocated
  ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close

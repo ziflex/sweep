@@ -38,7 +38,10 @@ and writes nothing to stdout. Progress requires a terminal on stderr with
 
 Both platforms share `--exclude`, `--workers` and `--probe` with `scan`.
 macOS also accepts `--cross-devices`. Use `--sort allocated|logical`
-to set the initial measure and `--min-size` to set the initial filter.
+to set the initial measure and `--min-size`, `--older-than` and
+`--newer-than` to set the initial Explorer filters. Add `--age-source tree`
+to include descendants in the date. Use `--sort tree-modified` for newest
+first with allocated sizes. The two choices are independent.
 
 ## Themes
 
@@ -182,23 +185,58 @@ and modification date.
  ↑↓ move  ← up  Enter open  Space mark  / filter  f filters  s/S sort  m measure  i/I details  F search  ? help  q quit
 ```
 
-Overview lists the requested locations and their scan totals. Covered and
-duplicate roots are dimmed and never added. The next two lines after the
-scan figures describe the volume independently.
+### What Overview covers
+
+Press **1** for Overview. A single directory can open directly in Explorer.
+The heading tells you which locations the totals describe.
+
+| Heading | What Sweep was asked to scan |
+|---|---|
+| **Default targets** | Known locations for this platform, chosen by bare `sweep` or `sweep explore`. Sweep counts absent optional targets separately. |
+| **Home directory** | `sweep --home` or `sweep explore --home` found a directory at `HOME`. An empty directory shows 0 entries. |
+| **Home · symlink not followed** | Sweep measured only the symbolic link at `HOME`. Its target remains unscanned. To scan the directory it points to, pass that directory to `sweep explore PATH`. |
+| **Home · regular file** | The sizes and completion status describe just the file at `HOME`. |
+| **Home** | Sweep could not determine the entry type or found another kind of entry. Check the scan status and the location row. |
+| **Selected path** | One explicit path, including `~`, or a directory chosen with `O` or `R`. |
+| **Selected paths (N)** | All N requested paths, including missing, inaccessible, nested and duplicate paths. Overlaps count once in the totals. |
+
+[`--home`](cli.md#scan-your-home-directory) replaces the default list and can
+leave out targets outside your home. Overview uses the type recorded in the
+displayed scan. If `HOME` changes on disk, press **r** to rescan.
+
+**Complete for this scope** means Sweep finished without a gap in the
+requested scan. It may still cover only part of a disk. Exclusions, filesystem
+boundaries and already visited entries can contribute to the skipped
+count. A missing requested path or a permission gap makes the result
+**INCOMPLETE**. An interrupted scan is **PARTIAL**. In either case,
+`≥` marks lower bounds. Press **e** for [Diagnostics](#scan-diagnostics).
+
+For example, the three requests below include a directory, one of its
+subdirectories and a missing path. The subdirectory's 420 MB is already
+in the 720 MB total.
 
 ```text
  sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
- Requested locations (3)  INCOMPLETE
- Scanned 11 entries in <t> · INCOMPLETE: 1 requested location is missing; ≥ marks lower bounds
+ Selected paths (3) · 11 entries in <t>
+ INCOMPLETE · 1 requested location is missing · ≥ marks lower bounds
  Allocated ≥ 720.0 MB · logical ≥ 720.0 MB · unique ≥ 420.0 MB · 7 files · 4 dirs (overlaps counted once)
  Free now 200.0 GB of 500.0 GB · /
  macOS may count purgeable space, like caches it clears automatically.
-         Size                       % Location
+         Size                       % Location                                       Scan elsewhere · sweep explore PATH
      720.0 MB ████████████████ 100.0% /r
      420.0 MB █████████▍        58.3% /r/cache  (included in /r)
  !           ? /nope  (missing)
- ↑↓ move  Enter open  Space select  Tab views  m measure  i/I details  F search  r rescan  e Diagnostics  ? help  q quit
+ ↑↓ move  Enter open  Space select  O Change scope  Tab views  m measure  i/I details  e Diagnostics  ? help  q quit
 ```
+
+Press **O** to [change scan scope](#change-scan-scope) in this session.
+Press **r** to repeat the current scan or **R** to scan the highlighted
+directory. Overview keeps the installed heading and totals until the
+replacement succeeds.
+
+The volume can include data outside the listed locations, and the scan can
+span volumes or count hard links more than once. Subtracting scan totals
+from volume usage cannot tell you how many bytes remain unscanned.
 
 **Free now** shows the filesystem space available to your account.
 **Estimated for important writes** includes that space and space macOS
@@ -208,7 +246,7 @@ even on a volume with plenty of free space. See the
 
 Press **?** in Overview for the explanation, then scroll for every full,
 escaped mount path and its figures. Overview leads with the first
-writable local mount (otherwise the first mount); a `+N` beside it counts
+writable local mount (otherwise the first mount). A `+N` beside it counts
 additional mounts. APFS volumes in one container share capacity. Sweep
 never sums them. A narrow screen shortens the name first. Exclusions
 retain their line, followed by the estimate or `? estimate` where it
@@ -229,8 +267,57 @@ uses the second line.
 
 ![Monochrome Overview and Help at 40×10](screens/capacity-narrow.png)
 
-Largest files and selection (80×24): `+` marks an entry included through a
-selected directory; the second hard link is marked `(link)`.
+### Change scan scope
+
+On macOS and Linux, press **O** while browsing, including when Explorer
+opened directly in a directory. Leave Review or any open dialog first.
+For example, start with `sweep explore project-a project-b`. Choose
+**Home**, then **Default targets**, then **Previous paths** to scan
+both projects again. Each change uses the same session settings, including
+exclusions, filesystem boundaries, worker count and opt-in probes.
+
+1. Move with **↑**/**↓** or **k**/**j** and press **Enter**. **Directory…**
+   accepts an absolute path anywhere on the machine, `~` or `~/folder`.
+   The editor treats text literally, including spaces. **Ctrl+U** clears
+   the line. A final symlink cannot serve as a directory. If the session
+   lacks an absolute `HOME`, use an absolute path. Home and an explicit
+   path to the same location are separate choices.
+2. Check the proposed locations. Use the arrows, **PgUp**/**PgDn** or
+   **Home**/**End** to read wrapped paths, even at 40×10. **Esc** backs
+   out. Browsing the choices and editing a path do no filesystem work.
+   Choosing the active scope suggests **r**.
+3. Check the counts of ordinary marks and Review selections, including
+   hidden ones. With either selection, **Cancel** has focus. Use **→**
+   or **Tab** to focus **Scan** and press **Enter**. If default locations
+   need discovery, **Resolve** requests it in the background. If a fresh
+   list differs from the preview, check and confirm the revised list
+   before traversal starts.
+
+These [100×18](screens/scope-warning-100x18.png) and
+[40×10](screens/scope-warning-40x10.png) previews show **Cancel**
+focused with one ordinary mark and two Review selections hidden by a filter.
+
+**Pending** identifies the new request. You can browse the original scan
+while Sweep works. Selection edits, Review, other scans and manual Sweep
+are unavailable until the change finishes. **Esc** while browsing or
+**Ctrl+C** cancels the change. If you cancel, the scan fails or no location
+is readable, Sweep keeps the original scan, both selections and previous paths.
+Run live checks again before relying on Review observations.
+
+A successful change clears both selections and the Review plan, even
+when paths overlap. An empty directory is a valid result. An incomplete
+scan with readable entries shows lower bounds and [Diagnostics](#scan-diagnostics).
+The chooser remembers one explicit path list in this session, in request
+order including duplicates. Leaving an explicit scope with **R** also
+saves it. Moving between Home and Default targets keeps the saved list.
+**r** and **R** still [revalidate ordinary marks](#selection-contract).
+After manual Sweep, finish the required refresh before changing scope.
+If it stops or fails, press **r** to retry.
+
+### Largest files and Selection
+
+In these 80×24 views, `+` marks an entry included through a selected
+directory. The second hard link is marked `(link)`.
 
 ```text
  sweep  1  2  Largest files  4  5  6  7                 allocated · sort size ↓
@@ -357,11 +444,12 @@ count cannot tell you how many bytes are missing.
 ![The pending read and the completed Diagnostics summary at 40×10 in Mono](screens/diagnostics-40x10.png)
 
 After the scan, press **e** in any ordinary browsing view. Overview shows
-the shortcut for issues, incomplete results or target fallbacks. When Sweep
-could not read a target setting, **d** on the summary lists every affected
-target and reason for this scan. This includes explicit paths because
-classification also uses the registry. Fallbacks do not change scan coverage.
-Cargo Review keeps its own **D** diagnostics.
+the shortcut for issues, skipped entries, incomplete results or target
+fallbacks. When Sweep could not read a target setting, **d** on the
+summary lists every affected target and reason for this scan. This
+includes explicit paths because classification also uses the registry.
+Fallbacks do not change scan coverage. Cargo Review keeps its own **D**
+diagnostics.
 
 1. Choose **All issues** or one cause and press Enter. To narrow the list
    first, press **f** on the summary, choose a requested root and press
@@ -453,9 +541,10 @@ unavailable and never starts preparation.
 | In Diagnostics | `d` target fallbacks · `f` choose a root · Enter list or reveal · `i` full record · Esc back |
 | Tab Shift+Tab · `1`–`7` | views: overview, explorer, largest files, selection, search, artifacts, review |
 | `m` | measure: allocated → logical → unique |
-| `s` / `S` | sort key (size, name, modified, entries, type) / reverse |
+| `s` / `S` | cycle size, name, modified, tree modified, entries, type / reverse. Largest files skips tree modified |
 | `/` | filter the current list by name (live) |
-| `f` / `c` | filter form (min size, type, dotfiles, incomplete only, ecosystem, role, unclassified only) / clear filters |
+| `f` / `c` in Explorer | edit filters (min size, type, dotfiles, incomplete only, ecosystem, role, unclassified only, modification age) / clear filters |
+| `f` / `c` in Search results | edit / clear Search's modification age bounds and source |
 | `F` | search the whole scan (^T type, ^N name/path, `>100MB` minimum size token) |
 | `t` | largest files: size threshold (default 100 MB) |
 | `g` / `u` · Enter · Esc (artifacts view) | cycle the grouping (ecosystem, kind, location, confidence) / where unclassified storage sits · open a group, or go to an artifact's location · back |
@@ -474,16 +563,68 @@ unavailable and never starts preparation.
 | `x` or Ctrl+C during refresh | stop the scan from the report or while browsing. Ctrl+C again quits |
 | `r` after an incomplete refresh | retry the same scope with the current marks |
 | `D` (selection view) | entries the last rescan dropped from the selection, with the reason (scrollable; Esc closes) |
+| `O` while browsing | [Change scope](#change-scan-scope) and preview the locations |
 | `r` / `R` on an ordinary scan | rescan the same locations / rescan only the highlighted directory (asks first when something is selected) |
 | Ctrl+C | stop an initial scan and browse its partial result; cancel a rescan and keep the original; again, or when idle: quit |
 | `q` | quit (in a dialog: answers/closes it) |
 | `?` · Esc | help · close a dialog or leave an input |
 
-Text inputs (`/`, `F`, `t`, the filter form's size field) capture every
-printable key, so typing `q`, `j` or `r` there never navigates, quits or
-rescans. Pasted text (bracketed paste) goes into the active input as one line
-with control characters removed; outside an input it is ignored, so a paste
-can never run commands. The manual confirmation also ignores paste.
+Text inputs (`/`, `F`, `t`, the filter form's size and age fields and the directory
+editor) capture every printable key. Typing `q`, `j` or `r` there never
+navigates, quits or rescans. The directory editor rejects bracketed paste
+containing control characters. Other inputs remove those characters and
+insert the text as one line. Outside an input, including during manual
+confirmation, Sweep ignores pasted text.
+
+### Modification age
+
+To find large folders with a recent change, open Explorer and press `f`.
+Set **Minimum size** to `100MiB`. Press ↑ to wrap to **Newer than**, type
+`7d`, press → for **Tree** and press Enter. Leave the sort on size. A tiny
+file deep in a folder can supply its date even if filters hide the file.
+
+- In either age field, ← selects **Entry** and → selects **Tree**. Use ↑↓
+  or Tab to move between fields. Enter applies the source and both bounds
+  together. Esc discards the age draft. An invalid range keeps the previous
+  results. Ctrl+U clears a field. Blank means no bound.
+- In Search, finish typing with Enter and press `f`. Search has its own
+  source, bounds and sort. Combine age with name, path, type or `>SIZE`,
+  or search by age alone. Search still visits children of a rejected parent.
+- Outside the form, `c` restores Entry and clears Explorer's filters or
+  just Search's age settings. The sort stays in place. Hidden marks still
+  count and marking a directory still includes its filtered children.
+
+**Modified** always refers to the entry itself. **Tree modified** uses the
+latest modification observed on that entry or a scanned descendant. With
+either Tree age or Tree modified sorting, the list shows UTC dates.
+`partial` (or `≥` before a narrow date) marks a lower bound. A missing time,
+unread directory or policy skip can hide a newer observation. `unknown`
+means no usable time. Press `I` and scroll Details to compare both times,
+find the escaped contributor path or **this directory**, and read the
+coverage explanation. A modification cannot establish last access, use or
+whether to delete.
+
+Press `s` to cycle sort keys and `S` to reverse. Tree modified mixes known
+and partial dates, newest first. Unknown dates stay last in both directions.
+Ties keep name order in Explorer and preorder in Search. Sorting never
+switches the age source. Choose Tree with blank bounds to inspect every
+otherwise eligible row in the current order.
+
+`Tree Age >7d <30d` excludes both endpoints. A partial observation may
+prove a newer-only match. It cannot establish an older or bounded match.
+**Uncertain** counts otherwise eligible rows whose age cannot be decided,
+separating partial observations from missing dates. A partial date that
+proves a match or rules one out is absent from both counts.
+See [duration and evidence rules](cli.md#modification-age).
+
+The first tree request runs on the query worker. Until the dates are ready,
+the view shows progress. Both views then share the table for this scan.
+Editing, sorting and opening Details read only the installed scan.
+Installing a rescan (`r` or `R`) or a mandatory refresh rebuilds requested
+evidence and evaluates retained durations against the new start time.
+During post-Sweep refresh, tree views wait for fresh evidence. Changing
+scope with `O` keeps Explorer filters and resets Search on success. A failed
+or cancelled ordinary replacement leaves the previous scan in place.
 
 ## Manual Sweep
 
@@ -849,6 +990,16 @@ tick (250 ms, only while a scan runs) ────────┘
   first; its finalization completes on the driver thread. A late result of an
   old generation can never overwrite a newer one
   (`a_replaced_generation_never_overwrites_the_new_one`).
+* **Scope changes.** The chooser uses the installed request and its
+  registered targets. Personal folders used for classification stay out
+  of the traversal list. The driver compares fresh default paths with the
+  confirmed paths in order, byte for byte. A difference ends the generation
+  with a new preview. Cancelling a change discards even a finished result
+  waiting for delivery. Installing a new scope resets navigation and
+  snapshot-derived views together. When a switch ends, Sweep discards
+  keys and pasted text read before the resulting screen reached the
+  terminal. This also covers input still queued after the first redraw.
+  An undersized screen keeps its exit keys available.
 * **Latest-wins progress.** The driver forwards only the newest snapshot; a
   slow frame never builds a backlog.
 * **Cancellation** goes through `ScanHandle::cancel`; the scanner contract
@@ -861,6 +1012,14 @@ tick (250 ms, only while a scan runs) ────────┘
   superseded query stops at its next check and its answer is dropped. A
   query that panics is caught on the worker and answered with a failure the
   view shows ("could not be computed"); the worker keeps serving.
+* **Tree modified** uses one cancellable worker request per installed scan
+  on first demand. Explorer and Search share the completed table. Each
+  listing key and Search request carries its own source and a handle to the
+  table when needed. A pending tree request leaves no actionable rows in
+  that view. Only the current generation, pending request ID and matching
+  scan identity can supply a result. Installing a removal projection clears
+  the table and cancels pending work. A successful replacement starts fresh.
+  See [tree time costs](performance.md#tree-modification-time).
 * **Scan Diagnostics** builds its index on first use from
   `ScanResult::issue_records()` and the root records admitted by Overview.
   The worker sorts failures before warnings, then by raw path and operation
@@ -1150,6 +1309,17 @@ needs no runtime, worker or wall clock.
 Regenerate screens deliberately with `UPDATE_GOLDEN=1 cargo test --locked --test tui`
 and review every changed frame.
 
+The [tree time fixtures](../tests/support/tree_age.rs) compare dates,
+contributors and counts against text and JSON with the same scan start.
+Inspect the [40×10 Explorer](../tests/golden/tui-tree-40x10.txt),
+[Search](../tests/golden/tui-tree-search-40x10.txt),
+[age form](../tests/golden/tui-tree-form-40x10.txt) and
+[120×30 Details panel](../tests/golden/tui-tree-details-120x30.txt).
+
+[Scope fixtures](../tests/support/scope.rs) check the roots opened on
+both platform registries, totals, history, cancellation and stale events.
+Compare the [wide](../tests/golden/tui-scope-warning-100x18.txt) and
+[narrow](../tests/golden/tui-scope-warning-40x10.txt) confirmations.
 On macOS arm64 and Linux run `cargo test --locked --test tui_pty --test probe_pty`.
 Use a pseudoterminal and inject panics, writer failures and multiple sessions
 by re-executing the test binary with `SWEEP_PTY_CHILD`. Keep fault hooks

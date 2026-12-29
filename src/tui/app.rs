@@ -19,14 +19,15 @@ use super::query::{
     SelectionAccounting, SelectionSpec, Spec,
 };
 use super::reconcile::{self, Dropped};
+use super::scope::{Chooser, Proposal, ScopeFrame};
 use super::state::{Filter, Measure, Sort, SortKey, TypeFilter};
 use super::text;
+use super::tree_time;
 use crate::classify::{
-    Acc, Analysis, Contribution, Ecosystem, Group, GroupBy, GroupKey, Kind as Role,
-    RegistryContext, Selector,
+    Acc, Analysis, Contribution, Group, GroupBy, GroupKey, RegistryContext, Selector,
 };
 use crate::platform::Volume;
-use crate::report::{RootLabel, parse_size};
+use crate::report::{AgeFilter, RootLabel, parse_size};
 use crate::scanner::{self, Progress};
 use crate::storage::{NodeId, RootStatus, ScanResult};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -35,7 +36,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Default threshold of the largest-files view (as `sweep files`).
 pub const DEFAULT_FILES_MIN: u64 = 100_000_000;
@@ -117,10 +118,11 @@ pub const EXIT_INTERRUPTED: i32 = 130;
 pub struct Config {
     pub request: ScanRequest,
     pub measure: Measure,
+    pub sort: Sort,
     /// Initial explorer filter threshold.
     pub min_size: u64,
     pub home: crate::Home,
-    pub now: SystemTime,
+    pub age: AgeFilter,
     /// Resolved once at interactive startup.
     pub theme: super::Theme,
     /// Selects wording, capacity notes and the actions the platform offers.
@@ -164,7 +166,10 @@ pub enum Effect {
     Start {
         generation: u64,
         request: Arc<ScanRequest>,
+        confirmed_defaults: Option<Arc<[PathBuf]>>,
     },
+    /// Discard the whole generation, including any follow-up lookups.
+    Abort,
     /// Cancel the running generation (its partial result still arrives).
     Cancel,
     Inspect(crate::qualify::Request),
@@ -284,17 +289,13 @@ impl Eq for ScanRequestEq {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Normal,
+    Scope(Box<Chooser>),
     Diagnostics,
     Input {
         kind: InputKind,
         error: Option<String>,
     },
-    /// The filter form; `min_text` is the minimum-size field being edited.
-    Filter {
-        field: usize,
-        min_text: String,
-        error: Option<String>,
-    },
+    Filter(super::filter::Form),
     Confirm(Confirm),
     Help {
         scroll: usize,
@@ -417,6 +418,7 @@ pub struct Loaded {
     /// Registered locations resolved for this generation.
     pub locations: Arc<RegistryContext>,
     pub analysis: AnalysisState,
+    pub(super) tree: tree_time::State,
 }
 
 impl Loaded {
@@ -455,10 +457,19 @@ pub struct Explorer {
     pub dir: Option<NodeId>,
     pub cursor: Cursor,
     pub listing: Option<Listing>,
+    /// Restore this child after the summary arrives, without letting it act as a row.
+    restore: Option<PendingRow>,
     /// Last highlighted child per directory (ordinary navigation keeps it).
     memory: HashMap<NodeId, NodeId>,
     /// Overview row the explorer was entered from (for `[` / `]`).
     pub root_row: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingRow {
+    id: NodeId,
+    /// A jump may clear a filter hiding the target. Later edits take precedence.
+    reveal_if: Option<Filter>,
 }
 
 /// A list computed by the query worker.
@@ -530,6 +541,7 @@ pub struct FilesState {
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchState {
+    pub age: AgeFilter,
     /// The raw input (may contain a `>SIZE` token).
     pub input: String,
     pub by_path: bool,
@@ -632,7 +644,10 @@ pub struct SelectionState {
 #[derive(Debug)]
 pub struct App {
     pub home: Vec<u8>,
-    pub now_ns: i64,
+    pub(super) scope_home: crate::Home,
+    pub(super) previous_paths: Vec<PathBuf>,
+    pub(super) switching: Option<Proposal>,
+    pub(super) scope_frame: ScopeFrame,
     pub theme: super::Theme,
     /// The platform whose wording and actions this session follows.
     pub platform: crate::platform::Platform,
@@ -684,18 +699,16 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config, now: Instant) -> App {
-        let now_ns = cfg
-            .now
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
         App {
             home: cfg
                 .home
                 .path()
                 .map(|p| p.as_os_str().as_bytes().to_vec())
                 .unwrap_or_default(),
-            now_ns,
+            scope_home: cfg.home,
+            previous_paths: Vec::new(),
+            switching: None,
+            scope_frame: ScopeFrame::Unchanged,
             theme: cfg.theme,
             platform: cfg.platform,
             phase: Phase::Initializing,
@@ -710,9 +723,10 @@ impl App {
             view: View::Overview,
             mode: Mode::Normal,
             measure: cfg.measure,
-            sort: Sort::default(),
+            sort: cfg.sort,
             filter: Filter {
                 min_size: cfg.min_size,
+                age: cfg.age,
                 ..Filter::default()
             },
             query: String::new(),
@@ -749,7 +763,7 @@ impl App {
     /// Requests the first scan.
     pub fn start(&mut self) {
         let r = self.request.clone();
-        self.start_scan(r);
+        self.start_scan(r, None);
     }
 
     /// Takes the effects recorded since the last call.
@@ -798,6 +812,18 @@ impl App {
 
         self.clock = now;
 
+        // Keep the previous target through a list rebuild. Scan replacement
+        // has its own identity checks in load.
+        let inspected = match msg {
+            Msg::Answer(_) if self.view == View::Explorer && self.details_open() => {
+                self.inspected()
+            }
+            Msg::Answer(_) | Msg::Key(_) | Msg::Paste(_) | Msg::Lost(_) => {
+                self.pending_inspection()
+            }
+            _ => None,
+        };
+
         match msg {
             Msg::Key(k) => {
                 if k.kind != KeyEventKind::Release && !self.sweep_key(k) {
@@ -808,6 +834,11 @@ impl App {
             Msg::Resize(w, h) => {
                 self.size = (w, h);
                 self.sweep_resize();
+
+                if let Mode::Scope(chooser) = &mut self.mode {
+                    chooser.resize(self.size);
+                }
+
                 self.refresh_help();
                 self.clamp_all();
                 self.resize_diagnostics();
@@ -831,23 +862,42 @@ impl App {
             }
             Msg::Lost(c) => self.lost(c),
         }
+
+        // Navigation or a changed filter can replace the row at the old
+        // index. Review suspends the ordinary inspection until return.
+        if inspected.is_some() && self.view != View::Review && self.inspected() != inspected {
+            self.dismiss_details();
+        }
+
         self.sync_details();
     }
 
-    // While the new query is pending, load has already checked the
-    // inspected object in the fresh scan. It can keep its details, but
-    // there is no actionable row until the query actually returns it.
+    fn details_open(&self) -> bool {
+        self.details || self.mode == Mode::Details
+    }
+
+    // The restore target belongs to the installed scan. A sort keeps it
+    // by node and load clears or revalidates it on replacement. Keep an
+    // existing inspection visible without making the target actionable.
     fn pending_inspection(&self) -> Option<NodeId> {
-        if !self.details && self.mode != Mode::Details {
+        if !self.details_open() {
             return None;
         }
-        let list = match self.view {
-            View::Files => &self.files.list,
-            View::Search => &self.search.list,
+
+        // Search cannot submit its rows query until the shared table is ready.
+        let waiting_for_tree =
+            self.needs_tree(self.view) && self.data.as_ref()?.tree.pending().is_some();
+
+        let target = match self.view {
+            View::Explorer if waiting_for_tree => self.explorer.restore.as_ref()?.id,
+            View::Search if waiting_for_tree || self.search.list.pending.is_some() => {
+                self.search.list.restore?.1?
+            }
+            View::Files if self.files.list.pending.is_some() => self.files.list.restore?.1?,
             _ => return None,
         };
-        list.pending?;
-        list.restore?.1.filter(|&id| self.details_entry == Some(id))
+
+        self.details_entry.filter(|&id| id == target)
     }
 
     pub(super) fn inspected(&self) -> Option<NodeId> {
@@ -966,6 +1016,13 @@ impl App {
                 {
                     d.analysis = AnalysisState::Failed(e.clone());
                 }
+
+                if let Some(d) = &mut self.data
+                    && d.tree.pending().is_some()
+                {
+                    d.tree = tree_time::State::Failed;
+                }
+
                 self.analysis_changed();
                 self.review_lost(&e);
                 self.message = Some(format!("Error: {e}"));
@@ -978,7 +1035,14 @@ impl App {
         self.effects.push(Effect::Quit(code));
     }
 
-    pub(super) fn start_scan(&mut self, request: Arc<ScanRequest>) {
+    pub(super) fn start_scan(&mut self, request: Arc<ScanRequest>, switch: Option<Proposal>) {
+        self.switching = switch;
+        let confirmed_defaults = self
+            .switching
+            .as_ref()
+            .filter(|_| request.scope == Scope::Defaults)
+            .map(|p| p.roots.clone());
+
         self.discard_preview();
         self.invalidate_live();
         self.cancel_review_preparation();
@@ -997,6 +1061,7 @@ impl App {
         self.effects.push(Effect::Start {
             generation: self.generation,
             request,
+            confirmed_defaults,
         });
     }
 
@@ -1011,7 +1076,13 @@ impl App {
             return; // a replaced generation: never overwrites newer state
         }
         match e {
-            DriverEvent::Discovered { roots, .. } => {
+            DriverEvent::Revised { roots, .. }
+                if self.switching.is_some() && self.request.scope == Scope::Defaults =>
+            {
+                self.restore_installed();
+                self.revised_scope(roots);
+            }
+            DriverEvent::Discovered { roots, .. } if self.phase.scanning() => {
                 self.discovered = Some(roots);
                 if self.phase == Phase::Discovering {
                     self.phase = Phase::Scanning(scanner::Phase::Resolving);
@@ -1038,6 +1109,17 @@ impl App {
                     && (self.cancelled_rescan || result.info().interrupted)
                 {
                     self.retain_rescan(None);
+                } else if let Some(proposal) = &self.switching {
+                    if self
+                        .result()
+                        .is_some_and(|old| old.identity() == result.identity())
+                    {
+                        self.retain_rescan(Some("No new scan"));
+                    } else if let Err(reason) = proposal.check(&result) {
+                        self.retain_rescan(Some(reason));
+                    } else {
+                        self.load(result, labels, locations);
+                    }
                 } else {
                     self.load(result, labels, locations);
                 }
@@ -1073,11 +1155,39 @@ impl App {
         }
     }
 
-    fn retain_rescan(&mut self, failure: Option<&str>) {
+    /// A pending cancellation key could quit once browsing resumes, even
+    /// when the switch ended without installing a replacement.
+    fn finish_scope_change(&mut self) -> bool {
+        if self.switching.take().is_none() {
+            return false;
+        }
+
+        self.invalidate_browsing_frame();
+        self.scope_frame = ScopeFrame::Waiting;
+        true
+    }
+
+    fn restore_installed(&mut self) {
         if let Some(data) = &self.data {
             self.request = data.request.clone();
         }
+
         self.phase = Phase::Browsing;
+        self.finish_scope_change();
+        self.progress = None;
+        self.discovered = None;
+    }
+
+    fn retain_rescan(&mut self, failure: Option<&str>) {
+        let switching = self.switching.is_some();
+        self.restore_installed();
+
+        if switching {
+            let reason = failure.unwrap_or("Cancelled");
+            self.message = Some(format!("{reason} · original scan retained"));
+            return;
+        }
+
         self.message = Some(match failure {
             Some(error) => {
                 format!("Rescan failed · original scan and selections retained · {error}")
@@ -1097,6 +1207,7 @@ impl App {
             QueryKind::Search,
             QueryKind::Files,
             QueryKind::Classify,
+            QueryKind::TreeTimes,
             QueryKind::Selection,
         ] {
             self.effects.push(Effect::CancelQuery(kind));
@@ -1144,6 +1255,8 @@ impl App {
             std::iter::successors(Some(dir), |&id| d.result.node(id).parent()).find_map(visible)
         });
         d.projection = projection;
+        d.tree = tree_time::State::Idle;
+        self.explorer.restore = None;
         self.selection_changed();
         self.explorer.listing = None;
         self.explorer.root_row = None;
@@ -1172,16 +1285,39 @@ impl App {
                 Mode::Input {
                     kind: InputKind::Local,
                     ..
-                } | Mode::Filter { .. }
+                } | Mode::Filter(_)
             ) {
                 self.mode = Mode::Normal;
             }
         }
     }
 
-    /// Installs a new result. Position (directory, highlighted row) is
-    /// carried across by path; the selection only where the new result has
-    /// the same object at the same path ([`super::reconcile`]).
+    /// A new scope starts at its own entry point. No query, cursor,
+    /// selection or suspended Review origin belongs to the replacement.
+    fn reset_scope(&mut self) {
+        self.invalidate_review();
+
+        for kind in [QueryKind::Files, QueryKind::Search, QueryKind::Selection] {
+            self.effects.push(Effect::CancelQuery(kind));
+        }
+
+        self.review = Default::default();
+        self.view = View::Overview;
+        self.mode = Mode::Normal;
+        self.overview = Cursor::default();
+        self.dismiss_details();
+        self.details_entry = None;
+        self.query.clear();
+        self.files.list = QueryList::default();
+        self.files.text.clear();
+        self.files.text_input = None;
+        self.search = SearchState::default();
+        self.artifacts = ArtifactsState::default();
+    }
+
+    /// A chooser switch starts fresh. Rescans carry position by path and
+    /// preserve marks only on the same object at the same path
+    /// ([`super::reconcile`]).
     fn load(
         &mut self,
         result: Arc<ScanResult>,
@@ -1206,12 +1342,27 @@ impl App {
             self.measure,
         );
         let mut notes = Vec::new();
-        let first = self.data.is_none();
+
+        if let Some(old) = &self.data
+            && old.request.scope != loaded.request.scope
+            && let Scope::Paths(paths) = &old.request.scope
+        {
+            self.previous_paths.clone_from(paths);
+        }
+
+        let switched = self.finish_scope_change();
+
+        if switched {
+            self.reset_scope();
+        }
+
+        let first = self.data.is_none() || switched;
         let mut explorer = Explorer::default();
         let mut selection = SelectionState::default();
         let mut row = None;
         let mut selected_row = None;
-        if let Some(old) = &self.data {
+
+        if let Some(old) = self.data.as_ref().filter(|_| !switched) {
             let scan = &old.result;
             let points = result.entry_points();
             let find = |id| points.find(&locate::path_of(scan, id));
@@ -1289,12 +1440,25 @@ impl App {
                 } else {
                     find(dir)
                 };
-                row = self.explorer_row().and_then(surviving);
+                row = self
+                    .explorer_row()
+                    .or_else(|| self.explorer.restore.as_ref().map(|r| r.id))
+                    .and_then(surviving);
             }
         }
         let had_review = self.review.preparation != super::review::Preparation::NotPrepared;
         self.invalidate_review();
+
+        if self
+            .data
+            .as_ref()
+            .is_some_and(|d| d.tree.pending().is_some())
+        {
+            self.effects.push(Effect::CancelQuery(QueryKind::TreeTimes));
+        }
+
         self.data = Some(loaded);
+        self.sync_tree_times();
         self.start_analysis();
         self.phase = Phase::Browsing;
         self.explorer = explorer;
@@ -1333,7 +1497,7 @@ impl App {
                 self.run_search();
             }
             if refreshing
-                && (self.details || self.mode == Mode::Details)
+                && self.details_open()
                 && (self.details_entry.is_none() || self.details_entry != self.inspected())
             {
                 self.dismiss_details();
@@ -1376,14 +1540,9 @@ impl App {
             return;
         }
         let highlighted = self.highlighted();
-        let inspected =
-            if self.view == View::Explorer && (self.details || self.mode == Mode::Details) {
-                highlighted
-            } else {
-                self.pending_inspection()
-            };
         self.review_answer(a.id, &a.output);
         match a.output {
+            Output::TreeTimes(times) => self.finish_tree_times(a.id, Some(times)),
             Output::Diagnostics(index) if self.diagnostics.pending == Some(a.id) => {
                 self.diagnostics.pending = None;
                 if self
@@ -1425,6 +1584,7 @@ impl App {
             Output::Failed(f) => {
                 let msg = format!("query failed: {}", f.message);
                 match f.kind {
+                    QueryKind::TreeTimes => self.finish_tree_times(a.id, None),
                     QueryKind::Diagnostics if self.diagnostics.pending == Some(a.id) => {
                         self.diagnostics.pending = None;
                         self.diagnostics.error = Some(msg);
@@ -1454,11 +1614,7 @@ impl App {
             }
             _ => {}
         }
-        // The refreshed entry may no longer pass the filter. Never move
-        // its open details to a different match at the same list index.
-        if inspected.is_some() && self.inspected() != inspected {
-            self.dismiss_details();
-        }
+
         // A result can be drawn before search, ranking or classification
         // finishes. Its row is no longer the target of the next mark.
         if self.sweep.page == super::sweep::Page::Closed && highlighted != self.highlighted() {
@@ -1474,21 +1630,23 @@ impl App {
             self.interrupt();
             return;
         }
-        if !matches!(self.mode, Mode::Input { .. } | Mode::Filter { .. }) {
+
+        if !matches!(
+            self.mode,
+            Mode::Input { .. } | Mode::Filter(_) | Mode::Scope(_)
+        ) && k.code != KeyCode::Char('O')
+        {
             self.message = None;
         }
         if self.view == View::Review && self.mode == Mode::Normal && self.review_key(k) {
             return;
         }
         match self.mode.clone() {
+            Mode::Scope(chooser) => self.scope_key(chooser, k),
             Mode::Diagnostics => self.diagnostics_key(k),
             Mode::Normal => self.key_normal(k),
             Mode::Input { kind, .. } => self.key_input(kind, k),
-            Mode::Filter {
-                field,
-                min_text,
-                error,
-            } => self.key_filter(field, min_text, error, k),
+            Mode::Filter(form) => form.key(self, k),
             Mode::Confirm(c) => self.key_confirm(c, k),
             Mode::Help { scroll, page } => match k.code {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
@@ -1553,6 +1711,17 @@ impl App {
     /// Ctrl+C: cancel a running scan; quit otherwise (or when pressed again
     /// while a cancellation is pending).
     fn interrupt(&mut self) {
+        if self.switching.is_some() {
+            self.effects.push(Effect::Abort);
+            self.retain_rescan(None);
+            return;
+        }
+
+        if matches!(self.mode, Mode::Scope(_)) {
+            self.mode = Mode::Normal;
+            return;
+        }
+
         if self.provisional() {
             if self.phase.scanning() && self.phase != Phase::Cancelling {
                 self.stop_refresh();
@@ -1593,6 +1762,14 @@ impl App {
     }
 
     fn key_normal(&mut self, k: KeyEvent) {
+        if self.switching.is_some() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('x') => return self.interrupt(),
+                KeyCode::Char(' ' | '-' | 'U' | 'O' | 'r' | 'R') => return,
+                _ => {}
+            }
+        }
+
         if self.view != View::Review
             && self.details_focus
             && self.details
@@ -1624,6 +1801,7 @@ impl App {
             return;
         }
         match k.code {
+            KeyCode::Char('O') if !self.details_focus => self.open_scope(),
             KeyCode::Char('e') if self.view != View::Review && !self.details_focus => {
                 self.open_diagnostics();
             }
@@ -1652,8 +1830,8 @@ impl App {
             }
             KeyCode::Char(c @ ('r' | 'R' | 'x')) if self.provisional() => self.refresh_key(c),
             KeyCode::Char('r') => {
-                let r = self.request.clone();
-                self.request_rescan(r);
+                let request = self.data.as_ref().map_or(&self.request, |d| &d.request);
+                self.request_rescan(request.clone());
             }
             KeyCode::Char('R') => self.rescan_highlighted(),
             KeyCode::Char('F') => {
@@ -1713,17 +1891,7 @@ impl App {
                         error: None,
                     }
                 }
-                KeyCode::Char('f') => {
-                    self.mode = Mode::Filter {
-                        field: 0,
-                        min_text: if self.filter.min_size > 0 {
-                            crate::report::format_bytes(self.filter.min_size).replace(' ', "")
-                        } else {
-                            String::new()
-                        },
-                        error: None,
-                    }
-                }
+                KeyCode::Char('f') => self.open_filters(),
                 KeyCode::Char('c') => {
                     self.filter = Filter::default();
                     self.query.clear();
@@ -1759,7 +1927,7 @@ impl App {
                     self.run_files();
                 }
                 KeyCode::Char('s') => {
-                    self.files.sort = self.files.sort.cycled();
+                    self.files.sort = self.files.sort.cycled_files();
                     self.run_files();
                 }
                 KeyCode::Char('S') => {
@@ -1769,6 +1937,8 @@ impl App {
                 _ => {}
             },
             View::Search => match k.code {
+                KeyCode::Char('f') if !self.queries_lost => self.open_filters(),
+                KeyCode::Char('c') => self.set_search_age(AgeFilter::default()),
                 _ if enter => self.goto_highlighted(),
                 KeyCode::Char('/') => {
                     self.mode = Mode::Input {
@@ -1776,12 +1946,18 @@ impl App {
                         error: None,
                     }
                 }
-                KeyCode::Char('s') => {
-                    self.search.sort = self.search.sort.cycled();
-                    self.run_search();
-                }
-                KeyCode::Char('S') => {
-                    self.search.sort = self.search.sort.reversed();
+                KeyCode::Char('s' | 'S') if self.search.error.is_none() => {
+                    let next = if k.code == KeyCode::Char('s') {
+                        self.search.sort.cycled()
+                    } else {
+                        self.search.sort.reversed()
+                    };
+
+                    if self.needs_tree(View::Search) || next.needs_tree(self.search.age) {
+                        self.search.list.reset_for(Some);
+                    }
+
+                    self.search.sort = next;
                     self.run_search();
                 }
                 _ => {}
@@ -1909,6 +2085,11 @@ impl App {
     }
 
     fn paste(&mut self, s: &str) {
+        if let Mode::Scope(chooser) = &mut self.mode {
+            chooser.paste(s);
+            return;
+        }
+
         let s = text::clean_input(s);
         if self.view == View::Review && self.mode == Mode::Normal {
             for c in s.chars().take(256) {
@@ -1927,14 +2108,7 @@ impl App {
                     self.run_search();
                 }
             }
-            Mode::Filter {
-                field: 0,
-                mut min_text,
-                ..
-            } => {
-                min_text.push_str(&s);
-                self.apply_min_text(min_text);
-            }
+            Mode::Filter(form) => form.insert(self, &s),
             // Pasted text never triggers commands.
             _ => {}
         }
@@ -1977,81 +2151,6 @@ impl App {
         }
     }
 
-    fn key_filter(&mut self, field: usize, min_text: String, _err: Option<String>, k: KeyEvent) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        const FIELDS: usize = 7;
-        let set_field = |app: &mut App, f: usize| {
-            if let Mode::Filter { field, .. } = &mut app.mode {
-                *field = f;
-            }
-        };
-        match k.code {
-            KeyCode::Esc => self.mode = Mode::Normal,
-            KeyCode::Enter if field == 0 => self.mode = Mode::Normal,
-            KeyCode::Up => set_field(self, (field + FIELDS - 1) % FIELDS),
-            KeyCode::Down | KeyCode::Tab => set_field(self, (field + 1) % FIELDS),
-            KeyCode::BackTab => set_field(self, (field + FIELDS - 1) % FIELDS),
-            KeyCode::Char('r') if ctrl => {
-                self.filter = Filter::default();
-                self.mode = Mode::Filter {
-                    field,
-                    min_text: String::new(),
-                    error: None,
-                };
-                self.refresh_listing();
-            }
-            KeyCode::Backspace if field == 0 => {
-                let mut t = min_text;
-                t.pop();
-                self.apply_min_text(t);
-            }
-            KeyCode::Char(c) if field == 0 && !ctrl && !c.is_control() => {
-                let mut t = min_text;
-                if t.len() < 32 {
-                    t.push(c);
-                }
-                self.apply_min_text(t);
-            }
-            KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Left | KeyCode::Right if field > 0 => {
-                match field {
-                    1 => self.filter.kind = self.filter.kind.next(),
-                    2 => self.filter.hide_hidden = !self.filter.hide_hidden,
-                    3 => self.filter.incomplete_only = !self.filter.incomplete_only,
-                    4 => {
-                        self.filter.ecosystem = super::state::cycle_option(
-                            self.filter.ecosystem,
-                            Ecosystem::offered(self.platform),
-                        )
-                    }
-                    5 => self.filter.role = super::state::cycle_option(self.filter.role, Role::ALL),
-                    _ => self.filter.unclassified = !self.filter.unclassified,
-                }
-                self.refresh_listing();
-            }
-            _ => {}
-        }
-    }
-
-    fn apply_min_text(&mut self, t: String) {
-        let field = match &self.mode {
-            Mode::Filter { field, .. } => *field,
-            _ => 0,
-        };
-        let error = match parse_threshold(&t) {
-            Ok(v) => {
-                self.filter.min_size = v;
-                self.refresh_listing();
-                None
-            }
-            Err(e) => Some(e),
-        };
-        self.mode = Mode::Filter {
-            field,
-            min_text: t,
-            error,
-        };
-    }
-
     fn key_confirm(&mut self, c: Confirm, k: KeyEvent) {
         match k.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -2075,7 +2174,8 @@ impl App {
 
     pub(super) fn cycle_view(&mut self, forward: bool) {
         let i = View::ALL.iter().position(|v| *v == self.view).unwrap_or(0);
-        let n = View::ALL.len() - usize::from(self.provisional());
+        let n = View::ALL.len() - usize::from(self.provisional() || self.switching.is_some());
+
         let next = if forward {
             (i + 1) % n
         } else {
@@ -2303,6 +2403,7 @@ impl App {
             self.explorer.memory.insert(cur, row);
         }
         self.explorer.dir = Some(dir);
+        self.explorer.restore = None;
         self.explorer.cursor = Cursor::default();
         if !self.query.is_empty() {
             self.query.clear();
@@ -2375,6 +2476,14 @@ impl App {
 
     /// Puts the explorer cursor on `id` if it is listed.
     pub(super) fn highlight(&mut self, id: NodeId) {
+        if self.explorer.listing.is_none() && self.needs_tree(View::Explorer) {
+            self.explorer.restore = Some(PendingRow {
+                id,
+                reveal_if: None,
+            });
+            return;
+        }
+
         let h = super::views::list_rows_for(self, View::Explorer);
         if let Some(l) = self.explorer.listing.as_ref()
             && let Some(i) = l.position(id)
@@ -2387,10 +2496,35 @@ impl App {
     /// Rebuilds the explorer listing if anything it depends on changed,
     /// keeping the cursor on the same entry.
     pub fn refresh_listing(&mut self) {
+        self.sync_tree_times();
         let (Some(d), Some(dir)) = (self.data.as_ref(), self.explorer.dir) else {
             return;
         };
+
+        let tree = if self.needs_tree(View::Explorer) {
+            let Some(times) = d.tree.ready() else {
+                if let Some(old) = self.explorer.listing.take()
+                    && old.key.dir == dir
+                {
+                    self.explorer.restore =
+                        old.rows
+                            .get(self.explorer.cursor.index)
+                            .map(|&id| PendingRow {
+                                id,
+                                reveal_if: None,
+                            });
+                }
+
+                return;
+            };
+
+            Some(times.clone())
+        } else {
+            None
+        };
+
         let key = ListingKey {
+            tree,
             generation: d.generation,
             dir,
             measure: self.measure,
@@ -2402,11 +2536,15 @@ impl App {
         if self.explorer.listing.as_ref().is_some_and(|l| l.key == key) {
             return;
         }
-        let keep = self.explorer_row().filter(|_| {
-            self.explorer
-                .listing
-                .as_ref()
-                .is_some_and(|l| l.key.dir == dir)
+
+        let restore = self.explorer.restore.take();
+        let keep = restore.as_ref().map(|r| r.id).or_else(|| {
+            self.explorer_row().filter(|_| {
+                self.explorer
+                    .listing
+                    .as_ref()
+                    .is_some_and(|l| l.key.dir == dir)
+            })
         });
         let listing = Listing::projected(
             &d.result,
@@ -2415,6 +2553,18 @@ impl App {
             &d.projection,
         );
         self.explorer.listing = Some(listing);
+
+        if let Some(PendingRow {
+            id,
+            reveal_if: Some(filter),
+        }) = restore
+            && self.filter == filter
+            && self.query.is_empty()
+        {
+            self.reveal(id);
+            return;
+        }
+
         let h = super::views::list_rows_for(self, View::Explorer);
         let len = self.list_len_explorer();
         match keep.and_then(|id| self.explorer.listing.as_ref().and_then(|l| l.position(id))) {
@@ -2440,21 +2590,28 @@ impl App {
         self.view = View::Explorer;
         self.root_row_for(dir);
         self.open_dir(dir);
-        if let Some(t) = target {
-            if self
-                .explorer
-                .listing
-                .as_ref()
-                .and_then(|l| l.position(t))
-                .is_none()
-            {
-                self.filter = Filter::default();
-                self.query.clear();
-                self.refresh_listing();
-                self.message = Some("Filters cleared to show the entry".into());
-            }
-            self.highlight(t);
+        if let Some(id) = target {
+            self.reveal(id);
         }
+    }
+
+    fn reveal(&mut self, id: NodeId) {
+        let Some(listing) = &self.explorer.listing else {
+            self.explorer.restore = Some(PendingRow {
+                id,
+                reveal_if: Some(self.filter.clone()),
+            });
+            return;
+        };
+
+        if listing.position(id).is_none() {
+            self.filter = Filter::default();
+            self.query.clear();
+            self.refresh_listing();
+            self.message = Some("Filters cleared to show the entry".into());
+        }
+
+        self.highlight(id);
     }
 
     pub(super) fn root_row_for(&mut self, dir: NodeId) {
@@ -2477,7 +2634,7 @@ impl App {
     }
 
     fn toggle_details(&mut self) {
-        if self.highlighted().is_none() {
+        if self.inspected().is_none() {
             return;
         }
         if self.details_as_panel() {
@@ -2490,7 +2647,7 @@ impl App {
 
     /// Opens the details (if needed) with the keyboard on them, to scroll.
     fn focus_details(&mut self) {
-        if self.highlighted().is_none() {
+        if self.inspected().is_none() {
             return;
         }
         if self.details_as_panel() {
@@ -2675,6 +2832,24 @@ impl App {
         self.files.list.pending = self.query(Spec::Files(spec));
     }
 
+    pub(super) fn set_search_age(&mut self, age: AgeFilter) {
+        if age == self.search.age {
+            return;
+        }
+
+        // An invalid >SIZE token prevents a replacement query. Keep the
+        // last valid bounds and results together until it is corrected.
+        if self.search.error.is_some() {
+            self.message = Some("Fix the >SIZE token before changing age".into());
+            return;
+        }
+
+        // The previous answer must never appear under the new bounds.
+        self.search.age = age;
+        self.search.list.reset_for(Some);
+        self.run_search();
+    }
+
     pub fn run_search(&mut self) {
         let (text, min) = match split_size_token(&self.search.input) {
             Ok(v) => v,
@@ -2685,12 +2860,33 @@ impl App {
         };
         self.search.error = None;
         self.search.min_size = min;
-        if text.is_empty() && min == 0 && self.search.kind == TypeFilter::All {
+        self.sync_tree_times();
+
+        if text.is_empty()
+            && min == 0
+            && self.search.kind == TypeFilter::All
+            && self.search.age == AgeFilter::default()
+        {
             self.effects.push(Effect::CancelQuery(QueryKind::Search));
             self.search.list = QueryList::default();
             return;
         }
+
+        let tree = if self.needs_tree(View::Search) {
+            let Some(times) = self.data.as_ref().and_then(|d| d.tree.ready()) else {
+                self.effects.push(Effect::CancelQuery(QueryKind::Search));
+                self.search.list.reset_for(Some);
+                return;
+            };
+
+            Some(times.clone())
+        } else {
+            None
+        };
+
         let spec = SearchSpec {
+            tree,
+            age: self.search.age,
             text,
             by_path: self.search.by_path,
             kind: self.search.kind,
@@ -2811,13 +3007,14 @@ impl App {
                 Some("Error: the scanner stopped unexpectedly; rescans are unavailable".into());
             return;
         }
-        self.start_scan(r);
+
+        self.start_scan(r, None);
     }
 
     fn rescan_highlighted(&mut self) {
-        let Some(res) = self.result().cloned() else {
-            return;
-        };
+        let Some(data) = &self.data else { return };
+        let res = &data.result;
+
         let target = match self.highlighted() {
             Some(id) if res.node(id).is_dir() => Some(id),
             _ => self.explorer.dir.filter(|_| self.view == View::Explorer),
@@ -2826,8 +3023,8 @@ impl App {
             self.message = Some("Highlight a directory to rescan it".into());
             return;
         };
-        let p = PathBuf::from(OsString::from_vec(locate::path_of(&res, id)));
-        let mut req = (*self.request).clone();
+        let p = PathBuf::from(OsString::from_vec(locate::path_of(res, id)));
+        let mut req = (*data.request).clone();
         req.scope = Scope::Paths(vec![p]);
         self.request_rescan(Arc::new(req));
     }
@@ -2858,7 +3055,7 @@ pub fn split_size_token(input: &str) -> Result<(String, u64), String> {
     Ok((words.join(" ").trim().to_string(), min))
 }
 
-fn parse_threshold(t: &str) -> Result<u64, String> {
+pub(super) fn parse_threshold(t: &str) -> Result<u64, String> {
     if t.trim().is_empty() {
         Ok(0)
     } else {
@@ -2933,6 +3130,7 @@ fn build_loaded(
         not_present,
         locations,
         analysis: AnalysisState::Pending(None),
+        tree: tree_time::State::Idle,
     }
 }
 
@@ -2962,11 +3160,12 @@ fn sort_rows(
 }
 
 /// The sort key names shown in help.
-pub fn sort_keys() -> [SortKey; 5] {
+pub fn sort_keys() -> [SortKey; 6] {
     [
         SortKey::Size,
         SortKey::Name,
         SortKey::Modified,
+        SortKey::TreeModified,
         SortKey::Entries,
         SortKey::Kind,
     ]
@@ -3007,7 +3206,8 @@ mod tests {
             measure: Measure::Allocated,
             min_size: 0,
             home: "/home/u".into(),
-            now: UNIX_EPOCH,
+            age: Default::default(),
+            sort: Default::default(),
             theme: crate::tui::Theme::Mono,
             platform: crate::platform::Platform::Darwin,
         };
@@ -3103,9 +3303,9 @@ mod tests {
         }
         // "1MBq" does not parse: error shown, last valid value kept, no quit.
         assert!(a.exit.is_none());
-        assert!(matches!(&a.mode, Mode::Filter { error: Some(_), .. }));
+        assert!(matches!(&a.mode, Mode::Filter(form) if form.error.is_some()));
         key(&mut a, KeyCode::Backspace);
-        assert!(matches!(&a.mode, Mode::Filter { error: None, .. }));
+        assert!(matches!(&a.mode, Mode::Filter(form) if form.error.is_none()));
         assert_eq!(a.filter.min_size, 1_000_000);
         assert_eq!(names(&a), ["d"]);
         // Type field: dirs → files.
@@ -3240,7 +3440,8 @@ mod tests {
             measure: Measure::Logical,
             min_size: 0,
             home: "/home/u".into(),
-            now: UNIX_EPOCH,
+            age: Default::default(),
+            sort: Default::default(),
             theme: crate::tui::Theme::Terminal,
             platform: crate::platform::Platform::Darwin,
         }

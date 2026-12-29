@@ -1,0 +1,10 @@
+ Search              allocated · size ↓
+ INCOMPLETE · Name: archive · all · 1 m…
+ Tree Age <7d · ≥ partial · f age
+ Uncertain: 0 unknown, 0 partial
+         Size Path           Tree (UTC)
+ ! ≥ 209.7 MB …oads/archive/ ≥2026-01-30
+
+
+
+ ↑↓ move  / edit query  ? help  q quit

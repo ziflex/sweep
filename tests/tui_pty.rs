@@ -123,6 +123,252 @@ fn explore_draws_and_q_restores_the_terminal() {
     assert_restored(&pty, &before);
 }
 
+// The PTY can receive the last cell before the owner records the draw.
+// An unbound Ctrl+L wakes the loop even if discarded as early input. The
+// next cursor hide proves that the preceding frame has been acknowledged.
+fn wait_for_scope_redraw(pty: &mut Pty) {
+    let start = pty.seen.len();
+    let deadline = Instant::now() + WAIT;
+    pty.send(b"\x0c");
+
+    while !contains(&pty.seen[start..], b"\x1b[?25l") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        pty.seen.extend(pty.rx.recv_timeout(left).unwrap());
+    }
+}
+
+#[test]
+fn age_fields_survive_resize_and_scope_changes_reset_search() {
+    let (_dir, home) = home();
+    File::open(home.join("proj/big.bin"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000))
+        .unwrap();
+    let mut pty = Pty::open(100, 18);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&home)
+        .args(["explore", "proj", "--older-than", "30d"])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Age >30d") && s.contains("big.bin") && !s.contains("src/")
+    });
+    pty.send(b"f\x1b[A");
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Newer than:") && s.contains("Enter apply")
+    });
+    tcsetwinsize(
+        &pty.slave,
+        Winsize {
+            ws_row: 10,
+            ws_col: 40,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    kill_process(Pid::from_child(&child), Signal::WINCH).unwrap();
+    pty.wait_screen(40, 10, |s| s.contains("9/9") && s.contains("Esc discard"));
+    pty.send(b"\x1b[200~1w\x1b[201~\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Older duration must be < newer duration")
+    });
+    pty.send(b"\x15\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Age >30d") && !s.contains("Newer than:")
+    });
+    pty.send(b"5f1w\r");
+    pty.wait_screen(40, 10, |s| s.contains("Age >1w") && s.contains("big.bin"));
+    pty.send(b"Oj\r");
+    pty.wait_screen(40, 10, |s| s.contains("Preview") && s.contains("[Scan]"));
+    // The preview also guards against Enter arriving before its first draw.
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Age >30d") && s.contains("hidden by filters")
+    });
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"5");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Type to search") && !s.contains("Age >")
+    });
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
+#[test]
+fn tree_and_entry_age_switch_on_a_terminal_without_changing_the_sort() {
+    let (_dir, home) = home();
+
+    for (path, seconds) in [
+        ("proj/src/main.rs", 3_000_000_000),
+        ("proj/src", 1_000_000),
+        ("proj/big.bin", 1_000_000),
+    ] {
+        File::open(home.join(path))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    let mut pty = Pty::open(100, 24);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&home)
+        .args([
+            "explore",
+            "proj",
+            "--age-source",
+            "tree",
+            "--newer-than",
+            "7d",
+            "--sort",
+            "tree-modified",
+        ])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+
+    let tree = |s: &str| {
+        s.contains("Tree Age <7d")
+            && s.contains("sort tree modified ↓")
+            && s.contains("src/")
+            && s.contains("2065-01-24")
+            && !s.contains("big.bin")
+    };
+
+    pty.wait_screen(100, 24, tree);
+    pty.send(b"f\x1b[A\x1b[D\r");
+    pty.wait_screen(100, 24, |s| {
+        s.contains("Entry Age <7d")
+            && s.contains("sort tree modified ↓")
+            && s.contains("hidden by filters")
+    });
+    pty.send(b"f\x1b[A\x1b[C\r");
+    pty.wait_screen(100, 24, tree);
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
+#[test]
+fn scope_preview_resizes_cancels_and_returns_to_both_projects() {
+    let (_dir, home) = home();
+    let mut pty = Pty::open(100, 18);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = child_command("scope", &pty, pty.stdio())
+        .current_dir(&home)
+        .spawn()
+        .unwrap();
+
+    let resize = |pty: &Pty, cols, rows| {
+        tcsetwinsize(
+            &pty.slave,
+            Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        kill_process(Pid::from_child(&child), Signal::WINCH).unwrap();
+    };
+
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Selected paths (2)") && s.contains("O Change scope")
+    });
+    pty.send(b" Oj\r");
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Preview · Home") && s.contains("[Cancel]")
+    });
+    resize(&pty, 40, 10);
+    pty.wait_screen(40, 10, |s| {
+        s.lines().nth(9).is_some_and(|row| row.contains("Esc back"))
+            && s.contains("Clears 1 mark")
+            && s.contains("[Cancel]")
+    });
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Selected paths (2)") && s.contains("1 selected")
+    });
+    pty.send(b"Oj\r");
+    pty.wait_screen(40, 10, |s| s.contains("[Cancel]"));
+    pty.send(b"\x1b[C");
+    pty.wait_screen(40, 10, |s| s.contains("[Scan]"));
+    pty.send(b"\r");
+    pty.wait_screen(40, 10, |s| s.contains("proj/") && s.contains("Library/"));
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"1");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("Home directory") && !s.contains("1 selected")
+    });
+    pty.send(b"Ojjj\r");
+    pty.wait_screen(40, 10, |s| {
+        s.contains("1. proj") && s.contains("2. Library")
+    });
+    resize(&pty, 100, 18);
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Active · Home directory")
+            && s.contains("[Scan]")
+            && s.lines()
+                .nth(17)
+                .is_some_and(|row| row.contains("Esc back"))
+    });
+    pty.send(b"\x1b[D");
+    pty.wait_screen(100, 18, |s| s.contains("[Cancel]"));
+    pty.send(b"\x1b[C");
+    pty.wait_screen(100, 18, |s| s.contains("[Scan]"));
+    pty.send(b"\r");
+    pty.wait_screen(100, 18, |s| {
+        s.contains("Selected paths (2)")
+            && s.contains("proj")
+            && s.contains("Library")
+            && !s.contains("Preview")
+            && !s.contains("1 selected")
+    });
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
+#[test]
+fn ctrl_c_during_scope_change_keeps_browsing_the_marked_result() {
+    let mut pty = Pty::open(80, 18);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = spawn_child("scope-cancel", &pty, pty.stdio());
+    pty.wait_screen(80, 18, |s| s.contains("alpha.bin"));
+    pty.send(b" Oj\r");
+    pty.wait_screen(80, 18, |s| s.contains("[Cancel]"));
+    pty.send(b"\t");
+    pty.wait_screen(80, 18, |s| s.contains("[Scan]"));
+    pty.send(b"\r");
+    pty.wait_screen(80, 18, |s| {
+        s.contains("Pending · Home") && s.contains("alpha.bin")
+    });
+    pty.send(b"\x03");
+    pty.wait_screen(80, 18, |s| s.contains("original scan retained"));
+    wait_for_scope_redraw(&mut pty);
+    pty.send(b"4");
+    pty.wait_screen(80, 18, |s| {
+        s.contains("1 selected") && s.contains("alpha.bin")
+    });
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
 /// Linux, with an entry marked: the Selection view announces permanent
 /// deletion after confirmation (no review is started here; the confined
 /// release smoke in tests/linux_sweep_pty.rs confirms one), and Largest
@@ -1145,7 +1391,8 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         measure: Measure::Allocated,
         min_size: 0,
         home: "/home/u".into(),
-        now: std::time::SystemTime::now(),
+        age: Default::default(),
+        sort: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     };
@@ -1232,13 +1479,18 @@ fn child() {
     // the runner's controlling terminal so it measures our PTY instead.
     rustix::process::setsid().unwrap();
 
-    if matches!(case.as_str(), "resize" | "resize-review" | "broom") {
+    if matches!(
+        case.as_str(),
+        "resize" | "resize-review" | "broom" | "scope"
+    ) {
         use std::os::unix::process::CommandExt;
 
         let mut explorer = sweep(&std::env::current_dir().unwrap());
         explorer.args(["explore", "proj"]);
 
-        if case == "resize-review" {
+        if case == "scope" {
+            explorer.arg("Library");
+        } else if case == "resize-review" {
             explorer.args(["--exclude", "review-gap"]);
         } else if case == "broom" {
             for key in [
@@ -1267,6 +1519,12 @@ fn child() {
     if case == "provider-panic" {
         fs.panic_on_open("/r/bad");
     }
+
+    // Hold Home until the session ends, regardless of input timing.
+    let _scope_gate = (case == "scope-cancel").then(|| {
+        fs.mkdir_all("/home/u");
+        fs.gate("/home/u")
+    });
     let slot = TuiSlot::new();
     let code = child_session(&fs, &case, &slot);
     if case == "twice" {
@@ -1967,17 +2225,22 @@ fn unavailable_home_rejects_defaults_before_terminal_setup_and_allows_explicit_b
     assert_restored(&pty, &before);
 }
 
-/// Both launch forms browse the home directory, and a rescan keeps that
-/// scope: a new file in home appears, its neighbors never do.
+/// Home and an explicit path can scan exactly the same directory. Overview
+/// must preserve how it was chosen, including after a rescan.
 #[test]
 fn home_flag_explores_and_rescans_only_the_home_directory() {
     let (_dir, base) = home();
     let h = base.join("proj");
     std::fs::write(base.join("neighbor-file"), b"outside").unwrap();
 
-    for (args, added) in [
-        (&["--home"][..], "added-first"),
-        (&["explore", "--home"][..], "added-second"),
+    for (args, added, label) in [
+        (&["--home"][..], "added-first", "Home directory"),
+        (&["explore", "--home"][..], "added-second", "Home directory"),
+        (
+            &["explore", h.to_str().unwrap()][..],
+            "added-third",
+            "Selected path",
+        ),
     ] {
         let mut pty = Pty::open(100, 30);
         let before = tcgetattr(&pty.slave).unwrap();
@@ -1991,9 +2254,25 @@ fn home_flag_explores_and_rescans_only_the_home_directory() {
             .unwrap();
         pty.wait_for(ENTER_ALT);
         pty.wait_for(b"big.bin");
+
+        let overview = |s: &str| {
+            if !s.contains("% Location") {
+                return false;
+            }
+
+            assert!(s.lines().nth(1).unwrap().contains(label), "{s}");
+            s.lines().any(|line| line.trim_end().ends_with(" ~"))
+        };
+
+        pty.send(b"1");
+        pty.wait_screen(100, 30, overview);
+        pty.send(b"2");
+        pty.wait_screen(100, 30, |s| s.contains("big.bin"));
         std::fs::write(h.join(added), b"new").unwrap();
         pty.send(b"r");
-        pty.wait_for(added.as_bytes());
+        pty.wait_screen(100, 30, |s| s.contains(added));
+        pty.send(b"1");
+        pty.wait_screen(100, 30, overview);
         pty.send(b"q");
         assert_eq!(wait_exit(child).code(), Some(0));
         pty.drain();
@@ -2002,5 +2281,60 @@ fn home_flag_explores_and_rescans_only_the_home_directory() {
         for outside in [&b"neighbor-file"[..], b"Library"] {
             assert!(!contains(&pty.seen, outside), "{args:?}");
         }
+    }
+}
+
+#[test]
+fn home_symlink_is_explained_in_overview_before_and_after_rescan() {
+    let (_dir, base) = home();
+    let link = base.join("home-link");
+    std::fs::create_dir(base.join("target")).unwrap();
+    std::fs::write(base.join("target/payload"), vec![1u8; 1 << 20]).unwrap();
+
+    for (args, w, h) in [
+        (&["--home"][..], 40, 10),
+        (&["explore", "--home"][..], 100, 12),
+    ] {
+        std::os::unix::fs::symlink("target", &link).unwrap();
+        let mut pty = Pty::open(w, h);
+        let before = tcgetattr(&pty.slave).unwrap();
+        let child = sweep(&link)
+            .current_dir(&base)
+            .args(args)
+            .stdin(pty.stdio())
+            .stdout(pty.stdio())
+            .stderr(pty.stdio())
+            .spawn()
+            .unwrap();
+
+        let overview = |s: &str| {
+            if !s.contains("Location") {
+                return false;
+            }
+
+            assert!(s.contains("Home · symlink not followed"), "{s}");
+            assert!(s.contains("Measured link only · target unscanned"), "{s}");
+            assert!(s.contains("e Diagnostics"), "{s}");
+            true
+        };
+
+        pty.wait_for(ENTER_ALT);
+        pty.send(b"1");
+        pty.wait_screen(w, h, overview);
+        pty.send(b"e");
+        pty.wait_screen(w, h, |s| s.contains("Symlink not followed"));
+        pty.send(b"\x1b");
+        pty.wait_screen(w, h, overview);
+
+        // Change the stored link text so the old frame cannot satisfy the rescan check.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("./target", &link).unwrap();
+        pty.send(b"r");
+        pty.wait_screen(w, h, |s| s.contains("logical 8 B") && overview(s));
+        pty.send(b"q");
+        assert_eq!(wait_exit(child).code(), Some(0));
+        pty.drain();
+        assert_restored(&pty, &before);
+        std::fs::remove_file(&link).unwrap();
     }
 }

@@ -500,7 +500,8 @@ fn explorer(res: &Arc<ScanResult>, locs: &Locations) -> App {
         measure: Measure::Allocated,
         min_size: 0,
         home: "/home/u".into(),
-        now: std::time::UNIX_EPOCH + Duration::from_secs(1_700_100_000),
+        age: Default::default(),
+        sort: Default::default(),
         theme: sweep::tui::Theme::Terminal,
         platform: sweep::platform::Platform::Darwin,
     };
@@ -578,6 +579,7 @@ fn explorer_paths(c: &mut Criterion) {
     g.sample_size(10);
     // The listing of the 10k-package directory with the label filters.
     let k = |eco: Option<Ecosystem>, unclassified: bool| ListingKey {
+        tree: None,
         generation: 1,
         dir: mono,
         measure: Measure::Allocated,

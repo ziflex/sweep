@@ -1,10 +1,10 @@
  sweep          allocated · sort size ↓
- Requested locations (2)  INCOMPLETE
- Scanned 7 entries in <t> · INCOM
+ Selected paths (2) · 7 entries
+ INCOMPLETE · 1 unreadable, 1 missing
  Allocated ≥ 300.0 MB · logical ≥ 300.0…
  Free now 258.9 GB of 994.7 GB · …/Data
  Estimated for important writes 332.5 GB
-         Size Location
+         Size Location   ? for scan tips
  ! ≥ 300.0 MB /r
 
- ↑↓ move  e Diagnostics  ? help  q quit
+ O scope  e Diagnostics  ? help  q quit

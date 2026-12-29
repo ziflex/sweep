@@ -105,6 +105,7 @@ To use your terminal's [colors](docs/tui.md#themes), run `sweep explore --no-the
 | `/` or `f` | Filter the current directory by name or open more filters. |
 | `s` or `S` | Change the sort field or reverse the order. |
 | `i` | Inspect the highlighted entry. |
+| `O` | [Change scan scope](docs/tui.md#change-scan-scope) and preview the new locations. |
 | `r` | Rescan the same locations. |
 
 See the [full keyboard reference](docs/tui.md#keymap).

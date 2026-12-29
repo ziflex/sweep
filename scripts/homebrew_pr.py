@@ -2,6 +2,8 @@
 """Propose a validated Sweep formula or check its pull request from trusted main."""
 
 import argparse
+from dataclasses import dataclass
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -26,8 +28,12 @@ WEB = f"https://github.com/{REPO}"
 # The validation job of each platform and its test step, as named in homebrew.yml.
 JOB = "validate"
 STEP = "Test formula "
+WORKFLOW = ".github/workflows/homebrew.yml"
+# Two requests per attempt, shared across the matrix. A full rerun always
+# works without history, even after more retries than this.
+MAX_CARRY_OVERS = 50
 # A change to any of these invalidates earlier validation runs.
-TOOLING = (".github/workflows/homebrew.yml", ".github/workflows/ci.yml",
+TOOLING = (WORKFLOW, ".github/workflows/ci.yml",
            ".github/workflows/release.yml", ".github/workflows/qualify.yml", ".github/workflows/package.yml",
            "scripts/release_candidate.py", "scripts/release_draft.py", "scripts/release_transfer.py",
            "scripts/homebrew_smoke.py", "scripts/homebrew_pr.py",
@@ -76,7 +82,8 @@ def baseline(repo, source, tip):
     require(git(repo, "merge-base", "--all", source, tip).split() == [source.encode()],
             "validated revision no longer on main")
     require(not git(repo, "diff", "--name-only", source, tip, "--", *TOOLING),
-            "Homebrew tooling changed, rerun validation on main")
+            "Homebrew tooling changed. Inspect any existing proposal branch before "
+            "starting a new Homebrew run from updated main")
     before = read_formula(repo, source)
     current = read_formula(repo, tip) if tip != source else before
     if current is None:
@@ -114,7 +121,7 @@ def check_diff(repo, base, head, release):
             "proposed formula differs from validated release")
 
 
-def create_branch(repo, parent, release, source):
+def create_branch(repo, parent, release, validation):
     # Compare GitHub's tree to a private local index before creating any ref.
     # POST git/refs is create-only, even if someone wins the race for the name.
     with tempfile.TemporaryDirectory() as tmp:
@@ -129,9 +136,8 @@ def create_branch(repo, parent, release, source):
         "tree": [dict(path=FORMULA, mode="100644", type="blob", content=release.ruby.decode())],
     })
     require(result["sha"] == tree, "unexpected GitHub tree")
-    run = os.environ["GITHUB_RUN_ID"]
-    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
-    message = f"sweep {release.version} (Homebrew)\n\nValidated {source} in {run}/{attempt}"
+    message = (f"sweep {release.version} (Homebrew)\n\n"
+               f"Validated {validation.source} in {validation.run}/{validation.attempt}")
     commit = api("git/commits", method="POST",
                  data=dict(message=message, tree=tree, parents=[parent]))
     require(commit["tree"]["sha"] == tree and [p["sha"] for p in commit["parents"]] == [parent],
@@ -154,47 +160,155 @@ def write(path, data, method="POST"):
         print(f"Unconfirmed {method} {path}, checking remote state")
 
 
-def native_check(release, source, run, attempt):
-    """Links to the native test of every platform, all from one run attempt.
+def timestamp(value):
+    """GitHub Actions reports UTC seconds. Reject ambiguous or invalid times."""
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    instant = datetime.strptime(value, fmt)
+    require(instant.strftime(fmt) == value, "invalid timestamp")
+    return instant
 
-    Each job records the exact proof in its successful test step. A PR body,
-    a commit message or another job's output cannot establish that it ran.
-    """
-    path = f"actions/runs/{run}/attempts/{attempt}"
+
+def positive_id(value):
+    return type(value) is int and value > 0
+
+
+def validation_attempt(release, run, number, trigger, seen_job_ids):
+    """Read one complete attempt, including failed runs and an in-flight proposal."""
+    path = f"actions/runs/{run}/attempts/{number}"
     workflow = api(path)
-    require(workflow["path"].partition("@")[0] == ".github/workflows/homebrew.yml"
+    event, revision = workflow["event"], workflow["head_sha"]
+    tag = "v" + release.version
+    ref = f"refs/tags/{tag}" if event == "release" else MAIN
+    # GITHUB_SHA identifies the trigger. The resolve job checks out main
+    # separately, so the tested source belongs in the proof, not this check.
+    require(positive_id(workflow["id"]) and workflow["id"] == run
+            and positive_id(workflow["run_attempt"]) and workflow["run_attempt"] == number
+            and positive_id(workflow["workflow_id"])
+            and workflow["path"] in (WORKFLOW, f"{WORKFLOW}@{ref}")
+            and workflow["repository"]["full_name"] == REPO
             and workflow["head_repository"]["full_name"] == REPO
-            and ((workflow["event"] == "release" and workflow["head_sha"] == release.revision)
-                 or (workflow["event"] == "workflow_dispatch" and workflow["head_branch"] == "main")),
+            and (trigger is None or (event, revision) == trigger)
+            and archive.REVISION.fullmatch(revision)
+            and ((event == "release" and workflow["head_branch"] == tag and revision == release.revision)
+                 or (event == "workflow_dispatch" and workflow["head_branch"] == "main")),
             "unexpected validation run")
+    started = timestamp(workflow["run_started_at"])
     listing = api(path + "/jobs?per_page=100")
-    require(listing["total_count"] == len(listing["jobs"]), "incomplete job list")
-    jobs = [job for job in listing["jobs"] if job["name"].startswith(JOB)]
-    require(sorted(job["name"] for job in jobs)
-            == sorted(f"{JOB} ({target.triple})" for target in TARGETS),
-            "expected one native validation per platform")
+    require(isinstance(listing["jobs"], list) and positive_id(listing["total_count"])
+            and listing["total_count"] == len(listing["jobs"]) <= 100, "incomplete job list")
+    names = {f"{JOB} ({target.triple})": target for target in TARGETS}
+    jobs = {}
+    for job in listing["jobs"]:
+        require(positive_id(job["id"]) and job["id"] not in seen_job_ids
+                and positive_id(job["run_id"]) and job["run_id"] == run
+                and positive_id(job["run_attempt"]) and job["run_attempt"] == number
+                and job["head_sha"] == revision, "inconsistent job identity")
+        seen_job_ids.add(job["id"])
+        if job["name"].startswith(JOB):
+            target = names.get(job["name"])
+            require(target and target not in jobs, "unexpected or duplicate platform")
+            jobs[target] = job
+    return (event, revision, workflow["workflow_id"]), started, jobs
+
+
+def execution_times(job, target, proof):
+    """A copy retains both intervals, even though GitHub gives it a new ID."""
+    require(job["status"] == "completed" and job["conclusion"] == "success"
+            and isinstance(job["steps"], list), "missing successful job")
+    tests = [step for step in job["steps"] if step["name"].startswith(STEP)]
+    require(len(tests) == 1 and tests[0]["name"] == f"{STEP}{target.triple} {proof}"
+            and tests[0]["status"] == "completed" and tests[0]["conclusion"] == "success",
+            "expected one successful test of these bytes")
+    test, = tests
+    start, end = timestamp(job["started_at"]), timestamp(job["completed_at"])
+    tested, passed = timestamp(test["started_at"]), timestamp(test["completed_at"])
+    require(start <= tested < passed <= end, "inconsistent job and test times")
+    return start, tested, passed, end
+
+
+@dataclass(frozen=True)
+class NativeValidation:
+    """The source, run and attempt recorded in a proposal, with verified job links."""
+
+    source: str
+    run: int
+    attempt: int
+    links: dict
+
+    @property
+    def reference(self):
+        url = f"{WEB}/actions/runs/{self.run}/attempts/{self.attempt}"
+        return f"[Run {self.run}, attempt {self.attempt}]({url})"
+
+    def summary(self, heading):
+        rows = "\n".join(f"- {target.title} · {self.links[target]}" for target in TARGETS)
+        return f"### {heading} · {self.reference}\n\n{rows}\n"
+
+
+def native_check(release, source, run, attempt, *, trigger=None):
+    """Trace the pinned matrix back to the jobs that ran, without skipping a retry.
+
+    Check every current result before looking back. For each carried success,
+    the immediately preceding attempt must report the very same execution.
+    Stop following a target as soon as it ran in the attempt being inspected.
+    """
+    require(re.fullmatch("[1-9][0-9]{0,19}", run) and re.fullmatch("[1-9][0-9]{0,19}", attempt),
+            "unexpected validation run or attempt")
+    run = int(run)
     proof = release.proof(source)
+    pinned = number = int(attempt)
+    pending = dict.fromkeys(TARGETS)
     links = {}
-    for target in TARGETS:
-        job, = [job for job in jobs if job["name"] == f"{JOB} ({target.triple})"]
-        tests = [step for step in job["steps"] if step["name"].startswith(STEP)]
-        require(job["conclusion"] == "success" and len(tests) == 1
-                and tests[0]["name"] == f"{STEP}{target.triple} {proof}"
-                and tests[0]["conclusion"] == "success",
-                f"missing successful native validation for these bytes ({target.triple})")
-        # "Re-run failed jobs" copies earlier successes into the new attempt
-        # under its number. Only their start times still show it.
-        require(job["started_at"] >= workflow["run_started_at"],
-                f"native validation from an earlier attempt ({target.triple}), re-run all jobs")
-        links[target] = f"{WEB}/actions/runs/{run}/job/{job['id']}"
-    return links
+    seen_job_ids = set()
+    identity = next_start = None
+    while pending:
+        affected = ", ".join(target.triple for target in pending)
+        try:
+            current, started, jobs = validation_attempt(release, run, number, trigger, seen_job_ids)
+            if identity is not None:
+                require(current == identity and started < next_start, "inconsistent attempt history")
+            carried = {}
+            for target, copied in pending.items():
+                affected = target.triple
+                require(target in jobs, "missing platform")
+                job = jobs[target]
+                times = execution_times(job, target, proof)
+                require(copied is None or times == copied, "execution times changed between attempts")
+                job_start, _, _, job_end = times
+                if job_start < started:
+                    require(job_end < started, "job overlaps the attempt boundary")
+                    require(number > 1, "job predates the first attempt")
+                    require(pinned - number < MAX_CARRY_OVERS, "attempt history limit reached")
+                    carried[target] = times
+                else:
+                    url = f"{WEB}/actions/runs/{run}/job/{job['id']}"
+                    origin = "fresh in" if number == pinned else "reused from"
+                    links[target] = f"[Passed]({url}) · {origin} attempt {number}"
+        except (Failure, KeyError, TypeError, ValueError, AttributeError, OSError,
+                subprocess.CalledProcessError) as error:
+            reason = str(error) if isinstance(error, Failure) else "unavailable or malformed history"
+            # A full retry can replace the triggering matrix. A signed branch
+            # is always checked against the original run and attempt.
+            if trigger is None:
+                recovery = ("A new run cannot replace a signed proposal's evidence. "
+                            "Retry verification when the original history is available. "
+                            "If it still fails, leave the branch and PR for maintainer review.")
+            else:
+                recovery = ("Re-run all jobs or start a new Homebrew run from main. "
+                            "Existing signed proposals still require their original evidence.")
+            raise Failure(f"native validation for {affected} in run {run}, attempt {number}: "
+                          f"{reason}. {recovery}") from None
+        pending = carried
+        identity, next_start = current, started
+        number -= 1
+    return NativeValidation(source, run, pinned, links)
 
 
-def description(release, old, source, head, links):
+def description(release, old, head, validation):
     version = release.version
     transition = f"Sweep {old[0]} → {version}" if old else f"First install of Sweep {version}"
     title = f"Homebrew · {transition}"
-    rows = "\n".join(f"| {target.title} | `{name}` | `{digest}` | [Passed]({links[target]}) |"
+    rows = "\n".join(f"| {target.title} | `{name}` | `{digest}` | {validation.links[target]} |"
                      for target, (name, digest) in zip(TARGETS, release.digests.items(), strict=True))
     body = f"""Merge to make [Sweep v{version}]({WEB}/releases/tag/v{version}) available through the tap.
 Hold or close this PR to leave the tap unchanged.
@@ -204,7 +318,8 @@ Hold or close this PR to leave the tap unchanged.
 {rows}
 
 - Tag commit `{release.revision}`
-- Validated main `{source}`
+- Validated main `{validation.source}`
+- {validation.reference}
 - Proposal `{head}`
 
 On its own runner, each validation checked every row of SHA256SUMS against GitHub's
@@ -268,11 +383,11 @@ def verified_branch(repo, version, tip, *, pull=None, allow_update=False):
     check_diff(repo, parent, original, release)
     if allow_update:
         require(read_formula(repo, head) == (version, release.ruby), "wrong proposed formula bytes")
-    links = native_check(release, source, run, attempt)
-    text = description(release, old, source, original, links)
+    validation = native_check(release, source, run, attempt)
+    text = description(release, old, original, validation)
     if pull:
         require(all(pull[key] == value for key, value in text.items()), "proposal text was edited")
-    return text
+    return text, validation
 
 
 def open_proposals():
@@ -297,12 +412,15 @@ def closed_proposal(branch):
     return pulls[0] if pulls else None
 
 
-def summary(version, result, pull=None):
-    link = f" · [Review PR #{pull['number']}]({pull['html_url']})" if pull else ""
-    message = f"### Homebrew v{version} · {result}{link}"
+def report(message):
     print(message)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
         print(message, file=output)
+
+
+def summary(version, result, pull=None):
+    link = f" · [Review PR #{pull['number']}]({pull['html_url']})" if pull else ""
+    report(f"### Homebrew v{version} · {result}{link}")
 
 
 def recheck(pull, *, allow_closed=False):
@@ -328,11 +446,13 @@ def link_successor(older, successor):
         require(linked(), "could not confirm successor link")
 
 
-def supersede(repo, tip, active):
+def supersede(repo, tip, active, triggering):
     winner = max(active, key=version_key)
     successor = active[winner]
-    verified_branch(repo, winner, tip, pull=successor)
+    _, signed = verified_branch(repo, winner, tip, pull=successor)
     require(fetch(repo, MAIN) == tip, "main changed during verification")
+    if signed != triggering:
+        report(signed.summary(f"Signed proposal for v{winner}"))
     summary(winner, "Ready for maintainer review", successor)
 
     def still_open(older):
@@ -366,15 +486,18 @@ def propose(repo, tag, proof):
     version = version_of(tag)
     branch = PREFIX + version
     source = rev(repo, "HEAD")
+    run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+    trigger = os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_SHA"]
     # Retry a moving base only. After every write, query the remote before
     # deciding whether to continue, even if GitHub lost the response.
-    for _ in range(3):
+    for retry in range(3):
         tip = fetch(repo, MAIN)
         release = published(tag)
         require(release.proof(source) == proof, "release or formula changed since validation")
-        # Before any write, and without relying on job results: a partial
-        # re-run satisfies `needs` with successes from another attempt.
-        native_check(release, source, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
+        # A partial rerun can satisfy `needs` with copies of earlier jobs.
+        validation = native_check(release, source, run, attempt, trigger=trigger)
+        if retry == 0:
+            report(validation.summary(f"Triggering validation for {tag}"))
         current = baseline(repo, source, tip)
         if not needs_update(current, release):
             return summary(version, "Already current or newer")
@@ -385,16 +508,16 @@ def propose(repo, tag, proof):
                 result = "Already merged" if held["merged_at"] else "Closed without merge"
                 return summary(version, result, held)
             if not git(repo, "ls-remote", "--refs", "origin", "refs/heads/" + branch):
-                if not create_branch(repo, tip, release, source):
+                if not create_branch(repo, tip, release, validation):
                     continue
-            text = verified_branch(repo, version, tip)
+            text, _ = verified_branch(repo, version, tip)
             if fetch(repo, MAIN) != tip:
                 continue
             write("pulls", dict(head=branch, base="main", draft=False, **text))
             active = open_proposals()
             require(version in active, "could not confirm PR creation, check permissions")
         if fetch(repo, MAIN) == tip:
-            return supersede(repo, tip, active)
+            return supersede(repo, tip, active, validation)
     raise Failure("main kept advancing, retry validation")
 
 

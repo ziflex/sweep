@@ -2,8 +2,8 @@
 
 use super::units::{format_bytes, format_ucount, go_duration, round_ns, safe};
 use super::{
-    DiskReport, Entry, FilesReport, Issues, Root, ScanReport, ScanSection, TargetsReport,
-    TextOptions,
+    AgeSource, DiskReport, Entry, FilesReport, Issues, Root, ScanReport, ScanSection,
+    TargetsReport, TextOptions,
 };
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -65,6 +65,81 @@ fn home_bytes(o: &TextOptions) -> Option<&[u8]> {
     o.home.as_deref().map(|h| h.as_os_str().as_bytes())
 }
 
+fn write_age(w: &mut impl Write, p: &super::Presentation, scan: &ScanSection) -> io::Result<()> {
+    let tree = p.age_source == Some(AgeSource::Tree);
+    let label = if tree { "Tree" } else { "Own" };
+
+    if p.age_source.is_some() {
+        writeln!(
+            w,
+            "Tree modified includes the entry and scanned descendants. Partial means an unseen entry may be newer."
+        )?;
+        writeln!(
+            w,
+            "Modification times cannot establish last access, use or whether to delete."
+        )?;
+    }
+
+    if p.older_than.is_none() && p.newer_than.is_none() {
+        if let Some(source) = p.age_source {
+            writeln!(w, "Age source {} · no bounds", source.label())?;
+        }
+
+        return Ok(());
+    }
+
+    write!(
+        w,
+        "{label} modification time at scan start {}",
+        scan.started_at
+    )?;
+
+    if let Some(bound) = &p.older_than {
+        write!(w, " · older than {bound}")?;
+    }
+
+    if let Some(bound) = &p.newer_than {
+        write!(w, " · newer than {bound}")?;
+    }
+
+    if tree {
+        writeln!(
+            w,
+            " · indeterminate: {} unknown, {} partial",
+            p.unknown_tree_mtime, p.partial_tree_mtime
+        )
+    } else {
+        writeln!(w, " · {} unknown", p.unknown_mtime)
+    }
+}
+
+fn context(entry: &Entry<'_>) -> &'static str {
+    if !entry.age_context {
+        ""
+    } else if entry.children.ctx.o.age.source() == AgeSource::Entry && entry.modified_at.is_none() {
+        "  [context, modification time unknown]"
+    } else {
+        "  [context]"
+    }
+}
+
+fn tree_time(entry: &Entry<'_>, home: Option<&[u8]>) -> String {
+    let Some(time) = entry.tree_modified else {
+        return String::new();
+    };
+    let Some(node) = time.contributor else {
+        return "  [tree modified: unknown]".into();
+    };
+    let mut path = Vec::new();
+    node.path_bytes(&mut path);
+    format!(
+        "  [tree modified: {} {} · {}]",
+        time.status.label(),
+        super::units::rfc3339_utc(node.mtime_ns()),
+        display_path(home, &path)
+    )
+}
+
 /// Renders a scan report for people.
 pub fn write_scan_text<W: Write>(r: &ScanReport<'_>, w: W, o: &TextOptions) -> io::Result<()> {
     let mut t = T {
@@ -80,6 +155,7 @@ pub fn write_scan_text<W: Write>(r: &ScanReport<'_>, w: W, o: &TextOptions) -> i
         go_duration(dur),
         status_line(r.scan.interrupted, r.scan.complete)
     )?;
+    write_age(&mut t.w, &r.presentation, &r.scan)?;
     writeln!(
         t.w,
         "{:>11} {:>11} {:>10}  LOCATION",
@@ -160,11 +236,13 @@ fn write_root<W: Write>(t: &mut T<'_, W>, root: &Root<'_>) -> io::Result<()> {
     };
     writeln!(
         t.w,
-        "{:>11} {:>11} {:>10}  {label}{}{suffix}",
+        "{:>11} {:>11} {:>10}  {label}{}{suffix}{}{}",
         size_cell(e.allocated_bytes, !e.complete),
         size_cell(e.logical_bytes, !e.complete),
         format_ucount(e.files),
-        state_tag(e.state)
+        state_tag(e.state),
+        context(e),
+        tree_time(e, t.home)
     )?;
     write_children(t, e, 1)
 }
@@ -180,19 +258,28 @@ fn write_children<W: Write>(t: &mut T<'_, W>, e: &Entry<'_>, level: usize) -> io
         };
         writeln!(
             t.w,
-            "{:>11} {:>11} {:>10}  {indent}{}{}",
+            "{:>11} {:>11} {:>10}  {indent}{}{}{}{}",
             size_cell(c.allocated_bytes, !c.complete),
             size_cell(c.logical_bytes, !c.complete),
             files,
             safe(&c.raw_name),
-            state_tag(c.state)
+            state_tag(c.state),
+            context(&c),
+            tree_time(&c, t.home)
         )?;
         write_children(t, &c, level + 1)?;
     }
+
     if e.children_omitted > 0 {
+        let filters = if e.children.ctx.age.is_some() {
+            "--top / --min-size / modification age"
+        } else {
+            "--top / --min-size"
+        };
+
         writeln!(
             t.w,
-            "{:>11} {:>11} {:>10}  {indent}... {} more (hidden by --top / --min-size)",
+            "{:>11} {:>11} {:>10}  {indent}... {} more (hidden by {filters})",
             format_bytes(e.omitted_allocated_bytes),
             "",
             "",
@@ -304,6 +391,8 @@ pub fn write_files_text<W: Write>(r: &FilesReport, w: W, o: &TextOptions) -> io:
         format_bytes(r.matched.allocated_bytes),
         status_line(r.scan.interrupted, r.scan.complete)
     )?;
+    write_age(&mut t.w, &r.presentation, &r.scan)?;
+
     if !r.files.is_empty() {
         writeln!(
             t.w,

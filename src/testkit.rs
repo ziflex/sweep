@@ -552,6 +552,17 @@ impl MemFs {
         self
     }
 
+    /// Set just the modification timestamp, preserving all identity evidence.
+    pub fn set_mtime(&self, path: &str, mtime: i64) -> &MemFs {
+        let mut nodes = self.nodes();
+        let (idx, _) = self
+            .walk(&nodes, path.as_bytes(), false, SysOp::Lstat)
+            .expect("path");
+        nodes[idx].meta.mtime = mtime;
+        drop(nodes);
+        self
+    }
+
     /// Sets the reported birth time (0: not reported by the filesystem).
     pub fn set_btime(&self, path: &str, btime: i64) -> &MemFs {
         let mut nodes = self.nodes();

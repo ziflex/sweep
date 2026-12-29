@@ -1156,7 +1156,8 @@ fn explorer_for(scope: &Path, home: &Path, reader: Reader) -> crate::tui::Harnes
         measure: Measure::Allocated,
         min_size: 0,
         home: home.to_owned().into(),
-        now: std::time::SystemTime::UNIX_EPOCH,
+        age: Default::default(),
+        sort: Default::default(),
         theme: crate::tui::Theme::Mono,
         platform: crate::platform::Platform::Darwin,
     };

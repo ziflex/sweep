@@ -486,6 +486,10 @@ impl App {
     }
 
     pub(super) fn enter_review(&mut self, contextual: bool) {
+        if self.switching.is_some() {
+            return;
+        }
+
         if self.provisional() {
             self.message = Some("Review needs a fresh scan".into());
             return;

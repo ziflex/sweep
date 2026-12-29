@@ -16,11 +16,14 @@ pub(super) use manual::{manual_height, manual_width, preview_lines, sweep_lines}
 mod overview;
 mod progress;
 pub mod review;
+mod scope;
 mod theme;
 pub use theme::Theme;
 
 use super::app::{App, Confirm, InputKind, Mode, Phase, View};
+use super::filter::Form;
 use super::text;
+use crate::report::AgeSource;
 use footer::{Hint, hint, scroll};
 use ratatui::Frame;
 use ratatui::layout::{Rect, Size};
@@ -31,10 +34,16 @@ use ratatui::widgets::{Block, Paragraph};
 pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 10;
 
-/// Width from which details are a side panel.
+/// Width of the Details side panel.
 pub const PANEL_WIDTH: u16 = 46;
 
 pub(super) const BROOM_SIZE: Size = Size::new(10, 5);
+
+struct ListLayout {
+    age_row: Option<Rect>,
+    main: Rect,
+    panel: Option<Rect>,
+}
 
 pub(super) fn body_rect(area: Rect) -> Rect {
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
@@ -42,6 +51,43 @@ pub(super) fn body_rect(area: Rect) -> Rect {
     }
     let content = footer::layout(area).content;
     Rect::new(content.x, content.y + 2, content.width, content.height - 2)
+}
+
+/// The age summary spans both the list and Details. Reserve it before
+/// splitting the body so drawing and paging use the same height.
+fn list_layout(app: &App, view: View, mut main: Rect) -> ListLayout {
+    let age = match view {
+        View::Explorer => app.filter.age,
+        View::Search => app.search.age,
+        _ => Default::default(),
+    };
+
+    let age_row = if (age.active() || app.needs_tree(view)) && main.height > 0 {
+        let compact_tree = age.source() == AgeSource::Tree && main.width < 80 && age.active();
+        let height = if compact_tree { 2 } else { 1 }.min(main.height);
+        let row = Rect { height, ..main };
+        main.y += height;
+        main.height -= height;
+        Some(row)
+    } else {
+        None
+    };
+
+    let show_panel = view == app.view && app.details && app.details_as_panel();
+
+    let panel = if show_panel && app.inspected().is_some() {
+        let width = PANEL_WIDTH.min(main.width / 2);
+        main.width -= width;
+        Some(Rect::new(main.right(), main.y, width, main.height))
+    } else {
+        None
+    };
+
+    ListLayout {
+        age_row,
+        main,
+        panel,
+    }
 }
 
 /// List rows for a view (also its page size).
@@ -53,13 +99,17 @@ pub(super) fn list_rows_for(app: &App, view: View) -> usize {
     if view == View::Review {
         return review::layout_for_app(app).rows.height as usize;
     }
-    let body = body_rect(Rect::new(0, 0, app.size.0, app.size.1)).height as usize;
+
+    let body = body_rect(Rect::new(0, 0, app.size.0, app.size.1));
+    let height = usize::from(list_layout(app, view, body).main.height);
+
     let extra = match view {
         View::Overview => overview::HEADER_LINES + 1,
         View::Selection => lists::SELECTION_HEADER_LINES + 1,
         _ => 1,
     };
-    body.saturating_sub(extra).max(1)
+
+    height.saturating_sub(extra).max(1)
 }
 
 /// Draws the whole screen.
@@ -137,6 +187,11 @@ pub(super) fn render_frame(f: &mut Frame<'_>, app: &App, animate: bool) -> Optio
         return None;
     }
 
+    if let Mode::Scope(chooser) = &app.mode {
+        scope::render(f, app, chooser);
+        return None;
+    }
+
     let layout = footer::layout(area);
 
     let (status, icon) = if app.mode == Mode::Diagnostics {
@@ -196,15 +251,16 @@ fn render_browsing(
             });
         }
     } else {
-        let (main, panel) = if app.details && app.details_as_panel() && app.inspected().is_some() {
-            let pw = PANEL_WIDTH.min(w / 2);
-            (
-                Rect::new(body.x, body.y, w - pw, body.height),
-                Some(Rect::new(body.x + w - pw, body.y, pw, body.height)),
-            )
-        } else {
-            (body, None)
-        };
+        let ListLayout {
+            age_row,
+            main,
+            panel,
+        } = list_layout(app, app.view, body);
+
+        if let Some(row) = age_row {
+            age_summary(f, app, t, row);
+        }
+
         match app.view {
             View::Overview => overview::render(f, app, t, context, main),
             View::Explorer => explorer::render(f, app, t, context, main),
@@ -214,6 +270,7 @@ fn render_browsing(
             View::Artifacts => artifacts::render(f, app, t, context, main),
             View::Review => {}
         }
+
         if let (Some(p), Some(id)) = (panel, app.inspected()) {
             let counts = details::render_panel(f, app, t, p, id);
             if app.mode == Mode::Normal {
@@ -238,12 +295,10 @@ fn render_browsing(
                 position = details::render_modal(f, app, t, area, id);
             }
         }
-        Mode::Filter {
-            field, min_text, ..
-        } => filter_form(f, app, t, content, *field, min_text),
+        Mode::Filter(form) => filter_form(f, app, t, content, form),
         Mode::Confirm(c) => confirm(f, t, content, c),
         Mode::Dropped { scroll } => position = dropped(f, app, t, content, *scroll),
-        Mode::Normal | Mode::Diagnostics | Mode::Input { .. } => {}
+        Mode::Normal | Mode::Scope(_) | Mode::Diagnostics | Mode::Input { .. } => {}
     }
     let width = usize::from(w);
 
@@ -325,6 +380,13 @@ fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         return footer::right(Line::styled(left, t.bold()), status, w, t);
     }
     let room = w.saturating_sub(text::width(brand) + text::width(&right));
+
+    if app.needs_tree(app.view) && room < 24 {
+        let title = format!(" {}", app.view.title());
+        let compact = right.replace(" · sort ", " · ");
+        return footer::right(Line::styled(title, t.accent()), compact, w, t);
+    }
+
     let full: usize = View::ALL.iter().map(|v| text::width(v.title()) + 4).sum();
     let mut used = 0;
     for (i, v) in View::ALL.iter().enumerate() {
@@ -401,6 +463,15 @@ fn rescan_status(app: &App) -> Option<String> {
     if app.data.is_none() || app.provisional() || !app.phase.scanning() {
         return None;
     }
+
+    if let Some(pending) = &app.switching {
+        return Some(format!(
+            "Pending · {} · {}",
+            pending.title(),
+            app.phase.label()
+        ));
+    }
+
     Some(if app.phase == Phase::Cancelling {
         "Cancelling rescan · keeping original".into()
     } else if app.view == View::Review {
@@ -419,23 +490,31 @@ fn rescan_status(app: &App) -> Option<String> {
 
 fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
     if app.provisional()
-        && matches!(
+        && (matches!(
             app.mode,
-            Mode::Help { .. } | Mode::Details | Mode::Confirm(_) | Mode::Filter { error: None, .. }
-        )
+            Mode::Help { .. } | Mode::Details | Mode::Confirm(_)
+        ) || matches!(&app.mode, Mode::Filter(form) if form.error.is_none()))
     {
         return Line::styled(
             format!(" {}", refresh_status(app, w.saturating_sub(1))),
             t.warn(),
         );
     }
-    if let Mode::Filter { error, .. } = &app.mode {
-        let msg = error.as_deref().unwrap_or("Filters never change totals.");
+
+    if let Mode::Filter(form) = &app.mode {
+        let error = &form.error;
+        let msg = error.as_deref().unwrap_or(if form.editing_age() {
+            "Use 2h, 3d or 1w · blank clears bound"
+        } else {
+            "Filters never change totals."
+        });
+
         return Line::styled(
             text::fit(&format!(" {msg}"), w).into_owned(),
             if error.is_some() { t.error() } else { t.dim() },
         );
     }
+
     if let Mode::Input {
         error: Some(error), ..
     } = &app.mode
@@ -531,7 +610,10 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         );
     }
     let mut parts: Vec<String> = Vec::new();
-    if app.view == View::Explorer {
+
+    if app.view == View::Explorer
+        && let Some(listing) = &app.explorer.listing
+    {
         let f = &app.filter;
         if f.min_size > 0 {
             parts.push(format!("≥ {}", crate::report::format_bytes(f.min_size)));
@@ -565,14 +647,17 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         if !app.query.is_empty() {
             parts.push(format!("name ~ {}", text::display(app.query.as_bytes())));
         }
+
+        if parts.is_empty() && f.age.active() {
+            parts.push("age".to_owned());
+        }
+
         if !parts.is_empty() {
-            let hidden = app.explorer.listing.as_ref().map_or(0, |l| l.hidden);
-            let hv = app.explorer.listing.as_ref().map_or(0, |l| l.hidden_value);
             parts = vec![format!(
                 "filter: {} · {} hidden ({})",
                 parts.join(", "),
-                crate::report::format_ucount(hidden as u64),
-                crate::report::format_bytes(hv)
+                crate::report::format_ucount(listing.hidden as u64),
+                crate::report::format_bytes(listing.hidden_value)
             )];
         }
     }
@@ -730,53 +815,163 @@ fn editor(label: &str, input: &str, width: usize) -> String {
     format!("{label}{}▏", text::fit_left(&value, space))
 }
 
-fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, field: usize, min_text: &str) {
-    let fl = &app.filter;
-    let rows = [
-        editor(
-            &format!("Minimum size ({}): ", app.measure.label()),
-            min_text,
-            usize::from(area.width.min(56)) - 5,
+fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, row: Rect) {
+    let (age, counts) = match app.view {
+        View::Explorer => (
+            app.filter.age,
+            app.explorer
+                .listing
+                .as_ref()
+                .map(|l| (l.unknown_mtime, l.partial_mtime)),
         ),
-        format!("Type:              {}", fl.kind.label()),
-        format!(
-            "Hide dotfiles:     {}",
-            if fl.hide_hidden { "yes" } else { "no" }
-        ),
-        format!(
-            "Incomplete only:   {}",
-            if fl.incomplete_only { "yes" } else { "no" }
-        ),
-        format!(
-            "Ecosystem:         {}",
-            fl.ecosystem.map_or("any", |e| e.as_str())
-        ),
-        format!(
-            "Role:              {}",
-            fl.role.map_or("any", |k| k.as_str())
-        ),
-        format!(
-            "Unclassified only: {}",
-            if fl.unclassified { "yes" } else { "no" }
-        ),
-    ];
-    let r = centered(area, 56, 9);
-    let inner = r.width.saturating_sub(4) as usize;
-    let mut lines: Vec<Line<'static>> = rows
+        View::Search => {
+            let list = &app.search.list;
+            let count = list
+                .rows
+                .as_ref()
+                .filter(|_| list.pending.is_none())
+                .map(|r| (r.unknown_mtime, r.partial_mtime));
+            (app.search.age, count)
+        }
+        _ => return,
+    };
+
+    let tree = age.source() == AgeSource::Tree;
+    let mut summary = format!(" {} Age", age.source().label());
+
+    if !age.active() {
+        summary.push_str(" · no bounds");
+    }
+
+    if let Some(bound) = age.older_than() {
+        summary.push_str(&format!(" >{bound}"));
+    }
+
+    if let Some(bound) = age.newer_than() {
+        summary.push_str(&format!(" <{bound}"));
+    }
+
+    let suffix = match counts {
+        Some((unknown, partial)) if tree && age.active() => {
+            let count = format!("Uncertain: {unknown} unknown, {partial} partial");
+
+            if row.height > 1 {
+                summary.push_str(" · ≥ partial");
+
+                let count = if text::width(&count) + 1 > usize::from(row.width) {
+                    format!("{unknown} unknown, {partial} partial")
+                } else {
+                    count
+                };
+
+                f.render_widget(
+                    Paragraph::new(Span::styled(format!(" {count}"), t.dim())),
+                    Rect::new(row.x, row.y + 1, row.width, 1),
+                );
+                String::new()
+            } else {
+                format!(" · {count}")
+            }
+        }
+        Some((n, _)) if n > 0 => format!(" · {n} unknown"),
+        _ if app.needs_tree(app.view) && row.width < 60 => " · ≥ partial".to_owned(),
+        _ => String::new(),
+    };
+
+    let room = usize::from(row.width).saturating_sub(text::width(&suffix));
+    let mut label = format!("{}{suffix}", text::fit(&summary, room));
+
+    if row.width < 80
+        && text::width(&label) + 8 <= usize::from(row.width)
+        && app.mode == Mode::Normal
+    {
+        label.push_str(" · f age");
+    }
+
+    f.render_widget(
+        Paragraph::new(Span::styled(label, t.bold())),
+        Rect { height: 1, ..row },
+    );
+}
+
+fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, form: &Form) {
+    let mut rows = Vec::new();
+    let width = usize::from(area.width.min(56)) - 4;
+
+    if app.view == View::Explorer {
+        let fl = &app.filter;
+        let toggle = |yes| if yes { "yes" } else { "no" };
+        rows.extend([
+            editor(
+                &format!("Minimum size ({}): ", app.measure.label()),
+                &form.minimum,
+                width,
+            ),
+            format!("Type:              {}", fl.kind.label()),
+            format!("Hide dotfiles:     {}", toggle(fl.hide_hidden)),
+            format!("Incomplete only:   {}", toggle(fl.incomplete_only)),
+            format!(
+                "Ecosystem:         {}",
+                fl.ecosystem.map_or("any", |e| e.as_str())
+            ),
+            format!(
+                "Role:              {}",
+                fl.role.map_or("any", |k| k.as_str())
+            ),
+            format!("Unclassified only: {}", toggle(fl.unclassified)),
+        ]);
+    }
+
+    rows.push(editor("Older than:        ", &form.older, width));
+    rows.push(editor("Newer than:        ", &form.newer, width));
+    let field = form.index(app.view);
+    let r = centered(area, 56, rows.len() as u16 + 3);
+    let height = usize::from(r.height.saturating_sub(3));
+    let top = (field + 2)
+        .saturating_sub(height)
+        .min(rows.len().saturating_sub(height));
+
+    let title = if height < rows.len() {
+        format!("Filters · {}/{} · ↑↓", field + 1, rows.len())
+    } else {
+        "Filters".to_string()
+    };
+
+    let mut lines: Vec<_> = rows
         .iter()
         .enumerate()
+        .skip(top)
+        .take(height)
         .map(|(i, s)| {
-            let st = if i == field { t.cursor() } else { t.plain() };
-            Line::from(Span::styled(text::pad(&format!(" {s}"), inner), st))
+            let style = if i == field { t.cursor() } else { t.plain() };
+
+            let label = if i == field {
+                s.as_str()
+            } else {
+                s.strip_suffix('▏').unwrap_or(s)
+            };
+
+            Line::from(Span::styled(
+                text::pad(&format!(" {label}"), width + 1),
+                style,
+            ))
         })
         .collect();
-    if r.height < 9 {
-        lines.insert(0, Line::styled(" Filters", t.bold()));
-        t.clear(f, r);
-        f.render_widget(Paragraph::new(lines), r);
-    } else {
-        modal(f, t, r, "Filters", lines);
-    }
+
+    let source = match form.source {
+        AgeSource::Entry => " Age fields: ← [Entry]  Tree →",
+        AgeSource::Tree => " Age fields: ← Entry  [Tree] →",
+    };
+
+    lines.push(Line::styled(
+        source,
+        if form.editing_age() {
+            t.bold()
+        } else {
+            t.dim()
+        },
+    ));
+    modal(f, t, r, &title, lines);
 }
 
 fn confirm(f: &mut Frame<'_>, t: Theme, area: Rect, c: &Confirm) {
@@ -809,6 +1004,7 @@ fn hints(app: &App) -> Vec<Hint> {
     let ends = hint("Home/End first/last").secondary();
     let close = hint("Esc close").essential();
     match &app.mode {
+        Mode::Scope(_) => Vec::new(),
         Mode::Diagnostics => diagnostics::hints(app),
         Mode::Input { kind, .. } => match kind {
             InputKind::Search => vec![
@@ -825,9 +1021,15 @@ fn hints(app: &App) -> Vec<Hint> {
                 hint("Esc clear").essential(),
             ],
         },
-        Mode::Filter { field, .. } => vec![
+        Mode::Filter(form) if form.editing_age() => vec![
+            hint("↑↓ field").compact("↑↓"),
+            hint("Enter apply").essential(),
+            hint("^U clear"),
+            hint("Esc discard").essential(),
+        ],
+        Mode::Filter(form) => vec![
             hint("↑↓ field"),
-            if *field == 0 {
+            if form.editing_size() {
                 hint("Enter close")
             } else {
                 hint("Space/Enter change").compact("Enter change")
@@ -858,6 +1060,16 @@ fn confirm_hints() -> Vec<Hint> {
 
 fn browse_hints(app: &App) -> Vec<Hint> {
     use super::app::ArtMode;
+
+    if app.switching.is_some() {
+        return vec![
+            hint("↑↓ move"),
+            hint("Tab views"),
+            hint("Esc/Ctrl+C cancel").essential(),
+            hint("q quit").essential(),
+        ];
+    }
+
     let mut keys = Vec::new();
     let entry = app.highlighted().is_some();
     if app.list_len() > 0 {
@@ -918,6 +1130,12 @@ fn browse_hints(app: &App) -> Vec<Hint> {
             }
         }
         View::Search if !app.queries_lost => {
+            keys.push(hint("f age"));
+
+            if app.search.age != Default::default() {
+                keys.push(hint("c clear age"));
+            }
+
             let edit = hint("/ edit query").compact("/ edit");
             keys.push(if app.provisional() && entry {
                 edit
@@ -937,7 +1155,18 @@ fn browse_hints(app: &App) -> Vec<Hint> {
                 hint("u unclassified").secondary(),
             ]);
         }
-        View::Overview => keys.push(hint("Tab views").secondary()),
+        View::Overview => {
+            if !app.scanner_lost && app.phase == Phase::Browsing && !app.provisional() {
+                let change = hint("O Change scope").essential();
+                keys.push(if app.size.0 < 80 {
+                    change.compact("O scope")
+                } else {
+                    change
+                });
+            }
+
+            keys.push(hint("Tab views").secondary());
+        }
         _ => {}
     }
     if app.view == View::Explorer
@@ -961,9 +1190,8 @@ fn browse_hints(app: &App) -> Vec<Hint> {
     }
     if app.view == View::Overview
         && app.data.as_ref().is_some_and(|d| {
-            d.projection.totals(&d.result).warnings > 0
-                || !d.complete()
-                || !d.fallbacks().is_empty()
+            let totals = d.projection.totals(&d.result);
+            totals.warnings > 0 || totals.skipped > 0 || !d.complete() || !d.fallbacks().is_empty()
         })
     {
         keys.push(hint("e Diagnostics").essential());

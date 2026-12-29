@@ -898,6 +898,11 @@ impl App {
         let usable = size == self.size
             && size.0 >= super::views::MIN_WIDTH
             && size.1 >= super::views::MIN_HEIGHT;
+
+        if size == self.size {
+            self.scope_frame.drawn(at, usable);
+        }
+
         if !usable {
             s.visible_since = None;
             s.delete = false;
@@ -910,10 +915,24 @@ impl App {
     // key stamped before the current frame reached the terminal must not act
     // on what that frame shows.
     pub(super) fn accept_sweep_input(&self, at: Instant, msg: &super::Msg) -> bool {
+        if !self.scope_frame.accepts(at, msg) {
+            return false;
+        }
+
         let super::Msg::Key(k) = msg else { return true };
         let current = self.sweep.drawn && self.sweep.visible_since.is_some_and(|t| at >= t);
         let usable =
             self.size.0 >= super::views::MIN_WIDTH && self.size.1 >= super::views::MIN_HEIGHT;
+
+        // A queued Enter cannot accept a list of locations that has not
+        // reached the terminal, including a revision after discovery.
+        if let Mode::Scope(chooser) = &self.mode
+            && matches!(chooser.page, super::scope::Page::Preview { .. })
+            && k.code == KeyCode::Enter
+        {
+            return current;
+        }
+
         // Ctrl+C stops a running refresh in every mode. Always leave the
         // second interrupt and the way out of an undersized terminal usable.
         if usable
@@ -940,9 +959,9 @@ impl App {
                     KeyCode::Char('r') => {
                         matches!(self.report_state(), ReportState::Retry | ReportState::Ready)
                     }
-                    KeyCode::Char('W' | 'R' | '7' | 'p') | KeyCode::Tab | KeyCode::BackTab => {
-                        self.report_state() == ReportState::Ready
-                    }
+                    KeyCode::Char('O' | 'W' | 'R' | '7' | 'p')
+                    | KeyCode::Tab
+                    | KeyCode::BackTab => self.report_state() == ReportState::Ready,
                     _ => false,
                 },
                 Mode::Confirm(Confirm::ClearSelection) => {
@@ -1372,6 +1391,7 @@ impl App {
         match self.sweep.page {
             Page::Closed => {
                 if self.view == View::Review
+                    || self.switching.is_some()
                     || self.mode != Mode::Normal
                     || self.details_focus
                     || !press
@@ -1531,7 +1551,7 @@ impl App {
         let Some(d) = &self.data else { return };
         self.sweep.drawn = false;
         self.message = None;
-        self.start_scan(d.request.clone());
+        self.start_scan(d.request.clone(), None);
     }
 
     pub(super) fn stop_refresh(&mut self) {

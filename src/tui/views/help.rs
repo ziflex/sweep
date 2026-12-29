@@ -14,6 +14,7 @@ use std::sync::Arc;
 pub const KEYS: &[(&str, &str)] = &[
     ("q", "quit (close dialogs first)"),
     ("Esc", "back or close dialog"),
+    ("O", "Change scope · preview before scanning"),
     ("↑/k ↓/j", "move"),
     ("PgUp PgDn ^U ^D", "page"),
     ("Home/g End/G", "first / last"),
@@ -41,16 +42,24 @@ pub const KEYS: &[(&str, &str)] = &[
     ("m", "measure: allocated → logical → unique"),
     (
         "s / S",
-        "sort key (size, name, modified, entries, type) / reverse",
+        "sort by size, name, modified, tree modified, entries or type / reverse · Largest Files skips tree modified",
     ),
     ("/", "filter the current list by name (live)"),
     (
         "f / c",
-        "filter form (min size, type, dotfiles, incomplete, ecosystem, role, unclassified) / clear filters",
+        "Explorer filters (size, type, dotfiles, incomplete, labels, age) / clear all · Search age / clear age",
     ),
     (
         "F",
         "search the whole scan (^T type, ^N name/path, >100MB minimum size)",
+    ),
+    (
+        "Age fields",
+        "↑↓ move · ← Entry or → Tree · Enter applies source and bounds · Esc discards · ^U clears a field",
+    ),
+    (
+        "Age range",
+        "Strictly older or newer at scan start · positive 2h, 3d or 1w · days are 24h and weeks 7d · older duration must be shorter",
     ),
     ("t", "largest files: size threshold"),
     (
@@ -148,6 +157,9 @@ const NOTES: &[&str] = &[
     "First column: * selected, + included by a selected folder, - contains selected entries. A folder marked - stays unselected.",
     "Nested selections count once in size totals. Unique within the selection counts each shared allocation once.",
     "Labels (Label column, details, artifacts view) say what an entry appears to be and why; ~ inferred, ? ambiguous, ↳ inherited from a parent, + more labels. They never say whether anything may be deleted.",
+    "Modified uses the entry’s own time. Tree modified includes the latest change observed on the entry or a scanned descendant, even when hidden. Open Details for the contributor.",
+    "Partial (≥) means unseen entries may be newer. A recent observation can prove a newer-only match. Older and bounded ranges need complete evidence. Unknown means no usable time.",
+    "Future times pass newer-only filters. Modification times cannot establish last access, use or whether to delete.",
     "Only an explicitly confirmed manual Sweep permanently deletes entries.",
     "Pause builds and file syncing before deleting. Changes can make Sweep delete a different file.",
     "If a denied entry is verified to remain, Sweep keeps its branch and can still delete other confirmed entries.",
@@ -201,7 +213,7 @@ enum Row {
         danger: bool,
     },
     Body(String),
-    Mount(String),
+    Accent(String),
     Note(String),
 }
 
@@ -220,7 +232,7 @@ impl Row {
                 ])
             }
             Self::Body(s) => Line::styled(s.as_str(), t.plain()),
-            Self::Mount(s) => Line::styled(s.as_str(), t.accent()),
+            Self::Accent(s) => Line::styled(s.as_str(), t.accent()),
             Self::Note(s) => Line::styled(s.as_str(), t.dim()),
         }
     }
@@ -233,7 +245,7 @@ pub(in crate::tui) fn open(app: &App, scroll: usize) -> Mode {
     for (index, (key, value)) in keys(app.platform).into_iter().enumerate() {
         // Keep the two exit keys and the explanation on the first 40×10 page.
         if index == 2 && app.view == View::Overview {
-            volume_help(app, width, &mut rows);
+            overview_help(app, width, &mut rows);
         }
         let column = if inner < 60 { 10 } else { 18 };
         let prefix = format!(" {key:<column$} ");
@@ -266,7 +278,7 @@ pub(in crate::tui) fn open(app: &App, scroll: usize) -> Mode {
     }
 }
 
-fn volume_help(app: &App, width: usize, rows: &mut Vec<Row>) {
+fn overview_help(app: &App, width: usize, rows: &mut Vec<Row>) {
     let mut add = |s: &str, row: fn(String) -> Row| {
         for line in details::wrap(s, width) {
             rows.push(row(format!(" {line}")));
@@ -279,6 +291,13 @@ fn volume_help(app: &App, width: usize, rows: &mut Vec<Row>) {
     } else {
         add(report::MACOS_SPACE, Row::Body);
     }
+
+    add(
+        "A complete scan can cover only part of a disk. To scan elsewhere, run",
+        Row::Body,
+    );
+    add("sweep --home  or  sweep explore PATH", Row::Accent);
+
     if !app.provisional()
         && let Some(volumes) = app.data.as_ref().and_then(|d| d.volumes.as_deref())
     {
@@ -302,7 +321,7 @@ fn volume_help(app: &App, width: usize, rows: &mut Vec<Row>) {
         for v in volumes {
             add(
                 &text::display(v.mount_point.as_os_str().as_bytes()),
-                Row::Mount,
+                Row::Accent,
             );
             add(&overview::free_now(v), Row::Body);
             if let Some(amount) = report::important_estimate(v) {
@@ -316,6 +335,15 @@ fn volume_help(app: &App, width: usize, rows: &mut Vec<Row>) {
             }
         }
     }
+
+    add(
+        "Default targets are known locations. --home replaces them and can miss targets outside home.",
+        Row::Body,
+    );
+    add(
+        "Skips include exclusions, filesystem boundaries and repeat visits. See e Diagnostics.",
+        Row::Note,
+    );
     rows.push(Row::Note(String::new()));
 }
 

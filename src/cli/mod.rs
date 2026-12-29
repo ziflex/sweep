@@ -228,6 +228,8 @@ enum Cmd {
     #[command(after_help = "Examples:
   sweep explore
   sweep explore --home
+  sweep explore --home --newer-than 1w
+  sweep explore ~/Downloads --age-source tree --newer-than 7d --min-size 100MiB
   sweep explore ~/Developer
   sweep explore --no-theme ~/Developer
   sweep explore ~/Developer ~/.codex ~/.claude
@@ -248,7 +250,9 @@ for permanent deletion with explicit confirmation. Requires an interactive termi
   sweep scan --home
   sweep scan ~/Developer ~/.cache
   sweep scan ~/Library/Caches --depth 3 --top 30
-  sweep scan --min-size 100MB --json")]
+  sweep scan --min-size 100MB --json
+  sweep scan ~/Downloads --sort tree-modified --depth 1
+  sweep scan ~/Downloads --older-than 7d --newer-than 30d --depth 2 --json")]
     Scan {
         #[command(flatten)]
         args: ScanArgs,
@@ -257,10 +261,12 @@ for permanent deletion with explicit confirmation. Requires an interactive termi
     },
     /// Find the largest files (default: your home directory)
     #[command(after_help = "Examples:
-  sweep files ~ --min-size 500MB
+  sweep files ~/Downloads --older-than 30d --min-size 100MiB --top 20
   sweep files ~/Developer --top 20 --sort logical")]
     #[command(mut_arg("probe", |arg| arg.help("Accepted for compatibility only. This flag has no effect on files and runs no tools.")))]
     Files {
+        #[command(flatten)]
+        age: AgeArgs,
         /// Only files with at least this allocated size
         #[arg(long, default_value = "100MB")]
         min_size: String,
@@ -364,7 +370,49 @@ An estimate for important writes already includes Free now. JSON v1 keeps the fi
 }
 
 #[derive(Debug, Args)]
+struct AgeArgs {
+    /// Modification time strictly before scan start minus AGE (e.g. 12h, 30d, 2w)
+    #[arg(long, value_name = "AGE")]
+    older_than: Option<String>,
+    /// Strictly after scan start minus AGE. Use whole positive hours, 24h days or 7d weeks.
+    /// With both bounds, --older-than must be shorter than --newer-than.
+    #[arg(long, value_name = "AGE")]
+    newer_than: Option<String>,
+}
+
+impl AgeArgs {
+    fn parse(&self) -> Result<report::AgeFilter, Fail> {
+        report::AgeFilter::parse(self.older_than.as_deref(), self.newer_than.as_deref())
+            .map_err(|error| usage(format!("--older-than / --newer-than: {error}")))
+    }
+}
+
+#[derive(Debug, Args)]
+struct TreeAgeArgs {
+    #[command(flatten)]
+    bounds: AgeArgs,
+    /// Use the entry's own modification time or the latest observed in its tree.
+    /// A partial tree can prove recent activity but cannot prove an older age.
+    #[arg(long, default_value = "entry", value_parser = ["entry", "tree"])]
+    age_source: String,
+}
+
+impl TreeAgeArgs {
+    fn parse(&self) -> Result<report::AgeFilter, Fail> {
+        let source = if self.age_source == "tree" {
+            report::AgeSource::Tree
+        } else {
+            report::AgeSource::Entry
+        };
+
+        Ok(self.bounds.parse()?.with_source(source))
+    }
+}
+
+#[derive(Debug, Args)]
 struct ScanArgs {
+    #[command(flatten)]
+    age: TreeAgeArgs,
     #[arg(long, help = HOME_HELP)]
     home: bool,
     /// Levels of subdirectories to show under each location (default 1 for paths and --home, 0 for default targets)
@@ -420,11 +468,13 @@ struct ScanInput {
 
 #[derive(Debug, Args)]
 struct ExploreArgs {
+    #[command(flatten)]
+    age: TreeAgeArgs,
     #[arg(long, help = HOME_HELP)]
     home: bool,
     #[arg(long, help = NO_THEME_HELP)]
     no_theme: bool,
-    /// Initial measure: allocated or logical (m switches, including unique)
+    /// Initial order: allocated or logical size, or tree-modified (newest first, allocated size)
     #[arg(long, default_value = "allocated")]
     sort: String,
     /// Initially hide entries smaller than this (e.g. 100MB); f changes it
@@ -476,6 +526,7 @@ impl<'x> Selection<'x> {
 
 /// Explorer settings shared by `sweep explore` and bare `sweep`.
 struct Launch<'x> {
+    age: &'x TreeAgeArgs,
     no_theme: bool,
     sort: &'x str,
     min_size: Option<&'x str>,
@@ -633,6 +684,7 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
             run_explore(
                 d,
                 &Launch {
+                    age: &a.age,
                     no_theme: cli.no_theme,
                     sort: &a.common.sort,
                     min_size: a.min_size.as_deref(),
@@ -650,6 +702,7 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
         Some(Cmd::Explore { args, paths }) => run_explore(
             d,
             &Launch {
+                age: &args.age,
                 no_theme: args.no_theme,
                 sort: &args.sort,
                 min_size: args.min_size.as_deref(),
@@ -664,11 +717,12 @@ fn dispatch<P: Provider>(d: &mut Deps<'_, P>, cli: Cli, matches: &clap::ArgMatch
         ),
         Some(Cmd::Scan { args, paths }) => run_scan(d, &args, Selection::new(args.home, &paths)),
         Some(Cmd::Files {
+            age,
             min_size,
             top,
             common,
             paths,
-        }) => run_files(d, &min_size, top, &common, &paths),
+        }) => run_files(d, &min_size, top, &common, &paths, age.parse()?),
         Some(Cmd::Artifacts {
             ecosystem,
             kind,
@@ -859,24 +913,44 @@ fn explorer_theme(getenv: &GetEnv, no_theme: bool) -> crate::tui::Theme {
 }
 
 fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Selection<'_>) -> Res {
+    use crate::tui::Scope;
+    use crate::tui::state::{Measure, Sort};
+
     if l.follow_symlinks {
         return Err(usage(
             "--follow-symlinks is not available in this release: symbolic links are never followed",
         ));
     }
 
+    let age = l.age.parse()?;
     let workers = worker_count(l.workers)?;
 
-    let measure = match l.sort.parse::<SortKey>().map_err(Fail::Usage)? {
-        SortKey::Allocated => crate::tui::state::Measure::Allocated,
-        SortKey::Logical => crate::tui::state::Measure::Logical,
+    let (measure, sort) = match l.sort.parse::<SortKey>().map_err(Fail::Usage)? {
+        SortKey::Allocated => (Measure::Allocated, Sort::default()),
+        SortKey::Logical => (Measure::Logical, Sort::default()),
+        SortKey::TreeModified => (
+            Measure::Allocated,
+            Sort {
+                key: crate::tui::state::SortKey::TreeModified,
+                desc: true,
+            },
+        ),
     };
+
     let min_size = match l.min_size {
         Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
         None => 0,
     };
     let exclude = compile_exclude(d, l.exclude)?;
-    let roots = d.roots(selection)?;
+
+    let scope = match selection {
+        Selection::Defaults => {
+            d.home.require()?;
+            Scope::Defaults
+        }
+        Selection::Home => Scope::Home(d.home.require()?.to_owned()),
+        Selection::Paths(_) => Scope::Paths(d.roots(selection)?),
+    };
 
     if !d.interactive {
         return Err(Fail::Exit(EXIT_ERROR, EXPLORE_NEEDS_TERMINAL.into()));
@@ -884,11 +958,6 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
     let provider = (d.provider)(l.metadata_backend).map_err(Fail::from)?;
     let engine = Engine::new(provider, workers);
 
-    let scope = if selection.is_default() {
-        crate::tui::Scope::Defaults
-    } else {
-        crate::tui::Scope::Paths(roots)
-    };
     let cfg = crate::tui::Config {
         request: crate::tui::ScanRequest {
             scope,
@@ -898,9 +967,10 @@ fn run_explore<P: Provider>(d: &mut Deps<'_, P>, l: &Launch<'_>, selection: Sele
             probe: l.probe,
         },
         measure,
+        sort,
         min_size,
         home: d.home.clone(),
-        now: (d.now)(),
+        age,
         theme: explorer_theme(&d.getenv, l.no_theme),
         platform: d.platform,
     };
@@ -964,7 +1034,17 @@ fn worker_count(requested: i64) -> Result<usize, Fail> {
     }
 }
 
-fn validate(t: &ScanInput, sort: &str, top: i64) -> Result<Plan, Fail> {
+fn size_sort(sort: &str) -> Result<SortKey, Fail> {
+    match sort.parse() {
+        Ok(key @ (SortKey::Allocated | SortKey::Logical)) => Ok(key),
+        _ => Err(usage(format!(
+            "invalid --sort {} (use allocated or logical)",
+            report::units::quote(sort.as_bytes())
+        ))),
+    }
+}
+
+fn validate(t: &ScanInput, sort: SortKey, top: i64) -> Result<Plan, Fail> {
     if t.follow_symlinks {
         return Err(usage(
             "--follow-symlinks is not available in this release: symbolic links are never followed",
@@ -976,7 +1056,7 @@ fn validate(t: &ScanInput, sort: &str, top: i64) -> Result<Plan, Fail> {
     if top < 0 {
         return Err(usage("--top must not be negative"));
     }
-    let sort: SortKey = sort.parse().map_err(Fail::Usage)?;
+
     Ok(Plan {
         sort,
         workers,
@@ -986,7 +1066,10 @@ fn validate(t: &ScanInput, sort: &str, top: i64) -> Result<Plan, Fail> {
 }
 
 fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, selection: Selection<'_>) -> Res {
-    let mut plan = validate(&a.common.input, &a.common.sort, a.top)?;
+    let age = a.age.parse()?;
+    let sort = a.common.sort.parse().map_err(Fail::Usage)?;
+    let mut plan = validate(&a.common.input, sort, a.top)?;
+
     let min_size = match &a.min_size {
         Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
         None => 0,
@@ -1042,6 +1125,7 @@ fn run_scan<P: Provider>(d: &mut Deps<'_, P>, a: &ScanArgs, selection: Selection
     meta.labels = labels;
     meta.default_targets = !explicit;
     let opts = Options {
+        age,
         depth,
         top: a.top as usize,
         min_size,
@@ -1209,8 +1293,9 @@ fn run_files<P: Provider>(
     top: i64,
     t: &Traversal,
     paths: &[PathBuf],
+    age: report::AgeFilter,
 ) -> Res {
-    let mut plan = validate(&t.input, &t.sort, top)?;
+    let mut plan = validate(&t.input, size_sort(&t.sort)?, top)?;
     let min = report::parse_size(min_size).map_err(Fail::Usage)?;
     plan.exclude = compile_exclude(d, &t.input.exclude)?;
     let roots = d.roots_or_home(paths)?;
@@ -1227,6 +1312,7 @@ fn run_files<P: Provider>(
     let rep = report::build_files(
         &res,
         Options {
+            age,
             depth: 0,
             top: top as usize,
             min_size: min,
@@ -1282,7 +1368,8 @@ fn run_artifacts<P: Provider>(
     paths: &[PathBuf],
 ) -> Res {
     use crate::classify::{self, Ecosystem, GroupBy, RegistryContext, Selector, Summary};
-    let mut plan = validate(&t.input, &t.sort, a.top)?;
+    let mut plan = validate(&t.input, size_sort(&t.sort)?, a.top)?;
+
     let min_size = match a.min_size {
         Some(s) => report::parse_size(s).map_err(Fail::Usage)?,
         None => 0,
@@ -1362,7 +1449,7 @@ fn run_plan<P: Provider>(
     use crate::classify::{RegistryContext, classify_registry};
     use crate::plan::{Error, Plan};
 
-    let mut traversal = validate(input, "allocated", top)?;
+    let mut traversal = validate(input, SortKey::Allocated, top)?;
     let min_size = min_size
         .map(report::parse_size)
         .transpose()
@@ -1638,6 +1725,9 @@ mod tests {
             &[][..],
             &["--home"],
             &["--no-theme"],
+            &["--older-than", "7d", "--newer-than", "30d"],
+            &["--age-source", "tree"],
+            &["--sort", "tree-modified"],
             &["--exclude", "x"],
             &["--workers", "2"],
             &["--probe"],

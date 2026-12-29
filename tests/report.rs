@@ -1586,3 +1586,90 @@ fn pa18_empty_and_diagnostic_only_plans() {
         assert!(text.contains("No potential cleanup units were established"));
     }
 }
+
+#[test]
+fn age_context_respects_each_roots_depth_and_counts_unknown_nodes_once() {
+    let fs = MemFs::new();
+    fs.file("/r/a/b/old", 10, 4096)
+        .set_mtime("/r/a/b/old", 1)
+        .set_mtime("/r", i64::MAX)
+        .set_mtime("/r/a", i64::MAX)
+        .set_mtime("/r/a/b", 0)
+        .file("/r/a/lost", 10, 4096)
+        .fail_lstat("/r/a/lost", libc::EACCES)
+        .file("/r/a/small", 1, 1)
+        .set_mtime("/r/a/small", 0);
+    let scan = scan_fs(fs, &["/r", "/r/a", "/r/a", "/missing"]);
+    let opts = Options {
+        depth: 2,
+        top: 0,
+        min_size: 4096,
+        age: report::AgeFilter::parse(Some("1d"), None).unwrap(),
+        ..Options::default()
+    };
+    let tree = report::build_scan(&scan, opts, &meta());
+    let doc = json(&tree);
+    assert_eq!(doc, json(&tree));
+    let v: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    let roots = &v["roots"];
+    assert_eq!(roots[0]["entry"]["children_omitted"], 1);
+    assert_eq!(roots[0]["entry"]["omitted_allocated_bytes"], 4097);
+    assert_eq!(roots[1]["status"], "covered");
+    assert_eq!(roots[2]["status"], "duplicate");
+    assert_eq!(roots[3]["status"], "missing");
+    assert_eq!(roots[1]["entry"], roots[2]["entry"]);
+    let context = &roots[1]["entry"]["children"][0];
+    assert_eq!(context["age_context"], true);
+    assert_eq!(context["children"][0]["name"], "old");
+    assert!(context["children"][0].get("age_context").is_none());
+    assert_eq!(tree.presentation.unknown_mtime, 2);
+    assert_eq!(tree.issues.total, 2);
+    assert!(tree.totals.lower_bound);
+    let output = text_scan(&tree, None);
+    assert!(output.contains("b  [context, modification time unknown]"));
+    assert!(output.contains("2 unknown"));
+
+    let raw = report::build_scan(
+        &scan,
+        Options {
+            age: Default::default(),
+            ..opts
+        },
+        &meta(),
+    );
+    assert_eq!(tree.totals, raw.totals);
+    assert!(!json(&raw).contains("age_context"));
+    assert_eq!(
+        report::build_files(&scan, opts, &meta())
+            .presentation
+            .unknown_mtime,
+        0
+    );
+}
+
+#[test]
+fn a_small_requested_root_does_not_create_empty_context_under_another_root() {
+    let fs = MemFs::new();
+    fs.file("/r/a/small", 1, 1)
+        .file("/r/a/large", 4096, 4096)
+        .set_mtime("/r/a/small", 1)
+        .set_mtime("/r/a/large", i64::MAX)
+        .set_mtime("/r/a", i64::MAX);
+    let scan = scan_fs(fs, &["/r", "/r/a/small"]);
+    let options = Options {
+        depth: 2,
+        min_size: 4096,
+        age: report::AgeFilter::parse(Some("1d"), None).unwrap(),
+        ..Options::default()
+    };
+    let report = report::build_scan(&scan, options, &meta());
+    let root = report.roots[0].entry.as_ref().unwrap();
+    assert!(root.children.is_empty());
+    assert_eq!(root.omitted_allocated_bytes, 4097);
+    let covered = report.roots[1].entry.as_ref().unwrap();
+    assert_eq!(covered.path, "/r/a/small");
+    assert!(!covered.age_context);
+}
+
+#[path = "support/tree_time.rs"]
+mod tree_time;

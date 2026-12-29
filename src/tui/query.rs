@@ -13,6 +13,7 @@ use super::Projection;
 use super::listing::sort_keyed;
 use super::state::{Measure, Sort, TypeFilter, contains_folded, fold};
 use crate::classify::{Analysis, RegistryContext};
+use crate::report::{TreeTimes, age::Indeterminate};
 use crate::storage::{AllocId, LinkGroup, Node, NodeId, ScanResult};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use std::collections::HashMap;
@@ -36,10 +37,11 @@ pub enum QueryKind {
     ReviewRows = 5,
     ReviewAccounting = 6,
     Diagnostics = 7,
+    TreeTimes = 8,
 }
 
 impl QueryKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Search,
         Self::Files,
         Self::Selection,
@@ -48,12 +50,15 @@ impl QueryKind {
         Self::ReviewRows,
         Self::ReviewAccounting,
         Self::Diagnostics,
+        Self::TreeTimes,
     ];
 }
 
 /// Global search over names or paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchSpec {
+    pub age: crate::report::AgeFilter,
+    pub tree: Option<TreeTimes>,
     pub text: String,
     /// Match the full path instead of the base name.
     pub by_path: bool,
@@ -89,6 +94,7 @@ pub struct ClassifySpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Spec {
+    TreeTimes,
     Search(SearchSpec),
     Files(FilesSpec),
     Selection(SelectionSpec),
@@ -103,6 +109,7 @@ pub enum Spec {
 impl Spec {
     pub fn kind(&self) -> QueryKind {
         match self {
+            Spec::TreeTimes => QueryKind::TreeTimes,
             Spec::Search(_) => QueryKind::Search,
             Spec::Files(_) => QueryKind::Files,
             Spec::Selection(_) => QueryKind::Selection,
@@ -129,6 +136,8 @@ pub struct Query {
 /// Rows of a list query, in presentation order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rows {
+    pub unknown_mtime: usize,
+    pub partial_mtime: usize,
     pub rows: Vec<NodeId>,
     /// Sum of the rows' values in the query's measure.
     pub value: u64,
@@ -204,6 +213,7 @@ impl Eq for AnalysisHandle {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
+    TreeTimes(TreeTimes),
     Search(Rows),
     Files(Rows),
     Selection(SelectionAccounting),
@@ -404,6 +414,11 @@ pub fn execute(q: &Query, cancelled: &dyn Fn() -> bool) -> Option<Output> {
                 .map(|index| Output::Diagnostics(Arc::new(index)))
         }
         _ if projection.active() => None,
+        Spec::TreeTimes => {
+            TreeTimes::try_build(&q.result, || (!cancelled()).then_some(()).ok_or(()))
+                .ok()
+                .map(Output::TreeTimes)
+        }
         Spec::PreparePlan(_) | Spec::ReviewRows(_) | Spec::ReviewAccounting(_) => {
             super::review::execute(q, cancelled)
         }
@@ -478,6 +493,8 @@ fn finish_rows(
         m.of(&projection.stats(&res.node(id)))
     });
     Rows {
+        unknown_mtime: 0,
+        partial_mtime: 0,
         rows: keyed.into_iter().map(|(_, id)| id).collect(),
         value,
         elapsed: t0.elapsed(),
@@ -495,23 +512,42 @@ fn search_projected(
     projection: &Projection,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Rows> {
+    if s.sort.needs_tree(s.age)
+        && (projection.active() || s.tree.as_ref().is_none_or(|t| !t.belongs_to(res)))
+    {
+        return None;
+    }
+
     let t0 = Instant::now();
     let needle = fold(&s.text);
+    let age = s.age.at(res.info().started);
+    let mut counts = Indeterminate::default();
     let mut keyed = Vec::new();
     let done = walk_paths(res, res.trees(), s.by_path, cancelled, |n, path| {
         if projection.hidden(n.id()) {
             return false;
         }
+
         let hay = if s.by_path { path } else { n.name_bytes() };
+
         if s.kind.accepts(n.kind()) && contains_folded(hay, &needle) {
             let stats = projection.stats(&n);
-            if s.measure.of(&stats) >= s.min_size {
-                keyed.push((s.sort.key.value(&n, &stats, s.measure), n.id()));
+            let time = s.tree.as_ref().and_then(|t| t.get(res, n.id()));
+
+            if s.measure.of(&stats) >= s.min_size && age.accepts(&n, time, &mut counts) {
+                keyed.push((s.sort.key.value(&n, &stats, s.measure, time), n.id()));
             }
         }
+
+        // A newer sibling can reject the parent while an older child matches.
         true
     });
-    done.then(|| finish_rows(res, projection, keyed, s.sort, s.measure, t0))
+
+    done.then(|| Rows {
+        unknown_mtime: counts.unknown,
+        partial_mtime: counts.partial,
+        ..finish_rows(res, projection, keyed, s.sort, s.measure, t0)
+    })
 }
 
 /// Largest measured regular files at or above the threshold in the measure.
@@ -543,7 +579,7 @@ fn files_projected(
             let stats = projection.stats(&n);
             if s.measure.of(&stats) >= s.min_size && (!with_path || contains_folded(path, &needle))
             {
-                keyed.push((s.sort.key.value(&n, &stats, s.measure), n.id()));
+                keyed.push((s.sort.key.value(&n, &stats, s.measure, None), n.id()));
             }
         }
         true
@@ -722,6 +758,8 @@ mod tests {
         let (res, [r, a, _, big, small, link]) = fixture();
         let nm = res.node(r).child(b"node_modules").unwrap();
         let spec = SearchSpec {
+            age: Default::default(),
+            tree: None,
             text: "L".into(),
             by_path: false,
             kind: TypeFilter::All,

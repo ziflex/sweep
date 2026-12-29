@@ -4,6 +4,7 @@
 
 use crate::classify::{Ecosystem, Kind as Role, Tag};
 use crate::platform::Kind;
+use crate::report::{AgeFilter, AgeSource, TreeTime};
 use crate::storage::{Node, Stats};
 
 /// Which size the explorer shows, bars, sorts and filters by.
@@ -53,6 +54,7 @@ pub enum SortKey {
     Size,
     Name,
     Modified,
+    TreeModified,
     Entries,
     Kind,
 }
@@ -60,11 +62,19 @@ pub enum SortKey {
 impl SortKey {
     /// Directory listings and global queries rank the same visible stats.
     /// A stable sort preserves the original name order on ties.
-    pub(super) fn value(self, n: &Node<'_>, stats: &Stats, measure: Measure) -> u64 {
+    #[inline]
+    pub(super) fn value(
+        self,
+        n: &Node<'_>,
+        stats: &Stats,
+        measure: Measure,
+        tree: Option<TreeTime<'_>>,
+    ) -> u64 {
         match self {
             Self::Size => measure.of(stats),
             Self::Name => 0,
             Self::Modified => n.mtime_ns() as u64 ^ (1 << 63), // preserve signed order
+            Self::TreeModified => tree.map_or(0, TreeTime::rank),
             Self::Entries => stats.entries(),
             Self::Kind => u64::from(kind_rank(n.kind())),
         }
@@ -74,7 +84,8 @@ impl SortKey {
         match self {
             SortKey::Size => SortKey::Name,
             SortKey::Name => SortKey::Modified,
-            SortKey::Modified => SortKey::Entries,
+            SortKey::Modified => SortKey::TreeModified,
+            SortKey::TreeModified => SortKey::Entries,
             SortKey::Entries => SortKey::Kind,
             SortKey::Kind => SortKey::Size,
         }
@@ -85,6 +96,7 @@ impl SortKey {
             SortKey::Size => "size",
             SortKey::Name => "name",
             SortKey::Modified => "modified",
+            SortKey::TreeModified => "tree modified",
             SortKey::Entries => "entries",
             SortKey::Kind => "type",
         }
@@ -93,7 +105,10 @@ impl SortKey {
     /// The natural direction when the key is selected: largest, newest and
     /// fullest first; names and types ascending.
     pub fn default_desc(self) -> bool {
-        matches!(self, SortKey::Size | SortKey::Modified | SortKey::Entries)
+        matches!(
+            self,
+            SortKey::Size | SortKey::Modified | SortKey::TreeModified | SortKey::Entries
+        )
     }
 }
 
@@ -114,6 +129,10 @@ impl Default for Sort {
 }
 
 impl Sort {
+    pub(super) fn needs_tree(self, age: AgeFilter) -> bool {
+        self.key == SortKey::TreeModified || age.source() == AgeSource::Tree
+    }
+
     pub fn cycled(self) -> Sort {
         let key = self.key.next();
         Sort {
@@ -126,6 +145,16 @@ impl Sort {
         Sort {
             desc: !self.desc,
             ..self
+        }
+    }
+
+    pub(super) fn cycled_files(self) -> Sort {
+        let next = self.cycled();
+
+        if next.key == SortKey::TreeModified {
+            next.cycled()
+        } else {
+            next
         }
     }
 
@@ -176,6 +205,7 @@ impl TypeFilter {
 /// Presentation filters of the explorer. They never change totals.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Filter {
+    pub age: crate::report::AgeFilter,
     /// Hide complete entries smaller than this (active measure). Incomplete
     /// entries are lower bounds and stay visible.
     pub min_size: u64,
@@ -215,7 +245,7 @@ impl Filter {
         }
     }
 
-    /// Whether `n` passes (the name query is applied separately).
+    /// Check type, visibility and size before name, label and age filters.
     pub fn accepts(&self, n: &Node<'_>, st: &Stats, m: Measure) -> bool {
         if !self.kind.accepts(n.kind()) {
             return false;
@@ -312,12 +342,21 @@ mod tests {
     fn cycles() {
         let mut s = Sort::default();
         let mut seen = Vec::new();
-        for _ in 0..5 {
+
+        for _ in 0..6 {
             seen.push(s.key);
             s = s.cycled();
         }
         assert_eq!(s, Sort::default());
-        assert_eq!(seen.len(), 5);
+        assert_eq!(seen.len(), 6);
+        assert_eq!(seen[3], SortKey::TreeModified);
+
+        for _ in 0..5 {
+            s = s.cycled_files();
+            assert_ne!(s.key, SortKey::TreeModified);
+        }
+
+        assert_eq!(s, Sort::default());
         assert!(!Sort::default().reversed().desc);
         assert_eq!(Measure::Unique.next(), Measure::Allocated);
         assert_eq!(TypeFilter::Other.next(), TypeFilter::All);

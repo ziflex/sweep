@@ -135,15 +135,18 @@ pub fn percent(part: u64, total: u64) -> String {
     format!("{:.1}%", part as f64 * 100.0 / total as f64)
 }
 
-/// Human age of a timestamp relative to `now_ns` ("3d", "5h", "in future").
-pub fn age(ns: i64, now_ns: i64) -> String {
+/// Human age relative to the installed scan start.
+pub fn age(ns: i64, now_ns: i128) -> String {
     if ns == 0 {
         return String::new();
     }
-    let d = now_ns.saturating_sub(ns);
+
+    let d = now_ns - i128::from(ns);
+
     if d < 0 {
         return "in the future".into();
     }
+
     let s = d / 1_000_000_000;
     match s {
         0..60 => format!("{s}s ago"),
@@ -221,9 +224,12 @@ mod tests {
     #[test]
     fn ages() {
         let now = 100 * 86_400 * 1_000_000_000;
-        assert_eq!(age(now - 30 * 1_000_000_000, now), "30s ago");
-        assert_eq!(age(now - 3 * 86_400 * 1_000_000_000, now), "3d ago");
-        assert_eq!(age(0, now), "");
+        assert_eq!(age(now - 30 * 1_000_000_000, i128::from(now)), "30s ago");
+        assert_eq!(
+            age(now - 3 * 86_400 * 1_000_000_000, i128::from(now)),
+            "3d ago"
+        );
+        assert_eq!(age(0, i128::from(now)), "");
         assert_eq!(clean_input("a\u{1b}b\nc"), "abc");
     }
 }
