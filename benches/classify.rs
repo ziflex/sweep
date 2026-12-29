@@ -501,6 +501,7 @@ fn explorer(res: &Arc<ScanResult>, locs: &Locations) -> App {
         min_size: 0,
         home: "/home/u".into(),
         age: Default::default(),
+        sort: Default::default(),
         theme: sweep::tui::Theme::Terminal,
         platform: sweep::platform::Platform::Darwin,
     };
@@ -578,6 +579,7 @@ fn explorer_paths(c: &mut Criterion) {
     g.sample_size(10);
     // The listing of the 10k-package directory with the label filters.
     let k = |eco: Option<Ecosystem>, unclassified: bool| ListingKey {
+        tree: None,
         generation: 1,
         dir: mono,
         measure: Measure::Allocated,

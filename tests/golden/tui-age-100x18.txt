@@ -1,6 +1,6 @@
  sweep  1  Explorer  3  4  5  6  7                                          allocated · sort size ↓
  /r  INCOMPLETE
- Age >7d <30d · 1 unknown
+ Entry Age >7d <30d · 1 unknown
          Size                 % Type  Label            Name                         Items Modified
 *    104.9 MB ▌            4.6% file                   jan12                              2026-01-12
      104.9 MB ▌            4.6% file                   link                               2026-01-12

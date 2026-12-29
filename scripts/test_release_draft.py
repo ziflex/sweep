@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import draft_smoke
+import homebrew_formula as formula
 from draft_smoke import CREATE, REPO, Simulation, pack, payload
 import release_archive as archive
 from release_archive import (LINUX_ARM64, LINUX_X86_64, MACOS, RECORD, SUMS, TARGETS, Failure,
@@ -58,7 +59,8 @@ class Release(unittest.TestCase):
         self.github = Simulation(TAG, REVISION)
         self.outputs = 0
 
-    def checksum_tool(self, directory):
+    @staticmethod
+    def checksum_tool(directory):
         """Python stands in for sha256sum."""
         rows = [line.split("  ") for line in (directory / SUMS).read_text().splitlines()]
         archive.require(all(sha256((directory / name).read_bytes()) == digest
@@ -90,7 +92,9 @@ class Release(unittest.TestCase):
 
     def record(self, target, data):
         (self.directory(target) / RECORD).write_bytes(data)
-        self.qualified[target.triple] = sha256(data)
+        pin = archive.read_record(data)["archive"]
+        proof = formula.install_proof(VERSION, REVISION, target, pin["size"], pin["sha256"])
+        self.qualified[target.triple] = sha256(data) + ":" + proof
 
     def assemble(self):
         self.outputs += 1
@@ -113,7 +117,8 @@ class Transfer(Release):
             transfer.stage(source, dest, self.path(target).name, cert)
             expected = {RECORD} if cert is None else {RECORD, transfer.ENVELOPE}
             self.assertEqual(set(os.listdir(dest)), expected)
-            self.assertEqual(sha256((dest / RECORD).read_bytes()), self.qualified[target.triple])
+            self.assertEqual(sha256((dest / RECORD).read_bytes()),
+                             self.qualified[target.triple].partition(":")[0])
         return uploads
 
     def test_public_rehearsal_checks_only_records_before_assembling_fixtures(self):
@@ -256,6 +261,14 @@ class Assembly(Release):
                 self.reject(f"record differs from the package job ({target.triple})",
                             lambda: damage(self.directory(target) / RECORD))
 
+    def test_original_record_alone_or_a_different_install_cannot_qualify_a_stable_archive(self):
+        for target in TARGETS:
+            triple = target.triple
+            digest, proof = self.qualified[triple].split(":")
+            for wrong in (digest, digest + ":" + "0" * 64, digest + ":" + proof[::-1]):
+                self.qualified[triple] = wrong
+                self.reject(f"missing or mismatched Homebrew qualification ({triple})")
+
     def test_an_artifact_cannot_vouch_for_itself(self):
         """New bytes with a matching new record still miss the job's output."""
         for target in TARGETS:
@@ -391,6 +404,12 @@ class Draft(Release):
         github = Simulation(TAG, REVISION, [dict(id=77, tag_name="v9.8.6", draft=True, assets=[])])
         self.draft(github)
         self.assertEqual(len(github.releases), 2)
+
+    def test_invalid_asset_ids_block_preflight_before_tag_filtering(self):
+        asset = dict(id=42, name="other", size=10, state="uploaded")
+        for assets in ([dict(asset, id=True)], [asset, dict(asset, name="another")]):
+            other = dict(id=77, tag_name="v9.8.6", draft=True, assets=assets)
+            self.refuse(Simulation(TAG, REVISION, [other]), "GitHub lookup")
 
     def test_unanswered_preflight_creates_nothing(self):
         """A failed or malformed answer is never read as an empty list."""
@@ -567,8 +586,8 @@ class Command(Release):
         summary = self.temp / "summary"
         summary.write_text("")
         env = {"GITHUB_REPOSITORY": REPO, "GITHUB_REF_NAME": TAG, "GITHUB_REF": f"refs/tags/{TAG}",
-               "GITHUB_OUTPUT": str(self.temp / "outputs"),
-               "QUALIFIED": json.dumps(self.qualified), "GITHUB_STEP_SUMMARY": str(summary), **env}
+               "QUALIFIED": json.dumps(self.qualified), "GITHUB_STEP_SUMMARY": str(summary),
+               "GITHUB_OUTPUT": str(self.temp / "step-output"), **env}
         self.outputs += 1
         output = self.temp / f"command-{self.outputs}"
         args = ["release_draft", "--artifacts", str(self.artifacts), "--output", str(output),
@@ -609,16 +628,10 @@ class Command(Release):
         draft, = self.github.releases
         self.assertEqual({asset["name"]: asset["digest"].removeprefix("sha256:")
                           for asset in draft["assets"]}, expected)
-        public = self.github.publish()
-        lookup = draft_smoke.homebrew_api(public, REVISION, VERSION)
-        with patch.object(release_homebrew, "api", lookup):
-            release = release_homebrew.published(TAG, event=False)
-        seen = (self.temp / "outputs").read_text()
-        self.assertEqual(seen, "receipt=" + release_draft.receipt(
-            VERSION, REVISION, release.release_id, release.pins) + "\n")
-        replaced = release.pins
-        replaced[SUMS] = (9999, *replaced[SUMS][1:])
-        self.assertNotIn(release_draft.receipt(VERSION, REVISION, release.release_id, replaced), seen)
+        published = self.github.publish()
+        with patch.object(release_homebrew, "api", draft_smoke.homebrew_api(published, REVISION, VERSION)):
+            receipt = release_homebrew.published(TAG, event=False).receipt
+        self.assertEqual((self.temp / "step-output").read_text(), f"receipt={receipt}\n")
 
     def test_the_draft_holds_the_attested_bytes(self):
         _, _, attested = self.step(self.github, "--assemble")
@@ -673,16 +686,18 @@ class Command(Release):
                 return super().lookup(path, paginated)
 
             def create(self, *args):
-                return self.answer(1)
+                return self.answer(code)
 
         previous = self.draft()
-        stale = Stale(TAG, REVISION, [previous])
-        status, out = self.main(stale)
-        self.assertEqual(status, 1)
-        self.assertIn("could not confirm this draft upload", out)
-        self.assertIn("Do not publish or retry", out)
-        self.assertFalse((self.temp / "outputs").exists())
-        self.assertEqual(stale.releases, [previous])
+        for code in (0, 1):
+            with self.subTest(code=code):
+                stale = Stale(TAG, REVISION, [previous])
+                status, out = self.main(stale)
+                self.assertEqual((status, len(stale.writes)), (1, 1))
+                self.assertIn("could not confirm this draft upload", out)
+                self.assertIn("Do not publish or retry", out)
+                self.assertFalse((self.temp / "step-output").exists())
+                self.assertEqual(stale.releases, [previous])
 
     def test_lost_response_to_this_upload_still_issues_its_receipt(self):
         class Lost(Simulation):
@@ -692,7 +707,7 @@ class Command(Release):
 
         status, _ = self.main(Lost(TAG, REVISION))
         self.assertEqual(status, 0)
-        self.assertRegex((self.temp / "outputs").read_text(), r"^receipt=[0-9a-f]{64}\n$")
+        self.assertRegex((self.temp / "step-output").read_text(), r"^receipt=[0-9a-f]{64}\n$")
 
     def test_draft_is_held_until_receipt_and_attempt_succeed(self):
         status, out = self.main()
@@ -701,6 +716,26 @@ class Command(Release):
         self.assertIn("Hold the draft until Confirm draft and this Release attempt both succeed", out)
         self.assertNotIn("publish it by hand", out)
         self.assertEqual(len(self.github.writes), 1)
+
+    def test_malformed_asset_ids_never_issue_a_receipt(self):
+        class Broken(Simulation):
+            def create(self, *args):
+                result = super().create(*args)
+                first, second, *_ = self.releases[0]["assets"]
+                if case == "missing":
+                    first.pop("id")
+                else:
+                    first["id"] = second["id"] if case == "duplicate" else case
+                return result
+
+        for case in ("missing", "duplicate", None, "5002", True, 0, -1):
+            with self.subTest(case=case):
+                github = Broken(TAG, REVISION)
+                status, out = self.main(github)
+                self.assertEqual((status, len(github.writes)), (1, 1))
+                self.assertIn("could not confirm the draft", out)
+                self.assertIn("Do not publish or retry", out)
+                self.assertFalse((self.temp / "step-output").exists())
 
     def test_tag_must_name_the_packaged_version(self):
         for env in (dict(GITHUB_REF_NAME="v9.8.8", GITHUB_REF="refs/tags/v9.8.8"),
@@ -722,25 +757,6 @@ class Command(Release):
         self.assertEqual(status, 1)
         self.assertIn("Draft ID 1001", out)
         self.assertNotIn("DELETE", out)
-
-    def test_malformed_asset_ids_never_issue_a_receipt(self):
-        class Broken(Simulation):
-            def create(self, *args):
-                result = super().create(*args)
-                first, second, *_ = self.releases[0]["assets"]
-                if case == "missing":
-                    first.pop("id")
-                else:
-                    first["id"] = second["id"] if case == "duplicate" else case
-                return result
-
-        for case in ("missing", "duplicate", None, "1", True, 0, -1):
-            with self.subTest(case=case):
-                status, out = self.main(Broken(TAG, REVISION))
-                self.assertEqual(status, 1)
-                self.assertIn("could not confirm the draft", out)
-                self.assertIn("Do not publish or retry", out)
-                self.assertFalse((self.temp / "outputs").exists())
 
     def test_malformed_readback_is_an_unknown_outcome(self):
         class Broken(Simulation):
@@ -778,8 +794,8 @@ class Homebrew(Release):
     def test_assembled_release_passes_validation_in_any_order(self):
         self.draft()
         release = self.published()
+        release_homebrew.verify(self.temp / "release-1", release)
         for target in TARGETS:
-            release_homebrew.verify(self.temp / "release-1", release, target)
             name = archive.archive_name(VERSION, target)
             self.assertEqual(release.digests[name], sha256(self.path(target).read_bytes()))
             self.assertIn(name.encode(), release.ruby)
@@ -796,9 +812,8 @@ class Homebrew(Release):
             changed = self.published(change)
             with self.subTest(asset=index):
                 self.assertNotEqual(changed.proof(REVISION), proof)
-                for target in TARGETS:
-                    with self.assertRaises(Failure):
-                        release_homebrew.verify(self.temp / "release-1", changed, target)
+                with self.assertRaises(Failure):
+                    release_homebrew.verify(self.temp / "release-1", changed)
 
     def test_rehearsal_uses_the_production_path(self):
         self.enterContext(patch.object(draft_smoke.release_draft, "NOTES", release_draft.NOTES))

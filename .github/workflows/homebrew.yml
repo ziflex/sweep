@@ -37,32 +37,38 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        id: source
         with:
           ref: refs/heads/main
           fetch-depth: 0
           persist-credentials: false
-      - name: Pin the published release and trusted main
+      - name: Identify the published release and its formula
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/release_homebrew.py --resolve
+      # Review checks this completed step independently of the proposal's
+      # outcome. No build, Homebrew install or execution of downloaded code.
       - name: Verify public assets ${{ steps.release.outputs.proof }}
         id: public
         env:
           GH_TOKEN: ${{ github.token }}
           RESOLVED_PROOF: ${{ steps.release.outputs.proof }}
-        run: python3 -B scripts/release_homebrew.py --verify-public
-      - name: Check native Release evidence and propose only Formula/sweep.rb
+        run: python3 -B scripts/release_homebrew.py --verify
+      - name: Recheck release and propose only Formula/sweep.rb for maintainer review
         env:
           GH_TOKEN: ${{ github.token }}
           VALIDATED_PROOF: ${{ steps.release.outputs.proof }}
-          ATTESTED_RUNS: ${{ steps.public.outputs.invocations }}
+          ATTESTED: ${{ steps.public.outputs.attested }}
         run: python3 -B scripts/homebrew_pr.py --propose
-      - name: Explain how to recover
+      - name: Explain how to retry a proposal
         if: failure()
+        shell: bash
         run: |
           {
-            echo 'After a transient failure or HTTP 403, check Actions PR permissions and retry from main with the exact stable tag.'
-            echo 'Ubuntu verifies all four downloads again. No build or native install runs here.'
-            echo 'A signed branch pins its original evidence. Leave it intact. For missing history, legacy tags or changed tooling, see docs/release-build.md before retrying.'
+            echo 'Check the published release, original Release jobs and proposal branch.'
+            echo 'For a transient error or denied PR after permissions are restored, retry this Ubuntu job.'
+            echo 'It verifies all four files again and reuses an intact signed branch. No native installs run.'
+            echo 'Missing history, changed tooling or a legacy tag requires maintainer review. Leave the branch intact.'
+            echo 'See [Homebrew recovery](https://github.com/ziflex/sweep/blob/main/docs/release-build.md#recovery-and-verification).'
           } | tee -a "$GITHUB_STEP_SUMMARY"

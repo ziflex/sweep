@@ -25,7 +25,7 @@ class Gate(unittest.TestCase):
         self.owner, self.repo, self.remote = (self.lab / name for name in ("owner", "runner", "remote.git"))
         self.enterContext(patch.dict(os.environ, GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1",
                                      HOME=str(self.lab), GITHUB_REPOSITORY=REPO,
-                                     GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag"))
+                                     GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v1.2.3"))
         git(self.lab, "init", "-q", "--bare", "-b", "main", str(self.remote))
         git(self.lab, "init", "-q", "-b", "main", str(self.owner))
         git(self.owner, "remote", "add", "origin", self.remote.as_uri())
@@ -64,6 +64,11 @@ class Gate(unittest.TestCase):
                  started_at=None if name in skipped else "2026-01-02T02:00:01Z",
                  status="completed", conclusion="skipped" if name in skipped else "success")
             for name in skipped + sorted(names)]
+        for job in self.jobs[number]:
+            if job["name"] in gate.PACKAGES:
+                target = gate.PACKAGES[job["name"]]
+                job["steps"] = [dict(name=f"Test Homebrew {target} {'a' * 64} {'b' * 64}",
+                                     status="completed", conclusion="success")]
         return number
 
     def api(self, path):
@@ -140,6 +145,22 @@ class Gate(unittest.TestCase):
                 self.refuse("no successful CI run")
         self.jobs[1] = self.jobs[1][:1]
         self.refuse("no successful CI run")
+
+    def test_manual_ci_must_exercise_the_correct_package_path(self):
+        self.runs.clear()
+        run = self.ran(self.tagged, event="workflow_dispatch")
+        for job in self.jobs[run]:
+            if job["name"] not in gate.PACKAGES:
+                continue
+            check, = job["steps"]
+            prerelease = dict(check, name="Verify prerelease " + gate.PACKAGES[job["name"]])
+            for steps in ([], [check, check], [dict(check, conclusion="skipped")], [prerelease],
+                          [dict(check, name=check["name"][:-1])]):
+                with self.subTest(job=job["name"], steps=steps), patch.dict(job, steps=steps):
+                    self.refuse("no successful CI run")
+            job["steps"] = [prerelease]
+        with patch.dict(os.environ, GITHUB_REF_NAME="v1.2.3-rc.1"):
+            self.assertIn("passed CI", self.check())
 
     def test_one_missing_leg_duplicate_or_foreign_job_invalidates_the_attempt(self):
         for event in ("push", "workflow_dispatch"):
@@ -220,7 +241,7 @@ class Workflows(unittest.TestCase):
         self.assertIn("fetch-depth: 0", tag)
         self.assertIn("permissions:\n      actions: read\n      contents: read\n", tag)
         self.assertIn("python3 -B scripts/release_gate.py", tag)
-        self.assertIn("qualify:\n    name: Qualification\n    needs: tag\n", self.release)
+        self.assertIn("qualify:\n    needs: tag\n", self.release)
         self.assertEqual(self.release.count("scripts/release_gate.py"), 1)
 
     def test_the_skipped_job_is_named_as_in_ci(self):

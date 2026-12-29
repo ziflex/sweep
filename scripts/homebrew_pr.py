@@ -2,18 +2,16 @@
 """Propose a validated Sweep formula or check its pull request from trusted main."""
 
 import argparse
-from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
+from homebrew_evidence import Verifier, WORKFLOW
 import release_archive as archive
-from homebrew_evidence import DISTINCTION, Evidence, NUMBER, Validation, WEB, WORKFLOW
 from release_archive import TARGETS, Failure, require
-from release_homebrew import (FORMULA, MAIN, REPO, VERSION, Release, api, formula, git, published,
+from release_homebrew import (FORMULA, MAIN, REPO, VERSION, api, formula, git, published,
                               requested_tag, version_of)
 
 PREFIX = "automation/homebrew/v"
@@ -25,14 +23,19 @@ TAP = ("Formula", "HomebrewFormula", "Casks", "cmd", "Aliases", "audit_exception
        "style_exceptions", "formula_renames.json", "cask_renames.json", "tap_migrations.json",
        "pypi_formula_mappings.json", "synced_versions_formulae.json",
        "disabled_new_usr_local_relocation_formulae.json", ":(glob)*.rb")
-# A change to any of these invalidates earlier validation runs.
-TOOLING = (WORKFLOW, ".github/workflows/ci.yml",
-           ".github/workflows/release.yml", ".github/workflows/qualify.yml", ".github/workflows/package.yml",
-           "scripts/release_candidate.py", "scripts/release_draft.py", "scripts/release_transfer.py",
-           "scripts/homebrew_smoke.py", "scripts/homebrew_pr.py", "scripts/homebrew_evidence.py",
-           "scripts/release_gate.py", "scripts/draft_smoke.py",
-           "scripts/release_homebrew.py", "scripts/release_archive.py",
-           "scripts/release_linux.py")
+WEB = f"https://github.com/{REPO}"
+# A qualification is specific to the Release checks and recipe at the tag.
+RELEASE_TOOLING = (".github/workflows/release.yml", ".github/workflows/qualify.yml",
+                   ".github/workflows/package.yml", "scripts/release_candidate.py",
+                   "scripts/release_draft.py", "scripts/release_transfer.py",
+                   "scripts/release_gate.py", "scripts/draft_smoke.py",
+                   "scripts/homebrew_smoke.py", "scripts/homebrew_formula.py",
+                   "scripts/release_archive.py", "scripts/release_linux.py", "scripts/release_homebrew.py",
+                   "scripts/test_release_archive.py", "scripts/test_release_linux.py")
+TOOLING = (*RELEASE_TOOLING, WORKFLOW, ".github/workflows/ci.yml",
+           "scripts/homebrew_pr.py", "scripts/homebrew_evidence.py")
+LEGACY = ("Legacy Homebrew evidence cannot qualify a BREW.4 update. Leave the branch and PR intact "
+          "for maintainer review. Use a new qualified version for a new proposal.")
 
 
 def rev(repo, ref):
@@ -75,9 +78,11 @@ def baseline(repo, source, tip):
             "need full history to check for withdrawal")
     require(git(repo, "merge-base", "--all", source, tip).split() == [source.encode()],
             "validated revision no longer on main")
-    require(not git(repo, "diff", "--name-only", source, tip, "--", *TOOLING),
+    require(not git(repo, "diff", "--name-only", "--no-renames", source, tip, "--", *TOOLING),
             "Homebrew tooling changed. Inspect any existing proposal branch before "
             "starting a new Homebrew run from updated main")
+    require(not git(repo, "diff", "--no-renames", "--name-only", source, tip, "--", *TAP,
+                    ":(exclude)" + FORMULA), "other tap files changed")
     before = read_formula(repo, source)
     current = read_formula(repo, tip) if tip != source else before
     if current is None:
@@ -115,15 +120,29 @@ def check_diff(repo, base, head, release):
             "proposed formula differs from validated release")
 
 
-def ready(repo, tip, release):
-    require(published("v" + release.version, event=False) == release,
-            "release changed since validation, stop and inspect assets")
+def qualified_source(repo, release, source):
+    try:
+        bases = git(repo, "merge-base", "--all", release.revision, source).split()
+    except subprocess.CalledProcessError:
+        raise Failure("cannot establish ancestry of the tag on main") from None
+    require(bases == [release.revision.encode()], "tag commit is not on the checked-out main")
+    require(not git(repo, "diff", "--no-renames", "--name-only", release.revision, source,
+                    "--", *RELEASE_TOOLING),
+            "Release qualification tooling changed since the tag. " + LEGACY)
+
+
+def unchanged(repo, tip, *releases):
+    """No cached lookup can authorize a write. GitHub has no cross-ref transaction."""
+    for release in dict.fromkeys(releases):
+        require(published("v" + release.version, event=False) == release,
+                "release changed since validation")
     return fetch(repo, MAIN) == tip
 
 
-def create_branch(repo, parent, release, validation):
+def create_branch(repo, parent, validation, verifier):
     # Compare GitHub's tree to a private local index before creating any ref.
     # POST git/refs is create-only, even if someone wins the race for the name.
+    release = validation.release
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
         git(repo, "read-tree", parent, env=env)
@@ -131,37 +150,38 @@ def create_branch(repo, parent, release, validation):
         git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{FORMULA}", env=env)
         tree = git(repo, "write-tree", env=env).decode().strip()
     check_diff(repo, parent, tree, release)
-    if not ready(repo, parent, release):
+    if not unchanged(repo, parent, release):
         return False
-    result = api("git/trees", method="POST", data={
+    result = write(verifier, "git/trees", {
         "base_tree": rev(repo, parent + "^{tree}"),
         "tree": [dict(path=FORMULA, mode="100644", type="blob", content=release.ruby.decode())],
-    })
+    }, require_response=True)
     require(result["sha"] == tree, "unexpected GitHub tree")
-    message = (f"sweep {release.version} (Homebrew)\n\n"
-               f"Validated {validation.source} in {validation.run}/{validation.attempt}\n"
-               f"{validation.signature(release)}")
-    if not ready(repo, parent, release):
+    if not unchanged(repo, parent, release):
         return False
-    commit = api("git/commits", method="POST",
-                 data=dict(message=message, tree=tree, parents=[parent]))
+    commit = write(verifier, "git/commits", dict(message=validation.message, tree=tree, parents=[parent]),
+                   require_response=True)
     require(commit["tree"]["sha"] == tree and [p["sha"] for p in commit["parents"]] == [parent],
             "unexpected GitHub commit")
-    if not ready(repo, parent, release):
+    if not unchanged(repo, parent, release):
         return False
     ref = "refs/heads/" + PREFIX + release.version
-    write("git/refs", dict(ref=ref, sha=commit["sha"]))
+    write(verifier, "git/refs", dict(ref=ref, sha=commit["sha"]))
     require(git(repo, "ls-remote", "--refs", "origin", ref),
             "could not confirm branch creation, check permissions")
     return True
 
 
-def write(path, data, method="POST"):
-    # The caller always reads the remote result, including after an ambiguous
-    # response. Never infer from a failed POST that no branch or PR exists.
+def write(verifier, path, data, method="POST", *, require_response=False):
+    # A failed status read must stop the write, never look like a lost response.
+    verifier.recheck_writer()
     try:
-        api(path, method=method, data=data)
+        return api(path, method=method, data=data)
     except (subprocess.CalledProcessError, ValueError):
+        # Trees and commits need a returned SHA. For refs, PRs and comments
+        # the caller reads remote state even after an ambiguous response.
+        if require_response:
+            raise
         print(f"Unconfirmed {method} {path}, checking remote state")
 
 
@@ -171,22 +191,27 @@ def description(release, old, head, validation):
     title = f"Homebrew · {transition}"
     rows = "\n".join(f"| {target.title} | `{name}` | `{digest}` | {validation.links[target]} |"
                      for target, (name, digest) in zip(TARGETS, release.digests.items(), strict=True))
-    coverage = DISTINCTION if validation.origin else """On its own runner, each validation checked every row of SHA256SUMS against GitHub's
-digests, its archive and provenance, the URL Homebrew selected, installed bytes,
-license and notices, version, help, a fixture scan, `brew test`, uninstall and untap."""
     body = f"""Merge to make [Sweep v{version}]({WEB}/releases/tag/v{version}) available through the tap.
 Hold or close this PR to leave the tap unchanged.
 
-| Platform | Archive | SHA-256 | Native validation |
+| Platform | Archive | SHA-256 | Native package test |
 | --- | --- | --- | --- |
 {rows}
 
 - Tag commit `{release.revision}`
-- Validated main `{validation.source}`
+- Release ID `{release.release_id}` · SHA-256 of `SHA256SUMS` is `{release.pins[archive.SUMS][2]}`
+- Checked-out main `{validation.source}`
 - {validation.reference}
+- {validation.verification}
 - Proposal `{head}`
 
-{coverage}
+Each package job installed a loopback copy of its final archive through Homebrew.
+It checked platform selection, installed bytes, license, notices, version, commit,
+help, a fixture scan, `brew test`, uninstall and untap.
+
+Ubuntu x86-64 separately downloaded all four public files and checked the release
+and asset IDs, checksums, archive contents, architectures, provenance and formula.
+Native Homebrew did not fetch the archives from GitHub.
 
 Approve the workflow run if prompted. Review the formula check against current
 `main` before merging."""
@@ -217,15 +242,7 @@ def proposal_commit(original):
     return commit
 
 
-@dataclass(frozen=True)
-class Proposal:
-    head: str
-    release: Release
-    validation: Validation
-    text: dict
-
-
-def verified_branch(repo, version, tip, evidence, *, pull=None, allow_update=False):
+def verified_branch(repo, version, tip, verifier, *, pull=None, allow_update=False):
     """Recover the original validation from a branch, including a partial create."""
     branch = PREFIX + version
     head = fetch(repo, "refs/heads/" + branch)
@@ -241,24 +258,30 @@ def verified_branch(repo, version, tip, evidence, *, pull=None, allow_update=Fal
             original = match[1]
     commit = proposal_commit(original)
     parent = commit["parents"][0]["sha"]
-    message = re.fullmatch(rf"sweep {re.escape(version)} \(Homebrew\)\n\n"
-                           rf"Validated ([0-9a-f]{{40}}) in ({NUMBER})/({NUMBER})"
-                           rf"(?:\n(BREW\.4 [0-9a-f]{{64}} Release {NUMBER}/{NUMBER} [0-9a-f]{{64}}))?",
-                           commit["commit"]["message"].rstrip("\n"))
-    require(message, "unexpected proposal commit")
-    source, run, attempt, signed = message.groups()
+    text = commit["commit"]["message"].rstrip("\n")
+    heading = rf"sweep {re.escape(version)} \(Homebrew\)\n\n"
+    if re.fullmatch(heading + r"Validated [0-9a-f]{40} in [0-9]+/[0-9]+", text):
+        raise Failure(LEGACY)
+    message = re.fullmatch(heading + r"BREW\.4 main ([0-9a-f]{40}) proof ([0-9a-f]{64})\n"
+                           r"Release ([1-9][0-9]*)/([1-9][0-9]*) Homebrew ([1-9][0-9]*)/([1-9][0-9]*)\n"
+                           r"Jobs [0-9a-f]{64}", text)
+    require(message, "unexpected proposal commit. Keep the signed branch intact for maintainer review")
+    source, proof, run, attempt, public, number = message.groups()
     release = published("v" + version, event=False)
+    require(release.proof(source) == proof, "signed proposal release changed since validation")
     old = baseline(repo, source, parent)
     require(baseline(repo, parent, tip) == old and needs_update(old, release),
             "proposal is stale against main")
     check_diff(repo, parent, original, release)
     if allow_update:
         require(read_formula(repo, head) == (version, release.ruby), "wrong proposed formula bytes")
-    validation = evidence.check(release, source, run, attempt, signed=signed)
+    qualified_source(repo, release, source)
+    validation = verifier.verify(release, source, (int(public), int(number)), pinned=(int(run), int(attempt)))
+    require(validation.message == text, "signed proposal evidence changed")
     text = description(release, old, original, validation)
     if pull:
         require(all(pull[key] == value for key, value in text.items()), "proposal text was edited")
-    return Proposal(head, release, validation, text)
+    return text, validation, head
 
 
 def open_proposals():
@@ -302,7 +325,7 @@ def recheck(pull, *, allow_closed=False, phase="supersession"):
     return latest["state"] == "open"
 
 
-def link_successor(older, successor, still_open):
+def link_successor(older, successor, still_open, verifier):
     # A PATCH of the PR body can overwrite a maintainer edit made after
     # our last read. Leave the description alone, even when closing.
     path = f"issues/{older['number']}/comments"
@@ -312,61 +335,62 @@ def link_successor(older, successor, still_open):
         return any((comment["user"] or {}).get("login") == BOT and comment["body"] == message
                    for comment in api(path + "?per_page=100", paginate=True))
 
-    if not linked() and still_open():
-        write(path, dict(body=message))
+    if not linked() and still_open(older):
+        write(verifier, path, dict(body=message))
         require(linked(), "could not confirm successor link")
 
 
-def supersede(repo, tip, active, triggering, evidence):
+def supersede(repo, tip, active, triggering, verifier):
     winner = max(active, key=version_key)
     successor = active[winner]
-    winning = verified_branch(repo, winner, tip, evidence, pull=successor)
+    _, signed, _ = verified_branch(repo, winner, tip, verifier, pull=successor)
     recheck(successor)
-    require(ready(repo, tip, winning.release), "main changed during verification")
-    if winning.validation != triggering:
-        report(winning.validation.summary(f"Signed proposal for v{winner}"))
+    require(unchanged(repo, tip, triggering.release, signed.release), "main changed during verification")
+    if signed != triggering:
+        report(signed.summary(f"Signed proposal for v{winner}"))
     summary(winner, "Ready for maintainer review", successor)
 
-    def still_open(older, losing):
-        require(ready(repo, tip, winning.release) and ready(repo, tip, losing.release),
-                "main changed during supersession")
+    def still_open(older):
         recheck(successor)
-        return recheck(older, allow_closed=True)
+        opened = recheck(older, allow_closed=True)
+        require(unchanged(repo, tip, triggering.release, signed.release, previous.release),
+                "main changed during supersession")
+        return opened
 
     conflicts = []
     for version, older in active.items():
         if version == winner:
             continue
         try:
-            losing = verified_branch(repo, version, tip, evidence, pull=older)
+            _, previous, _ = verified_branch(repo, version, tip, verifier, pull=older)
         except Failure as error:
             conflicts.append(f"PR #{older['number']}: {error}")
             continue
 
-        link_successor(older, successor, lambda: still_open(older, losing))
-        if not still_open(older, losing):
+        if not still_open(older):
             continue
-        write(f"pulls/{older['number']}", dict(state="closed"), "PATCH")
+        link_successor(older, successor, still_open, verifier)
+        if not still_open(older):
+            continue
+        write(verifier, f"pulls/{older['number']}", dict(state="closed"), "PATCH")
         require(not recheck(older, allow_closed=True), "could not confirm supersession")
         recheck(successor)
     if conflicts:
         raise Failure("Maintainer review required for " + ", ".join(conflicts))
 
 
-def propose(repo, tag, proof):
+def propose(repo, tag, proof, attested):
     version = version_of(tag)
     branch = PREFIX + version
     source = rev(repo, "HEAD")
-    run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+    public = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
     trigger = os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_SHA"]
-    evidence = Evidence()
+    verifier = Verifier(live_attempt=public, trigger=trigger)
     release = published(tag)
     require(release.proof(source) == proof, "release or formula changed since validation")
-    try:
-        evidence.verified[release] = json.loads(os.environ.get("ATTESTED_RUNS", ""))
-    except ValueError:
-        raise Failure("Missing public verification output. Retry verification from main.") from None
-    validation = evidence.check(release, source, run, attempt, trigger=trigger)
+    qualified_source(repo, release, source)
+    verifier.verified_downloads(release, attested)
+    validation = verifier.verify(release, source, public)
     report(validation.summary(f"Triggering validation for {tag}"))
     # Retry a moving base only. After every write, query the remote before
     # deciding whether to continue, even if GitHub lost the response.
@@ -382,22 +406,25 @@ def propose(repo, tag, proof):
                 result = "Already merged" if held["merged_at"] else "Closed without merge"
                 return summary(version, result, held)
             if not git(repo, "ls-remote", "--refs", "origin", "refs/heads/" + branch):
-                if not create_branch(repo, tip, release, validation):
+                if not create_branch(repo, tip, validation, verifier):
                     continue
-            proposal = verified_branch(repo, version, tip, evidence)
-            require(proposal.release == release, "release changed since validation")
-            require(not closed_proposal(branch), "proposal closed during verification, check for a hold")
+            text, signed, head = verified_branch(repo, version, tip, verifier)
+            require(signed.release == release, "branch release changed since validation")
+            # Verification can take time. Check for competing proposals
+            # and holds again before the final branch and release reads.
             if any(version_key(v) >= version_key(version) for v in open_proposals()):
                 continue
-            require(fetch(repo, "refs/heads/" + branch) == proposal.head, "proposal branch changed")
-            if not ready(repo, tip, release):
+            if closed_proposal(branch):
                 continue
-            write("pulls", dict(head=branch, base="main", draft=False, **proposal.text))
+            require(fetch(repo, "refs/heads/" + branch) == head, "proposal branch changed before PR creation")
+            if not unchanged(repo, tip, release):
+                continue
+            write(verifier, "pulls", dict(head=branch, base="main", draft=False, **text))
             active = open_proposals()
             require(version in active, "could not confirm PR creation, check Actions PR permissions "
-                    "after HTTP 403. Leave the signed branch intact and retry from main")
+                    "after HTTP 403 and retry on main. Keep the signed proposal branch intact")
         if fetch(repo, MAIN) == tip:
-            return supersede(repo, tip, active, validation, evidence)
+            return supersede(repo, tip, active, validation, verifier)
     raise Failure("main kept advancing, retry validation")
 
 
@@ -423,14 +450,14 @@ def check_pr(repo):
     require(proposed, "formula removal requires maintainer review")
     version = proposed[0]
     pull = api(f"pulls/{pr_number}")
-    require(pull["head"]["sha"] == head, "PR head changed")
-    proposal = verified_branch(repo, version, tip, Evidence(), pull=pull, allow_update=True)
+    require(pull["number"] == pr_number and pull["head"]["sha"] == head, "PR head changed")
+    _, signed, _ = verified_branch(repo, version, tip, Verifier(), pull=pull, allow_update=True)
     active = open_proposals()
     require(version in active and active[version]["number"] == pr_number
             and active[version]["head"]["sha"] == head
             and max(active, key=version_key) == version,
             "a newer proposal is open or this proposal is no longer open")
-    require(ready(repo, tip, proposal.release), "main changed, rerun the check")
+    require(unchanged(repo, tip, signed.release), "main changed, rerun the check")
     recheck(pull, phase="formula review")
     print(f"Verified {FORMULA} v{version} at {head} against main {tip}")
 
@@ -442,7 +469,7 @@ def main():
     mode.add_argument("--check-pr", action="store_true")
     args = parser.parse_args()
     if args.propose:
-        propose(Path.cwd(), requested_tag(), os.environ["VALIDATED_PROOF"])
+        propose(Path.cwd(), requested_tag(), os.environ["VALIDATED_PROOF"], os.environ.get("ATTESTED", ""))
     else:
         require(os.environ["GITHUB_EVENT_NAME"] == "pull_request"
                 and os.environ["GITHUB_REPOSITORY"] == REPO

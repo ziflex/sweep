@@ -78,10 +78,10 @@ newline.
 `--follow-symlinks` is a usage error.
 
 For `scan` and `files`, [modification age](cli.md#modification-age) adds
-only the active duration strings to `presentation`, for example
+the active duration strings to `presentation`, for example
 `"older_than": "7d", "newer_than": "30d"`. Comparisons use the full
-precision of the scan start and each entry's own modification timestamp.
-When filtering by age, `presentation.unknown_mtime` gives the nonzero count
+precision of the scan start and the selected modification timestamp.
+With Entry bounds, `presentation.unknown_mtime` gives the nonzero count
 of otherwise eligible entries with missing metadata or a zero timestamp
 before `--top`. They cannot match. The scan count includes roots with
 entries and size-eligible children within depth, counting overlapping
@@ -111,7 +111,7 @@ and skipped filesystem boundaries count as skips, and [planning](#kind-plan-swee
 treats skips as incomplete.
 
 With age filtering, `age_context: true` marks a root or ancestor shown
-despite its own time falling outside the range or being unknown. All root
+without a definite age match under the selected source. All root
 statuses remain. Ancestors count toward the per-directory row limit.
 Age can hide an incomplete child even when it passes the size filter.
 Omissions count each hidden immediate child and its subtree bytes once.
@@ -142,6 +142,45 @@ can make the report incomplete with zero unreadable tree entries.
 Ordering is deterministic: primary size descending, secondary size descending,
 then name bytewise. The same input produces byte-identical JSON (apart from
 times) for any worker count.
+
+### Tree modification evidence
+
+Only `scan` with `--age-source tree` or `--sort tree-modified` adds these
+fields. `presentation.age_source` is `entry` or `tree`. The new
+`presentation.sort` value `tree-modified` *(added)* orders known and
+partial timestamps together, newest first, then unknowns. Ties keep bytewise
+name order. Root order stays in request order.
+
+Each emitted entry gains a `tree_modified` object *(added)*. For example,
+this directory's own `modified_at` can be January 12 while its tree reports
+a later edit below the display depth.
+
+```json
+{
+  "status": "partial",
+  "modified_at": "2026-01-30T12:00:00Z",
+  "path": "/Downloads/archive/notes/today.txt"
+}
+```
+
+- `known` and `partial` include the latest observed modification and the
+  contributing path, using the same `path_b64` rule as other paths.
+  A tie goes to the first contributor in deterministic preorder, starting
+  with the entry itself. The path can point to an omitted descendant.
+- `partial` is a lower bound. Unread, unscanned or skipped portions and
+  missing times leave gaps even when the policy-relative `complete` field
+  is true. Skipped placeholders contribute no tree timestamp. Their
+  ordinary entry metadata stays intact.
+- `unknown` has only `status`. No usable timestamp or path was observed.
+
+With Tree bounds, `presentation.unknown_tree_mtime` and
+`presentation.partial_tree_mtime` *(added)* count indeterminate observations
+of each kind, using the same eligibility and overlap rules as
+`unknown_mtime`. A partial date proving recency or ruling out an older-than
+match contributes to neither count. Zero counts are omitted. Without bounds
+there are no age exclusions or counts. `unknown_mtime` retains its Entry
+meaning even when sorting by tree time. Context, omission totals, root
+statuses and the entry's own `modified_at` keep their existing semantics.
 
 ## `kind: "files"` (`sweep files`)
 

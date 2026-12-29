@@ -16,9 +16,9 @@
 │ Tab Shift+Tab 1-7  views: overview, explorer, largest files, selection,      │
 │                    search, artifacts, review                                 │
 │ m                  measure: allocated → logical → unique                     │
-│ s / S              sort key (size, name, modified, entries, type) / reverse  │
+│ s / S              sort by size, name, modified, tree modified, entries or   │
+│                    type / reverse · Largest Files skips tree modified        │
 │ /                  filter the current list by name (live)                    │
-│ f / c              Explorer filters (size, type, dotfiles, incomplete,       │
 └──────────────────────────────────────────────────────────────────────────────┘
  ● 1 selected · 420.0 MB allocated
  ↑↓ scroll · PgUp/PgDn page · Home/End first/last · Esc close

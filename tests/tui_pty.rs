@@ -184,6 +184,8 @@ fn age_fields_survive_resize_and_scope_changes_reset_search() {
     pty.wait_screen(40, 10, |s| s.contains("Age >1w") && s.contains("big.bin"));
     pty.send(b"Oj\r");
     pty.wait_screen(40, 10, |s| s.contains("Preview") && s.contains("[Scan]"));
+    // The preview also guards against Enter arriving before its first draw.
+    wait_for_scope_redraw(&mut pty);
     pty.send(b"\r");
     pty.wait_screen(40, 10, |s| {
         s.contains("Age >30d") && s.contains("hidden by filters")
@@ -193,6 +195,63 @@ fn age_fields_survive_resize_and_scope_changes_reset_search() {
     pty.wait_screen(40, 10, |s| {
         s.contains("Type to search") && !s.contains("Age >")
     });
+    pty.send(b"q");
+    assert_eq!(wait_exit(child).code(), Some(0));
+    pty.drain();
+    assert_restored(&pty, &before);
+}
+
+#[test]
+fn tree_and_entry_age_switch_on_a_terminal_without_changing_the_sort() {
+    let (_dir, home) = home();
+
+    for (path, seconds) in [
+        ("proj/src/main.rs", 3_000_000_000),
+        ("proj/src", 1_000_000),
+        ("proj/big.bin", 1_000_000),
+    ] {
+        File::open(home.join(path))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    let mut pty = Pty::open(100, 24);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = sweep(&home)
+        .args([
+            "explore",
+            "proj",
+            "--age-source",
+            "tree",
+            "--newer-than",
+            "7d",
+            "--sort",
+            "tree-modified",
+        ])
+        .stdin(pty.stdio())
+        .stdout(pty.stdio())
+        .stderr(pty.stdio())
+        .spawn()
+        .unwrap();
+
+    let tree = |s: &str| {
+        s.contains("Tree Age <7d")
+            && s.contains("sort tree modified ↓")
+            && s.contains("src/")
+            && s.contains("2065-01-24")
+            && !s.contains("big.bin")
+    };
+
+    pty.wait_screen(100, 24, tree);
+    pty.send(b"f\x1b[A\x1b[D\r");
+    pty.wait_screen(100, 24, |s| {
+        s.contains("Entry Age <7d")
+            && s.contains("sort tree modified ↓")
+            && s.contains("hidden by filters")
+    });
+    pty.send(b"f\x1b[A\x1b[C\r");
+    pty.wait_screen(100, 24, tree);
     pty.send(b"q");
     assert_eq!(wait_exit(child).code(), Some(0));
     pty.drain();
@@ -611,21 +670,30 @@ fn assert_launch_theme(cmd: &mut Command, ready: &[u8], expected: Theme) {
 #[test]
 fn broom_uses_inline_png_only_on_direct_supported_terminals() {
     let (_d, h) = home();
-    let dark = include_bytes!("../assets/brand/exports/icons/sweep-broom-on-dark-96px.png");
-    let light = include_bytes!("../assets/brand/exports/icons/sweep-broom-on-light-96px.png");
-    let osc = b"\x1b]1337;File=";
+    let dark = include_str!("../assets/tui/broom-midnight.b64");
+    let light = include_str!("../assets/tui/broom-paper.b64");
     let pane = Some(("WEZTERM_PANE", "0"));
+    let swapped = Some(("TERM_PROGRAM_VERSION", "3.6.4"));
+    let legacy = Some(("TERM_PROGRAM_VERSION", "3.5.5"));
+    let unknown = Some(("TERM_PROGRAM_VERSION", ""));
 
+    // Cell pixels and the expected PNG. An 80×100 placement needs 12
+    // extra rows on each side of the 96px square. A 100×80 one needs
+    // 12 extra columns. Unknown pixel sizes use the square itself.
     for (program, theme, extra, width, png) in [
-        ("iTerm.app", "midnight", None, 80, Some(dark.as_slice())),
-        ("WezTerm", "paper", pane, 80, Some(light.as_slice())),
-        ("WezTerm", "midnight", pane, 80, Some(dark.as_slice())),
+        ("iTerm.app", "midnight", None, 80, Some((8, 20, dark, 36))),
+        ("iTerm.app", "paper", swapped, 80, Some((10, 16, light, 60))),
+        ("iTerm.app", "paper", legacy, 80, None),
+        ("iTerm.app", "midnight", unknown, 80, None),
+        ("WezTerm", "paper", pane, 80, Some((8, 20, light, 36))),
+        ("WezTerm", "midnight", pane, 80, Some((0, 0, dark, 48))),
         ("WezTerm", "paper", None, 80, None),
         ("iTerm.app", "midnight", Some(("TMUX", "1")), 80, None),
         ("iTerm.app", "paper", Some(("TERM", "screen")), 80, None),
         ("iTerm.app", "midnight", Some(("SSH_TTY", "tty")), 80, None),
         ("iTerm.app", "paper", Some(("NO_COLOR", "1")), 80, None),
         ("iTerm.app", "terminal", None, 80, None),
+        ("iTerm.app", "mono", None, 80, None),
         ("iTerm.app", "midnight", None, 63, None),
         ("unknown", "midnight", None, 80, None),
     ] {
@@ -635,66 +703,184 @@ fn broom_uses_inline_png_only_on_direct_supported_terminals() {
 
         cmd.current_dir(&h)
             .env("TERM_PROGRAM", program)
+            .env("TERM_PROGRAM_VERSION", "3.6.5")
             .env("SWEEP_THEME", theme);
 
         if let Some((key, value)) = extra {
             cmd.env(key, value);
         }
 
-        let child = cmd.spawn().unwrap();
+        if let Some((w, h, _, _)) = png {
+            tcsetwinsize(
+                &pty.slave,
+                Winsize {
+                    ws_row: 24,
+                    ws_col: width,
+                    ws_xpixel: width * w,
+                    ws_ypixel: 24 * h,
+                },
+            )
+            .unwrap();
+        }
 
-        pty.wait_for(b"big.bin");
+        let child = cmd.spawn().unwrap();
+        let id = 0x5300_0000 | child.id();
+        pty.wait_screen(width, 24, |s| s.contains("big.bin"));
+
+        if let Some((_, _, images, index)) = png {
+            let data = images.lines().nth(index).unwrap();
+            let image = broom_command(program, id, extra == swapped, data);
+            check_inline_brooms(&mut pty, &image, theme);
+        }
+
         pty.send(b"q");
         assert!(wait_exit(child).success());
         pty.drain();
         assert_restored(&pty, &before);
 
-        // The first resolving frame always precedes the result, even for
-        // a tiny fixture. Progress updates must not retransmit the PNG.
-        assert_eq!(count(&pty.seen, osc), usize::from(png.is_some()), "{cmd:?}");
+        let blocks = width >= 64
+            && !matches!(theme, "terminal" | "mono")
+            && extra != Some(("NO_COLOR", "1"))
+            && png.is_none();
+        assert_eq!(contains(&pty.seen, "▄█".as_bytes()), blocks, "{cmd:?}");
 
-        if let Some(bytes) = png {
-            let aspect = if program == "WezTerm" { 0 } else { 1 };
-            let expected = format!(
-                "\x1b[3;69H\x1b]1337;File=inline=1;width=10;height=5;preserveAspectRatio={aspect}:{}\x07\x1b[7;79H",
-                sweep::report::b64(bytes)
-            );
-            let start = position(&pty.seen, expected.as_bytes()).unwrap();
-            let end = start + expected.len();
+        // Once on the initial scan and once per visit to the top of Help.
+        let wez = png.is_some() && program == "WezTerm";
+        let iterm = png.is_some() && program == "iTerm.app";
+        assert_eq!(
+            count(&pty.seen, b"\x1b]1337;File="),
+            3 * usize::from(wez),
+            "{cmd:?}"
+        );
+        assert_eq!(
+            count(&pty.seen, b"\x1b_G"),
+            6 * usize::from(iterm),
+            "{cmd:?}"
+        );
+        assert_eq!(
+            count(&pty.seen, overlay_removal(id).as_bytes()),
+            3 * usize::from(iterm),
+            "{cmd:?}"
+        );
+    }
+}
 
-            assert!(position(&pty.seen, ENTER_ALT).unwrap() < start);
-            assert!(end < position(&pty.seen, b"big.bin").unwrap());
+fn broom_command(program: &str, id: u32, swapped: bool, data: &str) -> String {
+    if program == "WezTerm" {
+        return format!(
+            "\x1b]1337;File=inline=1;width=10;height=5;preserveAspectRatio=0:{data}\x07"
+        );
+    }
 
-            let mut parser = vt100::Parser::new(24, width, 0);
-            parser.process(&pty.seen[..start]);
+    let size = if swapped { "c=5,r=10" } else { "c=10,r=5" };
+    format!("\x1b_Ga=T,f=100,i={id},p={id},{size},C=1,q=2;{data}\x1b\\")
+}
 
-            // WezTerm composites transparent pixels over the existing text.
-            // iTerm2 replaces each cell, so it can retain an ignored-OSC fallback.
-            let screen = parser.screen();
-            let clear = (2..7)
-                .all(|y| (68..78).all(|x| screen.cell(y, x).unwrap().contents().trim().is_empty()));
-            assert_eq!(clear, program == "WezTerm");
+fn overlay_removal(id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={id},q=2;\x1b\\")
+}
 
-            // Model all 50 image cells, even the transparent corners.
-            // The first result must repaint every one of them.
-            for row in 3..=7 {
-                parser.process(format!("\x1b[{row};69H##########").as_bytes());
-            }
+fn check_inline_brooms(pty: &mut Pty, image: &str, theme: &str) {
+    let canvas = match theme {
+        "midnight" => vt100::Color::Rgb(11, 9, 40),
+        "paper" => vt100::Color::Rgb(255, 249, 239),
+        _ => unreachable!(),
+    };
 
-            let exit = position(&pty.seen, LEAVE_ALT).unwrap();
-            parser.process(&pty.seen[end - b"\x1b[7;79H".len()..exit]);
-            let result = parser.screen().contents();
+    let mut parser = vt100::Parser::new(24, 80, 0);
+    let mut start = position(&pty.seen, ENTER_ALT).unwrap();
+    let results = position(&pty.seen, b"big.bin").unwrap();
 
-            assert!(
-                result.contains("big.bin") && !result.contains('#'),
-                "{result}"
-            );
+    for (x, y, show, hide) in [(68, 2, "", ""), (67, 1, "?", "j"), (67, 1, "g", "\x1b")] {
+        if !show.is_empty() {
+            pty.send(show.as_bytes());
+            pty.wait_screen(80, 24, |s| s.contains("quit (close dialogs first)"));
+            pty.send(hide.as_bytes());
+            pty.wait_screen(80, 24, |s| !s.contains("quit (close dialogs first)"));
         }
 
-        let blocks =
-            width >= 64 && theme != "terminal" && extra != Some(("NO_COLOR", "1")) && extra != pane;
-        assert_eq!(contains(&pty.seen, "▄█".as_bytes()), blocks, "{cmd:?}");
+        let cursor = format!("\x1b[{};{}H", y + 5, x + 11);
+        let expected = format!("\x1b[{};{}H{image}{cursor}", y + 1, x + 1);
+        let output = &pty.seen;
+        let offset = start
+            + position(&output[start..], expected.as_bytes())
+                .unwrap_or_else(|| panic!("missing {theme} broom at ({x}, {y})"));
+        let end = offset + expected.len();
+        assert_eq!(end < results, y == 2);
+        parser.process(&output[start..offset]);
+
+        // The transparent background must reveal only the themed cells.
+        for row in y..y + 5 {
+            for col in x..x + 10 {
+                let cell = parser.screen().cell(row, col).unwrap();
+                assert_eq!(cell.bgcolor(), canvas);
+                assert!(cell.contents().trim().is_empty());
+            }
+
+            parser.process(format!("\x1b[{};{}H##########", row + 1, x + 1).as_bytes());
+        }
+
+        if image.starts_with("\x1b_G") {
+            assert_eq!(count(&output[end..], b"\x1b_Ga=d,d=I,i="), 1);
+        }
+
+        parser.process(&output[end - cursor.len()..]);
+        assert!(
+            !parser.screen().contents().contains('#'),
+            "stale image cells"
+        );
+        start = output.len();
     }
+
+    assert!(parser.screen().contents().contains("big.bin"));
+}
+
+#[test]
+fn iterm_broom_clears_on_resize_and_before_restoration_on_signal() {
+    let (_d, h) = home();
+    let mut pty = Pty::open(80, 24);
+    let before = tcgetattr(&pty.slave).unwrap();
+    let child = child_command("broom", &pty, pty.stdio())
+        .current_dir(&h)
+        .env("TERM_PROGRAM", "iTerm.app")
+        .env("TERM_PROGRAM_VERSION", "3.7.0")
+        .env("SWEEP_THEME", "midnight")
+        .spawn()
+        .unwrap();
+    let removal = overlay_removal(0x5300_0000 | child.id());
+    let pid = Pid::from_child(&child);
+
+    let resize = |pty: &Pty, width| {
+        tcsetwinsize(
+            &pty.slave,
+            Winsize {
+                ws_col: width,
+                ws_row: 24,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        kill_process(pid, Signal::WINCH).unwrap();
+    };
+
+    pty.wait_screen(80, 24, |s| s.contains("big.bin"));
+    pty.send(b"?");
+    pty.wait_screen(80, 24, |s| s.contains("quit (close dialogs first)"));
+    pty.seen.clear();
+    resize(&pty, 63);
+    pty.wait_for(removal.as_bytes());
+    pty.seen.clear();
+    resize(&pty, 80);
+    pty.wait_for(b"\x1b_Ga=T");
+
+    kill_process(pid, Signal::TERM).unwrap();
+    assert_eq!(wait_exit(child).code(), Some(130));
+    pty.drain();
+    assert_restored(&pty, &before);
+    let cleaned = position(&pty.seen, removal.as_bytes()).unwrap();
+    assert!(cleaned < position(&pty.seen, LEAVE_ALT).unwrap());
+    assert_eq!(count(&pty.seen, removal.as_bytes()), 1);
 }
 
 #[test]
@@ -967,6 +1153,7 @@ fn piped_output_never_gets_escape_sequences() {
     ] {
         let out = sweep(&h)
             .env("TERM_PROGRAM", "iTerm.app")
+            .env("TERM_PROGRAM_VERSION", "3.7.0")
             .env("SWEEP_THEME", "paper")
             .args(args)
             .stdin(pty.stdio())
@@ -980,6 +1167,8 @@ fn piped_output_never_gets_escape_sequences() {
     }
 
     let out = sweep(&h)
+        .env("TERM_PROGRAM", "iTerm.app")
+        .env("TERM_PROGRAM_VERSION", "3.7.0")
         .env("SWEEP_THEME", "paper")
         .args(["explore", "proj"])
         .stdin(pty.stdio())
@@ -1203,6 +1392,7 @@ fn child_session(fs: &Arc<MemFs>, case: &str, slot: &Arc<TuiSlot>) -> i32 {
         min_size: 0,
         home: "/home/u".into(),
         age: Default::default(),
+        sort: Default::default(),
         theme: sweep::tui::Theme::Mono,
         platform: sweep::platform::Platform::Darwin,
     };
@@ -1306,6 +1496,7 @@ fn child() {
             for key in [
                 "TERM",
                 "TERM_PROGRAM",
+                "TERM_PROGRAM_VERSION",
                 "WEZTERM_PANE",
                 "SWEEP_THEME",
                 "TMUX",

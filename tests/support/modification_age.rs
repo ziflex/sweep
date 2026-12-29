@@ -403,3 +403,6 @@ fn a_marked_directory_includes_children_hidden_by_its_age_filter() {
     assert_eq!(t.app().measure, measure);
     assert_eq!(t.app().sort, sort);
 }
+
+#[path = "tree_age.rs"]
+mod tree_age;

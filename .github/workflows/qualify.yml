@@ -10,7 +10,7 @@ on:
         required: true
     outputs:
       qualified:
-        description: Native package record digests checked by the draft rehearsal
+        description: Native package qualifications checked by the draft rehearsal
         value: ${{ jobs.draft.outputs.qualified }}
 
 permissions:
@@ -31,17 +31,20 @@ jobs:
         env:
           SWEEP_PACKAGE_CERT: ${{ vars.SWEEP_PACKAGE_CERT }}
         run: |
+          rehearse=true
           case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
-            push:refs/tags/v*) records=false ;;
+            push:refs/tags/v*)
+              records=false
+              # Only stable tags replace the upgrade rehearsal with the
+              # three required installs in the actual package jobs.
+              if [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                rehearse=false
+              fi ;;
             workflow_dispatch:refs/heads/main|schedule:refs/heads/main)
               if [[ -n "$SWEEP_PACKAGE_CERT" ]]; then records=false; else records=true; fi ;;
             workflow_dispatch:*) records=true ;;
             *) exit 1 ;;
           esac
-          rehearse=true
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            rehearse=false
-          fi
           echo "records-only=$records" >> "$GITHUB_OUTPUT"
           echo "rehearse=$rehearse" >> "$GITHUB_OUTPUT"
 
@@ -84,7 +87,7 @@ jobs:
             runner: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-26.04-arm
-    # A missing leg must block the draft even if the matrix reports success.
+    # The simulation also requires a result from every requested leg.
     outputs:
       aarch64-apple-darwin: ${{ steps.passed.outputs.aarch64-apple-darwin }}
       x86_64-unknown-linux-gnu: ${{ steps.passed.outputs.x86_64-unknown-linux-gnu }}
@@ -121,14 +124,13 @@ jobs:
 
   draft:
     needs: [transfer, asan, homebrew, package]
-    # Only the stable tag omits the private upgrade matrix. A missing
-    # selector, failed job or any other skip must never reach simulation.
+    # success() would also exclude the deliberate skip on stable tags.
     if: >-
       !cancelled() && needs.transfer.result == 'success' &&
       needs.asan.result == 'success' && needs.package.result == 'success' &&
-      ((needs.transfer.outputs.rehearse == 'true' && needs.homebrew.result == 'success') ||
-       (needs.transfer.outputs.rehearse == 'false' && github.event_name == 'push' &&
-        needs.homebrew.result == 'skipped'))
+      ((github.event_name == 'push' && needs.transfer.outputs.rehearse == 'false' &&
+        needs.homebrew.result == 'skipped') ||
+       (needs.transfer.outputs.rehearse == 'true' && needs.homebrew.result == 'success'))
     outputs:
       qualified: ${{ steps.simulate.outputs.qualified }}
     name: Release draft rehearsal (simulated GitHub)
@@ -172,5 +174,5 @@ jobs:
           else
             python3 -B scripts/draft_smoke.py --artifacts "$RUNNER_TEMP/artifacts" --output "$RUNNER_TEMP/release"
           fi
-          # Pass the independent record digests on only after simulation.
+          # Pass the original qualifications on only after simulation.
           jq -cr '"qualified=" + tojson' <<<"$QUALIFIED" >> "$GITHUB_OUTPUT"

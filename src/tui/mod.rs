@@ -35,6 +35,7 @@ pub(crate) use sweep::Affirmed;
 pub use sweep::Projection;
 pub mod terminal;
 pub mod text;
+mod tree_time;
 pub mod views;
 pub use views::Theme;
 
@@ -51,6 +52,7 @@ use query::QueryWorker;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, TestBackend};
 use ratatui::crossterm::event::Event;
+use ratatui::layout::Size;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -522,8 +524,8 @@ fn run_session(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _watch = crate::platform::signals::ResizeWatch::new(resized.clone())?;
     let input = input::InputThread::spawn()?;
-    let size = guard.terminal.size()?;
     let mut rt = make_runtime()?;
+    let size = frame_size(&mut guard.terminal, &mut rt.broom)?;
     rt.manual.slot = Some(slot);
     rt.begin(size.width, size.height);
     let result = event_loop(
@@ -538,19 +540,32 @@ fn run_session(
     result
 }
 
+/// Crossterm gets both sizes from the same ioctl. Keep its ordinary
+/// character-size fallback if the window size is unavailable.
+fn frame_size<B: Backend>(
+    terminal: &mut Terminal<B>,
+    broom: &mut Option<inline_broom::Image>,
+) -> Result<Size, B::Error> {
+    if let Some(image) = broom
+        && let Ok(window) = terminal.backend_mut().window_size()
+    {
+        image.fit(window);
+        return Ok(window.columns_rows);
+    }
+
+    terminal.size()
+}
+
 /// `session`, when the terminal is real: frames are drawn as session output,
 /// so none is written once restoration was claimed.
-fn event_loop<B: Backend>(
+fn event_loop<B: Backend<Error = std::io::Error>>(
     rt: &mut Runtime,
     terminal: &mut Terminal<B>,
     session: Option<&terminal::Session>,
     input: &Receiver<(Instant, Event)>,
     resized: &AtomicBool,
     signals: &Receiver<()>,
-) -> Result<i32, TuiError>
-where
-    B::Error: Into<std::io::Error>,
-{
+) -> Result<i32, TuiError> {
     let mut repaint = false;
 
     loop {
@@ -559,22 +574,29 @@ where
             // Not `Terminal::clear`: it asks the terminal for the cursor
             // position. Resizing clears too, even to the same size.
             if std::mem::take(&mut repaint) {
-                let area = terminal.size().map_err(Into::into)?.into();
-                terminal.resize(area).map_err(Into::into)?;
+                let area = frame_size(terminal, &mut rt.broom)?.into();
+                terminal.resize(area)?;
             }
 
             terminal
-                .draw(|f| {
+                .try_draw(|f| {
                     size = (f.area().width, f.area().height);
 
                     let placement = views::render_frame(f, &rt.app, rt.broom.is_none());
 
+                    if let (Some(image), Some(session)) = (&rt.broom, session)
+                        && image.needs_removal()
+                    {
+                        session.broom_overlay(placement.is_some())?;
+                    }
+
                     if let (Some(image), Some(area)) = (&rt.broom, placement) {
                         image.place(f.buffer_mut(), area);
                     }
+
+                    Ok::<_, std::io::Error>(())
                 })
                 .map(drop)
-                .map_err(Into::into)
         };
         match session {
             Some(s) => s.output(draw),
@@ -592,8 +614,7 @@ where
         }
         match rt.next_input(input, signals, None, std::convert::identity) {
             Next::Msg(m) => {
-                repaint |=
-                    deliver(rt, terminal, resized, m).map_err(|e| TuiError::Terminal(e.into()))?;
+                repaint |= deliver(rt, terminal, resized, m)?;
             }
             Next::Timeout => {}
             Next::InputClosed => return Err(TuiError::InputClosed),
@@ -605,8 +626,7 @@ where
             }
             match rt.next_input(input, signals, Some(Duration::ZERO), std::convert::identity) {
                 Next::Msg(m) => {
-                    repaint |= deliver(rt, terminal, resized, m)
-                        .map_err(|e| TuiError::Terminal(e.into()))?;
+                    repaint |= deliver(rt, terminal, resized, m)?;
                 }
                 Next::Timeout => break,
                 Next::InputClosed => return Err(TuiError::InputClosed),
@@ -748,7 +768,10 @@ impl Harness {
         self.pump_until(Duration::from_secs(20), |a| {
             a.phase == app::Phase::Browsing
                 && a.data.as_ref().is_some_and(|d| d.volumes.is_some())
-                && !a.data.as_ref().is_some_and(|d| d.analysis.pending())
+                && !a
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d.analysis.pending() || d.tree.pending().is_some())
                 && a.files.list.pending.is_none()
                 && a.search.list.pending.is_none()
                 && a.selection.pending.is_none()
@@ -825,6 +848,7 @@ mod tests {
             min_size: 0,
             home: "/home/u".into(),
             age: Default::default(),
+            sort: Default::default(),
             theme: crate::tui::Theme::Mono,
             platform: crate::platform::Platform::Darwin,
         };

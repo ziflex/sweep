@@ -31,6 +31,7 @@ fn config() -> Config {
         min_size: 0,
         home: "/home/test".into(),
         age: Default::default(),
+        sort: Default::default(),
         theme: crate::tui::Theme::Mono,
         platform: crate::platform::Platform::Darwin,
     }

@@ -11,11 +11,13 @@ mod artifacts;
 mod json;
 pub(crate) mod plan;
 mod text;
+mod tree_time;
 pub mod units;
 
-pub use age::AgeFilter;
+pub use age::{AgeFilter, AgeSource};
 pub use json::write_json;
 pub use plan::{PlanOptions, PlanReport, build_plan, write_plan_text};
+pub use tree_time::{TreeStatus, TreeTime, TreeTimes};
 pub use units::{format_bytes, format_count, format_size, format_ucount, parse_size, safe};
 
 use crate::platform::Volume;
@@ -42,6 +44,18 @@ pub enum SortKey {
     #[default]
     Allocated,
     Logical,
+    #[serde(rename = "tree-modified")]
+    TreeModified,
+}
+
+impl SortKey {
+    /// The files and artifacts builders support size order only.
+    fn size_order(self) -> Self {
+        match self {
+            Self::TreeModified => Self::Allocated,
+            size => size,
+        }
+    }
 }
 
 impl std::str::FromStr for SortKey {
@@ -50,8 +64,9 @@ impl std::str::FromStr for SortKey {
         match s {
             "allocated" | "" => Ok(SortKey::Allocated),
             "logical" => Ok(SortKey::Logical),
+            "tree-modified" => Ok(SortKey::TreeModified),
             _ => Err(format!(
-                "invalid --sort {} (use allocated or logical)",
+                "invalid --sort {} (use allocated, logical or tree-modified)",
                 units::quote(s.as_bytes())
             )),
         }
@@ -70,6 +85,12 @@ pub struct Options {
     pub min_size: u64,
     pub age: AgeFilter,
     pub sort: SortKey,
+}
+
+impl Options {
+    fn needs_tree_times(self) -> bool {
+        self.age.source() == AgeSource::Tree || self.sort == SortKey::TreeModified
+    }
 }
 
 /// How the scan was configured (echoed in JSON).
@@ -178,6 +199,12 @@ pub struct Presentation {
     pub newer_than: Option<String>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub unknown_mtime: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_source: Option<AgeSource>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub unknown_tree_mtime: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub partial_tree_mtime: usize,
 }
 
 /// Aggregates of distinct roots; overlapping roots are counted once.
@@ -246,6 +273,8 @@ pub struct Entry<'a> {
     pub nlink: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modified_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_modified: Option<TreeTime<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accessed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -629,7 +658,8 @@ fn scan_section(res: &ScanResult, m: &Meta) -> ScanSection {
     }
 }
 
-fn presentation(o: &Options, unknown_mtime: usize) -> Presentation {
+fn presentation(o: &Options, counts: age::Indeterminate) -> Presentation {
+    let tree_filter = o.age.source() == AgeSource::Tree;
     Presentation {
         depth: o.depth,
         top: o.top,
@@ -637,7 +667,10 @@ fn presentation(o: &Options, unknown_mtime: usize) -> Presentation {
         sort: o.sort,
         older_than: o.age.older_than(),
         newer_than: o.age.newer_than(),
-        unknown_mtime,
+        unknown_mtime: if tree_filter { 0 } else { counts.unknown },
+        age_source: o.needs_tree_times().then_some(o.age.source()),
+        unknown_tree_mtime: if tree_filter { counts.unknown } else { 0 },
+        partial_tree_mtime: counts.partial,
     }
 }
 
@@ -729,15 +762,19 @@ struct Ctx<'a> {
     res: &'a ScanResult,
     o: Options,
     age: Option<Arc<age_tree::AgeTree>>,
+    times: Option<TreeTimes>,
 }
 
 impl<'a> Ctx<'a> {
-    /// (primary, secondary) sort keys of a node's subtree.
-    fn key(&self, id: NodeId) -> (u64, u64) {
-        let st = self.res.node(id).stats();
+    fn tree_time(&self, id: NodeId) -> Option<TreeTime<'a>> {
+        self.times.as_ref()?.get(self.res, id)
+    }
+
+    fn key(&self, id: NodeId, st: Stats) -> (u64, u64) {
         match self.o.sort {
             SortKey::Logical => (st.logical, st.allocated),
             SortKey::Allocated => (st.allocated, st.logical),
+            SortKey::TreeModified => (self.tree_time(id).map_or(0, TreeTime::rank), 0),
         }
     }
 
@@ -771,6 +808,7 @@ impl<'a> Ctx<'a> {
                 0
             },
             modified_at: ts(n.mtime_ns()),
+            tree_modified: self.tree_time(id),
             accessed_at: ts(n.atime_ns()),
             created_at: ts(n.btime_ns()),
             children: Children {
@@ -808,11 +846,10 @@ impl<'a> Ctx<'a> {
                 continue;
             }
 
-            shown.push((c, self.key(c)));
+            shown.push((c, self.key(c, cs)));
         }
 
-        // Primary size desc, secondary size desc, then name bytewise
-        // (children are stored in name order and the sort is stable).
+        // Largest or newest first, then name bytewise (stable sort).
         shown.sort_by_key(|a| std::cmp::Reverse(a.1));
         if self.o.top > 0 && shown.len() > self.o.top {
             for (c, _) in &shown[self.o.top..] {
@@ -832,14 +869,16 @@ impl<'a> Ctx<'a> {
 /// Builds the scan report view model. Rows below the roots are expanded from
 /// `res` while a renderer visits them.
 pub fn build_scan<'a>(res: &'a ScanResult, o: Options, m: &Meta) -> ScanReport<'a> {
-    let (age, unknown) = if o.age.active() {
-        let (tree, unknown) = age_tree::AgeTree::build(res, o);
-        (Some(Arc::new(tree)), unknown)
+    let times = o.needs_tree_times().then(|| TreeTimes::build(res));
+
+    let (age, counts) = if o.age.active() {
+        let (tree, counts) = age_tree::AgeTree::build(res, o, times.as_ref());
+        (Some(Arc::new(tree)), counts)
     } else {
-        (None, 0)
+        (None, age::Indeterminate::default())
     };
 
-    let ctx = Ctx { res, o, age };
+    let ctx = Ctx { res, o, age, times };
     let mut not_present = m.not_present.clone();
     let roots = res
         .roots()
@@ -884,7 +923,7 @@ pub fn build_scan<'a>(res: &'a ScanResult, o: Options, m: &Meta) -> ScanReport<'
         tool: tool(m),
         generated_at: units::rfc3339_utc(system_ns(m.now)),
         scan: scan_section(res, m),
-        presentation: presentation(&o, unknown),
+        presentation: presentation(&o, counts),
         totals: totals_of(res.totals(), m.complete(res)),
         roots,
         issues: issues_of(res, m),
@@ -903,8 +942,13 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
         mtime: i64,
     }
 
+    let o = Options {
+        age: o.age.with_source(AgeSource::Entry),
+        sort: o.sort.size_order(),
+        ..o
+    };
     let age = o.age.at(res.info().started);
-    let mut unknown = 0;
+    let mut counts = age::Indeterminate::default();
     let mut rows = Vec::new();
     let mut buf = Vec::new();
 
@@ -914,7 +958,9 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
                 return false;
             }
 
-            if n.is_measured_file() && n.allocated() >= o.min_size && age.accepts(&n, &mut unknown)
+            if n.is_measured_file()
+                && n.allocated() >= o.min_size
+                && age.accepts(&n, None, &mut counts)
             {
                 buf.clear();
                 n.path_bytes(&mut buf);
@@ -934,7 +980,9 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
 
     rows.sort_by(|a, b| {
         let (ka, kb) = match o.sort {
-            SortKey::Allocated => ((a.allocated, a.logical), (b.allocated, b.logical)),
+            SortKey::Allocated | SortKey::TreeModified => {
+                ((a.allocated, a.logical), (b.allocated, b.logical))
+            }
             SortKey::Logical => ((a.logical, a.allocated), (b.logical, b.allocated)),
         };
         kb.cmp(&ka).then_with(|| a.path.cmp(&b.path))
@@ -969,7 +1017,7 @@ pub fn build_files(res: &ScanResult, o: Options, m: &Meta) -> FilesReport {
         tool: tool(m),
         generated_at: units::rfc3339_utc(system_ns(m.now)),
         scan: scan_section(res, m),
-        presentation: presentation(&o, unknown),
+        presentation: presentation(&o, counts),
         matched,
         files,
         issues: issues_of(res, m),

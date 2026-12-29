@@ -39,7 +39,9 @@ and writes nothing to stdout. Progress requires a terminal on stderr with
 Both platforms share `--exclude`, `--workers` and `--probe` with `scan`.
 macOS also accepts `--cross-devices`. Use `--sort allocated|logical`
 to set the initial measure and `--min-size`, `--older-than` and
-`--newer-than` to set the initial Explorer filters.
+`--newer-than` to set the initial Explorer filters. Add `--age-source tree`
+to include descendants in the date. Use `--sort tree-modified` for newest
+first with allocated sizes. The two choices are independent.
 
 ## Themes
 
@@ -103,16 +105,30 @@ of Help when there are 10 × 5 spare cells in a region at least 64 columns
 wide. Long paths and waiting messages below the broom keep their full row.
 The broom gives no progress estimate.
 
-Sweep uses a static 96 × 96 PNG in recognized direct iTerm2 and WezTerm
-sessions. It checks `TERM_PROGRAM` and `TERM` without querying the terminal.
-iTerm2 keeps the resting block drawing if it ignores the image. WezTerm
-draws over a blank area so the blocks cannot show through the PNG. Sweep
-requires a numeric `WEZTERM_PANE` for this mode and fits the image to
-the cell grid, so its proportions depend on your font.
+Sweep draws a transparent PNG over blank, themed cells in recognized
+direct sessions. The corners, gaps between bristles and padding show
+the same background as the surrounding text, even if the terminal
+changes the opacity of cell backgrounds.
 
-Other terminals, detected multiplexers and SSH sessions use the block
-drawing. Its bristles move during the scan and pause while a slow read
-is listed.
+- iTerm2 3.5.6 and later use Kitty graphics. The inline file command
+  replaces the underlying cells, so it cannot preserve their background.
+  Sweep checks `TERM_PROGRAM_VERSION` to account for the reversed row
+  and column settings through 3.6.4.
+- WezTerm uses its inline file command and requires a numeric `WEZTERM_PANE`.
+
+Sweep checks the environment without querying the terminal. If a
+recognized terminal silently ignores the overlay, the space stays blank.
+The block drawing would show through the transparent pixels.
+
+When the operating system supplies pixel dimensions at startup or resize,
+Sweep chooses a PNG with matching padding around the 96 × 96 artwork.
+The bundled images cover placements from twice as tall as wide to twice
+as wide as tall. Outside that range, or without pixel dimensions, the
+font can affect the broom's proportions.
+
+Older or unrecognized iTerm2 versions, other terminals, detected
+multiplexers and SSH sessions use the block drawing. Its bristles
+move during the scan and pause while a slow read is listed.
 
 To inspect the original cell data, run
 `SWEEP_CAPTURE_THEMES=1 cargo test --locked --lib tui::sweep::tests::themes::explorer_and_confirmation -- --exact --nocapture`.
@@ -525,10 +541,10 @@ unavailable and never starts preparation.
 | In Diagnostics | `d` target fallbacks · `f` choose a root · Enter list or reveal · `i` full record · Esc back |
 | Tab Shift+Tab · `1`–`7` | views: overview, explorer, largest files, selection, search, artifacts, review |
 | `m` | measure: allocated → logical → unique |
-| `s` / `S` | sort key (size, name, modified, entries, type) / reverse |
+| `s` / `S` | cycle size, name, modified, tree modified, entries, type / reverse. Largest files skips tree modified |
 | `/` | filter the current list by name (live) |
 | `f` / `c` in Explorer | edit filters (min size, type, dotfiles, incomplete only, ecosystem, role, unclassified only, modification age) / clear filters |
-| `f` / `c` in Search results | edit / clear Search's modification age bounds |
+| `f` / `c` in Search results | edit / clear Search's modification age bounds and source |
 | `F` | search the whole scan (^T type, ^N name/path, `>100MB` minimum size token) |
 | `t` | largest files: size threshold (default 100 MB) |
 | `g` / `u` · Enter · Esc (artifacts view) | cycle the grouping (ecosystem, kind, location, confidence) / where unclassified storage sits · open a group, or go to an artifact's location · back |
@@ -562,29 +578,53 @@ confirmation, Sweep ignores pasted text.
 
 ### Modification age
 
-In Explorer press `f`, then ↑ twice to reach **Older than**. In Search
-finish typing with Enter and press `f` in the results. Enter a duration
-like `7d`, Tab to **Newer than** and enter `30d`. Press Enter to apply
-both bounds together. Esc discards the age draft. An invalid range keeps
-the previous results. Ctrl+U clears the current field. Leave either field
-blank for an open range. Use `c` outside the form to clear all Explorer
-filters or just Search's age bounds.
+To find large folders with a recent change, open Explorer and press `f`.
+Set **Minimum size** to `100MiB`. Press ↑ to wrap to **Newer than**, type
+`7d`, press → for **Tree** and press Enter. Leave the sort on size. A tiny
+file deep in a folder can supply its date even if filters hide the file.
 
-The two views keep separate bounds. Search works with age alone or with
-name, path, type and `>SIZE`. It still visits children of a directory
-outside the range. The age row shows active bounds and counts unknown
-times among otherwise eligible entries. For example, `Age >7d <30d`
-excludes both endpoints. See the [duration rules](cli.md#modification-age).
+- In either age field, ← selects **Entry** and → selects **Tree**. Use ↑↓
+  or Tab to move between fields. Enter applies the source and both bounds
+  together. Esc discards the age draft. An invalid range keeps the previous
+  results. Ctrl+U clears a field. Blank means no bound.
+- In Search, finish typing with Enter and press `f`. Search has its own
+  source, bounds and sort. Combine age with name, path, type or `>SIZE`,
+  or search by age alone. Search still visits children of a rejected parent.
+- Outside the form, `c` restores Entry and clears Explorer's filters or
+  just Search's age settings. The sort stays in place. Hidden marks still
+  count and marking a directory still includes its filtered children.
 
-Details and filters use the installed scan's start and the entry's own
-modification time. A nested file can change without updating its directory's
-time. Editing filters reads only the installed scan. Hidden marks still
-count and a marked directory still includes every filtered child.
+**Modified** always refers to the entry itself. **Tree modified** uses the
+latest modification observed on that entry or a scanned descendant. With
+either Tree age or Tree modified sorting, the list shows UTC dates.
+`partial` (or `≥` before a narrow date) marks a lower bound. A missing time,
+unread directory or policy skip can hide a newer observation. `unknown`
+means no usable time. Press `I` and scroll Details to compare both times,
+find the escaped contributor path or **this directory**, and read the
+coverage explanation. A modification cannot establish last access, use or
+whether to delete.
 
-Installing a rescan (`r` or `R`) or a mandatory refresh evaluates retained
-durations against the new start time. Changing scope with `O` keeps Explorer
-filters and resets Search with its query on success. A failed or cancelled
-scope change leaves the previous scan and results in place.
+Press `s` to cycle sort keys and `S` to reverse. Tree modified mixes known
+and partial dates, newest first. Unknown dates stay last in both directions.
+Ties keep name order in Explorer and preorder in Search. Sorting never
+switches the age source. Choose Tree with blank bounds to inspect every
+otherwise eligible row in the current order.
+
+`Tree Age >7d <30d` excludes both endpoints. A partial observation may
+prove a newer-only match. It cannot establish an older or bounded match.
+**Uncertain** counts otherwise eligible rows whose age cannot be decided,
+separating partial observations from missing dates. A partial date that
+proves a match or rules one out is absent from both counts.
+See [duration and evidence rules](cli.md#modification-age).
+
+The first tree request runs on the query worker. Until the dates are ready,
+the view shows progress. Both views then share the table for this scan.
+Editing, sorting and opening Details read only the installed scan.
+Installing a rescan (`r` or `R`) or a mandatory refresh rebuilds requested
+evidence and evaluates retained durations against the new start time.
+During post-Sweep refresh, tree views wait for fresh evidence. Changing
+scope with `O` keeps Explorer filters and resets Search on success. A failed
+or cancelled ordinary replacement leaves the previous scan in place.
 
 ## Manual Sweep
 
@@ -972,6 +1012,14 @@ tick (250 ms, only while a scan runs) ────────┘
   superseded query stops at its next check and its answer is dropped. A
   query that panics is caught on the worker and answered with a failure the
   view shows ("could not be computed"); the worker keeps serving.
+* **Tree modified** uses one cancellable worker request per installed scan
+  on first demand. Explorer and Search share the completed table. Each
+  listing key and Search request carries its own source and a handle to the
+  table when needed. A pending tree request leaves no actionable rows in
+  that view. Only the current generation, pending request ID and matching
+  scan identity can supply a result. Installing a removal projection clears
+  the table and cancels pending work. A successful replacement starts fresh.
+  See [tree time costs](performance.md#tree-modification-time).
 * **Scan Diagnostics** builds its index on first use from
   `ScanResult::issue_records()` and the root records admitted by Overview.
   The worker sorts failures before warnings, then by raw path and operation
@@ -1121,8 +1169,10 @@ to find a listed file even when its size is unknown.
 * **Ownership.** One `terminal::Session` exists while the explorer owns the
   terminal. It is created on the UI thread (the *owner*), holds a duplicate
   of the descriptor the explorer draws on, and records each terminal change
-  (raw mode, alternate screen, hidden cursor, bracketed paste) *before*
-  attempting it. `Session::restore` undoes exactly the recorded changes,
+  (raw mode, alternate screen, hidden cursor, bracketed paste, iTerm2
+  overlay) *before* attempting it. Sweep removes its own overlay when the
+  broom leaves the screen or before leaving the alternate screen.
+  `Session::restore` undoes exactly the recorded changes,
   writing to its own descriptor: it takes no standard-stream lock and never
   writes to a redirected standard error.
 * **Restoration lifecycle.** *Active* (changes pending) → *Restoring* (one
@@ -1237,6 +1287,17 @@ to find a listed file even when its size is unknown.
 
 ## Testing the explorer
 
+After changing the [brand icons](../assets/brand/README.md), run
+`python3 -B assets/brand/tools/inline_broom.py` to rebuild the embedded
+PNGs in `assets/tui/`. Run `python3 assets/brand/tools/check.py` to compare
+every pixel with the original artwork and check the transparent padding.
+The [WezTerm comparison](screens/inline-broom-wezterm.png) shows how the
+padding keeps the broom nearly square in a tall 10 × 5 cell area.
+The [opacity comparison](screens/inline-broom-opacity.png) shows both
+protocols in WezTerm with text backgrounds at 92% opacity. Verify the
+overlay separately in iTerm2 on macOS, including after scrolling Help,
+resizing below 64 columns and returning to results.
+
 Use `tui::Harness` with the real runtime, `Engine<MemFs>` and ratatui
 `TestBackend` for [in-process behavior](../tests/tui.rs). Never enable
 `Deps::interactive` there. It could put the developer's terminal in raw mode.
@@ -1247,6 +1308,13 @@ gate. A Sweep event case builds its replies and chooses its times, and
 needs no runtime, worker or wall clock.
 Regenerate screens deliberately with `UPDATE_GOLDEN=1 cargo test --locked --test tui`
 and review every changed frame.
+
+The [tree time fixtures](../tests/support/tree_age.rs) compare dates,
+contributors and counts against text and JSON with the same scan start.
+Inspect the [40×10 Explorer](../tests/golden/tui-tree-40x10.txt),
+[Search](../tests/golden/tui-tree-search-40x10.txt),
+[age form](../tests/golden/tui-tree-form-40x10.txt) and
+[120×30 Details panel](../tests/golden/tui-tree-details-120x30.txt).
 
 [Scope fixtures](../tests/support/scope.rs) check the roots opened on
 both platform registries, totals, history, cancellation and stale events.

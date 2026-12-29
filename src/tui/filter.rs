@@ -4,7 +4,7 @@
 use super::app::{App, Mode, View, parse_threshold};
 use super::state::{Filter, cycle_option};
 use crate::classify::{Ecosystem, Kind as Role};
-use crate::report::{AgeFilter, format_bytes};
+use crate::report::{AgeFilter, AgeSource, format_bytes};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const SIZE: usize = 0;
@@ -17,6 +17,7 @@ pub struct Form {
     pub(super) minimum: String,
     pub(super) older: String,
     pub(super) newer: String,
+    pub(super) source: AgeSource,
     pub(super) error: Option<String>,
 }
 
@@ -47,7 +48,7 @@ impl Form {
         let newer = (!self.newer.is_empty()).then_some(self.newer.as_str());
 
         let age = match AgeFilter::parse(older, newer) {
-            Ok(age) => age,
+            Ok(age) => age.with_source(self.source),
             Err(error) => {
                 self.error = Some(error.to_string());
                 app.mode = Mode::Filter(self);
@@ -104,6 +105,14 @@ impl Form {
         match key.code {
             Esc => app.mode = Mode::Normal,
             Enter if self.editing_size() || self.editing_age() => self.apply(app),
+            Left | Right if self.editing_age() => {
+                self.source = if key.code == Left {
+                    AgeSource::Entry
+                } else {
+                    AgeSource::Tree
+                };
+                app.mode = Mode::Filter(self);
+            }
             Up | BackTab | Down | Tab => {
                 self.field = match key.code {
                     Up | BackTab if self.field == start => NEWER,
@@ -175,6 +184,7 @@ impl App {
             },
             older: age.older_than().unwrap_or_default(),
             newer: age.newer_than().unwrap_or_default(),
+            source: age.source(),
             error: None,
         });
     }

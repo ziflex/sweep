@@ -1,30 +1,40 @@
-"""Reconstruct Homebrew qualification from signed files and exact Actions attempts."""
+"""Reconstruct the Release installs and the separate Ubuntu verification from Actions history."""
 
 from dataclasses import dataclass
 from datetime import datetime
 import json
-import re
 import subprocess
+import time
 
+from homebrew_formula import check_name, install_proof
 import release_archive as archive
 from release_archive import TARGETS, Failure, require
-from release_draft import receipt
-from release_homebrew import MAIN, REPO, api, binding, verify_public
+import release_homebrew as brew
+from release_homebrew import MAIN, RELEASE_WORKFLOW, REPO, WEB
 
-WEB = f"https://github.com/{REPO}"
 WORKFLOW = ".github/workflows/homebrew.yml"
-RELEASE = ".github/workflows/release.yml"
-PACKAGE = "Qualification / Release packages / "
-NATIVE = "Test package "
+PACKAGE = "qualify / Release packages / "
+ASAN = "qualify / AddressSanitizer (macOS, platform + scanner)"
+SIMULATION = "qualify / Release draft rehearsal (simulated GitHub)"
+DRAFT = "draft"
+PROPOSAL = "propose"
+TEST = "Test Homebrew "
+RECEIPT = "Confirm draft "
+ATTEST = "Attest the three archives and SHA256SUMS"
+UPLOAD = "Verify the three packages again and create one draft of the attested bytes"
 PUBLIC = "Verify public assets "
-NUMBER = r"[1-9][0-9]{0,19}"
 MAX_CARRY_OVERS = 50
-HISTORY_ERRORS = (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.CalledProcessError)
-DISTINCTION = ("Homebrew installed a loopback copy of each final archive on its native runner. "
-               "Ubuntu verified all four public downloads, checksums, contents and signed provenance. "
-               "Native checks include installed bytes, license, notices, version, help, a fixture scan, "
-               "`brew test`, uninstall and untap. This does not test Homebrew fetching from GitHub "
-               "on each platform.")
+PUBLIC_DELAYS = (0, 1, 2, 4)
+PUBLIC_OUTCOMES = ("success", "failure", "cancelled", "timed_out")
+RELEASE_OUTCOMES = (*PUBLIC_OUTCOMES, "action_required", "neutral")
+
+
+def transfer_job(version):
+    return f"qualify / Package transfer for refs/tags/v{version}"
+
+
+def prerequisites(version):
+    return ("tag", transfer_job(version), ASAN, SIMULATION)
 
 
 def timestamp(value):
@@ -39,208 +49,375 @@ def positive_id(value):
     return type(value) is int and value > 0
 
 
-def read_attempt(release, run, number, path, seen_job_ids, trigger=None):
-    """Read the exact attempt. Never consult the latest run for a commit."""
-    endpoint = f"actions/runs/{run}/attempts/{number}"
-    workflow = api(endpoint)
-    event, revision = workflow["event"], workflow["head_sha"]
+@dataclass(frozen=True)
+class Attempt:
+    run: int
+    number: int
+    workflow: dict
+    jobs: list
+
+    @property
+    def started(self):
+        return timestamp(self.workflow["run_started_at"])
+
+    @property
+    def identity(self):
+        return tuple(self.workflow[key] for key in ("event", "head_sha", "workflow_id"))
+
+    def job(self, name):
+        matches = [job for job in self.jobs if job["name"] == name]
+        require(len(matches) == 1, f"missing or duplicate job {name}")
+        return matches[0]
+
+
+def read_attempt(release, workflow, run, number):
+    """Read one exact attempt, including failed runs and an in-flight proposal."""
+    path = f"actions/runs/{run}/attempts/{number}"
+    info = brew.api(path)
+    event, revision = info["event"], info["head_sha"]
     tag = "v" + release.version
-    manual = path == WORKFLOW and event == "workflow_dispatch"
-    ref = MAIN if manual else f"refs/tags/{tag}"
-    require(positive_id(workflow["id"]) and workflow["id"] == run
-            and positive_id(workflow["run_attempt"]) and workflow["run_attempt"] == number
-            and positive_id(workflow["workflow_id"])
-            and workflow["path"] in (path, f"{path}@{ref}")
-            and workflow["repository"]["full_name"] == REPO
-            and workflow["head_repository"]["full_name"] == REPO
-            and (trigger is None or (event, revision) == trigger)
+    ref = MAIN if event == "workflow_dispatch" else f"refs/tags/{tag}"
+    require(positive_id(info["id"]) and info["id"] == run
+            and positive_id(info["run_attempt"]) and info["run_attempt"] == number
+            and positive_id(info["workflow_id"])
+            and info["path"] in (workflow, f"{workflow}@{ref}")
+            and info["repository"]["full_name"] == REPO
+            and info["head_repository"]["full_name"] == REPO
             and archive.REVISION.fullmatch(revision)
-            and ((manual and workflow["head_branch"] == "main")
-                 or (event == ("push" if path == RELEASE else "release")
-                     and workflow["head_branch"] == tag and revision == release.revision)),
+            and ((workflow == WORKFLOW and event == "workflow_dispatch" and info["head_branch"] == "main")
+                 or (event == ("push" if workflow == RELEASE_WORKFLOW else "release")
+                     and info["head_branch"] == tag and revision == release.revision)),
             "unexpected validation run")
-    started = timestamp(workflow["run_started_at"])
-    listing = api(endpoint + "/jobs?per_page=100")
-    require(isinstance(listing["jobs"], list) and positive_id(listing["total_count"])
-            and listing["total_count"] == len(listing["jobs"]) <= 100, "incomplete job list")
-    jobs = {}
-    for job in listing["jobs"]:
-        require(positive_id(job["id"]) and job["id"] not in seen_job_ids
+    listing = brew.api(path + "/jobs?per_page=100")
+    jobs = listing["jobs"]
+    require(isinstance(jobs, list) and positive_id(listing["total_count"])
+            and listing["total_count"] == len(jobs) <= 100, "incomplete job list")
+    seen = set()
+    for job in jobs:
+        require(positive_id(job["id"]) and job["id"] not in seen
                 and positive_id(job["run_id"]) and job["run_id"] == run
                 and positive_id(job["run_attempt"]) and job["run_attempt"] == number
-                and job["head_sha"] == revision and job["name"] not in jobs,
-                "inconsistent or duplicate job identity")
-        seen_job_ids.add(job["id"])
-        jobs[job["name"]] = job
-    return workflow, started, jobs
+                and job["head_sha"] == revision, "inconsistent job identity")
+        seen.add(job["id"])
+    return Attempt(run, number, info, jobs)
 
 
-def passed(job):
-    return job["status"] == "completed" and job["conclusion"] == "success"
+def passed(result):
+    return result["status"] == "completed" and result["conclusion"] == "success"
 
 
-def successful_step(job, prefix, expected):
+def matching_step(job, prefix, expected):
+    require(isinstance(job["steps"], list), "missing job steps")
     tests = [step for step in job["steps"] if step["name"].startswith(prefix)]
-    require(len(tests) == 1 and tests[0]["name"] == prefix + expected and passed(tests[0]),
-            f"expected one successful {prefix.strip()} step for these bytes")
+    require(len(tests) == 1 and tests[0]["name"] == expected,
+            f"expected one {prefix.strip()} step for these bytes")
     return tests[0]
 
 
+def required_step(job, prefix, expected):
+    step = matching_step(job, prefix, expected)
+    require(passed(step), f"expected a successful {prefix.strip()} step for these bytes")
+    return step
+
+
+def package_step(release, target):
+    name = archive.archive_name(release.version, target)
+    _, size, digest = release.pins[name]
+    proof = install_proof(release.version, release.revision, target, size, digest)
+    return check_name(target, digest, proof)
+
+
 def execution_times(job, prefix, expected):
-    """A copy retains both intervals, even though GitHub gives it a new ID."""
+    """Copies retain the job interval and, for native checks, the step interval."""
     require(passed(job), "missing successful job")
-    test = successful_step(job, prefix, expected)
     start, end = timestamp(job["started_at"]), timestamp(job["completed_at"])
-    tested, finished = timestamp(test["started_at"]), timestamp(test["completed_at"])
-    require(start <= tested < finished <= end, "inconsistent job and test times")
-    return start, tested, finished, end
+    if expected is None:
+        require(start <= end, "inconsistent job times")
+        return start, end
+    test = required_step(job, prefix, expected)
+    tested, done = timestamp(test["started_at"]), timestamp(test["completed_at"])
+    require(start <= tested < done <= end, "inconsistent job and test times")
+    return start, tested, done, end
 
 
-def draft_origin(release, invocations):
-    """A retry may attest the same bytes twice. Only one job confirmed these IDs."""
-    expected = receipt(release.version, release.revision, release.release_id, release.pins)
+def check_order(attempt, gates, packages):
+    """Check the actual inputs of the successful simulation and draft."""
+    tag, transfer, asan, simulation = (attempt.job(name) for name in gates)
+    require(timestamp(tag["completed_at"]) <= timestamp(transfer["started_at"])
+            and timestamp(transfer["completed_at"]) <= timestamp(asan["started_at"])
+            and timestamp(asan["completed_at"]) <= timestamp(simulation["started_at"])
+            and timestamp(simulation["completed_at"]) <= timestamp(attempt.job(DRAFT)["started_at"]),
+            "inconsistent Release prerequisite order")
+    for name in packages:
+        package = attempt.job(name)
+        require(timestamp(transfer["completed_at"]) <= timestamp(package["started_at"]),
+                "package predates transfer selection")
+        require(timestamp(package["completed_at"]) <= timestamp(simulation["started_at"]),
+                "install after simulation")
+
+
+def package_sanitizer(attempt, version, start):
+    # Package jobs collect results even after a failed ASan. The successful
+    # sanitizer may be a retry, so check this edge where the package ran.
+    transfer = attempt.job(transfer_job(version))
+    asan = attempt.job(ASAN)
+    begin, end = timestamp(asan["started_at"]), timestamp(asan["completed_at"])
+    require(passed(transfer) and timestamp(transfer["completed_at"]) <= begin <= end <= start,
+            "inconsistent transfer, macOS ASan and package order")
+    require(passed(asan) or (asan["status"] == "completed" and begin >= attempt.started
+                             and asan["conclusion"] in ("failure", "timed_out")),
+            "package did not follow macOS ASan")
+    return begin, end
+
+
+def copied_success(first, current, times):
+    if times[0] >= current.started:
+        return False
+    require(times[-1] < current.started, "job overlaps the attempt boundary")
+    require(current.number > 1, "job predates the first attempt")
+    require(first.number - current.number < MAX_CARRY_OVERS, "attempt history limit reached")
+    return True
+
+
+def trace_installs(release, first, *, legacy_proof=None):
+    """Trace every required success through each intervening attempt in its run.
+
+    Only the historical replay accepts a validation matrix. A Release needs
+    both the native package steps and the jobs that gated its draft.
+    """
+    if legacy_proof:
+        gates = ()
+        workflow, prefix, step = WORKFLOW, "validate", "Test formula "
+        names = {f"validate ({t.triple})": t for t in TARGETS}
+        expected = {t: f"{step}{t.triple} {legacy_proof}" for t in TARGETS}
+    else:
+        gates = prerequisites(release.version)
+        workflow, prefix, step = RELEASE_WORKFLOW, PACKAGE, TEST
+        names = {PACKAGE + t.triple: t for t in TARGETS}
+        expected = {t: package_step(release, t) for t in TARGETS}
+    pending = dict.fromkeys((*names, *gates))
+    links, seen_ids = {}, set()
+    number = first.number
+    current = first
+    while pending:
+        affected = ", ".join(pending)
+        try:
+            if number != first.number:
+                previous = read_attempt(release, workflow, first.run, number)
+                require(previous.identity == first.identity and previous.started < current.started,
+                        "inconsistent attempt history")
+                if gates:
+                    require(previous.workflow["status"] == "completed"
+                            and previous.workflow["conclusion"] in RELEASE_OUTCOMES,
+                            "unfinished prior Release attempt")
+                current = previous
+            platforms = set()
+            for job in current.jobs:
+                require(job["id"] not in seen_ids, "reused job ID")
+                seen_ids.add(job["id"])
+                if job["name"].startswith(prefix):
+                    require(job["name"] in names and job["name"] not in platforms,
+                            "unexpected or duplicate platform")
+                    platforms.add(job["name"])
+            carried = {}
+            for name, copied in pending.items():
+                target = names.get(name)
+                affected = target.triple if target else name
+                job = current.job(name)
+                times = execution_times(job, step, expected.get(target))
+                require(copied is None or times == copied, "execution times changed between attempts")
+                if copied_success(first, current, times):
+                    carried[name] = times
+                elif target:
+                    if gates:
+                        # A later sanitizer rerun can hide a different,
+                        # copied success used by the original package.
+                        sanitizer = package_sanitizer(current, release.version, times[0])
+                        if copied_success(first, current, sanitizer):
+                            carried[ASAN] = sanitizer
+                    url = f"{WEB}/actions/runs/{first.run}/job/{job['id']}"
+                    origin = "fresh in" if number == first.number else "reused from"
+                    links[target] = f"[Passed]({url}) · {origin} attempt {number}"
+            if number == first.number and gates:
+                affected = "Release dependencies"
+                check_order(first, gates, names)
+            pending = carried
+            number -= 1
+        except (Failure, KeyError, TypeError, ValueError, AttributeError, OSError,
+                subprocess.CalledProcessError) as error:
+            reason = str(error) if isinstance(error, Failure) else "unavailable or malformed history"
+            raise Failure(f"native validation for {affected} in run {first.run}, attempt {number}: "
+                          f"{reason}. Restore the original history or stop for maintainer review.") from None
+    return links
+
+
+def release_attempt(release, invocations):
+    """An attestation can precede a failed upload. Require the actual confirmed draft."""
     matches = []
-    require(isinstance(invocations, list) and invocations, "missing verified invocations")
-    for invocation in invocations:
-        require(re.fullmatch(rf"{NUMBER}/{NUMBER}", invocation), "invalid Release invocation")
-        run, attempt = map(int, invocation.split("/"))
-        workflow, started, jobs = read_attempt(release, run, attempt, RELEASE, set())
-        if not passed(workflow):
+    for run, number in invocations:
+        attempt = read_attempt(release, RELEASE_WORKFLOW, run, number)
+        draft = attempt.job(DRAFT)
+        if not passed(attempt.workflow) or not passed(draft):
             continue
-        draft = jobs["draft"]
-        require(passed(draft) and timestamp(draft["started_at"]) >= started, "missing fresh draft")
-        successful_step(draft, "Attest the three archives and SHA256SUMS", "")
-        require(any(step["name"].startswith("Confirm draft ") for step in draft["steps"]),
-                "no BREW.4 draft evidence. For legacy tags use the original review or qualify a new version")
-        successful_step(draft, "Confirm draft ", expected)
-        matches.append((run, attempt, workflow, started, jobs))
-    require(len(matches) == 1, "missing or ambiguous Release draft for these assets")
+        start = timestamp(draft["started_at"])
+        require(start >= attempt.started, "draft copied from another attempt")
+        for prefix, expected in ((ATTEST, ATTEST), (UPLOAD, UPLOAD), (RECEIPT, RECEIPT + release.receipt)):
+            step = required_step(draft, prefix, expected)
+            require(start <= timestamp(step["started_at"]) <= timestamp(step["completed_at"])
+                    <= timestamp(draft["completed_at"]), "inconsistent attestation and upload times")
+            start = timestamp(step["completed_at"])
+        matches.append(attempt)
+    require(len(matches) == 1, "expected one attested Release attempt confirming these asset IDs. "
+            "Legacy releases have no package install evidence. Do not replace assets or retry a legacy tag")
     return matches[0]
 
 
-def trace(release, run, attempt, first, *, legacy_source=None):
-    """Follow a copied result through every intervening attempt to its execution."""
-    legacy = legacy_source is not None
-    path = WORKFLOW if legacy else RELEASE
-    prefix = "Test formula " if legacy else NATIVE
-    names = {target: f"validate ({target.triple})" if legacy else PACKAGE + target.triple
-             for target in TARGETS}
-    pending = dict.fromkeys(TARGETS)
-    links = {}
-    number = attempt
-    workflow, started, jobs = first
-    ids = {job["id"] for job in jobs.values()}
-    identity = workflow["event"], workflow["head_sha"]
-    draft_start = None if legacy else timestamp(jobs["draft"]["started_at"])
-    while pending:
-        affected = ", ".join(target.triple for target in pending)
-        try:
-            if number != attempt:
-                previous, earlier, jobs = read_attempt(release, run, number, path, ids, identity)
-                require(previous["workflow_id"] == workflow["workflow_id"] and earlier < started,
-                        "inconsistent attempt history")
-                started = earlier
-            require(all(name in names.values() for name in jobs
-                        if name.startswith("validate" if legacy else PACKAGE)), "unexpected platform")
-            carried = {}
-            for target, copied in pending.items():
-                affected = target.triple
-                job = jobs[names[target]]
-                if legacy:
-                    proof = release.proof(legacy_source)
-                else:
-                    name = archive.archive_name(release.version, target)
-                    _, size, digest = release.pins[name]
-                    proof = binding(release.version, release.revision, target, size, digest, public=release)
-                times = execution_times(job, prefix, f"{target.triple} {proof}")
-                require(copied is None or times == copied, "execution times changed between attempts")
-                job_start, _, _, job_end = times
-                require(legacy or job_end <= draft_start, "package did not finish before draft")
-                if job_start < started:
-                    require(job_end < started, "job overlaps the attempt boundary")
-                    require(number > 1, "job predates the first attempt")
-                    require(attempt - number < MAX_CARRY_OVERS, "attempt history limit reached")
-                    carried[target] = times
-                else:
-                    url = f"{WEB}/actions/runs/{run}/job/{job['id']}"
-                    origin = "fresh in" if number == attempt else "reused from"
-                    links[target] = f"[Passed]({url}) · {origin} attempt {number}"
-        except (Failure, *HISTORY_ERRORS) as error:
-            reason = str(error) if isinstance(error, Failure) else "unavailable or malformed history"
-            raise Failure(f"native validation for {affected} in run {run}, attempt {number}: "
-                          f"{reason}. Restore access to the original history or stop for maintainer review. "
-                          "A retry cannot replace a signed proposal's evidence.") from None
-        pending = carried
-        number -= 1
-    return links
+@dataclass(frozen=True)
+class PublicJob:
+    id: int
+    workflow: tuple
+    run_started: datetime
+    started: datetime
+    step_started: datetime
+    step_finished: datetime
+
+
+def public_job(release, source, public, trigger, *, expected_job=None):
+    """Only the initial lookup can wait for a pending verification step."""
+    expected = PUBLIC + release.proof(source)
+    pending = None
+    for delay in PUBLIC_DELAYS:
+        if delay:
+            time.sleep(delay)
+        attempt = read_attempt(release, WORKFLOW, *public)
+        require(trigger is None or attempt.identity[:2] == trigger, "unexpected Homebrew trigger")
+        require(len(attempt.jobs) == 1, "expected a single Ubuntu verification job")
+        job = attempt.job(PROPOSAL)
+        # A historical failed write may have left a valid signed branch.
+        # A job claiming to be the current writer must still be running.
+        running = (attempt.workflow["status"] == "in_progress" and attempt.workflow["conclusion"] is None
+                   and job["status"] == "in_progress" and job["conclusion"] is None
+                   and job["completed_at"] is None)
+        if not running:
+            require(trigger is None and attempt.workflow["status"] == "completed"
+                    and attempt.workflow["conclusion"] in PUBLIC_OUTCOMES
+                    and job["status"] == "completed" and job["conclusion"] in PUBLIC_OUTCOMES,
+                    "invalid public verification job")
+        step = matching_step(job, PUBLIC, expected)
+        start = timestamp(step["started_at"])
+        started = timestamp(job["started_at"])
+        require(attempt.started <= started <= start, "public verification from another attempt")
+        identity = (job["id"], attempt.identity, attempt.started, started, start)
+        require(pending is None or pending == identity, "public verification changed during lookup")
+        if passed(step):
+            done = timestamp(step["completed_at"])
+            require(start < done, "public verification times")
+            if not running:
+                require(done <= timestamp(job["completed_at"]), "public verification after job")
+            verified = PublicJob(*identity, done)
+            require(expected_job is None or verified == expected_job, "Homebrew writer changed")
+            return verified
+        require(expected_job is None and trigger is not None and step["status"] == "in_progress"
+                and step["conclusion"] is None and step["completed_at"] is None,
+                "public verification did not succeed")
+        pending = identity
+    raise Failure("public verification still pending in GitHub history, retry the Ubuntu job")
 
 
 @dataclass(frozen=True)
 class Validation:
+    release: brew.Release
     source: str
-    run: int
-    attempt: int
+    build: tuple
+    public: tuple
+    job: PublicJob
     links: dict
-    origin: str = ""
-    public_job: int = 0
+
+    @property
+    def message(self):
+        # A denied PR creation leaves only the signed branch. Bind the
+        # original job links here before any PR description exists.
+        jobs = [self.job.id, *(self.links[target] for target in TARGETS)]
+        return (f"sweep {self.release.version} (Homebrew)\n\n"
+                f"BREW.4 main {self.source} proof {self.release.proof(self.source)}\n"
+                f"Release {self.build[0]}/{self.build[1]} Homebrew {self.public[0]}/{self.public[1]}\n"
+                f"Jobs {archive.sha256(json.dumps(jobs).encode())}")
 
     @property
     def reference(self):
-        url = f"{WEB}/actions/runs/{self.run}/attempts/{self.attempt}"
-        if not self.origin:
-            return f"[Run {self.run}, attempt {self.attempt}]({url})"
-        run, attempt = self.origin.split("/")
-        native = f"{WEB}/actions/runs/{run}/attempts/{attempt}"
-        public = f"{WEB}/actions/runs/{self.run}/job/{self.public_job}"
-        return (f"[Native Release {run}, attempt {attempt}]({native}) · "
-                f"[Ubuntu public verification {self.run}, attempt {self.attempt}]({public})")
+        run, number = self.build
+        return f"[Release {run}, attempt {number}]({WEB}/actions/runs/{run}/attempts/{number})"
 
-    def signature(self, release):
-        jobs = [self.public_job, *(self.links[target] for target in TARGETS)]
-        return f"BREW.4 {release.proof(self.source)} Release {self.origin} {archive.sha256(json.dumps(jobs).encode())}"
+    @property
+    def verification(self):
+        run, number = self.public
+        return f"[Public verification {run}, attempt {number}]({WEB}/actions/runs/{run}/job/{self.job.id})"
 
     def summary(self, heading):
         rows = "\n".join(f"- {target.title} · {self.links[target]}" for target in TARGETS)
-        return f"### {heading} · {self.reference}\n\n{rows}\n\n{DISTINCTION if self.origin else ''}\n"
+        return (f"### {heading} · {self.reference}\n\n{rows}\n\n"
+                f"{self.verification} checked four public downloads on Ubuntu x86-64. "
+                "Native Homebrew installed loopback copies, without fetching from GitHub.\n")
 
 
-class Evidence:
-    """Reuse only this command's verified public downloads, keyed by full identity."""
+class Verifier:
+    """Reuse verified downloads only within one invocation, by the complete public identity."""
 
-    def __init__(self):
-        self.verified = {}
+    def __init__(self, *, live_attempt=None, trigger=None):
+        require((live_attempt is None) == (trigger is None), "incomplete live Homebrew identity")
+        self.live_attempt = live_attempt
+        self.trigger = trigger
+        self.writer = None
+        self.attested = {}
 
-    def check(self, release, source, run, attempt, *, signed=None, trigger=None):
-        require(re.fullmatch(NUMBER, run) and re.fullmatch(NUMBER, attempt),
-                "unexpected validation run or attempt")
-        run, attempt = int(run), int(attempt)
+    def recheck_writer(self):
+        """Re-read the triggering job, even when recovering a different signed attempt."""
+        require(self.writer is not None, "no verified Homebrew writer")
         try:
-            first = read_attempt(release, run, attempt, WORKFLOW, set(), trigger)
-            if trigger is None and signed is None:
-                # Only old signed commits use the original Homebrew matrix.
-                links = trace(release, run, attempt, first, legacy_source=source)
-                return Validation(source, run, attempt, links)
-            _, started, jobs = first
-            require(jobs.keys() == {"propose"}, "expected one Ubuntu proposal job")
-            public = jobs["propose"]
-            step = successful_step(public, PUBLIC, release.proof(source))
-            # The following write step may still be running or have failed (403).
-            require(public["status"] in ("in_progress", "completed")
-                    and started <= timestamp(public["started_at"]) <= timestamp(step["started_at"])
-                    < timestamp(step["completed_at"]), "inconsistent public verification times")
-            if release not in self.verified:
-                self.verified[release] = verify_public(release)
-            invocations = self.verified[release]
-            if signed:
-                pinned = signed.split()[3]
-                require(pinned in invocations, "signed Release invocation is no longer attested")
-                invocations = [pinned]
-            native, number, workflow, start, packages = draft_origin(release, invocations)
-            require(native != run, "Release and Homebrew runs must be distinct")
-            links = trace(release, native, number, (workflow, start, packages))
-            result = Validation(source, run, attempt, links, f"{native}/{number}", public["id"])
-            require(not signed or result.signature(release) == signed, "signed evidence changed")
-            return result
-        except HISTORY_ERRORS:
-            raise Failure("Unavailable or malformed Homebrew or Release history. Verify access to "
-                          "the original attempts. Legacy tags need maintainer review.") from None
+            return public_job(self.writer.release, self.writer.source, self.live_attempt, self.trigger,
+                              expected_job=self.writer.job)
+        except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.CalledProcessError):
+            raise Failure("Cannot confirm the active Homebrew writer. Retry the Ubuntu job") from None
+
+    def verify(self, release, source, public, *, pinned=None):
+        try:
+            # Re-reading a brand-new branch does not turn its current
+            # writer into a historical recovery attempt.
+            trigger = self.trigger if public == self.live_attempt else None
+            if trigger is not None and self.writer is not None:
+                require((release, source) == (self.writer.release, self.writer.source),
+                        "Homebrew writer changed release or source")
+                job = self.recheck_writer()
+            else:
+                job = public_job(release, source, public, trigger)
+            if release not in self.attested:
+                self.attested[release] = brew.public_checks(release)
+            candidates = self.attested[release]
+            if pinned is not None:
+                require(pinned in candidates, "signed proposal's Release attempt is not attested")
+                candidates = [pinned]
+            try:
+                attempt = release_attempt(release, candidates)
+            except Failure as error:
+                raise Failure(f"native validation of v{release.version}: {error}") from None
+            require(attempt.run != public[0], "Release and Homebrew runs must be distinct")
+            links = trace_installs(release, attempt)
+            validation = Validation(release, source, (attempt.run, attempt.number), public, job, links)
+            if trigger is not None and pinned is None and self.writer is None:
+                self.writer = validation
+            return validation
+        except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.CalledProcessError):
+            raise Failure("Unavailable or malformed verification history. Recover the original Release "
+                          "and Homebrew attempts before retrying") from None
+
+    def verified_downloads(self, release, output):
+        """Only for the proposal, from the preceding verification step in this job."""
+        require(self.live_attempt is not None, "only the live proposal can use verification output")
+        try:
+            found = json.loads(output)
+            require(isinstance(found, list) and 0 < len(found) <= 30
+                    and all(isinstance(row, list) and len(row) == 2 and all(map(positive_id, row))
+                            for row in found), "missing attested Release attempts")
+            self.attested[release] = [tuple(row) for row in found]
+        except ValueError:
+            raise Failure("missing public verification output") from None

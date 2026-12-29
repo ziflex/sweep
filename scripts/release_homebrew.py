@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify all four public assets and recover signed Release invocations."""
+"""Resolve a stable release and verify its four public downloads as data."""
 
 import argparse
 import base64
@@ -13,110 +13,15 @@ import tempfile
 import tomllib
 
 import release_archive as archive
-from release_archive import LINUX_ARM64, LINUX_X86_64, MACOS, SUMS, Failure, require, sha256
+from release_archive import SUMS, Failure, require, sha256
 import release_draft
+from homebrew_formula import DIGEST, FORMULA, REPO, VERSION, check_formula, formula, url, version_of
 
-REPO = "ziflex/sweep"
-FORMULA = "Formula/sweep.rb"
 MAIN = "refs/heads/main"
-# The workflow whose draft job attests the release files.
-SIGNER = f"{REPO}/.github/workflows/release.yml"
-NUMBER = r"(?:0|[1-9][0-9]*)"
-VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}")
-DIGEST = re.compile("[0-9a-f]{64}")
-
-
-def version_of(tag):
-    require(tag.startswith("v") and VERSION.fullmatch(tag[1:]), "expected stable tag vX.Y.Z")
-    return tag[1:]
-
-
-def url(version, name):
-    return f"https://github.com/{REPO}/releases/download/v{version}/{name}"
-
-
-def formula(version, digests):
-    """The tap's one formula. digests maps all three archive names to their SHA-256.
-
-    Every job renders the same bytes, whatever its own platform. Homebrew
-    applies on_macos to Intel Macs too, so the requirement there refuses them.
-    Without any URL the formula would fail to load instead, on every host
-    that checks the tap for all systems.
-    """
-    require(VERSION.fullmatch(version) and digests.keys() == set(archive.archive_names(version))
-            and all(DIGEST.fullmatch(digest) for digest in digests.values()), "formula inputs")
-    mac, arm, intel = (archive.archive_name(version, target)
-                       for target in (MACOS, LINUX_ARM64, LINUX_X86_64))
-    return f'''class Sweep < Formula
-  desc "Storage analyzer for developer machines"
-  homepage "https://github.com/{REPO}"
-  version "{version}"
-  license "MIT"
-
-  on_macos do
-    depends_on arch: :arm64
-    url "{url(version, mac)}"
-    sha256 "{digests[mac]}"
-  end
-
-  on_linux do
-    on_arm do
-      depends_on arch: :arm64
-      url "{url(version, arm)}"
-      sha256 "{digests[arm]}"
-    end
-    on_intel do
-      depends_on arch: :x86_64
-      url "{url(version, intel)}"
-      sha256 "{digests[intel]}"
-    end
-  end
-
-  def install
-    bin.install "sweep"
-    doc.install "LICENSE", "THIRD-PARTY-NOTICES.txt"
-  end
-
-  test do
-    assert_match "sweep #{{version}} (commit ", shell_output("#{{bin}}/sweep version")
-    assert_match "Usage: sweep", shell_output("#{{bin}}/sweep --help")
-    (testpath/"fixture").mkpath
-    (testpath/"fixture/sample").write "sweep"
-    report = JSON.parse(shell_output("#{{bin}}/sweep scan fixture --json --no-progress"))
-    assert_equal "scan", report.fetch("kind")
-    assert_equal 1, report.fetch("schema_version")
-    assert_equal true, report.dig("scan", "complete")
-    assert_equal 1, report.dig("totals", "files")
-  end
-end
-'''.encode("ascii")
-
-
-def native_digests(version, target, digest):
-    name = archive.archive_name(version, target)
-    return {other: digest if other == name else sha256(other.encode())
-            for other in archive.archive_names(version)}
-
-
-def binding(version, revision, target, size, digest, *, public=None):
-    """Reproduce the package runner's formula before its one loopback substitution."""
-    name = archive.archive_name(version, target)
-    digests = native_digests(version, target, digest)
-    ruby = formula(version, digests)
-    if public is not None:
-        # Restore only the other two checksum lines. Require exact platform
-        # order, URL and digest pairs, including the target's real digest.
-        restored = public.ruby
-        for other, value in public.digests.items():
-            pair = f'url "{url(version, other)}"\n'.encode()
-            indent = b"    " if other == archive.archive_name(version, MACOS) else b"      "
-            field = pair + indent + f'sha256 "{value}"'.encode()
-            require(restored.count(field) == 1, "formula URL or checksum mapping")
-            if other != name:
-                restored = restored.replace(field, pair + indent + f'sha256 "{digests[other]}"'.encode())
-        require(restored == ruby, "untested production formula logic")
-    identity = [version, revision, target.triple, name, size, digest]
-    return digest + " " + sha256(json.dumps(identity).encode() + ruby)
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
+SIGNER = f"{REPO}/{RELEASE_WORKFLOW}"
+WEB = f"https://github.com/{REPO}"
+INVOCATION = re.compile(re.escape(WEB) + r"/actions/runs/([1-9][0-9]{0,19})/attempts/([1-9][0-9]{0,19})")
 
 
 @dataclass(frozen=True)
@@ -139,10 +44,17 @@ class Release:
 
     @property
     def ruby(self):
-        return formula(self.version, self.digests)
+        ruby = formula(self.version, self.digests)
+        check_formula(self.version, self.digests, ruby)
+        return ruby
+
+    @property
+    def receipt(self):
+        return release_draft.upload_receipt(self.version, self.revision, self.release_id, self.pins)
 
     def proof(self, source):
-        # Bind public verification to the checked-out main and all four assets.
+        # Preserve the original public proof, including the checked-out main
+        # revision, the peeled tag commit, all four assets and the whole Ruby.
         identity = [source, self.version, self.revision, self.release_id, self.assets]
         return sha256(json.dumps(identity).encode() + self.ruby)
 
@@ -161,6 +73,7 @@ def api(path, *, method="GET", data=None, paginate=False):
 def published(tag, *, event=True):
     version = version_of(tag)
     release = api(f"releases/tags/{tag}")
+    release_draft.check_release(release)
     require(release["tag_name"] == tag and release["published_at"]
             and release["draft"] is False and release["prerelease"] is False,
             "expected a published stable release")
@@ -173,7 +86,6 @@ def published(tag, *, event=True):
     package = tomllib.loads(base64.b64decode(manifest["content"]).decode())["package"]
     require(package["name"] == archive.CARGO_PACKAGE and package["version"] == version, "tag/package mismatch")
 
-    release_draft.check_release(release)
     assets = release["assets"]
     names = archive.asset_names(version)
     require(len(assets) == len(names), "expected only the three archives and SHA256SUMS")
@@ -199,75 +111,76 @@ def inspect_package(directory, version, target):
     return digest, members, archive.package_revision(members)
 
 
-def downloads(release, target):
-    """The files needed to inspect one platform."""
-    return archive.archive_name(release.version, target), SUMS
-
-
-def verify(directory, release, target):
-    for name in downloads(release, target):
-        file, (_, size, digest) = directory / name, release.pins[name]
+def verify(directory, release):
+    """Check the complete download before asking for any signed statements."""
+    for name, (_, size, digest) in release.pins.items():
+        file = directory / name
         require(file.is_file() and not file.is_symlink() and file.stat().st_size == size
                 and sha256(file.read_bytes()) == digest, "GitHub asset mismatch")
     require(archive.read_sums(directory / SUMS, release.version) == release.digests,
             "SHA256SUMS differs from GitHub's digests")
-    _, _, revision = inspect_package(directory, release.version, target)
-    require(revision == release.revision, "package revision mismatch")
+    for target in archive.TARGETS:
+        _, _, revision = inspect_package(directory, release.version, target)
+        require(revision == release.revision, "package revision mismatch")
 
 
-def invocations(output, release):
-    """Use only gh's verified SLSA statements, never a lookup by commit or tag."""
+def attested_attempts(results, release):
+    """Use the verified certificate's invocation, never an unverified bundle or a run search."""
+    ref = f"refs/tags/v{release.version}"
     expected = {name: {"sha256": pin[2]} for name, pin in release.pins.items()}
-    found = set()
-    for result in json.loads(output):
-        statement = result["verificationResult"]["statement"]
+    attempts = set()
+    require(isinstance(results, list), "expected verified attestations")
+    for result in results:
+        verified = result["verificationResult"]
+        cert = verified["signature"]["certificate"]
+        statement = verified["statement"]
+        invocation = cert["runInvocationURI"]
+        match = INVOCATION.fullmatch(invocation)
+        require(match and cert["runnerEnvironment"] == "github-hosted" and cert["buildTrigger"] == "push"
+                and cert["buildSignerURI"] == f"https://github.com/{SIGNER}@{ref}"
+                and cert["sourceRepositoryURI"] == WEB and cert["sourceRepositoryRef"] == ref
+                and cert["sourceRepositoryDigest"] == release.revision
+                and statement["predicateType"] == "https://slsa.dev/provenance/v1"
+                and statement["predicate"]["runDetails"]["metadata"]["invocationId"] == invocation,
+                "unexpected Release signer or invocation")
+        # A retry may have attested a different set containing this same
+        # archive. Only a statement for exactly these four subjects counts.
         subjects = statement["subject"]
-        if (statement["predicateType"] != "https://slsa.dev/provenance/v1"
-                or len(subjects) != len(expected)
-                or {item["name"]: item["digest"] for item in subjects} != expected):
-            continue
-        invocation = statement["predicate"]["runDetails"]["metadata"]["invocationId"]
-        match = re.fullmatch(rf"https://github\.com/{REPO}/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)",
-                             invocation)
-        require(match, "invalid Release invocation")
-        found.add("/".join(match.groups()))
-    return found
+        if len(subjects) == len(expected) and {s["name"]: s["digest"] for s in subjects} == expected:
+            attempts.add((int(match[1]), int(match[2])))
+    return attempts
 
 
-def verify_public(release):
-    """One fresh download per public URL. No extraction to disk or execution."""
+def check_provenance(directory, release):
+    """Retain only Release attempts attesting all four, independently verified files."""
+    common = None
+    for name in release.pins:
+        found = subprocess.run(
+            ["gh", "attestation", "verify", directory / name, "--repo", REPO,
+             "--signer-workflow", SIGNER, "--source-ref", f"refs/tags/v{release.version}",
+             "--source-digest", release.revision, "--deny-self-hosted-runners", "--format", "json"],
+            check=False, stdout=subprocess.PIPE)
+        require(found.returncode == 0, f"no valid build provenance for {name}")
+        try:
+            attempts = attested_attempts(json.loads(found.stdout), release)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise Failure(f"invalid build provenance for {name}") from None
+        common = attempts if common is None else common & attempts
+        require(common, f"no common Release attestation for {name}")
+    return sorted(common)
+
+
+def public_checks(release):
+    """Download each file once into an empty directory. Never run the payload or Ruby."""
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         for name, (_, size, _) in release.pins.items():
             subprocess.run(["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
-                            "--proto", "=https", "--max-filesize", str(size),
-                            "--output", directory / name, url(release.version, name)], check=True)
-        for target in archive.TARGETS:
-            verify(directory, release, target)
-        origins = []
-        for name in release.pins:
-            result = subprocess.run(
-                ["gh", "attestation", "verify", directory / name, "--repo", REPO,
-                 "--signer-workflow", SIGNER, "--source-ref", f"refs/tags/v{release.version}",
-                 "--source-digest", release.revision, "--deny-self-hosted-runners", "--format", "json"],
-                check=False, stdout=subprocess.PIPE)
-            require(result.returncode == 0, f"no valid build provenance for {name}")
-            try:
-                origins.append(invocations(result.stdout, release))
-            except (ValueError, KeyError, TypeError):
-                raise Failure(f"malformed verified provenance for {name}") from None
-        common = set.intersection(*origins)
-        require(common, "no common Release invocation for all four files")
-        return sorted(common)
-
-
-def resolve(release, source):
-    """Pin the release and trusted source before any download."""
-    print(f"Sweep v{release.version} at {release.revision}, release {release.release_id}")
-    for name, digest in release.digests.items():
-        print(f"{digest}  {name}")
-    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        print(f"proof={release.proof(source)}", file=output)
+                            "--proto", "=https", "--proto-redir", "=https", "--max-filesize", str(size),
+                            "--output", directory / name, url(release.version, name)],
+                           check=True, env={"PATH": os.environ["PATH"]})
+        verify(directory, release)
+        return check_provenance(directory, release)
 
 
 def git(repo, *args, **kwargs):
@@ -287,21 +200,24 @@ def requested_tag():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--resolve", action="store_true")
-    mode.add_argument("--verify-public", action="store_true")
+    mode.add_argument("--resolve", action="store_true", help="pin the release, Ruby and checkout")
+    mode.add_argument("--verify", action="store_true", help="verify the four pinned downloads")
     args = parser.parse_args()
     tag = requested_tag()
     source = git(Path.cwd(), "rev-parse", "HEAD").decode().strip()
     release = published(tag)
+    proof = release.proof(source)
     if args.resolve:
-        resolve(release, source)
+        print(f"Sweep {tag} at {release.revision}, release {release.release_id}, main {source}")
+        result = f"proof={proof}"
     else:
-        require(release.proof(source) == os.environ["RESOLVED_PROOF"],
-                "release or formula changed during this run")
-        runs = verify_public(release)
-        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            print("invocations=" + json.dumps(runs), file=output)
-        print("Verified public URLs, bytes, contents and signed provenance of all four assets.")
+        require(proof == os.environ["RESOLVED_PROOF"], "release or formula changed during this run")
+        attempts = public_checks(release)
+        for name, (asset, size, digest) in release.pins.items():
+            print(f"Verified {name} · asset {asset} · {size} bytes · {digest}")
+        result = "attested=" + json.dumps(attempts)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print(result, file=output)
 
 
 if __name__ == "__main__":

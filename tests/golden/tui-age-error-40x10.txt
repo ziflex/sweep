@@ -1,10 +1,10 @@
 ┌ Filters · 8/9 · ↑↓ ──────────────────┐
-│ Incomplete only:   no                │
 │ Ecosystem:         any               │
 │ Role:              any               │
 │ Unclassified only: no                │
 │ Older than:        30d▏              │
 │ Newer than:        30d               │
+│ Age fields: ← [Entry]  Tree →        │
 └──────────────────────────────────────┘
  Older duration must be < newer duration
  ↑↓  Enter apply  ^U clear  Esc discard

@@ -2,11 +2,10 @@
 //! ownership*).
 //!
 //! One [`Session`] exists while the explorer owns the terminal. It records
-//! which terminal modes were changed (raw mode, alternate screen, hidden
-//! cursor, bracketed paste) and owns a duplicate of the descriptor of the
-//! terminal the explorer draws on. [`Session::restore`] undoes exactly the
-//! recorded changes, writing the undo sequences to that descriptor: it never
-//! writes to a redirected standard error and never takes the standard-stream
+//! changes to raw mode, the alternate screen, cursor visibility, bracketed
+//! paste and the image overlay. [`Session::restore`] undoes exactly those
+//! changes through a duplicate of the descriptor the explorer draws on.
+//! It never writes to a redirected standard error or takes the standard-stream
 //! locks.
 //!
 //! Restoration has an explicit lifecycle ([`Phase`]): `Active` (changes may
@@ -72,7 +71,8 @@ const RAW: u8 = 1;
 const ALT: u8 = 2;
 const HIDDEN: u8 = 4;
 const PASTE: u8 = 8;
-const SEQUENCES: u8 = ALT | HIDDEN | PASTE;
+const BROOM: u8 = 16;
+const SEQUENCES: u8 = ALT | HIDDEN | PASTE | BROOM;
 
 /// Undo sequences (the inverse of crossterm's `EnableBracketedPaste`,
 /// `Hide` and `EnterAlternateScreen`).
@@ -266,6 +266,19 @@ impl Session {
         self.change(0, op)
     }
 
+    /// Called inside the owner's frame output. Kitty images survive text
+    /// repaints, so remove ours before the next view or during restoration.
+    pub(super) fn broom_overlay(&self, visible: bool) -> io::Result<()> {
+        if visible {
+            self.life().pending |= BROOM;
+        } else if self.life().pending & BROOM != 0 {
+            (&self.tty).write_all(super::inline_broom::remove_overlay().as_bytes())?;
+            self.life().pending &= !BROOM;
+        }
+
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn mark_for_test(&self, alt: bool, hidden: bool, paste: bool) {
         let mut l = self.life();
@@ -368,6 +381,11 @@ impl Session {
                 problem = Some("a terminal operation did not finish in time".to_owned());
             } else {
                 let mut seq: Vec<u8> = Vec::with_capacity(24);
+
+                if bits & BROOM != 0 {
+                    seq.extend_from_slice(super::inline_broom::remove_overlay().as_bytes());
+                }
+
                 if bits & PASTE != 0 {
                     seq.extend_from_slice(PASTE_OFF);
                 }

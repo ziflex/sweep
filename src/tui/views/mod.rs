@@ -23,9 +23,10 @@ pub use theme::Theme;
 use super::app::{App, Confirm, InputKind, Mode, Phase, View};
 use super::filter::Form;
 use super::text;
+use crate::report::AgeSource;
 use footer::{Hint, hint, scroll};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Rect, Size};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
@@ -35,6 +36,8 @@ pub const MIN_HEIGHT: u16 = 10;
 
 /// Width of the Details side panel.
 pub const PANEL_WIDTH: u16 = 46;
+
+pub(super) const BROOM_SIZE: Size = Size::new(10, 5);
 
 struct ListLayout {
     age_row: Option<Rect>,
@@ -53,16 +56,18 @@ pub(super) fn body_rect(area: Rect) -> Rect {
 /// The age summary spans both the list and Details. Reserve it before
 /// splitting the body so drawing and paging use the same height.
 fn list_layout(app: &App, view: View, mut main: Rect) -> ListLayout {
-    let show_age = match view {
-        View::Explorer => app.filter.age.active(),
-        View::Search => app.search.age.active(),
-        _ => false,
+    let age = match view {
+        View::Explorer => app.filter.age,
+        View::Search => app.search.age,
+        _ => Default::default(),
     };
 
-    let age_row = if show_age && main.height > 0 {
-        let row = Rect { height: 1, ..main };
-        main.y += 1;
-        main.height -= 1;
+    let age_row = if (age.active() || app.needs_tree(view)) && main.height > 0 {
+        let compact_tree = age.source() == AgeSource::Tree && main.width < 80 && age.active();
+        let height = if compact_tree { 2 } else { 1 }.min(main.height);
+        let row = Rect { height, ..main };
+        main.y += height;
+        main.height -= height;
         Some(row)
     } else {
         None
@@ -375,6 +380,13 @@ fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         return footer::right(Line::styled(left, t.bold()), status, w, t);
     }
     let room = w.saturating_sub(text::width(brand) + text::width(&right));
+
+    if app.needs_tree(app.view) && room < 24 {
+        let title = format!(" {}", app.view.title());
+        let compact = right.replace(" · sort ", " · ");
+        return footer::right(Line::styled(title, t.accent()), compact, w, t);
+    }
+
     let full: usize = View::ALL.iter().map(|v| text::width(v.title()) + 4).sum();
     let mut used = 0;
     for (i, v) in View::ALL.iter().enumerate() {
@@ -401,15 +413,17 @@ fn header_line(app: &App, t: Theme, w: usize) -> Line<'static> {
 // Draw into spare cells only after wrapping and clipping. The extra
 // column on the left keeps the mark clear of a wide glyph's trailing cell.
 fn broom(f: &mut Frame<'_>, t: Theme, area: Rect, swing: bool) -> Option<Rect> {
-    if !t.retro() || area.width < 64 || area.height < 5 {
+    let Size { width, height } = BROOM_SIZE;
+
+    if !t.retro() || area.width < 64 || area.height < height {
         return None;
     }
 
-    let x = area.right() - 12;
+    let x = area.right() - width - 2;
     let y = area.top();
     let buf = f.buffer_mut();
 
-    if (y..y + 5).any(|j| (x - 2..area.right()).any(|i| buf[(i, j)].symbol() != " ")) {
+    if (y..y + height).any(|j| (x - 2..area.right()).any(|i| buf[(i, j)].symbol() != " ")) {
         return None;
     }
 
@@ -430,7 +444,7 @@ fn broom(f: &mut Frame<'_>, t: Theme, area: Rect, swing: bool) -> Option<Rect> {
         buf.set_string(x + dx, y + dy, cells, style);
     }
 
-    Some(Rect::new(x, y, 10, 5))
+    Some(Rect::new(x, y, width, height))
 }
 
 /// Context-dependent tag for result completeness.
@@ -596,7 +610,10 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         );
     }
     let mut parts: Vec<String> = Vec::new();
-    if app.view == View::Explorer {
+
+    if app.view == View::Explorer
+        && let Some(listing) = &app.explorer.listing
+    {
         let f = &app.filter;
         if f.min_size > 0 {
             parts.push(format!("≥ {}", crate::report::format_bytes(f.min_size)));
@@ -636,13 +653,11 @@ fn status_line(app: &App, t: Theme, w: usize) -> Line<'static> {
         }
 
         if !parts.is_empty() {
-            let hidden = app.explorer.listing.as_ref().map_or(0, |l| l.hidden);
-            let hv = app.explorer.listing.as_ref().map_or(0, |l| l.hidden_value);
             parts = vec![format!(
                 "filter: {} · {} hidden ({})",
                 parts.join(", "),
-                crate::report::format_ucount(hidden as u64),
-                crate::report::format_bytes(hv)
+                crate::report::format_ucount(listing.hidden as u64),
+                crate::report::format_bytes(listing.hidden_value)
             )];
         }
     }
@@ -801,10 +816,13 @@ fn editor(label: &str, input: &str, width: usize) -> String {
 }
 
 fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, row: Rect) {
-    let (age, unknown) = match app.view {
+    let (age, counts) = match app.view {
         View::Explorer => (
             app.filter.age,
-            app.explorer.listing.as_ref().map(|l| l.unknown_mtime),
+            app.explorer
+                .listing
+                .as_ref()
+                .map(|l| (l.unknown_mtime, l.partial_mtime)),
         ),
         View::Search => {
             let list = &app.search.list;
@@ -812,13 +830,18 @@ fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, row: Rect) {
                 .rows
                 .as_ref()
                 .filter(|_| list.pending.is_none())
-                .map(|r| r.unknown_mtime);
+                .map(|r| (r.unknown_mtime, r.partial_mtime));
             (app.search.age, count)
         }
         _ => return,
     };
 
-    let mut summary = String::from(" Age");
+    let tree = age.source() == AgeSource::Tree;
+    let mut summary = format!(" {} Age", age.source().label());
+
+    if !age.active() {
+        summary.push_str(" · no bounds");
+    }
 
     if let Some(bound) = age.older_than() {
         summary.push_str(&format!(" >{bound}"));
@@ -828,8 +851,30 @@ fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, row: Rect) {
         summary.push_str(&format!(" <{bound}"));
     }
 
-    let suffix = match unknown {
-        Some(n) if n > 0 => format!(" · {n} unknown"),
+    let suffix = match counts {
+        Some((unknown, partial)) if tree && age.active() => {
+            let count = format!("Uncertain: {unknown} unknown, {partial} partial");
+
+            if row.height > 1 {
+                summary.push_str(" · ≥ partial");
+
+                let count = if text::width(&count) + 1 > usize::from(row.width) {
+                    format!("{unknown} unknown, {partial} partial")
+                } else {
+                    count
+                };
+
+                f.render_widget(
+                    Paragraph::new(Span::styled(format!(" {count}"), t.dim())),
+                    Rect::new(row.x, row.y + 1, row.width, 1),
+                );
+                String::new()
+            } else {
+                format!(" · {count}")
+            }
+        }
+        Some((n, _)) if n > 0 => format!(" · {n} unknown"),
+        _ if app.needs_tree(app.view) && row.width < 60 => " · ≥ partial".to_owned(),
         _ => String::new(),
     };
 
@@ -843,7 +888,10 @@ fn age_summary(f: &mut Frame<'_>, app: &App, t: Theme, row: Rect) {
         label.push_str(" · f age");
     }
 
-    f.render_widget(Paragraph::new(Span::styled(label, t.bold())), row);
+    f.render_widget(
+        Paragraph::new(Span::styled(label, t.bold())),
+        Rect { height: 1, ..row },
+    );
 }
 
 fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, form: &Form) {
@@ -877,8 +925,8 @@ fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, form: &Form) 
     rows.push(editor("Older than:        ", &form.older, width));
     rows.push(editor("Newer than:        ", &form.newer, width));
     let field = form.index(app.view);
-    let r = centered(area, 56, rows.len() as u16 + 2);
-    let height = usize::from(r.height.saturating_sub(2));
+    let r = centered(area, 56, rows.len() as u16 + 3);
+    let height = usize::from(r.height.saturating_sub(3));
     let top = (field + 2)
         .saturating_sub(height)
         .min(rows.len().saturating_sub(height));
@@ -889,7 +937,7 @@ fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, form: &Form) 
         "Filters".to_string()
     };
 
-    let lines = rows
+    let mut lines: Vec<_> = rows
         .iter()
         .enumerate()
         .skip(top)
@@ -909,6 +957,20 @@ fn filter_form(f: &mut Frame<'_>, app: &App, t: Theme, area: Rect, form: &Form) 
             ))
         })
         .collect();
+
+    let source = match form.source {
+        AgeSource::Entry => " Age fields: ← [Entry]  Tree →",
+        AgeSource::Tree => " Age fields: ← Entry  [Tree] →",
+    };
+
+    lines.push(Line::styled(
+        source,
+        if form.editing_age() {
+            t.bold()
+        } else {
+            t.dim()
+        },
+    ));
     modal(f, t, r, &title, lines);
 }
 
@@ -1070,7 +1132,7 @@ fn browse_hints(app: &App) -> Vec<Hint> {
         View::Search if !app.queries_lost => {
             keys.push(hint("f age"));
 
-            if app.search.age.active() {
+            if app.search.age != Default::default() {
                 keys.push(hint("c clear age"));
             }
 
