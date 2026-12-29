@@ -144,9 +144,10 @@ groups. Press `?` when browsing for the full keyboard reference.
 
 The row immediately above shows status, such as the selection total or
 refresh state. A scroll position, when present, sits at the right. During
-manual confirmation the buttons stay on that row. At 40×10 this leaves
-four fixed warning rows and two scrolling preview rows. With the initial
-focus, Enter cancels.
+manual confirmation the buttons stay on that row. At 40×10 most reviews
+have four fixed warning rows and two scrolling preview rows. A review
+with named pipes has five fixed warnings and one scrolling row. With
+the initial focus, Enter cancels.
 
 ```text
  [ Cancel ]    Delete              1 / 5

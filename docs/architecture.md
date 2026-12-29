@@ -253,9 +253,10 @@ Consequences: two hard links `a.txt` and `b.txt` requested as roots are two
 entries (both `scanned`, two trees, logical and allocated bytes counted for
 each) sharing one allocation (`unique_bytes` once). `f` and `./f` name the same
 entry (`duplicate`). Linux compares final names byte for byte. On APFS,
-`realpath` returns the directory entry's own stored name
-for the link that was looked up — including case and normalisation aliases of
-a multiply-linked file (experiment in accounting.md). Accept it only if
+`realpath` returned the stored name of a **regular file** even for case
+and normalization aliases of a hard link in the
+[accounting experiment](accounting.md#hard-links-and-file-identity).
+Accept it only if
 it resolves to the same identity under the same parent. Otherwise use
 the requested name.
 
@@ -270,8 +271,13 @@ the requested name.
 2. A root with the same namespace-entry identity as an earlier one is a
    `duplicate`. Examples include APFS case and normalization aliases and
    directory firmlinks. Distinct hard links are not duplicates. On APFS
-   a multiply linked FIFO keeps its requested name because `realpath` can
-   [return a sibling's spelling](accounting.md#hard-links-and-file-identity).
+   `realpath` can [return a sibling's spelling](accounting.md#hard-links-and-file-identity)
+   for a multiply linked FIFO. To establish its namespace key, stream
+   the verified parent's entries, prefer an exact byte match and otherwise
+   require one equivalent name with the same inode. Recheck no-follow
+   metadata and the parent stamp. Ambiguity fails root resolution.
+   This extra parent read keeps constant space in the number of entries.
+   It never changes the final spelling used by a standalone root.
 3. A root whose ancestor (found by `lstat`ing the resolved path's ancestors)
    has the traversal identity of another root is **nested**: it is not
    traversed again. A nested directory root is bound (`covered`) to the
@@ -544,7 +550,10 @@ traversal.
 bulk record. Direct use for manual review also requires the common
 comparison fields, link count and data length. The existing stat fallback
 can supply missing fields for an incomplete record. Conflicting successful
-observations leave the entry ineligible. A directory listing hint cannot
+observations leave the entry ineligible. When a later batch triggers a
+whole-directory rewind, compare the second observation of an emitted name
+with its original row. A failed or missing recheck withholds pipe evidence
+without duplicating the row. A directory listing hint cannot
 supply this evidence. Darwin stat and Linux `statx` check `S_IFIFO` in the
 same no-follow observation as the metadata. Linux also checks the returned
 type and comparison bits. See [manual removal](execution.md#named-pipes).
@@ -1101,8 +1110,11 @@ pointer nodes):
   The scanner carries this distinction beside root and listing metadata.
   Existing providers default to no pipe evidence. Public `Kind::Other`,
   permission bits, JSON v1, allocation keys and byte totals stay the same.
-  The allocation pass checks matching pipe observations for consistent
-  metadata and link counts. Mark reconciliation and provisional views
+  Check requested names against listings before applying exclusions or
+  coalescing roots. During allocation, check matching pipe observations
+  for consistent metadata and link counts. Skipped observations can
+  contradict a pipe but add no paths or bytes to its group. Access time
+  alone can change during a read. Mark reconciliation and provisional views
   keep the distinction, including for a surviving hard link.
 * Names: one byte arena of raw bytes (never assumed UTF-8). A tree root's
   name is its absolute path; paths are rebuilt by walking parents.
@@ -1263,6 +1275,7 @@ and multiple unsafe operations per block.
 |---|---|---|
 | `platform/darwin/bulk.rs` | `getattrlistbulk` | valid owned fd; live `attrlist`; buffer pointer/length describe an initialised exclusive allocation; nothing retained |
 | `platform/darwin/volumes.rs` (3) | `getfsstat` count; `getfsstat` fill; `Vec::set_len` | buffer capacity ≥ byte size passed; length set to the count the kernel filled (≤ capacity); `statfs` is plain data |
+| `platform/darwin/pipe_name.rs` (3) | `CFStringCreateWithBytes`, `CFStringCompare`, `CFRelease` | Checked length and live UTF-8 input, default allocator. Compare two non-null owned strings synchronously with only case and canonical equivalence flags. Each owned reference drops once. Used only to disambiguate names for scan grouping. |
 | `platform/darwin/capacity.rs` (7) | `CFURLCreateFromFileSystemRepresentation`, exported key, `CFURLCopyResourcePropertyForKey`, `CFGetTypeID`, `CFNumberGetValue`, two `CFRelease` calls | Live absolute path bytes and checked length, process-lifetime key, pointer-sized output, type-checked signed 64-bit conversion. Release each non-null owned Create/Copy result exactly once. |
 | `platform/darwin/live.rs` | `fcntl(F_GETPATH)`, `fgetattrlist`, `fsid_t` representation conversion | An owned directory fd stays open for the call. Fixed native buffers have the documented alignment and capacity. Check the returned length, bit and spelling. Darwin fsid consists of two 32-bit words. |
 | `platform/darwin/processes.rs` | `proc_listpids`, `proc_pidinfo` (records and FD list), `proc_pidfdinfo`, `MaybeUninit::assume_init` | Byte capacities bound each write. Fixed records use matching integer-only C layouts and zero-initialized storage. Accept full records or whole array elements only. No pointer outlives the call. |

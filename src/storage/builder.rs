@@ -145,6 +145,8 @@ pub struct ScanBuilder {
     /// more than one device was interned). Lets a scan without any skip
     /// that work.
     pub(crate) boundary_hint: bool,
+    /// Only scans with a pipe observation need to check its allocation peers.
+    pub(crate) pipe_hint: bool,
 }
 
 impl ScanBuilder {
@@ -262,6 +264,7 @@ impl ScanBuilder {
     }
 
     pub(crate) fn record_pipe(&mut self, id: NodeId, pipe: PipeEvidence) {
+        self.pipe_hint |= pipe != PipeEvidence::None;
         let record = &mut self.nodes[id.index()];
 
         match pipe {

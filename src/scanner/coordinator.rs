@@ -102,27 +102,6 @@ struct RootState {
     node: Option<NodeId>,
 }
 
-impl RootState {
-    // A duplicate or a covered root can have a second observation of
-    // the same name. Never borrow pipe evidence across a replacement.
-    fn check_pipe(&mut self, meta: &Meta, pipe: PipeEvidence) {
-        if self.pipe == PipeEvidence::None && pipe == PipeEvidence::None {
-            return;
-        }
-
-        let same = self.resolved.as_ref().is_some_and(|r| {
-            Meta {
-                atime: meta.atime,
-                ..r.meta
-            } == *meta
-        });
-
-        if self.pipe != pipe || !same {
-            self.pipe = PipeEvidence::Unverified;
-        }
-    }
-}
-
 /// Namespace-entry identity of a requested root: what makes two requests
 /// "the same entry" (see docs/architecture.md, *Identities*).
 ///
@@ -177,6 +156,8 @@ pub(crate) struct Coordinator<'a> {
     b: ScanBuilder,
     roots: Vec<RootState>,
     roots_pending: usize,
+    /// Requested names by parent, independent of traversal and coverage.
+    root_names: HashMap<FileId, HashMap<Box<[u8]>, usize>>,
     /// Unbound nested directory roots, by directory identity.
     nested_dirs: HashMap<FileId, usize>,
     /// Unbound nested non-directory roots: parent directory identity →
@@ -263,6 +244,7 @@ impl<'a> Coordinator<'a> {
             b: ScanBuilder::new(),
             roots_pending: roots.len(),
             roots,
+            root_names: HashMap::new(),
             nested_dirs: HashMap::new(),
             nested_files: HashMap::new(),
             visited: HashMap::new(),
@@ -488,12 +470,45 @@ impl<'a> Coordinator<'a> {
         }
     }
 
+    // Even a directory and a non-directory can be conflicting observations
+    // of the same name. The normal duplicate key deliberately separates them.
+    fn index_root_names(&mut self) {
+        if self.roots.len() < 2 {
+            return;
+        }
+
+        for i in 0..self.roots.len() {
+            let Some(root) = &self.roots[i].resolved else {
+                continue;
+            };
+            let (Some(parent), Some(name)) = (root.parent, &root.name) else {
+                continue;
+            };
+            let names = self.root_names.entry(parent).or_default();
+
+            if let Some(&first) = names.get(name.as_slice()) {
+                let prior = &self.roots[first];
+
+                if let Some(original) = &prior.resolved {
+                    let pipe = prior
+                        .pipe
+                        .reconcile(&original.meta, self.roots[i].pipe, &root.meta);
+                    self.roots[first].pipe = pipe;
+                    self.roots[i].pipe = pipe;
+                }
+            } else {
+                names.insert(name.clone().into_boxed_slice(), i);
+            }
+        }
+    }
+
     /// Duplicate roots are decided by namespace-entry identity
     /// ([`EntryKey`]), nesting by the directory identities of ancestors.
     /// Neither depends on the spelling of a path, so case-insensitive names,
     /// Unicode normalisation variants and firmlink aliases are recognised,
     /// while distinct hard links stay distinct roots.
     fn classify_roots(&mut self) -> Result<(), ScanError> {
+        self.index_root_names();
         let mut primary: HashMap<EntryKey, usize> = HashMap::new();
         for idx in 0..self.roots.len() {
             let Some(res) = &self.roots[idx].resolved else {
@@ -501,12 +516,7 @@ impl<'a> Coordinator<'a> {
             };
             let key = EntryKey::of(res);
             match primary.get(&key) {
-                Some(&p) => {
-                    let pipe = self.roots[idx].pipe;
-                    let meta = res.meta;
-                    self.roots[p].check_pipe(&meta, pipe);
-                    self.roots[idx].dup_of = Some(p);
-                }
+                Some(&p) => self.roots[idx].dup_of = Some(p),
                 None => {
                     primary.insert(key, idx);
                 }
@@ -603,10 +613,17 @@ impl<'a> Coordinator<'a> {
         }
         if m.kind == Kind::Dir {
             self.visited.insert(m.id(), id);
-            self.frontier.push(Pending {
-                node: id,
-                root_dev: m.dev,
-            });
+
+            // A directly requested directory can become a pipe before its
+            // covering listing. Do not schedule an open on that stale name.
+            if self.roots[idx].pipe == PipeEvidence::Unverified {
+                self.directory_error(id, FsError::identity_changed());
+            } else {
+                self.frontier.push(Pending {
+                    node: id,
+                    root_dev: m.dev,
+                });
+            }
         }
         if m.kind == Kind::Symlink {
             let issue = Issue {
@@ -678,6 +695,19 @@ impl<'a> Coordinator<'a> {
         Ok(true)
     }
 
+    fn directory_error(&mut self, node: NodeId, err: FsError) {
+        self.b.set_state(node, State::Unreadable);
+        self.b.add_issue(
+            node,
+            Issue {
+                op: IssueOp::Readdir,
+                err,
+                warning: false,
+            },
+        );
+        self.errors += 1;
+    }
+
     /// Commits one directory listing and admits its subdirectories, as one
     /// single-threaded step.
     fn commit_dir(
@@ -694,17 +724,7 @@ impl<'a> Coordinator<'a> {
         };
         self.dirs_read += 1;
         if !opened {
-            let err = error.unwrap_or_else(super::pool::internal_error);
-            self.b.set_state(node, State::Unreadable);
-            self.b.add_issue(
-                node,
-                Issue {
-                    op: IssueOp::Readdir,
-                    err,
-                    warning: false,
-                },
-            );
-            self.errors += 1;
+            self.directory_error(node, error.unwrap_or_else(super::pool::internal_error));
             return Ok(());
         }
 
@@ -712,6 +732,25 @@ impl<'a> Coordinator<'a> {
             self.b.directory_mounts.push((node, mount));
         }
         listing.sort_by_name();
+
+        // A skipped row still observes the name. Check it even if we will
+        // later seed the requested root separately or the type has changed.
+        if !self.root_names.is_empty()
+            && let Some(names) = self.root_names.remove(&self.b.file_id(node))
+        {
+            for (name, idx) in names {
+                let root = &mut self.roots[idx];
+
+                if let Some(res) = &root.resolved {
+                    root.pipe = listing.reconcile_root(&name, &res.meta, root.pipe);
+
+                    if let Some(id) = root.node {
+                        self.b.record_pipe(id, root.pipe);
+                    }
+                }
+            }
+        }
+
         let need_path = self.opts.exclude.needs_path();
         if need_path {
             self.path_buf.clear();
@@ -859,8 +898,6 @@ impl<'a> Coordinator<'a> {
                     if let Some(idx) = bound {
                         let r = &mut self.roots[idx];
                         r.node = Some(id);
-                        r.check_pipe(&e.meta, e.pipe);
-                        self.b.record_pipe(id, r.pipe);
                         r.status = Some(RootStatus::Covered);
                     }
                 }
@@ -873,18 +910,7 @@ impl<'a> Coordinator<'a> {
         self.entries += self.decisions.len() as u64;
 
         match error {
-            Some(err) => {
-                self.b.set_state(node, State::Unreadable);
-                self.b.add_issue(
-                    node,
-                    Issue {
-                        op: IssueOp::Readdir,
-                        err,
-                        warning: false,
-                    },
-                );
-                self.errors += 1;
-            }
+            Some(err) => self.directory_error(node, err),
             None => self.b.set_state(node, State::Scanned),
         }
         Ok(())
@@ -1122,53 +1148,6 @@ mod tests {
             looks.get() == 2
         });
         assert_eq!((poll.skip, poll.penalty), (0, 0));
-    }
-
-    #[test]
-    fn a_covered_root_cannot_borrow_fifo_evidence_across_replacement() {
-        use crate::scanner::{Engine, ScanOptions};
-        use crate::testkit::MemFs;
-        use std::sync::Arc;
-
-        for workers in [1, 4] {
-            for before in [true, false] {
-                let fs = Arc::new(MemFs::new());
-                let path = "/r/pipe";
-                fs.mkdir_all("/r");
-
-                if before {
-                    fs.fifo(path);
-                } else {
-                    fs.other(path);
-                }
-
-                // Resolution of all requested roots completes before the
-                // first directory read. Replace only the nested name.
-                let mut gate = fs.gate("/r");
-                let engine = Engine::new(fs.clone(), workers);
-                let scan = std::thread::spawn(move || {
-                    let opts = ScanOptions::new(vec!["/r".into(), path.into()]);
-                    engine.scan(&opts, &CancelToken::new(), None).unwrap()
-                });
-                gate.entered
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .unwrap();
-
-                if before {
-                    fs.other(path);
-                } else {
-                    fs.fifo(path);
-                }
-
-                gate.release();
-                let result = scan.join().unwrap();
-                let root = &result.roots()[1];
-                assert_eq!(root.status, RootStatus::Covered);
-                let n = result.node(root.node.unwrap());
-                assert_eq!(n.kind(), Kind::Other);
-                assert_eq!(n.pipe(), PipeEvidence::Unverified);
-            }
-        }
     }
 
     /// The chain above a root keeps, per directory, whether the provider

@@ -222,12 +222,15 @@ to `unique_bytes` and show `duplicate_link` in `sweep files`.
 * **FIFO hard links on APFS.** In a confined fixture with two names for
   one FIFO, `realpath` of the second name returned the first. A named
   `ATTR_CMN_NAME` lookup also reported another link's name across
-  directories. The Darwin provider keeps the requested bytes for a
-  multiply linked FIFO. The [manual adapter](execution.md#named-pipes)
-  checks those bytes and the inode in the held parent. A spelling that
-  merely resolves to the same inode cannot pass that check.
-  [The native fixture](../tests/support/pipes.rs) checks overlapping
-  roots, a case-only rename and the surviving link on both readers.
+  directories. For a multiply linked FIFO the Darwin provider identifies
+  the actual directory entry in a verified parent. Exact bytes take
+  precedence. Case and [normalization aliases](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/FAQ/FAQ.html)
+  need one unambiguous match among the names of that inode. The
+  [Darwin tests](../src/execute/fixtures.rs) check duplicate and covered
+  roots without adding extra paths to the link count. Only the exact
+  reviewed name can pass the [manual check](execution.md#named-pipes).
+  [Shared native tests](../tests/support/pipes.rs) cover a case-only
+  rename and the surviving link.
 * `nlink` is reported for non-directories only **(Rust)**: directory link
   counts mean different things per filesystem and metadata backend (APFS
   `st_nlink` is 2 + entries; `ATTR_DIR_LINKCOUNT` is 1) and are not used.

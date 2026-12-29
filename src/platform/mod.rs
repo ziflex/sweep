@@ -119,6 +119,14 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// A metadata observation can itself update access time.
+    pub(crate) fn agrees_except_atime(&self, other: &Meta) -> bool {
+        Meta {
+            atime: other.atime,
+            ..*self
+        } == *other
+    }
+
     /// `(dev, ino)` of the entry.
     pub fn id(&self) -> FileId {
         FileId {
@@ -396,6 +404,23 @@ pub(crate) enum PipeEvidence {
     Unverified,
 }
 
+impl PipeEvidence {
+    /// Reconcile two complete no-follow observations of the same name.
+    /// Access time does not participate in manual removal. Missing or
+    /// contrary evidence can withhold eligibility, never grant it.
+    pub(crate) fn reconcile(self, meta: &Meta, other: Self, observed: &Meta) -> Self {
+        if self == Self::None && other == Self::None {
+            return Self::None;
+        }
+
+        if self == other && meta.agrees_except_atime(observed) {
+            self
+        } else {
+            Self::Unverified
+        }
+    }
+}
+
 /// Scanner-only companion to the public root metadata. Providers without
 /// precise type evidence keep the conservative default.
 #[doc(hidden)]
@@ -423,6 +448,7 @@ pub struct RawEntry {
 pub struct Listing {
     names: Vec<u8>,
     entries: Vec<RawEntry>,
+    pipe_hint: bool,
 }
 
 impl Listing {
@@ -443,6 +469,7 @@ impl Listing {
         let name_off = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
         let name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
         self.names.extend_from_slice(name);
+        self.pipe_hint |= pipe != PipeEvidence::None;
         self.entries.push(RawEntry {
             name_off,
             name_len,
@@ -460,6 +487,7 @@ impl Listing {
     pub fn clear(&mut self) {
         self.names.clear();
         self.entries.clear();
+        self.pipe_hint = false;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -479,11 +507,40 @@ impl Listing {
     /// Sorts entries by name, bytewise.
     pub fn sort_by_name(&mut self) {
         let names = &self.names;
-        self.entries.sort_unstable_by(|a, b| {
-            let an = &names[a.name_off as usize..(a.name_off + a.name_len) as usize];
-            let bn = &names[b.name_off as usize..(b.name_off + b.name_len) as usize];
-            an.cmp(bn)
-        });
+
+        let name = |e: &RawEntry| {
+            let start = e.name_off as usize;
+            &names[start..start + e.name_len as usize]
+        };
+
+        self.entries.sort_unstable_by(|a, b| name(a).cmp(name(b)));
+
+        if self.pipe_hint {
+            // Directory mutation can repeat a name in different batches.
+            // Preserve the public rows, but do not offer an ambiguous pipe.
+            for group in self.entries.chunk_by_mut(|a, b| name(a) == name(b)) {
+                if group.len() > 1 && group.iter().any(|e| e.pipe != PipeEvidence::None) {
+                    for e in group {
+                        e.pipe = PipeEvidence::Unverified;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compare with a requested root after sorting, before applying excludes.
+    pub(crate) fn reconcile_root(
+        &mut self,
+        name: &[u8],
+        root: &Meta,
+        pipe: PipeEvidence,
+    ) -> PipeEvidence {
+        let Ok(i) = self.entries.binary_search_by(|e| self.name(e).cmp(name)) else {
+            return pipe;
+        };
+        let entry = &mut self.entries[i];
+        entry.pipe = pipe.reconcile(root, entry.pipe, &entry.meta);
+        entry.pipe
     }
 
     /// Bytes held (for memory accounting).
@@ -733,6 +790,46 @@ mod tests {
         assert!(!other.is_empty());
         assert!(!other.contains("(os error"), "{other}");
         assert!(other.starts_with(|c: char| !c.is_uppercase()), "{other}");
+    }
+
+    #[test]
+    fn repeated_pipe_observations_must_agree() {
+        use PipeEvidence::{Fifo, Unverified};
+
+        let pipe = Meta {
+            kind: Kind::Other,
+            dev: 2,
+            ino: 3,
+            nlink: 1,
+            btime: 4,
+            ..Meta::default()
+        };
+
+        assert_eq!(
+            Fifo.reconcile(&pipe, Fifo, &Meta { atime: 9, ..pipe }),
+            Fifo
+        );
+
+        for other in [
+            Meta { nlink: 2, ..pipe },
+            Meta { mode: 1, ..pipe },
+            Meta { mtime: 2, ..pipe },
+            Meta { ctime: 3, ..pipe },
+            Meta { size: 4, ..pipe },
+            Meta { ino: 5, ..pipe },
+        ] {
+            assert_eq!(Fifo.reconcile(&pipe, Fifo, &other), Unverified);
+        }
+
+        let mut listing = Listing::default();
+        listing.push_observed(b"p", pipe, None, Fifo);
+        listing.push_observed(b"q", pipe, None, Fifo);
+        listing.push(b"p", pipe, None);
+        listing.sort_by_name();
+        assert_eq!(listing.len(), 3);
+        assert_eq!(listing.entries()[0].pipe, Unverified);
+        assert_eq!(listing.entries()[1].pipe, Unverified);
+        assert_eq!(listing.entries()[2].pipe, Fifo);
     }
 
     #[test]

@@ -1172,10 +1172,14 @@ fn explorer(home: &Path, reader: Reader) -> crate::tui::Harness {
 }
 
 fn explorer_for(scope: &Path, home: &Path, reader: Reader) -> crate::tui::Harness {
+    explorer_roots(vec![scope.to_owned()], home, reader)
+}
+
+fn explorer_roots(paths: Vec<PathBuf>, home: &Path, reader: Reader) -> crate::tui::Harness {
     use crate::tui::{Config, DriverEnv, Harness, ScanRequest, Scope, state::Measure};
     let cfg = Config {
         request: ScanRequest {
-            scope: Scope::Paths(vec![scope.to_owned()]),
+            scope: Scope::Paths(paths),
             exclude: Default::default(),
             exclude_raw: Vec::new(),
             cross_devices: false,
@@ -1364,12 +1368,71 @@ fn interactive_review_remaining() {
     );
 }
 
+fn named_pipe_aliases(base: &Path, reader: Reader) {
+    use crate::storage::RootStatus;
+
+    for (stored, alternate) in [("left", "LEFT"), ("caf\u{e9}", "cafe\u{301}")] {
+        let temporary = tempfile::tempdir_in(base).unwrap();
+        let home = temporary.path();
+        let left = home.join(stored);
+        let alias = home.join(alternate);
+        let sibling = home.join("right");
+        fifo(&left);
+        fs::hard_link(&left, &sibling).unwrap();
+
+        if !alias.try_exists().unwrap() {
+            // A case-sensitive APFS volume need not resolve the other case.
+            assert_eq!(alternate, "LEFT");
+            continue;
+        }
+
+        let both = scan(&[&left, &alias, &sibling], reader, 2);
+        let roots = both.roots();
+        assert_eq!(roots[1].status, RootStatus::Duplicate, "{alternate}");
+        assert_eq!(roots[0].node, roots[1].node);
+        assert_ne!(roots[0].node, roots[2].node);
+
+        let mut t = explorer_roots(vec![home.to_owned(), alias], home, reader);
+        let covered = t.app().result().unwrap().clone();
+        let root = &covered.roots()[1];
+        assert_eq!(root.status, RootStatus::Covered);
+        let n = covered.node(root.node.unwrap());
+        assert_eq!(n.path(), left);
+        assert_eq!(n.pipe(), PipeEvidence::Fifo);
+        assert_eq!(n.link_group().unwrap().paths, 2);
+        assert_eq!(covered.totals().others, 2);
+
+        let ino = fs::symlink_metadata(&sibling).unwrap().ino();
+        mark(&mut t, &left);
+        t.chars("W");
+        assert!(t.pump_until(UI_WAIT, |a| a.confirming_sweep()));
+        let frame = t.render();
+        assert!(frame.contains("1 entry · 1 root · 1 named pipe"), "{frame}");
+        assert_eq!(
+            frame
+                .matches("Removing pipe names can disrupt jobs.")
+                .count(),
+            1
+        );
+
+        confirm(&mut t);
+        assert!(t.pump_until(UI_WAIT, |a| a.sweep_refreshed()));
+        let receipt = t.app().sweep_receipt();
+        assert_eq!(receipt.request.order(), [n.id()]);
+        assert_eq!(receipt.attempts().len(), 1);
+        assert_eq!(receipt.counts().removed, 1);
+        assert!(!left.try_exists().unwrap());
+        assert_eq!(fs::symlink_metadata(&sibling).unwrap().ino(), ino);
+    }
+}
+
 #[test]
 fn named_pipes() {
     supervise_with("execute::fixtures::named_pipes", sockets, |base| {
         pipes::bounded(base, |base| {
             for reader in [Reader::Bulk, Reader::Fstatat] {
                 println!("{reader:?}");
+                named_pipe_aliases(base, reader);
                 pipes::interactive(base, |home| explorer(home, reader));
                 pipes::bindings(
                     base,

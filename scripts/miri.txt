@@ -171,11 +171,12 @@ platform::attrbuf::tests::parses_file_and_directory_entries
 platform::attrbuf::tests::per_entry_error
 platform::attrbuf::tests::rejects_truncated_and_hostile_buffers
 
-A errors Exercise bytewise listing order and errno conversion at the portable provider boundary.
+A errors Exercise bytewise listing order, repeated FIFO observations and errno conversion at the portable provider boundary.
 platform::tests::classify
 platform::tests::errno_text_is_stable_and_clean
 platform::tests::listing_sorts_bytewise
 platform::tests::messages_match_go_wording
+platform::tests::repeated_pipe_observations_must_agree
 
 A linux-records Convert statx records from returned fields only, keep 64-bit devices, reject overflow, refuse automounts and other objects before a directory is opened or a configuration prefix is bound through, and decide the capability probe from returned errors and masks.
 platform::linux::config::tests::automount_prefixes_are_never_bound_through
@@ -396,7 +397,7 @@ A listing-poll Decide when the scan coordinator polls for a listing: failed poll
 scanner::coordinator::tests::failed_polls_back_off_until_one_succeeds
 
 native root-chain The real Engine reads the realtime clock, unavailable in isolation. The scan records reported epoch ancestors and gates a replacement between root resolution and listing. Epoch and conflicting FIFO evidence run under Miri in execute::tests. Keep native and ASan runs.
-scanner::coordinator::tests::a_covered_root_cannot_borrow_fifo_evidence_across_replacement
+execute::tests::a_nested_root_cannot_borrow_fifo_evidence_across_replacement
 scanner::coordinator::tests::roots_record_which_ancestors_reported_the_epoch
 
 A glob Exercise path and name matching across invalid UTF-8, classes and malformed patterns.

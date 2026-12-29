@@ -223,7 +223,10 @@ The name, listing hint, permission bits, length and public `other` kind
 cannot establish this. Require a nonzero device, inode, birth time and
 link count, plus permission, length, modification and change fields.
 No [epoch exception](#epoch-creation-times) applies to a FIFO.
-Conflicting observations of a name or its hard links block review.
+Conflicting observations of a name or its hard links block review,
+including conflicts with skipped rows and repeated Darwin lookups.
+[Alias resolution](accounting.md#hard-links-and-file-identity) groups
+roots. It never permits deletion through an alternate spelling.
 
 At binding and the final name check, both adapters compare the live FIFO
 type as well as identity and ordinary leaf metadata. They check the type
@@ -754,7 +757,9 @@ contents and link count on disk independently of scanner output.
 under a timeout with both readers. The explorer reviews seven names
 under `out`, just `channel`, or the folder and its overlapping mark.
 Check Cancel, exact call order, surviving names, one refresh and `V`.
-Direct roots, hard links, verified denial, case changes and a synchronous
+Case and Unicode aliases of hard-linked pipes must bind to the right name,
+produce one warning and leave the other link intact. Direct roots, hard
+links, verified denial, case changes and a synchronous
 gate before the second step exercise revalidation and cancellation.
 The gate substitutes a FIFO, file, symlink, socket or ancestor. Only the
 first operation has run when verification stops.

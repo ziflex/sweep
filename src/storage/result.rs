@@ -200,6 +200,7 @@ fn is_boundary_below(parent: Option<&NodeRecord>, r: &NodeRecord) -> bool {
 
 /// Internal form of the allocation key (device as an index into `devs`).
 type AllocKey = (u16, u64, i64);
+type AllocationPosition = (u16, u64, i64, u32);
 
 /// The one definition of allocation identity over stored records: `None`
 /// for directories, entries without metadata and policy-skipped entries
@@ -243,6 +244,7 @@ impl ScanResult {
             root_parents,
             root_parent_epochs,
             boundary_hint,
+            pipe_hint,
             ..
         } = b;
         // Boundaries need a mount flag, an `other_filesystem` entry or a
@@ -279,12 +281,19 @@ impl ScanResult {
         // Flat 24-byte tuples (a nested key tuple would pad to 32 and slow
         // the sort); the link count is read from the node, which the first
         // sighting touches anyway.
-        let mut ids: Vec<(u16, u64, i64, u32)> = Vec::new();
+        let mut ids: Vec<AllocationPosition> = Vec::new();
+        let mut skipped_peers = false;
+
         for (pos, &n) in order.iter().enumerate() {
             let r = &mut nodes[n as usize];
             r.flags &= !F_COUNTED;
 
             if !r.contributes() {
+                if pipe_hint && r.kind() != Kind::Dir && r.flags & F_HAS_META != 0 {
+                    ids.push((r.dev, r.ino, r.btime, pos as u32));
+                    skipped_peers = true;
+                }
+
                 continue;
             }
             match alloc_key(r) {
@@ -293,6 +302,15 @@ impl ScanResult {
             }
         }
         ids.sort_unstable();
+
+        if pipe_hint {
+            check_pipe_peers(&mut nodes, &order, &ids);
+
+            if skipped_peers {
+                ids.retain(|p| nodes[order[p.3 as usize] as usize].contributes());
+            }
+        }
+
         let mut links: Vec<LinkRecord> = Vec::new();
         let mut weak_peers = Vec::new();
         let mut i = 0;
@@ -310,7 +328,27 @@ impl ScanResult {
                 j += 1;
             }
             let paths = (j - i) as u32;
-
+            // A zero key alone cannot identify two sightings as hard links.
+            // Keep the accounting key, but withhold manual epoch evidence if
+            // another observation is missing it or contradicts the first.
+            if bt == 0 && paths > 1 {
+                let first = &nodes[order[first as usize] as usize];
+                if paths > lo
+                    || lo != hi
+                    || ids[i..j].iter().any(|&(_, _, _, pos)| {
+                        let n = &nodes[order[pos as usize] as usize];
+                        n.flags & F_EPOCH_BIRTH == 0
+                            || n.ctime != first.ctime
+                            || n.mtime != first.mtime
+                            || n.mode != first.mode
+                            || n.logical != first.logical
+                    })
+                {
+                    for &(_, _, _, pos) in &ids[i..j] {
+                        nodes[order[pos as usize] as usize].flags &= !F_EPOCH_BIRTH;
+                    }
+                }
+            }
             if bt == 0
                 && (i
                     .checked_sub(1)
@@ -322,20 +360,14 @@ impl ScanResult {
                 weak_peers.push((dev, ino));
             }
             if paths > 1 || hi > 1 {
-                let group = LinkGroup {
-                    paths,
-                    nlink_min: lo,
-                    nlink_max: hi,
-                };
-
-                if paths > 1 {
-                    let peers = ids[i..j]
-                        .iter()
-                        .map(|&(_, _, _, pos)| order[pos as usize] as usize);
-                    check_link_evidence(&mut nodes, group, peers);
-                }
-
-                links.push(LinkRecord { key, group });
+                links.push(LinkRecord {
+                    key,
+                    group: LinkGroup {
+                        paths,
+                        nlink_min: lo,
+                        nlink_max: hi,
+                    },
+                });
             }
             i = j;
         }
@@ -729,44 +761,47 @@ impl ScanResult {
     }
 }
 
-// Keep the allocation key and totals. For a pipe or an epoch exception,
-// every observation must independently support review and agree with its
-// peers. Never use a reported epoch to strengthen a pipe identity.
-fn check_link_evidence(
-    nodes: &mut [NodeRecord],
-    group: LinkGroup,
-    peers: impl Iterator<Item = usize> + Clone,
-) {
-    let Some(first) = peers.clone().next().map(|i| &nodes[i]) else {
-        return;
-    };
-    let epoch = first.btime == 0;
-    let pipe = peers.clone().any(|i| nodes[i].pipe() != PipeEvidence::None);
+// The sorted observations include skipped entries for this check alone.
+// A duplicate placeholder may describe the same name, so it corroborates
+// the metadata but never counts as another link.
+fn check_pipe_peers(nodes: &mut [NodeRecord], order: &[u32], ids: &[AllocationPosition]) {
+    for inode in ids.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        if inode.len() < 2 {
+            continue;
+        }
 
-    if !epoch && !pipe {
-        return;
-    }
+        let weak = inode.iter().any(|id| id.2 == 0);
 
-    let consistent = group.paths <= group.nlink_min
-        && group.nlink_min == group.nlink_max
-        && peers.clone().all(|i| {
-            let n = &nodes[i];
-            let known_pipe = n.pipe() == PipeEvidence::Fifo && n.flags & F_MODE_MISSING == 0;
+        for peers in inode.chunk_by(|a, b| a.2 == b.2) {
+            let indices = peers.iter().map(|p| order[p.3 as usize] as usize);
 
-            (!epoch || n.flags & F_EPOCH_BIRTH != 0)
-                && (!pipe || (known_pipe && n.allocated == first.allocated))
-                && n.ctime == first.ctime
-                && n.mtime == first.mtime
-                && n.mode == first.mode
-                && n.logical == first.logical
-        });
+            if !indices
+                .clone()
+                .any(|i| nodes[i].pipe() != PipeEvidence::None)
+            {
+                continue;
+            }
 
-    if !consistent {
-        for i in peers {
-            nodes[i].flags &= !F_EPOCH_BIRTH;
+            let first = &nodes[order[peers[0].3 as usize] as usize];
+            let paths = indices.clone().filter(|&i| nodes[i].contributes()).count();
+            let consistent = !weak
+                && paths <= first.nlink as usize
+                && indices.clone().all(|i| {
+                    let n = &nodes[i];
+                    n.pipe() == PipeEvidence::Fifo
+                        && n.flags & F_MODE_MISSING == 0
+                        && n.nlink == first.nlink
+                        && n.ctime == first.ctime
+                        && n.mtime == first.mtime
+                        && n.mode == first.mode
+                        && n.logical == first.logical
+                        && n.allocated == first.allocated
+                });
 
-            if pipe {
-                nodes[i].invalidate_pipe();
+            if !consistent {
+                for i in indices {
+                    nodes[i].invalidate_pipe();
+                }
             }
         }
     }

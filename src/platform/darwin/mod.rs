@@ -23,6 +23,7 @@ mod bulk;
 mod capacity;
 pub mod config;
 pub mod live;
+mod pipe_name;
 pub mod processes;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub(crate) mod removal;
@@ -169,11 +170,7 @@ fn kind_from_dtype(t: rustix::fs::FileType) -> Kind {
 /// accepted only if it names the same object in the same directory;
 /// otherwise (a concurrent replacement) the caller keeps the requested name.
 fn entry_name(path: &Path, meta: &Meta, pipe: &mut PipeEvidence) -> Option<Vec<u8>> {
-    // realpath can return another name of a multiply linked FIFO, even
-    // inside this directory. Only the requested bytes can bind that root.
-    if matches!(meta.kind, Kind::Dir | Kind::Symlink)
-        || (*pipe == PipeEvidence::Fifo && meta.nlink > 1)
-    {
+    if matches!(meta.kind, Kind::Dir | Kind::Symlink) {
         return None;
     }
     let canon = std::fs::canonicalize(path).ok()?;
@@ -183,10 +180,9 @@ fn entry_name(path: &Path, meta: &Meta, pipe: &mut PipeEvidence) -> Option<Vec<u
 
     let (again, observed) = observed_lstat(&canon).ok()?;
 
-    if *pipe != observed
-        || (*pipe == PipeEvidence::Fifo && (again.id() != meta.id() || again.btime != meta.btime))
-    {
-        *pipe = PipeEvidence::Unverified;
+    *pipe = pipe.reconcile(meta, observed, &again);
+
+    if *pipe == PipeEvidence::Unverified {
         return None;
     }
 
@@ -239,9 +235,21 @@ impl Provider for Darwin {
             .parent()
             .and_then(|p| lstat(p).ok())
             .map(|m| m.id());
-        let name = resolved.file_name().map(|n| {
-            entry_name(&resolved, &meta, &mut pipe).unwrap_or_else(|| n.as_bytes().to_vec())
-        });
+
+        let name = match resolved.file_name() {
+            // realpath can return a different hard link of a FIFO. Confirm
+            // the stored name separately, keeping the requested path intact.
+            Some(n) if pipe == PipeEvidence::Fifo && meta.nlink > 1 => {
+                let dir = resolved.parent().ok_or_else(FsError::identity_changed)?;
+                let id = parent.ok_or_else(FsError::identity_changed)?;
+
+                Some(pipe_name::stored(dir, id, n.as_bytes(), &meta, &mut pipe)?)
+            }
+            Some(n) => Some(
+                entry_name(&resolved, &meta, &mut pipe).unwrap_or_else(|| n.as_bytes().to_vec()),
+            ),
+            None => None,
+        };
 
         // A direct root has no enclosing listing. Use the same no-follow
         // lookup as the directory reader, on the resolved parent only.
@@ -277,29 +285,7 @@ impl Provider for Darwin {
     }
 
     fn open_dir(&self, path: &Path, expect: FileId) -> Result<DarwinDir, FsError> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC;
-        let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(|e| {
-            let errno = errno_of(e);
-            let class = match errno {
-                // A symbolic link appeared in the path, or the entry is no
-                // longer a directory: it changed since it was discovered.
-                libc::ELOOP | libc::ENOTDIR => ErrClass::Changed,
-                n => ErrClass::from_errno(n),
-            };
-            FsError {
-                sys: SysOp::Open,
-                class,
-                errno,
-            }
-        })?;
-        let st = rustix::fs::fstat(&fd).map_err(|e| FsError::os(SysOp::Fstat, errno_of(e)))?;
-        let got = FileId {
-            dev: u64::from(st.st_dev as u32),
-            ino: st.st_ino,
-        };
-        if got != expect {
-            return Err(FsError::identity_changed());
-        }
+        let (fd, _) = verified_directory(path, expect)?;
         let mounts = self.mounts.by_parent.get(path).cloned().unwrap_or_default();
         match self.backend {
             Backend::Fstatat => {
@@ -309,6 +295,34 @@ impl Provider for Darwin {
             Backend::Bulk => Ok(DarwinDir::Bulk(bulk::BulkDir::new(fd, mounts))),
         }
     }
+}
+
+fn verified_directory(path: &Path, expect: FileId) -> Result<(rustix::fd::OwnedFd, Meta), FsError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW_ANY | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(|e| {
+        let errno = errno_of(e);
+
+        let class = match errno {
+            // A symbolic link appeared in the path, or the entry is no
+            // longer a directory: it changed since it was discovered.
+            libc::ELOOP | libc::ENOTDIR => ErrClass::Changed,
+            n => ErrClass::from_errno(n),
+        };
+
+        FsError {
+            sys: SysOp::Open,
+            class,
+            errno,
+        }
+    })?;
+    let st = rustix::fs::fstat(&fd).map_err(|e| FsError::os(SysOp::Fstat, errno_of(e)))?;
+    let current = meta_from_stat(&st);
+
+    if current.id() != expect {
+        return Err(FsError::identity_changed());
+    }
+
+    Ok((fd, current))
 }
 
 /// An open directory. Dropping it closes the descriptor.

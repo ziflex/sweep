@@ -97,8 +97,8 @@ fn names(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Re-executes this test binary for the single case `name` with a cleared
-/// environment and returns its log, with `redact` replaced.
-fn child(name: &str, cwd: &Path, env: &[(&str, &OsStr)], redact: &Path) -> String {
+/// environment. The supervisor checks the sentinels before the exit status.
+fn child(name: &str, cwd: &Path, env: &[(&str, &OsStr)]) -> std::process::Output {
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
     cmd.env_clear()
@@ -110,7 +110,11 @@ fn child(name: &str, cwd: &Path, env: &[(&str, &OsStr)], redact: &Path) -> Strin
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let output = cmd.output().unwrap();
+
+    cmd.output().unwrap()
+}
+
+fn checked_log(output: std::process::Output, redact: &Path) -> String {
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -163,10 +167,10 @@ fn supervise(name: &str, body: fn(&Path)) {
     fs::write(&control, b"untouched").unwrap();
     let original = snapshot(&control);
     let listing = names(lab.path());
-    let log = child(name, &wd, &[(PARENT, parent.as_os_str())], lab.path());
+    let output = child(name, &wd, &[(PARENT, parent.as_os_str())]);
     assert_eq!(snapshot(&control), original);
     assert_eq!(names(lab.path()), listing);
-    println!("{log}");
+    println!("{}", checked_log(output, lab.path()));
 }
 
 fn scan(paths: &[&Path], workers: usize) -> Arc<ScanResult> {
@@ -1249,7 +1253,9 @@ fn supervise_fixtures(name: &str, kit: bool, body: fn(&MountLab)) {
     if let Some(socket) = control.as_deref() {
         env.push((CHANGE, socket));
     }
-    let log = child(name, &lab, &env, &m.dir);
+
+    let output = child(name, &lab, &env);
+
     for (p, s) in &sentinels {
         assert_eq!(&snapshot(p), s, "{}", p.display());
     }
@@ -1260,7 +1266,8 @@ fn supervise_fixtures(name: &str, kit: bool, body: fn(&MountLab)) {
     for p in m.grants().into_iter().chain(m.sentinels()) {
         assert!(fs::symlink_metadata(&p).is_err(), "{}", p.display());
     }
-    println!("{log}");
+
+    println!("{}", checked_log(output, &m.dir));
 }
 
 /// Mount boundaries on Linux: an item inside a separate ext4 mount is

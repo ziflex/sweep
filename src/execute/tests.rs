@@ -1727,10 +1727,29 @@ fn fifo_peers_must_agree_without_changing_allocation_totals() {
             scan.node(a).link_group().unwrap().paths,
             if same_key { 2 } else { 1 }
         );
+
         for id in [a, z] {
             assert_eq!(
                 validate(scan.node(id)).is_ok(),
                 peer == pipe && evidence == Fifo
+            );
+        }
+
+        for skipped in [State::Excluded, State::OtherFs] {
+            let mut b = ScanBuilder::new();
+            let a = b.add_tree(b"/a", &pipe, State::Scanned).unwrap();
+            let z = b.add_tree(b"/z", &peer, skipped).unwrap();
+            b.record_pipe(a, Fifo);
+            b.record_pipe(z, evidence);
+            let scan = b.finish(vec![], ScanInfo::default());
+
+            assert_eq!(scan.totals().allocated, pipe.allocated);
+            assert_eq!(scan.totals().unique, pipe.allocated);
+            assert_eq!(scan.node(a).link_group().unwrap().paths, 1);
+            assert_eq!(
+                validate(scan.node(a)).is_ok(),
+                peer == pipe && evidence == Fifo,
+                "{skipped:?} {peer:?} {evidence:?}"
             );
         }
     }
@@ -1900,4 +1919,104 @@ fn attachment_inside_blocked_scope_forbids_any_partition() {
     let result =
         Request::prepare_with(scan, marks, Protection::Darwin, &CancelToken::new(), |_| {});
     assert_eq!(result.unwrap_err(), Error::Overlap.into());
+}
+
+#[test]
+fn a_nested_root_cannot_borrow_fifo_evidence_across_replacement() {
+    use crate::scanner::{Engine, Exclude, ScanOptions};
+    use crate::storage::RootStatus;
+    use crate::testkit::MemFs;
+
+    let path = "/r/pipe";
+
+    for workers in [1, 4] {
+        for excluded in [false, true] {
+            for (before, after) in [
+                ("pipe", "same"),
+                ("pipe", "special"),
+                ("special", "pipe"),
+                ("pipe", "dir"),
+                ("dir", "pipe"),
+                ("pipe", "new pipe"),
+                ("pipe", "changed mode"),
+            ] {
+                let fs = Arc::new(MemFs::new());
+                fs.mkdir_all("/r");
+
+                let change = |kind| match kind {
+                    "pipe" | "new pipe" => {
+                        fs.fifo(path);
+                    }
+                    "special" => {
+                        fs.other(path);
+                    }
+                    "dir" => fs.replace_dir(path),
+                    "changed mode" => {
+                        fs.set_mode(path, 0o600);
+                    }
+                    "same" => {}
+                    _ => unreachable!(),
+                };
+                change(before);
+                // Resolution of all requested roots completes before the
+                // first directory read. Replace only the nested name.
+                let mut gate = fs.gate("/r");
+                let engine = Engine::new(fs.clone(), workers);
+                let scan = std::thread::spawn(move || {
+                    let mut opts = ScanOptions::new(vec!["/r".into(), path.into()]);
+
+                    if excluded {
+                        opts.exclude = Exclude::new(&[path]).unwrap();
+                    }
+
+                    engine.scan(&opts, &CancelToken::new(), None).unwrap()
+                });
+                gate.entered
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+                change(after);
+                gate.release();
+
+                let scan = Arc::new(scan.join().unwrap());
+                let parent = scan.node(scan.roots()[0].node.unwrap());
+                let listed = parent.child(b"pipe").unwrap();
+                let root = &scan.roots()[1];
+                let direct = root.node.unwrap();
+                let covered = !excluded && before != "dir" && after != "dir";
+                assert_eq!(root.status == RootStatus::Covered, covered);
+                assert_eq!(direct == listed, covered);
+                assert_eq!(scan.node(listed).state() == State::Excluded, excluded);
+
+                let id = if before == "dir" { listed } else { direct };
+                let marks = Selection::capture(&scan, 1, &[id].into());
+                let review = Request::prepare_with(
+                    scan.clone(),
+                    marks,
+                    Protection::Darwin,
+                    &CancelToken::new(),
+                    |_| {},
+                );
+                let scenario = format!("{before} -> {after}, excluded={excluded}");
+
+                if after == "same" {
+                    let Preparation::Ready(r) = review.unwrap() else {
+                        panic!("matching {scenario} was blocked")
+                    };
+                    assert_eq!(r.order(), [id]);
+                    assert!(scan.node(id).link_group().is_none());
+                    assert_eq!(scan.node(id).pipe(), PipeEvidence::Fifo);
+                } else {
+                    assert!(!matches!(review, Ok(Preparation::Ready(_))), "{scenario}");
+                    assert_eq!(scan.node(id).pipe(), PipeEvidence::Unverified, "{scenario}");
+                }
+
+                assert_eq!(
+                    fs.stats
+                        .pipe_opens
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0
+                );
+            }
+        }
+    }
 }
