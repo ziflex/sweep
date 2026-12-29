@@ -12,7 +12,7 @@ import sys
 
 import release_archive as archive
 from release_archive import Failure, RECORD, TARGETS, require
-from release_draft import ARTIFACT, checkout_identity
+from release_draft import ARTIFACT, candidate, checkout_identity
 
 ENVELOPE = "archive.cms"
 
@@ -68,12 +68,15 @@ def main():
     args = parser.parse_args()
     key = os.environ.pop("SWEEP_PACKAGE_KEY", "")
     try:
-        version, _ = checkout_identity()
+        version, revision = checkout_identity()
         if args.unseal:
             require(not args.records_only, "cannot decrypt a record-only rehearsal")
             unseal(args.source, args.output, version, key)
         else:
             target = next(t for t in TARGETS if t.triple == args.stage)
+            _, qualified, _ = candidate(args.source, target, version, revision)
+            require(qualified == os.environ.get("PACKAGE_QUALIFIED"),
+                    "missing or changed package qualification")
             cert = None if args.records_only else os.environ.get("SWEEP_PACKAGE_CERT", "")
             stage(args.source, args.output, archive.archive_name(version, target), cert)
     except (Failure, OSError, subprocess.CalledProcessError) as error:

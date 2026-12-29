@@ -17,6 +17,7 @@ import textwrap
 import time
 import tomllib
 
+import homebrew_formula as brew
 import release_archive as archive
 from release_archive import (LINUX_ARM64, LINUX_X86_64, MACOS, RECORD, SUMS, TARGETS, Failure,
                              require, sha256)
@@ -72,6 +73,34 @@ def inspect(path, version, target):
     return members
 
 
+def qualification(data, target, version, revision):
+    """The original record stays intact. Only a stable package needs a native install."""
+    record = archive.read_record(data)
+    where = target.triple
+    require(record["target"] == where, f"record for another target ({where})")
+    require(record["version"] == version, f"mixed versions ({where})")
+    require(record["revision"] == revision, f"mixed revisions ({where})")
+    pin = record["archive"]
+    require(pin["name"] == archive.archive_name(version, target)
+            and 0 < pin["size"] <= archive.MAX_ARCHIVE, f"archive differs from its record ({where})")
+    result = sha256(data)
+    if brew.VERSION.fullmatch(version):
+        result += ":" + brew.install_proof(version, revision, target, pin["size"], pin["sha256"])
+    return record, result
+
+
+def candidate(directory, target, version, revision):
+    """Check the untouched package directory, including before and after the install."""
+    path = directory / archive.RECORD
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 1 << 20,
+            "missing qualification record")
+    record, qualified = qualification(path.read_bytes(), target, version, revision)
+    pin = record["archive"]
+    data = archive.read_archive(directory / pin["name"])
+    require((len(data), sha256(data)) == (pin["size"], pin["sha256"]), "archive changed")
+    return record, qualified, data
+
+
 def load_record(directory, target, qualified, version, revision, *, records_only=False):
     """The digest arrives as a job output, so the artifact cannot vouch for itself."""
     where = target.triple
@@ -85,12 +114,9 @@ def load_record(directory, target, qualified, version, revision, *, records_only
         data = path.read_bytes()
     except OSError:
         raise Failure(f"artifact files ({where})") from None
-    require(sha256(data) == qualified, f"record differs from the package job ({where})")
-    record = archive.read_record(data)
-    require(record["target"] == where, f"record for another target ({where})")
-    require(record["version"] == version, f"mixed versions ({where})")
-    require(record["revision"] == revision, f"mixed revisions ({where})")
-    require(record["archive"]["name"] == name, f"archive differs from its record ({where})")
+    require(sha256(data) == qualified.partition(":")[0], f"record differs from the package job ({where})")
+    record, expected = qualification(data, target, version, revision)
+    require(qualified == expected, f"missing or mismatched Homebrew qualification ({where})")
     return record
 
 
@@ -103,12 +129,16 @@ def load(directory, target, qualified, version, revision):
     data = archive.read_archive(directory / name)
     require(record["archive"] == {"name": name, "size": len(data), "sha256": sha256(data)},
             f"archive differs from its record ({where})")
-    members = inspect(directory / name, version, target)
+    verify_members(directory / name, target, record)
+    return Package(target, name, data, record["evidence"])
+
+
+def verify_members(path, target, record):
+    members = inspect(path, record["version"], target)
     require(record["members"] == {
         member: {"size": len(found), "sha256": sha256(found)}
-        for member, found in members.items()}, f"archive contents differ from the record ({where})")
-    require(archive.package_revision(members) == revision, f"mixed revisions ({where})")
-    return Package(target, name, data, record["evidence"])
+        for member, found in members.items()}, f"archive contents differ from the record ({target.triple})")
+    require(archive.package_revision(members) == record["revision"], f"mixed revisions ({target.triple})")
 
 
 def tested_on(package):
@@ -145,7 +175,8 @@ def check_jobs(artifacts, qualified):
     """Require one artifact and a separate record digest for each platform."""
     triples = [target.triple for target in TARGETS]
     for triple in triples:
-        require(re.fullmatch("[0-9a-f]{64}", qualified.get(triple) or ""),
+        require(isinstance(qualified.get(triple), str)
+                and re.fullmatch("[0-9a-f]{64}(:[0-9a-f]{64})?", qualified[triple]),
                 f"not qualified ({triple})")
     require(qualified.keys() == set(triples), "unexpected package job")
     try:
@@ -206,6 +237,9 @@ def provenance(assembly):
     for package in assembly.packages:
         rows += ["", f"**{package.target.triple}**", ""]
         rows += [f"- {key}: {value}" for key, value in package.evidence.items()]
+    if brew.VERSION.fullmatch(assembly.version):
+        rows += ["", "Each package job tests a loopback copy through Homebrew. After publication, "
+                 "Ubuntu checks the four GitHub downloads. Native Homebrew does not fetch them from GitHub."]
     return "\n".join(rows) + "\n"
 
 
@@ -296,6 +330,12 @@ def differences(release, assembly):
     return found
 
 
+def upload_receipt(version, revision, release_id, pins):
+    """The four asset IDs distinguish even a byte-identical replacement or a second draft."""
+    identity = [version, revision, release_id, [(name, pins[name]) for name in archive.asset_names(version)]]
+    return sha256(json.dumps(identity).encode())
+
+
 class Unfinished(Failure):
     """A write was attempted. The maintainer has to look before any retry."""
 
@@ -348,6 +388,9 @@ def draft(github, assembly):
                          f"{inspect} Do not re-run until the tag points at {assembly.revision}.")
     if problems:
         raise Unfinished("incomplete draft (" + ", ".join(problems) + ")", inspect)
+    ids = [asset.get("id") for asset in release["assets"]]
+    if not all(type(i) is int and i > 0 for i in ids) or len(set(ids)) != len(assembly.assets):
+        raise Unfinished("could not confirm draft asset IDs", inspect)
     return release
 
 
@@ -393,6 +436,11 @@ def main():
         check_attested(args.attested, assembly)
         report(provenance(assembly))
         release = draft(GitHub(repo), assembly)
+        pins = {a["name"]: (a["id"], *assembly.assets[a["name"]]) for a in release["assets"]}
+        receipt = upload_receipt(version, revision, release["id"], pins)
+        if output := os.environ.get("GITHUB_OUTPUT"):
+            with open(output, "a") as stream:
+                print(f"receipt={receipt}", file=stream)
         report(f"Draft {release['id']} for {tag} holds exactly these "
                f"{len(assembly.assets)} files. Review and publish it by hand.")
     except Unfinished as error:

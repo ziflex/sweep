@@ -10,6 +10,7 @@ import unittest
 
 import yaml
 
+import homebrew_evidence as evidence
 import release_gate as gate
 from release_archive import TARGETS
 
@@ -28,6 +29,7 @@ CI = workflow("ci.yml")
 RELEASE = workflow("release.yml")
 QUALIFY = workflow("qualify.yml")
 PACKAGE = workflow("package.yml")
+HOMEBREW = workflow("homebrew.yml")
 ci, release, qualify = (flow["jobs"] for flow in (CI, RELEASE, QUALIFY))
 package = PACKAGE["jobs"]["package"]
 
@@ -62,6 +64,8 @@ class Routing(unittest.TestCase):
 
     def test_trusted_formula_diff_or_native_fallback_and_draft_to_ready(self):
         formula = ci["formula"]
+        self.assertEqual(formula["permissions"], {"actions": "read", "attestations": "read",
+                                                 "contents": "read", "pull-requests": "read"})
         self.assertEqual(formula["if"], "github.event_name == 'pull_request' && "
                          "github.repository == 'ziflex/sweep' && github.base_ref == 'main'")
         checkout, check = formula["steps"]
@@ -124,6 +128,34 @@ class Routing(unittest.TestCase):
         self.assertCountEqual([ci["qualify"]["name"] + " / " + name for name in rehearsal],
                               gate.REHEARSAL)
 
+    def test_publication_history_names_match_the_workflows(self):
+        # Actions uses the job ID when no display name is given. Called
+        # workflows add their caller's name at each nesting level.
+        def label(jobs, key):
+            return jobs[key].get("name", key)
+
+        prefix = label(release, "qualify") + " / "
+        gates = (label(release, "tag"),
+                 prefix + label(qualify, "transfer").replace("${{ github.ref }}", TAG),
+                 prefix + label(qualify, "asan"), prefix + label(qualify, "draft"))
+        self.assertEqual(gates, evidence.prerequisites("1.2.3"))
+        package_prefix = prefix + label(qualify, "package") + " / "
+        names = [package_prefix + package["name"].replace("${{ matrix.target }}", leg["target"])
+                 for leg in package["strategy"]["matrix"]["include"]]
+        self.assertCountEqual(names, [evidence.PACKAGE + target for target in TRIPLES])
+        record, = [step for step in package["steps"] if step.get("id") == "record"]
+        self.assertEqual(record["name"], "${{ steps.build.outputs.check }}")
+        self.assertEqual(label(release, "draft"), evidence.DRAFT)
+        attest, upload, receipt = release["draft"]["steps"][-3:]
+        self.assertIn("actions/attest-build-provenance@", attest["uses"])
+        self.assertEqual(attest["name"], evidence.ATTEST)
+        self.assertEqual(upload["id"], "upload")
+        self.assertEqual(upload["name"], evidence.UPLOAD)
+        self.assertEqual(receipt["name"], evidence.RECEIPT + "${{ steps.upload.outputs.receipt }}")
+        self.assertEqual(label(HOMEBREW["jobs"], "propose"), evidence.PROPOSAL)
+        public, = [s for s in HOMEBREW["jobs"]["propose"]["steps"] if s.get("id") == "public"]
+        self.assertEqual(public["name"], evidence.PUBLIC + "${{ steps.release.outputs.proof }}")
+
     def test_no_bypass_to_the_writer(self):
         self.assertEqual(release["tag"]["if"], "${{ !github.event.deleted }}")
         self.assertNotIn("if", release["qualify"])
@@ -137,9 +169,16 @@ class Routing(unittest.TestCase):
         for flow in (CI, QUALIFY, PACKAGE):
             self.assertNotIn(': "write"', json.dumps(flow))
             self.assertEqual(flow["permissions"], {"contents": "read"})
-        # Default success() on the rehearsal requires all direct needs,
-        # even though package deliberately collects independent failures.
-        for job in (qualify["draft"], qualify["asan"], qualify["homebrew"], package):
+        self.assertEqual(qualify["homebrew"]["if"], "needs.transfer.outputs.rehearse == 'true'")
+        self.assertEqual(qualify["package"]["if"],
+                         "${{ !cancelled() && needs.transfer.result == 'success' }}")
+        # The sole allowed skip is a deliberately omitted upgrade matrix.
+        self.assertEqual(" ".join(qualify["draft"]["if"].split()),
+                         "!cancelled() && needs.transfer.result == 'success' && "
+                         "needs.asan.result == 'success' && needs.package.result == 'success' && "
+                         "((needs.transfer.outputs.rehearse == 'false' && needs.homebrew.result == 'skipped') || "
+                         "(needs.transfer.outputs.rehearse == 'true' && needs.homebrew.result == 'success'))")
+        for job in (qualify["asan"], package):
             self.assertNotIn("if", job)
         for job in (qualify["asan"], qualify["homebrew"], qualify["draft"], package,
                     release["tag"], release["draft"]):
@@ -150,6 +189,30 @@ class Routing(unittest.TestCase):
         self.assertEqual(asan["env"]["RUSTFLAGS"], "-Zsanitizer=address")
         self.assertIn("--lib --test darwin --test scanner --test cli --test tui --test qualification",
                       asan["run"])
+
+    def test_only_publication_and_manual_retry_can_use_the_one_proposal_job(self):
+        self.assertEqual(set(HOMEBREW["on"]), {"release", "workflow_dispatch"})
+        self.assertEqual(HOMEBREW["on"]["release"]["types"], ["published"])
+        self.assertEqual(set(HOMEBREW["jobs"]), {"propose"})
+        job = HOMEBREW["jobs"]["propose"]
+        self.assertEqual(" ".join(job["if"].split()), "github.repository == 'ziflex/sweep' && "
+                         "((github.event_name == 'release' && !github.event.release.draft && "
+                         "!github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' "
+                         "&& github.ref == 'refs/heads/main'))")
+        self.assertEqual(job["permissions"], {"actions": "read", "attestations": "read",
+                                              "contents": "write", "pull-requests": "write"})
+        self.assertNotIn("strategy", job)
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        checkout, resolve, verify, propose, recovery = job["steps"]
+        self.assertEqual(checkout["with"], {"ref": MAIN, "persist-credentials": "false", "fetch-depth": "0"})
+        for step, mode in ((resolve, "--resolve"), (verify, "--verify"), (propose, "--propose")):
+            self.assertNotIn("if", step)
+            self.assertTrue(step["run"].endswith(mode))
+        self.assertEqual(verify["env"]["RESOLVED_PROOF"], "${{ steps.release.outputs.proof }}")
+        self.assertEqual(propose["env"]["VALIDATED_PROOF"], verify["env"]["RESOLVED_PROOF"])
+        self.assertEqual(propose["env"]["ATTESTED"], "${{ steps.public.outputs.attested }}")
+        self.assertEqual(recovery["if"], "failure()")
+        self.assertNotIn("GH_TOKEN", json.dumps(recovery))
 
 
 class Fragments(unittest.TestCase):
@@ -172,25 +235,30 @@ class Fragments(unittest.TestCase):
         step, = qualify["transfer"]["steps"]
         self.assertEqual(qualify["package"]["with"]["records-only"],
                          "${{ fromJSON(needs.transfer.outputs.records-only) }}")
+        self.assertEqual(qualify["transfer"]["outputs"]["rehearse"], "${{ steps.mode.outputs.rehearse }}")
         for event, ref, cert, expected in (
                 ("push", MAIN, "cert", None), ("pull_request", MAIN, "cert", None),
                 ("schedule", "refs/heads/dev", "cert", None), ("schedule", MAIN, "cert", "false"),
                 ("workflow_dispatch", MAIN, "cert", "false"), ("workflow_dispatch", MAIN, "", "true"),
                 ("workflow_dispatch", "refs/heads/dev", "cert", "true"),
                 ("workflow_dispatch", "refs/heads/Main", "cert", "true"),
-                ("workflow_dispatch", TAG, "cert", "true"), ("push", TAG, "", "false")):
+                ("workflow_dispatch", TAG, "cert", "true"), ("push", TAG, "", "false"),
+                ("push", TAG + "-rc.1", "cert", "false"), ("push", TAG + "+metadata", "cert", "false")):
             with self.subTest(event=event, ref=ref, cert=cert):
                 self.output.write_text("")
                 result = shell(step, self.lab, GITHUB_EVENT_NAME=event, GITHUB_REF=ref,
                                SWEEP_PACKAGE_CERT=cert, GITHUB_OUTPUT=str(self.output))
                 self.assertEqual(result.returncode == 0, expected is not None)
-                self.assertEqual(self.output.read_text(), f"records-only={expected}\n" if expected else "")
+                rehearse = "false" if event == "push" and ref == TAG else "true"
+                text = f"records-only={expected}\nrehearse={rehearse}\n" if expected else ""
+                self.assertEqual(self.output.read_text(), text)
 
     def test_each_homebrew_leg_must_report_success(self):
         brew = qualify["homebrew"]
         self.assertEqual(set(brew["outputs"]), TRIPLES)
         self.assertIn('homebrew_smoke.py --rehearse --target "$TARGET"', brew["steps"][-1]["run"])
         check = qualify["draft"]["steps"][1]
+        self.assertEqual(check["if"], qualify["homebrew"]["if"])
         self.assertEqual(check["env"]["HOMEBREW"], "${{ toJSON(needs.homebrew.outputs) }}")
         for target in TRIPLES:
             for result in ("failure", "skipped", "cancelled", None, "success"):
