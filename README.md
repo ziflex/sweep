@@ -94,6 +94,35 @@ Press <kbd>2</kbd> to return to Explorer, <kbd>?</kbd> for help or
 <kbd>q</kbd> to quit. If you're typing in a field, press <kbd>Esc</kbd> first.
 To use your terminal's [colors](docs/tui.md#themes), run `sweep explore --no-theme .`.
 
+### Find large, old items
+
+This walkthrough uses the [0.2.0 development build](#development-builds).
+Check `sweep version` first. The published release is still 0.1.0.
+
+1. Press **1** for [Overview](docs/tui.md#what-overview-covers). Check the
+   locations and any gaps. A complete scan of default targets can cover
+   just part of a disk. Volume usage can't tell you how much went unscanned.
+2. Press **O** to [change scope](docs/tui.md#change-scan-scope). Choose
+   **Directory…**, enter an absolute project path and check the preview.
+   A successful switch clears marks and Review selections. Choose **Scan**
+   to continue.
+3. In Explorer, press **f**, enter `100MiB` for **Minimum size**, press ↑
+   twice to reach **Older than**, enter `30d` and press Enter. The largest
+   matches stay first. **Entry** checks a folder's own date, which can stay
+   old when a file inside changes.
+4. Highlight a folder and press **s** until the sort is **Tree modified**.
+   The filter still uses **Entry**. Press **I** and scroll with ↓ to compare
+   the folder's own date with the latest modification seen on the folder
+   or a scanned descendant. Details names the path that supplied that date.
+5. Press **Esc** to return to the list. Open **f**, move to **Older than**,
+   press → for **Tree** and press Enter. A recent edit anywhere below a
+   folder rules it out. Gaps can also prevent Sweep from proving the whole
+   tree is old. Use **s** to return to size order.
+
+A modification date cannot tell you when an item was last used or whether
+to delete it. See [modification age](docs/cli.md#modification-age) for
+report examples.
+
 <a name="explore-a-scan"></a>
 
 <details>
@@ -104,7 +133,7 @@ To use your terminal's [colors](docs/tui.md#themes), run `sweep explore --no-the
 | `1` to `7` | Switch between Overview, Explorer, Largest files, Selection, Search, Artifacts and Review. |
 | `/` or `f` | Filter the current directory by name or open more filters. |
 | `s` or `S` | Change the sort field or reverse the order. |
-| `i` | Inspect the highlighted entry. |
+| `i` / `I` | Inspect the highlighted entry / focus Details to scroll. |
 | `O` | [Change scan scope](docs/tui.md#change-scan-scope) and preview the new locations. |
 | `r` | Rescan the same locations. |
 

@@ -2074,8 +2074,13 @@ fn binary_exit_codes_and_clean_json() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
+
     let out = bin().arg("version").output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).starts_with("sweep 0.1.0"));
+    assert!(out.status.success());
+    let version = std::str::from_utf8(&out.stdout).unwrap();
+    let mut tokens = version.split_whitespace();
+    assert_eq!(tokens.next(), Some("sweep"));
+    assert_eq!(tokens.next(), Some(env!("CARGO_PKG_VERSION")));
 }
 
 #[cfg(target_os = "linux")]

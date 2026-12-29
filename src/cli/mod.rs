@@ -235,8 +235,9 @@ enum Cmd {
   sweep explore ~/Developer ~/.codex ~/.claude
   sweep explore ~ --workers 8 --exclude node_modules
 
-Keys: arrows/hjkl navigate, Enter opens, Space selects, m switches the measure,
-s sorts, / filters, F searches, ? shows all keys, q quits. W reviews marked entries
+Keys: arrows/hjkl navigate, Enter opens, Space selects, m switches the measure.
+O changes scan scope, / filters names, f sets filters, F searches, s sorts,
+I focuses Details, ? shows all keys, q quits. W reviews marked entries
 for permanent deletion with explicit confirmation. Requires an interactive terminal.")]
     Explore {
         #[command(flatten)]

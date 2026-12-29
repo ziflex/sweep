@@ -44,8 +44,9 @@ const LINUX_EXPLORE: &str = "Examples:
   sweep explore --no-theme ~/src
   sweep explore ~/src ~/.cache --exclude node_modules
 
-Keys: arrows/hjkl navigate, Enter opens, Space selects, m switches the measure,
-s sorts, / filters, F searches, ? shows all keys, q quits. W reviews marked entries
+Keys: arrows/hjkl navigate, Enter opens, Space selects, m switches the measure.
+O changes scan scope, / filters names, f sets filters, F searches, s sorts,
+I focuses Details, ? shows all keys, q quits. W reviews marked entries
 on writable local ext4 for permanent deletion with explicit confirmation. Cargo
 Review only describes Cargo units. Requires an interactive terminal.";
 
@@ -358,14 +359,22 @@ mod tests {
         }
 
         let explore = help(Platform::Linux, &["explore", "--help"]);
-        assert!(explore.contains("W reviews marked entries"), "{explore}");
         assert!(explore.contains("writable local ext4"), "{explore}");
         assert!(!explore.contains("nothing is deleted") && !explore.contains("--cross-devices"));
         let mac_explore = help(Platform::Darwin, &["explore", "--help"]);
-        assert!(
-            mac_explore.contains("W reviews marked entries"),
-            "{mac_explore}"
-        );
+
+        for keys in [explore, mac_explore] {
+            for action in [
+                "O changes scan scope",
+                "f sets filters",
+                "s sorts",
+                "I focuses Details",
+                "W reviews marked entries",
+            ] {
+                assert!(keys.contains(action), "{action}: {keys}");
+            }
+        }
+
         let scan = help(Platform::Linux, &["scan", "--help"]);
         assert!(scan.contains("sweep scan ~/.cache --depth 3"), "{scan}");
         assert!(!scan.contains("Library"), "{scan}");

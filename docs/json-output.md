@@ -145,8 +145,9 @@ times) for any worker count.
 
 ### Tree modification evidence
 
-Only `scan` with `--age-source tree` or `--sort tree-modified` adds these
-fields. `presentation.age_source` is `entry` or `tree`. The new
+Only a `scan` report with `--age-source tree` or `--sort tree-modified`
+adds these fields, including when invoked as `sweep --json`.
+`presentation.age_source` is `entry` or `tree`. The new
 `presentation.sort` value `tree-modified` *(added)* orders known and
 partial timestamps together, newest first, then unknowns. Ties keep bytewise
 name order. Root order stays in request order.
@@ -194,8 +195,9 @@ Only regular files with measured sizes enter `files` and `matched`. The
 threshold uses allocated bytes under either sort order. At `--min-size 0`,
 measured zeroes qualify. Each qualifying hard-link path contributes its
 allocated bytes to `matched.allocated_bytes` before `--top`.
-Age bounds apply to these measured paths before computing `matched` and
-ranking the results. Only size-eligible measured files can contribute to
+Age bounds use each file's own `modified_at` before computing `matched`
+and ranking the results. `files` accepts no `--age-source` option and emits
+no `tree_modified` field. Only size-eligible measured files can contribute to
 `presentation.unknown_mtime` here.
 
 A failed metadata lookup can leave a file in the `scan` tree with

@@ -1,0 +1,14 @@
+ sweep  1 Overview  2 Explorer  3 Largest files  4 Selection  5 Search  6 Artifacts  7 Review   allocated · sort size ↓
+ /Downloads  INCOMPLETE
+ Tree Age <7d · Uncertain: 1 unknown, 1 partial
+         Size                 % Type  Name              Tree modified     ┌ Details ───────────────────────────────────┐
+     262.1 MB ███▋        35.7% dir   album/            2026-01-24        │Age source     Tree                         │
+ ! ≥ 209.7 MB ██▉         28.6% dir   archive/          2026-01-30 partial│Tree modified  partial · 2026-01-30T12:00:00│
+                                                                          │               Z (1d ago)                   │
+                                                                          │Contributor    /Downloads/archive/notes/    │
+                                                                          │               today.txt                    │
+                                                                          │Time coverage  Latest observed modification │
+                                                                          │               only. Missing times, unread  │
+                                                                          └────────────────────────────────────────────┘
+ filter: ≥ 104.9 MB · 2 hidden (262.1 MB)                                                                    ↑24 ↓7 more
+ ↑↓ scroll · PgUp/PgDn page · Home/End first/last · i close · Esc back to list
