@@ -157,6 +157,26 @@ fn check_old_files(scan: &ScanResult) {
     assert!(doc["presentation"].get("age_source").is_none());
 }
 
+fn inspect_old_folder(t: &mut Harness) {
+    // Compare both dates while the Entry filter still shows the folder.
+    t.chars("s");
+    assert_eq!(t.app().sort.key, SortKey::Name);
+    t.chars("ss");
+    assert!(t.settle());
+    assert_eq!(t.app().sort.key, SortKey::TreeModified);
+    assert_eq!(t.app().filter.age.source(), AgeSource::Entry);
+    assert_eq!(highlighted_path(t), ARCHIVE);
+    t.chars("I");
+    t.key(KeyCode::Down);
+    assert_eq!(t.app().details_scroll, 1);
+    assert_eq!(highlighted_path(t), ARCHIVE);
+    assert_eq!(details_field(t, node(t, ARCHIVE), "Contributor"), RECENT);
+    t.key(KeyCode::Esc);
+    t.chars("sss");
+    assert!(t.settle());
+    assert_eq!(t.app().sort.key, SortKey::Size);
+}
+
 #[test]
 fn strict_entry_and_tree_bounds_agree_on_a_marked_folder_with_a_recent_edit() {
     let older = AgeFilter::parse(Some("7d"), None).unwrap();
@@ -180,6 +200,7 @@ fn strict_entry_and_tree_bounds_agree_on_a_marked_folder_with_a_recent_edit() {
         let opened = fs.opened();
         check_old_files(&scan);
         assert_eq!(highlighted_path(&t), ARCHIVE);
+        inspect_old_folder(&mut t);
         t.chars(" ");
         t.chars("F>100MiB archive");
         t.key(KeyCode::Enter);

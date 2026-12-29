@@ -96,8 +96,8 @@ To use your terminal's [colors](docs/tui.md#themes), run `sweep explore --no-the
 
 ### Find large, old items
 
-This walkthrough uses the [0.2.0 development build](#development-builds).
-Check `sweep version` first. The published release is still 0.1.0.
+This walkthrough requires Sweep 0.2.0 or later. Check `sweep version`
+first. If you have 0.1.0, try a [development build](#development-builds).
 
 1. Press **1** for [Overview](docs/tui.md#what-overview-covers). Check the
    locations and any gaps. A complete scan of default targets can cover
