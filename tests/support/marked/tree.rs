@@ -7,8 +7,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 
-include!("../workload.rs");
-
 #[derive(Clone, Copy)]
 pub struct Shape {
     pub name: &'static str,
@@ -134,10 +132,6 @@ impl Shape {
     }
 }
 
-fn remainder(index: usize) -> String {
-    format!("root/stay-{index:05}")
-}
-
 #[derive(Debug, Eq, PartialEq)]
 pub struct Identity(u64, u64, u32);
 
@@ -234,6 +228,12 @@ impl Manifest {
         let selected = if removed { 0 } else { self.shape.roots.len() };
         assert_eq!(listing_len(&root), 1 + self.remainder.len() + selected);
     }
+}
+
+include!("../workload.rs");
+
+fn remainder(index: usize) -> String {
+    format!("root/stay-{index:05}")
 }
 
 pub fn listing_len(path: &Path) -> usize {

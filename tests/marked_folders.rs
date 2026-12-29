@@ -1,8 +1,11 @@
 //! PERF.6a. Opt-in, independent of the ordinary release smoke tests.
 //! The owner controls the PTY and verifies both sides of the write boundary.
 #![cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-#![allow(dead_code)] // Unused wait_screen and wait_exit in shared PTY support.
-#![allow(clippy::disallowed_methods)] // Test-only disposable workspaces and child processes.
+#![allow(dead_code, reason = "shared PTY support includes other wait routines")]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test-only disposable labs and child processes"
+)]
 
 #[path = "support/marked/child.rs"]
 mod child;
@@ -29,9 +32,6 @@ use std::time::{Duration, Instant};
 use sweep::tui::terminal::{LEAVE_ALT, PASTE_OFF, SHOW_CURSOR};
 
 use tree::{Identity, Manifest, Shape, listing_len};
-
-include!("support/pty.rs");
-include!("support/release_binary.rs");
 
 #[derive(Clone, Copy)]
 struct Job {
@@ -107,6 +107,9 @@ impl Drop for Group {
         }
     }
 }
+
+include!("support/pty.rs");
+include!("support/release_binary.rs");
 
 #[test]
 #[ignore = "disposable APFS or ext4 benchmark, see docs/performance.md"]

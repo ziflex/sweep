@@ -80,7 +80,8 @@ def header(sha, binary, smoke):
         "architecture": platform.machine(), "system": system, "os": os_name,
         "kernel": platform.release(), "vm": vm, "cpu": cpu, "cpus": os.cpu_count(), "ram_bytes": ram,
         "filesystem": "apfs" if system == "Darwin" else "ext4",
-        "tool": str(tool.resolve(strict=True)), "rm_sha256": digest(tool), "tool_version": version,
+        "launcher": str(tool), "tool": str(tool.resolve(strict=True)),
+        "rm_sha256": digest(tool), "tool_version": version,
         "rustc": capture("rustc", "-V"), "cargo": capture("cargo", "-V"), "python": platform.python_version(),
         "terminal": [120, 24], "workers": 2, "shapes": {s: list(v) for s, v in SHAPES.items()},
     }

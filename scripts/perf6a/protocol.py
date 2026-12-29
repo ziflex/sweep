@@ -63,8 +63,11 @@ def verify_header(meta):
         require(re.fullmatch("[0-9a-f]{64}", meta[key]), "invalid digest")
     require(integer(meta["cpus"]) and integer(meta["ram_bytes"]), "bad host capacity")
     require(system != "Darwin" or meta["architecture"] == "arm64", "unsupported macOS")
-    require(meta["tool"] == ("/bin/rm" if system == "Darwin" else "/usr/bin/rm"),
-            "unexpected tool")
+    # Ubuntu 26.04 installs /usr/bin/rm as a symlink to gnurm. Only the
+    # fixed system entry point is ever invoked by the confined Rust child.
+    launcher = "/bin/rm" if system == "Darwin" else "/usr/bin/rm"
+    tools = (launcher,) if system == "Darwin" else (launcher, "/usr/bin/gnurm")
+    require(meta["launcher"] == launcher and meta["tool"] in tools, "unexpected tool")
     for key in ("kernel", "architecture", "os", "vm", "cpu", "rustc", "cargo", "python",
                 "tool_version", "started"):
         require(isinstance(meta[key], str) and meta[key], f"missing {key}")

@@ -13,7 +13,7 @@ def fixture():
         "schema": 1, "reference": protocol.REFERENCE, "measured": "a" * 40,
         "system": "Linux", "filesystem": "ext4", "mode": "full",
         "workers": 2, "terminal": [120, 24], "shapes": {k: list(v) for k, v in protocol.SHAPES.items()},
-        "cpus": 4, "ram_bytes": 2**32, "tool": "/usr/bin/rm",
+        "cpus": 4, "ram_bytes": 2**32, "launcher": "/usr/bin/rm", "tool": "/usr/bin/rm",
         **{k: "b" * 64 for k in ("release_sha256", "test_sha256", "patch_sha256", "rm_sha256", "generator_sha256")},
         **{k: "test" for k in ("architecture", "os", "vm", "kernel", "cargo", "rustc",
                                "cpu", "python", "started", "tool_version")},
@@ -59,7 +59,8 @@ class Summary(unittest.TestCase):
         self.assertIn("10,134,000", output)
 
     def test_nested_mac_stat_not_counted_twice(self):
-        self.rows[0].update(system="Darwin", filesystem="apfs", tool="/bin/rm", architecture="arm64")
+        self.rows[0].update(system="Darwin", filesystem="apfs", launcher="/bin/rm",
+                            tool="/bin/rm", architecture="arm64")
         for row in self.rows[1:-1]:
             if "phases" in row:
                 row["phases"]["first_stat_ns"] = 600
@@ -75,6 +76,14 @@ class Summary(unittest.TestCase):
         self.rows[-2]["phases"]["first_stat_ns"] = 1001
         with self.assertRaises(ValueError):
             summary.validate(self.rows)
+
+    def test_fixed_entry_point_and_resolved_system_tool(self):
+        header = self.rows[0]
+        protocol.verify_header(dict(header, tool="/usr/bin/gnurm"))
+        for bad in (dict(header, launcher="/usr/bin/gnurm"), dict(header, tool="/tmp/rm"),
+                    dict(header, launcher="rm"), dict(header, tool="/usr/bin/other")):
+            with self.assertRaises(ValueError):
+                protocol.verify_header(bad)
 
     def test_pair_before_aggregation(self):
         legs, _ = summary.validate(self.rows)
